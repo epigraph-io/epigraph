@@ -15,6 +15,414 @@ description pointing here has a section of its name.
 `crates/epigraph-mcp/tests/tool_description_budget.rs` is the size ratchet
 the descriptions are held to.
 
+## ingest_document_inline
+
+Ingests a hierarchical `DocumentExtraction` (thesis -> sections -> paragraphs
+-> atoms) passed in the call. It is the same writer as `ingest_document`; the
+typed `extraction` makes the full shape self-documenting and needs no file
+write, so it is the path for MCP-only clients.
+
+**What it writes.** A paper node; claims at each level down to atoms;
+`decomposes_to` / `section_follows` / `supports` / `contradicts` / `refines`
+edges; evidence; traces; embeddings; and a CDST mass function for each atom.
+The mass functions are wired after the claims commit, best-effort. Every claim
+the walk writes or converges on gets a `paper -ingested_claim-> claim` record
+naming the ingester and whether this ingest CREATED the claim.
+
+**Who writes it.** Every claim is authored by the calling agent: your own
+OAuth agent over HTTP, where a caller with no authenticated principal cannot
+write, or this server's own agent on stdio. It is owned by that agent's
+personal group, or by its operator's personal group when the agent is
+operator-linked. If that agent cannot write the owning group (an operator
+revoked the membership, it is read-only, or it is not bound to an operator
+where binding is enforced) the call returns an error and writes nothing.
+
+**Synchronous (default: `wait` omitted or true).** After the write-authority
+check the call runs the all-or-nothing walk in the request and returns the
+walk's own result (`claims_ingested`, `claims_skipped_dedup`,
+`relationships_created`, `authors[]`, `ingested_by`, ...). The result's `doi`
+field is the document_key to query and label with.
+
+- `claims_embedding_queued` counts the created claims whose embedding was
+  QUEUED (0 when this server has no embedding provider), not vectors stored:
+  embeddings are stored after the response, best-effort. `claims_embedded` is
+  a deprecated alias of it.
+- A failed walk (verbatim-guard mismatch, malformed axis, a rejected row) is
+  returned as an error with no paper row, claims or edges written, and
+  retrying is safe.
+- If the connection drops or times out before the answer arrives, the walk
+  may still commit: check `query_paper(document_key)`'s `claim_count` before
+  treating it as failed. A retry is safe either way.
+
+**Fire-and-forget (`wait: false`, opt-in).** After the same write-authority
+check the call returns `{status: 'queued', paper_id, document_key, title}`
+and a background task writes everything, the paper row included. `paper_id`
+is the id that row has or will have; `title` is the title the row holds,
+which an earlier ingest may have set. The task is all-or-nothing too, but a
+failure reaches only the server log (nothing is written, and retrying is
+safe). To confirm a queued ingest landed, compare
+`query_paper(document_key)`'s `claim_count` before and after: a new document
+is not found until the task commits, and `check_already_ingested` is already
+true after `ingest_document_spine` or any earlier ingest of the same
+document. The queued acknowledgement carries no `authors[]`.
+
+**Idempotence and convergence.** Structural nodes (thesis, section,
+paragraph) are keyed on (document title, structural path, text) and atoms on
+content hash. Re-ingesting a full paper after its abstract was ingested is
+safe: existing nodes are reused and only new content is written. Structural
+nodes are NOT shared between documents. Atoms still converge across
+documents by design: an atom another author already stored is reused, never
+rewritten, and never gets your caller `labels` (only this document's `doi:`
+label). If its owner group is one you cannot write, it gets none of this
+document's labels.
+
+**Labels.** An optional top-level `labels` array on the extraction (e.g. a
+stage tag) is applied to every claim the call writes, in addition to the
+`doi:` label. A label containing an unexpanded shell variable (`$`) is
+refused synchronously, before anything is written.
+
+**Authored records and the two-phase flow.** For AUTHORED records (an ELN
+entry, a run summary, or other content with no external source to quote)
+omit the top-level `source_text`: the verbatim guard is then skipped, and
+this is a supported single-call path. `structure_source` and
+`ingest_document_spine` are NOT required; they exist only to re-verify
+EXTRACTED text byte for byte. For extracted papers, the two-phase flow
+(`ingest_document_spine` first) saves LLM atomization cost.
+
+**Axes.** By default every atom's mass function is placed on the binary
+`{TRUE, FALSE}` frame. To place atoms on a genuinely multi-valued field axis
+instead (an ordinal scale like `{ineffective, mild, moderate, strong}`, or a
+categorical partition like `{vata, pitta, kapha}`), declare
+`axis: {frame, hypotheses, label}` on a paragraph, or on a section to be
+inherited by its paragraphs, with optional per-atom `axis_labels` positionally
+overriding `label`. A binary opposition (safe/harmful) does NOT need an axis:
+model it as a proposition on `{TRUE, FALSE}` where harm is mass on FALSE.
+Frames dedupe by name, so one frame name must always mean one ordered
+hypothesis list. A malformed or inconsistent axis fails the ingest rather
+than silently falling back to binary (returned as an error; with
+`wait: false` only the server log shows it).
+
+**Authors.** See [Document authors](#document-authors).
+
+**Atomicity warning.** The response (the walk's result, or the `wait: false`
+acknowledgement) carries `atomicity {atoms_screened, compound_atoms,
+examples, note}` when some atoms appear to assert several independent things
+(see `screen_claim_atomicity`). It is a warning only; nothing is refused.
+
+## ingest_document_spine
+
+Phase 1 of the two-phase ingest flow. It ingests a `DocumentExtraction` with
+EMPTY atoms (for example the output of `structure_source`): it writes the
+thesis, sections and paragraphs and ignores atom fields.
+
+- `new_paragraph_paths` lists the paths (e.g. `sections[0].paragraphs[1]`)
+  of the paragraphs that are NEW to this ingest. Atomize only those (the LLM
+  cost of already-ingested paragraphs is saved), then call
+  `ingest_document_inline` with atoms for those paths.
+- `paragraphs_embedding_queued` counts the nodes whose embedding was QUEUED
+  (0 when this server has no embedding provider), not vectors stored:
+  embeddings are stored after the response, best-effort.
+  `paragraphs_embedded` is a deprecated alias of it.
+- Idempotent PER DOCUMENT: structural nodes are keyed on (document title,
+  structural path, text), so re-running the spine on a paper whose abstract
+  was already ingested returns the abstract's paragraphs in
+  `paragraphs_deduped` and the new body paragraphs in `new_paragraph_paths`.
+  A DIFFERENT paper that shares a section heading or a boilerplate paragraph
+  does NOT dedup against it: each document owns its own spine.
+- Synchronous and all-or-nothing. The nodes are authored and owned exactly as
+  in [ingest_document_inline](#ingest_document_inline). On any error,
+  including the write-authority refusal, no claims or edges are written and
+  retrying is safe.
+- It writes the paper's `processed_by` edge, so `check_already_ingested`
+  reports true from here on, before any atoms exist.
+- An optional top-level `labels` array is applied to every node the call
+  writes, beside the document's own `doi:` label. A node another author
+  already wrote is reused, never rewritten, and never gets your caller
+  `labels` (only the `doi:` label): `converged_claims_caller_labels_withheld`
+  counts those. `converged_claims_unlabelled` counts reused nodes that got
+  none of this document's labels because their owner group is one you cannot
+  write.
+- Every claim the walk writes or converges on gets a
+  `paper -ingested_claim-> claim` record, as in `ingest_document_inline`.
+- Authors: see [Document authors](#document-authors). Give the same
+  `agent_id` on the spine call and on the `ingest_document_inline` call: a
+  spine call without it attaches the name-derived author, which this server
+  cannot replace afterwards.
+
+## ingest_document
+
+Ingests a `DocumentExtraction` JSON file. The path must be inside the
+server's working directory. It is the same writer, with the same contract, as
+[ingest_document_inline](#ingest_document_inline); everything in that section
+applies, with these differences:
+
+- A synchronous error means nothing was written, the paper row included. The
+  errors are a write-authority refusal, the verbatim guard, a malformed axis,
+  or a rejected row.
+- With `wait: false` a write-authority refusal is still a synchronous error
+  with nothing written. Otherwise the call returns
+  `{status: 'queued', paper_id, document_key}` and the walk runs in the
+  background, where any failure reaches only the server log. Confirm it
+  landed by `query_paper(document_key)`'s `claim_count` rising, not by the
+  paper existing.
+- Re-runs converge on existing nodes, so retrying is safe.
+- Authors: see [Document authors](#document-authors).
+
+## Document authors
+
+`ingest_document`, `ingest_document_inline` and `ingest_document_spine`
+resolve `source.authors[]` the same way.
+
+**Naming an agent.** `source.authors[].agent_id` (optional, a UUID, e.g.
+from `find_agent`) makes that author exactly that existing agent. Its
+`authored -> paper` edge always comes from it. Its `asserts` edges onto the
+document's claims are written only when that agent is you (your write
+identity) or an agent you are the human operator of. Naming anyone else
+records the authorship as YOUR word (attribution `pending_countersign`; the
+edge carries `ingested_by` = you): they get the authored edge and NO asserts
+edge, and their agent card and `query_paper` show that authorship as
+PENDING, never as theirs. The named agent, or its live operator, confirms or
+declines it with `countersign_authorship`.
+
+**Refused before any write:** an unknown id, a system identity, a role node,
+an id on a placeholder name, the same id twice, an id that is another entry's
+name-derived node, and a replacement (below) this server cannot make.
+
+**Without `agent_id`** an author is the name-derived author node (reused, or
+created), never another agent that shares the name. But when THIS ingester
+attached an `agent_id` for the same spelling on an earlier run, that agent
+stays the author (`kept_attached`). Another ingester's attachment, pending or
+not, is not kept; it is only listed in `also_at_position`. A name-derived
+author an operator removed from the paper is never credited again
+(`retracted_name_key`, no asserts).
+
+**Each ingester's naming is its own authored row.** Re-attaching an agent YOU
+already named pending keeps your row pending (`pending_ingested_by` = you)
+and writes no asserts, and another ingester's row never changes yours.
+Naming someone you do not speak for is pending even when they authored the
+document themselves; naming yourself or an agent you operate asserts even
+when someone else named them pending. Attribution `confirmed` means your own
+earlier non-pending attachment, re-named now that you no longer speak for
+the agent: it stays as written and adds no asserts.
+
+**Replacing a name-derived author.** Re-ingesting with `agent_id` and the
+entry's SAME spelling REPLACES the entry's name-derived author on this
+document; it never adds the agent beside it. That author's authored edge and
+its asserts edges onto this document's claims are retracted (a claim another
+of its papers asserts keeps its edge), and the entry reports it in
+`replaced`. Those edges are administrative (an agent's edges belong to no
+writer), so this server REFUSES that replacement before writing anything
+and says so. The operator `ingest-document` CLI, which runs on the
+maintenance connection, performs it. So in the two-phase flow give the same
+`agent_id` on BOTH the `ingest_document_spine` call and the
+`ingest_document_inline` call: a spine call without it attaches the
+name-derived author, which this server cannot replace afterwards (a later
+call without `agent_id` keeps an author attached by `agent_id`). Any other
+author already at the same position (a differently spelled entry's
+name-derived author included: the agent is then ADDED beside it) is left
+alone and listed in `also_at_position`.
+
+**The result's `authors[]`** reports each author:
+
+- `agent_id`, `name`, `position`;
+- `status`: `explicit` | `matched` | `created` | `ambiguous`;
+- `action`: `attached_given` | `kept_attached` | `retracted_name_key` |
+  `reused_name_key` | `created_name_key`;
+- `attribution`: `name_derived` | `caller` | `operated_by_caller` |
+  `confirmed` | `pending_countersign`;
+- `asserts_claims`;
+- `pending_ingested_by` (pending only), `display_name` (explicit only);
+- `replaced {agent_id, authored_edges_retracted, asserts_edges_retracted}`;
+- `also_at_position` (agent ids);
+- `candidates [{agent_id, display_name, tier, created_at}]` and
+  `candidates_truncated` (ambiguous only: other agents with the same folded
+  name). To make one of them the author, re-ingest with its `agent_id` and
+  the same spelling through the operator `ingest-document` CLI; this server
+  refuses that replacement.
+
+The result's `ingested_by` is this call's ingesting agent, shown apart from
+the authors.
+
+## ingest_workflow
+
+Ingests a hierarchical `WorkflowExtraction`: it persists thesis -> phases ->
+steps -> operation atoms as claim nodes, writes `executes` edges from the
+workflow root to every planned claim (recording plan order), and resolves
+author identities.
+
+**Atomicity and idempotence.** All-or-nothing: on any error nothing is
+written, and a refusal writes nothing. Re-ingesting the same
+`canonical_name` + `generation` is a no-op: it writes nothing at all, not
+even the goal embedding.
+
+**Scoping.** Thesis, phase and step claims are scoped to this
+`canonical_name`, so texts another workflow already uses do not conflict.
+Operation atoms are shared across workflows and documents by text. Within one
+workflow, do not reuse the thesis text as a phase summary (the phase text is
+the summary, or the title when the summary is empty): the two would resolve
+to the same claim.
+
+**Submitter and authority.** The workflow records its submitter, the calling
+agent (your own OAuth agent over HTTP, where a caller with no authenticated
+principal cannot write; this server's own agent on stdio). Over HTTP only
+that submitter, its operator, an agent acting for it through a live operator
+link, a live writer of the workflow's owner group, or a `claims:admin` token
+whose client record still grants it `claims:admin` may later add or delete
+its steps or add a generation. The last is the audited admin path: the write
+is recorded as a `workflows.admin_write` security event naming the admin, and
+`claims:admin` in the token alone is refused.
+
+- A re-ingest never changes the recorded submitter. A re-ingest of a
+  workflow you cannot read (a group plan outside your groups) returns no
+  `workflow_id`; a new generation of a lineage you cannot read is refused
+  without naming it.
+- Every write admitted over HTTP through the submitter, operator or
+  owner-group writer arm is recorded as a `workflows.caller_write` security
+  event naming the arm, the acting agent, the human it acted for, the
+  submitter, the tool, the workflow and the token. The rows themselves are
+  authored by the acting agent.
+- A lineage with no recorded submitter (created before batch H-b) admits over
+  HTTP only a live writer of its owner group or the audited `claims:admin`
+  path to add a generation to it or link a variant to it as parent, and the
+  new row records no submitter either.
+
+**Generations.** A NEW generation of a `canonical_name` that already has rows
+is a generation of that lineage whether or not `parent_canonical_name` is
+set: over HTTP it needs the same authority over the lineage's latest
+generation and inherits its submitter, and every new generation is checked
+against exactly the row it links as parent.
+
+- A new generation links to its parent: the `parent_canonical_name` row at
+  `generation - 1` when it exists, otherwise (no parent named, or this same
+  lineage named at a missing generation) the highest existing generation of
+  this `canonical_name` below it.
+- Generation 0 starts a lineage and links no parent, so a generation-0
+  extraction that names a `parent_canonical_name` is refused (invalid params,
+  nothing written). A re-ingest of an existing generation-0 row still writes
+  nothing and is answered as already ingested.
+- A generation above 0 with no steps is refused (invalid params, nothing
+  written), and so is an extraction with no thesis and no phases at any
+  generation. Steps under an unrecognised key are ignored and count as no
+  steps.
+- Generation 0 with a thesis and no steps is accepted (the `store_workflow`
+  scaffold).
+
+**Authorship.** Every claim the call creates gets one AUTHORED edge
+(agent -> claim) from the acting agent, written in the same transaction; the
+claims themselves are authored by the acting agent too. A claim the call only
+reuses (a step already present, an operation atom shared with another
+workflow, a re-ingest) keeps its creator's edge and gets none.
+
+**Tenancy (visibility).** The workflow row, every claim the call creates and
+their `executes` edges take one tenancy.
+
+- By default a NEW workflow is PRIVATE to its owner group: your one team
+  group if you hold a live writer or admin membership of exactly one, else
+  your own default group (your personal group, or your operator's for an
+  operated agent).
+- A new generation keeps its lineage's visibility: a public lineage stays
+  public (in its group when you write it, else in your own group); a group
+  lineage stays in its group, which you must write.
+- To choose, pass `tenancy={"visibility":"group","owner_group_id":G}`
+  (readable only by live members of G) or
+  `tenancy={"visibility":"public","owner_group_id":G}` (readable by everyone,
+  owned by G: the ONLY way to publish a new workflow). Either way the calling
+  agent ITSELF must hold a live writer or admin membership of G (its
+  operator's membership does not count), otherwise the call is refused and
+  nothing is written. Declaring public on a new generation of a group-private
+  lineage is refused.
+- Claims the plan reuses keep their own tenancy and are listed in the
+  response's `reused_items` (`{claim_id, visibility, owner_group_id}`), on a
+  re-ingest too; `reused_items` is present only when `tenancy` is given. A
+  plan that reuses an existing claim private to a group you do not yourself
+  write is refused and writes nothing; on a re-ingest (nothing is written)
+  such a claim is listed with a null tenancy.
+
+**Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
+text is sent to the embedding provider.
+
+**Authors.** Workflow authors are resolved by name only.
+`source.authors[].agent_id`, which the shared author schema lists for
+document ingest, is refused here (invalid params, nothing written).
+
+## add_step
+
+Appends or middle-inserts a step into an existing hierarchical workflow.
+
+**Position and plan order.** `position=None` appends; `position=Some(i)`
+inserts at the 0-indexed slot i of the `step_follows` chain, and the returned
+`step_index` is that chain slot. Plan order for `find_workflow`,
+`find_workflow_hierarchical` and the `step_index` of
+`report_workflow_outcome` / `report_hierarchical_outcome` is the
+`step_follows` chain, not `plan_index`.
+
+- `plan_index` in the response is only the stored ordinal of the step's
+  `executes` edge. `get_workflow_plan` reports the stored `plan_index` order;
+  its `chain_order` field lists the `step_follows` chain.
+- An append to a workflow whose every `executes` edge the workflow-ingest
+  stamp can read is public gets one past the largest `plan_index` it can
+  read, and nothing moves.
+- Every other add (an insert; an append to a workflow with a non-public
+  `executes` edge, or with no integer `plan_index`) is left unindexed:
+  `plan_index` is null and no index changes. Plan order follows the
+  `step_follows` chain, so an inserted step is at slot i there.
+  `get_workflow_plan` reports the stored order and counts the step in
+  `unindexed_edges`.
+- The exception: when the plan's `step_follows` pairs fork or cycle (two
+  generations of one `canonical_name` sharing reordered steps) there is no
+  single chain, and readers fall back to stored `plan_index` order, where an
+  unindexed step is listed last.
+
+**Idempotence and atomicity.** Idempotent on `(canonical_name, step_text)`
+via a deterministic claim id. All-or-nothing.
+
+**Tenancy.** A step added to a group-private workflow takes the workflow
+row's group, and so do its `executes` and chain edges. A step added to a
+public workflow is public, owned by the workflow's group when you write it,
+else by your own group. The step row is scoped to this workflow, so a step
+text another workflow already uses does not conflict.
+
+**Authority (batch H-b).** A workflow created since batch H-b records its
+submitter (the calling agent: your own OAuth agent over HTTP, where a caller
+with no authenticated principal cannot write; this server's own agent on
+stdio).
+
+- Over HTTP only that submitter, its operator, an agent acting for it
+  through a live operator link, a live writer of the workflow's owner group,
+  or a `claims:admin` token whose client record still grants it
+  `claims:admin` may change it. The last is the audited admin path: the write
+  is recorded as a `workflows.admin_write` security event naming the admin,
+  and `claims:admin` in the token alone is refused. Anyone else is refused
+  with nothing written, and the refusal names the workflow and its
+  submitter, except that a workflow you cannot read is answered exactly as
+  an unknown `canonical_name`.
+- Over stdio (no token) this server's own agent is checked against the
+  target workflow. It must read the workflow on its own stamp (a workflow it
+  cannot read is refused without being named) and, for a group workflow,
+  write that group. Then the recorded submitter, the submitter's operator,
+  an agent acting for the submitter or for the submitter's operator through
+  a live operator link, or a live writer of the workflow's owner group is
+  admitted; there is no admin path without a token. A workflow with no
+  recorded submitter is admitted on stdio only to a live writer of its owner
+  group (reading it is not enough). Each admitted stdio write is recorded as
+  a `workflows.caller_write` security event with transport `stdio` and no
+  token.
+- Every write admitted over HTTP through the submitter, operator or
+  owner-group writer arm is recorded as a `workflows.caller_write` security
+  event naming the arm, the acting agent, the human it acted for, the
+  submitter, the tool, the workflow and the token. The rows themselves are
+  authored by the acting agent.
+- A workflow with no recorded submitter (created before batch H-b) admits
+  over HTTP only a live writer of its owner group or the audited
+  `claims:admin` path to change it; anyone else is refused with nothing
+  written.
+
+**Authorship.** Every claim the call creates gets one AUTHORED edge
+(agent -> claim) from the acting agent, written in the same transaction; the
+claims themselves are authored by the acting agent too. A claim the call only
+reuses (a step already present, an operation atom shared with another
+workflow, a re-ingest) keeps its creator's edge and gets none.
+
 ## resolve_backlog_item
 
 Retires a backlog claim in one call.

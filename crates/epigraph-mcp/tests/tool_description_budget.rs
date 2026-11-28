@@ -29,7 +29,11 @@ use std::collections::HashMap;
 /// characters), rounded up to the next 1,000. The backlog item proposed
 /// 160,000, which today's descriptions already exceed; reaching it is
 /// description trimming, the later splits of 52ede4f1.
-const TOTAL_CEILING: usize = 168_000;
+///
+/// Lowered to 146,000 (measured 145,910) when split 2/4 (backlog f15f136f)
+/// trimmed the five ingest/workflow descriptions to at most 2,000 characters
+/// each and moved their mechanics to docs/architecture/mcp-tool-reference.md.
+const TOTAL_CEILING: usize = 146_000;
 
 /// The cap on any one tool's description that is not in
 /// [`OVERSIZE_ALLOWLIST`], in characters.
@@ -45,7 +49,7 @@ const PER_TOOL_CAP: usize = 1_500;
 /// deprecate_workflow fork, the self-reported promotion flag); every one is
 /// trimming work under backlog 52ede4f1, not a precedent.
 const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
-    ("add_step", 4_300),
+    ("add_step", 2_000),
     ("apply_label_dedup", 2_000),
     ("batch_submit_claims", 1_800),
     ("check_already_ingested", 1_800),
@@ -59,10 +63,10 @@ const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
     ("get_claim", 3_300),
     ("get_workflow_plan", 2_500),
     ("improve_workflow_hierarchy", 3_400),
-    ("ingest_document", 6_000),
-    ("ingest_document_inline", 9_200),
-    ("ingest_document_spine", 6_300),
-    ("ingest_workflow", 5_600),
+    ("ingest_document", 2_000),
+    ("ingest_document_inline", 2_000),
+    ("ingest_document_spine", 2_000),
+    ("ingest_workflow", 2_000),
     ("link_epistemic", 5_900),
     ("link_hierarchical", 2_600),
     ("list_workflows", 1_800),

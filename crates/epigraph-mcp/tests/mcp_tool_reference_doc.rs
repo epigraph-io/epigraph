@@ -15,7 +15,14 @@ use std::path::PathBuf;
 const DOC: &str = "docs/architecture/mcp-tool-reference.md";
 
 /// Every tool whose description was trimmed into the reference doc.
-const POINTED: &[&str] = &["resolve_backlog_item"];
+const POINTED: &[&str] = &[
+    "ingest_document_inline",
+    "ingest_document_spine",
+    "ingest_document",
+    "ingest_workflow",
+    "add_step",
+    "resolve_backlog_item",
+];
 
 fn doc() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
