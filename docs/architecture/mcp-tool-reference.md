@@ -479,3 +479,9 @@ resolved  ->  scan-pending  ->  observed:yes | observed:partial | observed:no
   items awaiting a check are `labels = ["resolved", "scan-pending"]`.
 - Only the backlog item is labelled `scan-pending`, never the resolution
   claim, so that query never returns resolutions.
+- Only this tool adds `scan-pending`. An item retired by adding `resolved`
+  some other way (`update_labels`, the HTTP labels route) is not queued for
+  a check, and nothing here removes `scan-pending` when `resolved` is
+  removed or reconciles it with an existing `observed:*` label (resolving an
+  already-observed item again adds `scan-pending` beside that label). The
+  check that consumes this label owns those cases.

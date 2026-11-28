@@ -2904,8 +2904,10 @@ pub async fn resolve_backlog_item(
     //    row. Same transaction, so the whole retirement is still one fact.
     //
     //    `scan-pending` rides with `resolved` on both arms (backlog fdee7d79):
-    //    the item enters the observation lifecycle in the same write that
-    //    retires it, so no resolved item is ever left without it.
+    //    an item retired through THIS tool enters the observation lifecycle
+    //    in the same write that retires it. A `resolved` label added any other
+    //    way (`update_labels`, the HTTP labels route) gets no `scan-pending`,
+    //    so `resolved` alone does not prove an item was queued for a check.
     let retire_labels = [RETIREMENT_LABEL.to_string(), SCAN_PENDING_LABEL.to_string()];
     let owner_group =
         crate::tools::admin_write::owner_group_of(&mut tx, viewer, original_id).await?;
