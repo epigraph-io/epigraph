@@ -34,7 +34,9 @@ use std::collections::HashMap;
 /// trimmed the five ingest/workflow descriptions to at most 2,000 characters
 /// each and moved their mechanics to docs/architecture/mcp-tool-reference.md.
 /// find_cross_source_matches then grew by 71 characters to say how new
-/// claims get matched (backlog 4194b4a7), measured total 145,981.
+/// claims get matched (backlog 4194b4a7). The five were then trimmed under
+/// 1,900 each so that the open PRs growing other descriptions still fit:
+/// measured total 145,539.
 const TOTAL_CEILING: usize = 146_000;
 
 /// The cap on any one tool's description that is not in
@@ -51,7 +53,7 @@ const PER_TOOL_CAP: usize = 1_500;
 /// deprecate_workflow fork, the self-reported promotion flag); every one is
 /// trimming work under backlog 52ede4f1, not a precedent.
 const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
-    ("add_step", 2_000),
+    ("add_step", 1_900),
     ("apply_label_dedup", 2_000),
     ("batch_submit_claims", 1_800),
     ("check_already_ingested", 1_800),
@@ -65,10 +67,10 @@ const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
     ("get_claim", 3_300),
     ("get_workflow_plan", 2_500),
     ("improve_workflow_hierarchy", 3_400),
-    ("ingest_document", 2_000),
-    ("ingest_document_inline", 2_000),
-    ("ingest_document_spine", 2_000),
-    ("ingest_workflow", 2_000),
+    ("ingest_document", 1_900),
+    ("ingest_document_inline", 1_900),
+    ("ingest_document_spine", 1_900),
+    ("ingest_workflow", 1_900),
     ("link_epistemic", 5_900),
     ("link_hierarchical", 2_600),
     ("list_workflows", 1_800),
