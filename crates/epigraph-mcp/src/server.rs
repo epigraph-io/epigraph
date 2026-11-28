@@ -2946,7 +2946,7 @@ impl EpiGraphMcpFull {
     // ── Cross-source matching (3 tools) ──
 
     #[tool(
-        description = "Look up existing cross-source matches for a claim. Returns match_candidates rows (any status), any CORROBORATES edges already written, and sweep coverage for the claim: `never_swept: true` means the matcher has not scanned it yet (an empty candidate list says nothing), `last_swept_at` is when it last did. Both coverage fields are omitted entirely for a claim you cannot read. Read-only — to *run* the matcher across new claims, use the `cross_source_sweep` CLI."
+        description = "Look up existing cross-source matches for a claim: match_candidates rows (any status), CORROBORATES edges already written, and sweep coverage (omitted for a claim you cannot read). `never_swept: true` means the matcher has not scanned this claim yet, so an empty list says nothing; `last_swept_at` is its last scan. Read-only; no MCP tool runs the matcher on demand: the nightly `cross_source_sweep --apply` run seeds claims never scanned or last scanned over 7 days ago, newest first, up to its --limit. No fixed latency is promised."
     )]
     async fn find_cross_source_matches(
         &self,

@@ -33,6 +33,8 @@ use std::collections::HashMap;
 /// Lowered to 146,000 (measured 145,910) when split 2/4 (backlog f15f136f)
 /// trimmed the five ingest/workflow descriptions to at most 2,000 characters
 /// each and moved their mechanics to docs/architecture/mcp-tool-reference.md.
+/// find_cross_source_matches then grew by 71 characters to say how new
+/// claims get matched (backlog 4194b4a7), measured total 145,981.
 const TOTAL_CEILING: usize = 146_000;
 
 /// The cap on any one tool's description that is not in
