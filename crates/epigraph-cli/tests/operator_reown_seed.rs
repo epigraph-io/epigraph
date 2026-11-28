@@ -774,3 +774,25 @@ async fn workflows_reverse_restores_every_row_exactly(pool: PgPool) {
     assert_eq!(rev.code, 0, "{}", rev.show());
     assert_eq!(snapshot(&pool).await, before, "{}", rev.show());
 }
+
+/// Each verb's help opens with its own summary (the new verb must not take
+/// `reown-reverse`'s).
+#[test]
+fn help_names_each_verb_by_its_own_summary() {
+    let help = |verb: &str| {
+        let out = Command::new(BIN)
+            .args([verb, "--help"])
+            .env_remove(DSN_ENV)
+            .output()
+            .expect("spawn epigraph-operator");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let seed = help("reown-seed");
+    assert!(seed.starts_with("Re-home the rows"), "{seed}");
+    assert!(!seed.contains("Restore every row"), "{seed}");
+    let reverse = help("reown-reverse");
+    assert!(
+        reverse.starts_with("Restore every row a manifest's run moved"),
+        "{reverse}"
+    );
+}

@@ -1475,7 +1475,6 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// Restore every row a manifest's run moved to the owner it recorded.
     /// Re-home the rows migration 074's seed arm stamped onto the memberless
     /// seed group before migration 216: `claims` (each to its author's own
     /// personal group), then `workflows` (to a group the operator names).
@@ -1485,6 +1484,7 @@ enum Command {
         #[command(subcommand)]
         act: ReownSeedAct,
     },
+    /// Restore every row a manifest's run moved to the owner it recorded.
     ReownReverse {
         /// A manifest to reverse. Repeatable: several are applied newest-first
         /// by their header `created_at`, whatever order they are given in.
