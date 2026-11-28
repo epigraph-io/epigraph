@@ -120,6 +120,11 @@
 //!   as done; one that is PART in the TO state and part in the FROM state is
 //!   HELD: its manifest would record only the FROM part, and the reversal,
 //!   which refuses a lineage row it did not see, could then never restore it.
+//!   The seed group's act (`reown-seed workflows`) is the exception: it
+//!   REUNITES such a lineage ([`Act::reunites`]), moving only the seed
+//!   generations and recording the target's own (public, or private to the
+//!   target) as seen, so the reversal accepts them and restores exactly what
+//!   moved.
 //!
 //!   `--catch-up` (with `--visibility group`) is the remedy for a generation
 //!   that joined a lineage AFTER its act: it takes only a lineage that has a
@@ -474,6 +479,19 @@ impl Act {
         self.source == self.target
     }
 
+    /// A seed-group act (`reown-seed workflows`; only [`resolve_groups`]'
+    /// seed path yields the seed group as a source). It REUNITES: a lineage
+    /// whose other generations the target already owns, public or private to
+    /// it, moves only its FROM (seed) generations, and the target's own are
+    /// recorded as seen and never written. The seed group can own no lineage
+    /// of its own to keep whole (nobody acts for it), and the move changes no
+    /// row's visibility: each seed generation stays public, so no reader
+    /// gains or loses a row, whatever the target's other generations are.
+    #[must_use]
+    pub fn reunites(&self) -> bool {
+        self.source == SEED
+    }
+
     fn name(&self) -> &'static str {
         if self.from_private {
             return "PRIVATE-MOVE";
@@ -521,7 +539,9 @@ pub struct Options {
     /// `--from-visibility group` nor `--catch-up`); the target is one
     /// [`super::regroup::check_private_target`] accepts (an active team or
     /// community group the operator administers, or the operator's OWN
-    /// personal group); and the run refuses while any plan claim it would
+    /// personal group); a lineage whose other generations the target owns
+    /// moves only its seed generations ([`Act::reunites`]); and the run
+    /// refuses while any plan claim it would
     /// move is still seed-owned, because the seed claims go to their AUTHORS'
     /// groups (`reown-seed claims`), never to the workflows' target. The
     /// names come from the database, not a file (`names_file` is unused).
@@ -1655,10 +1675,15 @@ pub async fn plan(
         };
         let (mut from_g, mut to_g, mut priv_g) = (Vec::new(), Vec::new(), Vec::new());
         let mut other = None;
+        // A seed act's reunion: the target's own private generation is the
+        // target's, seen beside its public ones ([`Act::reunites`]).
+        let targets_own = |t: &Tenancy| {
+            act.reunites() && t.owner == target && t.co_owner.is_none() && t.visibility == GROUP
+        };
         for w in gens {
             if w.tenancy == from {
                 from_g.push(w);
-            } else if w.tenancy == to {
+            } else if w.tenancy == to || targets_own(&w.tenancy) {
                 to_g.push(w);
             } else if w.tenancy == source_private {
                 priv_g.push(w);
@@ -1703,7 +1728,10 @@ pub async fn plan(
                 out.held.push((name.clone(), not_public(w, stray)));
                 continue;
             }
-            if !to_g.is_empty() {
+            // A seed act reunites the lineage: only its FROM generations
+            // change, and the target's are recorded as seen, so the reversal
+            // accepts them and restores exactly what moved.
+            if !to_g.is_empty() && !act.reunites() {
                 out.held.push((
                     name.clone(),
                     LineageHold::PartlyMoved {
@@ -3650,6 +3678,32 @@ fn print_plan(out: &mut dyn std::io::Write, p: &Plan, act: &Act) -> anyhow::Resu
                 "WORKFLOW\t{}\t{}\tgeneration {}",
                 w.id, w.canonical_name, w.generation
             )?;
+        }
+        if act.reunites() {
+            for n in &c.lineages {
+                let theirs: Vec<String> = c
+                    .seen_workflows
+                    .iter()
+                    .filter(|w| &w.canonical_name == n)
+                    .map(|w| format!("{}:{}", w.generation, w.tenancy.visibility))
+                    .collect();
+                if theirs.is_empty() {
+                    continue;
+                }
+                let seed: Vec<i32> = c
+                    .workflows
+                    .iter()
+                    .filter(|w| &w.canonical_name == n)
+                    .map(|w| w.generation)
+                    .collect();
+                writeln!(
+                    out,
+                    "REUNITE-LINEAGE\t{n}\ttarget generation(s) {}\tthe target owns them \
+                     already; they stay exactly as they are (seen, never written); the seed \
+                     generation(s) {seed:?} join them, public as they are",
+                    theirs.join(",")
+                )?;
+            }
         }
         for (id, why) in &c.left {
             writeln!(out, "LEFT-CLAIM\t{id}\t{why}")?;

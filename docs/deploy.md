@@ -3398,11 +3398,19 @@ epigraph-operator reown-reverse --manifest seed-claims-1.jsonl [--apply]
 - **workflows**: this is `reown-workflows --visibility keep` with the seed
   group as the source. The target is required and is never guessed. It must be
   an active `team` or `community` group the operator administers, or the
-  operator's own personal group. A lineage with a generation that another
-  group owns is HELD whole (`HELD-LINEAGE`). The act refuses while a plan
-  claim it would move is still seed-owned (`SEED-PLAN-CLAIM`), so run `claims`
-  first. A recorded run (`behavioral_executions`) follows its generation
-  (migration 240).
+  operator's own personal group. Only the seed generations move. When the
+  target already owns the lineage's other generations, public or private to
+  it, the seed generations join them (`REUNITE-LINEAGE` names the target's
+  generations and their visibility). The target's own generations are
+  recorded in the manifest as seen and are never written, so the reversal
+  restores exactly what moved. No row changes visibility, so a seed
+  generation stays public beside a private one of the target's, as it was
+  before. A lineage with a generation that a THIRD group owns is HELD whole
+  (`HELD-LINEAGE`). The act refuses while a plan claim it would move is still
+  seed-owned (`SEED-PLAN-CLAIM`), so run `claims` first. A seed plan claim
+  that the claims act HELD blocks the workflows act until it is resolved (by
+  a ruling on that claim); there is no override. A recorded run
+  (`behavioral_executions`) follows its generation (migration 240).
 - **What stays**: each act ends with `RESIDUE <table> <n>` lines. For claims
   it counts `claims`. For workflows it counts `workflows` and
   `behavioral_executions`: the runs of a held lineage keep the seed owner.

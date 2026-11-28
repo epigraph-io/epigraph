@@ -24,8 +24,14 @@
 //!   seed-owned generation moves, as `reown-workflows --visibility keep` would
 //!   move it, into a group the operator NAMES (an active team or community
 //!   group the operator administers, or the operator's OWN personal group;
-//!   never world, seed or another person's group). It refuses while any plan
-//!   claim it would move is still seed-owned: run `claims` first.
+//!   never world, seed or another person's group). Only the seed generations
+//!   move: when the target already owns the lineage's other generations
+//!   (public or private to it), the seed ones join them and the target's are
+//!   recorded as seen, never written (`reown_workflows::Act::reunites`). A
+//!   lineage with a third group's generation is held whole. It refuses while
+//!   any plan claim it would move is still seed-owned: run `claims` first
+//!   (a seed plan claim `claims` HELD blocks it until that claim is ruled
+//!   on).
 //!
 //! # Machinery reused, not re-implemented
 //!
