@@ -2639,7 +2639,8 @@ pub(crate) async fn delegate_arm_allows(
 /// (full lifecycle: idempotent create + Evidence + ReasoningTrace +
 /// DERIVED_FROM/HAS_TRACE/AUTHORED edges + DS auto-wire + embedding +
 /// label patch), then PATCHes the original claim's labels with
-/// `add=["resolved"]`. The original keeps `is_current=true` and
+/// `add=["resolved", "scan-pending"]` ([`SCAN_PENDING_LABEL`]). The original
+/// keeps `is_current=true` and
 /// `supersedes=None` — retirement is label-side, not lineage-side.
 ///
 /// # All-or-nothing, on ONE author-stamped transaction
@@ -2944,6 +2945,13 @@ pub async fn resolve_backlog_item(
     //    group, and only the original's label crosses the group boundary, through
     //    the definer that records the admin as principal and writes the audit
     //    row. Same transaction, so the whole retirement is still one fact.
+    //
+    //    `scan-pending` rides with `resolved` on both arms (backlog fdee7d79):
+    //    an item retired through THIS tool enters the observation lifecycle
+    //    in the same write that retires it. A `resolved` label added any other
+    //    way (`update_labels`, the HTTP labels route) gets no `scan-pending`,
+    //    so `resolved` alone does not prove an item was queued for a check.
+    let retire_labels = [RETIREMENT_LABEL.to_string(), SCAN_PENDING_LABEL.to_string()];
     let owner_group =
         crate::tools::admin_write::owner_group_of(&mut tx, viewer, original_id).await?;
     let after_labels =
@@ -2953,7 +2961,7 @@ pub async fn resolve_backlog_item(
                 auth,
                 original_id,
                 epigraph_db::AdminClaimAction::ResolveBacklogItem,
-                &["resolved".to_string()],
+                &retire_labels,
                 &[],
                 None,
                 None,
@@ -2961,23 +2969,18 @@ pub async fn resolve_backlog_item(
             .await?
             .labels
         } else {
-            ClaimRepository::update_labels_conn(
-                &mut tx,
-                original_id,
-                &["resolved".to_string()],
-                &[],
-            )
-            .await
-            .map_err(|e| {
-                crate::errors::internal_error_logged(
-                    format!(
+            ClaimRepository::update_labels_conn(&mut tx, original_id, &retire_labels, &[])
+                .await
+                .map_err(|e| {
+                    crate::errors::internal_error_logged(
+                        format!(
                         "resolve_backlog_item: could not label {original_id} resolved. Nothing \
                          was written: the resolution claim and its basis edges were rolled back \
                          with it."
                     ),
-                    e,
-                )
-            })?
+                        e,
+                    )
+                })?
         };
 
     tx.commit().await.map_err(internal_error)?;
@@ -3009,6 +3012,18 @@ pub use epigraph_auth::relationships::JUSTIFIES_RELATIONSHIP;
 /// because it does not retire anything either — `exclude_labels` would not
 /// match it, so the claim stays visible in every backlog query.
 pub(crate) const RETIREMENT_LABEL: &str = "resolved";
+
+/// The label `resolve_backlog_item` adds to the original beside
+/// [`RETIREMENT_LABEL`] (backlog fdee7d79): the resolution has not yet been
+/// checked against the system it claims to have fixed.
+///
+/// The lifecycle is `resolved -> scan-pending -> observed:yes|partial|no`. A
+/// later check, outside this server, replaces this label with one of the
+/// `observed:*` outcomes through `update_labels`; `observed:no` also files a
+/// new backlog item. `resolved` stays on the item in every state, so the
+/// open-backlog query is unchanged. Only the backlog item carries it, never
+/// the resolution claim.
+pub const SCAN_PENDING_LABEL: &str = "scan-pending";
 
 /// Apply `resolve_backlog_item`'s ownership gate to a free-form label mutation,
 /// but ONLY when it touches [`RETIREMENT_LABEL`] (issue #374). On EVERY
