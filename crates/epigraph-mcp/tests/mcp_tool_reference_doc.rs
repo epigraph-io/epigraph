@@ -100,3 +100,38 @@ fn every_pointer_into_the_doc_resolves() {
         POINTED.len()
     );
 }
+
+fn description(tool: &str) -> String {
+    tools()
+        .into_iter()
+        .find(|(n, _)| n == tool)
+        .unwrap_or_else(|| panic!("{tool} is registered"))
+        .1
+}
+
+/// Trimming must not drop the condition a rule holds under, or the short text
+/// states a rule the code does not apply.
+///
+/// * `ingest_workflow`: the fallback to the highest earlier generation of the
+///   same `canonical_name` does not apply when `parent_canonical_name` names a
+///   different lineage at a missing generation; that row is stored with no
+///   parent (`WorkflowRepository::resolve_ingest_parent`).
+/// * `add_step`: on stdio the server's agent must write the owner group only
+///   for a group workflow (`workflow_authority::stdio_workflow_authority`
+///   checks writability only when `visibility == "group"`).
+#[test]
+fn trimmed_descriptions_keep_the_conditions_of_their_rules() {
+    let ingest = description("ingest_workflow");
+    assert!(
+        ingest.contains(
+            "otherwise the highest existing generation of this canonical_name below it, \
+             unless parent_canonical_name names another lineage (then no parent)"
+        ),
+        "ingest_workflow must scope its parent fallback to the same lineage: {ingest}"
+    );
+    let add_step = description("add_step");
+    assert!(
+        add_step.contains("must read the workflow (and write a group workflow's group)"),
+        "add_step must scope its stdio group-write rule to group workflows: {add_step}"
+    );
+}
