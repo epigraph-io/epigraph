@@ -34,6 +34,12 @@
 //!   lineages that are already group-private to another group, private (see
 //!   [`reown_workflows`]). `reown-reverse` reverses its manifest exactly, or
 //!   refuses it whole when the plan changed or grew since.
+//! * `reown-seed claims` / `reown-seed workflows` — re-home what migration
+//!   074's seed arm stamped onto the memberless seed group before 216: every
+//!   seed-owned claim (and the rows that follow it) to its AUTHOR's own
+//!   personal group, and every lineage with a seed-owned generation to a group
+//!   the operator names, visibility kept, reporting what stays (see
+//!   [`reown_seed`]). `reown-reverse` reverses either manifest exactly.
 //!
 //! And the operator-binding commands (migration 122; see [`bind`]):
 //!
@@ -226,6 +232,7 @@ pub mod privatization;
 pub mod regroup;
 pub mod reown;
 pub mod reown_linked;
+pub mod reown_seed;
 pub mod reown_workflows;
 pub mod restrict;
 pub mod retire_link;

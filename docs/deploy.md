@@ -82,10 +82,10 @@ on a deployed `epigraph-migrate`. Audit: `SELECT r.rolname FROM pg_auth_members
 m JOIN pg_roles r ON r.oid = m.member WHERE m.roleid = 'epigraph_seed'::regrole`
 must return no rows.
 
-Six `epigraph-operator` verbs need a SUPERUSER DSN, because their probe
+Seven `epigraph-operator` verbs need a SUPERUSER DSN, because their probe
 switches the session to the application role: `reown-claims`,
-`reown-linked`, `reown-reverse`, `restrict-claims`, `regroup-claims` and
-`hide-evidence` (its `--apply`). For those runs only, point `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` at
+`reown-linked`, `reown-reverse`, `restrict-claims`, `regroup-claims`,
+`reown-seed` and `hide-evidence` (its `--apply`). For those runs only, point `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` at
 a superuser login (the migration login, if it is one). The standing maintenance login, the one in
 `MAINTENANCE_DATABASE_URL` and in every other operator run, stays a
 non-superuser.
@@ -685,7 +685,7 @@ not to the API.
 
 | Variable | Meaning |
 |---|---|
-| `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` | The only DSN it reads. A login outside `epigraph_maintenance` is refused. Six verbs need a superuser DSN instead and say so (`reown-claims`, `reown-linked`, `reown-reverse`, `restrict-claims`, `regroup-claims`, and `hide-evidence` for its `--apply`). |
+| `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` | The only DSN it reads. A login outside `epigraph_maintenance` is refused. Seven verbs need a superuser DSN instead and say so (`reown-claims`, `reown-linked`, `reown-reverse`, `restrict-claims`, `regroup-claims`, `reown-seed`, and `hide-evidence` for its `--apply`). |
 | `EPIGRAPH_WEBAUTHN_RP_ID`, `EPIGRAPH_WEBAUTHN_ORIGIN` | Required by `verify-confirmations`: the values the API's ceremonies ran under. |
 
 ### Other CLIs and scripts
@@ -3434,6 +3434,80 @@ personal group. `hide-evidence` hides and pins selected evidence on the
 operator's claims; it needs a SUPERUSER DSN for `--apply`, like
 `reown-claims`, and `--apply` also requires `--manifest-out <new file>`.
 Both are reversed by `reown-reverse`.
+
+### `epigraph-operator reown-seed` — re-home the seed group's rows (no migration)
+
+Before migration 216, migration 074's seed arm stamped every undeclared row a
+SUPERUSER session wrote onto `('public', seed)` (`00000000-…-dead`), because
+`pg_has_role` treats a superuser as a member of `epigraph_seed`. 216 closed
+the arm and left the rows where they were. They are public, so they stay
+readable, but the seed group has no members: nobody can act as their owner,
+group-scoped views leave them out, and a successor, a new step or a new BBA of
+a seed claim inherits the seed owner. `reown-claims`, `regroup-claims` and
+`reown-workflows` all refuse a seed owner. This verb has two acts, run in this
+order. Both keep visibility, so no reader gains or loses a row. Both select by
+`owner_group_id = seed`, not by a list. Module doc:
+`crates/epigraph-cli/src/operator/reown_seed.rs`.
+
+```bash
+# 1. claims: each to its AUTHOR's own personal group (dry run, then apply)
+epigraph-operator reown-seed claims --operator <person> --manifest-out seed-claims-1.jsonl
+epigraph-operator reown-seed claims --operator <person> --manifest-out seed-claims-1.jsonl \
+    --apply --confirm-count <ELIGIBLE-CLAIMS> --ruling "<decision>" --reason "<why>"
+# 2. workflows: every lineage with a seed-owned generation, into a group the operator names
+epigraph-operator reown-seed workflows --target-group <group> --operator <person> \
+    --manifest-out seed-wf-1.jsonl
+epigraph-operator reown-seed workflows ... --apply --confirm-count <ELIGIBLE-WORKFLOW-ROWS> \
+    --ruling "<decision>" --reason "<why>"
+# undo either act
+epigraph-operator reown-reverse --manifest seed-claims-1.jsonl [--apply]
+```
+
+- **Who**: `--operator` must be a registered human operator. The seed group has
+  no admin who could authorize the act. Both acts need a SUPERUSER DSN, like
+  `reown-claims` and `reown-workflows`: they make the same writes on the same
+  path, and no new definer is involved. The standing maintenance login stays
+  non-superuser.
+- **claims**: each seed-owned claim moves to its author's own personal group
+  (`did:epigraph:personal:<author>`, created by the author). It is the
+  `reown-claims` batch with the author's group as the target. Every row the
+  claim carries must be public. Derived rows follow the claim, a writer-owned
+  row keeps its writer's group, and edges are not rewritten. A claim whose
+  author has no personal group of its own is HELD (`HELD` line). It is never
+  given to the world, the operator or anyone else in the author's place.
+  `TARGET` lines give each author's group and claim count.
+- **workflows**: this is `reown-workflows --visibility keep` with the seed
+  group as the source. The target is required and is never guessed. It must be
+  an active `team` or `community` group the operator administers, or the
+  operator's own personal group. Only the seed generations move. When the
+  target already owns the lineage's other generations, public or private to
+  it, the seed generations join them (`REUNITE-LINEAGE` names the target's
+  generations and their visibility). The target's own generations are
+  recorded in the manifest as seen and are never written, so the reversal
+  restores exactly what moved. No row changes visibility, so a seed
+  generation stays public beside a private one of the target's, as it was
+  before. A lineage with a generation that a THIRD group owns is HELD whole
+  (`HELD-LINEAGE`). The act refuses while a plan claim it would move is still
+  seed-owned (`SEED-PLAN-CLAIM`), so run `claims` first. A seed plan claim
+  that the claims act HELD blocks the workflows act until it is resolved (by
+  a ruling on that claim); there is no override. A recorded run
+  (`behavioral_executions`) follows its generation (migration 240).
+- **What stays**: each act ends with `RESIDUE <table> <n>` lines. For claims
+  it counts `claims`. For workflows it counts `workflows` and
+  `behavioral_executions`: the runs of a held lineage keep the seed owner.
+  `BEHAVIORAL-EXECUTIONS-LEFT-BEHIND` counts seed-owned runs whose workflow is
+  not seed-owned. An `--apply` that leaves a seed-owned claim or workflow row
+  exits 3. Seed-owned edges and other root tables are not counted, because on
+  a large corpus that needs a sequential scan of each table. Count them with
+  a read-only `count(*)` per table `WHERE owner_group_id = <seed>` after both
+  acts. Neither act moves a seed-owned edge between claims, nor a
+  writer-owned derived row whose writer group is the seed group: the claims
+  act moves claims and the rows that follow them, and the workflows act moves
+  only the seed-owned public plan edges of the lineages it moves. Those rows
+  stay seed-owned and show up in that count.
+- **Audit**: the claims act writes `operator.seed_claims_reowned`. The
+  workflows act writes `operator.workflows_reowned` with `details.command =
+  "reown-seed workflows"`. There is one row per applied act.
 
 ### `backfill_evidence_type` — legacy BBA typing (no migration, operator-gated)
 
