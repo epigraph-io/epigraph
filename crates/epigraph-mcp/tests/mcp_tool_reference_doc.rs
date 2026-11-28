@@ -1,0 +1,95 @@
+//! `docs/architecture/mcp-tool-reference.md` holds the mechanics that were
+//! moved out of the longest tool descriptions (backlog 52ede4f1 and its
+//! splits). A description that moved text there keeps a pointer to its own
+//! section, so the detail stays reachable from the text an agent reads.
+//!
+//! This pins both ends: every listed tool's served description names its
+//! section, and the doc has a `## <tool>` heading for it. Any description that
+//! points into the doc must point at a section that exists.
+//!
+//! No DB: the doc is read from the repository and the descriptions from the
+//! router-derived tool JSON `tools/list` serves.
+
+use std::path::PathBuf;
+
+const DOC: &str = "docs/architecture/mcp-tool-reference.md";
+
+/// Every tool whose description was trimmed into the reference doc.
+const POINTED: &[&str] = &["resolve_backlog_item"];
+
+fn doc() -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(DOC);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} must exist: {e}", path.display()))
+}
+
+fn tools() -> Vec<(String, String)> {
+    epigraph_mcp::EpiGraphMcpFull::all_tools_json()
+        .as_array()
+        .expect("all_tools_json returns an array")
+        .iter()
+        .map(|t| {
+            (
+                t["name"]
+                    .as_str()
+                    .expect("every tool has a name")
+                    .to_string(),
+                t["description"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn has_section(doc: &str, tool: &str) -> bool {
+    doc.lines().any(|l| l.trim_end() == format!("## {tool}"))
+}
+
+#[test]
+fn every_trimmed_description_points_at_its_section() {
+    let all = tools();
+    let d = doc();
+    for tool in POINTED {
+        let (_, desc) = all
+            .iter()
+            .find(|(n, _)| n == tool)
+            .unwrap_or_else(|| panic!("{tool} is registered"));
+        let pointer = format!("Details: {DOC}#{tool}");
+        assert!(
+            desc.contains(&pointer),
+            "{tool}'s description must end with {pointer:?}; got: {desc}"
+        );
+        assert!(
+            has_section(&d, tool),
+            "{DOC} must have a `## {tool}` section"
+        );
+    }
+}
+
+/// A pointer to a section that does not exist is a dead link in the one text
+/// every client reads: every `mcp-tool-reference.md#<anchor>` in any served
+/// description names a `## <anchor>` heading.
+#[test]
+fn every_pointer_into_the_doc_resolves() {
+    let d = doc();
+    let needle = format!("{DOC}#");
+    let mut seen = 0;
+    for (name, desc) in tools() {
+        for (at, _) in desc.match_indices(&needle) {
+            let anchor: String = desc[at + needle.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            assert!(
+                has_section(&d, &anchor),
+                "{name}'s description points at {DOC}#{anchor}, which has no `## {anchor}` section"
+            );
+            seen += 1;
+        }
+    }
+    assert!(
+        seen >= POINTED.len(),
+        "CALIBRATION: expected at least {} pointers, found {seen}",
+        POINTED.len()
+    );
+}

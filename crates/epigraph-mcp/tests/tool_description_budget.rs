@@ -76,7 +76,7 @@ const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
     ("recompute_beliefs", 1_700),
     ("report_hierarchical_outcome", 2_400),
     ("report_workflow_outcome", 1_700),
-    ("resolve_backlog_item", 1_900),
+    ("resolve_backlog_item", 1_800),
     ("retract_bba", 1_800),
     ("store_workflow", 3_100),
     ("submit_claim", 2_100),
