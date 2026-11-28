@@ -91,7 +91,12 @@ pub struct Options {
 
 /// A manifest resolved against the live table specs.
 pub struct Resolved {
-    pub target: Uuid,
+    /// The header's one target group; `None` for a `reown-seed claims`
+    /// manifest, whose claims each went to their own author's personal group
+    /// (the header's [`super::reown_seed::TARGET_RULE`]). Each claim's own
+    /// target is its POST record's owner either way, and that is what a
+    /// reversal compares against.
+    pub target: Option<Uuid>,
     /// Claim id → its PRIOR record, in manifest order.
     pub claims: Vec<(Uuid, Record)>,
     /// Claim id → its POST record (the last one).
@@ -102,6 +107,18 @@ pub struct Resolved {
     pub row_posts: BTreeMap<RowKey, Record>,
     /// NEIGHBOUR claim id → its recorded state (the last one).
     pub neighbours: BTreeMap<Uuid, Record>,
+}
+
+impl Resolved {
+    /// The header's one target group, for the verbs whose manifests always
+    /// name one (`restrict-claims`, `regroup-claims`).
+    ///
+    /// # Errors
+    /// A per-author (`reown-seed claims`) manifest names none.
+    pub fn one_target(&self) -> anyhow::Result<Uuid> {
+        self.target
+            .ok_or_else(|| anyhow!("manifest header has no target_group_id"))
+    }
 }
 
 /// # Errors
@@ -117,12 +134,13 @@ pub fn resolve(m: &manifest::Manifest, specs: &[TableSpec]) -> anyhow::Result<Re
             manifest::VERSION
         );
     }
-    let target = m
-        .header
-        .get("target_group_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("manifest header has no target_group_id"))
-        .and_then(|s| Uuid::parse_str(s).context("target_group_id"))?;
+    let per_author = m.header.get("target_rule").and_then(|v| v.as_str())
+        == Some(super::reown_seed::TARGET_RULE);
+    let target = match m.header.get("target_group_id").and_then(|v| v.as_str()) {
+        Some(s) => Some(Uuid::parse_str(s).context("target_group_id")?),
+        None if per_author => None,
+        None => bail!("manifest header has no target_group_id"),
+    };
     let mut claims = Vec::new();
     let mut claim_posts = BTreeMap::new();
     let mut rows = BTreeMap::new();
@@ -397,17 +415,26 @@ pub async fn run_batch(
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
     let claims_prior = fetch_claims(conn, &claim_ids, false).await?;
 
+    // Each claim is put back only while it is still on the owner its run left
+    // it on (its POST record; the CAS above already checked that under the
+    // row lock). That is the header's one target for a `reown-claims`
+    // manifest, and the author's own group for a `reown-seed claims` one.
     let payload: Vec<serde_json::Value> = work
         .iter()
-        .map(|(id, r)| json!({"id": id, "o": r.owner_group_id}))
+        .map(|(id, r)| {
+            json!({
+                "id": id,
+                "o": r.owner_group_id,
+                "p": res.claim_posts[id].owner_group_id,
+            })
+        })
         .collect();
     let claims_updated = sqlx::query(
         "UPDATE claims c SET owner_group_id = m.o \
-           FROM jsonb_to_recordset($1::jsonb) AS m(id uuid, o uuid) \
-          WHERE c.id = m.id AND c.owner_group_id = $2 AND c.owner_group_id <> m.o",
+           FROM jsonb_to_recordset($1::jsonb) AS m(id uuid, o uuid, p uuid) \
+          WHERE c.id = m.id AND c.owner_group_id = m.p AND c.owner_group_id <> m.o",
     )
     .bind(serde_json::Value::Array(payload))
-    .bind(res.target)
     .execute(&mut *conn)
     .await
     .context("UPDATE claims")?
@@ -814,7 +841,10 @@ pub async fn run(
             out,
             "MANIFEST\t{}\ttarget_group={}\tclaims={}\tmoved={}\trows={}",
             path.display(),
-            res.target,
+            res.target.map_or_else(
+                || "per-claim (each author's own personal group)".to_string(),
+                |t| t.to_string()
+            ),
             res.claims.len(),
             res.claim_posts.len(),
             res.rows.len()

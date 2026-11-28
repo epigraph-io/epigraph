@@ -514,6 +514,18 @@ pub struct Options {
     /// Lineages per transaction (a component is never split).
     pub batch_size: usize,
     pub lock_timeout: String,
+    /// `reown-seed workflows` (see [`super::reown_seed`]): the source is
+    /// migration 074's memberless seed group, which nobody administers, so the
+    /// source path is replaced by these rules: `--operator` is a registered
+    /// human operator; the act keeps visibility (`--visibility keep`, never
+    /// `--from-visibility group` nor `--catch-up`); the target is one
+    /// [`super::regroup::check_private_target`] accepts (an active team or
+    /// community group the operator administers, or the operator's OWN
+    /// personal group); and the run refuses while any plan claim it would
+    /// move is still seed-owned, because the seed claims go to their AUTHORS'
+    /// groups (`reown-seed claims`), never to the workflows' target. The
+    /// names come from the database, not a file (`names_file` is unused).
+    pub from_seed: bool,
 }
 
 /// Refuse obviously bad options before connecting.
@@ -533,6 +545,17 @@ pub fn validate(opts: &Options) -> anyhow::Result<()> {
     }
     if !opts.after_manifests.is_empty() && !opts.catch_up {
         bail!("--after-manifest is for --catch-up only: it names the act a catch-up follows");
+    }
+    if opts.from_seed
+        && (opts.from_group.is_some()
+            || opts.from_private
+            || opts.catch_up
+            || opts.visibility != Visibility::Keep)
+    {
+        bail!(
+            "a seed-group act moves public workflow rows out of the seed group as they are: no \
+             --from-group, --from-visibility group, --catch-up or --visibility group"
+        );
     }
     if opts.from_private {
         if opts.visibility != Visibility::Group {
@@ -605,6 +628,15 @@ pub async fn resolve_groups(
     conn: &mut PgConnection,
     opts: &Options,
 ) -> anyhow::Result<(Uuid, Uuid)> {
+    if opts.from_seed {
+        // The seed group has no members, so no admin of it can authorize the
+        // act: a registered human operator does, and the target is held to
+        // the private-move target rule (never world, seed, another person's
+        // or an operated agent's personal group).
+        super::reown_seed::require_human(conn, opts.operator).await?;
+        super::regroup::check_private_target(conn, opts.target, opts.operator).await?;
+        return Ok((SEED, opts.target));
+    }
     let source = match opts.from_group {
         Some(g) => {
             if g == WORLD || g == SEED {
@@ -3723,7 +3755,11 @@ pub async fn run(
         from_private: opts.from_private,
     };
     tables::probe_session_switch(conn).await?;
-    let names_sha256 = sha256_file(&opts.names_file)?;
+    let names_sha256 = if opts.from_seed {
+        sha256_hex(names.join("\n").as_bytes())
+    } else {
+        sha256_file(&opts.names_file)?
+    };
     // A narrowing is enforced only where row security hides a `group` row.
     // `workflows` (183's `workflows_read`) is checked empirically by every
     // batch's readability invariant instead.
@@ -3889,6 +3925,28 @@ pub async fn run(
              stay; writer_group_id is not rewritten"
         )?;
     }
+    if opts.from_seed {
+        // Every claim a seed-sourced plan would move is a ('public', seed)
+        // plan claim. Those go to their AUTHOR's own personal group
+        // (`reown-seed claims`), never to this act's target.
+        let seed_claims: Vec<Uuid> = p
+            .components
+            .iter()
+            .flat_map(|c| c.claims.iter().map(|r| r.id))
+            .collect();
+        if !seed_claims.is_empty() {
+            for c in &seed_claims {
+                writeln!(out, "SEED-PLAN-CLAIM\t{c}\tstill owned by the seed group")?;
+            }
+            bail!(
+                "{} plan claim(s) of these lineages are still owned by the seed group (the \
+                 SEED-PLAN-CLAIM lines). Run `reown-seed claims` first: a seed claim goes to its \
+                 author's own personal group, never to the workflows' target. Refusing; nothing \
+                 was written.",
+                seed_claims.len()
+            );
+        }
+    }
     if opts.apply && opts.confirm_count != Some(eligible) {
         bail!(
             "--confirm-count {:?} does not match the plan's ELIGIBLE-WORKFLOW-ROWS {eligible}; \
@@ -3933,6 +3991,7 @@ pub async fn run(
         "from_visibility": act.from_state().visibility,
         "catch_up": act.catch_up,
         "act": act.name(),
+        "seed_source": opts.from_seed,
         "created_at": chrono::Utc::now().to_rfc3339(),
         "ruling": opts.ruling,
         "reason": opts.reason,
@@ -3957,7 +4016,7 @@ pub async fn run(
     )?;
     let audit_details = json!({
         "tool": "epigraph-operator",
-        "command": "reown-workflows",
+        "command": if opts.from_seed { "reown-seed workflows" } else { "reown-workflows" },
         "act": act.name(),
         "visibility": act.visibility.as_str(),
         "from_visibility": act.from_state().visibility,
@@ -5142,6 +5201,7 @@ mod tests {
             after_manifests: Vec::new(),
             batch_size: 25,
             lock_timeout: "5s".into(),
+            from_seed: false,
         }
     }
 

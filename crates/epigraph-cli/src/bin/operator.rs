@@ -91,6 +91,12 @@
 //!         --manifest-out reown-wf-1.jsonl [--apply --confirm-count N --ruling TEXT \
 //!         --reason TEXT]
 //!     epigraph-operator reown-reverse --manifest reown-wf-1.jsonl [--apply]
+//!     epigraph-operator reown-seed claims --operator <uuid> --manifest-out seed-claims-1.jsonl \
+//!         [--apply --confirm-count N --ruling TEXT --reason TEXT]
+//!     epigraph-operator reown-seed workflows --target-group <uuid> --operator <uuid> \
+//!         --manifest-out seed-wf-1.jsonl [--apply --confirm-count N --ruling TEXT --reason TEXT]
+//!         (claims first: the workflows act refuses while a plan claim is seed-owned)
+//!     epigraph-operator reown-reverse --manifest seed-claims-1.jsonl [--apply]
 //!     epigraph-operator set-workflow-submitter (--ids-file F | --canonical-names-file F | \
 //!         --without-submitter) --submitter <agent> --operator <uuid> [--force-reassign] \
 //!         [--apply --confirm-count N --manifest-out wf-sub-1.jsonl --ruling TEXT --reason TEXT]
@@ -185,8 +191,8 @@ use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
     evidence_edges, group_role, hide, human, legacy, link, passkey, privatization, regroup, reown,
-    reown_linked, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    system_agent, team_group, workflow_submitter,
+    reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
+    role_restore, system_agent, team_group, workflow_submitter,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1470,6 +1476,15 @@ enum Command {
         apply: bool,
     },
     /// Restore every row a manifest's run moved to the owner it recorded.
+    /// Re-home the rows migration 074's seed arm stamped onto the memberless
+    /// seed group before migration 216: `claims` (each to its author's own
+    /// personal group), then `workflows` (to a group the operator names).
+    /// Visibility is kept. Dry run by default; reversed by `reown-reverse
+    /// --manifest`.
+    ReownSeed {
+        #[command(subcommand)]
+        act: ReownSeedAct,
+    },
     ReownReverse {
         /// A manifest to reverse. Repeatable: several are applied newest-first
         /// by their header `created_at`, whatever order they are given in.
@@ -1491,6 +1506,71 @@ enum Command {
         #[arg(long)]
         allow_truncated_tail: bool,
     },
+}
+
+/// The two acts of `reown-seed`.
+#[derive(Subcommand)]
+enum ReownSeedAct {
+    /// Move every claim the seed group owns, and every row that follows it,
+    /// to the claim's AUTHOR's own personal group, keeping visibility. A
+    /// claim whose author has no personal group of its own, or that carries a
+    /// non-public row, is HELD (an `--apply` then exits 3).
+    Claims {
+        #[command(flatten)]
+        common: SeedCommon,
+        /// Claims per transaction (one author per batch).
+        #[arg(long, default_value_t = 200)]
+        batch_size: usize,
+    },
+    /// Move every workflow lineage with a seed-owned generation (its rows,
+    /// its plan edges) into `--target-group`, keeping visibility, as
+    /// `reown-workflows --visibility keep` moves it. Refuses while a plan
+    /// claim it would move is still seed-owned (run `claims` first), and
+    /// reports the `behavioral_executions` rows the seed group still owns.
+    Workflows {
+        /// The group the lineages move into, named by the operator: an
+        /// active team or community group `--operator` administers, or the
+        /// operator's OWN personal group. Never world, seed, or another
+        /// person's or an operated agent's personal group.
+        #[arg(long)]
+        target_group: Uuid,
+        #[command(flatten)]
+        common: SeedCommon,
+        /// Lineages per transaction.
+        #[arg(long, default_value_t = 25)]
+        batch_size: usize,
+    },
+}
+
+/// What both `reown-seed` acts take.
+#[derive(clap::Args)]
+struct SeedCommon {
+    /// The registered human operator the act is attributed to.
+    #[arg(long)]
+    operator: Uuid,
+    /// Where to write the undo manifest. Must not exist. Written and fsynced
+    /// before any write under `--apply`.
+    #[arg(long)]
+    manifest_out: PathBuf,
+    /// Perform the writes. Without it, every batch runs in its own
+    /// transaction that is rolled back, and no manifest or audit row is
+    /// written.
+    #[arg(long)]
+    apply: bool,
+    /// Under `--apply`, the dry run's eligible count (ELIGIBLE-CLAIMS, or
+    /// ELIGIBLE-WORKFLOW-ROWS), repeated back.
+    #[arg(long)]
+    confirm_count: Option<usize>,
+    /// The decision this act carries out (manifest and audit row). Required
+    /// under `--apply`.
+    #[arg(long, default_value = "")]
+    ruling: String,
+    /// Why (manifest and audit row). Required under `--apply`.
+    #[arg(long, default_value = "")]
+    reason: String,
+    /// `lock_timeout` for each batch (a PostgreSQL interval).
+    #[arg(long, default_value = "5s")]
+    lock_timeout: String,
 }
 
 /// The arguments of `arm-admin-scopes` and `disarm-admin-scopes`.
@@ -1748,12 +1828,68 @@ async fn main_inner() -> anyhow::Result<i32> {
             after_manifests: after_manifest.clone(),
             batch_size: *batch_size,
             lock_timeout: lock_timeout.clone(),
+            from_seed: false,
         };
         reown_workflows::validate(&o)?;
         let names = reown_workflows::read_names_file(canonical_names_file)?;
         Some((o, names))
     } else {
         None
+    };
+    // reown-seed's options, likewise refused before any connection.
+    let seed_opts = match &cli.command {
+        Command::ReownSeed {
+            act: ReownSeedAct::Claims { common, batch_size },
+        } => {
+            let o = reown_seed::ClaimsOptions {
+                operator: common.operator,
+                manifest_out: common.manifest_out.clone(),
+                apply: common.apply,
+                confirm_count: common.confirm_count,
+                ruling: common.ruling.clone(),
+                reason: common.reason.clone(),
+                batch_size: *batch_size,
+                lock_timeout: common.lock_timeout.clone(),
+            };
+            reown_seed::validate_claims(&o)?;
+            Some((Some(o), None))
+        }
+        Command::ReownSeed {
+            act:
+                ReownSeedAct::Workflows {
+                    target_group,
+                    common,
+                    batch_size,
+                },
+        } => {
+            reown_seed::validate_apply(
+                common.apply,
+                common.confirm_count,
+                &common.ruling,
+                &common.reason,
+            )?;
+            let o = reown_workflows::Options {
+                names_file: PathBuf::new(),
+                target: *target_group,
+                operator: common.operator,
+                from_group: None,
+                manifest_out: common.manifest_out.clone(),
+                apply: common.apply,
+                confirm_count: common.confirm_count,
+                ruling: common.ruling.clone(),
+                reason: common.reason.clone(),
+                visibility: reown_workflows::Visibility::Keep,
+                catch_up: false,
+                from_private: false,
+                after_manifests: Vec::new(),
+                batch_size: *batch_size,
+                lock_timeout: common.lock_timeout.clone(),
+                from_seed: true,
+            };
+            reown_workflows::validate(&o)?;
+            Some((None, Some(o)))
+        }
+        _ => None,
     };
     // restrict-claims' options, refused before any connection when they cannot
     // describe a valid run (no ruling, reason or confirmed count under --apply).
@@ -3085,6 +3221,17 @@ async fn main_inner() -> anyhow::Result<i32> {
                 2
             })
         }
+        Command::ReownSeed { .. } => match seed_opts.expect("built above") {
+            (Some(opts), _) => {
+                let report = reown_seed::run_claims(&mut conn, &opts, &mut stdout).await?;
+                Ok(reown_seed::claims_exit_code(&report, &opts))
+            }
+            (None, Some(opts)) => {
+                let report = reown_seed::run_workflows(&mut conn, &opts, &mut stdout).await?;
+                Ok(reown_seed::workflows_exit_code(&report, &opts))
+            }
+            (None, None) => unreachable!("built above"),
+        },
         Command::ReownWorkflows { .. } => {
             let (opts, names) = reown_wf_opts.expect("built above");
             let report = reown_workflows::run(&mut conn, &opts, &names, &mut stdout).await?;
