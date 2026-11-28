@@ -23,6 +23,8 @@
 //!   both executing Q1, a plan step already `('public', OP_GROUP)`; and
 //!   `seed-reunion-private`, whose generation 0 is `('group', OP_GROUP)` and
 //!   generation 1 seed-owned. Every generation has a recorded run.
+//! * E_SEED: an edge A2 -> B1 the seed arm stamped seed-owned. Neither act
+//!   moves it (no act here rewrites an edge outside a moving plan).
 //!
 //! # What a snapshot is
 //!
@@ -127,6 +129,7 @@ struct Fx {
     run_r1_1: Uuid,
     run_r2_0: Uuid,
     run_r2_1: Uuid,
+    e_seed: Uuid,
 }
 
 async fn claim(pool: &PgPool, author: Uuid, owner: Uuid, text: &str) -> Uuid {
@@ -237,6 +240,29 @@ async fn seed(pool: &PgPool) -> Fx {
     .await
     .expect("seed edge");
 
+    // What the seed arm stamped on an edge: owner and writer the seed group.
+    // Written with the tenancy triggers off, as no session can write that
+    // tuple since 216.
+    let e_seed = Uuid::new_v4();
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, \
+                            owner_group_id, visibility, writer_group_id) \
+         VALUES ($1, $2, 'claim', $3, 'claim', 'refutes', $4, 'public', $4)",
+    )
+    .bind(e_seed)
+    .bind(a2)
+    .bind(b1)
+    .bind(SEED)
+    .execute(&mut *tx)
+    .await
+    .expect("a seed-owned edge");
+    tx.commit().await.expect("commit");
+
     let executes = |w: Uuid, c: Uuid| async move {
         sqlx::query(
             "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
@@ -304,6 +330,7 @@ async fn seed(pool: &PgPool) -> Fx {
         run_r1_1,
         run_r2_0,
         run_r2_1,
+        e_seed,
     }
 }
 
@@ -604,6 +631,14 @@ async fn claims_apply_moves_each_claim_to_its_authors_own_group(pool: PgPool) {
         public(fx.gb)
     );
     assert_eq!(tenancy(&pool, "edges", fx.e_ab).await, edge_before);
+    // An edge the seed arm stamped stays the seed group's: the claims act
+    // moves claims and the rows that follow them, never an edge (120).
+    assert_eq!(
+        tenancy(&pool, "edges", fx.e_seed).await,
+        public(SEED),
+        "{}",
+        r.show()
+    );
     // Nothing went to the operator's group.
     assert_eq!(
         on_operator(pool.clone(), fx.op_group).await,

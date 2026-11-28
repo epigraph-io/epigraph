@@ -69,19 +69,20 @@
 //!
 //! # No new definer
 //!
-//! Every write here is the one `reown-claims` and `reown-workflows` already
-//! make on the maintenance DSN: a maintenance session is a privileged writer to
-//! the owner-immutability guards (115, 176) and re-tenants `workflows` (183);
-//! `behavioral_executions` follows its workflow through 240's own definer
-//! triggers. The readability check needs a superuser maintenance login (it
-//! switches `session_user`), as for every sibling verb.
+//! Every write here is one `reown-claims` and `reown-workflows` already make,
+//! on the same SUPERUSER DSN those verbs need (the readability check switches
+//! `session_user`; the standing maintenance login stays non-superuser), so no
+//! new definer or migration is involved. `behavioral_executions` follows its
+//! workflow through 240's own definer triggers.
 //!
 //! # What it leaves, and says so
 //!
 //! Each act ends with a `RESIDUE` census of what the seed group still owns in
 //! the tables it is about (`claims`; `workflows` and `behavioral_executions`):
-//! a run of a held lineage keeps its workflow's seed tenancy. The other tables
-//! (edges, other roots) are not counted here: on a large corpus each needs a
+//! a run of a held lineage keeps its workflow's seed tenancy. Neither act
+//! moves a seed-owned edge between claims (120: an edge is not rewritten with
+//! its claim) nor a writer-owned row whose writer group is the seed group.
+//! The other tables (edges, other roots) are not counted here: on a large corpus each needs a
 //! sequential scan (no index covers `owner_group_id` on public rows). Count
 //! them with a read-only `count(*) ... WHERE owner_group_id = <seed>` per
 //! table after the acts.

@@ -3386,7 +3386,9 @@ epigraph-operator reown-reverse --manifest seed-claims-1.jsonl [--apply]
 
 - **Who**: `--operator` must be a registered human operator. The seed group has
   no admin who could authorize the act. Both acts need a SUPERUSER DSN, like
-  `reown-claims`.
+  `reown-claims` and `reown-workflows`: they make the same writes on the same
+  path, and no new definer is involved. The standing maintenance login stays
+  non-superuser.
 - **claims**: each seed-owned claim moves to its author's own personal group
   (`did:epigraph:personal:<author>`, created by the author). It is the
   `reown-claims` batch with the author's group as the target. Every row the
@@ -3419,7 +3421,11 @@ epigraph-operator reown-reverse --manifest seed-claims-1.jsonl [--apply]
   exits 3. Seed-owned edges and other root tables are not counted, because on
   a large corpus that needs a sequential scan of each table. Count them with
   a read-only `count(*)` per table `WHERE owner_group_id = <seed>` after both
-  acts.
+  acts. Neither act moves a seed-owned edge between claims, nor a
+  writer-owned derived row whose writer group is the seed group: the claims
+  act moves claims and the rows that follow them, and the workflows act moves
+  only the seed-owned public plan edges of the lineages it moves. Those rows
+  stay seed-owned and show up in that count.
 - **Audit**: the claims act writes `operator.seed_claims_reowned`. The
   workflows act writes `operator.workflows_reowned` with `details.command =
   "reown-seed workflows"`. There is one row per applied act.
