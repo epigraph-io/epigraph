@@ -1152,14 +1152,6 @@ enum Command {
         #[arg(long)]
         refuse_irreversible: bool,
     },
-    /// Move listed workflow LINEAGES (every generation, the plan claims they
-    /// execute, the rows those carry, and their plan edges) out of the source
-    /// group into a TEAM group, keeping every row's visibility
-    /// (`--visibility keep`) or narrowing it to the team (`--visibility
-    /// group`); or, with `--target-group` equal to the source and
-    /// `--visibility group`, narrow them IN PLACE within the source group.
-    /// Only `('public', source)` rows change. Reversed exactly by
-    /// `reown-reverse --manifest`.
     /// Classify the belief-propagation factors that do not match the edge
     /// they name (A null source edge, A2 unparseable, B dangling, C1 pair, C2
     /// type, C3 potential mismatch, D retracted edge, E a missing or retired
@@ -1213,6 +1205,14 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Move listed workflow LINEAGES (every generation, the plan claims they
+    /// execute, the rows those carry, and their plan edges) out of the source
+    /// group into a TEAM group, keeping every row's visibility
+    /// (`--visibility keep`) or narrowing it to the team (`--visibility
+    /// group`); or, with `--target-group` equal to the source and
+    /// `--visibility group`, narrow them IN PLACE within the source group.
+    /// Only `('public', source)` rows change. Reversed exactly by
+    /// `reown-reverse --manifest`.
     ReownWorkflows {
         /// One `workflows.canonical_name` per line (`#` comments and blank
         /// lines ignored); only these lineages are ever touched.
