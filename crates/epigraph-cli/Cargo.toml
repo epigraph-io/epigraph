@@ -200,6 +200,13 @@ name = "atomicity_sweep"
 path = "src/bin/atomicity_sweep.rs"
 required-features = ["db"]
 
+# Backlog 8c0cae6f: the sampled atom-faithfulness audit's library on a fresh
+# database with a pair-keyed mock NLI.
+[[test]]
+name = "atom_faithfulness_audit"
+path = "tests/atom_faithfulness_audit.rs"
+required-features = ["db"]
+
 [[bin]]
 name = "prune_recall_events"
 path = "src/bin/prune_recall_events.rs"
