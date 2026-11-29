@@ -5,7 +5,9 @@
 //! # What it pins
 //!
 //! Over `crates/epigraph-api/src` and `crates/epigraph-mcp/src` (the two crates
-//! that build the request-serving binaries `server` and `epigraph-mcp-full`),
+//! that build the request-serving binaries `server` and `epigraph-mcp-full`)
+//! and `crates/epigraph-service/src` (the request-path logic both of them call,
+//! such as ds_auto, moved out of `epigraph-mcp` by backlog 9a826a1a),
 //! comment-stripped, with `#[cfg(test)]` modules removed:
 //!
 //! * the spellings that ACQUIRE maintenance authority or run the job queue
@@ -49,8 +51,8 @@
 //!
 //! * Only [`ROOTS`] is scanned. A helper in a LINKED crate (epigraph-engine,
 //!   an epigraph-db repo) that leases `maintenance_session` and is called from
-//!   a route is not seen here: the lease happens outside both crates. None
-//!   exists today (the sites outside the two crates are the operator CLIs in
+//!   a route is not seen here: the lease happens outside the scanned crates.
+//!   None exists today (the sites outside them are the operator CLIs in
 //!   epigraph-cli and the drain-only job handlers in epigraph-jobs); a new one
 //!   is a review question, not something this scan can answer.
 //! * A name assembled at run time (`concat!`, `format!` of two halves) or
@@ -159,7 +161,11 @@ const ENV_READERS: &[&str] = &[
     "crates/epigraph-mcp/src/main.rs",
 ];
 
-const ROOTS: &[&str] = &["crates/epigraph-api/src", "crates/epigraph-mcp/src"];
+const ROOTS: &[&str] = &[
+    "crates/epigraph-api/src",
+    "crates/epigraph-mcp/src",
+    "crates/epigraph-service/src",
+];
 
 /// Occurrences of `tok` in `code`.
 ///
