@@ -5581,16 +5581,18 @@ the commit that closes it. No block is open.
   audit's row facts are `retired_at_before` / `retired_at_after`. (4) 259's
   `epigraph_plan_step_skeleton` re-bodied, same signature: an out-of-force `executes` edge keeps its
   slot and ordinal with `level = NULL`, so the outcome reports' `step_index` mapping drops a deleted
-  step without cutting the positions after it, as the plan-order readers now do. (5)
+  step without cutting the positions after it, as the plan-order readers now do; it is left out
+  instead when a live edge of the plan holds the same ordinal (an append after deleting the last
+  step reuses it), or it would read as a repeat and cut the plan there. (5)
   `epigraph_retire_plan_members(workflow, edges uuid[])`, a new SECURITY DEFINER (owner
   `epigraph_maintenance`, `pg_catalog, pg_temp`, EXECUTE for `epigraph_app` only, registered in
   `tenancy_backfill`): `delete_step` retires the head's membership edges through it, all or nothing,
   and no longer writes the step claim. Edges are writer-owned since 120, so a legacy plan's
   `executes` edge belongs to the shared system agent's (or the world) group; the definer admits a
   session that writes the `workflows` row's owner group, or each edge's owner or co-owner group
-  (117's rule), refuses anyone else (WFO05, 42501), refuses an id that is not an in-force
-  `executes` edge of that workflow (WFO06, 22023) and an elevated session (WFO01), and writes only
-  `valid_to`. Pinned by `epigraph-db/tests/workflow_retired_at_364.rs` (both backfill populations,
+  (117's rule), refuses anyone else (WFO05, 42501) before it looks at the ids (so a refusal
+  discloses nothing about them), then refuses an id that is not an in-force `executes` edge of that
+  workflow (WFO06, 22023); it refuses an elevated session (WFO01) and writes only `valid_to`. Pinned by `epigraph-db/tests/workflow_retired_at_364.rs` (both backfill populations,
   the f32 round trip, an older generation and a marked step left alone, a section-3 re-run that
   changes nothing; the definer as the application role: the plan-owner writer retires a legacy
   edge, a non-writer and another plan's edge are refused with nothing written; the undo twice
