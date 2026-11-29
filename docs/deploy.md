@@ -468,10 +468,12 @@ EPIGRAPH_PUBLIC_BASE_URL=https://<your-host> \
   Its write tools are refused, it records no `OPERATED_BY`
   auth-lineage edge (nobody authenticated), and `recall` audit rows on it are
   dropped (the reader has no personal group to own them). Group reads
-  and writes go through a `--jwt-secret` listener. With
-  `--allow-unauthenticated-writes` the listener instead acts as its own signer
-  agent: its callers write as that agent and read with that agent's groups,
-  so keep that opt-in to a trusted local socket.
+  and writes go through a `--jwt-secret` listener. There is no write
+  opt-in: `--allow-unauthenticated-writes`, which made the listener act as
+  its own signer agent (its callers wrote as that agent and read with its
+  groups), was removed (backlog 1646c653), and a unit that still passes it
+  refuses to start with a message naming `--jwt-secret`. Remove the flag
+  from the unit before deploying a binary of that change.
 - The HTTP listener rejects any request whose `Host` (or `Origin`) is outside
   its allowlist. The list always holds `localhost`, `127.0.0.1`, `::1` and
   the `--listen` authority. Behind a reverse proxy that preserves the
@@ -640,7 +642,7 @@ For the others, anything else is off.
 | `--listen` | stdio | `host:port` or `unix:/abs/path`. |
 | `--jwt-secret` / `EPIGRAPH_JWT_SECRET` | — | A TCP `--listen` needs this or `--jwt-jwks`. At least 32 bytes. The same secret as the API. Beside `--jwt-jwks` it is the HS256 accept window. |
 | `--jwt-jwks` / `EPIGRAPH_JWT_JWKS` | unset | The API's `/.well-known/jwks.json`, for an API that signs EdDSA: verify-only by public key. A set that is not all Ed25519 keys is a boot error. |
-| `--allow-unauthenticated-http`, `--allow-unauthenticated-writes` | off | Unix-socket listeners only. Without `--allow-unauthenticated-writes` the listener is read-only and public-only (a zero-membership reader agent). With it, writes are authored by the listener's own unlinked signer, whose groups its callers also read. |
+| `--allow-unauthenticated-http` | off | Unix-socket listeners only. The listener is read-only and public-only (a zero-membership reader agent); writes and group reads use `--jwt-secret`. The former `--allow-unauthenticated-writes` opt-in was removed (backlog 1646c653): passing it is a boot error. |
 | `--allowed-host` / `EPIGRAPH_MCP_ALLOWED_HOSTS` | — | Extra `Host`/`Origin` names for the HTTP listener. |
 | `--read-only` | off | Query tools only. |
 | `--operator-id` / `EPIGRAPH_OPERATOR_ID` | unset | Records `signer --OPERATED_BY--> operator` at startup. stdio only, with a declared identity. The link function is maintenance-only, so the startup fails on an application DSN; run `epigraph-operator link` from the host instead (section 9). |
