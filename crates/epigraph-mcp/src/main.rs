@@ -1313,9 +1313,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // per-tool scope gate passes — without it every tool 403s on a
             // missing auth context, making the flag misleading (bug be2a3391).
             // The injected context carries the principal built above: the
-            // zero-membership reader on a read-only listener (public rows
-            // only), the server's own agent on a write opt-in listener. A
-            // failed warm-up stays recoverable per request.
+            // zero-membership reader (public rows only, no writes; backlog
+            // 1646c653 removed the write opt-in that injected the server's own
+            // agent). A failed warm-up stays recoverable per request.
             router.layer(axum::middleware::from_fn_with_state(
                 unauthenticated_principal,
                 epigraph_mcp::auth::inject_unauthenticated_context,
