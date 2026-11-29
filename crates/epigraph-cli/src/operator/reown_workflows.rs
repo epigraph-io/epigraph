@@ -149,7 +149,9 @@
 //!   generations' OWN rows ([`StrayScope`]): their `workflows` rows, the
 //!   source's private plan claims only they reach, and those claims' plan
 //!   edges among themselves, the lineage's TO rows and their author agent.
-//!   These go into exactly the TO state. Every other row keeps the hand-off
+//!   These go into exactly the TO state; in a MOVE a SEALED one holds the
+//!   lineage, as in a private move ([`Act::holds_sealed`]: a move does not
+//!   re-key ciphertext). Every other row keeps the hand-off
 //!   rule, so a catch-up never widens anything else: a private derived row
 //!   (evidence on a new step), a private edge to a row outside the plans, or
 //!   a private step the main act left holds the lineage, and an `--apply`
@@ -472,6 +474,17 @@ impl Act {
     #[must_use]
     pub fn in_place(&self) -> bool {
         self.source == self.target
+    }
+
+    /// Whether a SEALED row holds its lineage ([`LineageHold::Sealed`]): in a
+    /// private move, and in a catch-up MOVE, whose stray generations' own
+    /// private rows pass to the target ([`StrayScope`]). A move never re-keys
+    /// ciphertext, so a sealed row the source owns would reach a group that
+    /// cannot decrypt it. In place nothing changes owner, and the public act
+    /// takes only public rows, which no seal names.
+    #[must_use]
+    pub fn holds_sealed(&self) -> bool {
+        self.from_private || (self.catch_up && !self.in_place())
     }
 
     fn name(&self) -> &'static str {
@@ -1971,7 +1984,7 @@ pub async fn plan(
         kept_edges = n.kept;
         ev_edges = n.ev_edges;
         hand_offs = n.hand_offs;
-        if act.from_private {
+        if act.holds_sealed() {
             // Every plan claim the move started from (step members
             // included), every evidence row of one, every moving edge.
             hand_offs.extend(sealed_holds(conn, &cand, &ev_claim, &moving_edges).await?);
@@ -3017,7 +3030,7 @@ pub async fn run_batch(
         .await?;
     let lock_claims: Vec<Uuid> = planned.iter().flat_map(|c| c.claim_ids()).collect();
     fetch_claims(conn, &lock_claims, true).await?;
-    if act.from_private {
+    if act.holds_sealed() {
         // A seal inserted now would take FOR KEY SHARE on its row: the claims
         // (and moving edges, below) are locked FOR UPDATE already, and an
         // UPDATE's own lock does not block it, so the evidence rows are

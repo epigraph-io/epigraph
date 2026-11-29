@@ -2411,6 +2411,99 @@ async fn catch_up_moves_every_own_row_of_a_private_re_ingest(pool: PgPool) {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Seal `claim` under `group`'s key epoch 0 (`claim_encryption`).
+async fn seal_claim(pool: &PgPool, group: Uuid, claim: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("the group's key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, \
+                                       encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', ''::bytea)",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seal the claim");
+}
+
+/// A catch-up MOVE hands a stray generation's own private rows to the target
+/// ([`catch_up_moves_every_own_row_of_a_private_re_ingest`]), so a SEALED one
+/// holds its lineage exactly as in a private move: its ciphertext is keyed to
+/// the source, and a move does not re-key it. The dry run names the seal and
+/// takes nothing; an `--apply` writes nothing and exits 3 (a hand-off).
+#[sqlx::test(migrations = "../../migrations")]
+async fn catch_up_in_a_move_holds_a_stray_generations_sealed_step(pool: PgPool) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    let dir = scratch_dir();
+    main_move(&pool, &fx, &dir).await;
+    let main = dir.join("main.jsonl");
+    let s = private_reingest(&pool, &fx).await;
+    seal_claim(&pool, fx.src, s.ns).await;
+    let src_private = (fx.src, "group".to_string());
+    assert_eq!(tenancy(&pool, "claims", s.ns).await, src_private, "PREMISE");
+    let before = snapshot(&pool).await;
+    let audits = security_events(&pool, "operator.workflows_reowned").await;
+
+    let m = dir.join("c.jsonl");
+    let dry = reown_run(
+        &pool,
+        &fx,
+        &dir,
+        &m,
+        fx.target,
+        None,
+        &catch_up_after(&main),
+    )
+    .await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        line_with(
+            &dry.stdout,
+            "HELD-LINEAGE\talpha\t",
+            &[&s.ns.to_string(), "sealed"]
+        ),
+        "the sealed stray step holds its lineage: {}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout.contains("ELIGIBLE-WORKFLOW-ROWS\t0"),
+        "{}",
+        dry.show()
+    );
+    let r = reown_run(
+        &pool,
+        &fx,
+        &dir,
+        &m,
+        fx.target,
+        Some("0"),
+        &catch_up_after(&main),
+    )
+    .await;
+    assert_eq!(r.code, 3, "a sealed hold is a hand-off: {}", r.show());
+    assert!(
+        line_with(&r.stdout, "SHORTFALL\theld\talpha", &[]),
+        "{}",
+        r.show()
+    );
+    assert_eq!(tenancy(&pool, "workflows", s.w_a2).await, src_private);
+    assert_eq!(tenancy(&pool, "claims", s.ns).await, src_private);
+    assert_eq!(snapshot(&pool).await, before, "nothing is written");
+    assert_eq!(
+        security_events(&pool, "operator.workflows_reowned").await,
+        audits,
+        "no audit row for a run that wrote nothing"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `alpha` is held by the main act (the source's private evidence on S2), then
 /// gets a private generation 2 with NO generation in the target state. That is
 /// the main act's lineage, not a stray one: `--catch-up` takes none of it, and
