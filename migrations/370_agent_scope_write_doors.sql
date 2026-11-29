@@ -81,16 +81,20 @@
 -- So the arm is placed where that row security decides, as an AFTER ROW
 -- trigger running `epigraph_agent_scope_row_door(class)`:
 --
---   * `evidence_agent_scope_door`: AFTER INSERT OR UPDATE ON evidence,
---     evidence_write;
---   * `edges_agent_scope_door`: AFTER INSERT OR UPDATE ON edges, edge_write;
+--   * `evidence_agent_scope_door`: AFTER INSERT OR UPDATE OR DELETE ON
+--     evidence, evidence_write;
+--   * `edges_agent_scope_door`: AFTER INSERT OR UPDATE OR DELETE ON edges,
+--     edge_write;
 --   * `claims_agent_scope_label_door`: AFTER UPDATE OF labels ON claims, WHEN
 --     the label set changed, label_write.
 --
 -- The group is the row's `owner_group_id` as the INSERT or UPDATE wrote it
 -- (after every BEFORE trigger: the declaration, 359's derived default, 114's
 -- writer-owned attach, 070/120's edge meet), i.e. the group the row-security
--- check admitted. One exception: a row written `('public', world)` (an edge
+-- check admitted; for a DELETE, the deleted row's (115/120's owner-scoped
+-- DELETE policies decide on it). A cascade delete (a claim's or an evidence
+-- row's edges, 115's `epigraph_cascade_delete_node_edges`) runs in a
+-- maintenance-owned definer frame, so it is not charged. One exception: a row written `('public', world)` (an edge
 -- between non-epistemic endpoints, 120's administrative world arm) is
 -- admitted for every session and names no group; it is charged to the
 -- writing session's own write group (114's `epigraph_writer_group()`, which
@@ -176,11 +180,11 @@
 -- Record today's effective grants as declared rows first (backlog 4331effc's
 -- `seed --from-memberships`), measure the refusals on a staging copy, then arm.
 --
--- NOT COVERED by this file (named, for a later change): a DELETE of an
--- evidence or edge row (the owner-scoped DELETE policies of 115/120 decide
--- it, as before); the `group_admin` class (no door reads it); the audited
--- arm/disarm verb; and narrowing 169's own-row audit arm for 356's
--- `platform.agent_scope_*` events.
+-- NOT COVERED by this file (named, for a later change): a claim UPDATE of
+-- other columns than the lineage the claims trigger checks, and a claim
+-- DELETE (outside the writer scope, as for 122's OPL02); the `group_admin`
+-- class (no door reads it); the audited arm/disarm verb; and narrowing 169's
+-- own-row audit arm for 356's `platform.agent_scope_*` events.
 --
 -- ===================================================================
 -- 6. PRECONDITION, DEPLOY ORDER AND UNDO
@@ -319,7 +323,11 @@ BEGIN
                     false) THEN
         RETURN NULL;
     END IF;
-    PERFORM public.epigraph_require_session_agent_scope(NEW.owner_group_id, TG_ARGV[0]);
+    IF TG_OP = 'DELETE' THEN
+        PERFORM public.epigraph_require_session_agent_scope(OLD.owner_group_id, TG_ARGV[0]);
+    ELSE
+        PERFORM public.epigraph_require_session_agent_scope(NEW.owner_group_id, TG_ARGV[0]);
+    END IF;
     RETURN NULL;
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_agent_scope_row_door() FROM PUBLIC;
@@ -865,12 +873,12 @@ REVOKE EXECUTE ON FUNCTION public.epigraph_share_claims_with_team(uuid[], uuid, 
 -- ===================================================================
 DROP TRIGGER IF EXISTS evidence_agent_scope_door ON public.evidence;
 CREATE TRIGGER evidence_agent_scope_door
-    AFTER INSERT OR UPDATE ON public.evidence
+    AFTER INSERT OR UPDATE OR DELETE ON public.evidence
     FOR EACH ROW EXECUTE FUNCTION public.epigraph_agent_scope_row_door('evidence_write');
 
 DROP TRIGGER IF EXISTS edges_agent_scope_door ON public.edges;
 CREATE TRIGGER edges_agent_scope_door
-    AFTER INSERT OR UPDATE ON public.edges
+    AFTER INSERT OR UPDATE OR DELETE ON public.edges
     FOR EACH ROW EXECUTE FUNCTION public.epigraph_agent_scope_row_door('edge_write');
 
 DROP TRIGGER IF EXISTS claims_agent_scope_label_door ON public.claims;

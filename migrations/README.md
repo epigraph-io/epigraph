@@ -5578,7 +5578,7 @@ the commit that closes it. No block is open.
   agent, the class and the group. Doors: `claim_write` in `epigraph_require_writer_scope` (361's
   body plus one first statement; reached only while the operator binding is armed);
   `evidence_write`, `edge_write` and `label_write` as AFTER ROW triggers
-  (`evidence_agent_scope_door` INSERT/UPDATE, `edges_agent_scope_door` INSERT/UPDATE,
+  (`evidence_agent_scope_door` and `edges_agent_scope_door` INSERT/UPDATE/DELETE,
   `claims_agent_scope_label_door` UPDATE OF labels when changed) on the INVOKER body
   `epigraph_agent_scope_row_door(class)`, which checks only statements run as the application
   role and asks the principal-bound wrapper `epigraph_require_session_agent_scope(group, class)`

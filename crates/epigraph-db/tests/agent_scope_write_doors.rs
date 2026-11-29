@@ -7,8 +7,8 @@
 //! * `claim_write`: `epigraph_require_writer_scope`, the claims path's
 //!   writer scope (called by the claims trigger while the operator binding
 //!   is armed);
-//! * `evidence_write`: an INSERT or UPDATE of an `evidence` row;
-//! * `edge_write`: an INSERT or UPDATE of an `edges` row (a
+//! * `evidence_write`: an INSERT, UPDATE or DELETE of an `evidence` row;
+//! * `edge_write`: an INSERT, UPDATE or DELETE of an `edges` row (a
 //!   `('public', world)` edge is charged to the writer's own group);
 //! * `label_write`: an UPDATE that changes a claim's `labels`;
 //! * `share_publicize`: `epigraph_publicize_claims` (each owner group it
@@ -27,6 +27,9 @@
 //!   group, so the writer scope's own check admits it.
 //! * `armed_a_world_edge_is_charged_to_the_writers_group`: an edge written
 //!   `('public', world)` needs `edge_write` in the writer's own group.
+//! * `armed_a_cascade_delete_is_not_charged`: deleting an evidence row also
+//!   deletes its edges in 115's maintenance-owned cascade, which needs no
+//!   `edge_write`; deleting the edge itself does.
 //! * `armed_a_revoked_or_expired_scope_and_another_level_admit_nothing`: a
 //!   revoked row, a row whose window has ended, a row in another group and
 //!   a REPEATABLE READ transaction are each refused.
@@ -55,6 +58,11 @@
 //!   TRIGGER`s removed alone: the matching class in
 //!   `armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with`
 //!   writes where it must be refused.
+//! * The UPDATE event, or the DELETE event, dropped from the evidence or the
+//!   edge trigger: the matching `EdgeUpdate` / `EvidenceDelete` /
+//!   `EdgeDelete` arm of the same test writes where it must be refused.
+//! * The world-group fallback removed from the wrapper: fails
+//!   `armed_a_world_edge_is_charged_to_the_writers_group`.
 //! * The READ COMMITTED condition removed from the check: fails the
 //!   REPEATABLE READ arm of
 //!   `armed_a_revoked_or_expired_scope_and_another_level_admit_nothing`.
@@ -272,10 +280,14 @@ struct World {
     g: Uuid,
     /// An agent live-linked to `human` (its operator writes `g`).
     operated: Uuid,
-    /// Two claims in `g` and an edge between them (seeded, not under test).
+    /// Two claims in `g` and an edge between them, and an evidence row on
+    /// `claim` with its stored `evidence -> claim` edge (seeded, not under
+    /// test).
     claim: Uuid,
     claim2: Uuid,
     edge: Uuid,
+    evidence: Uuid,
+    evidence_edge: Uuid,
     /// A public claim, for the world-edge case.
     public_claim: Uuid,
     /// An agent with no human, admin of its personal group `ug`, writer of
@@ -312,6 +324,16 @@ async fn world(pool: &PgPool) -> World {
     let claim = fixture::seed_group_claim(pool, human, g, "scope door claim one").await;
     let claim2 = fixture::seed_group_claim(pool, human, g, "scope door claim two").await;
     let edge = fixture::seed_edge(pool, claim, claim2).await;
+    let evidence = fixture::seed_evidence(pool, claim, "document").await;
+    let evidence_edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'evidence', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(evidence)
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("the evidence's stored edge");
     let public_claim = fixture::seed_public_claim(pool, human, "scope door public claim").await;
     let (unbound, ug) = fixture::seed_agent_with_group(pool, "scope-unbound").await;
     let team = team_with_writer(pool, unbound).await;
@@ -330,6 +352,8 @@ async fn world(pool: &PgPool) -> World {
         claim,
         claim2,
         edge,
+        evidence,
+        evidence_edge,
         public_claim,
         unbound,
         ug,
@@ -349,6 +373,10 @@ enum Door {
     EdgeInsert,
     /// UPDATE the seeded edge's properties.
     EdgeUpdate,
+    /// DELETE the seeded edge.
+    EdgeDelete,
+    /// DELETE the seeded evidence row (and, in 115's cascade, its edge).
+    EvidenceDelete,
     /// INSERT an edge `principal (agent) -> public_claim`: `('public', world)`.
     WorldEdge,
     /// UPDATE `claim`'s labels.
@@ -363,8 +391,10 @@ impl Door {
     const fn class(self) -> &'static str {
         match self {
             Self::Claim => "claim_write",
-            Self::Evidence => "evidence_write",
-            Self::EdgeInsert | Self::EdgeUpdate | Self::WorldEdge => "edge_write",
+            Self::Evidence | Self::EvidenceDelete => "evidence_write",
+            Self::EdgeInsert | Self::EdgeUpdate | Self::EdgeDelete | Self::WorldEdge => {
+                "edge_write"
+            }
             Self::Label => "label_write",
             Self::Publicize | Self::Share => "share_publicize",
         }
@@ -441,6 +471,16 @@ async fn run(
         .execute(&mut *conn)
         .await?
         .rows_affected(),
+        Door::EdgeDelete => sqlx::query("DELETE FROM edges WHERE id = $1")
+            .bind(w.edge)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected(),
+        Door::EvidenceDelete => sqlx::query("DELETE FROM evidence WHERE id = $1")
+            .bind(w.evidence)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected(),
         Door::WorldEdge => sqlx::query(
             "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
                  VALUES ($1, 'agent', $2, 'claim', 'AUTHORED')",
@@ -501,11 +541,13 @@ fn subject(w: &World, door: Door) -> (Uuid, Vec<Uuid>, Uuid) {
     }
 }
 
-const ALL_DOORS: [Door; 8] = [
+const ALL_DOORS: [Door; 10] = [
     Door::Claim,
     Door::Evidence,
+    Door::EvidenceDelete,
     Door::EdgeInsert,
     Door::EdgeUpdate,
+    Door::EdgeDelete,
     Door::WorldEdge,
     Door::Label,
     Door::Publicize,
@@ -530,8 +572,10 @@ async fn armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with(po
     for door in [
         Door::Claim,
         Door::Evidence,
+        Door::EvidenceDelete,
         Door::EdgeInsert,
         Door::EdgeUpdate,
+        Door::EdgeDelete,
         Door::Label,
         Door::Publicize,
         Door::Share,
@@ -616,6 +660,61 @@ async fn armed_a_world_edge_is_charged_to_the_writers_group(pool: PgPool) {
     );
 }
 
+/// Deleting an evidence row deletes its stored edge in 115's cascade
+/// (`epigraph_cascade_delete_node_edges`, a maintenance-owned definer), so
+/// an agent with `evidence_write` and no `edge_write` deletes it; the edge
+/// itself, deleted directly, needs `edge_write`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_a_cascade_delete_is_not_charged(pool: PgPool) {
+    let w = world(&pool).await;
+    let (owner, definer): (String, bool) = sqlx::query_as(
+        "SELECT pg_get_userbyid(p.proowner)::text, p.prosecdef FROM pg_proc p \
+          WHERE p.oid = 'public.epigraph_cascade_delete_node_edges()'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the cascade's catalog row");
+    assert_eq!(
+        (owner.as_str(), definer),
+        ("epigraph_maintenance", true),
+        "PREMISE: the cascade runs as a maintenance-owned definer"
+    );
+    set_armed(&pool, true).await;
+    grant(&pool, w.operated, w.g, "evidence_write").await;
+    let mut c = session(&pool, "epigraph_app").await;
+    stamp(&mut c, w.operated, &[w.g]).await;
+    c.execute("BEGIN").await.expect("begin");
+    let deleted = sqlx::query("DELETE FROM evidence WHERE id = $1")
+        .bind(w.evidence)
+        .execute(&mut *c)
+        .await
+        .map(|d| d.rows_affected());
+    let edge_left: Option<i64> = sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = $1")
+        .bind(w.evidence_edge)
+        .fetch_one(&mut *c)
+        .await
+        .ok();
+    c.execute("ROLLBACK").await.expect("rollback");
+    release(c).await;
+    assert_eq!(
+        deleted.as_ref().ok(),
+        Some(&1),
+        "evidence delete: {deleted:?}"
+    );
+    assert_eq!(edge_left, Some(0), "PREMISE: the cascade deleted its edge");
+    let direct = write(
+        &pool,
+        &w,
+        "epigraph_app",
+        w.operated,
+        &[w.g],
+        RC,
+        Door::EdgeDelete,
+    )
+    .await;
+    assert_ags01(&direct, "edge_write", "the edge deleted directly");
+}
+
 /// Only a LIVE row at the statement's clock, under READ COMMITTED, admits.
 #[sqlx::test(migrations = "../../migrations")]
 async fn armed_a_revoked_or_expired_scope_and_another_level_admit_nothing(pool: PgPool) {
@@ -673,8 +772,10 @@ async fn armed_a_human_and_an_admin_session_are_unaffected(pool: PgPool) {
     for door in [
         Door::Claim,
         Door::Evidence,
+        Door::EvidenceDelete,
         Door::EdgeInsert,
         Door::EdgeUpdate,
+        Door::EdgeDelete,
         Door::WorldEdge,
         Door::Label,
     ] {
@@ -690,6 +791,7 @@ async fn armed_a_human_and_an_admin_session_are_unaffected(pool: PgPool) {
         !member,
         "PREMISE: the maintenance role is not an application role member"
     );
+    // (No DELETE here: the maintenance role holds no DELETE on either table.)
     for door in [
         Door::Claim,
         Door::Evidence,
