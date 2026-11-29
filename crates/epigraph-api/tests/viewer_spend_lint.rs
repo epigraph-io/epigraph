@@ -1470,9 +1470,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "unmark_duplicate",
         &["ClaimRepository::session_may_unmark_conn"],
     ),
-    // gated (`get_by_id_with_labels`) then write. `truth_value_of` reads the
+    // gated (`get_by_id_with_labels`) then write. `retired_at_of` reads the
     // hierarchical row back on the same caller-stamped transaction when the
-    // `set_truth_value` mirror changed 0 rows (migration 237's owner-scoped
+    // `retire_if_live` mirror changed 0 rows (migration 237's owner-scoped
     // UPDATE policy filters a non-writer's write silently), so a filtered
     // write refuses the request instead of committing the claim's half alone;
     // `workflows` row security (183) bounds that read like the write.
@@ -1482,8 +1482,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::deprecate_claim",
             "EventRepository::insert",
-            "WorkflowRepository::set_truth_value",
-            "WorkflowRepository::truth_value_of",
+            "WorkflowRepository::retire_if_live",
+            "WorkflowRepository::retired_at_of",
         ],
     ),
     // the existence check is the caller's viewed read (backlog 08061583);

@@ -1771,8 +1771,10 @@ async fn a_delegate_publishes_the_next_generation_and_the_submitter_is_inherited
     }
 }
 
-async fn workflow_truth(pool: &PgPool, wf: Uuid) -> f64 {
-    sqlx::query_scalar("SELECT truth_value FROM workflows WHERE id = $1")
+/// The row's `(truth_value, retired)`: a deprecation sets `retired_at` and
+/// leaves the belief alone (migration 364, backlog 99f6dd92).
+async fn workflow_truth(pool: &PgPool, wf: Uuid) -> (f64, bool) {
+    sqlx::query_as("SELECT truth_value, retired_at IS NOT NULL FROM workflows WHERE id = $1")
         .bind(wf)
         .fetch_one(pool)
         .await
@@ -1983,7 +1985,7 @@ async fn a_delegate_deprecates_its_operators_workflow(pool: PgPool) {
             .await
             .unwrap_or_else(|e| panic!("{label}: the delegate deprecates it: {e}"));
         assert!(
-            workflow_truth(&pool, wf).await < 0.5,
+            workflow_truth(&pool, wf).await.1,
             "{label}: deprecated: {out}"
         );
         let arms: Vec<(String, String, Option<String>)> = caller_writes(&pool, wf, w.d)

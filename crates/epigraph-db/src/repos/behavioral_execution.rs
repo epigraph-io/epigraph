@@ -583,7 +583,8 @@ impl BehavioralExecutionRepository {
     /// row per step, all sharing `created_at` and the goal embedding, so a
     /// per-row count would let one long report clear `min_executions` alone.
     ///
-    /// Deprecated workflows (`truth_value <= 0.1`) are excluded.
+    /// Deprecated workflows (`retired_at` set by `deprecate_workflow`;
+    /// lifecycle, not belief, backlog 99f6dd92) are excluded.
     /// `behavioral_executions` rows carry their workflow's tenancy under row
     /// security (migration 240); the joined `workflows` row carries its plan's tenancy under
     /// row security since migration 183 (ruling R-74), so run this on the
@@ -615,7 +616,7 @@ impl BehavioralExecutionRepository {
                 JOIN workflows w ON w.id = be.workflow_id
                 WHERE be.success = TRUE
                   AND be.goal_embedding IS NOT NULL
-                  AND w.truth_value > 0.1
+                  AND w.retired_at IS NULL
                 ORDER BY be.workflow_id, be.created_at, be.id
             ),
             query_vec AS (SELECT $1::vector AS vec)

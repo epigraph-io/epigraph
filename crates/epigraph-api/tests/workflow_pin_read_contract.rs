@@ -1362,11 +1362,11 @@ async fn the_app_role_no_longer_rewrites_workflow_truth_or_submitter(pool: PgPoo
 
     let (truth_rows, submitter_rows) =
         fixture::as_role(&pool, "epigraph_app", move |mut conn| async move {
-            let t = sqlx::query("UPDATE workflows SET truth_value = 0.05 WHERE id = $1")
+            let t = sqlx::query("UPDATE workflows SET retired_at = now() WHERE id = $1")
                 .bind(wf)
                 .execute(&mut *conn)
                 .await
-                .expect("the app role's truth UPDATE runs")
+                .expect("the app role's deprecation UPDATE runs")
                 .rows_affected();
             let s = sqlx::query(
                 "UPDATE workflows SET metadata = jsonb_set(metadata, '{epigraph_submitted_by}', \
@@ -1394,7 +1394,13 @@ async fn the_app_role_no_longer_rewrites_workflow_truth_or_submitter(pool: PgPoo
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_ne!(body["truth_value"].as_f64(), Some(0.05), "{body}");
+    let retired: bool =
+        sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
+            .bind(wf)
+            .fetch_one(&pool)
+            .await
+            .expect("lifecycle");
+    assert!(!retired, "the row was not deprecated: {body}");
     assert_eq!(
         body["properties"]["epigraph_submitted_by"],
         json!(curator.to_string())

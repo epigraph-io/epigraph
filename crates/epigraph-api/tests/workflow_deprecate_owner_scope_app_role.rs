@@ -104,8 +104,10 @@ async fn is_current(pool: &PgPool, id: Uuid) -> bool {
         .expect("claim")
 }
 
-async fn truth(pool: &PgPool, id: Uuid) -> f64 {
-    sqlx::query_scalar("SELECT truth_value FROM workflows WHERE id = $1")
+/// Whether the row is retired (`retired_at` set; migration 364, backlog
+/// 99f6dd92).
+async fn retired(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
         .bind(id)
         .fetch_one(pool)
         .await
@@ -115,7 +117,7 @@ async fn truth(pool: &PgPool, id: Uuid) -> f64 {
 /// The claim's half is never committed alone: with the row in a group the
 /// caller does not write, the request is refused (403), the claim stays
 /// current and the row live. Before this change it answered 200 and left the
-/// row at 1.0. Calibrations: a flat-only id, and a row in the caller's own
+/// row live. Calibrations: a flat-only id, and a row in the caller's own
 /// group, are deprecated as before.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_flat_deprecation_never_leaves_its_hierarchical_row_live(pool: PgPool) {
@@ -131,10 +133,7 @@ async fn a_flat_deprecation_never_leaves_its_hierarchical_row_live(pool: PgPool)
         "the row cannot be written, so nothing may be"
     );
     assert!(is_current(&pool, split).await, "the claim stays current");
-    assert!(
-        (truth(&pool, split).await - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, split).await, "row untouched");
 
     // CALIBRATION: a flat-only workflow is deprecated (no row is the normal
     // answer), and so is one whose row the caller writes.
@@ -145,5 +144,14 @@ async fn a_flat_deprecation_never_leaves_its_hierarchical_row_live(pool: PgPool)
     row_with_id(&pool, both, own).await;
     assert_eq!(deprecate(&router, both, owner).await, StatusCode::OK);
     assert!(!is_current(&pool, both).await);
-    assert!((truth(&pool, both).await - 0.05).abs() < 1e-12);
+    assert!(retired(&pool, both).await);
+    let truth: f64 = sqlx::query_scalar("SELECT truth_value FROM workflows WHERE id = $1")
+        .bind(both)
+        .fetch_one(&pool)
+        .await
+        .expect("row");
+    assert_eq!(
+        truth, 1.0,
+        "the mirrored row keeps its belief: lifecycle is retired_at, not truth_value"
+    );
 }

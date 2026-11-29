@@ -101,16 +101,18 @@ async fn the_tool_reads_the_vector_plan_and_digest(pool: PgPool) {
     assert_eq!(p["submitter"], json!(owner.to_string()));
 }
 
-/// `deprecate_workflow` writes the kill switch: the row reads 0.05 and the
-/// thesis, phase and step claims are no longer current. The frozen items and
+/// `deprecate_workflow` writes the kill switch: the row reads `retired` (its
+/// belief, `truth_value`, is kept; backlog 99f6dd92) and the thesis, phase and
+/// step claims are no longer current. The frozen items and
 /// their digest are unchanged: deprecation retires, it never rewrites.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_deprecated_workflow_reads_truth_0_05_with_its_frozen_items(pool: PgPool) {
+async fn a_deprecated_workflow_reads_retired_with_its_frozen_items(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let (_owner, token, viewer) = seed_caller(&pool, &["claims:write"]).await;
     let wf = ingest_vectors(&server, &viewer, &token).await;
     let before = plan(&server, &viewer, wf).await.expect("plan");
     assert_eq!(before["truth_value"], json!(1.0), "calibration: live row");
+    assert_eq!(before["retired"], json!(false), "calibration: live row");
 
     tools::workflows::deprecate_workflow(
         &server,
@@ -126,7 +128,12 @@ async fn a_deprecated_workflow_reads_truth_0_05_with_its_frozen_items(pool: PgPo
     .expect("the submitter deprecates its own workflow");
 
     let p = plan(&server, &viewer, wf).await.expect("plan");
-    assert_eq!(p["truth_value"], json!(0.05), "{p}");
+    assert_eq!(p["retired"], json!(true), "{p}");
+    assert_eq!(
+        p["truth_value"],
+        json!(1.0),
+        "the row's belief is kept: {p}"
+    );
     assert_items_are_the_vectors(&p);
     assert_eq!(p["digest_echo"], vectors()["ingest"]["wfd1"]);
     for item in p["items"].as_array().unwrap() {

@@ -1885,7 +1885,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `ClaimRepository::retire_for_workflow_deprecation`,
     // `WorkflowRepository::admin_deprecate_row` (migration 237's audited admin definer),
     // `WorkflowRepository::lock_lineages_for_deprecation`,
-    // `WorkflowRepository::set_truth_value_if_changed`; opener:
+    // `WorkflowRepository::retire_if_live`; opener:
     // `claim_helper::begin_caller_workflow_tx`; stamped: `WorkflowRepository::canonical_names_of`,
     // `executed_structural_claims`, `lineage_descendants`, on the caller's transaction under the
     // `workflows` forced row security; authority: `WorkflowRepository::name_has_hidden_rows_conn`
@@ -1903,14 +1903,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::lineage_descendants",
             "WorkflowRepository::lock_lineages_for_deprecation",
             "WorkflowRepository::name_has_hidden_rows_conn",
-            "WorkflowRepository::set_truth_value_if_changed",
+            "WorkflowRepository::retire_if_live",
             "claim_helper::begin_caller_workflow_tx",
             "refuse_a_live_row_left_behind",
             "workflow_authority::record_workflow_write",
         ],
     ),
-    // write: `ClaimRepository::deprecate_claim_if_current`, `WorkflowRepository::set_truth_value`,
-    // `WorkflowRepository::set_truth_value_if_changed`; opener:
+    // write: `ClaimRepository::deprecate_claim_if_current`, `WorkflowRepository::retire_if_live`
+    // (the root and each cascaded child); opener:
     // `claim_helper::begin_author_stamped_tx`; stamped: `WorkflowRepository::exists`; authority:
     // `refuse_a_live_row_left_behind` (refuses unless the row now reads deprecated).
     // `deprecate_hierarchical_workflow` now takes the viewer (its own entry).
@@ -1921,8 +1921,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::deprecate_claim_if_current",
             "ClaimRepository::deprecate_claim_if_current",
             "WorkflowRepository::exists",
-            "WorkflowRepository::set_truth_value",
-            "WorkflowRepository::set_truth_value_if_changed",
+            "WorkflowRepository::retire_if_live",
+            "WorkflowRepository::retire_if_live",
             "claim_helper::begin_author_stamped_tx",
             "refuse_a_live_row_left_behind",
         ],

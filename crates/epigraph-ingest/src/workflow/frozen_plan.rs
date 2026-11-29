@@ -163,6 +163,8 @@ pub struct FrozenPlanInput {
     pub goal: String,
     pub parent_id: Option<Uuid>,
     pub truth_value: f64,
+    /// The `workflows` row is retired (`retired_at` set).
+    pub retired: bool,
     pub submitter: Option<Uuid>,
     pub edges: Vec<ExecutesEdge>,
     /// The level-2 steps in `step_follows` chain order, as read. Copied to
@@ -198,8 +200,12 @@ pub struct FrozenPlan {
     pub generation: u32,
     pub goal: String,
     pub parent_id: Option<Uuid>,
-    /// The `workflows` row's truth; deprecation writes 0.05.
+    /// The `workflows` row's truth (belief; not its lifecycle).
     pub truth_value: f64,
+    /// `deprecate_workflow` retired the `workflows` row (`retired_at` set,
+    /// backlog 99f6dd92). A retired plan is still read in full.
+    #[serde(default)]
+    pub retired: bool,
     pub submitter: Option<Uuid>,
     /// Live, indexed, readable targets in `plan_index` order.
     pub items: Vec<FrozenPlanItem>,
@@ -354,6 +360,7 @@ pub fn assemble(input: FrozenPlanInput) -> FrozenPlan {
         goal: input.goal,
         parent_id: input.parent_id,
         truth_value: input.truth_value,
+        retired: input.retired,
         submitter: input.submitter,
         items,
         hidden_count,

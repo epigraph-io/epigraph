@@ -876,6 +876,7 @@ async fn find_workflow_post_embed(
                 metadata: row.metadata,
                 created_at: row.created_at,
                 truth_value: row.truth_value,
+                retired_at: row.retired_at,
                 similarity: 0.0, // text-fallback hit; no semantic similarity score
             };
             let steps = text_steps.remove(&scored.id).unwrap_or_default();
@@ -985,8 +986,9 @@ async fn attach_workflow_references(
 /// withheld rather than surfaced hollow.
 ///
 /// The truth floor is NOT re-applied here: both hierarchical queries already
-/// filter on `truth_value >= min_truth` in SQL, which is also what drops
-/// `deprecate_workflow`'s 0.05 rows.
+/// filter on `truth_value >= min_truth` in SQL, and drop a row
+/// `deprecate_workflow` retired (`retired_at`) unless `min_truth` opts in to
+/// retired rows (`WorkflowRepository::min_truth_includes_retired`).
 ///
 /// `conn` is the caller's viewer-stamped read (`EpiGraphMcpFull::read_as`).
 async fn hierarchical_workflow_result(
@@ -1826,10 +1828,11 @@ pub async fn deprecate_workflow(
     // whole call (`refuse_a_live_row_left_behind`) instead of committing the
     // claim's half alone. A row it cannot read was never written on this
     // stamp, before 237 either, and reads here as a flat-only id.
-    let row_rows =
-        epigraph_db::WorkflowRepository::set_truth_value_if_changed(&mut *tx, workflow_id, 0.05)
-            .await
-            .map_err(deprecate_write_error)?;
+    // The row's lifecycle is `retired_at` (migration 364, backlog 99f6dd92);
+    // its `truth_value` is belief and is not written.
+    let row_rows = epigraph_db::WorkflowRepository::retire_if_live(&mut *tx, workflow_id)
+        .await
+        .map_err(deprecate_write_error)?;
     if row_rows == 0 {
         refuse_a_live_row_left_behind(&mut tx, workflow_id, None).await?;
     }
@@ -1921,8 +1924,8 @@ pub async fn deprecate_workflow(
                 )
                 .await
                 .map_err(deprecate_write_error)?;
-                // Mirror onto the hierarchical row, if any.
-                epigraph_db::WorkflowRepository::set_truth_value(&mut *tx, child_id, 0.05)
+                // Mirror onto the hierarchical row, if any: retire it.
+                epigraph_db::WorkflowRepository::retire_if_live(&mut *tx, child_id)
                     .await
                     .map_err(deprecate_write_error)?;
                 // REPORT ONLY WHAT ACTUALLY FLIPPED. `deprecate_claim` returns
@@ -2006,9 +2009,9 @@ fn deprecate_target_not_found(workflow_id: uuid::Uuid) -> McpError {
     ))
 }
 
-/// After a `truth_value` write on the caller's stamp that changed nothing,
-/// refuse the deprecation (nothing is committed: the error drops the
-/// transaction) unless `workflow_id`'s row already reads deprecated.
+/// After a [`WorkflowRepository::retire_if_live`] on the caller's stamp that
+/// changed nothing, refuse the deprecation (nothing is committed: the error
+/// drops the transaction) unless `workflow_id`'s row already reads retired.
 ///
 /// Since migration 237 a `workflows` UPDATE reaches only a row whose owner
 /// group the session WRITES, and a filtered row raises nothing. The workflow
@@ -2024,18 +2027,16 @@ async fn refuse_a_live_row_left_behind(
     workflow_id: uuid::Uuid,
     not_found: Option<&(dyn Fn() -> McpError + Send + Sync)>,
 ) -> Result<(), McpError> {
-    let truth = epigraph_db::WorkflowRepository::truth_value_of(&mut *conn, workflow_id)
+    let lifecycle = epigraph_db::WorkflowRepository::retired_at_of(&mut *conn, workflow_id)
         .await
         .map_err(internal_error)?;
-    match truth {
-        Some(t) if (t - epigraph_db::WorkflowRepository::DEPRECATED_TRUTH).abs() < f64::EPSILON => {
-            Ok(())
-        }
+    match lifecycle {
+        Some(Some(_retired_at)) => Ok(()),
         None => match not_found {
             Some(answer) => Err(answer()),
             None => Ok(()),
         },
-        Some(_) => Err(invalid_params(format!(
+        Some(None) => Err(invalid_params(format!(
             "deprecate_workflow: hierarchical workflow {workflow_id} was not deprecated: the \
              database admits a change to a workflows row only from a writer of the row's owner \
              group, and this caller does not write it (it was admitted as the workflow's \
@@ -2068,7 +2069,8 @@ async fn refuse_a_live_row_left_behind(
 ///   claim the other is retiring.
 /// * Then authority is RE-CHECKED over every target under that lock (TOCTOU),
 ///   before any write; only those grants admit the write and drive the audit.
-/// * Per target: `workflows.truth_value` to 0.05, then every level 0-2 claim
+/// * Per target: `workflows.retired_at` set (its `truth_value`, belief, is not
+///   written; backlog 99f6dd92), then every level 0-2 claim
 ///   it executes that no live workflow outside the target set also executes
 ///   is retired (`is_current = false`, both ANN columns nulled). A claim a
 ///   live sibling still executes is kept and reported in
@@ -2196,10 +2198,10 @@ async fn deprecate_hierarchical_workflow(
         // admin definer, after the claims below so that the one audit row the
         // definer writes carries them. Any other arm writes here, and a write
         // that matched nothing refuses the call unless the row already reads
-        // deprecated (`refuse_a_live_row_left_behind`).
+        // retired (`refuse_a_live_row_left_behind`).
         let mut row_changed = 0;
         if !grant.is_admin() {
-            row_changed = WorkflowRepository::set_truth_value_if_changed(&mut *tx, row, 0.05)
+            row_changed = WorkflowRepository::retire_if_live(&mut *tx, row)
                 .await
                 .map_err(deprecate_write_error)?;
             if row_changed == 0 {
@@ -2230,7 +2232,7 @@ async fn deprecate_hierarchical_workflow(
         // its audit row (one definer call), or the provenance row of any other
         // authenticated arm.
         let mut details = serde_json::json!({
-            "truth_value_after": 0.05,
+            "row_retired": true,
             "retired_claim_ids": row_retired,
             "kept_shared_claim_ids": row_kept,
             "cascade": cascade,

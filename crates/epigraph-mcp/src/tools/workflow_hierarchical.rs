@@ -5,8 +5,9 @@
 //! workflow claims handled in `workflows.rs`.
 //!
 //! - `find_workflow_hierarchical` — ILIKE search over goal and a
-//!   hyphen-normalized canonical_name; filters by `min_truth` so deprecated
-//!   rows (truth=0.05) drop out by default. Each row lists its workflow
+//!   hyphen-normalized canonical_name; filters belief by `min_truth`, and
+//!   rows `deprecate_workflow` retired (`retired_at`) drop out unless
+//!   `min_truth` is at or below 0.05. Each row lists its workflow
 //!   references (`invokes`, `depends_on`, `related_to`, `alternative_of`;
 //!   backlog 41d7b27a), omitted when that lookup fails.
 //! - `list_workflows` — keyset-paginated enumeration of every hierarchical
@@ -63,9 +64,10 @@ pub async fn find_workflow_hierarchical(
 ) -> Result<CallToolResult, McpError> {
     let limit = params.limit.unwrap_or(10).clamp(1, 50);
     let resolve_to_latest = params.resolve_to_latest.unwrap_or(false);
-    // Default 0.3 hides deprecated rows (truth=0.05) while leaving room
-    // for future probabilistic discounting; callers can pass 0.0 to see
-    // the deprecated cemetery.
+    // Default 0.3 is a belief floor. Retired rows (`retired_at`, set by
+    // deprecate_workflow) are hidden unless min_truth is at or below 0.05
+    // (`WorkflowRepository::min_truth_includes_retired`): callers can pass 0.0
+    // to see the deprecated cemetery.
     let min_truth = params.min_truth.unwrap_or(0.3);
     // Cosine-similarity floor for embedding hits. 0.5 mirrors the
     // behavioral_affinity_lineage default used by flat find_workflow.
@@ -174,21 +176,21 @@ pub async fn find_workflow_hierarchical(
             "metadata": r.metadata,
             "created_at": r.created_at,
             "truth_value": r.truth_value,
+            "retired_at": r.retired_at,
         });
         if let Some(references) = references.as_mut() {
             let refs = references.remove(&r.id).unwrap_or_default();
             entry["references"] = serde_json::to_value(refs).map_err(internal_error)?;
         }
 
-        if let Some((head_id, head_generation, head_truth)) = lineage {
+        if let Some((head_id, head_generation, head_retired)) = lineage {
             entry["is_lineage_head"] = serde_json::json!(head_id == r.id);
             entry["lineage_head_generation"] = serde_json::json!(head_generation);
             // A deprecated head is still the head; it is disclosed, not hidden.
-            // Deprecated is the sentinel, not `min_truth` (backlog e3a003db):
-            // the same test the repo statement sorted on, and the REST route's.
-            entry["lineage_head_deprecated"] = serde_json::json!(
-                epigraph_db::WorkflowRepository::is_deprecated_truth(head_truth)
-            );
+            // Deprecated is `retired_at`, not `min_truth` or belief (backlogs
+            // e3a003db, 99f6dd92): the same test the repo statement sorted
+            // on, and the REST route's.
+            entry["lineage_head_deprecated"] = serde_json::json!(head_retired);
         }
 
         if resolve_to_latest {
@@ -214,19 +216,6 @@ pub async fn find_workflow_hierarchical(
 }
 
 // ── list_workflows ─────────────────────────────────────────────────────────
-
-/// The truth below which `list_workflows` counts a hierarchical generation as
-/// not live (its `head_deprecated`, and the live-generation lookup). It is
-/// `find_workflow_hierarchical`'s default `min_truth`.
-///
-/// This is NOT the rule `find_workflow_hierarchical` uses for its
-/// `lineage_head_deprecated` flag and its sort: that one is the deprecation
-/// sentinel, `WorkflowRepository::is_deprecated_truth` (the 0.05 that
-/// `deprecate_workflow` writes). The two agree for every truth value the
-/// server writes today (1.0 and 0.05) and differ for a generation whose
-/// truth lies in (0.05, 0.3), which this listing calls deprecated and
-/// `find_workflow_hierarchical` does not.
-const LIVE_MIN_TRUTH: f64 = 0.3;
 
 /// Where a `list_workflows` page starts. The enumeration walks the
 /// hierarchical lineages (keyed on `canonical_name`) and then the flat
@@ -314,10 +303,11 @@ pub async fn list_workflows(
                 ListWorkflowsCursor::Hierarchical(name) => Some(name.as_str()),
                 _ => None,
             };
+            // Live is `retired_at IS NULL` (backlog 99f6dd92), the same rule
+            // `find_workflow_hierarchical`'s `lineage_head_deprecated` uses.
             let mut rows = epigraph_db::WorkflowRepository::list_hierarchical_lineage_heads(
                 &mut *read,
                 after,
-                LIVE_MIN_TRUTH,
                 include_deprecated,
                 limit + 1,
             )
@@ -342,7 +332,8 @@ pub async fn list_workflows(
                     "parent_id": r.parent_id,
                     "created_at": r.created_at,
                     "truth_value": r.truth_value,
-                    "head_deprecated": r.truth_value < LIVE_MIN_TRUTH,
+                    "retired_at": r.retired_at,
+                    "head_deprecated": r.retired_at.is_some(),
                     "live_workflow_id": r.live_id,
                     "live_generation": r.live_generation,
                     "deprecated": r.live_id.is_none(),
