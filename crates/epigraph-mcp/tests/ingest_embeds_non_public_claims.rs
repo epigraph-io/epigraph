@@ -166,6 +166,7 @@ async fn a_private_spine_ingest_is_embedded(pool: PgPool) {
             extraction: extraction(doi, false),
             visibility: Some("private".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

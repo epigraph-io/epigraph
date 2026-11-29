@@ -301,6 +301,7 @@ async fn the_queued_entry_point_writes_the_paper_with_the_ingests_tenancy(pool: 
                 wait: Some(false),
                 visibility: Some("private".to_string()),
                 group_id: None,
+                workflow_id: None,
             },
             None,
         )

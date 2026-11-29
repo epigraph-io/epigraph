@@ -2692,6 +2692,12 @@ pub struct IngestDocumentParams {
     )]
     #[serde(default)]
     pub group_id: Option<String>,
+
+    #[schemars(
+        description = "Optional: the ingest workflow this ingest follows, as a `workflows` row UUID (what ingest_workflow returns and get_workflow_plan takes). Recorded, with the ingesting agent, the human it is bound to, its prompt snapshot and the time, on the paper's ingest entry (GET /api/v1/papers: `workflow_id`, `derived: false`), shown only to readers who may read that workflow. Only the first ingest of a paper by an agent is recorded. A workflow you cannot read is refused and nothing is written."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
 }
 
 /// Inline counterpart to `IngestDocumentParams`. Where `ingest_document`
@@ -2725,6 +2731,12 @@ pub struct IngestDocumentInlineParams {
     )]
     #[serde(default)]
     pub group_id: Option<String>,
+
+    #[schemars(
+        description = "Optional: the ingest workflow this ingest follows, as a `workflows` row UUID (what ingest_workflow returns and get_workflow_plan takes). Recorded, with the ingesting agent, the human it is bound to, its prompt snapshot and the time, on the paper's ingest entry (GET /api/v1/papers: `workflow_id`, `derived: false`), shown only to readers who may read that workflow. Only the first ingest of a paper by an agent is recorded. A workflow you cannot read is refused and nothing is written."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
 }
 
 /// Parameters for the `ingest_document_spine` MCP tool. Phase 1 of the
@@ -2750,6 +2762,12 @@ pub struct IngestDocumentSpineParams {
     )]
     #[serde(default)]
     pub group_id: Option<String>,
+
+    #[schemars(
+        description = "Optional: the ingest workflow this ingest follows, as a `workflows` row UUID (what ingest_workflow returns and get_workflow_plan takes). Recorded, with the ingesting agent, the human it is bound to, its prompt snapshot and the time, on the paper's ingest entry (GET /api/v1/papers: `workflow_id`, `derived: false`), shown only to readers who may read that workflow. Only the first ingest of a paper by an agent is recorded. A workflow you cannot read is refused and nothing is written."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

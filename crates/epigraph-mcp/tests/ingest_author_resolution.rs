@@ -287,6 +287,7 @@ async fn ingest_wait(
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -638,6 +639,7 @@ async fn a_bad_agent_id_is_refused_before_the_paper_row_on_the_queued_path(pool:
                 wait: Some(false),
                 visibility: Some("public".to_string()),
                 group_id: None,
+                workflow_id: None,
             },
             None,
         )
@@ -677,6 +679,7 @@ async fn a_bad_agent_id_is_refused_before_the_paper_row_on_the_queued_path(pool:
             wait: Some(false),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -703,6 +706,7 @@ async fn a_bad_agent_id_is_refused_before_the_paper_row_on_the_queued_path(pool:
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -744,6 +748,7 @@ async fn spine(server: &EpiGraphMcpFull, pool: &PgPool, extraction: DocumentExtr
             extraction,
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -953,6 +958,7 @@ async fn an_mcp_server_refuses_to_replace_a_name_derived_author_and_writes_nothi
                 wait,
                 visibility: Some("public".to_string()),
                 group_id: None,
+                workflow_id: None,
             },
             None,
         )
@@ -1261,6 +1267,7 @@ async fn an_explicit_id_equal_to_another_entrys_name_derived_node_is_refused(poo
             wait: None,
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
