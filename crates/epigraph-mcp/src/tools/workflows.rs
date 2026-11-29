@@ -206,7 +206,7 @@ async fn assess_workflow_promotion(
     // write, all without an error.
     //
     // The run counts come from `behavioral_executions`, whose rows carry
-    // their workflow's tenancy (migration 240), and `success_stats` also
+    // their workflow's tenancy (migration 240), and `promotion_stats` also
     // counts only the runs of a workflow `viewer` reads: a
     // public `variant_of` edge to a private parent no longer discloses that
     // parent's success record. All three reads share this one stamped read,
@@ -219,16 +219,24 @@ async fn assess_workflow_promotion(
         .await
         .map_err(internal_error)?;
 
+    // Only the runs that COUNT TOWARD PROMOTION (migration 363, backlog
+    // cbfd49bf): a hierarchical run reported by the workflow's submitter, its
+    // operator or an admin, a flat workflow claim's run, and every run
+    // recorded before 363. A reader without authority over the workflow
+    // still reports (its run moves the plan's counters) but cannot move the
+    // verdict.
     let variant =
-        BehavioralExecutionRepository::success_stats(&mut *read, viewer, variant_id, window)
+        BehavioralExecutionRepository::promotion_stats(&mut *read, viewer, variant_id, window)
             .await
             .map_err(internal_error)?;
 
     let parent = match parent_id {
         None => (0, 0),
-        Some(pid) => BehavioralExecutionRepository::success_stats(&mut *read, viewer, pid, window)
-            .await
-            .map_err(internal_error)?,
+        Some(pid) => {
+            BehavioralExecutionRepository::promotion_stats(&mut *read, viewer, pid, window)
+                .await
+                .map_err(internal_error)?
+        }
     };
     read.commit().await.map_err(internal_error)?;
 
@@ -1320,6 +1328,11 @@ pub async fn report_workflow_outcome(
             server.scoped.as_ref(),
             viewer,
             server.embedder.as_ref(),
+            &crate::tools::workflow_authority::ReporterAuthority {
+                server,
+                auth,
+                viewer,
+            },
             workflow_id,
             params.success,
             &step_executions,

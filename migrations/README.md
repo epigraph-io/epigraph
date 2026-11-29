@@ -5526,6 +5526,38 @@ the commit that closes it. No block is open.
   custodian's admin arm answers false on its read-write transactions; and measure whether the
   admin-scope switch is armed (armed, AK03 reads `epigraph_is_elevated()` instead). **Applied to throwaway databases only, NOT to any
   deployed database.**
+- **363**: `reporter_owned_outcome_rows` (backlog 1b2a760b, with 6b864266, 8a6d11e3 and
+  cbfd49bf). A hierarchical outcome report from a reader WITHOUT authority over the workflow
+  (not its submitter, the submitter's operator, an agent acting for either, a live writer of its
+  owner group, or the audited admin path), and the per-step `behavioral_executions` rows it
+  writes, are owned by the reporter's own default write group (`epigraph_writer_group()`,
+  `visibility = 'group'`), so its `outcome_details` and run details are no longer published to
+  every reader of a public plan; a reporter with no such group is refused (42501). Only reports
+  from the submitter, its operator or an admin count toward promotion. (1)
+  `workflow_outcome_reports` gains `owner_group_id`, `visibility` (062's shape and constraint
+  names), `reporter_owned` and `counts_for_promotion`; the backfill gives every existing report
+  its workflow's CURRENT pair (who read it under 221) and counts only the recorded submitter's
+  reports. A BEFORE INSERT stamp (`workflow_outcome_reports_inherit_tenancy`) and a follow
+  trigger on `workflows` (plan-tenanted reports follow a re-tenanted plan; reporter-owned ones
+  stay); 221's EXISTS read/insert policies are replaced by tier-A predicates on the row's own
+  columns (a reporter-owned row also needs a written group and a READABLE workflow); 221's three
+  elevated refusals are kept; maintenance gets SELECT, UPDATE for the follow. (2)
+  `behavioral_executions` gains `reporter_owned` and `counts_for_promotion` (existing runs
+  count; an undeclared new run counts on a flat workflow claim and not on a `workflows` row).
+  240's stamp and two follow functions are re-stated (md5 preconditions on 240's bodies) with
+  the reporter-owned arm and `AND NOT be.reporter_owned`; `behavioral_executions_insert` gains
+  the reporter-owned arm. The plan counters on `workflows.metadata` keep aggregating every
+  report. Pinned by `epigraph-db/tests/reporter_owned_outcome_rows.rs` (app role: an outsider's
+  report and run are its group's, unreadable to others, counted by the counters, replayed by
+  key and not counted for promotion; authority reports keep the plan's tenancy; a plan change
+  moves only plan-tenanted rows; refusals; the backfill from 362; the undo's refusal, flag,
+  verbatim 240 bodies and re-apply) and `epigraph-mcp/tests/reporter_owned_outcome_reports.rs`.
+  Undo: `docs/runbooks/363-undo.sql` (refuses while reporter-owned rows exist unless
+  `epigraph.undo_363_widen = 'on'`, an operator decision: it widens them). **Deploy order:**
+  migrate before or with the binary; an older binary keeps working (plan tenancy as before), its
+  hierarchical runs simply stop counting toward promotion. Apply as a superuser or maintenance
+  login when reports exist (BEX01). **Applied to throwaway databases only, NOT to any deployed
+  database.**
 
 ## `-- no-transaction` migrations
 

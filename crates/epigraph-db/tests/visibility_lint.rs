@@ -3835,6 +3835,31 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          on the same transaction as the counters it records, all or nothing.",
     ),
     (
+        "workflow.rs",
+        "reporter_write_group",
+        "SELECT public.epigraph_writer_group(): reads no table row of any tenant, only the \
+         session principal's own default write group from its stamp (migration 114's rule), \
+         which a report from a caller without workflow authority is owned by (migration 363); \
+         a Viewer parameter would have nothing to filter.",
+    ),
+    (
+        "behavioral_execution.rs",
+        "create_reported",
+        "INSERT INTO `behavioral_executions` of one hierarchical report step row with the \
+         reporter's standing (migration 363): the database stamps the row with its workflow's \
+         tenancy or the reporter's own write group and admits it only for a session that reads \
+         that workflow, so a Viewer parameter would have nothing to add. Runs on the report's \
+         stamped transaction, all or nothing.",
+    ),
+    (
+        "behavioral_execution.rs",
+        "insert",
+        "The one INSERT INTO `behavioral_executions` behind `create` and `create_reported`; \
+         the row's tenancy is stamped by the database at INSERT and its policy admits it only \
+         for a session that reads the run's workflow (migrations 240 and 363), so a Viewer \
+         parameter would have nothing to add.",
+    ),
+    (
         "claim_theme.rs",
         "create",
         "INSERT INTO `claim_themes` (no row security). Widened so a theme row commits only with \

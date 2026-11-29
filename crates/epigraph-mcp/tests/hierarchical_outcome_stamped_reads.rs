@@ -472,6 +472,7 @@ async fn a_member_resolves_the_appended_step_after_the_plan(pool: PgPool) {
             run_label: None,
             goal_text: None,
         },
+        None,
     )
     .await
     .expect("the report is recorded");
@@ -1429,6 +1430,7 @@ async fn refusals(
             run_label: None,
             goal_text: None,
         },
+        None,
     )
     .await;
     let delegated = epigraph_mcp::tools::workflows::report_workflow_outcome(

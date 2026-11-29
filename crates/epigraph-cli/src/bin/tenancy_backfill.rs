@@ -2830,6 +2830,25 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLOSED (the host skips every owner-role schedule), but with a
     // misleading reason, which this entry reports.
     ("epigraph_role_owner_may_run", 360),
+    // 363 (backlog 1b2a760b), an outcome report's stamp from its workflow (or
+    // from the reporter's own write group, for a report from a caller without
+    // authority over it). Its read of the FORCEd `workflows` is admitted for
+    // every writer by `epigraph_definer_bypass()` (the owner). Under a
+    // non-member owner it is filtered to what the session reads, so a report
+    // on a workflow the session cannot read is refused 23503 instead of
+    // 42501: fail CLOSED (loud). 240's stamp, re-stated by 363, keeps its
+    // entry above.
+    ("epigraph_workflow_outcome_report_inherit_tenancy", 363),
+    // 363, the reports-follow-their-workflow re-stamp (AFTER UPDATE of a
+    // `workflows` row's pair), 240's follow for plan-tenanted reports. Its
+    // UPDATE is admitted by `workflow_outcome_reports_maintenance_update`
+    // (`epigraph_bypass()` or `epigraph_definer_bypass()`) and needs the
+    // owner's SELECT, UPDATE on the table (363 grants them to
+    // `epigraph_maintenance`). Under a non-member owner a re-tenant from any
+    // other session matches no report or is refused: fail OPEN (quiet, the
+    // narrowed plan's reports keep the old pair) or CLOSED (42501, the
+    // re-tenant refused), as for 240's follow.
+    ("epigraph_workflow_outcome_reports_follow", 363),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5993,6 +6012,9 @@ mod definer_register_tests {
         "epigraph_group_role_bindings_reown_role_edges",
         // 356: the declared agent scopes audit.
         "epigraph_agent_scopes_audit",
+        // 363: the outcome-report tenancy stamp and its follow.
+        "epigraph_workflow_outcome_report_inherit_tenancy",
+        "epigraph_workflow_outcome_reports_follow",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

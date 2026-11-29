@@ -2450,7 +2450,7 @@ impl EpiGraphMcpFull {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         self.reject_if_read_only()?;
-        tools::workflow_hierarchical::report_hierarchical_outcome(self, viewer, params).await
+        tools::workflow_hierarchical::report_hierarchical_outcome(self, viewer, params, auth).await
     }
 
     #[tool(

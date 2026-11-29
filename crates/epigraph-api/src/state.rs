@@ -1305,6 +1305,37 @@ const MIGRATION_240_MARKERS: &[&str] = &[
     "epigraph_claim_behavioral_executions_follow",
 ];
 
+/// The tenancy triggers **migration 363** (backlog 1b2a760b) adds, as
+/// `(relation, trigger)`: the stamp that gives a `workflow_outcome_reports`
+/// row its workflow's pair (or the reporter's own, for a report from a caller
+/// without authority over the workflow) at INSERT, and the trigger that
+/// re-stamps the plan-tenanted reports when their `workflows` row changes its
+/// pair. A dropped follow trigger is the silent case: the reports of a
+/// narrowed plan stay readable to its old readers.
+///
+/// Required **only when one of [`MIGRATION_363_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_363: &[(&str, &str)] = &[
+    (
+        "workflow_outcome_reports",
+        "workflow_outcome_reports_inherit_tenancy",
+    ),
+    (
+        "workflows",
+        "workflows_workflow_outcome_reports_inherit_tenancy",
+    ),
+];
+
+/// The markers that migration 363 has run: the two functions its triggers
+/// use. Any one present means 363 ran; its documented undo
+/// (`docs/runbooks/363-undo.sql`) drops both.
+#[cfg(feature = "db")]
+const MIGRATION_363_MARKERS: &[&str] = &[
+    "epigraph_workflow_outcome_report_inherit_tenancy",
+    "epigraph_workflow_outcome_reports_follow",
+];
+
 impl AppState {
     /// Create new application state with the given configuration (no database)
     #[cfg(not(feature = "db"))]
@@ -2170,6 +2201,9 @@ impl AppState {
     ///   * [`TENANCY_TRIGGERS_240`] is required only once any of
     ///     [`MIGRATION_240_MARKERS`] — 240's stamp and follow functions — is
     ///     present.
+    ///   * [`TENANCY_TRIGGERS_363`] is required only once any of
+    ///     [`MIGRATION_363_MARKERS`] — 363's report stamp and follow functions
+    ///     — is present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2219,6 +2253,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_074.iter())
                 .chain(TENANCY_TRIGGERS_210.iter())
                 .chain(TENANCY_TRIGGERS_240.iter())
+                .chain(TENANCY_TRIGGERS_363.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
         )
@@ -2245,6 +2280,7 @@ impl AppState {
                 .iter()
                 .copied()
                 .chain(MIGRATION_240_MARKERS.iter().copied())
+                .chain(MIGRATION_363_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         )
@@ -2256,6 +2292,9 @@ impl AppState {
         let migration_240_applied = markers
             .iter()
             .any(|m| MIGRATION_240_MARKERS.contains(&m.as_str()));
+        let migration_363_applied = markers
+            .iter()
+            .any(|m| MIGRATION_363_MARKERS.contains(&m.as_str()));
 
         // 074 ran iff `claims_block_widening` is installed. It is created in
         // section 4, ahead of section 5's `DROP DEFAULT`, so this marker cannot
@@ -2271,6 +2310,9 @@ impl AppState {
         }
         if migration_240_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_240);
+        }
+        if migration_363_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_363);
         }
 
         let mut missing: Vec<String> = Vec::new();

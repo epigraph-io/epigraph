@@ -389,6 +389,7 @@ pub async fn report_hierarchical_outcome(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: ReportHierarchicalOutcomeParams,
+    auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     let workflow_id =
         Uuid::parse_str(&params.workflow_id).map_err(|_| invalid_uuid("workflow_id"))?;
@@ -397,6 +398,11 @@ pub async fn report_hierarchical_outcome(
         server.scoped.as_ref(),
         viewer,
         server.embedder.as_ref(),
+        &crate::tools::workflow_authority::ReporterAuthority {
+            server,
+            auth,
+            viewer,
+        },
         workflow_id,
         params.success,
         &params.step_executions,
@@ -472,6 +478,71 @@ fn outcome_response(
     response
 }
 
+/// How a hierarchical outcome report learns what its reporter is to the
+/// workflow (migration 363, backlog 1b2a760b): asked on the report's OWN
+/// stamped transaction, after the counters moved and before any row is
+/// written, so the standing and the rows it decides commit together.
+///
+/// The transports answer with the workflow-authority rule every workflow
+/// mutation uses (`workflow_authority::ReporterAuthority` here, the HTTP
+/// route's own twin); a fixed [`epigraph_db::ReporterStanding`] answers
+/// itself.
+#[async_trait::async_trait]
+pub trait ReporterStandingProbe: Send + Sync {
+    /// The reporter's standing over `workflow_id`, read on `conn`.
+    ///
+    /// # Errors
+    /// An internal error when the authority read fails; never a refusal (a
+    /// reporter without authority is [`epigraph_db::ReporterStanding::Outsider`]).
+    async fn standing(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        workflow_id: Uuid,
+    ) -> Result<epigraph_db::ReporterStanding, McpError>;
+}
+
+#[async_trait::async_trait]
+impl ReporterStandingProbe for epigraph_db::ReporterStanding {
+    async fn standing(
+        &self,
+        _conn: &mut sqlx::PgConnection,
+        _workflow_id: Uuid,
+    ) -> Result<epigraph_db::ReporterStanding, McpError> {
+        Ok(*self)
+    }
+}
+
+/// Refuse an [`epigraph_db::ReporterStanding::Outsider`] that writes no
+/// default group, before any row is written: its report and runs would be
+/// owned by that group, and the database would refuse them with a bare
+/// 42501. Shared with the HTTP route, which words its own answer.
+///
+/// # Errors
+/// The refusal, or an internal error if the read fails.
+pub async fn require_outsider_write_group(
+    conn: &mut sqlx::PgConnection,
+    standing: epigraph_db::ReporterStanding,
+) -> Result<(), McpError> {
+    if !standing.reporter_owned() {
+        return Ok(());
+    }
+    match epigraph_db::WorkflowRepository::reporter_write_group(&mut *conn)
+        .await
+        .map_err(internal_error)?
+    {
+        Some(_) => Ok(()),
+        None => Err(crate::errors::invalid_params(OUTSIDER_WITHOUT_GROUP)),
+    }
+}
+
+/// The refusal [`require_outsider_write_group`] answers, shared with the HTTP
+/// route.
+pub const OUTSIDER_WITHOUT_GROUP: &str =
+    "you have no authority over this workflow (its submitter, the submitter's operator, an \
+     agent acting for either, a writer of its owner group, or an admin), so your report and its \
+     step rows are owned by your own group and readable only there; you write no such group \
+     (no live personal group). Nothing was written.";
+
 /// The `goal_text` the step rows fall back to when a report names no goal.
 const GOAL_PLACEHOLDER: &str = "hierarchical";
 
@@ -496,6 +567,7 @@ pub async fn do_report_hierarchical_outcome_with_embedder(
     scoped: Option<&epigraph_db::ScopedPool>,
     viewer: &epigraph_db::visibility::Viewer,
     embedder: &dyn epigraph_embeddings::EmbeddingService,
+    standing: &dyn ReporterStandingProbe,
     workflow_id: Uuid,
     success: bool,
     step_executions: &[HierarchicalStepExecution],
@@ -520,6 +592,7 @@ pub async fn do_report_hierarchical_outcome_with_embedder(
     do_report_hierarchical_outcome_as(
         scoped,
         viewer,
+        standing,
         workflow_id,
         success,
         step_executions,
@@ -635,6 +708,7 @@ pub const UNRESOLVED_STEPS_LOG: &str =
 pub async fn do_report_hierarchical_outcome_as(
     scoped: Option<&epigraph_db::ScopedPool>,
     viewer: &epigraph_db::visibility::Viewer,
+    standing: &dyn ReporterStandingProbe,
     workflow_id: Uuid,
     success: bool,
     step_executions: &[HierarchicalStepExecution],
@@ -694,6 +768,13 @@ pub async fn do_report_hierarchical_outcome_as(
         }
         epigraph_db::HierarchicalOutcomeRecord::Recorded(counters) => counters,
     };
+    // 3b. What the reporter is to the workflow (migration 363), on this
+    //     transaction: a reporter without authority over it writes rows owned
+    //     by its own group that do not count toward promotion; the counters
+    //     above aggregate every report. A replay (above) answers the stored
+    //     result whatever the standing is now.
+    let standing = standing.standing(&mut tx, workflow_id).await?;
+    require_outsider_write_group(&mut tx, standing).await?;
     let quality = quality.unwrap_or(if success { 1.0 } else { 0.0 });
 
     // 4. Resolve step_index → step_claim_id via this workflow's `executes`
@@ -737,10 +818,11 @@ pub async fn do_report_hierarchical_outcome_as(
             step_claim_id,
             run_label: run_label.map(str::to_string),
         };
-        epigraph_db::BehavioralExecutionRepository::create(
+        epigraph_db::BehavioralExecutionRepository::create_reported(
             &mut *tx,
             row,
             goal_embedding_pgvec.as_deref(),
+            standing,
         )
         .await
         .map_err(internal_error)?;
@@ -766,6 +848,7 @@ pub async fn do_report_hierarchical_outcome_as(
             run_label,
             outcome_details: meta.outcome_details,
             result: &result,
+            standing,
         },
     )
     .await
@@ -853,6 +936,7 @@ mod tests {
         do_report_hierarchical_outcome_as(
             Some(&scoped),
             &test_viewer(pool).await,
+            &epigraph_db::ReporterStanding::PlanTenant,
             workflow_id,
             success,
             step_executions,
@@ -881,6 +965,7 @@ mod tests {
             Some(&scoped),
             &test_viewer(pool).await,
             embedder,
+            &epigraph_db::ReporterStanding::PlanTenant,
             workflow_id,
             success,
             step_executions,
@@ -1406,6 +1491,7 @@ mod tests {
         let err = do_report_hierarchical_outcome_as(
             None,
             &test_viewer(&pool).await,
+            &epigraph_db::ReporterStanding::PlanTenant,
             workflow_id,
             true,
             &two_steps(),
@@ -1456,6 +1542,7 @@ mod tests {
         let r = do_report_hierarchical_outcome_as(
             Some(&scoped),
             &test_viewer(pool).await,
+            &epigraph_db::ReporterStanding::PlanTenant,
             workflow_id,
             success,
             &two_steps(),

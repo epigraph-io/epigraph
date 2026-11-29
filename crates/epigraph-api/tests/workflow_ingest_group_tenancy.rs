@@ -2203,6 +2203,7 @@ async fn mcp_reports(
             run_label: None,
             goal_text: None,
         },
+        None,
     )
     .await;
     let delegated = epigraph_mcp::tools::workflows::report_workflow_outcome(
