@@ -409,14 +409,19 @@ impl RateLimitSettings {
 
     /// Read and parse the variables from the process environment.
     pub fn from_env() -> Result<Self, String> {
-        let var = |name: &str| std::env::var(name).ok();
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Read and parse the variables through `get` (a variable's value, `None`
+    /// when unset): [`Self::from_env`] without the process environment.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         Self::parse(
-            var(RATE_LIMIT_ENV).as_deref(),
-            var(RATE_LIMIT_RPM_ENV).as_deref(),
-            var(RATE_LIMIT_GLOBAL_RPM_ENV).as_deref(),
-            var(TRUSTED_PROXIES_ENV).as_deref(),
+            get(RATE_LIMIT_ENV).as_deref(),
+            get(RATE_LIMIT_RPM_ENV).as_deref(),
+            get(RATE_LIMIT_GLOBAL_RPM_ENV).as_deref(),
+            get(TRUSTED_PROXIES_ENV).as_deref(),
         )?
-        .with_address_rpm(var(RATE_LIMIT_ADDRESS_RPM_ENV).as_deref())
+        .with_address_rpm(get(RATE_LIMIT_ADDRESS_RPM_ENV).as_deref())
     }
 
     /// The per-address limiter (backlog 20210eaa), or `None` when
