@@ -735,9 +735,11 @@ async fn the_delta_is_read_only_and_a_run_changes_nothing(pool: PgPool) {
     );
 }
 
-/// The delta's source names no write path: its own module and the binary.
-/// Comments are stripped first, so a doc that NAMES a write path (to say it
-/// is not called) does not trip it.
+/// The delta's source names no write path: its own module, the binary, and
+/// the repository its SQL moved into (backlog c6a964f8). Comments are stripped
+/// first, so a doc that NAMES a write path (to say it is not called) does not
+/// trip it. The repository matters on its own: the cascade and the sweeps call
+/// its shared selections outside the delta's READ ONLY transaction.
 #[test]
 fn the_delta_calls_no_write_path() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -767,17 +769,23 @@ fn the_delta_calls_no_write_path() {
         ".begin(",
         ".commit(",
     ];
-    for rel in [
-        "src/supersede_delta.rs",
-        "src/supersede_delta/r173.rs",
-        "../epigraph-cli/src/bin/supersede_belief_delta.rs",
+    // (file, a token only the right file holds): the repository does not
+    // call `run_read_only`, so it is anchored on its own type.
+    for (rel, anchor) in [
+        ("src/supersede_delta.rs", "run_read_only"),
+        ("src/supersede_delta/r173.rs", "run_read_only"),
+        (
+            "../epigraph-cli/src/bin/supersede_belief_delta.rs",
+            "run_read_only",
+        ),
+        (
+            "../epigraph-db/src/repos/supersede_delta.rs",
+            "pub struct SupersedeDeltaRepository",
+        ),
     ] {
         let path = root.join(rel);
         let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{rel}: {e}"));
-        assert!(
-            src.contains("run_read_only"),
-            "{rel}: the pin reads the right file"
-        );
+        assert!(src.contains(anchor), "{rel}: the pin reads the right file");
         for (n, line) in src.lines().enumerate() {
             let code = line.split("//").next().unwrap_or("");
             for f in forbidden {
