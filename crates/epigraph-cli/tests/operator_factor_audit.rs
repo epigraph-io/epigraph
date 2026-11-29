@@ -12,6 +12,12 @@
 //! application session could have forged it (an UPDATE or an INSERT on
 //! `factors`), and one decomposition row (`X_decomposes_to`) that the verb must
 //! never touch.
+//!
+//! The binary runs on a NOSUPERUSER login in `epigraph_maintenance`, the role
+//! the operator binary connects as in production: the deletes, the
+//! regeneration's mint, the reverse's re-insert and the audit rows are proved
+//! writable by that role with no migration. The fixture itself is seeded on
+//! the superuser pool.
 
 mod viewer_fixture;
 
@@ -40,14 +46,36 @@ impl Run {
     }
 }
 
-async fn run_op(pool: &PgPool, args: &[&str]) -> Run {
+/// A NOSUPERUSER login in `epigraph_maintenance`: `(role, dsn)`. The test
+/// drops the role ([`drop_login`]) when it is done.
+async fn maintenance_login(pool: &PgPool) -> (String, String) {
     let url = fixture::database_url_for(pool).await;
+    let role = format!("factor_audit_maint_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!(
+        "CREATE ROLE {role} LOGIN PASSWORD 'probe-only' NOSUPERUSER IN ROLE epigraph_maintenance"
+    ))
+    .execute(pool)
+    .await
+    .expect("create role");
+    let (scheme, rest) = url.split_once("://").expect("scheme");
+    let (_, host) = rest.split_once('@').expect("credentials");
+    (role.clone(), format!("{scheme}://{role}:probe-only@{host}"))
+}
+
+async fn drop_login(pool: &PgPool, role: &str) {
+    sqlx::query(&format!("DROP ROLE {role}"))
+        .execute(pool)
+        .await
+        .expect("drop role");
+}
+
+fn run_op(dsn: &str, args: &[&str]) -> Run {
     let out = Command::new(BIN)
         .args(args)
         .env("RUST_LOG", "warn")
         .env_remove("DATABASE_URL")
         .env_remove("MAINTENANCE_DATABASE_URL")
-        .env(DSN_ENV, &url)
+        .env(DSN_ENV, dsn)
         .output()
         .expect("spawn epigraph-operator");
     Run {
@@ -64,13 +92,7 @@ fn scratch_dir() -> PathBuf {
 }
 
 /// A dry run (`apply = None`) or an apply of the reviewed dry run.
-async fn audit(
-    pool: &PgPool,
-    operator: Uuid,
-    classes: &str,
-    out: &Path,
-    apply: Option<&Path>,
-) -> Run {
+fn audit(dsn: &str, operator: Uuid, classes: &str, out: &Path, apply: Option<&Path>) -> Run {
     let op = operator.to_string();
     let mut args = vec![
         "factor-audit",
@@ -94,10 +116,10 @@ async fn audit(
             "pre-217 factor audit",
         ]);
     }
-    run_op(pool, &args).await
+    run_op(dsn, &args)
 }
 
-async fn reverse(pool: &PgPool, operator: Uuid, manifest: &Path, apply: bool) -> Run {
+fn reverse(dsn: &str, operator: Uuid, manifest: &Path, apply: bool) -> Run {
     let op = operator.to_string();
     let mut args = vec![
         "factor-audit-reverse",
@@ -111,7 +133,7 @@ async fn reverse(pool: &PgPool, operator: Uuid, manifest: &Path, apply: bool) ->
     if apply {
         args.push("--apply");
     }
-    run_op(pool, &args).await
+    run_op(dsn, &args)
 }
 
 /// Every `factors` row, `to_jsonb(row)::text`, sorted: byte-exact.
@@ -182,6 +204,9 @@ async fn forge_factor(pool: &PgPool, vars: [Uuid; 2], props: &str, descr: &str) 
 }
 
 struct Fx {
+    /// The maintenance login the binary runs on: (role, dsn).
+    role: String,
+    dsn: String,
     operator: Uuid,
     ok: Vec<Uuid>,
     /// (class letter, forged factor id)
@@ -191,10 +216,22 @@ struct Fx {
     x: Uuid,
     /// The decomposition edge whose (BP-read) factor is C2.
     e_dec: Uuid,
+    /// That C2 row: the measurement put it in X (its edge is a decomposition).
+    dec: Uuid,
+    /// A legacy unkeyed `directional_support` row on a decomposition pair:
+    /// BP does not read it (X here), the measurement put it in A.
+    x_from_a: Uuid,
+    /// An in-force `contradicts` edge on the C1 row's FORGED pair, whose
+    /// trigger insert lost the slot to the forged row: factorless once the C1
+    /// row is deleted (and not refilled by its regeneration).
+    e_freed: Uuid,
+    /// The B row's one `bp_messages` row.
+    bp_message: Uuid,
 }
 
 #[allow(clippy::too_many_lines)]
 async fn seed(pool: &PgPool) -> Fx {
+    let (role, dsn) = maintenance_login(pool).await;
     let (operator, _) = fixture::seed_human_operator(pool, "operator").await;
     let (author, _) = fixture::seed_agent_with_group(pool, "author").await;
     let mut k = Vec::new();
@@ -226,7 +263,7 @@ async fn seed(pool: &PgPool) -> Fx {
 
     // PREMISE: every row the trigger minted classifies OK.
     let dir = scratch_dir();
-    let r = audit(pool, operator, ALL, &dir.join("premise.jsonl"), None).await;
+    let r = audit(&dsn, operator, ALL, &dir.join("premise.jsonl"), None);
     assert!(
         r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t0"),
         "PREMISE: the trigger's own factors are all OK: {}",
@@ -246,6 +283,18 @@ async fn seed(pool: &PgPool) -> Fx {
         c1,
     )
     .await;
+    // A second `contradicts` edge on the forged pair: its trigger insert
+    // loses the `(type, pair, frame)` slot to the forged row (ON CONFLICT DO
+    // NOTHING), so it has no factor of its own.
+    let e_freed = edge(pool, k[5], k[0], "contradicts", "{}").await;
+    let freed_has: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM factors WHERE properties->>'source_edge_id' = $1::text",
+    )
+    .bind(e_freed)
+    .fetch_one(pool)
+    .await
+    .expect("count");
+    assert_eq!(freed_has, 0, "PREMISE: the forged C1 row holds its slot");
     let (c2, _) = factor_of(pool, e_c2).await;
     exec(
         pool,
@@ -280,6 +329,15 @@ async fn seed(pool: &PgPool) -> Fx {
         b,
     )
     .await;
+    let bp_message: Uuid = sqlx::query_scalar(
+        "INSERT INTO bp_messages (direction, factor_id, variable_id, message) \
+         VALUES ('factor_to_var', $1, $2, '{\"belief\": 0.5}'::jsonb) RETURNING id",
+    )
+    .bind(b)
+    .bind(k[4])
+    .fetch_one(pool)
+    .await
+    .expect("a BP message of the B row");
     let a = forge_factor(pool, [k[5], k[6]], "{}", "a hand-written factor").await;
     // A framed factor with no source edge (the shape a framed writer leaves):
     // the dry run counts it for the operator's review.
@@ -329,7 +387,26 @@ async fn seed(pool: &PgPool) -> Fx {
     .fetch_one(pool)
     .await
     .expect("forge a factor on a decomposition edge");
+    // A legacy row with no key at all, a `directional_support` on a
+    // decomposition pair: BP does not read it (`bp_readable_factor_sql`), so
+    // it is the sweep's; the measurement, which looked only at keys and
+    // edges, counted it as A.
+    edge(pool, k[4], k[6], "decomposes_to", "{}").await;
+    let x_from_a: Uuid = sqlx::query_scalar(
+        "INSERT INTO factors (factor_type, variable_ids, potential, description, properties) \
+         VALUES ('directional_support', ARRAY[LEAST($1::uuid, $2::uuid), GREATEST($1::uuid, $2::uuid)], \
+                 jsonb_build_object('forward_strength', 0.0::float8, 'reverse_strength', 0.6::float8, \
+                                    'source_var', $1::text), \
+                 'a legacy decomposition factor', '{}'::jsonb) RETURNING id",
+    )
+    .bind(k[4])
+    .bind(k[6])
+    .fetch_one(pool)
+    .await
+    .expect("forge a legacy decomposition factor");
     Fx {
+        role,
+        dsn,
         operator,
         ok,
         forged: vec![
@@ -346,7 +423,21 @@ async fn seed(pool: &PgPool) -> Fx {
         regen,
         x,
         e_dec,
+        dec,
+        x_from_a,
+        e_freed,
+        bp_message,
     }
+}
+
+/// The `record: deleted` line of factor `id` in a manifest.
+fn manifest_line(path: &Path, id: Uuid) -> serde_json::Value {
+    let text = std::fs::read_to_string(path).expect("read the manifest");
+    text.lines()
+        .skip(1)
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a manifest line"))
+        .find(|v| v["id"] == id.to_string())
+        .unwrap_or_else(|| panic!("factor {id} is not in {}", path.display()))
 }
 
 fn line_with(stdout: &str, prefix: &str, needles: &[&str]) -> bool {
@@ -355,19 +446,33 @@ fn line_with(stdout: &str, prefix: &str, needles: &[&str]) -> bool {
         .any(|l| l.starts_with(prefix) && needles.iter().all(|n| l.contains(n)))
 }
 
+async fn bp_message_exists(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM bp_messages WHERE id = $1)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("bp_messages")
+}
+
 /// Each forged row is in exactly its class (E taking the row the measurement
-/// calls A, reported as `E-FROM`); the apply deletes exactly the reviewed
-/// rows, regenerates each C row's factor as the trigger minted it, leaves the
-/// OK rows and the decomposition row alone, writes one audit row; a second
-/// dry run selects nothing; and the reversal restores the `factors` table
-/// byte-for-byte.
+/// calls A, reported as `E-FROM`), and every row records the measurement's
+/// class: the C2 row on a decomposition edge was the measurement's X
+/// (`MEASURED-AS`), and the legacy unkeyed row on a decomposition pair, the
+/// measurement's A, is left to the sweep (`X-FROM`). The apply, on a
+/// maintenance login, deletes exactly the reviewed rows (their `bp_messages`
+/// with them), regenerates each C row's factor as the trigger minted it,
+/// leaves the OK and decomposition rows alone, writes one audit row naming
+/// both manifests' hashes; a second dry run selects nothing; and the reversal
+/// restores the `factors` table byte-for-byte (`bp_messages` are not
+/// restored: BP re-derives them).
 #[sqlx::test(migrations = "../../migrations")]
+#[allow(clippy::too_many_lines)]
 async fn factor_audit_repairs_each_class_and_reverses_exactly(pool: PgPool) {
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let dry = dir.join("dry.jsonl");
     let before = factors(&pool).await;
-    let r = audit(&pool, fx.operator, ALL, &dry, None).await;
+    let r = audit(&fx.dsn, fx.operator, ALL, &dry, None);
     assert_eq!(r.code, 0, "{}", r.show());
     for (class, id) in &fx.forged {
         assert!(
@@ -400,8 +505,47 @@ async fn factor_audit_repairs_each_class_and_reverses_exactly(pool: PgPool) {
         "{}",
         r.show()
     );
+    // The reconciliation with the measurement, both ways.
+    assert!(
+        r.stdout
+            .contains("MEASURED-AS\tC2_type_mismatch\tX_decomposes_to\t1\t")
+            && r.stdout.contains("X-FROM\tA_null_source_edge\t1\t")
+            && r.stdout
+                .lines()
+                .filter(|l| l.starts_with("X-FROM\t"))
+                .count()
+                == 1
+            && r.stdout
+                .lines()
+                .filter(|l| l.starts_with("MEASURED-AS\t"))
+                .count()
+                == 1,
+        "{}",
+        r.show()
+    );
+    let dec = manifest_line(&dry, fx.dec);
+    assert_eq!(dec["class"], "C2_type_mismatch", "{dec}");
+    assert_eq!(dec["kit_class"], "X_decomposes_to", "{dec}");
+    let c1 = fx.forged.iter().find(|f| f.0 == "C1").unwrap().1;
+    let c1_line = manifest_line(&dry, c1);
+    assert_eq!(
+        c1_line["freed_slot_edges"], 1,
+        "the C1 delete frees its forged pair's slot for edge {}, which its regeneration does \
+         not refill: {c1_line}",
+        fx.e_freed
+    );
+    // The B row was its edge's own factor with a rewritten key: deleting it
+    // leaves that edge factorless too.
+    let b_line = manifest_line(&dry, fx.forged.iter().find(|f| f.0 == "B").unwrap().1);
+    assert_eq!(b_line["freed_slot_edges"], 1, "{b_line}");
+    assert!(
+        r.stdout.contains("FREED-SLOT-EDGES\t2\t") && r.stdout.contains("BP-MESSAGES\t1\t"),
+        "{}",
+        r.show()
+    );
     assert!(
         !r.stdout.contains(&fx.x.to_string())
+            && !r.stdout.contains(&fx.x_from_a.to_string())
             && !fx.ok.iter().any(|o| r.stdout.contains(&o.to_string())),
         "an OK or decomposition row is never selected: {}",
         r.show()
@@ -410,7 +554,7 @@ async fn factor_audit_repairs_each_class_and_reverses_exactly(pool: PgPool) {
 
     let applied = dir.join("apply.jsonl");
     let e_dec_s = fx.e_dec.to_string();
-    let r = audit(&pool, fx.operator, ALL, &applied, Some(&dry)).await;
+    let r = audit(&fx.dsn, fx.operator, ALL, &applied, Some(&dry));
     assert_eq!(r.code, 0, "{}", r.show());
     assert!(
         r.stdout.contains("deleted: 9")
@@ -425,6 +569,10 @@ async fn factor_audit_repairs_each_class_and_reverses_exactly(pool: PgPool) {
         .await
         .expect("count");
     assert_eq!(left, 0, "every reviewed row is deleted");
+    assert!(
+        !bp_message_exists(&pool, fx.bp_message).await,
+        "a deleted factor's BP messages go with it"
+    );
     for (e, original) in &fx.regen {
         assert_eq!(
             &factor_of(&pool, *e).await.1,
@@ -433,35 +581,66 @@ async fn factor_audit_repairs_each_class_and_reverses_exactly(pool: PgPool) {
         );
     }
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM factors WHERE id = ANY($1)")
-        .bind([fx.ok.clone(), vec![fx.x]].concat())
+        .bind([fx.ok.clone(), vec![fx.x, fx.x_from_a]].concat())
         .fetch_one(&pool)
         .await
         .expect("count");
-    assert_eq!(kept, 3, "the OK and decomposition rows stay");
+    assert_eq!(kept, 4, "the OK and decomposition rows stay");
     assert_eq!(events(&pool, "operator.factors_audited").await, 1);
-    let again = audit(&pool, fx.operator, ALL, &dir.join("again.jsonl"), None).await;
+    let d: serde_json::Value = sqlx::query_scalar(
+        "SELECT details FROM security_events WHERE event_type = 'operator.factors_audited'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the audit row");
+    let header_line = std::fs::read_to_string(&applied)
+        .expect("the apply manifest")
+        .lines()
+        .next()
+        .expect("a header")
+        .to_string();
+    assert_eq!(
+        d["manifest_header_sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            header_line.as_bytes()
+        )),
+        "the audit row names the apply manifest's header: {d}"
+    );
+    assert_eq!(
+        d["reviewed_sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            std::fs::read(&dry).expect("the dry manifest")
+        )),
+        "the audit row names the reviewed manifest: {d}"
+    );
+    let again = audit(&fx.dsn, fx.operator, ALL, &dir.join("again.jsonl"), None);
     assert!(
         again.code == 0 && again.stdout.contains("SELECTED-FACTORS\t0"),
         "{}",
         again.show()
     );
 
-    let dry_rev = reverse(&pool, fx.operator, &applied, false).await;
+    let dry_rev = reverse(&fx.dsn, fx.operator, &applied, false);
     assert_eq!(dry_rev.code, 0, "{}", dry_rev.show());
     assert_ne!(
         factors(&pool).await,
         before,
         "a dry reversal writes nothing"
     );
-    let rev = reverse(&pool, fx.operator, &applied, true).await;
+    let rev = reverse(&fx.dsn, fx.operator, &applied, true);
     assert_eq!(rev.code, 0, "{}", rev.show());
     assert_eq!(
         factors(&pool).await,
         before,
         "the reversal restores every factor byte-for-byte"
     );
+    assert!(
+        !bp_message_exists(&pool, fx.bp_message).await,
+        "the reversal does not restore BP messages"
+    );
     assert_eq!(events(&pool, "operator.factors_audit_reversed").await, 1);
     std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
 }
 
 /// A selection that changed between the review and the apply (a new dangling
@@ -472,7 +651,7 @@ async fn factor_audit_apply_refuses_a_selection_that_changed_since_review(pool: 
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let dry = dir.join("dry.jsonl");
-    let r = audit(&pool, fx.operator, "B", &dry, None).await;
+    let r = audit(&fx.dsn, fx.operator, "B", &dry, None);
     assert!(r.stdout.contains("SELECTED-FACTORS\t1"), "{}", r.show());
     let (author, _) = fixture::seed_agent_with_group(&pool, "late author").await;
     let k = [
@@ -488,7 +667,7 @@ async fn factor_audit_apply_refuses_a_selection_that_changed_since_review(pool: 
     .await;
     let before = factors(&pool).await;
     let applied = dir.join("apply.jsonl");
-    let r = audit(&pool, fx.operator, "B", &applied, Some(&dry)).await;
+    let r = audit(&fx.dsn, fx.operator, "B", &applied, Some(&dry));
     assert_eq!(r.code, 1, "{}", r.show());
     assert!(
         r.stderr.contains("not the reviewed dry run's") && r.stderr.contains("1 row(s) added"),
@@ -499,6 +678,54 @@ async fn factor_audit_apply_refuses_a_selection_that_changed_since_review(pool: 
     assert!(!applied.exists(), "no apply manifest");
     assert_eq!(events(&pool, "operator.factors_audited").await, 0);
     std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
+}
+
+/// The operator reviewed the framed A row; before the apply its frame moved
+/// (what `epigraph_promote_hypothesis_factors`, open to the application role,
+/// does to a factor). It is still the same id in the same class, but not the
+/// row that was reviewed: the apply refuses and writes nothing (no row, no
+/// manifest, no audit row).
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_apply_refuses_a_reviewed_row_that_changed_in_place(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let a = fx.forged.iter().find(|f| f.0 == "A").unwrap().1;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&fx.dsn, fx.operator, "A", &dry, None);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("SELECTED-FACTORS\t1")
+            && r.stdout.contains("WITH-FRAME\tA_null_source_edge\t1"),
+        "{}",
+        r.show()
+    );
+    exec(&pool, "UPDATE factors SET frame_id = NULL WHERE id = $1", a).await;
+    // PREMISE: the selection by id and class is unchanged.
+    let probe = audit(&fx.dsn, fx.operator, "A", &dir.join("probe.jsonl"), None);
+    assert!(
+        line_with(
+            &probe.stdout,
+            "SAMPLE\tA_null_source_edge",
+            &[&a.to_string()]
+        ) && probe.stdout.contains("SELECTED-FACTORS\t1"),
+        "PREMISE: {}",
+        probe.show()
+    );
+    let before = factors(&pool).await;
+    let applied = dir.join("apply.jsonl");
+    let r = audit(&fx.dsn, fx.operator, "A", &applied, Some(&dry));
+    assert_eq!(r.code, 1, "{}", r.show());
+    assert!(
+        r.stderr.contains("changed since the review"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    assert!(!applied.exists(), "no apply manifest");
+    assert_eq!(events(&pool, "operator.factors_audited").await, 0);
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
 }
 
 /// A minted factor changed after the apply: the reversal refuses the whole
@@ -508,9 +735,9 @@ async fn factor_audit_reverse_refuses_when_a_minted_row_changed(pool: PgPool) {
     let fx = seed(&pool).await;
     let dir = scratch_dir();
     let dry = dir.join("dry.jsonl");
-    assert_eq!(audit(&pool, fx.operator, "C3", &dry, None).await.code, 0);
+    assert_eq!(audit(&fx.dsn, fx.operator, "C3", &dry, None).code, 0);
     let applied = dir.join("apply.jsonl");
-    let r = audit(&pool, fx.operator, "C3", &applied, Some(&dry)).await;
+    let r = audit(&fx.dsn, fx.operator, "C3", &applied, Some(&dry));
     assert_eq!(r.code, 0, "{}", r.show());
     let (minted, _) = factor_of(&pool, fx.regen[2].0).await;
     exec(
@@ -520,7 +747,7 @@ async fn factor_audit_reverse_refuses_when_a_minted_row_changed(pool: PgPool) {
     )
     .await;
     let before = factors(&pool).await;
-    let rev = reverse(&pool, fx.operator, &applied, true).await;
+    let rev = reverse(&fx.dsn, fx.operator, &applied, true);
     assert_eq!(rev.code, 1, "{}", rev.show());
     assert!(
         rev.stderr.contains("no longer exactly as recorded"),
@@ -530,4 +757,5 @@ async fn factor_audit_reverse_refuses_when_a_minted_row_changed(pool: PgPool) {
     assert_eq!(factors(&pool).await, before, "nothing is written");
     assert_eq!(events(&pool, "operator.factors_audit_reversed").await, 0);
     std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
 }

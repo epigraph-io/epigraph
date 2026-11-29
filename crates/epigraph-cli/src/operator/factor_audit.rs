@@ -34,16 +34,26 @@
 //! | `OK` | matches its edge |
 //!
 //! The A-D order and their tests restate the read-only measurement the
-//! operator ran before ruling, with one difference: that measurement put
-//! every factor keyed to a `decomposes_to` EDGE in X, but BP reads such a row
-//! unless its own key says `decomposes_to`, and the sweep (which takes exactly
-//! the rows BP does not read) never selects it. X here is the sweep's set
-//! exactly, so no factor BP reads is left to neither tool: such a row is C2,
-//! and its regeneration mints nothing. E is decided before A-D because a factor on a
-//! missing or retired claim can be neither kept nor regenerated (the mint
-//! skips an edge with a non-current endpoint), so the A-D counts are the
-//! measurement's minus the rows E takes; the dry run prints, for each E row,
-//! the class the measurement gave it (`E-FROM`), so the two reconcile. The
+//! operator ran before ruling, with two differences, and every row records
+//! the class that measurement gave it (`kit_class`) so the counts reconcile:
+//!
+//! * X. The measurement put in X every factor whose key OR whose edge's
+//!   relationship is `decomposes_to`. BP reads a factor keyed to a
+//!   `decomposes_to` edge unless its own key says `decomposes_to`, and the
+//!   sweep (which takes exactly the rows BP does not read) never selects it;
+//!   and BP does not read a legacy unkeyed `directional_support` row on a
+//!   decomposition pair, which the measurement put in A. X here is the
+//!   sweep's set exactly, so no factor BP reads is left to neither tool: the
+//!   first row is C2 (its regeneration mints nothing), the second X. The dry
+//!   run prints `MEASURED-AS <class> X_decomposes_to <n>` for the first and
+//!   `X-FROM <measurement class> <n>` for the second.
+//! * E is decided before A-D because a factor on a missing or retired claim
+//!   can be neither kept nor regenerated (the mint skips an edge with a
+//!   non-current endpoint), so the A-D counts are the measurement's minus the
+//!   rows E takes; the dry run prints, for each E row, the class the
+//!   measurement gave it (`E-FROM`).
+//!
+//! The
 //! expected `(type, pair, potential)` is the edge INSERT trigger's mapping, as
 //! `REGENERATE_EDGE_FACTORS_SQL` (epigraph-db) states it over a set: every
 //! factor an edge's trigger mints classifies `OK`, and every row this verb
@@ -65,10 +75,13 @@
 //!
 //! `bp_messages` of a deleted factor go with it (`ON DELETE CASCADE`); the
 //! manifest counts them. Deleting a factor that holds a `(type, pair)` slot
-//! frees it: an in-force edge on the same pair with no factor of its own is
-//! then factorless until a mint fills it. The manifest counts such edges per
-//! row (`freed_slot_edges`) so the operator can measure them; this verb does
-//! not mint for them.
+//! frees it: an in-force edge on the same pair with no factor of its own (its
+//! trigger insert lost the slot to this row) is then factorless until a mint
+//! fills it. A C1 or C2 row's regeneration refills its edge's slot, not the
+//! forged one it frees. The manifest counts such edges per row
+//! (`freed_slot_edges`, every class; an edge this run regenerates is not
+//! counted) so the operator can measure them; this verb does not mint for
+//! them.
 //!
 //! # Dry run, review, apply
 //!
@@ -83,13 +96,16 @@
 //!    `claims` are row-secured, and a hidden edge would look dangling), locks
 //!    the reviewed ids `FOR UPDATE` and re-classifies;
 //! 2. refuses, before writing anything, unless the live selection equals the
-//!    reviewed one exactly, id for id and class for class;
+//!    reviewed one exactly, id for id and class for class, and every reviewed
+//!    row is still the whole row the review recorded (`to_jsonb` equality: a
+//!    framed row whose frame moved since, say, still classifies the same);
 //! 3. writes `--manifest-out` (mode `apply`) with every row it will delete and
 //!    fsyncs it; deletes exactly those rows; regenerates; appends every row it
 //!    minted and fsyncs again;
 //! 4. checks that no selected id remains and that every minted row classifies
-//!    `OK`, writes one `security_events` row (`operator.factors_audited`), and
-//!    commits. Any check that fails rolls everything back.
+//!    `OK`, writes one `security_events` row (`operator.factors_audited`,
+//!    naming the apply manifest's header hash and the reviewed manifest's
+//!    file hash), and commits. Any check that fails rolls everything back.
 //!
 //! # Reversal (`factor-audit-reverse --manifest <apply manifest>`)
 //!
@@ -104,7 +120,6 @@
 
 use anyhow::{anyhow, bail, Context};
 use epigraph_db::repos::factor::bp_readable_factor_sql;
-use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,6 +136,8 @@ pub const LOCK_NAME: &str = "epigraph.operator.factor_audit";
 pub const EVENT_APPLY: &str = "operator.factors_audited";
 /// `security_events.event_type` of an applied reversal.
 pub const EVENT_REVERSE: &str = "operator.factors_audit_reversed";
+/// The class this verb never selects: `decomposes_to_factor_sweep`'s rows.
+const X_CLASS: &str = "X_decomposes_to";
 
 /// A selectable class (see the module doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -220,9 +237,16 @@ pub fn parse_classes(raw: &[String]) -> anyhow::Result<Vec<Class>> {
 }
 
 /// The classifier: every factor (or, with `restrict`, those whose id is in
-/// `$1`), except the `OK` and `X_decomposes_to` rows, with its class, the
-/// class the read-only measurement gave it (`kit_class`: the same order
-/// without E), its parsed source edge, and its writer shape.
+/// `$1`) that is not `OK` and not an `X_decomposes_to` row the measurement
+/// also put in X, with its class, the class the read-only measurement gave it
+/// (`kit_class`), its parsed source edge, and its writer shape.
+///
+/// The two classes are computed independently over the same A-D arms:
+/// `kit_class` puts first the measurement's X (the factor's key OR its
+/// edge's relationship is `decomposes_to`) and has no E; `class` puts first
+/// this verb's X (`NOT bp_readable_factor_sql()`), then E. So an
+/// `X_decomposes_to` row is returned only when the measurement counted it in
+/// another class (the `X-FROM` reconciliation), and never selected.
 fn classify_sql(restrict: bool) -> String {
     format!(
         r#"-- VISIBILITY-EXEMPT: maintenance read; the factor audit runs on the privileged connection.
@@ -265,9 +289,8 @@ fn classify_sql(restrict: bool) -> String {
                            END AS score) ms
                ) m ON e.id IS NOT NULL
          ), k AS (
-             SELECT j.id, j.seid, j.description, j.frame_id,
-                    CASE WHEN j.hidden THEN 'X_decomposes_to'
-                         WHEN NOT j.has_key THEN 'A_null_source_edge'
+             SELECT j.id, j.seid, j.description, j.frame_id, j.hidden,
+                    CASE WHEN NOT j.has_key THEN 'A_null_source_edge'
                          WHEN j.seid IS NULL THEN 'A2_unparseable_source_edge'
                          WHEN j.edge_id IS NULL THEN 'B_dangling_edge'
                          WHEN j.source_type <> 'claim' OR j.target_type <> 'claim'
@@ -277,15 +300,19 @@ fn classify_sql(restrict: bool) -> String {
                            OR lower(j.relationship) = 'decomposes_to' THEN 'C2_type_mismatch'
                          WHEN j.potential <> j.map_pot THEN 'C3_potential_mismatch'
                          WHEN NOT j.edge_in_force THEN 'D_edge_retracted'
-                         ELSE 'OK' END AS kit_cls,
+                         ELSE 'OK' END AS base_cls,
+                    lower(COALESCE(j.properties->>'relationship', '')) = 'decomposes_to'
+                      OR lower(COALESCE(j.relationship, '')) = 'decomposes_to' AS kit_x,
                     EXISTS (SELECT 1 FROM unnest(j.variable_ids) v
                               LEFT JOIN claims c ON c.id = v
                              WHERE c.id IS NULL OR NOT COALESCE(c.is_current, true)) AS gone
                FROM j
          ), c AS (
              SELECT k.*,
-                    CASE WHEN k.kit_cls <> 'X_decomposes_to' AND k.gone
-                         THEN 'E_retired_or_missing_claim' ELSE k.kit_cls END AS cls
+                    CASE WHEN k.kit_x THEN 'X_decomposes_to' ELSE k.base_cls END AS kit_cls,
+                    CASE WHEN k.hidden THEN 'X_decomposes_to'
+                         WHEN k.gone THEN 'E_retired_or_missing_claim'
+                         ELSE k.base_cls END AS cls
                FROM k
          )
          SELECT id, cls, kit_cls, seid,
@@ -295,6 +322,7 @@ fn classify_sql(restrict: bool) -> String {
                 frame_id IS NOT NULL AS framed
            FROM c
           WHERE cls NOT IN ('OK', 'X_decomposes_to')
+             OR (cls = 'X_decomposes_to' AND kit_cls <> 'X_decomposes_to')
           ORDER BY id"#,
         filter = if restrict { "WHERE f.id = ANY($1)" } else { "" },
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE,
@@ -306,9 +334,15 @@ fn classify_sql(restrict: bool) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Classified {
     pub id: Uuid,
-    /// The class name (never `OK` or `X_decomposes_to`).
+    /// The class name (never `OK`; `X_decomposes_to` only when `kit_class`
+    /// is another class, and such a row is never selectable).
     pub class: String,
-    /// The measurement's class (the same order without E).
+    /// The class the read-only measurement gave the row: its X first (the
+    /// key or the edge's relationship is `decomposes_to`), then the same A-D
+    /// arms, and no E. It differs from `class` for E rows, for a factor
+    /// keyed to a `decomposes_to` edge whose own key names another
+    /// relationship (measurement X, here C2), and for a legacy unkeyed row on
+    /// a decomposition pair (measurement A, here X).
     pub kit_class: String,
     pub source_edge_id: Option<Uuid>,
     /// `trigger`, `migration_011`, `other` or `none` (from `description`).
@@ -379,15 +413,24 @@ struct Selected {
     row: String,
 }
 
-/// The whole rows of `ids`, their `bp_messages`, and (for a row that is only
-/// deleted) the in-force claim-to-claim edges on its pair, of a relationship
-/// mapped to its type, that no factor outside `ids` is keyed to: the edges
-/// left factorless on the slot it frees.
+/// The whole rows of `ids`, their `bp_messages`, and the in-force
+/// claim-to-claim edges on each row's pair, of a relationship mapped to its
+/// type, that no factor outside `ids` is keyed to and that this run does not
+/// regenerate: the edges left factorless on the `(type, pair)` slot the
+/// delete frees. That holds for a regenerated row too: a C1 row's forged pair
+/// and a C2 row's forged type are slots its regeneration does not refill (it
+/// mints its edge's own slot), while a C3 row's slot is its own edge's, which
+/// is regenerated and so not counted.
 async fn fetch_selected(
     conn: &mut PgConnection,
     sel: &[Classified],
 ) -> anyhow::Result<Vec<Selected>> {
     let ids: Vec<Uuid> = sel.iter().map(|c| c.id).collect();
+    let regenerated: Vec<Uuid> = sel
+        .iter()
+        .filter(|c| Class::of_name(&c.class).is_some_and(Class::regenerates))
+        .filter_map(|c| c.source_edge_id)
+        .collect();
     let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
         "-- VISIBILITY-EXEMPT: maintenance read; the factor audit runs on the privileged connection.
          SELECT f.id, to_jsonb(f)::text,
@@ -417,11 +460,13 @@ async fn fetch_selected(
             AND lower(e.relationship) <> 'decomposes_to'
             AND ft.factor_type = s.factor_type
             AND {in_force}
+            AND NOT (e.id = ANY($2))
             AND NOT EXISTS (SELECT 1 FROM keyed WHERE keyed.k = e.id::text)
           GROUP BY s.id",
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE,
     ))
     .bind(&ids)
+    .bind(&regenerated)
     .fetch_all(&mut *conn)
     .await
     .context("counting the edges a delete leaves factorless")?;
@@ -434,15 +479,10 @@ async fn fetch_selected(
                 .get(&c.id)
                 .cloned()
                 .ok_or_else(|| anyhow!("factor {} vanished while it was read", c.id))?;
-            let regen = Class::of_name(&c.class).is_some_and(Class::regenerates);
             Ok(Selected {
                 c: c.clone(),
                 bp_messages,
-                freed_slot_edges: if regen {
-                    0
-                } else {
-                    freed.get(&c.id).copied().unwrap_or(0)
-                },
+                freed_slot_edges: freed.get(&c.id).copied().unwrap_or(0),
                 row,
             })
         })
@@ -635,11 +675,13 @@ fn deleted_line(s: &Selected) -> Value {
 fn print_selection(
     out: &mut dyn Write,
     sel: &[Selected],
+    x_from: &BTreeMap<String, usize>,
     report: &mut Report,
     sample: usize,
 ) -> anyhow::Result<()> {
     let mut shapes: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut e_from: BTreeMap<String, usize> = BTreeMap::new();
+    let mut measured_as: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut framed: BTreeMap<String, usize> = BTreeMap::new();
     let mut samples: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
     for s in sel {
@@ -652,6 +694,10 @@ fn print_selection(
         }
         if s.c.class == Class::E.name() {
             *e_from.entry(s.c.kit_class.clone()).or_default() += 1;
+        } else if s.c.kit_class != s.c.class {
+            *measured_as
+                .entry((s.c.class.clone(), s.c.kit_class.clone()))
+                .or_default() += 1;
         }
         let v = samples.entry(s.c.class.clone()).or_default();
         if v.len() < sample {
@@ -685,6 +731,20 @@ fn print_selection(
              or retired claim is E here)"
         )?;
     }
+    for ((class, kit), n) in &measured_as {
+        writeln!(
+            out,
+            "MEASURED-AS\t{class}\t{kit}\t{n}\t(rows of this class the measurement counted in \
+             {kit}: keyed to a decomposes_to edge, but BP reads them)"
+        )?;
+    }
+    for (kit, n) in x_from {
+        writeln!(
+            out,
+            "X-FROM\t{kit}\t{n}\t(rows BP does not read, left to decomposes_to_factor_sweep, that \
+             the measurement counted in {kit}; never selected here)"
+        )?;
+    }
     for (class, ids) in &samples {
         for id in ids {
             writeln!(out, "SAMPLE\t{class}\t{id}")?;
@@ -706,32 +766,6 @@ fn print_selection(
     Ok(())
 }
 
-async fn write_audit(
-    conn: &mut PgConnection,
-    event_type: &str,
-    operator: Uuid,
-    details: Value,
-) -> anyhow::Result<()> {
-    let (client_addr, _) = SecurityEventRepository::connection_origin_conn(conn).await?;
-    SecurityEventRepository::log_conn(
-        conn,
-        &SecurityEventRow {
-            id: Uuid::new_v4(),
-            event_type: event_type.to_string(),
-            agent_id: Some(operator),
-            success: Some(true),
-            details,
-            ip_address: client_addr,
-            user_agent: None,
-            correlation_id: None,
-            created_at: chrono::Utc::now(),
-        },
-    )
-    .await
-    .context("writing the audit row")?;
-    Ok(())
-}
-
 /// Classify, and on `--apply` repair: see the module doc.
 ///
 /// # Errors
@@ -744,7 +778,8 @@ pub async fn run(
 ) -> anyhow::Result<Report> {
     let mut report = Report::default();
     let names: Vec<&str> = opts.classes.iter().map(|c| c.name()).collect();
-    let reviewed: Option<BTreeMap<Uuid, String>> = match &opts.reviewed {
+    // id -> (class, the whole row `to_jsonb` text) as the dry run recorded it.
+    let reviewed: Option<BTreeMap<Uuid, (String, String)>> = match &opts.reviewed {
         None => None,
         Some(p) => {
             let m = read_manifest(p)?;
@@ -753,7 +788,13 @@ pub async fn run(
             }
             let mut ids = BTreeMap::new();
             for l in &m.deleted {
-                ids.insert(uuid_of(l, "id")?, str_of(l, "class")?.to_string());
+                ids.insert(
+                    uuid_of(l, "id")?,
+                    (
+                        str_of(l, "class")?.to_string(),
+                        str_of(l, "row")?.to_string(),
+                    ),
+                );
             }
             Some(ids)
         }
@@ -777,8 +818,14 @@ pub async fn run(
             .await
             .context("locking the reviewed factors")?;
     }
-    let live: Vec<Classified> = classify(&mut tx, None)
-        .await?
+    let all = classify(&mut tx, None).await?;
+    // Rows this verb leaves to the decomposition sweep that the measurement
+    // counted in another class, by that class.
+    let mut x_from: BTreeMap<String, usize> = BTreeMap::new();
+    for c in all.iter().filter(|c| c.class == X_CLASS) {
+        *x_from.entry(c.kit_class.clone()).or_default() += 1;
+    }
+    let live: Vec<Classified> = all
         .into_iter()
         .filter(|c| names.contains(&c.class.as_str()))
         .collect();
@@ -790,12 +837,13 @@ pub async fn run(
     )?;
     if let Some(r) = &reviewed {
         let now: BTreeMap<Uuid, String> = live.iter().map(|c| (c.id, c.class.clone())).collect();
-        if &now != r {
-            let added = now.keys().filter(|k| !r.contains_key(k)).count();
-            let missing = r.keys().filter(|k| !now.contains_key(k)).count();
+        let was: BTreeMap<Uuid, String> = r.iter().map(|(k, v)| (*k, v.0.clone())).collect();
+        if now != was {
+            let added = now.keys().filter(|k| !was.contains_key(k)).count();
+            let missing = was.keys().filter(|k| !now.contains_key(k)).count();
             let moved = now
                 .iter()
-                .filter(|(k, v)| r.get(k).is_some_and(|w| w != *v))
+                .filter(|(k, v)| was.get(k).is_some_and(|w| w != *v))
                 .count();
             bail!(
                 "the live selection is not the reviewed dry run's ({added} row(s) added, \
@@ -803,9 +851,25 @@ pub async fn run(
                  new dry run and review it"
             );
         }
+        // The same ids in the same classes is not the same rows: a row the
+        // operator reviewed may have changed since (another frame, another
+        // potential) and still classify the same. Under the FOR UPDATE lock,
+        // every reviewed row must still be exactly the row the review shows.
+        let (ids, rows): (Vec<Uuid>, Vec<String>) =
+            r.iter().map(|(k, v)| (*k, v.1.clone())).unzip();
+        let exact = exact_rows(&mut tx, &ids, &rows).await?;
+        if exact != ids.len() as i64 {
+            bail!(
+                "{} of the {} reviewed factor(s) changed since the review (whole-row comparison \
+                 with the dry run's manifest); nothing was written: run a new dry run and \
+                 review it",
+                ids.len() as i64 - exact,
+                ids.len()
+            );
+        }
     }
     let sel = fetch_selected(&mut tx, &live).await?;
-    print_selection(out, &sel, &mut report, opts.sample)?;
+    print_selection(out, &sel, &x_from, &mut report, opts.sample)?;
     let header = json!({
         "kind": MANIFEST_KIND,
         "mode": if opts.apply { "apply" } else { "dry_run" },
@@ -815,8 +879,12 @@ pub async fn run(
         "reason": opts.reason,
         "rows": sel.len(),
         "by_class": report.by_class,
+        "x_from": x_from,
         "created_at": chrono::Utc::now().to_rfc3339(),
     });
+    // `ManifestFile::line` writes the header with `serde_json::to_writer`,
+    // the same bytes as `to_string`.
+    let header_sha256 = super::restrict::sha256_hex(serde_json::to_string(&header)?.as_bytes());
     let mut mf = ManifestFile::create(&opts.manifest_out)?;
     mf.line(&header)?;
     for s in &sel {
@@ -920,7 +988,11 @@ pub async fn run(
         bail!("{left} selected factor(s) remain after the delete; rolled back");
     }
     let minted_ids: Vec<Uuid> = minted.iter().map(|m| m.0).collect();
-    let not_ok = classify(&mut tx, Some(&minted_ids)).await?;
+    let not_ok: Vec<Classified> = classify(&mut tx, Some(&minted_ids))
+        .await?
+        .into_iter()
+        .filter(|c| Class::of_name(&c.class).is_some())
+        .collect();
     if let Some(c) = not_ok.first() {
         bail!(
             "a regenerated factor {} classifies {}, not OK: the mint and this classifier disagree \
@@ -941,8 +1013,12 @@ pub async fn run(
              maps to none, or an endpoint is not current)"
         )?;
     }
+    let reviewed_sha256 = match &opts.reviewed {
+        Some(p) => Some(super::restrict::sha256_file(p)?),
+        None => None,
+    };
     let who = super::restrict::operator_details(&mut tx).await?;
-    write_audit(
+    super::restrict::write_audit(
         &mut tx,
         EVENT_APPLY,
         opts.operator,
@@ -955,7 +1031,9 @@ pub async fn run(
             "operator_person": opts.operator,
             "operator": who,
             "manifest_path": opts.manifest_out.display().to_string(),
+            "manifest_header_sha256": header_sha256,
             "reviewed_path": opts.reviewed.as_ref().map(|p| p.display().to_string()),
+            "reviewed_sha256": reviewed_sha256,
             "by_class": report.by_class,
             "deleted": report.deleted,
             "minted": report.minted,
@@ -1107,7 +1185,7 @@ pub async fn reverse(
         return Ok(report);
     }
     let who = super::restrict::operator_details(&mut tx).await?;
-    write_audit(
+    super::restrict::write_audit(
         &mut tx,
         EVENT_REVERSE,
         opts.operator,
