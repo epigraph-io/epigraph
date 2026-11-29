@@ -665,6 +665,19 @@ system agent is live-linked to one human, another human's callers are refused
 rather than writing into that human's group; a per-operator system identity is
 the follow-up that lets them ingest workflows.
 
+**A personal group carries no curator boundary for workflow plans
+(accepted, ruling be6ab08c; backlog 9d734ac3).** A group-tenancy workflow
+ingest (`tenancy: {"visibility": "group", "owner_group_id": G}`) admits a
+caller that ITSELF holds a live writer or admin membership of `G`. Linking an
+agent to a human `H` gives it a writer row in `H`'s personal group, so in
+that group every agent linked to `H` passes the own-membership check and
+can ingest, `add_step` and `evolve_step` the private plans there (the
+owner-group writer arm). This is accepted. A plan that needs a curator
+boundary, such as an approved science lineage or a pinned workflow, must be
+owned by a TEAM group, whose membership is granted agent by agent
+(`crates/epigraph-api/tests/workflow_ingest_group_tenancy.rs` pins both
+ownerships).
+
 ### System agents (migration 148)
 
 Which agent IS that shared system agent is recorded, not derived. Migration

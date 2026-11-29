@@ -1,4 +1,4 @@
-//! Accepted tenancy properties stay written down where a reader of the
+//! Three accepted tenancy properties stay written down where a reader of the
 //! code they constrain finds them.
 //!
 //! Each is a ruling, not a defect, so no behaviour test can pin it: what can
@@ -14,6 +14,9 @@
 //!   99242548): in `docs/tenancy.md`'s row-level-security section and in
 //!   `docs/tenancy/COMPLETION-PLAN.md`, naming BOTH ratchets step 11d waits on
 //!   and the conversion-tail items 30c84267 and 4cbd4192.
+//! * **No curator boundary in a personal group** (ruling be6ab08c, backlog
+//!   9d734ac3): in `docs/tenancy.md`, and cited by the module doc of
+//!   `tests/workflow_ingest_group_tenancy.rs`, which pins the consequence.
 //!
 //! A dropped paragraph, a paragraph moved out of its section, a renamed
 //! heading a pointer names, or a pointer dropped from the source fails here.
@@ -131,4 +134,32 @@ fn the_read_layer_end_state_is_recorded_in_both_tenancy_documents() {
             ],
         );
     }
+}
+
+/// Catches: the personal-group curator ruling dropped from the tenancy docs,
+/// or the test that pins its consequence losing its citation of the ruling.
+#[test]
+fn the_personal_group_curator_ruling_is_recorded_and_cited_by_its_pinned_test() {
+    let tenancy = collapse(&read("docs/tenancy.md"));
+    assert_names(
+        &tenancy,
+        "docs/tenancy.md",
+        &[
+            "**A personal group carries no curator boundary for workflow plans \
+             (accepted, ruling be6ab08c; backlog 9d734ac3).**",
+            "must be owned by a TEAM group",
+        ],
+    );
+    let pinned = module_doc(&read(
+        "crates/epigraph-api/tests/workflow_ingest_group_tenancy.rs",
+    ));
+    assert_names(
+        &pinned,
+        "workflow_ingest_group_tenancy.rs's module doc",
+        &[
+            "Only a separate team group separates a curator from the rest of `H`'s agents. \
+             That is accepted by operator ruling be6ab08c",
+            "\"A personal group carries no curator boundary for workflow plans\"",
+        ],
+    );
 }
