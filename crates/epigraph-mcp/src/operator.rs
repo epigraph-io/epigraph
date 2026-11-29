@@ -54,17 +54,19 @@
 //!
 //! Since batch H-b an authenticated caller's writes are authored by the
 //! caller's own agent, and since batch HTTP-id a caller with no authenticated
-//! principal writes nothing unless the listener opts in. So a listener's
-//! signer now authors nothing by default, and a FORMER shared signer can be
+//! principal writes nothing (backlog 1646c653 removed the write opt-in). So a
+//! listener's signer now authors nothing, and a FORMER shared signer can be
 //! link-retired to its human (migration 116's attested variant). That does
 //! not make a retired link on a RUNNING signer safe, and both checks keep
 //! refusing one:
 //!
-//! * the signer is still the READ principal of the principal-less listener
-//!   and still signs every digest, so a membership that predates the retire
-//!   would widen what that listener's callers read;
+//! * the signer still signs every digest the listener produces (it is no
+//!   longer any listener's READ principal: the principal-less listener reads
+//!   as the zero-membership reader, backlogs fe514fc3 and 1646c653);
 //! * "authors nothing" is a runtime property the start-up gate cannot verify
-//!   (`--allow-unauthenticated-writes` turns signer authoring back on);
+//!   (every unauthenticated listener is read-only since backlog 1646c653
+//!   removed the write opt-in, but a future flag or wiring could turn signer
+//!   authoring back on);
 //! * a retired identity's key may be exposed (migration 107 section 7), and a
 //!   key that ever served as a shared signer should not run again.
 //!

@@ -242,12 +242,37 @@ impl Drop for Running {
 }
 
 fn start_listener(db_url: &str) -> Running {
-    start_listener_with(db_url, 3, &[])
+    start_listener_with(db_url, 3, UNAUTHENTICATED)
 }
 
-/// The compiled binary on a fresh unix socket, `--allow-unauthenticated-http`,
-/// with a drain bound of `drain_secs` and `extra` arguments.
-fn start_listener_with(db_url: &str, drain_secs: u64, extra: &[&str]) -> Running {
+/// The unauthenticated (read-only) listener's auth flag.
+const UNAUTHENTICATED: &[&str] = &["--allow-unauthenticated-http"];
+
+/// The authenticated listener's HS256 secret (production-length). A write
+/// needs one: the unauthenticated listener writes nothing (backlog 1646c653).
+const JWT_SECRET: &str = "graceful-http-drain-test-secret-at-least-32-bytes";
+
+/// A `claims:write` bearer for a seeded agent with its own group, valid on a
+/// listener started with `--jwt-secret JWT_SECRET`.
+async fn writer_bearer(pool: &PgPool) -> String {
+    let (writer, _) = fixture::seed_agent_with_group(pool, "graceful-drain-writer").await;
+    epigraph_auth::JwtConfig::from_secret(JWT_SECRET.as_bytes())
+        .issue_access_token(
+            uuid::Uuid::new_v4(),
+            vec!["claims:read".to_string(), "claims:write".to_string()],
+            "service",
+            None,
+            Some(writer),
+            chrono::Duration::minutes(10),
+            epigraph_auth::AccessTokenBinding::NONE,
+        )
+        .expect("mint the writer's bearer")
+        .0
+}
+
+/// The compiled binary on a fresh unix socket with the `auth` flags and a
+/// drain bound of `drain_secs`.
+fn start_listener_with(db_url: &str, drain_secs: u64, auth: &[&str]) -> Running {
     let socket = socket_path("bin");
     let listen = format!("unix:{}", socket.display());
     let key = hex::encode([0x5Du8; 32]);
@@ -269,9 +294,8 @@ fn start_listener_with(db_url: &str, drain_secs: u64, extra: &[&str]) -> Running
             key.as_str(),
             "--listen",
             listen.as_str(),
-            "--allow-unauthenticated-http",
         ])
-        .args(extra)
+        .args(auth)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -388,6 +412,7 @@ fn unix_client(socket: &Path) -> reqwest::Client {
 
 async fn post_mcp(
     client: &reqwest::Client,
+    bearer: Option<&str>,
     session: Option<&str>,
     body: serde_json::Value,
 ) -> reqwest::Response {
@@ -396,6 +421,9 @@ async fn post_mcp(
         .header("Accept", ACCEPT)
         .header("Content-Type", "application/json")
         .json(&body);
+    if let Some(t) = bearer {
+        req = req.bearer_auth(t);
+    }
     if let Some(s) = session {
         req = req.header(SESSION_HEADER, s);
     }
@@ -422,9 +450,10 @@ async fn read_sse_data(resp: &mut reqwest::Response) -> String {
 }
 
 /// `initialize` + `notifications/initialized`; returns the session id.
-async fn handshake(client: &reqwest::Client) -> String {
+async fn handshake(client: &reqwest::Client, bearer: Option<&str>) -> String {
     let mut resp = post_mcp(
         client,
+        bearer,
         None,
         serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -444,6 +473,7 @@ async fn handshake(client: &reqwest::Client) -> String {
     let _ = read_sse_data(&mut resp).await;
     let notif = post_mcp(
         client,
+        bearer,
         Some(&session),
         serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
     )
@@ -496,8 +526,11 @@ const DETACHED_DOI: &str = "10.1234/graceful-http-drain";
 #[sqlx::test(migrations = "../../migrations")]
 async fn sigterm_waits_for_a_queued_walk_of_an_http_session(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
+    // An AUTHENTICATED listener: the walk is a write, and the unauthenticated
+    // listener writes nothing (backlog 1646c653).
+    let bearer = writer_bearer(&pool).await;
     let mut running = tokio::task::spawn_blocking(move || {
-        start_listener_with(&url, 60, &["--allow-unauthenticated-writes"])
+        start_listener_with(&url, 60, &["--jwt-secret", JWT_SECRET])
     })
     .await
     .expect("join");
@@ -510,7 +543,7 @@ async fn sigterm_waits_for_a_queued_walk_of_an_http_session(pool: PgPool) {
 
     {
         let client = unix_client(&running.socket);
-        let session = handshake(&client).await;
+        let session = handshake(&client, Some(&bearer)).await;
         let extraction = serde_json::json!({
             "source": {
                 "title": "Graceful HTTP drain",
@@ -533,6 +566,7 @@ async fn sigterm_waits_for_a_queued_walk_of_an_http_session(pool: PgPool) {
         });
         let mut resp = post_mcp(
             &client,
+            Some(&bearer),
             Some(&session),
             serde_json::json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -618,11 +652,12 @@ async fn sigterm_waits_for_a_queued_walk_of_an_http_session(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn ending_the_sessions_closes_an_open_sse_stream(pool: PgPool) {
     let url = fixture::database_url_for(&pool).await;
-    let mut running = tokio::task::spawn_blocking(move || start_listener_with(&url, 60, &[]))
-        .await
-        .expect("join");
+    let mut running =
+        tokio::task::spawn_blocking(move || start_listener_with(&url, 60, UNAUTHENTICATED))
+            .await
+            .expect("join");
     let client = unix_client(&running.socket);
-    let session = handshake(&client).await;
+    let session = handshake(&client, None).await;
     let stream = client
         .get("http://localhost/mcp")
         .header("Accept", "text/event-stream")
