@@ -624,7 +624,9 @@ pub const FULLY_PRIVATE_CREATE_RETIRED: &str = "the fully_private create tier is
      create the claim (visibility \"private\" or \"team\" keeps it from other tenants), \
      then seal it through the privatization seal flow (POST \
      /api/v1/admin/privatization/plans with mode \"seal\", apply the plan, then its \
-     seal-manifest and seal-commit, or the epigraph-privatize seal command)";
+     seal-manifest and seal-commit, or the epigraph-privatize seal command). Until the \
+     seal commits, the server stores the plaintext (content and its search index) and \
+     sends it to the embedding provider, as for any claim it creates";
 
 /// Validate the privacy tier of a CreateClaimRequest: only `"public"` (or
 /// omitted) is accepted. `"fully_private"` is refused with
@@ -897,8 +899,9 @@ pub(crate) async fn create_claim_core(
         )
     };
     // BLAKE3 of the STORED content (`content_for_db`), computed ONCE and
-    // reused by the attestation below, the provenance row, the (content_hash, agent_id) duplicate check and the
-    // `content_hash` override check (backlog 90e994f0). It is NOT written to
+    // reused by the attestation below, the provenance row, the
+    // (content_hash, agent_id) duplicate check and the `content_hash`
+    // override check (backlog 90e994f0). It is NOT written to
     // `claim.content_hash` here: `Claim::new` leaves that [0u8; 32] and only
     // the attest path fills it, so the override must be compared against this
     // digest, never against `claim.content_hash` (which would accept 64 zeros).
@@ -1005,7 +1008,8 @@ pub(crate) async fn create_claim_core(
     //
     // `author_agent_id` above is `ctx.agent_id`, already required, already
     // resolved against `agents`, and already the only identity this handler
-    // trusts for the visibility resolution above. It also cannot mint: PR-02's token mint has provisioned its personal group.
+    // trusts for the visibility resolution above. It also cannot mint:
+    // PR-02's token mint has provisioned its personal group.
     //
     // Authorship and ownership can now disagree on a delegated write. That is
     // the correct direction of the two: `agent_id` records WHO SAID IT,

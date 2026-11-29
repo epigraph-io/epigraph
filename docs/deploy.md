@@ -1545,7 +1545,12 @@ transaction, and the response ids name real rows.
   writes nothing (backlog 900c2cb0): create the claim, then seal it through
   the privatization seal flow (`POST /api/v1/admin/privatization/plans` in
   `seal` mode, apply, `seal-manifest`, `seal-commit`; or
-  `epigraph-privatize seal`). Under an armed binding, an allowlisted service
+  `epigraph-privatize seal`). Unlike the retired tier, which took a
+  client-encrypted body, this flow sends the plaintext to the server: until
+  the seal commits it is stored in `claims.content` and its search index and
+  sent to the embedding provider, as for any new claim, so a client that must
+  keep the text from the server should not create it here. Under an armed
+  binding, an allowlisted service
   client's items owned by its personal group are refused with `OPL02`,
   because that is not a group its operator writes. Fleet agents cannot call
   this route over HTTP, because their token mint is refused.

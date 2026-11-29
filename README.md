@@ -21,7 +21,8 @@ its own key, and the HTTP API signs the claims `POST /api/v1/claims` (and
 `EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). The
 signer is recorded apart from the author. These routes no longer create
 sealed claims: `privacy_tier: "fully_private"` is refused, and a claim is
-sealed after it exists, through the privatization seal flow.
+sealed after it exists, through the privatization seal flow (the server
+holds the plaintext until the seal commits).
 Some other writers (signed-packet submit, hypotheses, conventions) still
 store unsigned claims. `system_stats` (`detailed: true`) and
 `GET /api/v1/stats` report `claims_signed` and `claims_unsigned`: whether a

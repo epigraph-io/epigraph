@@ -20,14 +20,19 @@
 use sqlx::postgres::PgPoolOptions;
 mod common;
 
-/// The retired tier's 400 names the field, the retirement and the seal flow.
+/// The retired tier's 400 names the field, the retirement and the seal flow,
+/// and says the server holds the plaintext until the seal commits, so a
+/// client that used to encrypt before sending is not misled into thinking
+/// create-then-seal keeps the text from the server.
 fn assert_names_the_seal_flow(text: &str) {
     assert!(
         text.contains("privacy_tier")
             && text.contains("fully_private create tier is retired")
             && text.contains("/api/v1/admin/privatization/plans")
-            && text.contains("seal-commit"),
-        "the 400 must name the field, the retirement and the seal flow: {text}"
+            && text.contains("seal-commit")
+            && text.contains("the server stores the plaintext"),
+        "the 400 must name the field, the retirement, the seal flow and that the server \
+         holds the plaintext until the seal: {text}"
     );
 }
 
