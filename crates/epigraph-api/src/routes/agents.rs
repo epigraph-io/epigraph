@@ -1416,6 +1416,103 @@ pub async fn update_agent(
     })
 }
 
+/// Body of `POST /api/v1/admin/agents/:id/identity-links` (MCP
+/// `link_agent_identity`, backlog 9e24553e).
+#[derive(Debug, Deserialize)]
+pub struct LinkAgentIdentityRequest {
+    /// The document ingest's PERSON author record to link to the human `:id`.
+    pub ingest_agent_id: Uuid,
+    /// Why the two are the same person (recorded in the audit trail).
+    pub reason: String,
+}
+
+/// Query of `DELETE /api/v1/admin/agents/:id/identity-links/:link_id`.
+#[derive(Debug, Deserialize)]
+pub struct UnlinkAgentIdentityQuery {
+    /// Why the link is ended (recorded in the audit trail).
+    pub reason: String,
+}
+
+/// Link a document ingest's PERSON author record to the registered human
+/// `:id` (migration 371; MCP `link_agent_identity`).
+///
+/// POST /api/v1/admin/agents/:id/identity-links
+///
+/// `claims:admin` (the `RequireScopeAdmin` extractor, checked before anything
+/// is read), and the database requires the caller's principal to be a live
+/// instance admin. Runs migration 371's definer on a transaction stamped
+/// from the caller (`epigraph_db::repos::agent::AgentIdentityLinkRepository`,
+/// the code the tool runs). Display only: no edge, claim or signature is
+/// written, and the link grants no write authority. 201 with
+/// `{link_id, ingest_agent_id, human_agent_id}`. Refusals by kind (operator
+/// ruling R-55), each with the definer's coded words: 400 (AIL02..AIL05, two
+/// humans included), 403 (AIL01, and a token without `claims:admin`), 409
+/// (AIL06, the record is already linked).
+#[cfg(feature = "db")]
+pub async fn link_agent_identity(
+    State(state): State<AppState>,
+    ViewerExtractor(viewer): ViewerExtractor,
+    _admin: crate::middleware::bearer::RequireScopeAdmin,
+    Path(id): Path<Uuid>,
+    Json(request): Json<LinkAgentIdentityRequest>,
+) -> Result<
+    (
+        axum::http::StatusCode,
+        Json<epigraph_db::repos::agent::AgentIdentityLink>,
+    ),
+    ApiError,
+> {
+    let mut tx = state.write_as(&viewer, "link_agent_identity").await?;
+    let link = epigraph_db::repos::agent::AgentIdentityLinkRepository::link_conn(
+        &mut tx,
+        request.ingest_agent_id,
+        id,
+        &request.reason,
+    )
+    .await?;
+    tx.commit().await.map_err(|e| ApiError::InternalError {
+        message: format!("Failed to commit the identity link: {e}"),
+    })?;
+    Ok((axum::http::StatusCode::CREATED, Json(link)))
+}
+
+/// End the identity link `:link_id` of the human `:id` (migration 371; MCP
+/// `unlink_agent_identity`). The row stays with its unlink recorded.
+///
+/// DELETE /api/v1/admin/agents/:id/identity-links/:link_id?reason=...
+///
+/// `claims:admin` and a live instance admin, as [`link_agent_identity`]. A
+/// link of another human is answered 404, exactly as an unknown one (and
+/// nothing is changed). 200 with the ended link. Refusals: 400 (AIL02,
+/// AIL07), 403 (AIL01), 409 (AIL08, already unlinked).
+#[cfg(feature = "db")]
+pub async fn unlink_agent_identity(
+    State(state): State<AppState>,
+    ViewerExtractor(viewer): ViewerExtractor,
+    _admin: crate::middleware::bearer::RequireScopeAdmin,
+    Path((id, link_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<UnlinkAgentIdentityQuery>,
+) -> Result<Json<epigraph_db::repos::agent::AgentIdentityLink>, ApiError> {
+    let mut tx = state.write_as(&viewer, "unlink_agent_identity").await?;
+    let ended = epigraph_db::repos::agent::AgentIdentityLinkRepository::unlink_conn(
+        &mut tx,
+        link_id,
+        &query.reason,
+    )
+    .await?;
+    if ended.human_agent_id != id {
+        // Dropped without a commit: the unlink is rolled back.
+        return Err(ApiError::NotFound {
+            entity: "IdentityLink".to_string(),
+            id: link_id.to_string(),
+        });
+    }
+    tx.commit().await.map_err(|e| ApiError::InternalError {
+        message: format!("Failed to commit the identity unlink: {e}"),
+    })?;
+    Ok(Json(ended))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

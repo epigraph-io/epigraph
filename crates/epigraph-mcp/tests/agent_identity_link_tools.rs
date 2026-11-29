@@ -1,0 +1,277 @@
+//! MCP `link_agent_identity` / `unlink_agent_identity` (backlog 9e24553e).
+//!
+//! The definer's rules are pinned in `epigraph-db/tests/agent_identity_links.rs`;
+//! these tests pin what is the tools' own: the `claims:admin` dispatch gate (a
+//! `claims:write` token is refused), an admin's link then unlink round trip on
+//! an application-role connection, the definer's AIL05 for two humans as
+//! `invalid_params` (HTTP 400 on the twin). All names are invented.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+mod common;
+
+use common::{build_scoped_test_server, first_text};
+use epigraph_auth::{AuthContext, ClientType};
+use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_mcp::tools;
+use epigraph_mcp::tools::agent_lookup::{LinkAgentIdentityParams, UnlinkAgentIdentityParams};
+use serde_json::Value;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn app_scoped(pool: &PgPool) -> ScopedPool {
+    let url = fixture::database_url_for(pool).await;
+    ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+        .await
+        .expect("app-role ScopedPool")
+}
+
+async fn app_server(pool: &PgPool) -> epigraph_mcp::EpiGraphMcpFull {
+    build_scoped_test_server(pool.clone(), app_scoped(pool).await)
+}
+
+async fn viewer(pool: &PgPool, who: Uuid) -> epigraph_db::visibility::Viewer {
+    epigraph_db::visibility::Viewer::resolve(pool, who)
+        .await
+        .expect("viewer")
+}
+
+fn token(agent: Uuid, scopes: &[&str]) -> AuthContext {
+    AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: None,
+        client_type: ClientType::Human,
+        scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+/// A registered human named `name`, its profile opted in to `'public'` so it
+/// is named to every reader.
+async fn public_human(pool: &PgPool, name: &str) -> Uuid {
+    let (a, _) = fixture::seed_human_operator(pool, name).await;
+    sqlx::query(
+        "UPDATE agents SET display_name = $2, profile_visibility = 'public', \
+                profile_public_consented_at = now() WHERE id = $1",
+    )
+    .bind(a)
+    .bind(name)
+    .execute(pool)
+    .await
+    .expect("name and opt in");
+    a
+}
+
+async fn admin(pool: &PgPool) -> Uuid {
+    let a = public_human(pool, "Admin Custodian").await;
+    fixture::make_custodian(pool, a).await;
+    a
+}
+
+async fn ingest_edge(
+    pool: &PgPool,
+    writer: Uuid,
+    src: (Uuid, &str),
+    tgt: (Uuid, &str),
+    rel: &str,
+    props: Option<Value>,
+) {
+    let scoped = app_scoped(pool).await;
+    let v = viewer(pool, writer).await;
+    let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
+    let (_, created) = epigraph_db::create_ingest_written_edge_if_absent_conn(
+        &mut tx,
+        None,
+        "ingest_document",
+        writer,
+        src.0,
+        src.1,
+        tgt.0,
+        tgt.1,
+        rel,
+        props,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("ingest {rel} edge: {e}"));
+    tx.commit().await.expect("commit");
+    assert!(created, "CALIBRATION: a new {rel} edge");
+}
+
+/// The case's shape: an author record with a name-derived key, ONE paper, and
+/// three claims the paper asserts and the record is attributed (two public,
+/// one private to the ingester's group). Returns `(record, ingester)`.
+async fn ingested_author(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
+    let record = Uuid::new_v4();
+    let (_, key) = epigraph_crypto::did_key::did_key_for_author(None, name);
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, key_kind) \
+         VALUES ($1, $2, $3, 'seed-derived')",
+    )
+    .bind(record)
+    .bind(key.as_slice())
+    .bind(name)
+    .execute(pool)
+    .await
+    .expect("author record");
+    let (ing, ing_group) = fixture::seed_agent_with_group(pool, "ingester").await;
+    let paper = Uuid::new_v4();
+    sqlx::query("INSERT INTO papers (id, doi, title) VALUES ($1, $2, 'A Fixture Paper')")
+        .bind(paper)
+        .bind(format!("10.9999/ail.mcp.{paper}"))
+        .execute(pool)
+        .await
+        .expect("paper");
+    ingest_edge(
+        pool,
+        ing,
+        (record, "agent"),
+        (paper, "paper"),
+        "authored",
+        Some(serde_json::json!({"position": 0, "role": "author"})),
+    )
+    .await;
+    let claims = [
+        fixture::seed_public_claim(pool, ing, "a first public finding").await,
+        fixture::seed_public_claim(pool, ing, "a second public finding").await,
+        fixture::seed_group_claim(pool, ing, ing_group, "a private finding").await,
+    ];
+    for c in claims {
+        ingest_edge(pool, ing, (paper, "paper"), (c, "claim"), "asserts", None).await;
+        ingest_edge(
+            pool,
+            ing,
+            (record, "agent"),
+            (c, "claim"),
+            "asserts",
+            Some(serde_json::json!({"role": "author", "source": "document_attribution"})),
+        )
+        .await;
+    }
+    (record, ing)
+}
+
+async fn link(
+    server: &epigraph_mcp::EpiGraphMcpFull,
+    pool: &PgPool,
+    who: Uuid,
+    record: Uuid,
+    human: Uuid,
+) -> Result<Value, epigraph_mcp::errors::McpError> {
+    tools::agent_lookup::link_agent_identity(
+        server,
+        &viewer(pool, who).await,
+        LinkAgentIdentityParams {
+            ingest_agent_id: record.to_string(),
+            human_agent_id: human.to_string(),
+            reason: "the same person".to_string(),
+        },
+    )
+    .await
+    .map(|r| first_text(&r))
+}
+
+async fn unlink(
+    server: &epigraph_mcp::EpiGraphMcpFull,
+    pool: &PgPool,
+    who: Uuid,
+    link_id: &str,
+) -> Result<Value, epigraph_mcp::errors::McpError> {
+    tools::agent_lookup::unlink_agent_identity(
+        server,
+        &viewer(pool, who).await,
+        UnlinkAgentIdentityParams {
+            link_id: link_id.to_string(),
+            reason: "linked in error".to_string(),
+        },
+    )
+    .await
+    .map(|r| first_text(&r))
+}
+
+/// Both tools are `claims:admin` at dispatch: a `claims:write` token is
+/// refused (the twin answers it 403), a `claims:admin` one passes the gate.
+#[test]
+fn a_claims_write_token_is_refused_both_tools_at_dispatch() {
+    let writer = token(Uuid::new_v4(), &["claims:read", "claims:write"]);
+    let admin = token(
+        Uuid::new_v4(),
+        &[epigraph_mcp::scope_map::CLAIMS_ADMIN, "claims:write"],
+    );
+    for tool in ["link_agent_identity", "unlink_agent_identity"] {
+        assert_eq!(
+            epigraph_mcp::scope_map::required_scope(tool),
+            Some(epigraph_mcp::scope_map::CLAIMS_ADMIN),
+            "{tool}"
+        );
+        let refused = epigraph_mcp::EpiGraphMcpFull::enforce_tool_scope(Some(&writer), tool)
+            .expect_err("a claims:write token is refused");
+        assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+        assert!(
+            refused.message.contains("claims:admin"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            epigraph_mcp::errors::http_class(&refused),
+            epigraph_mcp::errors::HttpClass::Forbidden,
+            "{tool}: a 403 on the HTTP twin"
+        );
+        epigraph_mcp::EpiGraphMcpFull::enforce_tool_scope(Some(&admin), tool)
+            .expect("a claims:admin token passes the gate");
+    }
+}
+
+/// An admin links then unlinks; linking two humans is the definer's AIL05 as
+/// `invalid_params`; a second unlink is AIL08, a denial.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admin_link_and_unlink_round_trip_and_two_humans_are_refused(pool: PgPool) {
+    let server = app_server(&pool).await;
+    let adm = admin(&pool).await;
+    let person = public_human(&pool, "Zola Fenn").await;
+    let other = public_human(&pool, "Ansel Morrow").await;
+    let (record, _) = ingested_author(&pool, "Zola Fenn").await;
+
+    let linked = link(&server, &pool, adm, record, person)
+        .await
+        .expect("an admin links");
+    assert_eq!(linked["ingest_agent_id"], record.to_string());
+    assert_eq!(linked["human_agent_id"], person.to_string());
+    let link_id = linked["link_id"].as_str().expect("link_id").to_string();
+
+    let two = link(&server, &pool, adm, other, person)
+        .await
+        .expect_err("two humans are refused");
+    assert_eq!(two.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(two.message.starts_with("AIL05"), "{}", two.message);
+    assert_eq!(
+        epigraph_mcp::errors::http_class(&two),
+        epigraph_mcp::errors::HttpClass::BadRequest
+    );
+
+    let not_admin = link(&server, &pool, person, record, person)
+        .await
+        .expect_err("a non-admin is refused");
+    assert_eq!(not_admin.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+    assert!(
+        not_admin.message.starts_with("AIL01"),
+        "{}",
+        not_admin.message
+    );
+
+    let ended = unlink(&server, &pool, adm, &link_id)
+        .await
+        .expect("an admin unlinks");
+    assert_eq!(ended["link_id"], link_id);
+    let again = unlink(&server, &pool, adm, &link_id)
+        .await
+        .expect_err("a second unlink is refused");
+    assert_eq!(again.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+    assert!(again.message.starts_with("AIL08"), "{}", again.message);
+}

@@ -143,3 +143,110 @@ pub async fn countersign_authorship(
         serde_json::to_string_pretty(&body).map_err(internal_error)?,
     )]))
 }
+
+/// `link_agent_identity` parameters (backlog 9e24553e). Kept here rather than
+/// in `types.rs`: the tool and its REST twin are this module's.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct LinkAgentIdentityParams {
+    #[schemars(
+        description = "The UUID of the document ingest's PERSON author record (the agent the \
+                       ingest created from an author's name or ORCID)."
+    )]
+    pub ingest_agent_id: String,
+    #[schemars(description = "The UUID of the registered human it belongs to.")]
+    pub human_agent_id: String,
+    #[schemars(description = "Why the two are the same person (recorded in the audit trail).")]
+    pub reason: String,
+}
+
+/// `unlink_agent_identity` parameters (backlog 9e24553e).
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct UnlinkAgentIdentityParams {
+    #[schemars(description = "The link_id link_agent_identity returned.")]
+    pub link_id: String,
+    #[schemars(description = "Why the link is ended (recorded in the audit trail).")]
+    pub reason: String,
+}
+
+/// A refusal of migration 371's verbs, by kind (operator ruling R-55): an
+/// input refusal is `invalid_params` (HTTP 400), an authority or state one
+/// `INVALID_REQUEST` (a denial), each with the database's coded words.
+fn identity_link_error(e: epigraph_db::DbError) -> McpError {
+    match e {
+        epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::Input,
+            message,
+        } => invalid_params(message),
+        epigraph_db::DbError::Refused { message, .. } => McpError {
+            code: rmcp::model::ErrorCode::INVALID_REQUEST,
+            message: std::borrow::Cow::from(message),
+            data: None,
+        },
+        other => crate::errors::db_caller_error(other),
+    }
+}
+
+/// MCP `link_agent_identity` (`claims:admin`): an instance admin links a
+/// document ingest's person author record to its registered human
+/// (`epigraph_db::repos::agent::AgentIdentityLinkRepository::link_conn`, on
+/// the caller's stamped transaction). Display only: no edge, claim or
+/// signature is written, and the link grants no write authority.
+///
+/// # Errors
+/// `invalid_params` for a malformed id and for the definer's input refusals
+/// (AIL02..AIL05); `INVALID_REQUEST` for a caller that is not a live instance
+/// admin (AIL01) or a record already linked (AIL06).
+pub async fn link_agent_identity(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: LinkAgentIdentityParams,
+) -> Result<CallToolResult, McpError> {
+    let ingest = parse_uuid(&params.ingest_agent_id)?;
+    let human = parse_uuid(&params.human_agent_id)?;
+    let mut tx = scoped(server, "link_agent_identity")?
+        .begin_as(viewer)
+        .await
+        .map_err(crate::errors::db_caller_error)?;
+    let link = epigraph_db::repos::agent::AgentIdentityLinkRepository::link_conn(
+        &mut tx,
+        ingest,
+        human,
+        &params.reason,
+    )
+    .await
+    .map_err(identity_link_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        serde_json::to_string_pretty(&link).map_err(internal_error)?,
+    )]))
+}
+
+/// MCP `unlink_agent_identity` (`claims:admin`): end a link; its row stays,
+/// with the revoke stamped, and the record may be linked again.
+///
+/// # Errors
+/// `invalid_params` for a malformed id, an unknown link (AIL07) or a blank
+/// reason (AIL02); `INVALID_REQUEST` for a non-admin (AIL01) or a link
+/// already ended (AIL08).
+pub async fn unlink_agent_identity(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: UnlinkAgentIdentityParams,
+) -> Result<CallToolResult, McpError> {
+    let link = parse_uuid(&params.link_id)?;
+    let mut tx = scoped(server, "unlink_agent_identity")?
+        .begin_as(viewer)
+        .await
+        .map_err(crate::errors::db_caller_error)?;
+    let ended = epigraph_db::repos::agent::AgentIdentityLinkRepository::unlink_conn(
+        &mut tx,
+        link,
+        &params.reason,
+    )
+    .await
+    .map_err(identity_link_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        serde_json::to_string_pretty(&ended).map_err(internal_error)?,
+    )]))
+}
