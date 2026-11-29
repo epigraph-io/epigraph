@@ -223,7 +223,8 @@ pub use claim_visibility::{
     VisibilityActOutcome, WriteTenancyReport,
 };
 pub use cluster_run::{
-    BridgeEdgeRow, ClaimPlacement, ClusterRunRepository, ClusterRunRow, ALGO_LOUVAIN_BRIDGE,
+    BridgeEdgeRow, ClaimPlacement, ClusterRunRepository, ClusterRunRow, LouvainClaimNode,
+    NewGraphCluster, ALGO_LOUVAIN_BRIDGE,
 };
 pub use community::{CommunityRepository, MembershipOutcome};
 pub use conflict_density::{ConflictDensityRepository, FrameConflictDensity, HighConflictClaim};

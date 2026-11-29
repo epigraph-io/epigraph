@@ -56,7 +56,6 @@ use std::path::{Path, PathBuf};
 /// `(path relative to epigraph-jobs/src, count)`, sorted by path.
 const REGISTER: &[(&str, usize)] = &[
     ("cluster_graph/neighborhood.rs", 9),
-    ("cluster_graph/runner.rs", 15),
     ("coordination.rs", 2),
 ];
 
@@ -65,8 +64,10 @@ const REGISTER: &[(&str, usize)] = &[
 /// Measured when this file was written (backlog c6a964f8): 45. Lowered to 26
 /// when `postgres_queue.rs`'s statements moved into
 /// `epigraph_db::repos::job::JobRepository` (`postgres_queue.rs` 19 -> 0, row
-/// removed).
-const HIGH_WATER: usize = 26;
+/// removed). Lowered to 11 when `cluster_graph/runner.rs`'s statements moved
+/// into `ClusterRunRepository`'s Louvain-run functions
+/// (`cluster_graph/runner.rs` 15 -> 0, row removed).
+const HIGH_WATER: usize = 11;
 
 /// The token that marks an inline query. Same needle as
 /// `epigraph-api/tests/no_inline_sql_in_routes.rs::QUERY_TOKEN`.

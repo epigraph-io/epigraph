@@ -41,8 +41,11 @@
 //!   without naming one, is outside this selector (the executor lint owns
 //!   `PgExecutor`).
 //! * Writes are selected too (`DELETE FROM claims`, `UPDATE ... FROM edges`).
-//!   Every entry today IS a write, and each is registered with the reason it
-//!   needs no viewer, so the register is the review record.
+//!   Every entry is registered with the reason it needs no viewer, so the
+//!   register is the review record. All but one file's entries are writes; the
+//!   exception is `cluster_run.rs`'s nightly Louvain run (backlog c6a964f8),
+//!   whose corpus-wide reads run on the maintenance pool, where a scoped viewer
+//!   would be wrong rather than safer.
 //! * [`TENANTED_TABLES`] names six tables: the claim graph's core (`claims`,
 //!   `edges`, `evidence`, `mass_functions`, `reasoning_traces`,
 //!   `claim_versions`). It is NOT the full tier-A list from migration 062
@@ -73,7 +76,9 @@ const TENANTED_TABLES: &[&str] = &[
 ///
 /// Do not add a READ here. A read gets a `&Viewer` parameter and a spliced
 /// marker; this register is for statements that must not be narrowed by a
-/// caller's visibility.
+/// caller's visibility. The one class of read admitted is a corpus-wide
+/// maintenance enumerator that runs on the maintenance pool with no caller
+/// at all (the `cluster_run.rs` rows): there a scoped viewer would be wrong.
 const POOL_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "claim.rs",
@@ -97,6 +102,32 @@ const POOL_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE. Read-modify-write of `claims.labels` for one claim id under the write-side \
          predicate; the `SELECT ... FROM claims` CTE feeds the UPDATE and carries an in-SQL \
          VISIBILITY-EXEMPT marker; nothing it reads is returned to a caller.",
+    ),
+    (
+        "cluster_run.rs",
+        "louvain_claim_nodes",
+        "READ, corpus-wide maintenance enumerator: every claim's id, cached `pignistic_prob` and \
+         one `claim_frames` frame, the node set of the nightly Louvain job (`cluster_graph`, \
+         moved out of epigraph-jobs by backlog c6a964f8). It runs only on the drain timer's \
+         maintenance pool (operator decision D9), with no caller to scope by; the membership \
+         rows it leads to inherit each claim's tenancy (migration 070) and every reader of them \
+         splices its viewer.",
+    ),
+    (
+        "cluster_run.rs",
+        "louvain_edges",
+        "READ, corpus-wide maintenance enumerator: `(source_id, target_id)` of every edge of the \
+         epistemic relationships the nightly Louvain job clusters on. Same pool and reason as \
+         `louvain_claim_nodes`: the drain timer's maintenance pool, no caller, and nothing \
+         returned beyond ids the job writes into tenancy-inheriting membership rows.",
+    ),
+    (
+        "cluster_run.rs",
+        "write_louvain_clusters",
+        "WRITE. Inserts one Louvain run's `graph_clusters`, `claim_cluster_membership` and \
+         `cluster_edges` rows on the maintenance pool in one transaction; its `FROM edges` is \
+         the `INSERT INTO cluster_edges ... SELECT` that counts edges between two clusters' \
+         members, and returns nothing to a caller.",
     ),
     (
         "edge.rs",
