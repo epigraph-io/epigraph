@@ -401,7 +401,10 @@ CHECK and the read both keep a retired claim out; neither replaces the other.
 write path (`submit_claim`, `memorize`, ingest, the embedding jobs) fills it,
 so a read over it misses every claim written since the last manual re-embed.
 MCP `recall_with_context` and `POST /api/v1/search/semantic` therefore never
-auto-detect it and refuse `centroid_dim=3072`: online recall and search read
+auto-detect it and refuse `centroid_dim=3072`, and the engine's online entry
+points (`epigraph_engine::recall::theme_leg_on`, so `recall_routed` and the MCP
+`recall` route, and `diverse_retrieval::run_diverse_pipeline_conn`) refuse any
+dimension but `ONLINE_RECALL_DIM` (1536): online recall and search read
 `embedding` (1536) only. The column and its existing vectors are kept for
 offline comparison (fine-grained clustering and cross-source matching). Do
 not add an online reader of it without also giving it an online writer.
