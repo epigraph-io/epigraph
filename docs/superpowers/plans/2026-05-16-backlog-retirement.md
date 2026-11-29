@@ -1,5 +1,7 @@
 # Backlog Retirement Implementation Plan
 
+**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). Landed in #152, #154 and #155: `resolve_backlog_item`, `scripts/cleanup_backlog_labels.py`, `scripts/reconcile_backlog_labels.py`, `docs/conventions/backlog-retirement.md`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make backlog retirement coherent — one canonical convention (label-based), a read-side MCP/HTTP that exposes retirement state, a one-call write-side tool, a cleanup of existing stale items, and a daily reconciler.
