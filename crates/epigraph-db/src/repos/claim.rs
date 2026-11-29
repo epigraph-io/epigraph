@@ -2042,6 +2042,14 @@ fn v1_claim_signature_to_store(
 ///
 /// Decoded through `FromRow`, never `sqlx::Row::get`: `Row::get` panics on a
 /// missing column or a type mismatch, where a `FromRow` decode returns `Err`.
+///
+/// `FromRow` resolves columns by name when the statement RUNS, not when it
+/// compiles: a statement that selects fewer columns than this struct (say the
+/// old seven body columns) builds and passes clippy, then fails every call
+/// with a missing-column error. So every statement decoded into a `ClaimRow`,
+/// a `ClaimRowWithLabels` or a wrapper that flattens one projects
+/// `claim_row_columns!`, and `tests/claim_row_projection.rs` pins that on the
+/// source.
 #[derive(sqlx::FromRow)]
 struct ClaimRow {
     id: Uuid,
