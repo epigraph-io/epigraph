@@ -4345,3 +4345,250 @@ async fn a_legacy_claim_regrouped_into_the_personal_group_lets_its_superseder_na
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Migration 363: outcome reports follow their plan; reporter-owned rows stay
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One outcome report on `workflow`, written on the harness: it takes the
+/// plan's pair (363's stamp) and is plan-tenanted.
+async fn plan_report(pool: &PgPool, workflow: Uuid, details: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO workflow_outcome_reports (workflow_id, success, outcome_details, result) \
+         VALUES ($1, true, $2, '{}'::jsonb) RETURNING id",
+    )
+    .bind(workflow)
+    .bind(details)
+    .fetch_one(pool)
+    .await
+    .expect("a plan-tenanted report")
+}
+
+/// A reader with its own group and no authority over `workflow` reports on
+/// it: one reporter-owned run (naming `step`) and one reporter-owned report,
+/// both stamped by 363's triggers from the reporter's session. Returns
+/// `(run, report, the reporter's group)`.
+async fn outsider_report(pool: &PgPool, workflow: Uuid, step: Uuid) -> (Uuid, Uuid, Uuid) {
+    let (agent, group) = fixture::seed_agent_with_group(pool, "outsider reporter").await;
+    let mut conn = stamped(pool, agent).await;
+    let run: Uuid = sqlx::query_scalar(
+        "INSERT INTO behavioral_executions \
+             (workflow_id, goal_text, success, step_claim_id, reporter_owned) \
+         VALUES ($1, 'the outsider''s private goal', true, $2, true) RETURNING id",
+    )
+    .bind(workflow)
+    .bind(step)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("a reporter-owned run");
+    let report: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflow_outcome_reports \
+             (workflow_id, success, outcome_details, result, reporter_owned) \
+         VALUES ($1, true, 'the outsider''s private details', '{}'::jsonb, true) RETURNING id",
+    )
+    .bind(workflow)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("a reporter-owned report");
+    unstamp(&mut conn).await;
+    let owned = (group, "group".to_string());
+    assert_eq!(
+        tenancy(pool, "behavioral_executions", run).await,
+        owned,
+        "PREMISE"
+    );
+    assert_eq!(
+        tenancy(pool, "workflow_outcome_reports", report).await,
+        owned,
+        "PREMISE"
+    );
+    (run, report, group)
+}
+
+/// Migration 363 (backlog 1b2a760b): a plan-tenanted outcome report follows
+/// its generation, so the batch's census must account for 363's follow and
+/// check it. An in-place narrowing and a move each re-stamp the report with
+/// the plan and exit 0, and the reversal puts it back. Before the census
+/// counted reports, both batches rolled back (exit 2) on the report row 363's
+/// follow trigger updated.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_tenanted_outcome_report_follows_a_narrowing_and_its_reversal(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let report = plan_report(&pool, fx.w_a0, "alpha's report").await;
+    let before = tenancy(&pool, "workflow_outcome_reports", report).await;
+    assert_eq!(
+        before,
+        tenancy(&pool, "workflows", fx.w_a0).await,
+        "PREMISE"
+    );
+
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let r = reown_run(&pool, &fx, &dir, &manifest, fx.src, Some("3"), GROUP).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        (fx.src, "group".to_string()),
+        "the report narrows with its generation"
+    );
+    let rev = reverse(&pool, &manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        before,
+        "the reversal restores the report with its generation"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The move twin: a move re-owns the generation, and the plan-tenanted
+/// report's owner follows it (363's follow passes the owner-immutable guard on
+/// the maintenance path), counted by the census, and comes back on reversal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_tenanted_outcome_report_follows_a_move_and_its_reversal(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let report = plan_report(&pool, fx.w_a0, "alpha's report").await;
+    let before = tenancy(&pool, "workflow_outcome_reports", report).await;
+
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let r = apply(&pool, &fx, &dir, &manifest).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        (fx.target, "public".to_string()),
+        "the report moves with its generation"
+    );
+    let rev = reverse(&pool, &manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        before
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A run and a report from a reporter WITHOUT authority over the plan are
+/// that reporter's group's (migration 363) and never follow the plan. A
+/// narrowing must neither count them as following (dry run and audit) nor
+/// fail its batch because they do not carry the plan's pair: the dry run
+/// names them as `REPORTER-OWNED`, the apply and its reversal exit 0, and
+/// both rows stay exactly where they were.
+#[sqlx::test(migrations = "../../migrations")]
+async fn reporter_owned_rows_stay_with_their_reporter_through_a_narrowing(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let own = recorded_run(&pool, fx.w_a0, fx.s2, "alpha's own run").await;
+    let (run, report, group) = outsider_report(&pool, fx.w_a0, fx.s2).await;
+    let owned = (group, "group".to_string());
+
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let dry = reown_run(&pool, &fx, &dir, &manifest, fx.src, None, GROUP).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        line_with(
+            &dry.stdout,
+            "BEHAVIORAL-EXECUTIONS-TOTAL\t1",
+            &["follow their workflow"]
+        ),
+        "only the plan's own run follows; the reporter-owned run is not counted: {}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout
+            .lines()
+            .any(|l| l.starts_with("REPORTER-OWNED\t1\t1\t")),
+        "the reporter-owned run and report must be named: {}",
+        dry.show()
+    );
+
+    let r = reown_run(&pool, &fx, &dir, &manifest, fx.src, Some("3"), GROUP).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(
+        tenancy(&pool, "behavioral_executions", own).await,
+        (fx.src, "group".to_string()),
+        "the plan's own run follows"
+    );
+    assert_eq!(tenancy(&pool, "behavioral_executions", run).await, owned);
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        owned
+    );
+    let followed: Option<String> = sqlx::query_scalar(
+        "SELECT details->>'behavioral_executions_followed' \
+           FROM security_events WHERE event_type = $1",
+    )
+    .bind("operator.workflows_reowned")
+    .fetch_one(&pool)
+    .await
+    .expect("the apply's audit row");
+    assert_eq!(followed.as_deref(), Some("1"), "{}", r.show());
+
+    let rev = reverse(&pool, &manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(tenancy(&pool, "behavioral_executions", run).await, owned);
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        owned
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The move twin: a move re-owns the plan, never a reporter's rows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn reporter_owned_rows_stay_with_their_reporter_through_a_move(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (run, report, group) = outsider_report(&pool, fx.w_a0, fx.s2).await;
+    let owned = (group, "group".to_string());
+
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let r = apply(&pool, &fx, &dir, &manifest).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(tenancy(&pool, "behavioral_executions", run).await, owned);
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        owned
+    );
+    let rev = reverse(&pool, &manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(tenancy(&pool, "behavioral_executions", run).await, owned);
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        owned
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Each batch CHECKS that a plan-tenanted report followed its generation,
+/// rather than trusting 363's follow trigger: with that trigger disabled the
+/// report would keep the plan's old (public) pair, so the batch rolls back
+/// (exit 2) naming the report, and nothing is narrowed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outcome_report_the_follow_trigger_missed_rolls_the_batch_back(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let report = plan_report(&pool, fx.w_a0, "alpha's report").await;
+    sqlx::query(
+        "ALTER TABLE public.workflows \
+         DISABLE TRIGGER workflows_workflow_outcome_reports_inherit_tenancy",
+    )
+    .execute(&pool)
+    .await
+    .expect("disable the report follow trigger");
+
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let r = reown_run(&pool, &fx, &dir, &manifest, fx.src, Some("3"), GROUP).await;
+    assert_eq!(r.code, 2, "{}", r.show());
+    assert!(
+        r.stdout
+            .lines()
+            .any(|l| l.contains("workflow_outcome_reports")
+                && l.contains(&report.to_string())
+                && l.contains("did not re-stamp")),
+        "the report must be named: {}",
+        r.show()
+    );
+    assert_eq!(tenancy(&pool, "workflows", fx.w_a0).await.1, "public");
+    std::fs::remove_dir_all(&dir).ok();
+}

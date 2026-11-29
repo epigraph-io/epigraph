@@ -53,6 +53,14 @@
 //!   On a database before 240 no run carries tenancy, and the dry run says
 //!   they stay readable.
 //!
+//!   Since migration 363 a plan's outcome reports (`workflow_outcome_reports`)
+//!   follow its `workflows` row the same way, and every batch accounts for
+//!   and checks them too. A run or report written by a reporter WITHOUT
+//!   authority over the plan is `reporter_owned`: it is the reporter's own
+//!   group's, group-visible, never follows, and no batch checks it against
+//!   the plan's pair; the dry run names those rows (`REPORTER-OWNED`) instead
+//!   of counting them as following.
+//!
 //! # A private move (`--from-visibility group`)
 //!
 //! Lineages that are ALREADY private, `('group', source)`, move whole to
@@ -2592,8 +2600,11 @@ async fn runs_follow_their_plan(conn: &mut PgConnection) -> anyhow::Result<bool>
 /// with it (each batch checks the follow, `tables::RunsFollow`). A run of
 /// ANOTHER plan that names a narrowed step is that other plan's, and keeps
 /// its plan's tenancy, so it is not counted here: [`other_plan_runs`] counts
-/// it as left readable. Before 240 nothing hides a run, and the count also
-/// takes the runs recorded against a narrowed step.
+/// it as left readable. Since migration 363 a REPORTER-OWNED run (written by
+/// a reporter without authority over the plan) is the reporter's group's and
+/// does not follow, so it is not counted here either: [`reporter_owned_rows`]
+/// counts it. Before 240 nothing hides a run, and the count also takes the
+/// runs recorded against a narrowed step.
 async fn behavioral_rows(
     conn: &mut PgConnection,
     comps: &[&Component],
@@ -2612,7 +2623,10 @@ async fn behavioral_rows(
     if !exists {
         return Ok(0);
     }
-    let sql = if follow {
+    let sql = if follow && reporter_owned_present(conn).await? {
+        "SELECT count(*) FROM behavioral_executions \
+          WHERE workflow_id = ANY($1) AND NOT reporter_owned"
+    } else if follow {
         "SELECT count(*) FROM behavioral_executions WHERE workflow_id = ANY($1)"
     } else {
         "SELECT count(*) FROM behavioral_executions \
@@ -2624,6 +2638,49 @@ async fn behavioral_rows(
         .fetch_one(&mut *conn)
         .await
         .context("counting behavioral_executions")
+}
+
+/// Whether runs and outcome reports can be reporter-owned (migration 363).
+async fn reporter_owned_present(conn: &mut PgConnection) -> anyhow::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+                         WHERE table_schema = 'public' \
+                           AND table_name = 'behavioral_executions' \
+                           AND column_name = 'reporter_owned')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probing behavioral_executions for migration 363")
+}
+
+/// Since migration 363: the `(behavioral_executions, workflow_outcome_reports)`
+/// rows about `comps`' plans that are REPORTER-OWNED, written by a reporter
+/// without authority over the plan. They belong to the reporter's own group,
+/// group-visible, and no follow trigger moves them, so this act neither
+/// narrows nor moves them: the dry run names them rather than counting them
+/// as following. `(0, 0)` before 363.
+async fn reporter_owned_rows(
+    conn: &mut PgConnection,
+    comps: &[&Component],
+) -> anyhow::Result<(i64, i64)> {
+    if !reporter_owned_present(conn).await? {
+        return Ok((0, 0));
+    }
+    let ids: Vec<Uuid> = comps
+        .iter()
+        .flat_map(|c| c.all_workflow_ids())
+        .chain(comps.iter().flat_map(|c| c.narrowed_claim_ids()))
+        .collect();
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM behavioral_executions \
+                  WHERE workflow_id = ANY($1) AND reporter_owned), \
+                (SELECT count(*) FROM workflow_outcome_reports \
+                  WHERE workflow_id = ANY($1) AND reporter_owned)",
+    )
+    .bind(&ids)
+    .fetch_one(&mut *conn)
+    .await
+    .context("counting the reporter-owned rows of these plans")
 }
 
 /// Since migration 240: `behavioral_executions` rows of a plan OUTSIDE `comps`
@@ -3806,6 +3863,16 @@ pub async fn run(
                  claim, and every batch checks that they did",
                 report.behavioral_rows
             )?;
+            let (owned_runs, owned_reports) = reporter_owned_rows(conn, &all).await?;
+            if owned_runs + owned_reports > 0 {
+                writeln!(
+                    out,
+                    "REPORTER-OWNED\t{owned_runs}\t{owned_reports}\trun row(s) and outcome \
+                     report(s) about these plans were written by reporters without authority \
+                     over them (migration 363): they belong to each reporter's own group, \
+                     group-visible, and do not follow this act"
+                )?;
+            }
             report.behavioral_other_plans = other_plan_runs(conn, &all).await?;
             if report.behavioral_other_plans > 0 {
                 writeln!(
