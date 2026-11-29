@@ -65,7 +65,6 @@ const REGISTER: &[(&str, usize)] = &[
     ("matching/contamination.rs", 1),
     ("matching/source_key.rs", 3),
     ("retraction_cascade.rs", 2),
-    ("supersede_delta.rs", 8),
     ("supersede_delta/r173.rs", 3),
     ("visibility_act.rs", 6),
 ];
@@ -75,8 +74,12 @@ const REGISTER: &[(&str, usize)] = &[
 /// Measured when this file was written (backlog c6a964f8): 39. Lowered to 34
 /// when `matching/scorer.rs`'s five statements moved into
 /// `epigraph_db::repos::match_features::MatchFeatureRepository`
-/// (`matching/scorer.rs` 5 -> 0, row removed).
-const HIGH_WATER: usize = 34;
+/// (`matching/scorer.rs` 5 -> 0, row removed). Lowered to 26 when
+/// `supersede_delta.rs`'s statements moved into
+/// `epigraph_db::repos::supersede_delta::SupersedeDeltaRepository`
+/// (`supersede_delta.rs` 8 -> 0, row removed; `supersede_delta/r173.rs` keeps
+/// its 3).
+const HIGH_WATER: usize = 26;
 
 /// The token that marks an inline query. Same needle as
 /// `epigraph-api/tests/no_inline_sql_in_routes.rs::QUERY_TOKEN`.

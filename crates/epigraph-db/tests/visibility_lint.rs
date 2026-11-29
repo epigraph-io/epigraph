@@ -2523,6 +2523,46 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          before the LIMIT. The audience is the session; a viewer bind would be a second source.",
     ),
     (
+        "supersede_delta.rs",
+        "retired_source_edge_bbas",
+        "READ of `mass_functions` joined to `edges` and `claims`: the live edge-keyed BBAs a retired claim's edges froze onto current claims (K10). Shared by the supersede cascade, the retroactive sweep and the dry-run delta, which all run it on the privileged maintenance connection: a scoped viewer would make the cascade leave other groups' stale BBAs in place and the delta under-count.",
+    ),
+    (
+        "supersede_delta.rs",
+        "supersedes_edge_bbas",
+        "READ of `mass_functions` joined to `edges` and `claims`: the live BBAs keyed on a `supersedes` edge (K12(b)), measured, never removed, by the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. It runs on the privileged maintenance connection; a scoped viewer would under-count.",
+    ),
+    (
+        "supersede_delta.rs",
+        "r131_factorless_edges",
+        "READ of `edges`, `claims` and `factors`: the in-force corroborates / refutes edges between current claims that carry no BP factor (ruling R-131), for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8 and the operator's r131 factor mint. Maintenance connection; the mint must see every group's edges.",
+    ),
+    (
+        "supersede_delta.rs",
+        "retired_source_retracted_bba_count",
+        "READ of `mass_functions`, one count: the retracted edge-keyed BBAs a K10 invalidation keeps (retracted_key_kept), for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. One scalar leaves the function, on the privileged maintenance connection.",
+    ),
+    (
+        "supersede_delta.rs",
+        "set_local_statement_timeout",
+        "No table: `SET LOCAL statement_timeout` inside the dry-run delta's own REPEATABLE READ READ ONLY transaction, for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. It reads and returns no row, so there is nothing a viewer could filter.",
+    ),
+    (
+        "supersede_delta.rs",
+        "transaction_mode",
+        "No table: `current_setting('transaction_read_only')` and `current_setting('transaction_isolation')`, read back so a delta report proves the transaction it ran in, for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. Returns two settings, never a row.",
+    ),
+    (
+        "supersede_delta.rs",
+        "edge_relationship_spellings",
+        "READ of `edges` by id: the stored relationship spelling of edges the delta already selected through `supersedes_edge_bbas` on the same maintenance connection, for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. Returns `(id, relationship)` of ids the caller holds.",
+    ),
+    (
+        "supersede_delta.rs",
+        "claim_cache_rows",
+        "READ of `claims` by id: the raw cache columns (belief, plausibility, pignistic_prob, classification) of the claims holding rows the delta selected, so it can report old beside new, for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. Maintenance connection; the ids are the caller's own selection.",
+    ),
+    (
         "system_agent.rs",
         "lookup",
         "READ of migration 148's `system_agents` row for one role, with \

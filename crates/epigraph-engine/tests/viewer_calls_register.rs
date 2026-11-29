@@ -407,15 +407,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "supersede_delta.rs",
         "delta_block",
-        &["sqlx::query_as(dynamic).fetch_all"],
+        &["SupersedeDeltaRepository::claim_cache_rows"],
     ),
     (
         "supersede_delta.rs",
         "measure",
         &[
+            "SupersedeDeltaRepository::edge_relationship_spellings",
+            "SupersedeDeltaRepository::transaction_mode",
             "r131_report",
-            "sqlx::query_as(SELECT).fetch_one",
-            "sqlx::query_as(dynamic).fetch_all",
             "supersedes_edge_bbas",
         ],
     ),
@@ -423,8 +423,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "supersede_delta.rs",
         "measure_k10_retro",
         &[
+            "SupersedeDeltaRepository::retired_source_retracted_bba_count",
             "retired_source_edge_bbas",
-            "sqlx::query_scalar(dynamic).fetch_one",
         ],
     ),
     // privileged + session
