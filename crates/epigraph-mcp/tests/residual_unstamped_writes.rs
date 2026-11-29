@@ -186,10 +186,11 @@ const RESIDUAL_UNSTAMPED_WRITES: &[(&str, &str, usize, &str)] = &[
          into the ingest transaction.",
     ),
     (
-        "operator.rs",
-        "server.pool.acquire",
+        "epigraph-service/operator_link.rs",
+        "ctx.pool.acquire",
         1,
-        "`self_link`, the stdio startup's operator link (migration 107). Not a tool: it runs once, \
+        "`self_link`, the stdio startup's operator link (migration 107; moved from this crate's \
+         `operator.rs` with backlog ac09c8d7). Not a tool: it runs once, \
          in `main`, before any MCP session exists, so there is no caller viewer to stamp from. \
          Its only statement is `SELECT epigraph_link_operator(agent, operator)`, a SECURITY \
          DEFINER owned by `epigraph_maintenance` and EXECUTE-able by that role alone. The rows \

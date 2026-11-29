@@ -509,14 +509,9 @@ async fn right_scope_passes_auth() {
 // the router the way main.rs does for that flag and asserts a tool call is NOT
 // auth-rejected.
 
-/// MCP service wrapped in the permissive context-injection middleware
+/// MCP service wrapped in the principal-less context-injection middleware
 /// (no bearer auth) — mirrors main.rs's `--allow-unauthenticated-http` branch.
-///
-/// `writes` is the principal's write setting (batch HTTP-id), the way `main.rs`
-/// builds it from `--allow-unauthenticated-writes`.
-async fn boot_unauth_router_with(
-    writes: epigraph_mcp::auth::UnauthenticatedWrites,
-) -> axum::Router {
+async fn boot_unauth_router() -> axum::Router {
     use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService,
@@ -552,19 +547,13 @@ async fn boot_unauth_router_with(
         // to resolve it with — `unresolvable()` is the honest value, and it
         // injects the same principal-less context the old `None` did.
         .layer(axum::middleware::from_fn_with_state(
-            epigraph_mcp::auth::UnauthenticatedPrincipal::unresolvable().with_writes(writes),
+            epigraph_mcp::auth::UnauthenticatedPrincipal::unresolvable(),
             epigraph_mcp::auth::inject_unauthenticated_context,
         ))
 }
 
 async fn spawn_unauth_server() -> std::net::SocketAddr {
-    spawn_unauth_server_with(epigraph_mcp::auth::UnauthenticatedWrites::default()).await
-}
-
-async fn spawn_unauth_server_with(
-    writes: epigraph_mcp::auth::UnauthenticatedWrites,
-) -> std::net::SocketAddr {
-    let router = boot_unauth_router_with(writes).await;
+    let router = boot_unauth_router().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -612,17 +601,17 @@ async fn unauthenticated_http_passes_scope_gate() {
     }
 }
 
-// ─── Batch HTTP-id: the principal-less listener is read-only by default ────
+// ─── Batch HTTP-id: the principal-less listener is read-only ───────────────
 // A caller of `--allow-unauthenticated-http` presents no credential, so no human
-// is named and there is no author that belongs to one. By default the injected
-// context carries the `:read` scopes only, so the scope gate refuses every write
-// tool BEFORE dispatch (nothing reaches the database; the pool here is bogus on
-// purpose). `--allow-unauthenticated-writes` restores signer-authored writes.
+// is named and there is no author that belongs to one. The injected context
+// carries the `:read` scopes only, so the scope gate refuses every write tool
+// BEFORE dispatch (nothing reaches the database; the pool here is bogus on
+// purpose). There is no write opt-in since backlog 1646c653.
 
-/// Each write tool on the default listener is refused at the scope gate, with
-/// the principal-less reason, and a read tool on the same listener is not.
+/// Each write tool on the listener is refused at the scope gate, with the
+/// principal-less reason, and a read tool on the same listener is not.
 #[tokio::test]
-async fn unauthenticated_http_refuses_write_tools_by_default() {
+async fn unauthenticated_http_refuses_write_tools() {
     let addr = spawn_unauth_server().await;
     let url = format!("http://{addr}/mcp");
     let c = client();
@@ -676,7 +665,7 @@ async fn unauthenticated_http_refuses_write_tools_by_default() {
     );
 }
 
-/// Every kernel tool in `SCOPE_MAP` on the default principal-less listener:
+/// Every kernel tool in `SCOPE_MAP` on the principal-less listener:
 /// each `claims:read` tool passes the scope gate (reads are unchanged), and
 /// every other tool is refused there with the principal-less cause. Pins the
 /// whole map, so a tool added later lands on the right side by its scope.
@@ -714,30 +703,6 @@ async fn unauthenticated_http_splits_the_whole_scope_map_by_read_scope() {
         }
     }
     assert!(reads > 0 && refused > 0, "both sides exercised");
-}
-
-/// With the opt-in, the same write tool passes the scope gate (it then fails at
-/// the deliberately unreachable database, which is not auth-shaped).
-#[tokio::test]
-async fn unauthenticated_writes_opt_in_passes_the_scope_gate() {
-    let addr =
-        spawn_unauth_server_with(epigraph_mcp::auth::UnauthenticatedWrites::AsListenerSigner).await;
-    let url = format!("http://{addr}/mcp");
-    let c = client();
-    let session_id = mcp_handshake(&c, &url, "unused-no-bearer").await;
-    let (_status, body) = call_tool(
-        &c,
-        &url,
-        "unused-no-bearer",
-        &session_id,
-        "memorize",
-        serde_json::json!({"content": "x"}),
-    )
-    .await;
-    assert!(
-        !body.contains("requires scope") && !body.contains("no authenticated principal"),
-        "the opt-in listener must admit a write tool past the scope gate; got: {body}"
-    );
 }
 
 // ─── Tests 6-10: Host/Origin allowlist (DNS-rebinding guard) ──────────────

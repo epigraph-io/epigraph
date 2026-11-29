@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epigraph_crypto::AgentSigner;
-use epigraph_mcp::auth::{ServerPrincipalSource, UnauthenticatedWrites};
 use epigraph_mcp::federation::{FederationRegistry, SharedFederation};
 use epigraph_mcp::unauthenticated_reader::listener_principal;
 use sqlx::PgPool;
@@ -63,13 +62,7 @@ async fn spawn(pool: PgPool, federation: SharedFederation) -> String {
             .with_scoped_pool(scoped.clone())
         }
     };
-    let server = Arc::new(make());
-    let principal = listener_principal(
-        UnauthenticatedWrites::Refused,
-        server as Arc<dyn ServerPrincipalSource>,
-        pool.clone(),
-    )
-    .await;
+    let principal = listener_principal(pool.clone()).await;
     let service = StreamableHttpService::new(
         move || Ok(make()),
         Arc::new(LocalSessionManager::default()),

@@ -111,18 +111,11 @@ struct Cli {
     #[arg(long)]
     allow_unauthenticated_http: bool,
 
-    /// Let callers of an `--allow-unauthenticated-http` listener WRITE, authored
-    /// by this listener's own signer agent.
-    ///
-    /// Off by default (batch HTTP-id): such a caller presents no credential, so
-    /// no human is named, and an HTTP write is authored by the calling human's
-    /// agent. Without this flag that listener is read-only for its callers
-    /// (every write tool is refused by the scope gate). With it, writes are
-    /// authored by the signer, which the listener's start-up and per-call gates
-    /// keep unlinked from any operator, so it carries no human's authority.
-    /// Meant for a trusted local socket (e.g. the e2e harness), not for a
-    /// listener any remote caller can reach. Requires `--allow-unauthenticated-http`.
-    #[arg(long)]
+    /// REMOVED (backlog 1646c653). Parsed only so that a unit still passing it
+    /// is refused at start-up with words that name the alternative, rather
+    /// than with clap's generic unknown-argument error; see
+    /// [`refuse_removed_unauthenticated_writes`]. Hidden from `--help`.
+    #[arg(long, hide = true)]
     allow_unauthenticated_writes: bool,
 
     /// Additional `Host` / `Origin` authority to accept on the HTTP listener
@@ -671,32 +664,30 @@ fn bearer_jwt_config(
     }
 }
 
-/// Validate `--allow-unauthenticated-writes` (batch HTTP-id) and turn it into
-/// the injected context's write setting.
+/// The refusal for the REMOVED `--allow-unauthenticated-writes` (backlog
+/// 1646c653), or `Ok` when it was not passed.
 ///
-/// The flag only means something on the listener that injects a principal-less
-/// context, so it is refused anywhere else rather than silently ignored: an
-/// operator who passes it on a `--jwt-secret` listener or on stdio has a wrong
-/// picture of what their callers can do.
-fn unauthenticated_writes(
-    listen: Option<&str>,
-    allow_unauthenticated_http: bool,
+/// The flag let the callers of an `--allow-unauthenticated-http` listener
+/// write as the listener's signer agent and read with that agent's group set.
+/// No such caller presents a credential, so none is a human, and an HTTP write
+/// is authored by the calling human's agent; every unauthenticated listener is
+/// now the read-only, public-only reader. Refused on every transport, before
+/// every gate except the maintenance-DSN check (which runs first) and before
+/// the DB connect, so a unit that still passes it learns that early: silently
+/// ignoring it would leave the operator believing their callers can write.
+fn refuse_removed_unauthenticated_writes(
     allow_unauthenticated_writes: bool,
-) -> Result<epigraph_mcp::auth::UnauthenticatedWrites, String> {
-    use epigraph_mcp::auth::UnauthenticatedWrites;
-    if !allow_unauthenticated_writes {
-        return Ok(UnauthenticatedWrites::Refused);
-    }
-    if listen.is_none() || !allow_unauthenticated_http {
+) -> Result<(), &'static str> {
+    if allow_unauthenticated_writes {
         return Err(
-            "--allow-unauthenticated-writes applies only to an --allow-unauthenticated-http \
-             listener (--listen unix:/abs/path --allow-unauthenticated-http). An authenticated \
-             listener authors every write as the caller's own agent, and stdio as this \
-             process's agent; neither has a principal-less caller to let write."
-                .to_string(),
+            "--allow-unauthenticated-writes was removed: an --allow-unauthenticated-http \
+             listener is read-only and reads public rows only, for every caller. A caller that \
+             writes (or reads its groups' rows) uses an authenticated listener, --listen with \
+             --jwt-secret <SECRET> or --jwt-jwks <JWKS>, where it acts as its own agent. Remove \
+             the flag from this unit.",
         );
     }
-    Ok(UnauthenticatedWrites::AsListenerSigner)
+    Ok(())
 }
 
 #[tokio::main]
@@ -753,6 +744,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
+    // Backlog 1646c653: the write opt-in is gone; say so on every transport,
+    // before every gate except the maintenance-DSN check above (and before the
+    // DB connect).
+    if let Err(reason) = refuse_removed_unauthenticated_writes(cli.allow_unauthenticated_writes) {
+        eprintln!("ERROR: {reason}");
+        std::process::exit(1);
+    }
+
     // Safety gate for the HTTP transport (see `check_listen_auth_mode`). Runs
     // before the DB connect so a misconfiguration surfaces immediately rather
     // than after a connection timeout.
@@ -767,17 +766,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     }
-    let unauthenticated_writes = match unauthenticated_writes(
-        cli.listen.as_deref(),
-        cli.allow_unauthenticated_http,
-        cli.allow_unauthenticated_writes,
-    ) {
-        Ok(writes) => writes,
-        Err(reason) => {
-            eprintln!("ERROR: {reason}");
-            std::process::exit(1);
-        }
-    };
 
     // Operator gate (see `epigraph_mcp::operator`). Signer SELECTION is pure, so
     // it runs here, before the DB connect, and only its side effects (printing a
@@ -1236,49 +1224,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let background = template.background_tasks();
         let sessions = epigraph_mcp::SessionFactory::new(template);
 
-        // The principal the `--allow-unauthenticated-http` middleware injects.
-        //
-        // Read-only (the default): a dedicated agent that belongs to no group,
-        // so that listener reads PUBLIC rows only (backlog fe514fc3, see
+        // The principal the `--allow-unauthenticated-http` middleware injects:
+        // a dedicated agent that belongs to no group, so that listener reads
+        // PUBLIC rows only and writes nothing (backlogs fe514fc3, 1646c653; see
         // `epigraph_mcp::unauthenticated_reader`). It used to be the server's
         // own agent, whose personal group every holder of the listener's shared
         // credential then read with.
         //
-        // `--allow-unauthenticated-writes`: the server's own agent (the
-        // listener's signer), which its callers' writes are authored by.
-        //
-        // Either way the boot attempt is a WARM-UP, not the answer: a database
-        // briefly unreachable at startup leaves content tools refusing (no
-        // agent principal) only until a later request resolves it.
+        // The boot attempt is a WARM-UP, not the answer: a database briefly
+        // unreachable at startup leaves content tools refusing (no agent
+        // principal) only until a later request resolves it.
         let unauthenticated_principal: epigraph_mcp::auth::UnauthenticatedPrincipal =
             if cli.allow_unauthenticated_http {
-                // The probe is a session of the SAME factory, so it shares the
-                // one per-process `agent_db_id` cell with every HTTP session.
-                // It is reachable for the life of the listener, so it carries
-                // the template's `ScopedPool` like every other session.
-                let probe = Arc::new(sessions.session());
-                // Batch HTTP-id: say at boot which one this listener is.
-                match unauthenticated_writes {
-                    epigraph_mcp::auth::UnauthenticatedWrites::Refused => tracing::info!(
-                        "--allow-unauthenticated-http listener is READ-ONLY and PUBLIC-ONLY for \
-                         its callers (no authenticated principal, so no author and no group): \
-                         write tools are refused and reads see public rows only. Writes and \
-                         group reads go through an authenticated (--jwt-secret) listener."
-                    ),
-                    epigraph_mcp::auth::UnauthenticatedWrites::AsListenerSigner => {
-                        tracing::warn!(
-                            "--allow-unauthenticated-writes: callers of this listener write as its \
-                             own signer agent, which no human owns, and read with that agent's \
-                             groups. Use it only on a trusted local socket."
-                        );
-                    }
-                }
-                epigraph_mcp::unauthenticated_reader::listener_principal(
-                    unauthenticated_writes,
-                    probe as Arc<dyn epigraph_mcp::auth::ServerPrincipalSource>,
-                    pool.clone(),
-                )
-                .await
+                tracing::info!(
+                    "--allow-unauthenticated-http listener is READ-ONLY and PUBLIC-ONLY for \
+                     its callers (no authenticated principal, so no author and no group): \
+                     write tools are refused and reads see public rows only. Writes and \
+                     group reads go through an authenticated (--jwt-secret) listener."
+                );
+                epigraph_mcp::unauthenticated_reader::listener_principal(pool.clone()).await
             } else {
                 epigraph_mcp::auth::UnauthenticatedPrincipal::unresolvable()
             };
@@ -1351,9 +1315,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // per-tool scope gate passes — without it every tool 403s on a
             // missing auth context, making the flag misleading (bug be2a3391).
             // The injected context carries the principal built above: the
-            // zero-membership reader on a read-only listener (public rows
-            // only), the server's own agent on a write opt-in listener. A
-            // failed warm-up stays recoverable per request.
+            // zero-membership reader (public rows only, no writes; backlog
+            // 1646c653 removed the write opt-in that injected the server's own
+            // agent). A failed warm-up stays recoverable per request.
             router.layer(axum::middleware::from_fn_with_state(
                 unauthenticated_principal,
                 epigraph_mcp::auth::inject_unauthenticated_context,
@@ -1670,42 +1634,25 @@ mod listen_auth_gate_tests {
 }
 
 #[cfg(test)]
-mod unauthenticated_writes_gate_tests {
-    use super::unauthenticated_writes;
-    use epigraph_mcp::auth::UnauthenticatedWrites;
+mod removed_unauthenticated_writes_tests {
+    use super::refuse_removed_unauthenticated_writes;
 
-    const UNIX: &str = "unix:/run/epigraph-mcp.sock";
-
-    /// Batch HTTP-id: without the flag the principal-less listener is
-    /// read-only, on every transport.
+    /// Backlog 1646c653: the removed flag refuses, naming the authenticated
+    /// listener a writing caller uses instead; without it nothing is refused.
+    /// The binary half (that `main` consults this on every transport, before
+    /// every gate except the maintenance-DSN check) is
+    /// `tests/jwt_secret_gate_test.rs`.
     #[test]
-    fn writes_are_refused_unless_the_flag_is_given() {
-        for (listen, unauth) in [(Some(UNIX), true), (Some(UNIX), false), (None, false)] {
-            assert_eq!(
-                unauthenticated_writes(listen, unauth, false),
-                Ok(UnauthenticatedWrites::Refused)
-            );
-        }
-    }
-
-    /// The flag opts the principal-less listener into signer-authored writes.
-    #[test]
-    fn the_flag_on_an_unauthenticated_listener_allows_signer_writes() {
-        assert_eq!(
-            unauthenticated_writes(Some(UNIX), true, true),
-            Ok(UnauthenticatedWrites::AsListenerSigner)
+    fn the_removed_flag_is_refused_naming_the_authenticated_listener() {
+        assert_eq!(refuse_removed_unauthenticated_writes(false), Ok(()));
+        let err = refuse_removed_unauthenticated_writes(true)
+            .expect_err("the removed flag must be refused");
+        assert!(
+            err.contains("--allow-unauthenticated-writes was removed")
+                && err.contains("read-only")
+                && err.contains("--jwt-secret"),
+            "got: {err}"
         );
-    }
-
-    /// Anywhere else the flag is refused, not ignored: an authenticated
-    /// listener has no principal-less caller, and neither does stdio.
-    #[test]
-    fn the_flag_without_an_unauthenticated_listener_is_refused() {
-        for (listen, unauth) in [(Some(UNIX), false), (None, false), (None, true)] {
-            let err = unauthenticated_writes(listen, unauth, true)
-                .expect_err("the flag must be refused without an unauthenticated listener");
-            assert!(err.contains("--allow-unauthenticated-http"), "got: {err}");
-        }
     }
 }
 

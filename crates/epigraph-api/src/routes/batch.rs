@@ -1157,6 +1157,9 @@ mod item_decoding_tests {
             Some(json!({"source_uri": "doi:10.1/x", "page": 3}))
         );
         assert_eq!(evidence_id, Some(evidence));
+        // The retired tier still DECODES and reaches `create_claim_core`, which
+        // refuses that item (backlog 900c2cb0): dropping it here would turn a
+        // sealed-create request into a plaintext claim.
         assert_eq!(privacy_tier, Some("fully_private".to_string()));
         assert_eq!(group_id, Some(group));
         assert_eq!(encrypted_content, Some("ciphertext-base64".to_string()));

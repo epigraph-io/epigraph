@@ -1935,9 +1935,12 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     // with its delete policy and
     // its owner guard.
     // 33 -> 28 (backlog a6e3dba2): migration 354 drops the five harvester tables.
+    // 28 -> 29 (backlog 1b2a760b): migration 363's `workflow_outcome_reports`,
+    // with `workflow_outcome_reports_delete_owner` and
+    // `workflow_outcome_reports_owner_immutable`.
     assert_eq!(
         rows.len(),
-        28,
+        29,
         "the tier-A set changed size; decide its DELETE rule: {rows:?}"
     );
     let missing: Vec<&String> = rows
@@ -1980,7 +1983,9 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     // 32 -> 33 (backlog f214b84e): migration 347's
     // its delete policy.
     // 33 -> 28 (backlog a6e3dba2): migration 354 drops the five harvester tables.
-    assert_eq!(quals.len(), 28, "{quals:?}");
+    // 28 -> 29 (backlog 1b2a760b): migration 363's
+    // `workflow_outcome_reports_delete_owner`.
+    assert_eq!(quals.len(), 29, "{quals:?}");
     for (table, qual) in &quals {
         assert!(
             qual.contains("owner_group_id = ANY") && qual.contains("epigraph_writable_groups()"),
@@ -2192,6 +2197,14 @@ fn no_application_path_deletes_a_non_tier_a_edge_node() {
             "agents",
             1,
             "#[cfg(test)] fixture cleanup",
+        ),
+        (
+            "epigraph-cli/src/operator/split_paper.rs",
+            "papers",
+            1,
+            "reverse-split-paper (backlog 4ef74e83), maintenance DSN: deletes a work \
+             paper its own run created, only while NO edge names it (`NOT EXISTS` in \
+             the same statement), so `papers_cascade_edges` has nothing to cascade",
         ),
         (
             "epigraph-db/src/repos/agent.rs",

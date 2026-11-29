@@ -1351,8 +1351,10 @@ async fn publicize_replaces_a_workflow_truth_value_copied_from_an_outcome_left_b
 }
 
 /// Publicize a claim at the deprecation marker that is still current, as
-/// `delete_step` leaves a soft-deleted step: its cache is refolded, but its
-/// `truth_value` stays 0.05, so the act does not revive it.
+/// `delete_step` left a soft-deleted step before migration 364 (which keeps
+/// such rows at 0.05; `delete_step` now retires the membership edge instead):
+/// its cache is refolded, but its `truth_value` stays 0.05, so the act does
+/// not revive it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn publicize_keeps_a_current_claim_at_the_deprecation_marker(pool: PgPool) {
     let s = app_role(&pool).await;
@@ -1364,7 +1366,7 @@ async fn publicize_keeps_a_current_claim_at_the_deprecation_marker(pool: PgPool)
     let hidden = refute_through_mcp(&pool, &s, eve, c).await;
     pin(&pool, hidden, eve).await;
     let stale = cache(&pool, c).await;
-    // `delete_step`'s write: the marker, and the claim stays current.
+    // The pre-364 `delete_step` write: the marker, and the claim stays current.
     sqlx::query("UPDATE claims SET truth_value = 0.05 WHERE id = $1")
         .bind(c)
         .execute(&pool)

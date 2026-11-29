@@ -1952,18 +1952,26 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
     // tables, and with them arm (c)'s trigger on the provenance table (arm
     // (c)'s set shrinks to 16, by the table's removal, not by a trigger
     // going missing), 089's fragment stamp and 173's two.
+    // 24 SINCE MIGRATION 363 (backlog 1b2a760b), arm (c)'s set unmoved:
+    // `workflow_outcome_reports_inherit_tenancy` stamps a report with its
+    // workflow's pair (or, for a reporter without authority over the
+    // workflow, the reporter's own group) at INSERT, and
+    // `workflows_workflow_outcome_reports_inherit_tenancy` re-stamps the
+    // plan-tenanted reports when their workflow changes its pair.
     assert_eq!(
         rows.len(),
-        22,
-        "expected 22 tenancy triggers — 3 named (claims_require_tenancy, \
+        24,
+        "expected 24 tenancy triggers — 3 named (claims_require_tenancy, \
          edges_tenancy, claims_propagate_tenancy) plus one \
          *_inherit_tenancy per claim-derived tier-A table (16 since migration 354 \
          dropped the harvester tables, and 089's and 173's stamps with them), plus \
          migration 240's behavioral_executions_inherit_tenancy, \
          workflows_behavioral_executions_inherit_tenancy and \
-         claims_behavioral_executions_inherit_tenancy. Found {}: \
+         claims_behavioral_executions_inherit_tenancy, plus migration 363's \
+         workflow_outcome_reports_inherit_tenancy and \
+         workflows_workflow_outcome_reports_inherit_tenancy. Found {}: \
          {rows:?}. A different count means migration 070 arm (c)'s table set \
-         moved or a 240 trigger is gone, which is a D1 change and needs a \
+         moved or a 240 or 363 trigger is gone, which is a D1 change and needs a \
          decision, not a silent edit.",
         rows.len()
     );
@@ -2382,8 +2390,8 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     "atlas_map_runs",
     "atlas_map_levels",
     // Hierarchical outcome reports (221): FORCEd by the migration that creates
-    // them; their tenancy is inherited from the workflow row, so they carry no
-    // tenancy columns and are reached through WORKFLOW_REPORT_TABLES below.
+    // them; since 363 (backlog 1b2a760b) they carry their own tenancy columns
+    // and are reached through `tier_a` in the test below.
     "workflow_outcome_reports",
     // Workflow runs (240, backlog 88cf603b): tier-A since that migration, which
     // gives them their workflow's tenancy and FORCEs the table itself; reached
@@ -2505,10 +2513,6 @@ const GROUP_ROLE_TABLES: &[&str] = &["group_role_bindings"];
 /// `owner_group_id` columns, so it does not join `tier_a`.
 const ROLE_AGENT_TABLES: &[&str] = &["role_agents"];
 
-/// The hierarchical outcome reports (221), FORCEd by the migration that
-/// creates them; row security inherited from `workflows`.
-const WORKFLOW_REPORT_TABLES: &[&str] = &["workflow_outcome_reports"];
-
 /// The team-group invitations (263), FORCEd by the migration that creates
 /// them, none of the earlier kinds, and carrying no `visibility` /
 /// `owner_group_id` columns, so it does not join `tier_a`.
@@ -2570,12 +2574,15 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
     // the harvester concepts table both tenancy columns and FORCEs it.
     // 34 -> 29 (backlog a6e3dba2): migration 354 drops the five harvester
     // tables (two of 062's, 173's two and 347's one).
+    // 29 -> 30 (backlog 1b2a760b): migration 363 gives
+    // `workflow_outcome_reports` (FORCEd since 221) both tenancy columns.
     assert_eq!(
         tier_a.len(),
-        29,
+        30,
         "migration 062's tier_a is 25 relations less the two harvester tables 354 drops, \
          183 adds workflows, 210 the three atlas_map_* tables, 240 \
-         behavioral_executions and 246 papers; got {}: {tier_a:?}",
+         behavioral_executions, 246 papers and 363 workflow_outcome_reports; got {}: \
+         {tier_a:?}",
         tier_a.len()
     );
 
@@ -2593,7 +2600,6 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
         .chain(AGENT_IDENTITY_TABLES.iter().map(|s| (*s).to_string()))
         .chain(GROUP_ROLE_TABLES.iter().map(|s| (*s).to_string()))
         .chain(ROLE_AGENT_TABLES.iter().map(|s| (*s).to_string()))
-        .chain(WORKFLOW_REPORT_TABLES.iter().map(|s| (*s).to_string()))
         .chain(GROUP_INVITATION_TABLES.iter().map(|s| (*s).to_string()))
         .chain(AGENT_SCOPE_TABLES.iter().map(|s| (*s).to_string()))
         .collect();

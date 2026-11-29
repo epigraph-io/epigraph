@@ -12,7 +12,7 @@
 //! * `bin/server.rs` calls `from_env()` (or reads the variable) ONCE at
 //!   startup and passes the value in: an `AppState` builder
 //!   (`with_oauth_redirect_origins`, ...) or a function argument
-//!   (`edge_signer::boot(pool, key_file)`).
+//!   (`edge_signer::boot(pool, key_file, borrowed)`).
 //!
 //! # What is scanned
 //!

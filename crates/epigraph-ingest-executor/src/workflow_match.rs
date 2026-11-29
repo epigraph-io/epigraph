@@ -55,7 +55,7 @@ impl WorkflowGoalMatch {
     }
 }
 
-/// The live (`truth_value >= 0.3`) hierarchical workflow LINEAGE HEAD whose
+/// The live (not retired, `truth_value >= 0.3`) hierarchical workflow LINEAGE HEAD whose
 /// goal (or the goal of an earlier generation of its lineage) is the most
 /// similar to `qvec`, when that clears [`STORE_WORKFLOW_MATCH_THRESHOLD`]
 /// under a canonical_name other than `canonical_name`, AND the head has
@@ -163,7 +163,9 @@ pub async fn matching_workflow_conn(
         else {
             continue;
         };
-        if head.truth_value < 0.3 {
+        // Live is `retired_at IS NULL` (backlog 99f6dd92); a retired head is
+        // never matched, whatever its belief. The 0.3 belief floor stays.
+        if head.retired_at.is_some() || head.truth_value < 0.3 {
             continue;
         }
         let Some((visibility, owner_group_id)) =

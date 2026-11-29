@@ -3,9 +3,9 @@ step.
 
 The `plan` job runs `python3 -m unittest discover -s .github/scripts/tests` on
 every pull request, light-plan heads included, and a failure there stops the
-run. The `python` job that runs the repository's other pytest suites is
-advisory and off on light-plan heads, so a convention pin collected only there
-would fail without blocking anything. This module puts the suites'
+run. The `python` job that runs the repository's other pytest suites is off on
+light-plan heads, so a convention pin collected only there would not run on
+them. This module puts the suites'
 TestCase classes in its namespace, where unittest's loader collects them.
 
 Standard library only, no database and no network.

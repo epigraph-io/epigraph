@@ -1006,7 +1006,14 @@ async fn recall_post_embed(
                 }
             }
             MergedHit::Workflow(hit) => {
-                if hit.truth_value >= min_truth {
+                // A row `deprecate_workflow` retired keeps its belief, so the
+                // truth gate alone no longer hides it (backlog 99f6dd92): it is
+                // returned only when `min_truth` opts in to retired rows, as
+                // on the hierarchical readers.
+                if hit.truth_value >= min_truth
+                    && (!hit.retired
+                        || epigraph_db::WorkflowRepository::min_truth_includes_retired(min_truth))
+                {
                     results.push(RecallResult {
                         claim_id: hit.workflow_id.to_string(),
                         content: hit.content,

@@ -76,11 +76,14 @@ async fn seed_generation(
     created_offset_secs: i64,
 ) -> Uuid {
     let id = Uuid::new_v4();
+    // A row at the old 0.05 deprecation value is seeded as migration 364's
+    // backfill leaves one: retired (`retired_at` set) with that truth.
     sqlx::query(
         "INSERT INTO workflows \
              (id, canonical_name, generation, goal, parent_id, metadata, created_at, \
-              truth_value, visibility, owner_group_id) \
-         VALUES ($1, $2, $3, $4, NULL, '{}', NOW() + make_interval(secs => $5), $6, $7, $8)",
+              truth_value, visibility, owner_group_id, retired_at) \
+         VALUES ($1, $2, $3, $4, NULL, '{}', NOW() + make_interval(secs => $5), $6, $7, $8, \
+                 CASE WHEN $6 <= 0.05 + 1e-6 THEN NOW() END)",
     )
     .bind(id)
     .bind(canonical)
@@ -222,7 +225,7 @@ struct Registry {
 /// * `delta-roadmap`: one generation, private to the member's group.
 /// * `split-tenancy`: gen 0 public, gen 1 (the head) private to the group.
 /// * `zz-workflow-audit`: the one lineage a keyword search for "workflow" finds.
-/// * `retired-plan`: gen 0 live, gen 1 the head, DEPRECATED (truth 0.05):
+/// * `retired-plan`: gen 0 live, gen 1 the head, DEPRECATED (retired):
 ///   a rolled-back lineage, still listed by default.
 /// * `echo-sunset`: its only generation DEPRECATED: listed only on request.
 /// * flat: one public, one group-private, one public but not current.

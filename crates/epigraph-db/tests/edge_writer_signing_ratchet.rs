@@ -655,6 +655,14 @@ const REGISTER: &[Site] = &[
         6,
         Signed,
     ),
+    // The `step_follows` bridge between a deleted step's neighbours (backlog
+    // 99f6dd92), signed with the entry point's key like add_step's edges.
+    site(
+        "crates/epigraph-ingest-executor/src/workflow_steps.rs",
+        "delete_step",
+        1,
+        Signed,
+    ),
     site(
         "crates/epigraph-mcp/src/claim_helper.rs",
         "emit_verb_edge_best_effort",
