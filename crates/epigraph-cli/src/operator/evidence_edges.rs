@@ -22,8 +22,12 @@
 //! (`evidence_encryption`) is written like any other (backlog db5d8829). An
 //! edge has no content, so it carries no plaintext of either endpoint, and
 //! the edges trigger stamps it with the meet of its endpoints' tenancy: the
-//! sealed claim's (or sealed evidence row's) group, never wider. The census
-//! still counts the sealed rows, as an informational column, not a skip.
+//! meet of the evidence row's and the claim's own owner and visibility (a
+//! non-public endpoint's group, both groups when both are non-public and
+//! differ), and public when both rows are public. Sealing does not enter the
+//! meet: a sealed evidence row with public tenancy on a public claim gets a
+//! public edge, exactly as an unsealed one would. The census still counts the
+//! sealed rows, as an informational column, not a skip.
 //!
 //! So the invariant this verb establishes is: zero evidence rows lack an
 //! edge to their claim (backlog 2d60f619), sealed or not, except a row whose
@@ -39,6 +43,11 @@
 //! mass on a non-empty set without `h` argues AGAINST it. More against than
 //! for writes `refutes`; otherwise `supports`. A row with no such BBA, or a
 //! tie, gets `supports` (the census counts which rule decided each row).
+//!
+//! Known limit: every such BBA votes whoever can read it. A writer-owned BBA
+//! (its writer's group, migrations 114/168) can be narrower than the edge,
+//! so a public edge's direction can reflect a BBA the world cannot read.
+//! Sealed rows are no different from unsealed ones here.
 //!
 //! # Tenancy and signing
 //!
