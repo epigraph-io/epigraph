@@ -47,11 +47,12 @@ row carries a signature, not whether it verifies. See
   (`claims`, `edges`, `mass_functions`) as well as the layers built on top
   (workflows, hierarchical extraction, perspectives).
 - What does hold: an applied migration is never edited. The migrator refuses
-  to start when an applied file's checksum has changed, so a database moves
-  forward only by applying the newer files in order.
+  to start when an applied file's checksum has changed, so a database changes
+  only by applying files it has not applied yet. Those are usually above the
+  head, but a file can also fill a reserved gap below it.
 - Schema version: the current head is the highest-numbered file in
   `migrations/`, and [`migrations/README.md`](migrations/README.md) describes
-  each migration and the rules for adding one. There are no tagged releases
+  the migrations and the rules for adding one. There are no tagged releases
   yet, so identify a build by its commit and the migration head it carries.
 
 ## What you get
