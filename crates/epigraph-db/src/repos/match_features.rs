@@ -8,15 +8,20 @@
 //! reported sentinels stay in the engine; the feature definitions (what each
 //! statement computes and why) are documented on `MatchFeatures` there.
 //!
-//! # Pool and tenancy
+//! # Viewer and tenancy
 //!
-//! The matcher runs on the maintenance pool (`cross_source_sweep` and
-//! `bridge_component` connect through `MaintenancePool`), over pairs its
-//! blockers drew from the whole corpus, so the statements take the pool and no
-//! `Viewer` (registered in `epigraph-db/tests/pool_read_lint.rs`). What they
-//! return is a handful of similarity numbers for two ids the caller already
-//! holds, never claim content.
+//! Every tenanted table the five statements read (`claims`, `triples`,
+//! `claim_clusters`, `edges`, `mass_functions`) is filtered by the caller's
+//! [`Viewer`] through a spliced marker. The one production caller is the
+//! `cross_source_sweep` CLI, which holds a `MaintenancePool` and passes its
+//! bypass viewer, so the corpus-wide sweep reads every row as before (a bypass
+//! renders no predicate and binds nothing). A scoped viewer reads only the rows
+//! it may see: a feature built from rows it cannot see does not fire, exactly
+//! as if those rows did not exist. `claim_themes` carries no tenancy and is
+//! read unfiltered, but only for theme ids taken from claims the viewer can
+//! see.
 
+use crate::visibility::Viewer;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -54,20 +59,36 @@ impl MatchFeatureRepository {
     /// embedding cosine and the scalar fields; the Jaccard features (triples,
     /// entities, `claim_clusters`, `cites` targets); Adamic-Adar over in-force
     /// claim-to-claim edges; the newest unretracted BBA's BetP per claim; and
-    /// theme proximity.
+    /// theme proximity. Each statement splices `viewer` at bind `$3`; see the
+    /// module doc.
     ///
     /// # Errors
     /// The first failing statement's error.
     pub async fn pair_features(
         pool: &PgPool,
+        viewer: &Viewer,
         a: Uuid,
         b: Uuid,
     ) -> Result<PairFeatureRow, sqlx::Error> {
+        // Every statement binds `(a, b)` and then the viewer's group array at
+        // `$3`, which a bypass viewer does not emit and must not bind.
+        let run = |sql: &'static str| {
+            let sql = viewer.splice(sql, 3);
+            async move {
+                let mut q = sqlx::query(&sql).bind(a).bind(b);
+                if let Some(g) = viewer.group_bind() {
+                    q = q.bind(g);
+                }
+                q.fetch_one(pool).await
+            }
+        };
+
         // Embedding cosine + scalar features.
-        let row1 = sqlx::query(
-            r#"
-            WITH a AS (SELECT embedding, properties, created_at FROM claims WHERE id = $1),
-                 b AS (SELECT embedding, properties, created_at FROM claims WHERE id = $2)
+        let row1 = run(r#"
+            WITH a AS (SELECT c.embedding, c.properties, c.created_at FROM claims c
+                       WHERE c.id = $1 /* {VISIBILITY:c} */),
+                 b AS (SELECT c.embedding, c.properties, c.created_at FROM claims c
+                       WHERE c.id = $2 /* {VISIBILITY:c} */)
             SELECT
                 COALESCE(
                     (1.0 - ((SELECT embedding FROM a) <=> (SELECT embedding FROM b)))::real,
@@ -86,50 +107,56 @@ impl MatchFeatureRepository {
                     )))::int,
                     0
                 ) AS temporal_dist_days
-        "#,
-        )
-        .bind(a)
-        .bind(b)
-        .fetch_one(pool)
+        "#)
         .await?;
 
         // Jaccard features.
-        let row2 = sqlx::query(
+        let row2 = run(
             r#"
             WITH
                 -- Subject-predicate pairs per claim
                 ta_sp AS (
-                    SELECT subject_id, predicate FROM triples WHERE claim_id = $1
+                    SELECT t.subject_id, t.predicate FROM triples t
+                    WHERE t.claim_id = $1 /* {VISIBILITY:t} */
                 ),
                 tb_sp AS (
-                    SELECT subject_id, predicate FROM triples WHERE claim_id = $2
+                    SELECT t.subject_id, t.predicate FROM triples t
+                    WHERE t.claim_id = $2 /* {VISIBILITY:t} */
                 ),
                 -- Entity sets (subject ∪ object) per claim
                 ta_ent AS (
-                    SELECT subject_id AS e FROM triples WHERE claim_id = $1
+                    SELECT t.subject_id AS e FROM triples t
+                    WHERE t.claim_id = $1 /* {VISIBILITY:t} */
                     UNION
-                    SELECT object_id  AS e FROM triples WHERE claim_id = $1 AND object_id IS NOT NULL
+                    SELECT t.object_id  AS e FROM triples t
+                    WHERE t.claim_id = $1 AND t.object_id IS NOT NULL /* {VISIBILITY:t} */
                 ),
                 tb_ent AS (
-                    SELECT subject_id AS e FROM triples WHERE claim_id = $2
+                    SELECT t.subject_id AS e FROM triples t
+                    WHERE t.claim_id = $2 /* {VISIBILITY:t} */
                     UNION
-                    SELECT object_id  AS e FROM triples WHERE claim_id = $2 AND object_id IS NOT NULL
+                    SELECT t.object_id  AS e FROM triples t
+                    WHERE t.claim_id = $2 AND t.object_id IS NOT NULL /* {VISIBILITY:t} */
                 ),
                 -- Cluster IDs per claim (at most 1 row each)
-                cca AS (SELECT cluster_id FROM claim_clusters WHERE claim_id = $1),
-                ccb AS (SELECT cluster_id FROM claim_clusters WHERE claim_id = $2),
+                cca AS (SELECT cc.cluster_id FROM claim_clusters cc
+                        WHERE cc.claim_id = $1 /* {VISIBILITY:cc} */),
+                ccb AS (SELECT cc.cluster_id FROM claim_clusters cc
+                        WHERE cc.claim_id = $2 /* {VISIBILITY:cc} */),
                 -- Citation targets per claim. Deliberately NOT filtered on
                 -- `valid_to`: `cites` is bibliographic, and nothing in the codebase
                 -- retracts a citation. Filtering here would be inert today and would
                 -- wrongly couple bibliographic overlap to evidential retraction if a
                 -- retraction path for `cites` is ever added.
                 cita AS (
-                    SELECT target_id FROM edges
-                    WHERE source_id = $1 AND relationship = 'cites'
+                    SELECT e.target_id FROM edges e
+                    WHERE e.source_id = $1 AND e.relationship = 'cites'
+                      /* {EDGE_VISIBILITY:e} */
                 ),
                 citb AS (
-                    SELECT target_id FROM edges
-                    WHERE source_id = $2 AND relationship = 'cites'
+                    SELECT e.target_id FROM edges e
+                    WHERE e.source_id = $2 AND e.relationship = 'cites'
+                      /* {EDGE_VISIBILITY:e} */
                 )
             SELECT
                 -- triple_overlap: Jaccard(ta_sp, tb_sp)
@@ -166,15 +193,11 @@ impl MatchFeatureRepository {
                 )::real AS citation_overlap
         "#,
         )
-        .bind(a)
-        .bind(b)
-        .fetch_one(pool)
         .await?;
 
         // Adamic-Adar on claim<->claim edges (any relationship). Common
         // neighbours of (a, b) weighted by 1/ln(degree), tanh-normalised.
-        let row3 = sqlx::query(
-            r#"
+        let row3 = run(r#"
             -- Every leg filters retracted edges. Without this the matcher has a
             -- feedback loop: retiring a promoted match retracts its edge, but the
             -- retracted edge still counts as a shared neighbour, so `graph_overlap`
@@ -182,22 +205,22 @@ impl MatchFeatureRepository {
             -- above threshold to be re-proposed. The retirement would silently undo
             -- itself on the next sweep.
             WITH na AS (
-                SELECT target_id AS nbr FROM edges
-                    WHERE source_id = $1 AND source_type = 'claim' AND target_type = 'claim'
-                      AND (valid_to IS NULL OR valid_to > now())
+                SELECT e.target_id AS nbr FROM edges e
+                    WHERE e.source_id = $1 AND e.source_type = 'claim' AND e.target_type = 'claim'
+                      AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
                 UNION
-                SELECT source_id FROM edges
-                    WHERE target_id = $1 AND source_type = 'claim' AND target_type = 'claim'
-                      AND (valid_to IS NULL OR valid_to > now())
+                SELECT e.source_id FROM edges e
+                    WHERE e.target_id = $1 AND e.source_type = 'claim' AND e.target_type = 'claim'
+                      AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
             ),
             nb AS (
-                SELECT target_id AS nbr FROM edges
-                    WHERE source_id = $2 AND source_type = 'claim' AND target_type = 'claim'
-                      AND (valid_to IS NULL OR valid_to > now())
+                SELECT e.target_id AS nbr FROM edges e
+                    WHERE e.source_id = $2 AND e.source_type = 'claim' AND e.target_type = 'claim'
+                      AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
                 UNION
-                SELECT source_id FROM edges
-                    WHERE target_id = $2 AND source_type = 'claim' AND target_type = 'claim'
-                      AND (valid_to IS NULL OR valid_to > now())
+                SELECT e.source_id FROM edges e
+                    WHERE e.target_id = $2 AND e.source_type = 'claim' AND e.target_type = 'claim'
+                      AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
             ),
             common AS (
                 SELECT na.nbr FROM na JOIN nb USING (nbr)
@@ -205,38 +228,33 @@ impl MatchFeatureRepository {
             ),
             deg AS (
                 SELECT c.nbr, (
-                    SELECT COUNT(*) FROM edges
-                    WHERE (source_id = c.nbr OR target_id = c.nbr)
-                      AND source_type = 'claim' AND target_type = 'claim'
-                      AND (valid_to IS NULL OR valid_to > now())
+                    SELECT COUNT(*) FROM edges e
+                    WHERE (e.source_id = c.nbr OR e.target_id = c.nbr)
+                      AND e.source_type = 'claim' AND e.target_type = 'claim'
+                      AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
                 ) AS d FROM common c
             )
             SELECT
                 TANH(SUM(1.0 / GREATEST(LN(d::float8), 0.5)))::real AS graph_overlap
             FROM deg
-        "#,
-        )
-        .bind(a)
-        .bind(b)
-        .fetch_one(pool)
+        "#)
         .await?;
 
         // belief_alignment's inputs: BetP of the binary frame's supported
         // hypothesis, m({0}) + 0.5 * m({0,1}), from the newest unretracted
         // mass function per claim.
-        let row4 = sqlx::query(
-            r#"
+        let row4 = run(r#"
             WITH
                 ma AS (
-                    SELECT masses FROM mass_functions
-                    WHERE claim_id = $1 AND retracted_at IS NULL
-                    ORDER BY created_at DESC
+                    SELECT mf.masses FROM mass_functions mf
+                    WHERE mf.claim_id = $1 AND mf.retracted_at IS NULL /* {VISIBILITY:mf} */
+                    ORDER BY mf.created_at DESC
                     LIMIT 1
                 ),
                 mb AS (
-                    SELECT masses FROM mass_functions
-                    WHERE claim_id = $2 AND retracted_at IS NULL
-                    ORDER BY created_at DESC
+                    SELECT mf.masses FROM mass_functions mf
+                    WHERE mf.claim_id = $2 AND mf.retracted_at IS NULL /* {VISIBILITY:mf} */
+                    ORDER BY mf.created_at DESC
                     LIMIT 1
                 )
             SELECT
@@ -246,18 +264,13 @@ impl MatchFeatureRepository {
                 (SELECT COALESCE((masses->>'0')::float8, 0.0)
                       + 0.5 * COALESCE((masses->>'0,1')::float8, 0.0)
                  FROM mb) AS betp_b
-        "#,
-        )
-        .bind(a)
-        .bind(b)
-        .fetch_one(pool)
+        "#)
         .await?;
 
         // theme_proximity via claims.theme_id + claim_themes.centroid.
-        let row5 = sqlx::query(
-            r#"
-            WITH a AS (SELECT theme_id FROM claims WHERE id = $1),
-                 b AS (SELECT theme_id FROM claims WHERE id = $2)
+        let row5 = run(r#"
+            WITH a AS (SELECT c.theme_id FROM claims c WHERE c.id = $1 /* {VISIBILITY:c} */),
+                 b AS (SELECT c.theme_id FROM claims c WHERE c.id = $2 /* {VISIBILITY:c} */)
             SELECT
                 CASE
                     WHEN (SELECT theme_id FROM a) IS NULL
@@ -277,11 +290,7 @@ impl MatchFeatureRepository {
                             0.5::real
                         )
                 END AS theme_proximity
-        "#,
-        )
-        .bind(a)
-        .bind(b)
-        .fetch_one(pool)
+        "#)
         .await?;
 
         Ok(PairFeatureRow {

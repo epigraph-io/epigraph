@@ -151,11 +151,13 @@ pub struct SweepInputs {
 /// `run_pipeline` failing, or the stamp update failing.
 pub async fn sweep_seeds(
     pool: &PgPool,
+    viewer: &epigraph_db::Viewer,
     seeds: &[Uuid],
     inputs: SweepInputs,
 ) -> anyhow::Result<RunReport> {
     let report = run_pipeline(
         pool,
+        viewer,
         RunInputs {
             seeds: seeds.to_vec(),
             cfg: inputs.cfg,

@@ -2,9 +2,20 @@
 //!
 //! Each test is independent: all seed data uses `Uuid::new_v4()` for isolation.
 
-use epigraph_engine::matching::scorer::{score_pair, Weights};
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use epigraph_engine::matching::scorer::{score_pair, MatchFeatures, Weights};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+/// `score_pair` with default weights, read the way the sweep reads it: as a
+/// bypass viewer (its scoped-viewer filtering is pinned in
+/// `epigraph-db/tests/match_features_viewer.rs`).
+async fn score(pool: &PgPool, a: Uuid, b: Uuid) -> Result<MatchFeatures, sqlx::Error> {
+    let (_scoped, viewer) = fixture::bypass(pool).await;
+    score_pair(pool, &viewer, a, b, &Weights::default()).await
+}
 
 // ---------------------------------------------------------------------------
 // Seed helpers
@@ -180,9 +191,7 @@ async fn embed_cosine_identical_vectors(pool: PgPool) {
     let a = insert_claim_with_embedding(&pool, agent).await;
     let b = insert_claim_with_embedding(&pool, agent).await;
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
 
     assert!(
         features.embed_cosine > 0.99,
@@ -202,9 +211,7 @@ async fn triple_overlap_full_match(pool: PgPool) {
     insert_triple(&pool, a, subj, "has_property").await;
     insert_triple(&pool, b, subj, "has_property").await;
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
 
     assert!(
         features.triple_overlap > 0.99,
@@ -220,9 +227,7 @@ async fn method_match_true_when_equal(pool: PgPool) {
     let a = insert_claim_with_method(&pool, agent, "rct-parallel").await;
     let b = insert_claim_with_method(&pool, agent, "rct-parallel").await;
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
 
     assert!(features.method_match, "expected method_match = true");
 }
@@ -238,9 +243,7 @@ async fn nbhd_overlap_same_cluster(pool: PgPool) {
     insert_cluster_row(&pool, a, 7, run_id).await;
     insert_cluster_row(&pool, b, 7, run_id).await;
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
 
     assert!(
         features.nbhd_overlap > 0.99,
@@ -260,9 +263,7 @@ async fn citation_overlap_one_shared(pool: PgPool) {
     insert_cites_edge(&pool, a, cited).await;
     insert_cites_edge(&pool, b, cited).await;
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
 
     assert!(
         features.citation_overlap > 0.0,
@@ -300,9 +301,7 @@ async fn graph_overlap_via_shared_neighbor(pool: PgPool) {
     .await
     .unwrap();
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
 
     assert!(
         features.graph_overlap > 0.0,
@@ -340,9 +339,7 @@ async fn graph_overlap_zero_when_neighborhoods_disjoint(pool: PgPool) {
     .await
     .unwrap();
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
     assert_eq!(
         features.graph_overlap, 0.0,
         "expected graph_overlap = 0.0 with disjoint neighborhoods, got {}",
@@ -395,12 +392,8 @@ async fn belief_alignment_reflects_betp_distance(pool: PgPool) {
     .await
     .unwrap();
 
-    let aligned = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score a,b");
-    let opposed = score_pair(&pool, a, c, &Weights::default())
-        .await
-        .expect("score a,c");
+    let aligned = score(&pool, a, b).await.expect("score a,b");
+    let opposed = score(&pool, a, c).await.expect("score a,c");
 
     assert!(
         aligned.belief_alignment > 0.9,
@@ -441,9 +434,7 @@ async fn theme_proximity_same_theme(pool: PgPool) {
             .unwrap();
     }
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
     assert!(
         (features.theme_proximity - 1.0).abs() < 1e-6,
         "expected theme_proximity = 1.0 for shared theme, got {}",
@@ -458,9 +449,7 @@ async fn theme_proximity_neutral_when_unthemed(pool: PgPool) {
     let agent = insert_agent(&pool).await;
     let a = insert_claim(&pool, agent).await;
     let b = insert_claim(&pool, agent).await;
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
     assert!(
         (features.theme_proximity - 0.5).abs() < 1e-6,
         "expected theme_proximity = 0.5 (neutral) for unthemed pair, got {}",
@@ -507,9 +496,7 @@ async fn theme_proximity_orthogonal_themes(pool: PgPool) {
         .await
         .unwrap();
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
     assert!(
         features.theme_proximity < 0.1,
         "expected theme_proximity < 0.1 for orthogonal centroids, got {}",
@@ -524,9 +511,7 @@ async fn belief_alignment_neutral_when_no_mass_function(pool: PgPool) {
     let agent = insert_agent(&pool).await;
     let a = insert_claim(&pool, agent).await;
     let b = insert_claim(&pool, agent).await;
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
     assert!(
         (features.belief_alignment - 0.5).abs() < 1e-6,
         "expected belief_alignment = 0.5 (neutral) with no mass functions, got {}",
@@ -572,9 +557,7 @@ async fn combined_score_in_unit_interval(pool: PgPool) {
     insert_cites_edge(&pool, a, cited).await;
     insert_cites_edge(&pool, b, cited).await;
 
-    let features = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let features = score(&pool, a, b).await.expect("score_pair");
 
     assert!(
         features.score > 0.55,
@@ -598,9 +581,7 @@ async fn renormalized_score_is_cosine_when_only_embedding_fires(pool: PgPool) {
     let a = insert_claim_with_embedding(&pool, agent).await;
     let b = insert_claim_with_embedding(&pool, agent).await;
 
-    let f = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let f = score(&pool, a, b).await.expect("score_pair");
 
     assert!(
         f.embed_cosine > 0.99,
@@ -631,9 +612,7 @@ async fn fired_zero_jaccard_pulls_score_below_cosine(pool: PgPool) {
     insert_triple(&pool, a, subj_a, "p").await;
     insert_triple(&pool, b, subj_b, "p").await;
 
-    let f = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let f = score(&pool, a, b).await.expect("score_pair");
 
     assert!(
         f.embed_cosine > 0.99,
@@ -673,9 +652,7 @@ async fn no_shared_neighbor_drops_graph_overlap_from_denominator(pool: PgPool) {
     .await
     .unwrap();
 
-    let f = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let f = score(&pool, a, b).await.expect("score_pair");
 
     assert_eq!(
         f.graph_overlap, 0.0,
@@ -734,12 +711,8 @@ async fn opposite_stance_belief_lowers_score(pool: PgPool) {
     .await
     .unwrap();
 
-    let aligned = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score a,b");
-    let opposed = score_pair(&pool, a, c, &Weights::default())
-        .await
-        .expect("score a,c");
+    let aligned = score(&pool, a, b).await.expect("score a,b");
+    let opposed = score(&pool, a, c).await.expect("score a,c");
 
     // aligned: (0.35·1.0 + 0.10·~1.0)/(0.45) ≈ 1.0
     // opposed: (0.35·1.0 + 0.10·~0.0)/(0.45) ≈ 0.778
@@ -765,9 +738,7 @@ async fn null_embedding_pair_is_suppressed(pool: PgPool) {
     let a = insert_claim(&pool, agent).await; // no embedding
     let b = insert_claim(&pool, agent).await; // no embedding
 
-    let f = score_pair(&pool, a, b, &Weights::default())
-        .await
-        .expect("score_pair");
+    let f = score(&pool, a, b).await.expect("score_pair");
 
     assert_eq!(
         f.embed_cosine, 0.0,
@@ -794,12 +765,8 @@ async fn renormalized_score_separates_at_mid_band(pool: PgPool) {
     // overlap 500 of 1000 → cosine ≈ 0.5
     let low = insert_claim_with_binary_embedding(&pool, agent, 500, 1000).await;
 
-    let hi = score_pair(&pool, a, high, &Weights::default())
-        .await
-        .expect("score high");
-    let lo = score_pair(&pool, a, low, &Weights::default())
-        .await
-        .expect("score low");
+    let hi = score(&pool, a, high).await.expect("score high");
+    let lo = score(&pool, a, low).await.expect("score low");
 
     assert!(
         hi.score >= MID,

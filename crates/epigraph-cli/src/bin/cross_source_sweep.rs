@@ -215,8 +215,18 @@ async fn main() -> anyhow::Result<()> {
     // EXCEPT for --count-only: that's an analysis run, not a real sweep, and
     // stamping would skip the picked claims from the next legitimate sweep
     // for 7 days.
+    // The pair scorer reads as a viewer (backlog c6a964f8). The sweep is
+    // corpus-wide, so it gets the maintenance session's bypass, held for the
+    // whole run. DedupSweep is reused rather than adding a reason
+    // (viewer_ratchet.rs holds the set): cross-source matching is the sweep
+    // that finds the same finding stated by two sources.
+    let session = maint
+        .viewer(epigraph_db::visibility::SystemReason::DedupSweep)
+        .await
+        .map_err(|e| anyhow::anyhow!("maintenance viewer: {e}"))?;
     let report = sweep_seeds(
         &pool,
+        session.viewer(),
         &seeds,
         SweepInputs {
             cfg,
