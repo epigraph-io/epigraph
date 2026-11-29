@@ -178,6 +178,22 @@
 //!   clusters whose members are all sealed, left by a seal before the seal
 //!   cleared them.
 //!
+//! And an edge repair (backlog 9f9c96a2; see [`reciprocal_edges`]):
+//!
+//! * `retract-reciprocal-edges --relationship corroborates` — retract the
+//!   earlier-to-later edge of every reciprocal claim pair (later paper, then
+//!   later claim, then the larger id as a recorded tie), dry run by default,
+//!   through the edge writer's retraction, with a manifest and an audit row;
+//!   `reverse-reciprocal-edges` puts exactly those edges back.
+//!
+//! And a paper repair (backlog 4ef74e83; see [`split_paper`]):
+//!
+//! * `split-paper --paper <id>` — split a placeholder-keyed paper that merged
+//!   several works into one `urn:epigraph:doc:` paper per work (thesis
+//!   subtrees grouped by a reviewed works file the dry run proposes from
+//!   ingest provenance), re-pointing each work's `asserts` edges and ingest
+//!   records with their markers kept; `reverse-split-paper` undoes it.
+//!
 //! It follows the `retire_match_candidates` precedent: production graph writes
 //! go through reviewed code, not ad-hoc SQL, and the operator runs it, never an
 //! agent.
@@ -229,6 +245,7 @@ pub mod link;
 pub mod manifest;
 pub mod passkey;
 pub mod privatization;
+pub mod reciprocal_edges;
 pub mod regroup;
 pub mod reown;
 pub mod reown_linked;
@@ -239,6 +256,7 @@ pub mod retire_link;
 pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;
+pub mod split_paper;
 pub mod system_agent;
 pub mod tables;
 pub mod team_group;

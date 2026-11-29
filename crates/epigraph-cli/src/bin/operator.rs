@@ -26,6 +26,8 @@
 //! * repairs with a reverse verb or an audited record:
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
+//!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
+//!   `split-paper` / `reverse-split-paper`,
 //!   `link-legacy-authors`, `link-retired`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -197,9 +199,10 @@ use clap::{Parser, Subcommand};
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, group_role, hide, human, legacy, link, passkey, privatization, regroup, reown,
-    reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
-    role_restore, system_agent, team_group, workflow_submitter, write_scopes,
+    evidence_edges, group_role, hide, human, legacy, link, passkey, privatization,
+    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
+    retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
+    workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1542,6 +1545,105 @@ enum Command {
         #[arg(long)]
         allow_truncated_tail: bool,
     },
+    /// Retract ONE direction of every reciprocal claim pair of a relationship
+    /// (backlog 9f9c96a2; only `corroborates`): the edge from the EARLIER
+    /// claim is retracted and the one from the later claim kept. Later is
+    /// decided by (1) the publication date of each claim's paper, (2)
+    /// `claims.created_at`, (3) the lexically larger claim id, recorded as a
+    /// tie. Dry run (default) is read-only and prints every pair, its kept
+    /// and retracted edges and the deciding step. Reversed by
+    /// `reverse-reciprocal-edges --manifest`.
+    RetractReciprocalEdges {
+        /// The relationship (case-folded); only `corroborates` is accepted.
+        #[arg(long)]
+        relationship: String,
+        /// Retract. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_retract`, repeated back.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist; nor may
+        /// `<file>.claims`, the touched claims). Required under `--apply`.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Pairs per transaction.
+        #[arg(long, default_value_t = 500)]
+        batch_size: usize,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the read-only census.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+    },
+    /// Reverse a `retract-reciprocal-edges` run from its manifest: put back
+    /// in force exactly the edges it retracted, each only while it still
+    /// runs between the recorded endpoints and carries the exact `valid_to`
+    /// the run left. Dry run rolls back.
+    ReverseReciprocalEdges {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, every batch is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for each batch.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Split a placeholder-keyed paper that merged several works into one
+    /// paper per work (backlog 4ef74e83): each work's thesis subtrees move to
+    /// a new `urn:epigraph:doc:` paper, their `asserts` edges and
+    /// `ingested_claim` records re-pointed with their ingest markers kept.
+    /// The dry run (default, read-only) proposes the works from each
+    /// thesis's ingest provenance (`--works-out`); `--apply` takes only a
+    /// reviewed works file. Reversed by `reverse-split-paper --manifest`.
+    SplitPaper {
+        /// The merged paper's id.
+        #[arg(long)]
+        paper: Uuid,
+        /// The reviewed works file: `<thesis id> TAB <work label> [TAB
+        /// <title>]` per line. Required under `--apply`.
+        #[arg(long)]
+        works: Option<PathBuf>,
+        /// Write the proposed works file here (a new file).
+        #[arg(long)]
+        works_out: Option<PathBuf>,
+        /// Split. Without it, the plan only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_move` (same works file).
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the split's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `split-paper` run from its manifest: re-point every
+    /// recorded edge back to the merged paper (only while it is where the run
+    /// left it) and delete each work paper the run created once nothing
+    /// names it. Dry run rolls back.
+    ReverseSplitPaper {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the reversal's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
 }
 
 /// The two acts of `reown-seed`.
@@ -2048,6 +2150,60 @@ async fn main_inner() -> anyhow::Result<i32> {
             statement_timeout: statement_timeout.clone(),
         };
         evidence_edges::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // retract-reciprocal-edges' options, likewise refused before any connection.
+    let reciprocal_opts = if let Command::RetractReciprocalEdges {
+        relationship,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        batch_size,
+        lock_timeout,
+        statement_timeout,
+    } = &cli.command
+    {
+        let o = reciprocal_edges::Options {
+            relationship: relationship.trim().to_lowercase(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            batch_size: *batch_size,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
+        };
+        reciprocal_edges::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // split-paper's options, likewise refused before any connection.
+    let split_opts = if let Command::SplitPaper {
+        paper,
+        works,
+        works_out,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = split_paper::Options {
+            paper: *paper,
+            works: works.clone(),
+            works_out: works_out.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            lock_timeout: lock_timeout.clone(),
+        };
+        split_paper::validate(&o)?;
         Some(o)
     } else {
         None
@@ -3566,6 +3722,49 @@ async fn main_inner() -> anyhow::Result<i32> {
             } else {
                 0
             })
+        }
+        Command::RetractReciprocalEdges { .. } => {
+            let opts = reciprocal_opts.expect("built above");
+            let report =
+                reciprocal_edges::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(if report.batch_failure.is_none() { 0 } else { 2 })
+        }
+        Command::ReverseReciprocalEdges {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            reciprocal_edges::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(0)
+        }
+        Command::SplitPaper { .. } => {
+            let opts = split_opts.expect("built above");
+            split_paper::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::ReverseSplitPaper {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            split_paper::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(0)
         }
     }
 }

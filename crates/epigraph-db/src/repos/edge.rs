@@ -3091,6 +3091,45 @@ impl EdgeRepository {
         Ok(closed > 0)
     }
 
+    /// Put back in force ONE edge a recorded retraction took out of force: the
+    /// exact inverse of [`Self::retract_by_id`] for an undo manifest.
+    ///
+    /// Compare-and-swap on the retraction's own stamp: the row's `valid_to`
+    /// is cleared only while it is still exactly `retracted_at` (the value
+    /// the retraction left, as the manifest recorded it read back from the
+    /// row). An edge retracted again since, put back by someone else, or never
+    /// retracted by that act keeps its state, and the call returns `false`.
+    /// A second reversal therefore changes nothing.
+    ///
+    /// Run it on the act's privileged (maintenance) connection: migration
+    /// 117's owner-scoped UPDATE matches no row an application session may not
+    /// update, and that reads as `false` here, not as a refusal. An edge whose
+    /// return would duplicate an in-force row under a unique index (090/175's
+    /// symmetric matcher index) raises the database's 23505; a caller that
+    /// wants to hold such an edge and go on wraps the call in a savepoint.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` when the statement fails (including 23505).
+    #[instrument(skip(conn))]
+    pub async fn unretract_at_stamp_conn(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        retracted_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, DbError> {
+        // Runtime-checked, not `query!`: no new statement enters the offline
+        // cache, which CI's migration runner cannot refresh first.
+        let n = sqlx::query(
+            "-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.\n\
+             UPDATE edges SET valid_to = NULL WHERE id = $1 AND valid_to = $2",
+        )
+        .bind(id)
+        .bind(retracted_at)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
     /// Delete all edges between two entities
     ///
     /// # Returns
