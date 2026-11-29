@@ -547,6 +547,11 @@ const A_GRP_CONTROL: &str = "Loop B was drained only once.";
 /// through its group's private edge, are not in its audience: it is skipped
 /// and neither row reaches the NLI. A group atom that stayed private is judged
 /// against the same private paragraph, so the skip is the atom's visibility.
+///
+/// A label the atom gained while it was private (judged by its group's
+/// paragraph) comes off once it is public and skipped: it records a verdict
+/// its new readers cannot check. An errored atom's label stays (the other
+/// tests), a skipped one's does not.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_publicized_atom_is_not_judged_by_its_groups_private_rows(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "faithpub").await;
@@ -562,6 +567,8 @@ async fn a_publicized_atom_is_not_judged_by_its_groups_private_rows(pool: PgPool
     for a in [under_grp, grp_edge, control] {
         set_props(&pool, a, 3, "Paper").await;
     }
+    // Labelled by a run that judged it while it was still private.
+    set_labels(&pool, under_grp, &["atom", ATOM_UNFAITHFUL_LABEL]).await;
     // Publicized BEFORE the edges are written and forced, so nothing
     // re-derives an edge's tenancy afterwards.
     publicize_keeping_owner(&pool, under_grp).await;
@@ -603,7 +610,9 @@ async fn a_publicized_atom_is_not_judged_by_its_groups_private_rows(pool: PgPool
         vec![(P_GRP.to_string(), A_GRP_CONTROL.to_string())],
         "only the private atom is judged by the private paragraph"
     );
-    assert!(!has(&labels(&pool, under_grp).await));
+    assert_eq!(r.unlabelled, vec![under_grp], "the stale label comes off");
+    assert_eq!(r.labelled, vec![control]);
+    assert_eq!(labels(&pool, under_grp).await, vec!["atom".to_string()]);
     assert!(!has(&labels(&pool, grp_edge).await));
     assert!(has(&labels(&pool, control).await));
 }

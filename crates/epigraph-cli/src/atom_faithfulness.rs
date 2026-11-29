@@ -60,8 +60,19 @@
 //! gains it, a faithful atom carrying it loses it (a stale label from an
 //! earlier run), and nothing else changes: labels go through
 //! `ClaimRepository::update_labels_conn`, the label chokepoint, in one
-//! transaction, and no other column is touched. Errored and skipped atoms
-//! keep whatever they had.
+//! transaction, and no other column is touched.
+//!
+//! A SKIPPED atom carrying the label loses it too. It has no audience
+//! paragraph now, so whatever verdict the label records was derived from a
+//! paragraph its readers cannot see (a group atom labelled while private and
+//! publicized since, its paragraphs still private), or one that is no longer
+//! current or has been sealed. Removing it discloses nothing: an atom no run
+//! can judge carries no label. This corrects the label only when the atom is
+//! sampled again, which takes a new paragraph edge inside the window; an
+//! atom publicized with no new edge keeps a stale label until then.
+//!
+//! An ERRORED atom keeps whatever it had: the failure may be transient and
+//! the failed pair may have entailed it.
 
 use std::time::Duration;
 
@@ -178,8 +189,8 @@ pub struct AuditReport {
     /// Unfaithful atoms that lacked the label: labelled by this run, or would
     /// be on a dry run.
     pub labelled: Vec<Uuid>,
-    /// Faithful atoms that carried the label: unlabelled by this run, or
-    /// would be on a dry run.
+    /// Faithful or skipped atoms that carried the label: unlabelled by this
+    /// run, or would be on a dry run (see the module's "Writes").
     pub unlabelled: Vec<Uuid>,
     /// Every sampled atom's verdict, in draw order.
     pub atoms: Vec<AtomResult>,
@@ -353,7 +364,12 @@ pub async fn audit(
                 }
             }
             Verdict::Errored => report.errored += 1,
-            Verdict::Skipped => report.skipped += 1,
+            Verdict::Skipped => {
+                report.skipped += 1;
+                if labelled {
+                    report.unlabelled.push(atom.id);
+                }
+            }
         }
         report.atoms.push(AtomResult {
             atom_id: atom.id,
