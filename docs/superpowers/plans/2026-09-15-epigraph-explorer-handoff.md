@@ -1,5 +1,7 @@
 # Handoff — EpiGraph Explorer (web UI + Notion integration)
 
+**Outcome:** superseded (checked against origin/main 60e7f72c7, 2026-11-29). Superseded by `2026-09-15-epigraph-explorer-impl-plan.md`, which cites it by path.
+
 **Date:** 2026-09-15
 **Status:** spec written, nothing implemented
 **Spec:** `docs/superpowers/specs/2026-09-15-epigraph-explorer-ui-design.md`
