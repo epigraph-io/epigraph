@@ -25,6 +25,7 @@
 //! * repairs with a reverse verb or an audited record:
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
+//!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
 //!   `link-legacy-authors`, `link-retired`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -184,9 +185,9 @@ use clap::{Parser, Subcommand};
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, group_role, hide, human, legacy, link, passkey, privatization, regroup, reown,
-    reown_linked, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    system_agent, team_group, workflow_submitter,
+    evidence_edges, group_role, hide, human, legacy, link, passkey, privatization,
+    reciprocal_edges, regroup, reown, reown_linked, reown_workflows, restrict, retire_link,
+    reverse, role_agent, role_restore, system_agent, team_group, workflow_submitter,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1491,6 +1492,56 @@ enum Command {
         #[arg(long)]
         allow_truncated_tail: bool,
     },
+    /// Retract ONE direction of every reciprocal claim pair of a relationship
+    /// (backlog 9f9c96a2; only `corroborates`): the edge from the EARLIER
+    /// claim is retracted and the one from the later claim kept. Later is
+    /// decided by (1) the publication date of each claim's paper, (2)
+    /// `claims.created_at`, (3) the lexically larger claim id, recorded as a
+    /// tie. Dry run (default) is read-only and prints every pair, its kept
+    /// and retracted edges and the deciding step. Reversed by
+    /// `reverse-reciprocal-edges --manifest`.
+    RetractReciprocalEdges {
+        /// The relationship (case-folded); only `corroborates` is accepted.
+        #[arg(long)]
+        relationship: String,
+        /// Retract. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_retract`, repeated back.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist; nor may
+        /// `<file>.claims`, the touched claims). Required under `--apply`.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Pairs per transaction.
+        #[arg(long, default_value_t = 500)]
+        batch_size: usize,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the read-only census.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+    },
+    /// Reverse a `retract-reciprocal-edges` run from its manifest: put back
+    /// in force exactly the edges it retracted, each only while it still
+    /// runs between the recorded endpoints and carries the exact `valid_to`
+    /// the run left. Dry run rolls back.
+    ReverseReciprocalEdges {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, every batch is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for each batch.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
 }
 
 /// The arguments of `arm-admin-scopes` and `disarm-admin-scopes`.
@@ -1854,6 +1905,33 @@ async fn main_inner() -> anyhow::Result<i32> {
             statement_timeout: statement_timeout.clone(),
         };
         evidence_edges::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // retract-reciprocal-edges' options, likewise refused before any connection.
+    let reciprocal_opts = if let Command::RetractReciprocalEdges {
+        relationship,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        batch_size,
+        lock_timeout,
+        statement_timeout,
+    } = &cli.command
+    {
+        let o = reciprocal_edges::Options {
+            relationship: relationship.trim().to_lowercase(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            batch_size: *batch_size,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
+        };
+        reciprocal_edges::validate(&o)?;
         Some(o)
     } else {
         None
@@ -3337,6 +3415,28 @@ async fn main_inner() -> anyhow::Result<i32> {
             } else {
                 0
             })
+        }
+        Command::RetractReciprocalEdges { .. } => {
+            let opts = reciprocal_opts.expect("built above");
+            let report =
+                reciprocal_edges::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(if report.batch_failure.is_none() { 0 } else { 2 })
+        }
+        Command::ReverseReciprocalEdges {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            reciprocal_edges::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(0)
         }
     }
 }
