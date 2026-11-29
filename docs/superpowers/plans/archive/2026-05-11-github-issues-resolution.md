@@ -1,6 +1,6 @@
 # GitHub Issues Resolution Implementation Plan
 
-**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). #128 in #132, #129 in #133, #36 in #134 and #122 in #135; #105 was closed as already fixed.
+**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). #128 in #132, #129 in #133 and #122 in #135; #134 added `improve_workflow_hierarchy` for #36, which closed on 2026-07-20; #105 was closed as already fixed.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
