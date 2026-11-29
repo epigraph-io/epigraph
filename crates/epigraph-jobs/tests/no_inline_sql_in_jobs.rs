@@ -267,9 +267,6 @@ fn count_sites(src: &str) -> usize {
 }
 
 /// Every scanned file with at least one production statement, keyed relative
-/// to the routes directory. Only non-zero entries, which is why a `0` row in
-
-/// Every scanned file with at least one production statement, keyed relative
 /// to `src/`. Only non-zero entries, which is why a `0` row in [`REGISTER`]
 /// can never be satisfied.
 fn measure() -> BTreeMap<String, usize> {
