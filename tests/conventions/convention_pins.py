@@ -364,6 +364,31 @@ PINS: tuple[Pin, ...] = (
         needle="The rule applies on touch",
         incident="d3a0d078",
     ),
+    # --- README.md, "Status": the schema is not frozen ----------------------
+    Pin(
+        id="readme-status-no-frozen-schema",
+        file="README.md",
+        section_start="## Status",
+        section_end=None,
+        needle="No schema or API contract is frozen yet.",
+        incident="bd0759fd",
+    ),
+    Pin(
+        id="readme-status-migration-head-moves",
+        file="README.md",
+        section_start="## Status",
+        section_end=None,
+        needle="The migration head moves several times a week",
+        incident="bd0759fd",
+    ),
+    Pin(
+        id="readme-status-points-at-migrations-readme",
+        file="README.md",
+        section_start="## Status",
+        section_end=None,
+        needle="[`migrations/README.md`](migrations/README.md)",
+        incident="bd0759fd",
+    ),
     # --- The conjunct screen's one gated refusal (atomicity.rs, CLAUDE.md) ---
     Pin(
         id="atomicity-module-doc-names-the-gated-refusal",

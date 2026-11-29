@@ -42,9 +42,17 @@ row carries a signature, not whether it verifies. See
 
 - Version: 0.3.0 (`[workspace.package]` in `Cargo.toml`)
 - License: Apache-2.0
-- Maturity: alpha. The kernel schema and core primitives are stable. The
-  layers built on top (workflows, hierarchical extraction, perspectives) are
-  still changing.
+- Maturity: alpha. No schema or API contract is frozen yet. The migration
+  head moves several times a week, and migrations change the core tables
+  (`claims`, `edges`, `mass_functions`) as well as the layers built on top
+  (workflows, hierarchical extraction, perspectives).
+- What does hold: an applied migration is never edited. The migrator refuses
+  to start when an applied file's checksum has changed, so a database moves
+  forward only by applying the newer files in order.
+- Schema version: the current head is the highest-numbered file in
+  `migrations/`, and [`migrations/README.md`](migrations/README.md) describes
+  each migration and the rules for adding one. There are no tagged releases
+  yet, so identify a build by its commit and the migration head it carries.
 
 ## What you get
 
