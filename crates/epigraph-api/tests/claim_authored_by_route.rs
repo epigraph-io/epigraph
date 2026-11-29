@@ -1058,6 +1058,36 @@ async fn a_fresh_ingest_is_listed_as_recorded_and_an_old_one_as_derived(pool: Pg
             .await
             .expect("count");
     assert_eq!(papers, 0, "a refused workflow writes no paper");
+    // 4. The same, queued (`wait: false`): refused in the request by the
+    // tool's own preflight, not queued with the refusal left to the server
+    // log of a detached walk.
+    let queued = epigraph_mcp::tools::ingestion::ingest_document_inline(
+        &server,
+        &viewer,
+        epigraph_mcp::types::IngestDocumentInlineParams {
+            extraction: ingest_extraction("10.0000/recorded.queued"),
+            wait: Some(false),
+            visibility: Some("public".to_string()),
+            group_id: None,
+            workflow_id: Some(strangers_flow.to_string()),
+        },
+        Some(&token),
+    )
+    .await
+    .map_err(|e| (e.code, e.message.to_string()));
+    assert!(
+        queued.as_ref().is_err_and(|(code, m)| {
+            *code == rmcp::model::ErrorCode::INVALID_PARAMS
+                && m.contains("names no workflow you can read")
+        }),
+        "a queued ingest naming an unreadable workflow is refused in the request: {queued:?}"
+    );
+    let papers: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM papers WHERE doi = '10.0000/recorded.queued'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(papers, 0, "a refused queued ingest writes no paper");
 
     // The agent's human: the recorded entry, snapshot included.
     let (status, body) = get_papers(&state, operator, "doi=10.0000/recorded.tool").await;
