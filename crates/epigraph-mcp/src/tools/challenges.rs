@@ -208,7 +208,10 @@ pub async fn challenge_claim(
         if is_insufficient_privilege(&e) {
             challenge_refused_after_preflight(claim_id, &e)
         } else {
-            internal_error(e)
+            // A classified denial (166's ROL01 from the write trigger every
+            // app-written table carries, say) is answered as on every other
+            // write tool; the rest is `internal_error`'s, as before.
+            crate::errors::db_caller_error(e)
         }
     })?;
 
@@ -407,7 +410,7 @@ pub async fn resolve_challenge(
             Some("22023") => {
                 invalid_params(format!("'{}' is not a resolution status", params.state))
             }
-            _ => internal_error(e),
+            _ => crate::errors::db_caller_error(e),
         }
     })?;
     // The caller just wrote the row, so it can read it (its claim passed

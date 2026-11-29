@@ -388,3 +388,54 @@ async fn a_42501_past_the_preflight_is_a_fixed_text_internal_error(pool: PgPool)
     assert_eq!(data["error"], "write_refused_after_preflight", "{data}");
     assert_eq!(challenges_on(&pool, mine).await, 0, "nothing written");
 }
+
+/// Force `sqlstate` with a `code: ...` message on every `op` of
+/// `challenges`, as a trigger of the schema raises it.
+async fn force_on_challenges(pool: &PgPool, op: &str, sqlstate: &str, message: &str) {
+    sqlx::query(&format!(
+        "CREATE FUNCTION test_force_refusal() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION '{message}' USING ERRCODE = '{sqlstate}'; END $$"
+    ))
+    .execute(pool)
+    .await
+    .expect("create the forcing function");
+    sqlx::query("GRANT EXECUTE ON FUNCTION test_force_refusal() TO PUBLIC")
+        .execute(pool)
+        .await
+        .expect("grant execute");
+    sqlx::query(&format!(
+        "CREATE TRIGGER test_force_refusal BEFORE {op} ON challenges \
+         FOR EACH ROW EXECUTE FUNCTION test_force_refusal()"
+    ))
+    .execute(pool)
+    .await
+    .expect("create the forcing trigger");
+}
+
+/// Migration 166's ROL01 (a role's agent with no live holder), which the
+/// role-holder write trigger raises on `challenges` as on every table the
+/// application role writes, is the caller's coded denial: `INVALID_REQUEST`
+/// naming ROL01, as on every other write tool (backlog 9122935f). Since
+/// `ChallengeRepository` returns `DbError` the code arrives classified as
+/// `RoleHolderRequired`, which `internal_error` redacts; before, the raw
+/// driver error reached the caller as `INTERNAL_ERROR`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rol01_on_the_challenge_insert_is_the_callers_coded_denial(pool: PgPool) {
+    let (server, agent, viewer) = app_role_server(&pool).await;
+    let own_group = personal_group_of(&pool, agent).await;
+    let mine = public_claim_in(&pool, agent, own_group, "a public claim, ROL01 arm").await;
+    force_on_challenges(
+        &pool,
+        "INSERT",
+        "ROL01",
+        "ROL01: agent forced-c7e2 could be attached to a role",
+    )
+    .await;
+
+    let e = challenge_claim(&server, &viewer, params(mine), None)
+        .await
+        .expect_err("the forced ROL01 refuses the INSERT");
+    assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{e:?}");
+    assert!(e.message.contains("ROL01"), "the code is named: {e:?}");
+    assert_eq!(challenges_on(&pool, mine).await, 0, "nothing written");
+}
