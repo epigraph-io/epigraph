@@ -1080,6 +1080,38 @@ resolve no viewer, so they refuse a delegated request themselves
 store: a delegated token neither lists nor reads nor deletes any
 subscription, the operated agent's own included.
 
+**Delegator credential reach (accepted, R-183; backlog 1dcb2b7d).** The
+delegator's `client_secret` is the only credential the grant asks for: it
+names the principal by its identity public key, which is not a secret. So
+whoever holds that secret (a leaked host file, say) can mint a run token for
+ANY identity that is live-linked to the delegator's operator `P`, whose
+delegation is live, and whose attested model `EPIGRAPH_RUN_TOKEN_MODELS`
+lists. The models list narrows which identities qualify; it is not
+authority. Through such a token the holder reaches what ruling R-183 gives
+an agent acting for `P`:
+
+* **it can** edit, as the submitter, every workflow that `P` submitted or
+  that an agent operated by `P` submitted (the delegate arm of the workflow
+  authority check);
+* **it can** retire, supersede or relabel a claim authored by `P` or by any
+  agent linked to `P` (the actor arm above), and write new claims, but only
+  in groups `P` writes (`OPL02`);
+* **it cannot** register, list, read or delete a webhook. Webhooks are
+  principal-only (backlog 9cd4592b, above);
+* **it cannot** change a group or its membership, or manage an agent or a
+  client: every such scope lies outside the delegated ceiling;
+* **it cannot** write into the agent's own personal group or another human's
+  (`OPL02`), and it cannot reach any human but `P`, because the allowance
+  names one operator.
+
+The revocations above cut it. Suspending the delegator client is the
+one-step cut. This reach is accepted while run tokens are armed for the
+operator alone (ruling fcacc1b4 on backlog 1dcb2b7d). Before
+`EPIGRAPH_RUN_TOKENS` is armed for any other human, the delegated authority
+must first be narrowed by the declared per-agent (group, action-class)
+scope model of backlog f8cde19f. Arming it for another human before that
+model lands extends this whole reach to that human.
+
 An old binary decodes a `dlg` token as an ordinary token for an operated agent
 and refuses it, so any deploy order fails closed.
 

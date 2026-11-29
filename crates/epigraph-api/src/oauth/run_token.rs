@@ -25,7 +25,15 @@
 //! `security_events` row ([`MINTED_EVENT`] / [`REFUSED_EVENT`]). A mint whose
 //! row cannot be written returns no token.
 //!
-//! See `docs/tenancy.md` ("Delegated run tokens").
+//! The delegator's secret is the grant's only credential, so a leaked one
+//! reaches, through a run token for any identity live-linked to the
+//! operator, that operator's delegate authority under ruling R-183 (never
+//! webhooks or group membership). That is accepted while run tokens are armed
+//! for the operator alone (backlog 1dcb2b7d); arming them for another human
+//! first needs the per-agent scope model of backlog f8cde19f.
+//!
+//! See `docs/tenancy.md` ("Delegated run tokens", "Delegator credential
+//! reach").
 
 // UNSCOPED-POOL-EXEMPT: Pre-authentication, as `oauth/token.rs`: the grant mints the principal's
 // token, so no Viewer can precede it; its reads are the delegator client row and three definers.
