@@ -400,7 +400,9 @@ impl From<sqlx::Error> for DbError {
             // the explicit un-retract), so every surface answers it as one
             // (HTTP 409, the MCP tool error) rather than as a redacted fault.
             // RT07's text is built here; only the row id is taken from the
-            // database, from DETAIL, parsed as a uuid. Every other code
+            // database, from DETAIL, parsed as a uuid. A guard trigger's
+            // code (`Answer::Guard`, 365's LIC05) is a `Refused` of its kind
+            // with the database's text. Every other code
             // (a repo's own, a route's, a disclosed one) stays QueryFailed.
             sqlx::Error::Database(db_err) => {
                 let message = || db_err.message().to_string();
@@ -430,6 +432,14 @@ impl From<sqlx::Error> for DbError {
                             message: retracted_bba_rewrite_message(id),
                         }
                     }
+                    // A guard trigger's refusal (migration 365's LIC05): any
+                    // statement that writes the guarded row reaches it, so it
+                    // is the caller's refusal on every path, with the
+                    // database's words (row ids stay in DETAIL).
+                    Some(Answer::Guard(kind)) => Self::Refused {
+                        kind,
+                        message: message(),
+                    },
                     _ => Self::QueryFailed {
                         source: sqlx::Error::Database(db_err),
                     },
@@ -633,6 +643,18 @@ mod tests {
             (
                 "42501",
                 "RT07 mass function 1 is retracted",
+                "QueryFailed".to_string(),
+            ),
+            // 365's LIC05, a guard trigger's refusal, is the caller's
+            // authority refusal with the database's words, only as 42501.
+            (
+                "42501",
+                "LIC05: a paragraph stays team-scoped",
+                "Refused(Authority): LIC05: a paragraph stays team-scoped".to_string(),
+            ),
+            (
+                "P0001",
+                "LIC05: a paragraph stays team-scoped",
                 "QueryFailed".to_string(),
             ),
             // A site-answered code stays a database error centrally.
