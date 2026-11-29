@@ -711,6 +711,334 @@ async fn claims_operator_must_be_a_registered_human(pool: PgPool) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// claims --carry-non-public-for (backlog 6130955b)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The ids among `ids` of `table` an `epigraph_app` session whose read set is
+/// exactly `groups` can read (the tenancy policies read `epigraph.group_ids`).
+async fn reads_as(pool: &PgPool, groups: &[Uuid], table: &str, ids: &[Uuid]) -> Vec<Uuid> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL SESSION AUTHORIZATION epigraph_app")
+        .execute(&mut *tx)
+        .await
+        .expect("become epigraph_app");
+    let csv = groups
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    sqlx::query(
+        "SELECT set_config('epigraph.group_ids', $1, true), \
+                set_config('epigraph.writable_group_ids', '', true), \
+                set_config('epigraph.principal_id', '', true)",
+    )
+    .bind(csv)
+    .execute(&mut *tx)
+    .await
+    .expect("stamp");
+    let mut out: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT id FROM {table} WHERE id = ANY($1) ORDER BY id"
+    ))
+    .bind(ids)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("read as epigraph_app");
+    tx.rollback().await.expect("rollback");
+    out.sort();
+    out
+}
+
+async fn row_json(pool: &PgPool, table: &str, id: Uuid) -> String {
+    sqlx::query_scalar(&format!(
+        "SELECT to_jsonb(x)::text FROM {table} x WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("{table} {id}: {e}"))
+}
+
+/// The shapes `--carry-non-public-for` is about, on top of [`seed`]:
+///
+/// * L (alice, seed-owned): a `supports` edge to T, a claim private to the
+///   operator's team, written through the edges trigger, so it is the team's
+///   (`group`). LISTED.
+/// * U (alice, seed-owned): the same shape, NOT listed: rule 3 still holds it.
+/// * C (bob, seed-owned): a group-private evidence row (the tenancy trigger
+///   would widen it to public if C moved). LISTED, but the waiver covers
+///   edges only, so it stays HELD.
+struct Carry {
+    t: Uuid,
+    l: Uuid,
+    u: Uuid,
+    c: Uuid,
+    e_l: Uuid,
+    e_u: Uuid,
+    ev_c: Uuid,
+}
+
+async fn seed_carry(pool: &PgPool, fx: &Fx) -> Carry {
+    let t = fixture::seed_group_claim(pool, fx.operator, fx.team, "the team's private claim").await;
+    let l = claim(
+        pool,
+        fx.alice,
+        SEED,
+        "alice, seed-owned, a team edge (listed)",
+    )
+    .await;
+    let u = claim(
+        pool,
+        fx.alice,
+        SEED,
+        "alice, seed-owned, a team edge (not listed)",
+    )
+    .await;
+    let c = claim(
+        pool,
+        fx.bob,
+        SEED,
+        "bob, seed-owned, a private evidence row",
+    )
+    .await;
+    let edge = |src: Uuid| async move {
+        sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+        )
+        .bind(src)
+        .bind(t)
+        .fetch_one(pool)
+        .await
+        .expect("edge to the team's claim")
+    };
+    let e_l = edge(l).await;
+    let e_u = edge(u).await;
+    // A group-private evidence row on a public claim, as no writer path makes
+    // one: written with the tenancy triggers off.
+    let ev_c = Uuid::new_v4();
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    sqlx::query(
+        "INSERT INTO evidence (id, claim_id, evidence_type, content_hash, raw_content, \
+                               owner_group_id, visibility) \
+         VALUES ($1, $2, 'document', $3, 'private to bob', $4, 'group')",
+    )
+    .bind(ev_c)
+    .bind(c)
+    .bind(h32(ev_c))
+    .bind(fx.gb)
+    .execute(&mut *tx)
+    .await
+    .expect("a private evidence row");
+    tx.commit().await.expect("commit");
+    for e in [e_l, e_u] {
+        assert_eq!(
+            tenancy(pool, "edges", e).await,
+            (fx.team, "group".to_string()),
+            "control: the trigger made the edge the team's"
+        );
+    }
+    Carry {
+        t,
+        l,
+        u,
+        c,
+        e_l,
+        e_u,
+        ev_c,
+    }
+}
+
+async fn carry_run(
+    pool: &PgPool,
+    fx: &Fx,
+    manifest: &Path,
+    carry: Option<&Path>,
+    confirm: Option<&str>,
+) -> Run {
+    let operator = fx.operator.to_string();
+    let mut args = vec![
+        "reown-seed",
+        "claims",
+        "--operator",
+        &operator,
+        "--manifest-out",
+        manifest.to_str().unwrap(),
+    ];
+    if let Some(f) = carry {
+        args.extend(["--carry-non-public-for", f.to_str().unwrap()]);
+    }
+    if let Some(n) = confirm {
+        args.extend([
+            "--apply",
+            "--confirm-count",
+            n,
+            "--ruling",
+            RULING,
+            "--reason",
+            "re-home the seed group's claims, carrying listed edges",
+        ]);
+    }
+    run_op(pool, &args).await
+}
+
+/// Without the flag a seed claim with a non-public edge is HELD (rule 3).
+/// Listed, it moves to its author's group and its team edge moves with it,
+/// byte for byte: still the team's, still readable by the team and not by
+/// the author's group. An unlisted claim of the same shape stays HELD, and a
+/// listed claim with a private EVIDENCE row stays HELD (the waiver is for
+/// edges only). The manifest header and the audit row name the listed ids,
+/// and `reown-reverse` restores every row exactly.
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_carry_non_public_for_moves_a_listed_claim_with_its_edges(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let cx = seed_carry(&pool, &fx).await;
+    let dir = scratch_dir();
+    let before = snapshot(&pool).await;
+    let e_l_before = row_json(&pool, "edges", cx.e_l).await;
+
+    // Rule 3 as it was: L, U and C are all held.
+    let plain = carry_run(&pool, &fx, &dir.join("plain.jsonl"), None, None).await;
+    assert_eq!(plain.code, 0, "{}", plain.show());
+    assert!(
+        plain.stdout.contains("ELIGIBLE-CLAIMS\t4\n"),
+        "{}",
+        plain.show()
+    );
+    for id in [cx.l, cx.u] {
+        assert!(
+            line_with(&plain.stdout, "HELD", &[&id.to_string(), "edges=1"]),
+            "{}",
+            plain.show()
+        );
+    }
+
+    // L and C listed, and one id that is not a seed claim at all.
+    let list = dir.join("carry.txt");
+    std::fs::write(&list, format!("{}\n{}\n{}\n", cx.l, cx.c, fx.w1)).expect("carry file");
+    let dry = carry_run(&pool, &fx, &dir.join("dry.jsonl"), Some(&list), None).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert_eq!(snapshot(&pool).await, before, "a dry run writes nothing");
+    assert!(
+        dry.stdout.contains("ELIGIBLE-CLAIMS\t5\n"),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        line_with(
+            &dry.stdout,
+            "CARRY\t",
+            &[&cx.l.to_string(), "1 non-public edge"]
+        ),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        line_with(&dry.stdout, "HELD", &[&cx.u.to_string(), "edges=1"]),
+        "an unlisted claim keeps rule 3: {}",
+        dry.show()
+    );
+    assert!(
+        line_with(&dry.stdout, "HELD", &[&cx.c.to_string(), "evidence=1"]),
+        "a listed claim's private evidence row still holds it: {}",
+        dry.show()
+    );
+    assert!(
+        line_with(&dry.stdout, "CARRY-NOT-USED", &[&fx.w1.to_string()]),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        line_with(&dry.stdout, "CARRY-NOT-USED", &[&cx.c.to_string()]),
+        "{}",
+        dry.show()
+    );
+
+    let manifest = dir.join("carry.jsonl");
+    let r = carry_run(&pool, &fx, &manifest, Some(&list), Some("5")).await;
+    // N1, U and C are held, so the act did not empty the seed group.
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert!(
+        r.stdout.contains("BATCH") && !r.stdout.contains("ROLLED BACK"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        tenancy(&pool, "claims", cx.l).await,
+        public(fx.ga),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        row_json(&pool, "edges", cx.e_l).await,
+        e_l_before,
+        "the carried edge moves with its claim unchanged"
+    );
+    assert_eq!(
+        reads_as(&pool, &[fx.team], "edges", &[cx.e_l]).await,
+        vec![cx.e_l],
+        "the team still reads its edge"
+    );
+    assert_eq!(
+        reads_as(&pool, &[fx.ga], "edges", &[cx.e_l]).await,
+        Vec::<Uuid>::new(),
+        "the new owner's group gains nothing"
+    );
+    assert_eq!(tenancy(&pool, "claims", cx.u).await, public(SEED));
+    assert_eq!(
+        tenancy(&pool, "edges", cx.e_u).await,
+        (fx.team, "group".into())
+    );
+    assert_eq!(tenancy(&pool, "claims", cx.c).await, public(SEED));
+    assert_eq!(
+        tenancy(&pool, "evidence", cx.ev_c).await,
+        (fx.gb, "group".into()),
+        "never widened"
+    );
+    assert_eq!(
+        tenancy(&pool, "claims", cx.t).await,
+        (fx.team, "group".into())
+    );
+
+    // The manifest header and the audit row name what was listed.
+    let header = std::fs::read_to_string(&manifest)
+        .expect("manifest")
+        .lines()
+        .next()
+        .expect("header")
+        .to_string();
+    for id in [cx.l, cx.c, fx.w1] {
+        assert!(header.contains(&id.to_string()), "{header}");
+    }
+    assert!(header.contains("carry_non_public_for"), "{header}");
+    let details: serde_json::Value =
+        sqlx::query_scalar("SELECT details FROM security_events WHERE event_type = $1")
+            .bind(EVENT_CLAIMS)
+            .fetch_one(&pool)
+            .await
+            .expect("one audit row");
+    let listed = details["carry_non_public_for"].to_string();
+    assert!(listed.contains(&cx.l.to_string()), "{details}");
+    assert_eq!(
+        details["carried_non_public_edges"][cx.l.to_string()],
+        serde_json::json!(1),
+        "{details}"
+    );
+
+    let rev = reverse(&pool, &manifest).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(
+        snapshot(&pool).await,
+        before,
+        "every claim and row, the carried edge included, is back: {}",
+        rev.show()
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // workflows
 // ─────────────────────────────────────────────────────────────────────────────
 

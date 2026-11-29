@@ -262,6 +262,10 @@ pub struct Classified {
     pub already: Vec<Uuid>,
     /// Attached rows of the ELIGIBLE claims only.
     pub attached: Snapshot,
+    /// ELIGIBLE claims of the carry list (`reown-seed claims
+    /// --carry-non-public-for`) -> the non-public edges each carries, which
+    /// rule 3 would have held it for.
+    pub carried: BTreeMap<Uuid, usize>,
 }
 
 /// Caches for the per-agent reads.
@@ -320,8 +324,17 @@ impl Known {
 
 /// Classify the claims named by `requested`, whose current rows are `rows`.
 ///
+/// `carry` names the claims for which rule 3 is waived for non-public EDGES
+/// only (`reown-seed claims --carry-non-public-for`): such an edge does not
+/// hold the claim, and the edge is carried unchanged (a public-to-public
+/// owner change leaves a non-public edge's meet as it is; the batch's
+/// invariants refuse it otherwise). A non-public row of any other table, and
+/// a public edge with a non-public endpoint, still hold it. Empty for every
+/// other verb.
+///
 /// # Errors
 /// A read fails.
+#[allow(clippy::too_many_arguments)]
 pub async fn classify(
     conn: &mut PgConnection,
     specs: &[TableSpec],
@@ -329,6 +342,7 @@ pub async fn classify(
     rows: &[ClaimRow],
     rule: Rule,
     target: Uuid,
+    carry: &BTreeSet<Uuid>,
     caches: &mut Caches,
 ) -> anyhow::Result<Classified> {
     let by_id: BTreeMap<Uuid, &ClaimRow> = rows.iter().map(|r| (r.id, r)).collect();
@@ -365,14 +379,19 @@ pub async fn classify(
     let attached = fetch_attached(conn, specs, &ids).await?;
     let mut bad_rows: BTreeMap<Uuid, BTreeMap<String, usize>> = BTreeMap::new();
     let mut bad_edges: BTreeMap<Uuid, usize> = BTreeMap::new();
+    let mut carried: BTreeMap<Uuid, usize> = BTreeMap::new();
     for a in attached.values() {
         for claim in &a.claims {
             if a.tenancy.visibility != "public" {
-                *bad_rows
-                    .entry(*claim)
-                    .or_default()
-                    .entry(a.table.clone())
-                    .or_default() += 1;
+                if carry.contains(claim) && spec_of(specs, &a.table).kind == Kind::Edges {
+                    *carried.entry(*claim).or_default() += 1;
+                } else {
+                    *bad_rows
+                        .entry(*claim)
+                        .or_default()
+                        .entry(a.table.clone())
+                        .or_default() += 1;
+                }
             } else if a.endpoints_public == Some(false) {
                 *bad_edges.entry(*claim).or_default() += 1;
             }
@@ -385,6 +404,9 @@ pub async fn classify(
         } else if let Some(edges) = bad_edges.remove(&c.id) {
             out.held.push((c.id, Hold::EdgeEndpointNotPublic { edges }));
         } else {
+            if let Some(n) = carried.remove(&c.id) {
+                out.carried.insert(c.id, n);
+            }
             eligible_ids.insert(c.id);
             out.eligible.push(c);
         }
@@ -735,6 +757,9 @@ pub struct Ctx<'a> {
     pub target: Uuid,
     pub mode: DerivedMode,
     pub lock_timeout: &'a str,
+    /// The claims whose non-public edges are carried (see [`classify`]);
+    /// empty except for `reown-seed claims --carry-non-public-for`.
+    pub carry: &'a BTreeSet<Uuid>,
 }
 
 /// `after - before` per table, dropping all-zero rows.
@@ -798,7 +823,7 @@ pub async fn run_batch(
     let locked = fetch_claims(conn, batch, true).await?;
     tables::lock_unkeyed_tables(conn, ctx.unkeyed).await?;
     let c = classify(
-        conn, ctx.specs, batch, &locked, ctx.rule, ctx.target, caches,
+        conn, ctx.specs, batch, &locked, ctx.rule, ctx.target, ctx.carry, caches,
     )
     .await?;
     out.held = c.held;
@@ -942,12 +967,18 @@ pub async fn run_batch(
         if *got != a.tenancy {
             *actual.entry(k.0.clone()).or_default() += 1;
         }
+        // A carried edge (see [`classify`]): non-public before, of a carried
+        // claim. It must end exactly as it was (`got != want` below, since an
+        // edge's expected state is its prior one), so it may stay non-public.
+        let carried_edge = spec_of(ctx.specs, &k.0).kind == Kind::Edges
+            && a.tenancy.visibility != "public"
+            && a.claims.iter().any(|cl| ctx.carry.contains(cl));
         if got.visibility != a.tenancy.visibility {
             v.push(format!(
                 "{} {} visibility changed {} -> {}",
                 k.0, k.1, a.tenancy.visibility, got.visibility
             ));
-        } else if got.visibility != "public" {
+        } else if got.visibility != "public" && !carried_edge {
             v.push(format!(
                 "{} {} is {} after the batch, not public",
                 k.0, k.1, got.visibility
@@ -1140,6 +1171,8 @@ pub async fn run(
     let target = operator_group(conn, opts.operator).await?;
     tables::probe_session_switch(conn).await?;
     let mut caches = Caches::default();
+    // `reown-claims` carries nothing: rule 3 holds every non-public row.
+    let no_carry = BTreeSet::new();
 
     // ---- plan (read-only) ----
     let mut plan = Classified::default();
@@ -1154,6 +1187,7 @@ pub async fn run(
                 operator: opts.operator,
             },
             target,
+            &no_carry,
             &mut caches,
         )
         .await?;
@@ -1316,6 +1350,7 @@ pub async fn run(
         target,
         mode: opts.mode,
         lock_timeout: &opts.lock_timeout,
+        carry: &no_carry,
     };
     let mut known = Known::from_plan(&plan);
     let eligible: Vec<Uuid> = plan.eligible.iter().map(|c| c.id).collect();
