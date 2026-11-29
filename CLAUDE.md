@@ -157,10 +157,13 @@ retires a row, and the filter each reader applies:
   literal. Otherwise decode a runtime query through `query_as` into a
   `FromRow` struct, never `Row::get`, which panics on a missing column or a
   type mismatch.
-- `claim_from_row` has ~20 callers in `crates/epigraph-db/src/repos/claim.rs`.
-  Do not widen its signature — extend the relevant `SELECT` in the caller
-  and post-fix the returned `Claim` (see `list_by_labels` and `get_by_id`
-  for the pattern).
+- Every `ClaimRepository` statement that returns a `Claim` projects
+  `claim_row_columns!(<alias>)` and decodes through `ClaimRow::into_claim`
+  (`crates/epigraph-db/src/repos/claim.rs`), so the `Claim` carries the row's
+  stored `content_hash`, `signature`, signer key, `is_current` and
+  `supersedes`. Never build a `Claim` from a partial row and fill the rest
+  with defaults: that is how `verify_claim` once compared a digest with
+  itself (backlog `49c17386`, `cb9f050b`).
 
 ## Belief values: f64, reproducible per platform only
 
