@@ -108,7 +108,7 @@ const REGISTER: &[(&str, usize)] = &[
     ("hypothesis.rs", 10),
     ("papers.rs", 4),
     ("revoke_signature.rs", 6),
-    ("search.rs", 3),
+    ("search.rs", 2),
     ("submit.rs", 5),
 ];
 
@@ -166,7 +166,9 @@ const REGISTER: &[(&str, usize)] = &[
 /// Lowered to 67 by backlog ec968070: the admin `record_outcome`,
 /// `resolve_challenge` and `decay_sweep` handlers and their four inline
 /// `UPDATE claims` were deleted (`policies.rs` 4 -> 0, row removed).
-const HIGH_WATER: usize = 67;
+/// Lowered to 66 by backlog c54590e7: the semantic search's 3072 auto-detect
+/// (`frac_3072` over `claim_themes`) was deleted (`search.rs` 3 -> 2).
+const HIGH_WATER: usize = 66;
 
 /// The token that marks an inline query. `sqlx::query`, `sqlx::query_as`,
 /// `sqlx::query_scalar` and their `!` macro forms all start with it. Same

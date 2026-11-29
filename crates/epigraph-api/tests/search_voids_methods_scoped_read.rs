@@ -42,7 +42,7 @@
 //!
 //! | route | site | driven by |
 //! |---|---|---|
-//! | `search.rs` | inline `frac_3072` on `claim_themes` | [`the_diverse_path_runs_the_centroid_autodetect_on_the_stamped_connection`] |
+//! | `search.rs` | inline `frac_3072` on `claim_themes` (deleted with the 3072 auto-detect, backlog c54590e7; the arm still pins the theme lookup) | [`the_diverse_path_runs_the_centroid_autodetect_on_the_stamped_connection`] |
 //! | `search.rs` | `ClaimThemeRepository::find_similar_themes_at_dim` | the same |
 //! | `search.rs` | `ClaimThemeRepository::claims_in_themes_at_dim_since` | [`the_diverse_path_serves_the_viewers_own_group_private_claim`] |
 //! | `search.rs` | inline `full_sql` claim fetch | the same |
@@ -270,7 +270,7 @@ async fn the_diverse_path_serves_the_viewers_own_group_private_claim(pool: PgPoo
 /// THE FALL-THROUGH — `diverse=true` against a corpus with NO themes.
 ///
 /// This is the shape that catches a per-path acquire. The diverse branch runs
-/// the `frac_3072` auto-detect and the theme lookup, finds nothing, and falls
+/// the theme lookup (the `frac_3072` auto-detect is gone, backlog c54590e7), finds nothing, and falls
 /// through to the flat search; an implementation that acquired separately for
 /// the two branches would serve this request from two connections and two
 /// transactions, and PR-29's headline claim would be false for exactly this

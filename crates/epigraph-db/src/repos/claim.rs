@@ -9873,9 +9873,10 @@ impl ClaimRepository {
     /// compares vectors that were never comparable, and on a corpus embedded
     /// only at 3072 it silently returns NO pairs at all — which every caller
     /// that reads "no pair" as "far apart" would report as a perfectly diverse
-    /// result set. `recall_with_context` chooses its dim at runtime
-    /// (`detect_centroid_dim`), which is why this parameter exists rather than
-    /// the column being hardcoded as it was when this function had no callers.
+    /// result set. `recall_with_context` once chose its dim at runtime, which
+    /// is why this parameter exists rather than the column being hardcoded as
+    /// it was when this function had no callers; online recall is 1536-only
+    /// since backlog c54590e7, and the dim stays a parameter for offline use.
     ///
     /// # An unmeasurable pair is ABSENT from the result, never distance 0
     ///

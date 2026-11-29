@@ -418,15 +418,13 @@ are worth knowing about:
   results lose precision. The tree must exist for recall to return
   context.
 
-The dimensionality choice is the only thing recall is willing to
-negotiate at query time: it auto-detects 1536 vs 3072 dimensions
-from how the embedded claims it searches are populated (see
-`embedded_3072_population` and `detect_centroid_dim` in
-`recall.rs`), defaulting to 3072 when ≥50% of the embedded claims
-carry the larger embedding. The write paths embed at 1536 only
-(`epigraph-cli reembed` writes the 3072 column), so measuring
-paragraphs alone would switch to 3072 and hide every claim that was
-never re-embedded.
+Recall does not negotiate the embedding dimension: it always searches
+the 1536-d `embedding` column, the one every write path fills, and
+refuses `centroid_dim=3072`. The 3072-d `embedding_3072` column is
+offline-only: `epigraph-cli reembed` is its only writer, so a recall
+over it would miss every claim written since the last re-embed. It is
+kept for offline comparison (fine-grained clustering and cross-source
+matching).
 
 Every `recall_with_context` response also carries a `corpus_scope` summary — `claims_total`, `paragraph_total`, `paper_total`, `themes_total` — so callers can tell how big the corpus was at query time. That number changes as ingest runs, and the LLM consuming the result needs to know whether it just searched 200 paragraphs or 200,000 before deciding how much faith to place in "we found nothing relevant".
 

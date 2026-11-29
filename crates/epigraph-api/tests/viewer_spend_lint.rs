@@ -1361,8 +1361,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ("rag.rs", "search_evidence", &["generate_query_embedding"]),
     // no SQL (embeddings, including `generate_walk_query_embedding`, the
     // pageable request's variant that answers 503 instead of the mock when the
-    // service fails) and untenanted (claim_themes, the centroid-dimension
-    // probe). The diverse arm's content read left this list when it became
+    // service fails) and untenanted (claim_themes). The centroid-dimension
+    // probe's `sqlx::query_scalar` left with the 3072 auto-detect (backlog
+    // c54590e7). The diverse arm's content read left this list when it became
     // `ClaimRepository::semantic_selected_claims(.., &viewer, ..)` (backlog
     // 67c905a3).
     (
@@ -1372,9 +1373,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ClaimThemeRepository::find_similar_themes_at_dim",
             "generate_query_embedding",
             "generate_query_embedding",
-            "generate_query_embedding_with_dim",
             "generate_walk_query_embedding",
-            "sqlx::query_scalar(SELECT).fetch_one",
         ],
     ),
     // agents are untenanted: the binding read is migration 149's SECURITY

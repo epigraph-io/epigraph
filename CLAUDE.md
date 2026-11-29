@@ -390,11 +390,21 @@ When superseding or otherwise flipping `is_current` to false, null BOTH
 `is_current = false`. `chk_deprecated_no_embedding` (`CHECK (is_current OR
 (embedding IS NULL AND embedding_3072 IS NULL))`) is checked per statement, so a
 separate `UPDATE ... SET embedding = NULL` afterwards is refused with 23514.
-`embedding_3072` matters as much as `embedding`: it is a second live ANN
-column. Recall at centroid_dim=3072 (`ClaimRepository::search_by_embedding_since`)
-has stated `is_current` itself since backlog 7720cb7a, as do the diverse
-theme reads in `claim_theme.rs`, so the CHECK and the read now both keep a
-retired claim out of recall; neither replaces the other.
+`embedding_3072` matters as much as `embedding`: it is a second vector column
+on the same row, still read offline (the dim-generic repository reads,
+`ClaimRepository::search_by_embedding_since` at dim 3072 and the theme reads in
+`claim_theme.rs`, state `is_current` themselves since backlog 7720cb7a), so the
+CHECK and the read both keep a retired claim out; neither replaces the other.
+
+**`embedding_3072` is offline-only (backlog c54590e7).** Its ONLY writer is the
+`epigraph-cli reembed` CLI (`crates/epigraph-cli/src/reembed.rs`); no online
+write path (`submit_claim`, `memorize`, ingest, the embedding jobs) fills it,
+so a read over it misses every claim written since the last manual re-embed.
+MCP `recall_with_context` and `POST /api/v1/search/semantic` therefore never
+auto-detect it and refuse `centroid_dim=3072`: online recall and search read
+`embedding` (1536) only. The column and its existing vectors are kept for
+offline comparison (fine-grained clustering and cross-source matching). Do
+not add an online reader of it without also giving it an online writer.
 
 The retirement paths, all in `crates/epigraph-db/src/repos/claim.rs`:
 
@@ -476,14 +486,14 @@ SELECT COUNT(*) FILTER (WHERE is_current AND embedding IS NULL
        ) AS live_missing,
        -- BOTH vector columns, for the same reason as `sealed_with_embedding`
        -- below: a clause naming only `embedding` reports zero while a retired
-       -- claim still carries an `embedding_3072` recall at 3072 can return.
+       -- claim still carries an `embedding_3072` an offline read can return.
        COUNT(*) FILTER (WHERE NOT is_current
          AND (embedding IS NOT NULL OR embedding_3072 IS NOT NULL)) AS stale_present,
        -- A sealed claim that still carries a plaintext-derived vector is a
        -- CONFIDENTIALITY VIOLATION, not an embedding gap. Must be zero.
-       -- BOTH vector columns: `embedding_3072` (migration 027) is a second live
-       -- ANN column, written by `epigraph-cli reembed` and read by recall at
-       -- centroid_dim=3072. A clause naming only `embedding` reports zero while
+       -- BOTH vector columns: `embedding_3072` (migration 027) is a second
+       -- vector column, written by `epigraph-cli reembed` alone and read
+       -- offline. A clause naming only `embedding` reports zero while
        -- the other column still holds a vector derived from the sealed text.
        COUNT(*) FILTER (WHERE (embedding IS NOT NULL OR embedding_3072 IS NOT NULL)
          AND EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = claims.id)
