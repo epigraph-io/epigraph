@@ -557,32 +557,32 @@ const EXEMPT: &[(&str, usize, &str)] = &[
         21,
         "Pre-authentication by definition, and the largest such site. Token issuance is the step \
          that MINTS the principal every later request is scoped to; a Viewer cannot precede it. \
-         The fourteenth site is `refuse_operated_agent` (migration 107): it asks, before minting, \
+         The thirteenth site is `refuse_operated_agent` (migration 107): it asks, before minting, \
          whether the agent has ANY operator link record, through the \
          `epigraph_operator_of_author` SECURITY DEFINER read, which answers without a stamp and \
          returns only the named agent's operator — the same pre-authentication reason, re-read \
-         for it. The fifteenth is the refresh grant's `RefreshTokenRepository::family_of` read: \
+         for it. The fourteenth is the refresh grant's `RefreshTokenRepository::family_of` read: \
          before minting, it reads the presented refresh token's rotation family (`id` and \
          `family_id` only, inside migration 118's column grant; `refresh_tokens` has no RLS) so a \
          human client's access token can name it — still before the principal is minted, the same \
-         reason again. The sixteenth and seventeenth are the elevate grant's (elevation plan \
+         reason again. The fifteenth and sixteenth are the elevate grant's (elevation plan \
          EL-5): the client lookup by its `client_id`, as every other grant does, and the one \
          connection for migration 125's `epigraph_redeem_elevation_ticket`, an app-callable \
          definer keyed by the ticket and its redeem secret's hash (the credential), which needs \
-         no stamp. Both run before the elevated principal's token is minted. The eighteenth \
-         and nineteenth are migration 174's connector-app binding: the code exchange's lookup of \
+         no stamp. Both run before the elevated principal's token is minted. The seventeenth \
+         and eighteenth are migration 174's connector-app binding: the code exchange's lookup of \
          the app that obtained the code (by its `client_id`, any status, as `register` does), \
          and the refresh grant's lookup of the app a chain was issued to (by id), each reading \
          one `oauth_clients` row's status before anything is minted, the same \
-         pre-authentication reason. The twentieth is migration 213's single-use check of an \
+         pre-authentication reason. The nineteenth is migration 213's single-use check of an \
          agent's assertion (`AssertionNonceRepository::consume`), an app-callable definer keyed \
          by the verified public key and the assertion's signed nonce, run after the signature and freshness \
          verify and before anything is minted: the same pre-authentication reason. The \
-         twenty-first is `refuse_non_verifier_agent_key` (backlog 57943a39): between that \
+         twentieth is `refuse_non_verifier_agent_key` (backlog 57943a39): between that \
          verify and the nonce record, one read of `agents.key_kind` (universally readable by \
          policy, untenanted) for the verified key, refusing a key held by an agent that is not \
          a signature verifier (any kind but `ed25519`), before anything is minted: the same \
-         pre-authentication reason. The twenty-second is `record_v1_assertion` (backlog \
+         pre-authentication reason. The twenty-first is `record_v1_assertion` (backlog \
          bada894d): after a VERSION-1 agent assertion verified and its nonce was spent, one \
          `security_events` row (`oauth_agent_assertion_v1_accepted`, `agent_id` NULL, which \
          migration 077's append policy admits from any session, and not under 118's reserved \

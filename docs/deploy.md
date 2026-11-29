@@ -1872,6 +1872,15 @@ a re-authorization. Externally provisioned humans get their scopes from
 `default_scopes` in `providers.toml`. `groups:manage` never existed; the
 scope is `groups:write` (see `providers.toml.example`).
 
+**`client_credentials` issues no refresh token** (RFC 6749 section 4.4.3,
+backlog f78376c5). An agent or service client re-runs `client_credentials`
+for each new access token; the token response carries no `refresh_token`
+key and the grant stores no `refresh_tokens` row. No migration; any deploy
+order. A chain an older binary minted on this grant keeps rotating on the
+refresh grant until it expires or is revoked, so revoking those chains is a
+separate, audited data repair (dry run first). Authorization-code (human
+connector) and external-provider chains are unchanged.
+
 **Retired scopes.** `claims:challenge`, `claims:delete`, `evidence:read`,
 `ingest:write` and `policy:challenge` are checked by no route, middleware or
 MCP gate, and are no longer issued (`canonical_scopes::RETIRED_SCOPES`): they
