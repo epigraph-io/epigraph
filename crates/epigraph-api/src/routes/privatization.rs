@@ -3437,7 +3437,7 @@ async fn resolve_seeds(
         epigraph_db::repos::claim::LabelQuery {
             labels: &predicate.labels,
             exclude_labels: &predicate.exclude_labels,
-            current_only: predicate.current_only.unwrap_or(true),
+            is_current: predicate.current_only.unwrap_or(true).then_some(true),
             min_truth: 0.0,
             // ONE MORE ROW THAN THE CAP ALLOWS, so overflow is detected rather
             // than absorbed. See this function's doc.

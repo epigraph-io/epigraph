@@ -400,7 +400,7 @@ pub struct RecallWithContextParams {
     /// and no window is ever applied implicitly.
     #[serde(default)]
     pub since: Option<chrono::DateTime<chrono::Utc>>,
-    /// When `true`, REPLACE the flat `results` array with an
+    /// SHAPE-CHANGING OPT-IN. When `true`, REPLACE the flat `results` array with an
     /// `epistemic_partition` object grouping the same hits into `confirmed`
     /// (`belief_score` at or above the served belief profile's
     /// `gates.confirmed_score`, default 0.75, and not contested), `open_question`

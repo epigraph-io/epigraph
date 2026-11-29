@@ -79,6 +79,7 @@ async fn query_claims_hides_only_the_private_claim_per_id(pool: PgPool) {
             // Both seeded rows are current; the default would do, but pin it
             // so the test states which population it asserts over.
             is_current: Some(true),
+            currency: None,
             exclude_spine: None,
             created_after: None,
             created_before: None,

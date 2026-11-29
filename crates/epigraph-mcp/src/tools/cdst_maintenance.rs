@@ -119,7 +119,7 @@ pub async fn recompute_beliefs(
             viewer,
             epigraph_db::LabelQuery {
                 labels: &labels_param,
-                current_only: true,
+                is_current: Some(true),
                 limit: limit + 1,
                 offset,
                 ..Default::default()

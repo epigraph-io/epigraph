@@ -434,6 +434,18 @@ pub async fn query_claims_by_label(
             data: None,
         });
     }
+    // One currency parameter and default across the query_claims* family
+    // (backlog 5179afe6): current only unless the caller asks. The deprecated
+    // `current_only` keeps its documented meaning, `false` = no filter.
+    let is_current = Currency::resolve(
+        params.currency,
+        params
+            .current_only
+            .map(|c| if c { Currency::Current } else { Currency::All }),
+        "current_only",
+    )
+    .map_err(crate::errors::invalid_params)?
+    .is_current_filter();
     // `after` present (even "") selects the keyset response shape; absent
     // keeps the legacy bare array (backlog 6f072833).
     let keyset = params.after.is_some();
@@ -464,7 +476,7 @@ pub async fn query_claims_by_label(
         epigraph_db::LabelQuery {
             labels: &params.labels,
             exclude_labels: &params.exclude_labels,
-            current_only: params.current_only,
+            is_current,
             min_truth,
             limit,
             offset,
