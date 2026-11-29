@@ -5583,7 +5583,9 @@ the commit that closes it. No block is open.
   slot and ordinal with `level = NULL`, so the outcome reports' `step_index` mapping drops a deleted
   step without cutting the positions after it, as the plan-order readers now do; it is left out
   instead when a live edge of the plan holds the same ordinal (an append after deleting the last
-  step reuses it), or it would read as a repeat and cut the plan there. (5)
+  step reuses it) or an earlier retired edge, by `(created_at, id)`, does (that append deleted in
+  turn), so at most one row stands per ordinal; a second would read as a repeat and cut the plan
+  there. (5)
   `epigraph_retire_plan_members(workflow, edges uuid[])`, a new SECURITY DEFINER (owner
   `epigraph_maintenance`, `pg_catalog, pg_temp`, EXECUTE for `epigraph_app` only, registered in
   `tenancy_backfill`): `delete_step` retires the head's membership edges through it, all or nothing,

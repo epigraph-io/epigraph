@@ -79,11 +79,13 @@
 -- out-of-force `executes` edge is still returned, keeping its ordinal (a
 -- deleted step is a hole in the plan, not an edge hidden from the caller, so
 -- it must not cut every later position), with `level = NULL`, which the
--- server reads as "not a step". Unless a LIVE edge of the plan holds the same
--- ordinal (an append after deleting the last step reuses it; a retired edge
--- takes no part in where a new item goes): then the retired edge is left out,
--- or it would read as a repeated ordinal and cut the plan at the live step.
--- The caller-side read does the same.
+-- server reads as "not a step". At most ONE row is kept per ordinal: a retired
+-- edge is left out when a LIVE edge of the plan holds the same ordinal (an
+-- append after deleting the last step reuses it; a retired edge takes no part
+-- in where a new item goes), or when an EARLIER retired edge (by
+-- `(created_at, id)`) holds it (that append deleted in turn). Either would
+-- read as a repeated ordinal and cut the plan there. The caller-side read does
+-- the same.
 --
 -- ===================================================================
 -- 6. RETIRING A PLAN MEMBERSHIP
@@ -282,7 +284,9 @@ SET search_path = pg_catalog, pg_temp AS $$
            AND ((e.valid_to IS NULL OR e.valid_to > pg_catalog.now()) OR NOT EXISTS (
                 SELECT 1 FROM public.edges l
                  WHERE l.source_id = p_workflow AND l.relationship = 'executes'
-                   AND (l.valid_to IS NULL OR l.valid_to > pg_catalog.now())
+                   AND l.id <> e.id
+                   AND ((l.valid_to IS NULL OR l.valid_to > pg_catalog.now())
+                        OR (l.created_at, l.id) < (e.created_at, e.id))
                    AND (CASE WHEN l.properties->>'plan_index' ~ '^[0-9]{1,9}$'
                              THEN (l.properties->>'plan_index')::int END)
                      = (CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$'

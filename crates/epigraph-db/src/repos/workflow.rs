@@ -1538,11 +1538,12 @@ impl WorkflowRepository {
         //
         // A step `delete_step` retired (its `executes` edge out of force) keeps
         // its ordinal as a non-step row (level NULL), so the hole does not cut
-        // the positions after it, unless a live edge of this plan now holds
-        // that ordinal (an append after deleting the last step reuses it): then
-        // the retired row is dropped, or it would read as a repeat and cut the
-        // plan at the live step. Migration 364's skeleton applies the same two
-        // rules to the whole plan.
+        // the positions after it. At most one row per ordinal: the retired row
+        // is dropped when a live edge of this plan now holds that ordinal (an
+        // append after deleting the last step reuses it) or an earlier retired
+        // edge (by `(created_at, id)`) does (that append deleted in turn), or
+        // it would read as a repeat and cut the plan there. Migration 364's
+        // skeleton applies the same rules to the whole plan.
         let sql = viewer.splice(
             "SELECT c.id, CASE WHEN (e.valid_to IS NULL OR e.valid_to > now()) THEN c.properties->>'level' END, \
                     CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
@@ -1553,7 +1554,9 @@ impl WorkflowRepository {
                AND ((e.valid_to IS NULL OR e.valid_to > now()) OR NOT EXISTS ( \
                     SELECT 1 FROM edges l \
                      WHERE l.source_id = e.source_id AND l.relationship = 'executes' \
-                       AND (l.valid_to IS NULL OR l.valid_to > now()) \
+                       AND l.id <> e.id \
+                       AND ((l.valid_to IS NULL OR l.valid_to > now()) \
+                            OR (l.created_at, l.id) < (e.created_at, e.id)) \
                        AND (CASE WHEN l.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                                  THEN (l.properties->>'plan_index')::int END) \
                          = (CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \

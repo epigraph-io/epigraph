@@ -336,3 +336,71 @@ async fn an_older_generation_sharing_the_step_keeps_it(pool: PgPool) {
         "the older generation still runs the step"
     );
 }
+
+const W: &str = "whiskey: warm the cache";
+
+/// `add_step`, answering the `step_index` it reports.
+async fn add_index(
+    pool: &PgPool,
+    caller: Uuid,
+    canonical: &str,
+    text: &str,
+    at: Option<u32>,
+) -> u32 {
+    let mut tx = pool.begin().await.expect("begin");
+    let r = add_step(&mut tx, None, caller, canonical, text, at)
+        .await
+        .unwrap_or_else(|e| panic!("add_step {text:?} at {at:?}: {e}"));
+    tx.commit().await.expect("commit");
+    assert!(
+        !r.already_present,
+        "{text:?} is put into the plan, not 'already present'"
+    );
+    r.step_index
+}
+
+/// The step ids of `wf` as `ordered_steps` (where `add_step` places) and the
+/// outcome reports' `step_index` mapping see them.
+async fn placed_and_attributed(
+    pool: &PgPool,
+    viewer: &epigraph_db::Viewer,
+    wf: Uuid,
+) -> (Vec<Uuid>, Vec<Uuid>) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let placed = ordered_steps(&mut conn, wf).await.expect("ordered_steps");
+    let attributed = epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut conn, viewer, wf)
+        .await
+        .expect("plan_step_claim_ids");
+    (placed, attributed)
+}
+
+/// Two retired edges on one ordinal: `C` is deleted, the appended `X` takes
+/// its `plan_index`, and `X` is deleted too. A step then inserted at slot 1
+/// (unindexed) must still be attributable in the outcome reports: the two
+/// retired edges are ONE hole, not a repeated ordinal that cuts the plan
+/// after `A`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_retired_edges_on_one_ordinal_are_one_hole(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let (caller, _group) = fixture::seed_agent_with_group(&pool, "delete-step-ordinal").await;
+    let canonical = format!("delete-step-ordinal-{}", Uuid::new_v4());
+    let wf = ingest(&pool, &viewer, &canonical, &[A, B, C]).await;
+    let (a, _, _, _) = step(&pool, wf, A).await;
+    let (b, _, _, _) = step(&pool, wf, B).await;
+    let (_, c_lineage, _, _) = step(&pool, wf, C).await;
+    delete(&pool, &canonical, c_lineage)
+        .await
+        .expect("delete C");
+    assert_eq!(add_index(&pool, caller, &canonical, X, None).await, 2);
+    let (_, x_lineage, _, _) = step(&pool, wf, X).await;
+    delete(&pool, &canonical, x_lineage)
+        .await
+        .expect("delete X");
+    assert_eq!(add_index(&pool, caller, &canonical, W, Some(1)).await, 1);
+    let (w, _, _, _) = step(&pool, wf, W).await;
+
+    assert_eq!(read_order(&pool, &viewer, wf).await, [A, W, B]);
+    let (placed, attributed) = placed_and_attributed(&pool, &viewer, wf).await;
+    assert_eq!(placed, [a, w, b], "ordered_steps");
+    assert_eq!(attributed, [a, w, b], "the outcome reports' step mapping");
+}
