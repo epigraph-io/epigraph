@@ -57,9 +57,9 @@ pub struct EpiGraphMcpFull {
     /// both transport paths. When no extensions are configured this is an empty
     /// registry ([`crate::federation::SharedFederation::empty`]) and the server
     /// behaves exactly as it did pre-federation. The plain `new`/`new_shared`
-    /// constructors default to empty (mirroring the `claim_from_row` house rule
-    /// of not widening a ~30-caller signature); `main` and any caller that has a
-    /// registry use `new_with_federation`/`new_shared_with_federation`.
+    /// constructors default to empty, so their ~30 callers keep their
+    /// signature; `main` and any caller that has a registry use
+    /// `new_with_federation`/`new_shared_with_federation`.
     ///
     /// Shared behind an `RwLock` so `main`'s reconnect timer can revive an
     /// extension that was unreachable at boot without restarting the process.
