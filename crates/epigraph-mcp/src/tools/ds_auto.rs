@@ -688,6 +688,7 @@ pub async fn auto_wire_ds_for_claim(
             mass_on_empty: conflict,
             pignistic_prob: Some(betp),
             mass_on_missing: missing,
+            open_world_mass: measures::open_world_mass(&discounted),
             belief_frame_id: Some(frame_id),
         },
     )
@@ -1080,6 +1081,7 @@ pub async fn auto_wire_ds_update_filed_on(
             mass_on_empty: conflict,
             pignistic_prob: Some(betp),
             mass_on_missing: missing,
+            open_world_mass: measures::open_world_mass(&combined),
             belief_frame_id: Some(frame_id),
         },
     )

@@ -198,6 +198,7 @@ pub struct EvidencedInterval {
     pignistic_false: f64,
     mass_on_conflict: f64,
     mass_on_missing: f64,
+    open_world_mass: f64,
     theta: f64,
     items: usize,
 }
@@ -216,6 +217,7 @@ impl EvidencedInterval {
             pignistic_false: 0.5,
             mass_on_conflict: 0.0,
             mass_on_missing: 0.0,
+            open_world_mass: 0.0,
             theta: 1.0,
             items: 0,
         }
@@ -255,6 +257,14 @@ impl EvidencedInterval {
     #[must_use]
     pub const fn mass_on_missing(&self) -> f64 {
         self.mass_on_missing
+    }
+
+    /// Every complement (`~`) element's mass in the fold, on Bel/Pl's
+    /// denominator (`epigraph_ds::measures::open_world_mass`; backlog
+    /// 9ad84331). Wider than [`Self::mass_on_missing`], which is `m(Ω, ~)`.
+    #[must_use]
+    pub const fn open_world_mass(&self) -> f64 {
+        self.open_world_mass
     }
 
     /// Closed-world ignorance m({TRUE, FALSE}) left in the fold.
@@ -1197,6 +1207,7 @@ pub fn atom_fold_under(
         pignistic_false: measures::pignistic_probability(&combined, 1),
         mass_on_conflict: conflict,
         mass_on_missing: combined.mass_of_missing(),
+        open_world_mass: measures::open_world_mass(&combined),
         theta: combined.mass_of(&FocalElement::theta(combined.frame())),
         items: n,
     })

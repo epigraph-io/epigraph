@@ -2593,6 +2593,7 @@ async fn refresh_belief_cache_as(
                 mass_on_empty: 0.0,
                 pignistic_prob: Some(0.6),
                 mass_on_missing: 0.0,
+                open_world_mass: 0.0,
                 belief_frame_id: None,
             },
         )

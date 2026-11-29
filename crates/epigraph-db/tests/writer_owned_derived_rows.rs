@@ -554,6 +554,7 @@ async fn a_non_owners_aggregate_writes_are_claim_owned_audited_and_leave_truth_a
                     mass_on_empty: 0.0,
                     pignistic_prob: Some(0.75),
                     mass_on_missing: 0.0,
+                    open_world_mass: 0.0,
                     belief_frame_id: Some(frame),
                 },
             )
@@ -667,6 +668,7 @@ async fn the_owners_aggregate_writes_take_the_ordinary_path(pool: PgPool) {
                 mass_on_empty: 0.0,
                 pignistic_prob: Some(0.45),
                 mass_on_missing: 0.0,
+                open_world_mass: 0.0,
                 belief_frame_id: Some(frame),
             },
         )
@@ -799,6 +801,7 @@ async fn a_non_owner_refreshes_the_claims_belief_frame_but_never_re_points_it(po
                     mass_on_empty: 0.0,
                     pignistic_prob: Some(0.025),
                     mass_on_missing: 0.0,
+                    open_world_mass: 0.0,
                     belief_frame_id: Some(frame_b),
                 },
             )
@@ -819,6 +822,7 @@ async fn a_non_owner_refreshes_the_claims_belief_frame_but_never_re_points_it(po
                     mass_on_empty: 0.0,
                     pignistic_prob: Some(0.735),
                     mass_on_missing: 0.0,
+                    open_world_mass: 0.0,
                     belief_frame_id: Some(frame_a),
                 },
             )
@@ -925,6 +929,7 @@ fn cache(belief: f64, plausibility: f64, betp: f64, frame: Uuid) -> CachedBelief
         mass_on_empty: 0.0,
         pignistic_prob: Some(betp),
         mass_on_missing: 0.0,
+        open_world_mass: 0.0,
         belief_frame_id: Some(frame),
     }
 }

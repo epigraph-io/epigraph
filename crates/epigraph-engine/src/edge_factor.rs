@@ -872,6 +872,9 @@ pub struct CombinedBeliefPreview {
     pub pignistic_prob: f64,
     pub conflict_k: f64,
     pub missing_mass: f64,
+    /// `epigraph_ds::measures::open_world_mass` of the fold (backlog
+    /// 9ad84331): every complement element, not only `missing_mass`'s `m(Ω, ~)`.
+    pub open_world_mass: f64,
     /// CDST classification label, only computed on the canonical binary
     /// frame (mirrors the `frame.id == BINARY_FRAME_NAME` gate in
     /// `recompute_combined_belief`), except that a vacated cache (ruling
@@ -1546,6 +1549,7 @@ async fn preview_of_combined(
         pignistic_prob: betp,
         conflict_k: conflict,
         missing_mass: missing,
+        open_world_mass: measures::open_world_mass(combined),
         classification,
     })
 }
@@ -1721,6 +1725,7 @@ async fn recompute_combined_belief(
             mass_on_empty: preview.conflict_k,
             pignistic_prob: Some(preview.pignistic_prob),
             mass_on_missing: preview.missing_mass,
+            open_world_mass: preview.open_world_mass,
             belief_frame_id: Some(frame_id),
         },
     )
@@ -2471,6 +2476,7 @@ async fn write_atom_cache(
             mass_on_empty: interval.mass_on_conflict(),
             pignistic_prob: Some(interval.pignistic_prob()),
             mass_on_missing: interval.mass_on_missing(),
+            open_world_mass: interval.open_world_mass(),
             belief_frame_id: Some(binary),
         },
     )

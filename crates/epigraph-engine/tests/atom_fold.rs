@@ -1982,6 +1982,68 @@ async fn an_aef_write_stores_classification_and_open_world_mass_and_skips_what_i
         "the fold's `~` mass is stored, got {missing:?}"
     );
 
+    // Backlog 9ad84331: `open_world_mass` carries EVERY complement element
+    // (`~1` here, which `mass_on_missing`'s `m(Ω, ~)` leaves out); a
+    // closed-world fold stores a positive zero over an earlier value.
+    async fn open_world_cols(pool: &PgPool, id: Uuid) -> (f64, Option<f64>) {
+        sqlx::query_as("SELECT open_world_mass, mass_on_missing FROM claims WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("open_world_mass")
+    }
+    let wide = claim(&pool, author, "complement of a proper subset").await;
+    store(
+        &pool,
+        wide,
+        b,
+        Row::plain(agent(&pool).await),
+        serde_json::json!({"0": 0.5, "~1": 0.2, "~0,1": 0.1, "0,1": 0.2}),
+    )
+    .await;
+    write(
+        &pool,
+        wide,
+        CacheWriteCause::Organic,
+        LegacyFold::OwnerFrame,
+        aef,
+    )
+    .await;
+    let (ow, m) = open_world_cols(&pool, wide).await;
+    assert!(
+        close(ow, 0.3) && m.is_some_and(|m| close(m, 0.1)),
+        "open_world_mass is every `~` element's mass (.3), mass_on_missing only m(Ω, ~) \
+         (.1); got {ow} / {m:?}"
+    );
+    let closed = claim(&pool, author, "closed world over a stale value").await;
+    sqlx::query("UPDATE claims SET open_world_mass = 0.4 WHERE id = $1")
+        .bind(closed)
+        .execute(&pool)
+        .await
+        .expect("seed a stale open_world_mass");
+    store(
+        &pool,
+        closed,
+        b,
+        Row::plain(agent(&pool).await),
+        serde_json::json!({"0": 0.6, "0,1": 0.4}),
+    )
+    .await;
+    write(
+        &pool,
+        closed,
+        CacheWriteCause::Organic,
+        LegacyFold::OwnerFrame,
+        aef,
+    )
+    .await;
+    let (ow, _) = open_world_cols(&pool, closed).await;
+    assert_eq!(
+        ow.to_bits(),
+        0.0_f64.to_bits(),
+        "a closed-world fold stores +0.0, got {ow:?}"
+    );
+
     let workflow_ingest = agent(&pool).await;
     plant_workflow_ingest_agent(&pool, workflow_ingest).await;
     let procedural = claim(&pool, workflow_ingest, "workflow root").await;

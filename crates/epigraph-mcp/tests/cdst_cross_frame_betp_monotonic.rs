@@ -130,6 +130,7 @@ async fn cross_frame_supporting_evidence_does_not_drop_betp() {
             mass_on_empty: legacy_combined.mass_of_conflict(),
             pignistic_prob: Some(betp0),
             mass_on_missing: legacy_combined.mass_of_missing(),
+            open_world_mass: epigraph_ds::measures::open_world_mass(&legacy_combined),
             belief_frame_id: None,
         },
     )

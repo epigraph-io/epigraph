@@ -5567,6 +5567,35 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **367**: `foreign_belief_cache_open_world_mass` (backlog 9ad84331). `claims.open_world_mass` gets a
+  writer. The column (001) is read by edge restriction (`edge_factor::restrict_edge_source`), the
+  sheaf reads and the factor backfill as the source's open-world share of its interval, but no
+  cache writer set it, so every claim read 0. The value is `epigraph_ds::measures::open_world_mass`
+  of the fold: the mass on EVERY complement focal element, conflict divided out as Bel/Pl divide
+  it. It is not `mass_on_missing`, which is `m(Ω, ~)` alone and leaves out `(∅, ~)` and the
+  complement of a proper subset such as `~{FALSE}`. The owner's write
+  (`MassFunctionRepository::update_claim_belief`) sets it in the same UPDATE, and
+  `clear_claim_belief` resets it to 0. The migration ADDS an eight-argument
+  `epigraph_foreign_belief_cache(uuid, double precision x5, uuid, double precision)` for a
+  non-owner's write of a public claim. It refuses (22023, FA09) a value that is NULL, NaN or outside
+  [0, 1], then delegates to the seven-argument definer (267's body, unchanged). When (and only when)
+  that one wrote the cache, it sets the column and records a `claims.foreign_aggregate_write` row,
+  action `belief_cache_open_world`, if the value changed. SECURITY DEFINER, owned by
+  `epigraph_maintenance`, on `pg_catalog, pg_temp`. EXECUTE is revoked from PUBLIC and granted to
+  `epigraph_app` and `epigraph_maintenance`. The seven-argument definer stays callable, so an older
+  binary keeps writing (without the column) until it is replaced. A non-owner's clear
+  (`epigraph_foreign_belief_clear`) leaves the column; every reader takes it only beside a non-NULL
+  belief. Pinned by `epigraph-db/tests/open_world_mass_writer.rs` (owner and non-owner writes, the
+  audit, the declined write, the FA09 refusals, the seven-argument call, the catalog shape, the
+  undo), `epigraph-engine/tests/open_world_mass_cache.rs` (the combine recompute) and
+  `epigraph-engine/tests/atom_fold.rs` (the AEF write). Undo: `docs/runbooks/367-undo.sql` (drops
+  the eight-argument definer; roll the binaries back FIRST). **Deploy order:** migrate, then deploy
+  every cache-writing binary (API, MCP server and the agent images that hold it, the CLI
+  recompute bins), then run a belief recompute. Served beliefs move: edge restriction starts
+  reading a source's open-world mass, so the edge BBAs a recompute rewires change.
+  **Measure** before the recompute how many claims' BBAs carry complement mass (`masses` keys
+  starting `~`) and, after it, how many claims' `open_world_mass` became non-zero. **Applied to
+  throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
