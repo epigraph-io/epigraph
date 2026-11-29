@@ -2777,12 +2777,16 @@ async fn claims_with_content(pool: &PgPool, content: &str) -> i64 {
         .expect("count claims")
 }
 
-async fn workflow_truth(pool: &PgPool, wf: Uuid) -> f64 {
-    sqlx::query_scalar("SELECT truth_value::float8 FROM workflows WHERE id = $1")
-        .bind(wf)
-        .fetch_one(pool)
-        .await
-        .expect("workflow truth")
+/// The row's `(truth_value, retired)`: a deprecation sets `retired_at` and
+/// leaves the belief alone (migration 364, backlog 99f6dd92).
+async fn workflow_truth(pool: &PgPool, wf: Uuid) -> (f64, bool) {
+    sqlx::query_as(
+        "SELECT truth_value::float8, retired_at IS NOT NULL FROM workflows WHERE id = $1",
+    )
+    .bind(wf)
+    .fetch_one(pool)
+    .await
+    .expect("workflow truth")
 }
 
 /// A writer row of `agent` in `g`, unless it already holds one (harness).
@@ -3481,7 +3485,11 @@ async fn over_mcp_deprecating_a_declared_generation_is_its_groups_alone(pool: Pg
         .await
         .unwrap_or_else(|e| panic!("W2's submitter deprecates it: {e}"));
     assert_eq!(out["deprecated_ids"], json!([w2.to_string()]), "{out}");
-    assert!((workflow_truth(&pool, w2).await - 0.05).abs() < 1e-9);
+    assert_eq!(
+        workflow_truth(&pool, w2).await,
+        (t2.0, true),
+        "W2 is retired, its belief kept"
+    );
     assert_eq!(workflow_truth(&pool, w1).await, t1, "W1 is untouched");
 }
 

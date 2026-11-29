@@ -1,5 +1,5 @@
 //! `find_workflow_hierarchical(resolve_to_latest=true)`: a DEPRECATED lineage
-//! head (truth at or below the 0.05 sentinel, whatever `min_truth` is) sorts
+//! head (`retired_at` set, whatever `min_truth` is; backlog 99f6dd92) sorts
 //! AFTER the live rows of its group, still returned and still flagged
 //! `lineage_head_deprecated`.
 //!
@@ -79,8 +79,8 @@ async fn seed(
 ) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO workflows (id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value) \
-         VALUES ($1, $2, $3, $4, NULL, '{}', NOW(), $5)",
+        "INSERT INTO workflows (id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value, retired_at) \
+         VALUES ($1, $2, $3, $4, NULL, '{}', NOW(), $5, CASE WHEN $5 <= 0.05 + 1e-6 THEN NOW() END)",
     )
     .bind(id)
     .bind(canonical)
@@ -273,18 +273,20 @@ async fn embedding_path_sorts_a_deprecated_head_after_its_groups_live_rows(pool:
     assert_deprecated_head_trails(&body, &f);
 }
 
-// ── "Deprecated" is the sentinel, not the CALLER's min_truth ───────────
+// ── "Deprecated" is the row's lifecycle, not the CALLER's min_truth ─────
 //
-// Backlog e3a003db: the flag is `is_deprecated_truth(head_truth)` (at or
-// below the 0.05 `deprecate_workflow` writes) and the position follows the
-// same test, whatever `min_truth` the caller passes. Each case fails the old
+// Backlog e3a003db: the flag is the head's lifecycle and the position follows
+// the same test, whatever `min_truth` the caller passes. Since migration 364
+// (backlog 99f6dd92) that is `retired_at`; `seed` retires a row seeded at the
+// old 0.05 value, as 364's backfill does, so a "0.05 head" below is a retired
+// one. Each case fails the old
 // `head_truth < min_truth` rule: a 0.05 head at min_truth 0.0 is DEPRECATED
 // (the old rule led with it, unflagged); a 0.2 head at the default 0.3 is
 // LIVE (the old rule trailed it, flagged). On the embedding path the 0.05
 // case ties the head with alpha gen 0 at the group's worst distance, so it is
 // decided by the `deprecated` tiebreak alone, and a live head sits at the
 // group's best distance: both copies of the predicate in that statement (the
-// tiebreak column and the distance CASE) have to bind the sentinel.
+// tiebreak column and the distance CASE) have to read `retired_at`.
 
 /// alpha's head LEADS its group (live).
 fn head_leads(f: &Fixture) -> Vec<Uuid> {
@@ -420,7 +422,7 @@ fn resolve_to_latest_description_states_the_deprecated_head_order() {
         .to_string();
     for needle in [
         "a live head leads its lineage group",
-        "a deprecated head (truth at or below 0.05) sorts after the live rows of its group",
+        "a deprecated head sorts after the live rows of its group",
         "whatever min_truth is",
     ] {
         assert!(

@@ -2101,6 +2101,13 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // deprecation is refused as unchanged-but-live, and its audit INSERT is
     // refused by `security_events_append`. The owner is load-bearing.
     ("epigraph_admin_deprecate_workflow_row", 237),
+    // 364, `delete_step`'s retirement of a plan's `executes` membership edge
+    // (backlog 99f6dd92). Fails CLOSED under a non-member owner: its UPDATE is
+    // row-security filtered to the edges the caller's own group owns, so a
+    // writer of the plan's owner group is refused (WFO05, loud) on every
+    // edge another writer's group owns (a plan the shared system agent
+    // ingested). The owner is load-bearing.
+    ("epigraph_retire_plan_members", 364),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history
     // listing. It reads the FORCEd `agent_prompt_snapshots` and
@@ -4018,6 +4025,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_admin_deprecate_workflow_row",
         "public.epigraph_admin_deprecate_workflow_row(uuid, uuid, uuid, jsonb)",
+        true,
+    ),
+    // 364: MCP and REST `delete_step` call it on the request DSN; without the
+    // grant every step deletion is 42501.
+    (
+        "epigraph_retire_plan_members",
+        "public.epigraph_retire_plan_members(uuid, uuid[])",
         true,
     ),
     // 255: setting a paper's licence is a maintenance act; an app grant

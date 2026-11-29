@@ -221,12 +221,13 @@ pub struct HierarchicalSearchQuery {
     pub limit: Option<i64>,
     #[serde(default)]
     pub resolve_to_latest: bool,
-    /// Minimum `truth_value` to surface. Defaults to 0.3 so rows
-    /// deprecated via `deprecate_workflow` (truth=0.05) drop out. Exception:
-    /// with `resolve_to_latest=true` the lineage head of each matched
+    /// Minimum `truth_value` (belief) to surface. Defaults to 0.3. A row
+    /// `deprecate_workflow` retired (`retired_at` set) is returned only when
+    /// `min_truth` is at or below 0.05
+    /// (`WorkflowRepository::min_truth_includes_retired`). Exception: with
+    /// `resolve_to_latest=true` the lineage head of each matched
     /// `canonical_name` is always returned, flagged `lineage_head_deprecated`
-    /// when it is deprecated (truth at or below the 0.05 sentinel), whatever
-    /// `min_truth` is.
+    /// when it is retired, whatever `min_truth` is.
     pub min_truth: Option<f64>,
 }
 
@@ -262,9 +263,12 @@ pub struct HierarchicalWorkflowResult {
     pub parent_id: Option<uuid::Uuid>,
     pub metadata: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
-    /// Deprecation signal: 1.0 for live rows; `deprecate_workflow`
-    /// cascades 0.05 onto this column.
+    /// The row's belief. Not its lifecycle: see `retired_at`.
     pub truth_value: f64,
+    /// When `deprecate_workflow` retired the row; absent while it is live
+    /// (migration 364, backlog 99f6dd92).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_steps: Option<Vec<ResolvedStepResult>>,
     /// `resolve_to_latest` only: this row is its lineage's head, the highest
@@ -275,10 +279,9 @@ pub struct HierarchicalWorkflowResult {
     /// `resolve_to_latest` only: the head's generation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineage_head_generation: Option<i32>,
-    /// `resolve_to_latest` only: the head is deprecated, its `truth_value` at
-    /// or below the 0.05 sentinel `deprecate_workflow` writes
-    /// (`WorkflowRepository::is_deprecated_truth`), whatever `min_truth` the
-    /// caller passed. It is returned anyway, so this says so.
+    /// `resolve_to_latest` only: the head is deprecated, its `retired_at` set
+    /// by `deprecate_workflow`, whatever `min_truth` the caller passed and
+    /// whatever its `truth_value`. It is returned anyway, so this says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineage_head_deprecated: Option<bool>,
 }
@@ -1375,8 +1378,8 @@ pub async fn report_outcome(
 /// each entry carries `is_lineage_head`, `lineage_head_generation` and
 /// `lineage_head_deprecated`. The result can then exceed `limit` by one head
 /// per matched lineage. A live head leads its lineage group; a deprecated head
-/// (truth at or below the 0.05 sentinel, whatever `min_truth` is) sorts after
-/// the live rows of its group.
+/// (`retired_at` set, whatever `min_truth` is) sorts after the live rows of
+/// its group.
 ///
 /// Use `GET /api/v1/workflows/search` for flat-JSON workflows.
 #[cfg(feature = "db")]
@@ -1488,11 +1491,9 @@ pub async fn find_workflow_hierarchical(
             HierarchicalWorkflowResult {
                 is_lineage_head: lineage.map(|(id, _, _)| id == r.id),
                 lineage_head_generation: lineage.map(|(_, generation, _)| generation),
-                // The sentinel, not `min_truth` (backlog e3a003db): the same
-                // test the repo statement sorted on.
-                lineage_head_deprecated: lineage.map(|(_, _, truth)| {
-                    epigraph_db::WorkflowRepository::is_deprecated_truth(truth)
-                }),
+                // `retired_at`, not `min_truth` or belief (backlogs e3a003db,
+                // 99f6dd92): the same test the repo statement sorted on.
+                lineage_head_deprecated: lineage.map(|(_, _, retired)| retired),
                 workflow_id: r.id,
                 canonical_name: r.canonical_name,
                 generation: r.generation,
@@ -1501,6 +1502,7 @@ pub async fn find_workflow_hierarchical(
                 metadata: r.metadata,
                 created_at: r.created_at,
                 truth_value: r.truth_value,
+                retired_at: r.retired_at,
                 resolved_steps: None,
             }
         })
@@ -2350,20 +2352,23 @@ pub async fn deprecate_workflow(
         // (nothing committed), rather than commit the claim's half alone. A
         // row it cannot read was never written on this stamp, before 237
         // either.
-        let mirrored = epigraph_db::WorkflowRepository::set_truth_value(&mut *tx, *id, 0.05)
+        //
+        // The row's lifecycle is `retired_at` (migration 364, backlog
+        // 99f6dd92); its `truth_value` is belief and is not written. Zero rows
+        // changed is also the answer for a row already retired.
+        let mirrored = epigraph_db::WorkflowRepository::retire_if_live(&mut *tx, *id)
             .await
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to mirror the deprecation onto workflow {id}: {e}"),
             })?;
         if mirrored == 0 {
-            let truth = epigraph_db::WorkflowRepository::truth_value_of(&mut *tx, *id)
+            let lifecycle = epigraph_db::WorkflowRepository::retired_at_of(&mut *tx, *id)
                 .await
                 .map_err(|e| ApiError::InternalError {
                     message: format!("Failed to read back workflow {id}: {e}"),
                 })?;
-            if truth.is_some_and(|t| {
-                (t - epigraph_db::WorkflowRepository::DEPRECATED_TRUTH).abs() >= f64::EPSILON
-            }) {
+            // `Some(None)`: a row this caller reads, still live.
+            if matches!(lifecycle, Some(None)) {
                 tracing::warn!(
                     target: "tenancy.scoped_write",
                     handler = "deprecate_workflow",
@@ -4185,7 +4190,9 @@ pub async fn add_step(
     })))
 }
 
-/// POST /api/v1/workflows/steps/delete - soft-delete a step lineage.
+/// POST /api/v1/workflows/steps/delete - take a step lineage out of the head
+/// workflow's plan (its `executes` membership edge is retired; the step claim
+/// is not written, backlog 99f6dd92).
 #[cfg(feature = "db")]
 pub async fn delete_step(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -4202,16 +4209,20 @@ pub async fn delete_step(
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows/steps/delete").await?;
     let authority =
         require_api_workflow_authority(&mut tx, &auth, &viewer, &req.canonical_name).await?;
-    let r =
-        epigraph_ingest_executor::delete_step(&mut tx, &req.canonical_name, req.step_lineage_id)
-            .await
-            .map_err(map_step_err)?;
+    let r = epigraph_ingest_executor::delete_step(
+        &mut tx,
+        state.edge_signing_key(),
+        &req.canonical_name,
+        req.step_lineage_id,
+    )
+    .await
+    .map_err(map_step_err)?;
     if let (Some((head, grant)), Some(acting)) = (authority, auth.agent_id) {
         let details = serde_json::json!({
             "canonical_name": req.canonical_name,
             "step_claim_id": r.step_claim_id,
             "step_lineage_id": r.step_lineage_id,
-            "truth_value_after": r.truth_value,
+            "retired_edge_ids": r.retired_edge_ids,
         });
         if grant.is_admin() {
             audit_api_admin_workflow_write(
@@ -4245,7 +4256,7 @@ pub async fn delete_step(
         "workflow_id": r.workflow_id,
         "step_claim_id": r.step_claim_id,
         "step_lineage_id": r.step_lineage_id,
-        "truth_value": r.truth_value,
+        "retired_edge_ids": r.retired_edge_ids,
     })))
 }
 

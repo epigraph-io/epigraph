@@ -679,7 +679,8 @@ async fn find_workflow_hierarchical_matches_canonical_name_across_diverged_goals
 
 // ── Bug 2 (claim a73dee60): deprecation must filter via min_truth ──────
 //
-// `deprecate_workflow` writes `truth_value = 0.05`. Before this fix, the
+// `deprecate_workflow` retires the row (`retired_at`, migration 364; it
+// used to write `truth_value = 0.05`, which 364 backfills). Before this fix, the
 // `workflows` table had no truth_value column, so the deprecation was
 // invisible to `find_workflow_hierarchical` (it only touched `claims`).
 // Repro: gen-3 of the norcal monitor was deprecated 2026-05-19 16:48 UTC
@@ -696,10 +697,10 @@ async fn find_workflow_hierarchical_filters_deprecated_via_min_truth(pool: PgPoo
     let live_id = Uuid::new_v4();
     let dead_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO workflows (id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value) \
+        "INSERT INTO workflows (id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value, retired_at) \
          VALUES \
-           ($1, 'rfp-monitor-test', 4, 'live differentiated goal', NULL, '{}', NOW(), 1.0), \
-           ($2, 'rfp-monitor-test', 3, 'deprecated older goal',    NULL, '{}', NOW(), 0.05)",
+           ($1, 'rfp-monitor-test', 4, 'live differentiated goal', NULL, '{}', NOW(), 1.0, NULL), \
+           ($2, 'rfp-monitor-test', 3, 'deprecated older goal',    NULL, '{}', NOW(), 0.05, NOW())",
     )
     .bind(live_id)
     .bind(dead_id)
@@ -733,7 +734,7 @@ async fn find_workflow_hierarchical_filters_deprecated_via_min_truth(pool: PgPoo
     );
     assert!(
         !ids.contains(&dead_id.to_string()),
-        "deprecated (truth=0.05) row must NOT surface under default min_truth=0.3; got {ids:?}"
+        "deprecated (retired) row must NOT surface under default min_truth=0.3; got {ids:?}"
     );
 
     // min_truth=0.0 → both rows (caller opts into the cemetery).
@@ -780,9 +781,11 @@ async fn seed_generation(
     truth: f64,
 ) -> Uuid {
     let id = Uuid::new_v4();
+    // A row at the old 0.05 deprecation value is seeded as 364's backfill
+    // leaves one: retired (`retired_at` set) with that truth.
     sqlx::query(
-        "INSERT INTO workflows (id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value) \
-         VALUES ($1, $2, $3, $4, NULL, '{}', NOW(), $5)",
+        "INSERT INTO workflows (id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value, retired_at) \
+         VALUES ($1, $2, $3, $4, NULL, '{}', NOW(), $5, CASE WHEN $5 <= 0.05 + 1e-6 THEN NOW() END)",
     )
     .bind(id)
     .bind(canonical)
@@ -887,7 +890,7 @@ async fn resolve_to_latest_returns_true_lineage_head(pool: PgPool) {
     assert!(workflows.iter().all(|w| w.get("is_lineage_head").is_none()));
 }
 
-/// A deprecated head (truth 0.05, below the default min_truth 0.3) is still
+/// A deprecated (retired) head, below the default min_truth 0.3, is still
 /// the head `improve_workflow_hierarchy` builds on, so hiding it would make
 /// the guard and improve disagree again. It is disclosed and flagged instead.
 #[sqlx::test(migrations = "../../migrations")]
@@ -914,7 +917,7 @@ async fn resolve_to_latest_discloses_a_deprecated_head(pool: PgPool) {
     assert_eq!(
         live_entry["lineage_head_deprecated"],
         serde_json::json!(true),
-        "the head's truth is the 0.05 deprecation sentinel, and every entry says so"
+        "the head is retired, and every entry says so"
     );
 }
 

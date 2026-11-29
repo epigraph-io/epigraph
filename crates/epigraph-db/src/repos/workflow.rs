@@ -75,6 +75,10 @@ pub struct WorkflowGoalEmbeddingHit {
     /// and there is no wrapper form for a field the way there is for a
     /// function arity. Recorded as a decision, not an oversight.
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The row is retired (`workflows.retired_at` is set). `recall` applies
+    /// [`WorkflowRepository::min_truth_includes_retired`] to it, as the
+    /// hierarchical readers do.
+    pub retired: bool,
 }
 
 /// Row type returned by `WorkflowRepository::search_hierarchical_by_text`.
@@ -87,10 +91,11 @@ pub struct HierarchicalWorkflowRow {
     pub parent_id: Option<Uuid>,
     pub metadata: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
-    /// Deprecation signal. Live rows are 1.0; `deprecate_workflow`
-    /// cascades a write to 0.05 ([`WorkflowRepository::DEPRECATED_TRUTH`])
-    /// so callers can filter via `min_truth`.
+    /// The row's belief. Not a lifecycle signal: see [`Self::retired_at`].
     pub truth_value: f64,
+    /// When `deprecate_workflow` retired the row; `None` while it is live
+    /// (migration 364, backlog 99f6dd92).
+    pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One lineage of [`WorkflowRepository::list_hierarchical_lineage_heads`]:
@@ -105,11 +110,13 @@ pub struct HierarchicalLineageHeadRow {
     pub parent_id: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub truth_value: f64,
+    /// The head's `retired_at`: `Some` when the head is deprecated.
+    pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Generations of this `canonical_name` the connection reads.
     pub generations: i64,
-    /// The highest generation the connection reads whose truth is at least
-    /// the live threshold (the head itself when the head is live); `None`
-    /// when every generation it reads is below the threshold.
+    /// The highest generation the connection reads that is not retired (the
+    /// head itself when the head is live); `None` when every generation it
+    /// reads is retired.
     pub live_id: Option<Uuid>,
     /// [`Self::live_id`]'s generation.
     pub live_generation: Option<i32>,
@@ -162,6 +169,8 @@ pub struct ScoredHierarchicalWorkflowRow {
     pub metadata: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub truth_value: f64,
+    /// When the row was retired; `None` while it is live.
+    pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
     /// `1 - cosine_distance` against the query embedding.
     pub similarity: f64,
 }
@@ -1451,6 +1460,7 @@ impl WorkflowRepository {
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = $1 AND e.relationship = 'executes' AND (c.properties->>'level')::int = 2 \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                            THEN (e.properties->>'plan_index')::int \
@@ -1575,13 +1585,33 @@ impl WorkflowRepository {
         // Every level, not only steps: the phases' ordinals are part of the
         // sequence a gap is detected in. The same two predicates, and the same
         // order key, as every plan-order reader.
+        //
+        // A step `delete_step` retired (its `executes` edge out of force) keeps
+        // its ordinal as a non-step row (level NULL), so the hole does not cut
+        // the positions after it. At most one row per ordinal: the retired row
+        // is dropped when a live edge of this plan now holds that ordinal (an
+        // append after deleting the last step reuses it) or an earlier retired
+        // edge (by `(created_at, id)`) does (that append deleted in turn), or
+        // it would read as a repeat and cut the plan there. Migration 364's
+        // skeleton applies the same rules to the whole plan.
         let sql = viewer.splice(
-            "SELECT c.id, c.properties->>'level', \
+            "SELECT c.id, CASE WHEN (e.valid_to IS NULL OR e.valid_to > now()) THEN c.properties->>'level' END, \
                     CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                          THEN (e.properties->>'plan_index')::int END \
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = $1 AND e.relationship = 'executes' \
+               AND ((e.valid_to IS NULL OR e.valid_to > now()) OR NOT EXISTS ( \
+                    SELECT 1 FROM edges l \
+                     WHERE l.source_id = e.source_id AND l.relationship = 'executes' \
+                       AND l.id <> e.id \
+                       AND ((l.valid_to IS NULL OR l.valid_to > now()) \
+                            OR (l.created_at, l.id) < (e.created_at, e.id)) \
+                       AND (CASE WHEN l.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
+                                 THEN (l.properties->>'plan_index')::int END) \
+                         = (CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
+                                 THEN (e.properties->>'plan_index')::int END) \
+                       /* {EDGE_VISIBILITY:l} */)) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                            THEN (e.properties->>'plan_index')::int \
@@ -1687,6 +1717,7 @@ impl WorkflowRepository {
                SELECT 1 FROM edges e \
                JOIN claims c ON c.id = e.target_id \
                WHERE e.source_id = $1 AND e.relationship = 'executes' \
+                 AND (e.valid_to IS NULL OR e.valid_to > now()) \
                  AND btrim(c.properties->>'level') ~ '^[+]?0*2$' \
                  /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              )",
@@ -2057,6 +2088,7 @@ impl WorkflowRepository {
              WHERE e.source_id = ANY($1) \
                AND e.relationship = 'executes' \
                AND (c.properties->>'level')::int = 2 \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
                       CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
@@ -2226,18 +2258,19 @@ impl WorkflowRepository {
     /// match the slug `scan-norcal-rfps` when a generation's `goal` text has
     /// diverged from the lineage's canonical phrase.
     ///
-    /// Filters out rows with `truth_value < min_truth` so `deprecate_workflow`
-    /// (truth=0.05) hides rows from active queries.
+    /// Filters out rows with `truth_value < min_truth`, and RETIRED rows
+    /// (`retired_at` set by `deprecate_workflow`) unless `min_truth` opts in
+    /// to them ([`Self::min_truth_includes_retired`]).
     ///
     /// When `resolve_to_latest` is true, callers want the newest generation
     /// per `canonical_name`; ordering becomes `(canonical_name ASC,
-    /// deprecated LAST, generation DESC, created_at DESC)`, where "deprecated"
-    /// is [`Self::is_deprecated_truth`] (at or below the 0.05 sentinel),
-    /// whatever `min_truth` the caller passed (backlog e3a003db). A live head
-    /// therefore leads its canonical group, and a deprecated head sorts after
-    /// the live rows of its group: still returned, never the first row a
-    /// caller walking the group picks. With a `min_truth` at or below the
-    /// sentinel a deprecated non-head generation can match too; it sorts
+    /// retired LAST, generation DESC, created_at DESC)`, where "retired" is
+    /// `retired_at IS NOT NULL`, whatever `min_truth` the caller passed
+    /// (backlog e3a003db; lifecycle, not belief, since backlog 99f6dd92). A
+    /// live head therefore leads its canonical group, and a retired head sorts
+    /// after the live rows of its group: still returned, never the first row a
+    /// caller walking the group picks. With a `min_truth` that opts in to
+    /// retired rows a retired non-head generation can match too; it sorts
     /// after the live rows the same way.
     ///
     /// **`resolve_to_latest` also guarantees the lineage head is present.** The
@@ -2247,11 +2280,11 @@ impl WorkflowRepository {
     /// ed6a953e). So for every `canonical_name` among the matched rows, its
     /// highest-generation row (the head `max_generation_by_canonical` and
     /// `improve_workflow_hierarchy` use) is added when it was not matched,
-    /// regardless of its goal or `truth_value`: a deprecated head is still the
-    /// head, and the caller sees its truth. The result can therefore hold up
-    /// to `limit` matched rows plus one head per matched lineage, and the
-    /// highest generation of each canonical group in it IS the lineage head
-    /// ([`lineage_heads_in`]).
+    /// regardless of its goal, `truth_value` or `retired_at`: a retired head
+    /// is still the head, and the caller sees its `retired_at`. The result can
+    /// therefore hold up to `limit` matched rows plus one head per matched
+    /// lineage, and the highest generation of each canonical group in it IS
+    /// the lineage head ([`lineage_heads_in`]).
     ///
     /// Used by `GET /api/v1/workflows/hierarchical/search` and the MCP
     /// `find_workflow_hierarchical` tool.
@@ -2279,22 +2312,23 @@ impl WorkflowRepository {
         let pattern = format!("%{}%", query.trim().replace('-', " "));
         let sql = if resolve_to_latest {
             // `matched` is the old statement, LIMIT included; `heads` adds the
-            // highest generation of each matched canonical_name with no goal
-            // or truth filter. Both read `workflows` alone. The union is
-            // wrapped so the ORDER BY may sort on an expression: a deprecated
-            // row (truth at or below the sentinel ceiling, $4) trails the live
-            // rows of its group.
+            // highest generation of each matched canonical_name with no goal,
+            // truth or lifecycle filter. Both read `workflows` alone. The union
+            // is wrapped so the ORDER BY may sort on an expression: a retired
+            // row trails the live rows of its group.
             "WITH matched AS ( \
-                 SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value \
+                 SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, \
+                        truth_value, retired_at \
                  FROM workflows \
                  WHERE (replace(canonical_name, '-', ' ') || ' ' || replace(goal, '-', ' ')) ILIKE $1 \
                    AND truth_value >= $2 \
+                   AND (retired_at IS NULL OR $4) \
                  ORDER BY canonical_name ASC, generation DESC, created_at DESC, id ASC \
                  LIMIT $3 \
              ), heads AS ( \
                  SELECT DISTINCT ON (w.canonical_name) \
                         w.id, w.canonical_name, w.generation, w.goal, w.parent_id, w.metadata, \
-                        w.created_at, w.truth_value \
+                        w.created_at, w.truth_value, w.retired_at \
                  FROM workflows w \
                  WHERE w.canonical_name IN (SELECT canonical_name FROM matched) \
                  ORDER BY w.canonical_name, w.generation DESC \
@@ -2304,26 +2338,27 @@ impl WorkflowRepository {
                  UNION ALL \
                  SELECT * FROM heads h WHERE h.id NOT IN (SELECT id FROM matched) \
              ) u \
-             ORDER BY canonical_name ASC, (truth_value <= $4) ASC, generation DESC, created_at DESC, id ASC"
+             ORDER BY canonical_name ASC, (retired_at IS NOT NULL) ASC, generation DESC, \
+                      created_at DESC, id ASC"
                 .to_string()
         } else {
-            "SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value \
+            "SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, \
+                    truth_value, retired_at \
              FROM workflows \
              WHERE (replace(canonical_name, '-', ' ') || ' ' || replace(goal, '-', ' ')) ILIKE $1 \
                AND truth_value >= $2 \
+               AND (retired_at IS NULL OR $4) \
              ORDER BY created_at DESC, id ASC \
              LIMIT $3"
                 .to_string()
         };
-        let mut q = sqlx::query_as::<_, HierarchicalWorkflowRow>(&sql)
+        sqlx::query_as::<_, HierarchicalWorkflowRow>(&sql)
             .bind(&pattern)
             .bind(min_truth)
-            .bind(limit);
-        if resolve_to_latest {
-            // $4: only the `resolve_to_latest` statement sorts on deprecation.
-            q = q.bind(Self::DEPRECATED_TRUTH_CEILING);
-        }
-        q.fetch_all(executor).await
+            .bind(limit)
+            .bind(Self::min_truth_includes_retired(min_truth))
+            .fetch_all(executor)
+            .await
     }
 
     /// One page of the hierarchical workflow LINEAGES the connection may read:
@@ -2338,12 +2373,13 @@ impl WorkflowRepository {
     /// walks (backlog 039ef40a).
     ///
     /// * **The head is the head.** It is picked over every row the connection
-    ///   reads, before any truth test, so a deprecated head is reported as the
-    ///   head (its truth shows it), never replaced by an older live generation
-    ///   posing as the head.
+    ///   reads, before any lifecycle test, so a retired head is reported as the
+    ///   head (its `retired_at` shows it), never replaced by an older live
+    ///   generation posing as the head.
     /// * **A rolled-back lineage stays listed.** `live_id` / `live_generation`
-    ///   name the highest generation with truth at least `live_min_truth`
-    ///   (picked in the head's order, under the same row security). A lineage
+    ///   name the highest generation that is not retired (`retired_at IS
+    ///   NULL`; lifecycle, not belief, backlog 99f6dd92), picked in the head's
+    ///   order, under the same row security. A lineage
     ///   whose head is deprecated but which still has a live generation is
     ///   returned (agents still find and run that generation through
     ///   `find_workflow*`, so an enumeration that dropped it would undercount
@@ -2369,7 +2405,6 @@ impl WorkflowRepository {
     pub async fn list_hierarchical_lineage_heads<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         after: Option<&str>,
-        live_min_truth: f64,
         include_without_live: bool,
         limit: i64,
     ) -> Result<Vec<HierarchicalLineageHeadRow>, sqlx::Error> {
@@ -2377,30 +2412,29 @@ impl WorkflowRepository {
             "WITH heads AS ( \
                  SELECT DISTINCT ON (canonical_name) \
                         id, canonical_name, generation, goal, parent_id, created_at, \
-                        truth_value, \
+                        truth_value, retired_at, \
                         count(*) OVER (PARTITION BY canonical_name) AS generations \
                  FROM workflows \
                  WHERE ($1::text IS NULL OR canonical_name > $1::text) \
                  ORDER BY canonical_name, generation DESC, created_at DESC, id ASC \
              ) \
              SELECT h.id, h.canonical_name, h.generation, h.goal, h.parent_id, h.created_at, \
-                    h.truth_value, h.generations, \
+                    h.truth_value, h.retired_at, h.generations, \
                     live.id AS live_id, live.generation AS live_generation \
              FROM heads h \
              LEFT JOIN LATERAL ( \
                  SELECT w.id, w.generation \
                  FROM workflows w \
                  WHERE w.canonical_name = h.canonical_name \
-                   AND w.truth_value >= $2 \
+                   AND w.retired_at IS NULL \
                  ORDER BY w.generation DESC, w.created_at DESC, w.id ASC \
                  LIMIT 1 \
              ) live ON true \
-             WHERE $3 OR live.id IS NOT NULL \
+             WHERE $2 OR live.id IS NOT NULL \
              ORDER BY h.canonical_name \
-             LIMIT $4",
+             LIMIT $3",
         )
         .bind(after)
-        .bind(live_min_truth)
         .bind(include_without_live)
         .bind(limit)
         .fetch_all(executor)
@@ -2454,17 +2488,19 @@ impl WorkflowRepository {
     /// should fall back to `search_hierarchical_by_text` for those.
     ///
     /// `similarity_threshold` filters by `(1 - cosine_distance) >=
-    /// threshold`. `min_truth` filters out deprecated rows
-    /// (`deprecate_workflow` writes 0.05). Ordering is by distance; when
+    /// threshold`. `min_truth` filters belief, and a retired row
+    /// (`retired_at` set by `deprecate_workflow`) is returned only when
+    /// `min_truth` opts in ([`Self::min_truth_includes_retired`]). Ordering is
+    /// by distance; when
     /// `resolve_to_latest` is true a higher generation breaks ties, and
     /// otherwise `created_at DESC` does.
     ///
     /// With `resolve_to_latest`, as in [`Self::search_hierarchical_by_text`],
     /// the lineage head of every matched `canonical_name` is guaranteed
     /// present: a head with no `goal_embedding`, below the similarity floor,
-    /// below `min_truth` or past the LIMIT is added. An added LIVE head sorts at
-    /// its group's best match distance, ahead of that match; a DEPRECATED row
-    /// ([`Self::is_deprecated_truth`], whatever the caller's `min_truth`;
+    /// below `min_truth`, retired, or past the LIMIT is added. An added LIVE
+    /// head sorts at its group's best match distance, ahead of that match; a
+    /// RETIRED row (`retired_at` set, whatever the caller's `min_truth`;
     /// backlog e3a003db) sorts at its group's worst match distance, after that
     /// match, so it trails every live row of its group. The live matched rows
     /// keep their relative order.
@@ -2508,27 +2544,29 @@ impl WorkflowRepository {
         if resolve_to_latest {
             // `matched` is the old statement, LIMIT included; `heads` adds the
             // highest generation of each matched canonical_name with no
-            // embedding, similarity or truth filter. All three CTEs read
-            // `workflows` alone. The final ORDER BY sits on the outermost
+            // embedding, similarity, truth or lifecycle filter. All three CTEs
+            // read `workflows` alone. The final ORDER BY sits on the outermost
             // SELECT: an injected live head (no distance) takes its group's
-            // best distance and sorts ahead of that row; a deprecated row
-            // (truth at or below the sentinel ceiling, $5) takes the group's
-            // worst distance and sorts after it. At a `min_truth` ($3) at or
-            // below the sentinel a matched row can be deprecated too.
+            // best distance and sorts ahead of that row; a retired row
+            // (`retired_at` set) takes the group's worst distance and sorts
+            // after it. When `min_truth` opts in to retired rows ($5) a matched
+            // row can be retired too.
             let sql = "WITH q AS (SELECT $1::vector AS v), \
                  matched AS ( \
                      SELECT w.id, w.canonical_name, w.generation, w.goal, w.parent_id, w.metadata, \
-                            w.created_at, w.truth_value, (w.goal_embedding <=> q.v) AS distance \
+                            w.created_at, w.truth_value, w.retired_at, \
+                            (w.goal_embedding <=> q.v) AS distance \
                      FROM workflows w, q \
                      WHERE w.goal_embedding IS NOT NULL \
                        AND w.truth_value >= $3 \
+                       AND (w.retired_at IS NULL OR $5) \
                        AND (1 - (w.goal_embedding <=> q.v)) >= $2 \
                      ORDER BY distance ASC, generation DESC, created_at DESC \
                      LIMIT $4 \
                  ), heads AS ( \
                      SELECT DISTINCT ON (w.canonical_name) \
                             w.id, w.canonical_name, w.generation, w.goal, w.parent_id, w.metadata, \
-                            w.created_at, w.truth_value, NULL::float8 AS distance \
+                            w.created_at, w.truth_value, w.retired_at, NULL::float8 AS distance \
                      FROM workflows w \
                      WHERE w.canonical_name IN (SELECT canonical_name FROM matched) \
                      ORDER BY w.canonical_name, w.generation DESC \
@@ -2538,15 +2576,16 @@ impl WorkflowRepository {
                      SELECT h.*, true AS injected FROM heads h \
                      WHERE h.id NOT IN (SELECT id FROM matched) \
                  ), ranked AS ( \
-                     SELECT c.*, (c.truth_value <= $5) AS deprecated, \
-                            CASE WHEN c.truth_value <= $5 \
+                     SELECT c.*, (c.retired_at IS NOT NULL) AS deprecated, \
+                            CASE WHEN c.retired_at IS NOT NULL \
                                  THEN MAX(c.distance) OVER (PARTITION BY c.canonical_name) \
                                  ELSE COALESCE(c.distance, \
                                       MIN(c.distance) OVER (PARTITION BY c.canonical_name)) \
                             END AS sort_distance \
                      FROM combined c \
                  ) \
-                 SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value \
+                 SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, \
+                        truth_value, retired_at \
                  FROM ranked \
                  ORDER BY sort_distance ASC, deprecated ASC, injected DESC, generation DESC, created_at DESC, id ASC";
             return sqlx::query_as::<_, HierarchicalWorkflowRow>(sql)
@@ -2554,7 +2593,7 @@ impl WorkflowRepository {
                 .bind(similarity_threshold)
                 .bind(min_truth)
                 .bind(limit)
-                .bind(Self::DEPRECATED_TRUTH_CEILING)
+                .bind(Self::min_truth_includes_retired(min_truth))
                 .fetch_all(executor)
                 .await;
         }
@@ -2562,10 +2601,11 @@ impl WorkflowRepository {
         let sql = format!(
             "WITH q AS (SELECT $1::vector AS v) \
              SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value, \
-                    (w.goal_embedding <=> q.v) AS distance \
+                    retired_at, (w.goal_embedding <=> q.v) AS distance \
              FROM workflows w, q \
              WHERE w.goal_embedding IS NOT NULL \
                AND w.truth_value >= $3 \
+               AND (w.retired_at IS NULL OR $5) \
                AND (1 - (w.goal_embedding <=> q.v)) >= $2 \
              {order_clause} \
              LIMIT $4"
@@ -2573,7 +2613,8 @@ impl WorkflowRepository {
         // The SELECT adds a `distance` column for ordering but it's not part of
         // HierarchicalWorkflowRow — wrap in an outer SELECT that drops it.
         let outer_sql = format!(
-            "SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value \
+            "SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, truth_value, \
+                    retired_at \
              FROM ({sql}) inner_q"
         );
         sqlx::query_as::<_, HierarchicalWorkflowRow>(&outer_sql)
@@ -2581,6 +2622,7 @@ impl WorkflowRepository {
             .bind(similarity_threshold)
             .bind(min_truth)
             .bind(limit)
+            .bind(Self::min_truth_includes_retired(min_truth))
             .fetch_all(executor)
             .await
     }
@@ -2664,7 +2706,7 @@ impl WorkflowRepository {
             "WITH page AS MATERIALIZED ( \
                  SELECT w.id AS workflow_id, w.goal AS content, w.truth_value, \
                         (w.goal_embedding <=> $1::vector)::float8 AS distance, \
-                        w.created_at \
+                        w.created_at, (w.retired_at IS NOT NULL) AS retired \
                    FROM workflows w \
                   WHERE w.goal_embedding IS NOT NULL \
                     AND ($3::timestamptz IS NULL OR w.created_at >= $3::timestamptz) \
@@ -2672,7 +2714,7 @@ impl WorkflowRepository {
                   ORDER BY w.goal_embedding <=> $1::vector \
                   LIMIT $2) \
              SELECT workflow_id, content, truth_value, \
-                    (1 - distance)::float8 AS similarity, created_at \
+                    (1 - distance)::float8 AS similarity, created_at, retired \
                FROM page \
               ORDER BY distance, workflow_id",
             4,
@@ -2712,7 +2754,9 @@ impl WorkflowRepository {
     /// Takes a pre-formatted pgvector literal (like
     /// `ClaimRepository::search_by_embedding_scoped`) so a caller can reuse ONE
     /// query embedding across the claims and workflows stores. `min_truth`
-    /// filters out deprecated rows (`deprecate_workflow` writes 0.05). No
+    /// filters belief, and a retired row (`retired_at` set by
+    /// `deprecate_workflow`) is returned only when `min_truth` opts in
+    /// ([`Self::min_truth_includes_retired`]). No
     /// similarity floor: the caller ranks and truncates, so imposing one here
     /// would silently drop rows it may still want to consider.
     ///
@@ -2746,19 +2790,20 @@ impl WorkflowRepository {
         let sql = viewer.splice(
             "WITH page AS MATERIALIZED ( \
                  SELECT w.id, w.canonical_name, w.generation, w.goal, w.parent_id, w.metadata, \
-                        w.created_at, w.truth_value, \
+                        w.created_at, w.truth_value, w.retired_at, \
                         (w.goal_embedding <=> $1::vector)::float8 AS distance \
                    FROM workflows w \
                   WHERE w.goal_embedding IS NOT NULL \
                     AND w.truth_value >= $2 \
+                    AND (w.retired_at IS NULL OR $4) \
                     /* {VISIBILITY:w} */ \
                   ORDER BY w.goal_embedding <=> $1::vector \
                   LIMIT $3) \
              SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, \
-                    truth_value, (1 - distance)::float8 AS similarity \
+                    truth_value, retired_at, (1 - distance)::float8 AS similarity \
                FROM page \
               ORDER BY distance, id",
-            4,
+            5,
         );
         // A macro, not a closure: see `search_by_goal_embedding_since`.
         macro_rules! build {
@@ -2766,7 +2811,8 @@ impl WorkflowRepository {
                 let mut q = sqlx::query_as::<_, ScoredHierarchicalWorkflowRow>(&sql)
                     .bind(query_embedding_pgvector)
                     .bind(min_truth)
-                    .bind(limit);
+                    .bind(limit)
+                    .bind(Self::min_truth_includes_retired(min_truth));
                 if let Some(g) = viewer.group_bind() {
                     q = q.bind(g);
                 }
@@ -2844,6 +2890,7 @@ impl WorkflowRepository {
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = ANY($1) \
                AND e.relationship = 'executes' \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
                AND (c.properties->>'level')::int = 2 /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
                       CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
@@ -3049,114 +3096,123 @@ impl WorkflowRepository {
         .await
     }
 
-    /// Set `workflows.truth_value` for the given workflow id. Used by
-    /// `deprecate_workflow` to cascade truth=0.05 from the flat-claim row
-    /// onto the hierarchical-table row so `find_workflow_hierarchical`
-    /// respects the deprecation signal.
+    /// Retire `workflows` row `workflow_id`: `retired_at = now()` where it is
+    /// still NULL (migration 364, backlog 99f6dd92). Writes nothing else; the
+    /// row's `truth_value` is belief and a deprecation leaves it alone.
     ///
-    /// Returns the number of rows affected (0 if `workflow_id` is a
-    /// flat-only workflow with no `workflows` row).
+    /// Used by `deprecate_workflow` (MCP and HTTP) to retire the hierarchical
+    /// row with the claims of the same deprecation, so
+    /// `find_workflow_hierarchical` stops returning it. Returns the rows
+    /// CHANGED: 0 for a flat-only workflow with no `workflows` row, for a row
+    /// already retired (a re-run reports nothing; U017, backlog fe874d2a), and
+    /// for a row the database filtered out (below).
     ///
-    /// # Errors
-    /// Returns `sqlx::Error` if the database query fails.
     /// # The executor is generic for COHESION, not because `workflows` is protected
     ///
     /// Since migration 183 `workflows` has row security keyed on the plan's
     /// tenancy, and since 237 an UPDATE reaches only a row whose owner group
     /// the session WRITES (any other row matches nothing), so the
     /// connection matters here as for the `claims` UPDATE this call cascades
-    /// from. It is generic so that the two
-    /// halves of one deprecation can share a transaction: a `claims` row flipped
-    /// to `is_current = false` while its hierarchical `workflows` row keeps its
-    /// truth value is exactly the split `deprecate_workflow`'s cascade exists to
-    /// prevent, and `find_workflow_hierarchical` reads the half that was missed.
-    pub async fn set_truth_value<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        workflow_id: Uuid,
-        truth_value: f64,
-    ) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query("UPDATE workflows SET truth_value = $1 WHERE id = $2")
-            .bind(truth_value)
-            .bind(workflow_id)
-            .execute(executor)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// [`Self::set_truth_value`], but `rows_affected` means "the state
-    /// CHANGED": a row already at `truth_value` matches nothing, so a re-run of
-    /// a deprecation reports nothing (U017; backlog fe874d2a). `truth_value` is
-    /// `DOUBLE PRECISION NOT NULL` (migration 033), and an `f64` bind round-trips
-    /// exactly, so `IS DISTINCT FROM` compares the same value it wrote.
+    /// from. It is generic so that the two halves of one deprecation can share
+    /// a transaction: a `claims` row flipped to `is_current = false` while its
+    /// hierarchical `workflows` row stays live is exactly the split
+    /// `deprecate_workflow`'s cascade exists to prevent, and
+    /// `find_workflow_hierarchical` reads the half that was missed.
     ///
     /// # Errors
     /// Returns `sqlx::Error` if the statement fails.
-    pub async fn set_truth_value_if_changed<'e, E: sqlx::PgExecutor<'e>>(
+    pub async fn retire_if_live<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         workflow_id: Uuid,
-        truth_value: f64,
     ) -> Result<u64, sqlx::Error> {
         let result = sqlx::query(
-            "UPDATE workflows SET truth_value = $1 \
-              WHERE id = $2 AND truth_value IS DISTINCT FROM $1",
+            "UPDATE workflows SET retired_at = now() \
+              WHERE id = $1 AND retired_at IS NULL",
         )
-        .bind(truth_value)
         .bind(workflow_id)
         .execute(executor)
         .await?;
         Ok(result.rows_affected())
     }
 
-    /// The `truth_value` of `workflows` row `id` as this connection reads it,
-    /// `None` when it reads no such row (unknown, or hidden by row security).
+    /// The lifecycle of `workflows` row `id` as this connection reads it:
+    /// `None` when it reads no such row (unknown, or hidden by row security),
+    /// `Some(None)` for a live row, `Some(Some(t))` for a row retired at `t`.
     ///
-    /// A deprecation asks it after a `truth_value` write that changed nothing,
-    /// to tell "already deprecated" (0.05) apart from "the database filtered
+    /// A deprecation asks it after a [`Self::retire_if_live`] that changed
+    /// nothing, to tell "already retired" apart from "the database filtered
     /// the write out": since migration 237 an UPDATE reaches only a row whose
     /// owner group the session writes, so a caller the entry point admitted
     /// by another arm can match no row without any error.
     ///
     /// # Errors
     /// Returns `sqlx::Error` if the query fails.
-    pub async fn truth_value_of<'e, E: sqlx::PgExecutor<'e>>(
+    pub async fn retired_at_of<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<Option<f64>, sqlx::Error> {
-        sqlx::query_scalar("SELECT truth_value FROM workflows WHERE id = $1")
+    ) -> Result<Option<Option<chrono::DateTime<chrono::Utc>>>, sqlx::Error> {
+        sqlx::query_scalar("SELECT retired_at FROM workflows WHERE id = $1")
             .bind(id)
             .fetch_optional(executor)
             .await
     }
 
-    /// The truth value a deprecation leaves on a `workflows` row.
-    pub const DEPRECATED_TRUTH: f64 = 0.05;
-
-    /// The highest `truth_value` that counts as deprecated:
-    /// [`Self::DEPRECATED_TRUTH`] plus a tolerance for a value that went
-    /// through a float round trip. See [`Self::is_deprecated_truth`].
-    pub const DEPRECATED_TRUTH_CEILING: f64 = Self::DEPRECATED_TRUTH + 1e-6;
-
-    /// Whether a `workflows` row with this `truth_value` is deprecated: at or
-    /// below the sentinel `deprecate_workflow` writes (backlog e3a003db).
+    /// The highest `min_truth` that also returns RETIRED `workflows` rows.
     ///
-    /// The ONE test behind `resolve_to_latest`'s `lineage_head_deprecated`
-    /// flag on both transports and behind the deprecated-last ordering of
-    /// [`Self::search_hierarchical_by_text`] and
-    /// [`Self::find_hierarchical_by_embedding`] (which bind
-    /// [`Self::DEPRECATED_TRUTH_CEILING`]). It does not depend on the caller's
-    /// `min_truth`: that is a filter on which rows MATCH, and a head with
-    /// truth 0.2 that a `min_truth` of 0.3 would have filtered is still a live
-    /// head, while a head at the sentinel is deprecated at `min_truth` 0.0 too.
+    /// Before migration 364 a deprecated row carried `truth_value = 0.05`, so
+    /// a caller passing `min_truth` at or below 0.05 (the documented "pass 0.0
+    /// to include deprecated workflows") got deprecated rows back, and a
+    /// caller passing more did not. Lifecycle is `retired_at` now and a
+    /// retired row keeps its belief; this keeps that request meaning the same
+    /// thing (backlog 99f6dd92). It is an opt-in threshold on the PARAMETER,
+    /// never a test of any row's truth.
+    pub const RETIRED_OPT_IN_MAX_MIN_TRUTH: f64 = 0.05 + 1e-6;
+
+    /// Whether a workflow read called with this `min_truth` also returns
+    /// retired rows ([`Self::RETIRED_OPT_IN_MAX_MIN_TRUTH`]). Every
+    /// hierarchical reader that takes a `min_truth`, and `recall`'s workflow
+    /// leg, ask this one function.
     #[must_use]
-    pub fn is_deprecated_truth(truth: f64) -> bool {
-        truth <= Self::DEPRECATED_TRUTH_CEILING
+    pub fn min_truth_includes_retired(min_truth: f64) -> bool {
+        min_truth <= Self::RETIRED_OPT_IN_MAX_MIN_TRUTH
     }
 
-    /// Deprecate `workflows` row `id` (`truth_value` to
-    /// [`Self::DEPRECATED_TRUTH`]) through migration 237's audited admin
-    /// definer, `epigraph_admin_deprecate_workflow_row`, on the caller's
-    /// stamped transaction. Returns the rows CHANGED (0 for a row already
-    /// deprecated).
+    /// Retire the plan memberships `edges` of workflow `workflow_id` (each an
+    /// in-force `executes` edge from it) through migration 364's definer,
+    /// `epigraph_retire_plan_members`: `valid_to = now()` on each, all or
+    /// nothing, and nothing else written. Returns the edges retired.
+    ///
+    /// For `delete_step`, on the caller's stamped transaction, with edge ids it
+    /// read on that stamp. A definer because edges are writer-owned since
+    /// migration 120: the `executes` edges of a plan the shared system agent
+    /// ingested belong to that agent's (or the world) group, so the plan
+    /// owner group's writers could not retire them on the stamp. The definer
+    /// admits a session that writes the `workflows` row's owner group, or
+    /// each edge's owner or co-owner group (117's `edges_update_owner` rule).
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` carrying the definer's refusal: `42501` (`WFO05`
+    /// the session writes neither group, `WFO01` an elevated session) or
+    /// `22023` (`WFO06`, an id that is not an in-force `executes` edge of the
+    /// workflow); nothing is written then.
+    pub async fn retire_plan_members(
+        conn: &mut sqlx::PgConnection,
+        workflow_id: Uuid,
+        edges: &[Uuid],
+    ) -> Result<u64, sqlx::Error> {
+        let changed: i64 = sqlx::query_scalar("SELECT public.epigraph_retire_plan_members($1, $2)")
+            .bind(workflow_id)
+            .bind(edges)
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(u64::try_from(changed).unwrap_or(0))
+    }
+
+    /// Deprecate `workflows` row `id` (`retired_at` to now, where it is NULL)
+    /// through migration 237's audited admin definer,
+    /// `epigraph_admin_deprecate_workflow_row` (re-bodied by 364), on the
+    /// caller's stamped transaction. Returns the rows CHANGED (0 for a row
+    /// already retired).
     ///
     /// For the workflow authority gate's admin arm only: since 237 the
     /// `workflows` UPDATE policy admits only a writer of the row's owner
@@ -3164,7 +3220,7 @@ impl WorkflowRepository {
     /// re-checks the session principal's live `claims:admin` grant through
     /// `client_id` (111's predicate) and writes the `workflows.admin_write`
     /// audit row itself, with `details` under its own facts, on the same
-    /// transaction. It writes `truth_value` only, and only that one value.
+    /// transaction. It writes `retired_at` only, and never clears it.
     ///
     /// # Errors
     /// Returns `sqlx::Error` carrying the definer's refusal: `42501` (`ADM01`
@@ -3221,7 +3277,7 @@ impl WorkflowRepository {
     ) -> Result<Option<FrozenPlanRow>, DbError> {
         let sql = viewer.splice(
             "SELECT w.id, w.canonical_name, w.generation, w.goal, w.parent_id, \
-                    w.truth_value, w.metadata \
+                    w.truth_value, w.retired_at, w.metadata \
                FROM workflows w WHERE w.id = $1 /* {VISIBILITY:w} */",
             2,
         );
@@ -3424,10 +3480,10 @@ impl WorkflowRepository {
     /// # Why
     ///
     /// [`Self::executed_structural_claims`] decides a claim is `shared` by
-    /// reading OTHER workflows' `truth_value`. Under READ COMMITTED two
+    /// reading OTHER workflows' `retired_at`. Under READ COMMITTED two
     /// concurrent deprecations of one lineage (say gen0 and gen1) would each
-    /// read the other as live, because the other's `truth_value = 0.05` is not
-    /// yet committed, and each would keep the step they share. Both commit, and
+    /// read the other as live, because the other's `retired_at` is not yet
+    /// committed, and each would keep the step they share. Both commit, and
     /// the step stays current with no live workflow executing it: the stranded
     /// state the deprecation exists to prevent (write skew).
     ///
@@ -3437,7 +3493,7 @@ impl WorkflowRepository {
     /// builder and `add_step`. So locking the rows of those canonical names
     /// serializes every pair of deprecations that could share a claim. A
     /// second deprecation waits for the first to commit, and its next
-    /// statement takes a fresh snapshot that sees the first one's 0.05. Taking
+    /// statement takes a fresh snapshot that sees the first one's `retired_at`. Taking
     /// the locks in id order means two such calls cannot deadlock each other.
     ///
     /// # Through the lock definer, one row at a time
@@ -3492,7 +3548,13 @@ impl WorkflowRepository {
     /// generation was deprecated would retire a step a live sibling still runs.
     /// A claim is `shared` when a workflow that is NOT in `deprecating` (the
     /// whole set being deprecated in this call) and is still live
-    /// (`truth_value > 0.05`; `NOT NULL` since migration 033) executes it.
+    /// (`retired_at IS NULL`, migration 364) executes it through an `executes`
+    /// edge that is in force ([`crate::repos::edge::EDGE_IN_FORCE`]): a
+    /// sibling whose step `delete_step` removed no longer runs it.
+    ///
+    /// The target's own edges are read whether or not they are in force, so a
+    /// step `delete_step` took out of this plan and no live sibling runs is
+    /// retired with the rest of it.
     ///
     /// Level-3 operation atoms are excluded outright: their ids are content-only
     /// and global, so a document may share one.
@@ -3515,8 +3577,9 @@ impl WorkflowRepository {
                     EXISTS (SELECT 1 FROM edges e2 JOIN workflows w2 ON w2.id = e2.source_id \
                              WHERE e2.target_id = c.id AND e2.relationship = 'executes' \
                                AND e2.source_type = 'workflow' \
+                               AND (e2.valid_to IS NULL OR e2.valid_to > now()) \
                                AND NOT (w2.id = ANY($2::uuid[])) \
-                               AND w2.truth_value > 0.05) AS shared \
+                               AND w2.retired_at IS NULL) AS shared \
                FROM edges e JOIN claims c ON c.id = e.target_id \
               WHERE e.source_id = $1 AND e.source_type = 'workflow' \
                 AND e.relationship = 'executes' \
@@ -3580,7 +3643,8 @@ impl WorkflowRepository {
         workflow_id: Uuid,
     ) -> Result<Option<FrozenPlanRead>, DbError> {
         let row: Option<FrozenPlanRow> = sqlx::query_as(
-            "SELECT id, canonical_name, generation, goal, parent_id, truth_value, metadata \
+            "SELECT id, canonical_name, generation, goal, parent_id, truth_value, retired_at, \
+                    metadata \
                FROM workflows WHERE id = $1",
         )
         .bind(workflow_id)
@@ -3645,9 +3709,10 @@ impl WorkflowRepository {
     /// [`Self::plan_step_claim_ids`] and [`Self::resolve_steps_to_heads`], so
     /// slot `i` here is `find_workflow`'s step `i`.
     ///
-    /// Like those readers it does not drop a retracted `executes` edge's step
-    /// and reads retracted `step_follows` pairs (a surviving retracted pair
-    /// beside a live one is a fork). It is NOT cut at the first step whose
+    /// Like those readers it drops a step whose `executes` edge is out of force
+    /// (`delete_step` retires the membership edge; backlog 99f6dd92) and reads
+    /// retracted `step_follows` pairs (a surviving retracted pair beside a
+    /// live one is a fork). It is NOT cut at the first step whose
     /// position a hidden item leaves unproven, as the outcome reports'
     /// `step_index` resolution is: a hidden step splits the chain, and its
     /// pieces are concatenated in plan order.
@@ -3661,6 +3726,7 @@ impl WorkflowRepository {
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = $1 AND e.relationship = 'executes' \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                            THEN (e.properties->>'plan_index')::int \
@@ -3684,7 +3750,9 @@ impl WorkflowRepository {
 }
 
 /// The lineage head of each `canonical_name` in `rows`: its highest
-/// generation, as `(id, generation, truth_value)`.
+/// generation, as `(id, generation, retired)`, where `retired` is the head's
+/// `retired_at` being set (the `lineage_head_deprecated` flag on both
+/// transports; lifecycle, not belief, backlog 99f6dd92).
 ///
 /// Exact for the result of [`WorkflowRepository::search_hierarchical_by_text`]
 /// or [`WorkflowRepository::find_hierarchical_by_embedding`] with
@@ -3692,15 +3760,13 @@ impl WorkflowRepository {
 /// `UNIQUE (canonical_name, generation)` makes the highest generation a single
 /// row. On any other row set it is only the highest generation PRESENT.
 #[must_use]
-pub fn lineage_heads_in(rows: &[HierarchicalWorkflowRow]) -> HashMap<String, (Uuid, i32, f64)> {
-    let mut heads: HashMap<String, (Uuid, i32, f64)> = HashMap::new();
+pub fn lineage_heads_in(rows: &[HierarchicalWorkflowRow]) -> HashMap<String, (Uuid, i32, bool)> {
+    let mut heads: HashMap<String, (Uuid, i32, bool)> = HashMap::new();
     for r in rows {
-        let entry =
-            heads
-                .entry(r.canonical_name.clone())
-                .or_insert((r.id, r.generation, r.truth_value));
+        let head = (r.id, r.generation, r.retired_at.is_some());
+        let entry = heads.entry(r.canonical_name.clone()).or_insert(head);
         if r.generation > entry.1 {
-            *entry = (r.id, r.generation, r.truth_value);
+            *entry = head;
         }
     }
     heads
@@ -3715,6 +3781,8 @@ pub struct FrozenPlanRow {
     pub goal: String,
     pub parent_id: Option<Uuid>,
     pub truth_value: f64,
+    /// When the row was retired; `None` while it is live.
+    pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
     pub metadata: serde_json::Value,
 }
 
@@ -5013,7 +5081,7 @@ mod tests {
         )
         .await
         .unwrap();
-        WorkflowRepository::set_truth_value(&pool, head, 0.05)
+        WorkflowRepository::retire_if_live(&pool, head)
             .await
             .unwrap();
 
@@ -5030,8 +5098,8 @@ mod tests {
         assert_eq!(
             gens,
             vec![1, 0, 2],
-            "the head (truth 0.05, below min_truth) is injected but, being \
-             deprecated, trails the live rows of its group"
+            "the head (retired, so filtered at min_truth 0.3) is injected but, \
+             being retired, trails the live rows of its group"
         );
         assert_eq!(hits[2].id, head);
 
@@ -5045,6 +5113,27 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(hits.len(), 2, "default mode unchanged");
+    }
+
+    /// A row's belief, written directly: no server path writes a
+    /// `workflows.truth_value` other than the 1.0 default any more, and a
+    /// test of the lifecycle/belief split needs one.
+    async fn set_belief(pool: &sqlx::PgPool, id: uuid::Uuid, truth: f64) {
+        sqlx::query("UPDATE workflows SET truth_value = $1 WHERE id = $2")
+            .bind(truth)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Bring a retired row back to live, which no server path does.
+    async fn unretire(pool: &sqlx::PgPool, id: uuid::Uuid) {
+        sqlx::query("UPDATE workflows SET retired_at = NULL WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     /// Seeds `canonical` gens 0..=1 (live, truth 1.0 and 0.6, goal
@@ -5082,9 +5171,7 @@ mod tests {
             )
             .await
             .unwrap();
-            WorkflowRepository::set_truth_value(pool, id, truth)
-                .await
-                .unwrap();
+            set_belief(pool, id, truth).await;
             if let Some(v) = emb {
                 WorkflowRepository::set_goal_embedding(pool, id, v)
                     .await
@@ -5095,30 +5182,28 @@ mod tests {
         (ids, qvec)
     }
 
-    /// The deprecation test is the sentinel, not a threshold (backlog
-    /// e3a003db): the value `deprecate_workflow` writes, a float that went
-    /// through a round trip, and anything below are deprecated; a low but
-    /// live truth is not, at any `min_truth`.
+    /// `min_truth` opts in to retired rows at or below 0.05, as it did when a
+    /// deprecated row carried 0.05 (backlog 99f6dd92); above that it does not.
+    /// A test of the PARAMETER, never of a row's truth.
     #[test]
-    fn is_deprecated_truth_is_the_sentinel() {
-        let dep = WorkflowRepository::is_deprecated_truth;
-        assert!(dep(WorkflowRepository::DEPRECATED_TRUTH));
-        assert!(dep(0.05_f32 as f64), "0.05 through an f32 round trip");
-        assert!(dep(0.0));
-        assert!(!dep(0.051));
-        assert!(!dep(0.2));
-        assert!(!dep(0.3));
-        assert!(!dep(1.0));
+    fn min_truth_opts_in_to_retired_rows_at_or_below_0_05() {
+        let opts_in = WorkflowRepository::min_truth_includes_retired;
+        assert!(opts_in(0.0));
+        assert!(opts_in(0.05));
+        assert!(opts_in(0.05_f32 as f64), "0.05 through an f32 round trip");
+        assert!(!opts_in(0.051));
+        assert!(!opts_in(0.3));
+        assert!(!opts_in(1.0));
     }
 
-    /// Text path: "deprecated" is the 0.05 sentinel
-    /// ([`WorkflowRepository::is_deprecated_truth`]) whatever `min_truth` the
-    /// caller passes (backlog e3a003db). A 0.2 head LEADS at min_truth 0.3
-    /// (the old `truth < min_truth` rule trailed it) and at 0.0; a 0.05 head
-    /// TRAILS at 0.0 (the old rule led with it) and at 0.3. A deprecated
-    /// MATCHED generation (visible at min_truth 0.0) trails the live rows too.
+    /// Text path: "deprecated" is `retired_at`, whatever `min_truth` the
+    /// caller passes and whatever the row's belief (backlogs e3a003db,
+    /// 99f6dd92). A live 0.2 head LEADS at min_truth 0.3 and at 0.0; a retired
+    /// head TRAILS at both; a LIVE head whose belief is 0.05 (the old
+    /// sentinel) still LEADS, at both; a retired MATCHED generation (visible
+    /// at min_truth 0.0) trails the live rows too.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn search_hierarchical_by_text_deprecation_is_the_sentinel(pool: sqlx::PgPool) {
+    async fn search_hierarchical_by_text_deprecation_is_retired_at(pool: sqlx::PgPool) {
         let (ids, _) = seed_threshold_lineage(&pool, "text-threshold-test", 0.2).await;
         let order = |hits: Vec<HierarchicalWorkflowRow>| -> Vec<uuid::Uuid> {
             hits.iter().map(|h| h.id).collect()
@@ -5147,42 +5232,59 @@ mod tests {
             "0.2 head at min_truth 0.0 is live"
         );
 
-        WorkflowRepository::set_truth_value(&pool, ids[2], 0.05)
+        WorkflowRepository::retire_if_live(&pool, ids[2])
             .await
             .unwrap();
         assert_eq!(
             order(at(0.0).await.unwrap()),
             trails,
-            "0.05 head at min_truth 0.0 is deprecated"
+            "a retired head at min_truth 0.0 is deprecated"
         );
         assert_eq!(
             order(at(0.3).await.unwrap()),
             trails,
-            "0.05 head at min_truth 0.3 is deprecated"
+            "a retired head at min_truth 0.3 is deprecated"
         );
 
-        // A live head over a deprecated, matched gen 1.
-        WorkflowRepository::set_truth_value(&pool, ids[2], 1.0)
-            .await
-            .unwrap();
-        WorkflowRepository::set_truth_value(&pool, ids[1], 0.05)
+        // Belief is not lifecycle: a live head at the old sentinel value.
+        unretire(&pool, ids[2]).await;
+        set_belief(&pool, ids[2], 0.05).await;
+        assert_eq!(
+            order(at(0.0).await.unwrap()),
+            leads,
+            "a live head with truth 0.05 at min_truth 0.0 is not deprecated"
+        );
+        assert_eq!(
+            order(at(0.3).await.unwrap()),
+            leads,
+            "a live head with truth 0.05 at min_truth 0.3 is not deprecated"
+        );
+
+        // A live head over a retired, matched gen 1.
+        set_belief(&pool, ids[2], 1.0).await;
+        WorkflowRepository::retire_if_live(&pool, ids[1])
             .await
             .unwrap();
         assert_eq!(
             order(at(0.0).await.unwrap()),
             vec![ids[2], ids[0], ids[1]],
-            "a deprecated matched gen 1 trails live gen 0"
+            "a retired matched gen 1 trails live gen 0"
+        );
+        assert_eq!(
+            order(at(0.3).await.unwrap()),
+            vec![ids[2], ids[0]],
+            "a retired non-head generation is filtered at min_truth 0.3"
         );
     }
 
-    /// Embedding path, the same cases. A deprecated row takes its group's
-    /// WORST distance, which here is gen 0's: the tie is decided by the
-    /// `deprecated` tiebreak alone (`injected DESC` would put the head first).
-    /// A live head takes the BEST distance, gen 1's. The statement spells the
-    /// predicate twice (tiebreak column, distance CASE); each copy must bind
-    /// the sentinel ceiling, not `min_truth`, for every case to come out.
+    /// Embedding path, the same cases. A retired row takes its group's WORST
+    /// distance, which here is gen 0's: the tie is decided by the `deprecated`
+    /// tiebreak alone (`injected DESC` would put the head first). A live head
+    /// takes the BEST distance, gen 1's. The statement spells the predicate
+    /// twice (tiebreak column, distance CASE); each copy must read
+    /// `retired_at`, not the row's truth, for every case to come out.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn find_hierarchical_by_embedding_deprecation_is_the_sentinel(pool: sqlx::PgPool) {
+    async fn find_hierarchical_by_embedding_deprecation_is_retired_at(pool: sqlx::PgPool) {
         let (ids, qvec) = seed_threshold_lineage(&pool, "embed-threshold-test", 0.2).await;
         let order = |hits: Vec<HierarchicalWorkflowRow>| -> Vec<uuid::Uuid> {
             hits.iter().map(|h| h.id).collect()
@@ -5205,32 +5307,44 @@ mod tests {
             "0.2 head at min_truth 0.0 is live"
         );
 
-        WorkflowRepository::set_truth_value(&pool, ids[2], 0.05)
+        WorkflowRepository::retire_if_live(&pool, ids[2])
             .await
             .unwrap();
         assert_eq!(
             order(at(0.0).await.unwrap()),
             trails,
-            "0.05 head at min_truth 0.0 is deprecated"
+            "a retired head at min_truth 0.0 is deprecated"
         );
         assert_eq!(
             order(at(0.3).await.unwrap()),
             trails,
-            "0.05 head at min_truth 0.3 is deprecated"
+            "a retired head at min_truth 0.3 is deprecated"
         );
 
-        // A live head over a deprecated, matched gen 1 (the best match): gen 1
+        // Belief is not lifecycle: a live head at the old sentinel value.
+        unretire(&pool, ids[2]).await;
+        set_belief(&pool, ids[2], 0.05).await;
+        assert_eq!(
+            order(at(0.0).await.unwrap()),
+            leads,
+            "a live head with truth 0.05 at min_truth 0.0 is not deprecated"
+        );
+        assert_eq!(
+            order(at(0.3).await.unwrap()),
+            leads,
+            "a live head with truth 0.05 at min_truth 0.3 is not deprecated"
+        );
+
+        // A live head over a retired, matched gen 1 (the best match): gen 1
         // takes gen 0's distance and trails it; the head keeps the best.
-        WorkflowRepository::set_truth_value(&pool, ids[2], 1.0)
-            .await
-            .unwrap();
-        WorkflowRepository::set_truth_value(&pool, ids[1], 0.05)
+        set_belief(&pool, ids[2], 1.0).await;
+        WorkflowRepository::retire_if_live(&pool, ids[1])
             .await
             .unwrap();
         assert_eq!(
             order(at(0.0).await.unwrap()),
             vec![ids[2], ids[0], ids[1]],
-            "a deprecated matched gen 1 trails live gen 0"
+            "a retired matched gen 1 trails live gen 0"
         );
     }
 }
