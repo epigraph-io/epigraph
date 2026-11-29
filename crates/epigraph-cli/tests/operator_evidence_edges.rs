@@ -731,6 +731,19 @@ async fn reverse_keeps_an_edge_retracted_or_keyed_by_a_bba_since(pool: PgPool) {
     .await
     .expect("an edge-keyed BBA");
     let built_on = edges_snapshot(&pool).await;
+    // What the reversal must leave: every edge byte for byte, less the two
+    // sealed rows' backfilled edges, which nobody built on.
+    let unbuilt = vec![
+        edge_from(fx.on_sealed_claim).await,
+        edge_from(fx.sealed).await,
+    ];
+    let expected: Vec<String> =
+        sqlx::query_scalar("SELECT to_jsonb(e)::text FROM edges e WHERE id <> ALL($1) ORDER BY id")
+            .bind(&unbuilt)
+            .fetch_all(&pool)
+            .await
+            .expect("expected snapshot");
+    assert_eq!(expected.len(), built_on.len() - 2, "control");
 
     let r = run_op(
         &pool,
@@ -757,9 +770,9 @@ async fn reverse_keeps_an_edge_retracted_or_keyed_by_a_bba_since(pool: PgPool) {
         "both built-on edges are kept"
     );
     assert_eq!(
-        edges_snapshot(&pool).await.len(),
-        built_on.len() - 2,
-        "the two edges nobody built on are deleted"
+        edges_snapshot(&pool).await,
+        expected,
+        "the two edges nobody built on are deleted, and every other edge is exactly as it was"
     );
 }
 
