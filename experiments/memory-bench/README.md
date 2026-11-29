@@ -47,7 +47,9 @@ first one expires. If any step fails, `up` removes what it had created.
 
 - `--cluster` accepts only a `postgres://user:password@<loopback>:<port>/<db>`
   DSN with an explicit port that is not 5432. Port 5432 is the libpq default,
-  and it is where a production cluster listens on a host that runs one.
+  and it is where a production cluster listens on a host that runs one. The
+  port must be plain decimal with no leading zero (libpq reads `05432` as
+  5432), and the user and password must not be percent-encoded.
 - The benchmark database's DSN is never taken from the caller. It is built
   from the name the script generated. `CREATE DATABASE` has no
   `IF NOT EXISTS`, so the database the script marks is always one it created.

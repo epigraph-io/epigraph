@@ -4,9 +4,10 @@
 #
 # The one safety property every function here serves: the benchmark only ever
 # touches a database this script CREATED. Concretely:
-#   * a cluster DSN is accepted only on a loopback host with an explicit port
-#     that is not 5432 (the libpq default, which is where a production cluster
-#     listens on a host that runs one);
+#   * a cluster DSN is accepted only on a loopback host with an explicit,
+#     plain decimal port (no leading zero) that is not 5432 (the libpq
+#     default, which is where a production cluster listens on a host that
+#     runs one);
 #   * every DSN handed to a child is BUILT here, from a database name of the
 #     form epigraph_membench_<12 hex>, never taken from the caller;
 #   * every child runs under `env -i` with an allowlist, so an inherited
@@ -46,6 +47,12 @@ mb_db_name()  { printf '%s%s' "$MB_DB_PREFIX" "$1"; }
 mb_role_name() { printf '%s%s_app' "$MB_DB_PREFIX" "$1"; }
 mb_container_name() { printf 'epigraph-membench-%s' "$1"; }
 mb_is_scratch_db() { [[ $1 =~ ^epigraph_membench_[0-9a-f]{12}$ ]]; }
+# mb_is_port <p>: a TCP port written as libpq reads it back, with no leading
+# zero (libpq reads 05432 as 5432, so a string compare with 5432 would pass it).
+mb_is_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535)); }
+# A DSN user or password: unreserved characters only. Percent-encoding is
+# refused, because psql -U and PGPASSWORD would receive it undecoded.
+MB_CRED_RE='^[A-Za-z0-9._~+-]+$'
 
 # mb_is_loopback <host>
 mb_is_loopback() {
@@ -54,7 +61,7 @@ mb_is_loopback() {
 
 # mb_guard_cluster_dsn <dsn>: exit 2 with the reason unless <dsn> is a
 # `postgres[ql]://user:password@host:port/db` URL on a loopback host with an
-# explicit port other than 5432. On success sets MB_SU_USER, MB_SU_PASS,
+# explicit, plain decimal port other than 5432. On success sets MB_SU_USER, MB_SU_PASS,
 # MB_PG_HOST, MB_PG_PORT and MB_SU_DB.
 mb_guard_cluster_dsn() {
   local dsn=$1 host port re
@@ -64,7 +71,11 @@ mb_guard_cluster_dsn() {
     echo "scratch-db: refusing: the cluster DSN names no explicit port; the libpq default, 5432, is where a production cluster listens" >&2
     exit 2
   fi
-  if [[ $port == 5432 ]]; then
+  if ! mb_is_port "$port"; then
+    echo "scratch-db: refusing: the cluster DSN's port '$port' is not a plain decimal port 1-65535 without a leading zero" >&2
+    exit 2
+  fi
+  if ((port == 5432)); then
     echo "scratch-db: refusing: the cluster DSN is on port 5432, the production port. Use a throwaway cluster on another port, or --docker" >&2
     exit 2
   fi
@@ -72,9 +83,14 @@ mb_guard_cluster_dsn() {
     echo "scratch-db: refusing: the cluster DSN's host is not loopback (127.0.0.1, localhost or ::1); the benchmark never leaves this machine" >&2
     exit 2
   fi
-  re='^postgres(ql)?://([A-Za-z0-9._~%+-]+):([A-Za-z0-9._~%+-]+)@(\[::1\]|127\.0\.0\.1|localhost):([0-9]+)/([A-Za-z0-9_]+)$'
+  re='^postgres(ql)?://([A-Za-z0-9._~+-]+):([A-Za-z0-9._~+-]+)@(\[::1\]|127\.0\.0\.1|localhost):([0-9]+)/([A-Za-z0-9_]+)$'
   if [[ ! $dsn =~ $re ]]; then
-    echo "scratch-db: refusing: the cluster DSN is not of the form postgres://user:password@host:port/database (no query string)" >&2
+    echo "scratch-db: refusing: the cluster DSN is not of the form postgres://user:password@host:port/database (no query string, no percent-encoding)" >&2
+    exit 2
+  fi
+  # The port stored is the port checked above, not a second parse of it.
+  if [[ ${BASH_REMATCH[5]} != "$port" ]]; then
+    echo "scratch-db: refusing: the cluster DSN's port is ambiguous" >&2
     exit 2
   fi
   MB_SU_USER=${BASH_REMATCH[2]}
@@ -176,10 +192,10 @@ mb_state_check() {
   fi
   mb_is_loopback "$MB_PG_HOST" || bad="$bad MB_PG_HOST"
   # Empty only between creating a container and reading its published port.
-  [[ -z $MB_PG_PORT || ($MB_PG_PORT =~ ^[0-9]+$ && $MB_PG_PORT != 5432) ]] || bad="$bad MB_PG_PORT"
+  [[ -z $MB_PG_PORT ]] || { mb_is_port "$MB_PG_PORT" && ((MB_PG_PORT != 5432)); } || bad="$bad MB_PG_PORT"
   [[ $MB_BACKEND == docker || -n $MB_PG_PORT ]] || bad="$bad MB_PG_PORT"
-  [[ $MB_SU_USER =~ ^[A-Za-z0-9._~%+-]+$ ]] || bad="$bad MB_SU_USER"
-  [[ $MB_SU_PASS =~ ^[A-Za-z0-9._~%+-]+$ ]] || bad="$bad MB_SU_PASS"
+  [[ $MB_SU_USER =~ $MB_CRED_RE ]] || bad="$bad MB_SU_USER"
+  [[ $MB_SU_PASS =~ $MB_CRED_RE ]] || bad="$bad MB_SU_PASS"
   [[ $MB_SU_DB =~ ^[A-Za-z0-9_]+$ ]] && ! mb_is_scratch_db "$MB_SU_DB" || bad="$bad MB_SU_DB"
   [[ -z $MB_SERVER_PID || $MB_SERVER_PID =~ ^[1-9][0-9]*$ ]] || bad="$bad MB_SERVER_PID"
   [[ -z $MB_SERVER_BIN || $MB_SERVER_BIN == /* ]] || bad="$bad MB_SERVER_BIN"

@@ -133,7 +133,7 @@ start_container() {
   done
   ((i < 90)) || die "the scratch Postgres container never became ready"
   port=$(docker port "$MB_CONTAINER" 5432/tcp | sed -nE 's/^127\.0\.0\.1:([0-9]+)$/\1/p' | head -1)
-  [[ $port =~ ^[0-9]+$ ]] || die "cannot read the container's published port"
+  mb_is_port "$port" || die "cannot read the container's published port"
   MB_PG_PORT=$port
   state_put MB_PG_PORT "$MB_PG_PORT"
 }

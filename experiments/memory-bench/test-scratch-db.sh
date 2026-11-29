@@ -27,6 +27,7 @@
 #      it, and a child is refused in a directory without that stopper.
 #   8. no secret (the superuser password, the login password, the client
 #      secret, the JWT secret, the token) appears in any recorded argv.
+#   9. a 5432 port with leading zeros is refused, in a DSN and in a state file.
 # `up`'s stdout goes to a file, not a pipe: a server left holding the caller's
 # stdout would hang a `$(...)` caller (an ssh session, a CI step) forever, so
 # the test asserts directly that the server holds no descriptor on it. Each
@@ -172,6 +173,10 @@ guard "DSN with no port is refused"              'postgres://su:pw@127.0.0.1/pos
 guard "non-loopback DSN is refused"              'postgres://su:pw@db.internal:5433/postgres' 2 'not loopback'
 guard "DSN with a query string is refused"       'postgres://su:pw@127.0.0.1:5433/postgres?sslmode=disable' 2 'not of the form'
 guard "unix-socket DSN is refused"               'postgres:///postgres?host=/run/postgresql&port=5433' 2 'not loopback'
+guard "DSN on 05432 (libpq reads 5432) is refused" 'postgres://su:pw@127.0.0.1:05432/postgres' 2 'leading zero'
+guard "DSN on localhost:005432 is refused"         'postgres://su:pw@localhost:005432/postgres' 2 'leading zero'
+guard "DSN on a port above 65535 is refused"      'postgres://su:pw@127.0.0.1:70000/postgres' 2 'not a plain decimal port'
+guard "percent-encoded password is refused"       'postgres://su:p%40w@127.0.0.1:5433/postgres' 2 'no percent-encoding'
 rc=0; err=$(bash -c '. "$1/scratch-lib.sh"; mb_scratch_dsn u p 127.0.0.1 5433 epigraph' _ "$here" 2>&1) || rc=$?
 check "a DSN is never built for a non-scratch database" test "$rc" = 2
 mkdir -p "$T/nostop"
@@ -272,6 +277,14 @@ rc=0; timeout 60 "$SCRIPT" teardown "$state" 2>"$T/td.err" || rc=$?
 check "teardown does not signal a recorded PID that is not the server" kill -0 "$other"
 check "... and still drops the database" grep -q "DROP DATABASE $db WITH (FORCE)" "$T/sql.log"
 kill "$other" 2>/dev/null || true
+
+fresh_up
+pid=$(sed -n 's/^MB_SERVER_PID=//p' "$state/state.env")
+sed -i "s/^MB_PG_PORT=.*/MB_PG_PORT=05432/" "$state/state.env"
+rc=0; timeout 60 "$SCRIPT" teardown "$state" 2>"$T/td.err" || rc=$?
+check "teardown refuses a state file whose port is 05432 (exit 2)" test "$rc" = 2
+check "... and drops nothing" bash -c '! grep -q "DROP " "$1"' _ "$T/sql.log"
+kill "$pid" 2>/dev/null || true
 
 # --- 6. a failing up cleans up after itself ----------------------------------------------------------
 : >"$T/sql.log"; : >"$T/fail-bootstrap"
