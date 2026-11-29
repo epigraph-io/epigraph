@@ -672,7 +672,8 @@ fn bearer_jwt_config(
 /// No such caller presents a credential, so none is a human, and an HTTP write
 /// is authored by the calling human's agent; every unauthenticated listener is
 /// now the read-only, public-only reader. Refused on every transport, before
-/// any other gate, so a unit that still passes it learns that first: silently
+/// every gate except the maintenance-DSN check (which runs first) and before
+/// the DB connect, so a unit that still passes it learns that early: silently
 /// ignoring it would leave the operator believing their callers can write.
 fn refuse_removed_unauthenticated_writes(
     allow_unauthenticated_writes: bool,
@@ -743,8 +744,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    // Backlog 1646c653: the write opt-in is gone; say so before any other gate
-    // (and before the DB connect) on every transport.
+    // Backlog 1646c653: the write opt-in is gone; say so on every transport,
+    // before every gate except the maintenance-DSN check above (and before the
+    // DB connect).
     if let Err(reason) = refuse_removed_unauthenticated_writes(cli.allow_unauthenticated_writes) {
         eprintln!("ERROR: {reason}");
         std::process::exit(1);
@@ -1637,8 +1639,9 @@ mod removed_unauthenticated_writes_tests {
 
     /// Backlog 1646c653: the removed flag refuses, naming the authenticated
     /// listener a writing caller uses instead; without it nothing is refused.
-    /// The binary half (that `main` consults this before any other gate, on
-    /// every transport) is `tests/jwt_secret_gate_test.rs`.
+    /// The binary half (that `main` consults this on every transport, before
+    /// every gate except the maintenance-DSN check) is
+    /// `tests/jwt_secret_gate_test.rs`.
     #[test]
     fn the_removed_flag_is_refused_naming_the_authenticated_listener() {
         assert_eq!(refuse_removed_unauthenticated_writes(false), Ok(()));

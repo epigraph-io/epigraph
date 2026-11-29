@@ -122,6 +122,9 @@ fn refuses_the_removed_unauthenticated_writes_flag_naming_the_jwt_listener() {
             .env_remove("EPIGRAPH_AGENT_IDENTITY_PUBKEY")
             .env_remove("EPIGRAPH_AGENT_SIGNING_KEY")
             .env_remove("EPIGRAPH_AGENT_SIGNING_KEY_FILE")
+            // The maintenance-DSN refusal runs before this one; an inherited
+            // variable would make the binary exit on the wrong text.
+            .env_remove("MAINTENANCE_DATABASE_URL")
             .args([
                 "--database-url",
                 "postgres://invalid:invalid@127.0.0.1:1/nope",
