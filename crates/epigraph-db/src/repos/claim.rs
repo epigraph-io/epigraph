@@ -13,11 +13,11 @@ use sqlx::PgPool;
 use tracing::instrument;
 use uuid::Uuid;
 
-/// Repository for Claim operations
 /// A claim's cached `(belief, plausibility, open_world_mass)`, each NULL when
 /// never combined: what [`ClaimRepository::edge_source_interval`] returns.
 pub type EdgeSourceInterval = (Option<f64>, Option<f64>, Option<f64>);
 
+/// Repository for Claim operations
 pub struct ClaimRepository;
 
 /// `MAX_AGENT_CLAIMS` is bound as a `LIMIT` in `get_by_agent`; a zero or

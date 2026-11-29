@@ -18,9 +18,13 @@
 //!   `corroborates` / `refutes` edges between current claims that carry no BP
 //!   factor (ruling R-131), the retroactive face of K3.
 //!
-//! Every statement this module runs is a READ, and all of them are in
+//! Every statement this module runs is a READ. Its queries are in
 //! `epigraph_db::repos::supersede_delta::SupersedeDeltaRepository` (backlog
-//! c6a964f8). The write halves live in the repo layer and in the cascade that
+//! c6a964f8) with two exceptions still to move: the `BEGIN TRANSACTION ...
+//! READ ONLY` that [`begin_read_only`] issues through
+//! `sqlx::Connection::begin_with` (a form the inline-SQL ratchet does not
+//! see), and the [`r173`] submodule's own statements, which the ratchet
+//! counts. The write halves live in the repo layer and in the cascade that
 //! sequences them, and this module calls none of them.
 //!
 //! # The dry-run delta (K0)
