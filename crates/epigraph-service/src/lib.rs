@@ -36,8 +36,13 @@
 //! * [`write_identity`]: [`WriteIdentity`](write_identity::WriteIdentity), the
 //!   agent a write authors and stamps as, constructible only by `Ctx`.
 //! * [`background`]: the detached tasks a `Ctx` tracks.
+//! * [`catalog`]: the per-operation OAuth scope table
+//!   ([`SCOPE_MAP`](catalog::SCOPE_MAP), [`required_scope`](catalog::required_scope))
+//!   and the listing rule a caller's tool catalog is filtered by
+//!   ([`catalog_for`](catalog::catalog_for)), over a tool list the caller supplies.
 
 pub mod background;
+pub mod catalog;
 pub mod ctx;
 pub mod errors;
 pub mod write_identity;

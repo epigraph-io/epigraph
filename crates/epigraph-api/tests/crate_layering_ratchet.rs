@@ -105,7 +105,10 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     ("crates/epigraph-api/src/errors.rs", 1),
     ("crates/epigraph-api/src/routes/analyze.rs", 2),
     ("crates/epigraph-api/src/routes/claims.rs", 1),
-    ("crates/epigraph-api/src/routes/mcp_tools.rs", 3),
+    // 3 -> 1: the scope table and the listing rule moved to
+    // `epigraph_service::catalog` (backlog 7299e380); the one left is the
+    // tool list, the MCP router's.
+    ("crates/epigraph-api/src/routes/mcp_tools.rs", 1),
     ("crates/epigraph-api/src/routes/mcp_twins.rs", 17),
     ("crates/epigraph-api/src/routes/workflows.rs", 3),
     ("crates/epigraph-cli/src/beta_replay.rs", 2),

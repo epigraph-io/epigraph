@@ -15,14 +15,24 @@ use crate::middleware::bearer::AuthContext;
 /// the ground truth for newly deployed tools.
 ///
 /// Behind bearer auth (see `routes/mod.rs`). Filtered as the MCP manifest is
-/// (elevation plan EL-11, `epigraph_mcp::catalog_for`): an admin-only-scoped
-/// tool only where the caller's scope gate would admit it (armed: an elevated
-/// request), `propose_admin_act` only to an elevated request (EL-12b), and
-/// never `sudo`/`unsudo`, which an MCP connection lists to a role holder
-/// itself.
+/// (elevation plan EL-11), by the service crate's registry
+/// (`epigraph_service::catalog::catalog_for`, backlog 7299e380): an
+/// admin-only-scoped tool only where the caller's scope gate would admit it
+/// (armed: an elevated request), `propose_admin_act` only to an elevated
+/// request (EL-12b), and never `sudo`/`unsudo`, which an MCP connection lists
+/// to a role holder itself.
+///
+/// The tool LIST still comes from the MCP server's static router, the one
+/// reference this file keeps to the MCP crate: handing the route that list
+/// through the application state is the open step of backlog 7299e380.
 #[cfg(feature = "db")]
 pub async fn list_mcp_tools(Extension(auth): Extension<AuthContext>) -> Json<Value> {
-    Json(epigraph_mcp::catalog_for(&auth))
+    let tools = epigraph_service::catalog::catalog_for(
+        epigraph_mcp::EpiGraphMcpFull::static_tools(),
+        |t| t.name.as_ref(),
+        &auth,
+    );
+    Json(serde_json::to_value(tools).unwrap_or(Value::Array(vec![])))
 }
 
 #[cfg(test)]
@@ -71,7 +81,7 @@ mod tests {
         use crate::middleware::bearer::AdminScopePosture::{Armed, Unarmed};
         // The scope `delete_edge` requires (SCOPE_MAP), so this test spells no
         // admin-only scope itself (admin_scope_literals).
-        let admin = epigraph_mcp::scope_map::required_scope("delete_edge").expect("mapped");
+        let admin = epigraph_service::catalog::required_scope("delete_edge").expect("mapped");
         assert!(epigraph_auth::is_admin_only_scope(admin), "CALIBRATION");
         let holder_unarmed = names(caller(&["claims:read", admin], Unarmed)).await;
         let holder_armed = names(caller(&["claims:read", admin], Armed)).await;

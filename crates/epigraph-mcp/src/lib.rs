@@ -39,28 +39,18 @@ pub fn list_tools() -> serde_json::Value {
 }
 
 /// The REST catalog's tools as `auth` may see them (elevation plan EL-11):
-/// the static router minus `sudo`/`unsudo`, and minus every admin-only-scoped
-/// tool the caller's scope gate would refuse (`AuthContext::has_scope`, with
-/// the switch and the database-checked elevation already stamped by the
-/// API's bearer and recorder layers).
-///
-/// `sudo`/`unsudo` are left out for EVERY caller: they act on an MCP
-/// connection's own refresh family, the API process cannot see whether an
-/// MCP listener serves connector mode, and leaving them out is the
-/// fail-closed side of "listed only to role holders". The MCP manifest
-/// (`EpiGraphMcpFull::manifest_for`) is where a holder sees them.
+/// the static router filtered by the service crate's
+/// [`epigraph_service::catalog::catalog_for`] (backlog 7299e380), which
+/// leaves out `sudo`/`unsudo` for every caller and every admin-only-scoped
+/// tool the caller's scope gate would refuse. This crate supplies only the
+/// tool list, which is its router's.
 #[must_use]
 pub fn catalog_for(auth: &epigraph_auth::AuthContext) -> serde_json::Value {
-    let caller = tools::elevation::ManifestCaller {
-        http: true,
-        auth: Some(auth),
-        holds_elevating_role: false,
-        connector_elevation: false,
-    };
-    let tools: Vec<_> = EpiGraphMcpFull::static_tools()
-        .into_iter()
-        .filter(|t| tools::elevation::listed(t.name.as_ref(), &caller))
-        .collect();
+    let tools = epigraph_service::catalog::catalog_for(
+        EpiGraphMcpFull::static_tools(),
+        |t| t.name.as_ref(),
+        auth,
+    );
     serde_json::to_value(tools).unwrap_or(serde_json::Value::Array(vec![]))
 }
 
