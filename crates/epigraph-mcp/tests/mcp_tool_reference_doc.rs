@@ -21,6 +21,9 @@ const POINTED: &[&str] = &[
     "ingest_document",
     "ingest_workflow",
     "add_step",
+    "delete_step",
+    "deprecate_workflow",
+    "report_hierarchical_outcome",
     "resolve_backlog_item",
 ];
 

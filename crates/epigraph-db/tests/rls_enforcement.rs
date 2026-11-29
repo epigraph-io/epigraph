@@ -331,21 +331,17 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          writers if one were ever added.",
     ),
     // ---- Migration 221: hierarchical outcome reports. ----------------------
-    (
-        "workflow_outcome_reports",
-        "UPDATE",
-        "An outcome report (221) is the record of what one report said and the result a \
-         retry with its key is answered with; nothing edits it. Under FORCE the absent \
-         UPDATE policy default-denies every non-superuser role, and 221 grants the \
-         application SELECT and INSERT only.",
-    ),
+    // (UPDATE is covered since 363 by `workflow_outcome_reports_maintenance_update`,
+    // the follow trigger's write path; the application role holds no UPDATE.)
     (
         "workflow_outcome_reports",
         "DELETE",
         "An outcome report (221) is never deleted by the application; it goes with its \
-         workflow row (ON DELETE CASCADE). Under FORCE the absent DELETE policy \
-         default-denies every non-superuser role, and 221 grants the application SELECT \
-         and INSERT only.",
+         workflow row (ON DELETE CASCADE). Under FORCE the absent permissive DELETE \
+         policy default-denies every non-superuser role, 221 grants the application \
+         SELECT and INSERT only, and 363's restrictive \
+         `workflow_outcome_reports_delete_owner` would hold a delete to the owner group's \
+         writers if one were ever added.",
     ),
     (
         "workflows",
@@ -1667,20 +1663,13 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              or a definer frame (320's setter stamps by UPDATE, not INSERT).",
         ),
         (
-            "workflow_outcome_reports_read",
-            "workflow_outcome_reports.workflow_id",
-            "221's read policy: its arm `EXISTS (SELECT 1 FROM workflows w WHERE w.id = \
-             workflow_outcome_reports.workflow_id)` names no session helper itself, but the \
-             subquery reads `workflows` with the reader's own rights, so it is \
-             `workflows_read` (183's session arms) that answers it: session-derived through \
-             the subquery, as `challenges_claim_readable` is through `claims`.",
-        ),
-        (
             "workflow_outcome_reports_insert",
             "workflow_outcome_reports.workflow_id",
-            "221's insert policy: the same `EXISTS` over `workflows` as its read policy, \
-             answered by `workflows_read` with the writer's own rights, so a report is \
-             written only on a workflow the session reads.",
+            "363's insert policy, reporter-owned arm: beside the writable-group check, \
+             `EXISTS (SELECT 1 FROM workflows w WHERE w.id = \
+             workflow_outcome_reports.workflow_id)` reads `workflows` with the writer's own \
+             rights, so it is `workflows_read` (183's session arms) that answers it: a \
+             reporter-owned report is written only on a workflow the session reads.",
         ),
         (
             "challenges_claim_readable",

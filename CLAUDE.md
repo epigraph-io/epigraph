@@ -157,10 +157,13 @@ retires a row, and the filter each reader applies:
   literal. Otherwise decode a runtime query through `query_as` into a
   `FromRow` struct, never `Row::get`, which panics on a missing column or a
   type mismatch.
-- `claim_from_row` has ~20 callers in `crates/epigraph-db/src/repos/claim.rs`.
-  Do not widen its signature — extend the relevant `SELECT` in the caller
-  and post-fix the returned `Claim` (see `list_by_labels` and `get_by_id`
-  for the pattern).
+- Every `ClaimRepository` statement that returns a `Claim` projects
+  `claim_row_columns!(<alias>)` and decodes through `ClaimRow::into_claim`
+  (`crates/epigraph-db/src/repos/claim.rs`), so the `Claim` carries the row's
+  stored `content_hash`, `signature`, signer key, `is_current` and
+  `supersedes`. Never build a `Claim` from a partial row and fill the rest
+  with defaults: that is how `verify_claim` once compared a digest with
+  itself (backlog `49c17386`, `cb9f050b`).
 
 ## Belief values: f64, reproducible per platform only
 
@@ -315,6 +318,21 @@ must stay inside and the incident; `tests/conventions` runs in CI's blocking
 `plan` job, and the registry's docstring says how to pick a needle. Prompt
 text that lives in the `epiclaw-workflows` repository instead (stored
 workflow step text) gets a `content_pins` entry in that repository's registry.
+
+## Code comments
+
+A comment, and above all a doc comment, states what the code guarantees now: its
+contract, the invariants it keeps or relies on, and the errors it returns and
+when (`d3a0d078`). History belongs in the commit message, or in `docs/` when a
+design record has to outlive the commit: why a line changed, which PR or review
+found what, dated measurements, and corrections of what an earlier comment
+said. A backlog prefix, issue number or PR number is fine as a pointer where a
+reader needs to find the decision; the story behind it goes with the commit.
+
+The rule applies on touch. A comment you write or edit follows it, and when you
+change code, rewrite the history in the comments you are already editing into
+the contract it describes. Do not rewrite a file's other comments in an
+unrelated change: existing commentary shrinks as files are edited.
 
 ## Embedding policy
 

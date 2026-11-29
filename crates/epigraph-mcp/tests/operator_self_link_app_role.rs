@@ -77,6 +77,20 @@ async fn a_declared_agent_on_an_app_dsn_starts_once_the_host_linked_it(pool: PgP
         !outcome.membership_created && !outcome.group_created && !outcome.edge_created,
         "the app-DSN start must record nothing: {outcome:?}"
     );
+    // The service entry point the MCP startup delegates to (backlog ac09c8d7),
+    // on the server's `Ctx`, says why: the host's link was already recorded,
+    // so the link function was not called.
+    let linked = epigraph_service::operator_link::self_link(&server, operator)
+        .await
+        .expect("the service self-link on the same context");
+    assert!(
+        linked.already_recorded && linked.agent == agent,
+        "the service reports the out-of-band link as already recorded: {linked:?}"
+    );
+    assert_eq!(
+        linked.status(),
+        epigraph_service::operator_link::LinkStatus::Live
+    );
 
     // A declaration naming a DIFFERENT operator is not satisfied by that link.
     let (other, _) = fixture::seed_human_operator(&pool, "other-operator").await;

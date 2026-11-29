@@ -1,0 +1,85 @@
+name: Dependency policy
+
+# ADVISORY, not a merge gate (backlog 4ea6edba): cargo-deny holds the
+# dependency graph to the policy in deny.toml, so licence drift and duplicated
+# crates are visible rather than found by hand.
+#   * licenses: every crate's licence must be on deny.toml's allow-list (or a
+#     named per-crate exception). A new dependency under any other licence
+#     turns the job red.
+#   * bans: every crate present in two or more versions is listed as a
+#     WARNING (multiple-versions = "warn"); today's tree has some, so a deny
+#     would be red from the start. Read the log to see the list.
+#   * sources: crates come from crates.io only; another registry or a git
+#     dependency turns the job red.
+# Not `advisories`: RustSec advisories are cargo audit's (ci.yml's `audit`
+# job, triaged in .cargo/audit.toml); a second copy of that signal here would
+# need its own ignore list kept in step.
+#
+# Its own workflow, not a ci.yml job: what it checks changes only with a
+# manifest, the lockfile or deny.toml (a published crate version and its
+# licence field are immutable), so it runs on those, as msrv.yml does. And
+# the local CI runner reads ci.yml step by step and stops on a step it does
+# not know; a job in this file does not reach it.
+#
+# Locally: `cargo deny --locked check licenses bans sources`, with the
+# cargo-deny version pinned below.
+#
+# If this workflow is ever made a required status check, drop the paths
+# filter: a required check that never starts blocks the PR forever.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+      - ".github/workflows/deny.yml"
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+      - ".github/workflows/deny.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deny-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Actions are pinned to the same full commit SHAs as ci.yml (see the note
+# there). dtolnay/rust-toolchain picks the channel from the ref name, which
+# pinning by SHA defeats, so the toolchain is passed explicitly.
+jobs:
+  deny:
+    name: Dependency policy, cargo-deny (advisory)
+    # Not on the burndown's fix/triage-* pull requests (ci.yml LIGHT PLAN):
+    # they reach main only through a staging PR, which runs this check when
+    # it touches a manifest. The `ci:full` label (read from the event) still
+    # runs it there.
+    if: ${{ !startsWith(github.head_ref, 'fix/triage-') || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+    runs-on: ubuntu-24.04
+    # A cold `cargo install` of cargo-deny plus a metadata-only check (no
+    # workspace build); 30 cuts off a hang.
+    timeout-minutes: 30
+    # A red result is a finding to triage, not a broken PR (the reason ci.yml
+    # gives for its `audit` job).
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+      # No rust-cache: the check builds nothing, and the paths filter keeps
+      # the cold install rare, so a cache entry here would only add eviction
+      # pressure on the shard caches.
+      #
+      # From source, like cargo-audit, so the trust surface stays the two
+      # pinned actions above. The version is pinned so a cargo-deny release
+      # cannot change what deny.toml means without a reviewed bump here.
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.20.2
+      - name: Check licences, duplicate versions and sources
+        run: cargo deny --locked check licenses bans sources

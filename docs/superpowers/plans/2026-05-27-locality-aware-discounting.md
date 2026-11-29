@@ -1,5 +1,7 @@
 # Locality-Aware Source-Strength Discounting Implementation Plan
 
+**Outcome:** partial (checked against origin/main 60e7f72c7, 2026-11-29). Tasks 1 to 6, the forward path, landed in #185. Task 7's backfill script was reverted in #191 and replaced by `2026-05-27-locality-backfill-redesign.md`, so it is not in the tree as this plan describes it.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** When a `supports`/`refutes`/`corroborates`/`contradicts` edge is created, detect whether endpoints share a source paper. If so, write the BBA with a smaller `source_strength` so the existing Shafer discount in CDST combine deflates the intra-source contribution instead of treating it as a fully independent observation. Closes issue #142 (in spirit — the original retype mechanism is replaced; see spec).

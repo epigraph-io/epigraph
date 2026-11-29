@@ -1,5 +1,7 @@
 # Embedding Pipeline Fix Implementation Plan
 
+**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). Landed in #159 and #162; the embedding contract is in CLAUDE.md.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Close the embedding gap (6.33% and growing, backlog `92eedc8b`) by fixing every claim-write path that bypasses the embedder, and enforcing the `is_current=false → no embedding` invariant in every supersession path. Document the contract in `CLAUDE.md` so future write paths are auditable.

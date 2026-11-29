@@ -1,5 +1,5 @@
-//! Backlog fe514fc3: the READ-ONLY `--allow-unauthenticated-http` listener
-//! reads PUBLIC rows only.
+//! Backlog fe514fc3: the (always read-only) `--allow-unauthenticated-http`
+//! listener reads PUBLIC rows only.
 //!
 //! Operator decision: a dedicated zero-membership principal, public-only reads,
 //! fail-closed. Before it the listener injected the server's own agent, so
@@ -16,11 +16,11 @@
 //! session still obeys. The row-policy half follows from the same group set.
 //!
 //! Load-bearing, verified by mutation:
-//! * `listener_principal` handing the read-only listener the server agent
-//!   (the pre-fix wiring) fails
+//! * `listener_principal` handing the listener the server agent (the pre-fix
+//!   wiring, and the removed write opt-in's, backlog 1646c653) fails
 //!   `a_group_row_of_the_server_agent_is_invisible_on_the_read_only_listener`
 //!   (the group claim is served) and
-//!   `the_read_only_listener_injects_the_reader_and_the_opt_in_the_signer`;
+//!   `the_listener_injects_the_reader_not_the_server_agent`;
 //! * deleting `request_viewer`'s grouped-viewer refusal fails
 //!   `a_membership_granted_to_the_reader_after_boot_closes_the_listener` (the
 //!   group claim is served);
@@ -43,7 +43,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epigraph_crypto::AgentSigner;
-use epigraph_mcp::auth::{ServerPrincipalSource, UnauthenticatedWrites};
 use epigraph_mcp::unauthenticated_reader::{
     listener_principal, UnauthenticatedReader, READER_PUBLIC_KEY,
 };
@@ -61,7 +60,7 @@ struct Listener {
 
 /// The router `main` builds for `--listen unix:… --allow-unauthenticated-http`
 /// (TCP here only so the test can dial it; the middleware stack is the same).
-async fn spawn(pool: PgPool, seed: u8, writes: UnauthenticatedWrites) -> Listener {
+async fn spawn(pool: PgPool, seed: u8) -> Listener {
     use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService,
@@ -80,12 +79,7 @@ async fn spawn(pool: PgPool, seed: u8, writes: UnauthenticatedWrites) -> Listene
         )
         .with_scoped_pool(scoped.clone()),
     );
-    let principal = listener_principal(
-        writes,
-        server.clone() as Arc<dyn ServerPrincipalSource>,
-        pool.clone(),
-    )
-    .await;
+    let principal = listener_principal(pool.clone()).await;
     let session_pool = pool.clone();
     let service = StreamableHttpService::new(
         move || {
@@ -300,7 +294,7 @@ async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) {
 /// (calibration: the listener reads at all, so the absence is the filter's).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_group_row_of_the_server_agent_is_invisible_on_the_read_only_listener(pool: PgPool) {
-    let l = spawn(pool.clone(), 0x51, UnauthenticatedWrites::Refused).await;
+    let l = spawn(pool.clone(), 0x51).await;
     let server_agent = l.server.server_agent_id().await.expect("server agent");
     let group = personal_group_of(&pool, server_agent).await;
     let public = fixture::seed_public_claim(&pool, server_agent, "fe514fc3 public row").await;
@@ -350,7 +344,7 @@ async fn operated_by_edges_from(pool: &PgPool, agent: Uuid) -> i64 {
 /// a shared HTTP signer. Driven through the real `call_tool`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_call_on_the_read_only_listener_records_no_auth_lineage(pool: PgPool) {
-    let l = spawn(pool.clone(), 0x54, UnauthenticatedWrites::Refused).await;
+    let l = spawn(pool.clone(), 0x54).await;
     let server_agent = l.server.server_agent_id().await.expect("server agent");
     let public = fixture::seed_public_claim(&pool, server_agent, "fe514fc3 lineage row").await;
 
@@ -385,7 +379,7 @@ async fn a_call_on_the_read_only_listener_records_no_auth_lineage(pool: PgPool) 
 /// for any group that reaches it otherwise.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_membership_granted_to_the_reader_after_boot_closes_the_listener(pool: PgPool) {
-    let l = spawn(pool.clone(), 0x52, UnauthenticatedWrites::Refused).await;
+    let l = spawn(pool.clone(), 0x52).await;
     let server_agent = l.server.server_agent_id().await.expect("server agent");
     let group = personal_group_of(&pool, server_agent).await;
     let public = fixture::seed_public_claim(&pool, server_agent, "fe514fc3 public after").await;
@@ -431,7 +425,7 @@ async fn a_reader_that_holds_a_membership_does_not_resolve(pool: PgPool) {
 
     // Through the listener: the call is refused with the real cause (the
     // reader's membership), not "re-mint the token", since no token exists.
-    let l = spawn(pool.clone(), 0x55, UnauthenticatedWrites::Refused).await;
+    let l = spawn(pool.clone(), 0x55).await;
     let server_agent = l.server.server_agent_id().await.expect("server agent");
     let public = fixture::seed_public_claim(&pool, server_agent, "fe514fc3 unresolved").await;
     let client = reqwest::Client::new();
@@ -446,11 +440,11 @@ async fn a_reader_that_holds_a_membership_does_not_resolve(pool: PgPool) {
     );
 }
 
-/// The wiring `main` uses: the read-only listener injects the dedicated
-/// reader; the write opt-in injects the listener's signer (its callers'
-/// writes are authored by it).
+/// The wiring `main` uses: the listener injects the dedicated reader, never
+/// the server agent (whose groups the removed write opt-in handed its
+/// callers, backlog 1646c653).
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_read_only_listener_injects_the_reader_and_the_opt_in_the_signer(pool: PgPool) {
+async fn the_listener_injects_the_reader_not_the_server_agent(pool: PgPool) {
     let signer = Arc::new(AgentSigner::from_bytes(&[0x53; 32]).expect("signer"));
     let scoped = fixture::scoped_pool(&pool).await;
     let embedder = Arc::new(
@@ -462,27 +456,14 @@ async fn the_read_only_listener_injects_the_reader_and_the_opt_in_the_signer(poo
     );
     let server_agent = server.server_agent_id().await.expect("server agent");
 
-    let read_only = listener_principal(
-        UnauthenticatedWrites::Refused,
-        server.clone() as Arc<dyn ServerPrincipalSource>,
-        pool.clone(),
-    )
-    .await;
-    let injected = read_only.agent_id().await.expect("the reader resolves");
+    let principal = listener_principal(pool.clone()).await;
+    let injected = principal.agent_id().await.expect("the reader resolves");
     assert_ne!(
         injected, server_agent,
-        "the read-only listener is not the server agent"
+        "the listener's principal is not the server agent"
     );
     assert_eq!(Some(injected), reader_agent(&pool).await);
     assert_eq!(live_memberships(&pool, injected).await, 0);
-
-    let opt_in = listener_principal(
-        UnauthenticatedWrites::AsListenerSigner,
-        server.clone() as Arc<dyn ServerPrincipalSource>,
-        pool.clone(),
-    )
-    .await;
-    assert_eq!(opt_in.agent_id().await, Some(server_agent));
 }
 
 /// Backlog 14a38166: before migration 241 anyone able to create an agent
@@ -524,7 +505,7 @@ async fn a_reader_row_planted_before_241_with_an_oauth_client_is_refused(pool: P
         .expect_err("a reader that is an OAuth principal must not resolve");
     assert!(err.contains("OAuth client"), "{err}");
 
-    let l = spawn(pool.clone(), 0x56, UnauthenticatedWrites::Refused).await;
+    let l = spawn(pool.clone(), 0x56).await;
     let server_agent = l.server.server_agent_id().await.expect("server agent");
     let public = fixture::seed_public_claim(&pool, server_agent, "14a38166 planted").await;
     let client = reqwest::Client::new();

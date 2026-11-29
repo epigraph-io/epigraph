@@ -1,5 +1,9 @@
 # EpiGraph CDST Calibration Constants
-# Ported from scripts/lib/cdst_bba.py (SciFact-calibrated, 0.948 F1)
+# Ported from scripts/lib/cdst_bba.py (SciFact-calibrated, 0.948 F1). That
+# calibration covers the sections ported from that model (vendored today in
+# scripts/lib/scifact_conformal.py), not every key below: the edge-derived
+# derived_* evidence-type weights are provisional placeholders and
+# `regulatory` has no fitted value (see [evidence_type_weights]).
 #
 # Mass function triplets are [base_support, base_against, base_ignorance].
 
@@ -49,6 +53,8 @@ literature_synthesis     = "extraction"
 # ── Evidence Type Weights ───────────────────────────────────────────────────
 
 [evidence_type_weights]
+# `regulatory` is not in the vendored model's EVIDENCE_TYPE_WEIGHTS
+# (scripts/lib/scifact_conformal.py), so no fitted value is recorded for it.
 regulatory      = 1.0
 empirical       = 1.0
 statistical     = 0.9
@@ -61,13 +67,18 @@ conversational  = 0.3
 # edges. `auto_wire_ds_for_edge` resolves the raw `relationship` string
 # (`supports`, `refutes`, …) through `evidence_type_aliases` below and
 # stores the canonical key in `mass_functions.evidence_type`, so the
-# Phase 2 helper resolves a real calibrated weight instead of falling
-# through to the 0.5 unknown-type fallback.
+# Phase 2 helper resolves the configured derived_* weight instead of
+# falling through to the 0.5 unknown-type fallback.
 #
-# Placeholder values mirror the existing `RestrictionProfile::scientific`
-# transmission factors (0.7 for support/refute/frame, 0.65 for elaborate,
-# 0.5 for generalize/inform, 0.7 for supersede). Retune is filed as
-# backlog claim 7e7932bf-0cad-430d-a772-ef023d3827a1.
+# PROVISIONAL, UNCALIBRATED: these derived_* weights are placeholders, not
+# fitted values. They mirror the `RestrictionProfile::scientific` transmission
+# factors (0.7 for support/refute/frame, 0.65 for elaborate, 0.5 for
+# generalize/inform, 0.7 for supersede). The SciFact calibration named in this
+# file's header never covered them: the fitted reference model
+# (scripts/lib/scifact_conformal.py) has no derived_* key. Backlog 7e7932bf
+# shipped these keys without the retune; a measured retune needs outcome data
+# (confirmed/refuted claims) and is tracked by backlog ab17ea6e (outcome-driven
+# recalibration).
 derived_support        = 0.7
 derived_refute         = 0.7
 derived_supersession   = 0.7
@@ -93,8 +104,8 @@ dataset     = "empirical"      # manifest-committed dataset (backlog c8beb101); 
 figure      = "empirical"      # figure evidence (backlog 88791b82); as the engine maps it
 
 # Phase 2 (issue #197): Relationship → canonical evidence_type. These
-# are written by `auto_wire_ds_for_edge` and now go through the
-# calibrated path instead of the 0.5 unknown-type fallback. Keys must
+# are written by `auto_wire_ds_for_edge` and now resolve a configured
+# derived_* weight instead of the 0.5 unknown-type fallback. Keys must
 # be lowercase to match `CalibrationConfig::get_evidence_type_weight`'s
 # `to_lowercase()` normalization on read.
 supports        = "derived_support"

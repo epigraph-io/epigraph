@@ -1,0 +1,22 @@
+# Runs epigraph-atom-faithfulness-audit.service once a day. A TEMPLATE: see
+# the service file and docs/deploy.md step 10.
+# Install it without the `.example` suffix, as
+# /etc/systemd/system/epigraph-atom-faithfulness-audit.timer.
+#
+# The service samples the last day (`--window 1d`), so one run a day covers
+# each day's ingest once. 05:20 local is a default: pick a slot after the
+# day's ingest settles. A run that catches up late (Persistent=) still looks
+# back one day from when it starts; widen `--window` for that run if a gap
+# matters.
+
+[Unit]
+Description=Run the EpiGraph sampled atom-faithfulness audit
+
+[Timer]
+OnCalendar=*-*-* 05:20:00
+Persistent=true
+AccuracySec=1min
+Unit=epigraph-atom-faithfulness-audit.service
+
+[Install]
+WantedBy=timers.target

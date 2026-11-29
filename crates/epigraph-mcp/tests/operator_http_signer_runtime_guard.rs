@@ -462,13 +462,8 @@ async fn a_retired_link_recorded_after_startup_refuses_the_next_http_call(pool: 
 // path; the tool-layer test in `principal_less_http_writes.rs` bypasses it.
 
 /// The router `main` builds for `--listen --allow-unauthenticated-http`, over
-/// `pool`, signing as `signer`, with `writes` from
-/// `--allow-unauthenticated-writes`.
-async fn spawn_principal_less_listener(
-    pool: PgPool,
-    signer: AgentSigner,
-    writes: epigraph_mcp::auth::UnauthenticatedWrites,
-) -> String {
+/// `pool`, signing as `signer`.
+async fn spawn_principal_less_listener(pool: PgPool, signer: AgentSigner) -> String {
     use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService,
@@ -480,24 +475,9 @@ async fn spawn_principal_less_listener(
     let embedder = Arc::new(
         epigraph_mcp::embed::McpEmbedder::new(pool.clone(), None).with_scoped_pool(scoped.clone()),
     );
-    let probe = Arc::new(
-        epigraph_mcp::EpiGraphMcpFull::new_shared(
-            pool.clone(),
-            signer.clone(),
-            embedder.clone(),
-            false,
-        )
-        .with_scoped_pool(scoped.clone()),
-    );
-    // The principal exactly as `main` builds it: the zero-membership reader on
-    // the read-only listener, the signer on the write opt-in (backlog
-    // fe514fc3).
-    let principal = epigraph_mcp::unauthenticated_reader::listener_principal(
-        writes,
-        probe as Arc<dyn epigraph_mcp::auth::ServerPrincipalSource>,
-        pool.clone(),
-    )
-    .await;
+    // The principal exactly as `main` builds it: the zero-membership reader
+    // (backlogs fe514fc3, 1646c653).
+    let principal = epigraph_mcp::unauthenticated_reader::listener_principal(pool.clone()).await;
     let service = StreamableHttpService::new(
         move || {
             Ok(epigraph_mcp::EpiGraphMcpFull::new_shared(
@@ -552,10 +532,8 @@ async fn call_named(
 
 async fn principal_less_caller_on_a_retired_signer_cannot_retire_the_humans_item(
     pool: PgPool,
-    writes: epigraph_mcp::auth::UnauthenticatedWrites,
     seed: u8,
 ) {
-    use epigraph_mcp::auth::UnauthenticatedWrites;
     let (human, _) = fixture::seed_human_operator(&pool, "httpid-retired-signer-human").await;
     let item: Uuid = sqlx::query_scalar(
         "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, labels) \
@@ -570,7 +548,7 @@ async fn principal_less_caller_on_a_retired_signer_cannot_retire_the_humans_item
 
     let signer = AgentSigner::from_bytes(&[seed; 32]).expect("signer");
     let public_key = signer.public_key();
-    let url = spawn_principal_less_listener(pool.clone(), signer, writes).await;
+    let url = spawn_principal_less_listener(pool.clone(), signer).await;
     let client = reqwest::Client::new();
     let session = handshake(&client, &url, "unused-no-bearer").await;
 
@@ -605,14 +583,11 @@ async fn principal_less_caller_on_a_retired_signer_cannot_retire_the_humans_item
         .expect("retired link to the human");
     drop(conn);
 
-    // A READ, which the scope gate admits on BOTH listener kinds, so this is
-    // the call that reaches `refuse_linked_http_signer` on the default
-    // (read-only) listener too. On the write opt-in the signer is that
-    // listener's READ principal, so a group membership that predates the
-    // retire would widen what its callers read; on the read-only listener the
-    // principal is the zero-membership reader (backlog fe514fc3), and the
-    // linked-signer gate still refuses every call, reads included, naming the
-    // human, and does not serve the claim.
+    // A READ, which the scope gate admits, so this is the call that reaches
+    // `refuse_linked_http_signer`. The listener's principal is the
+    // zero-membership reader (backlog fe514fc3), and the linked-signer gate
+    // still refuses every call, reads included, naming the human, and does
+    // not serve the claim.
     let read_after_link = call_named(
         &client,
         &url,
@@ -644,24 +619,14 @@ async fn principal_less_caller_on_a_retired_signer_cannot_retire_the_humans_item
     ];
     for (i, (tool, args)) in calls.into_iter().enumerate() {
         let body = call_named(&client, &url, &session, 3 + i as u32, tool, args).await;
-        match writes {
-            // Refused first by the scope gate, which runs BEFORE the linked
-            // signer gate: these WRITE tools do not reach
-            // `refuse_linked_http_signer` on this listener (the `get_claim`
-            // read above does).
-            UnauthenticatedWrites::Refused => assert!(
-                body.contains("requires scope 'claims:write'")
-                    && body.contains("no authenticated principal"),
-                "{tool}: the default listener refuses at the scope gate:\n{body}"
-            ),
-            // The opt-in passes the scope gate, so the refusal must be the
-            // linked-signer gate's, naming the human.
-            UnauthenticatedWrites::AsListenerSigner => assert!(
-                body.contains(REFUSAL) && body.contains(&human.to_string()),
-                "{tool}: a principal-less caller on a signer linked to a human must be refused \
-                 by the linked-signer gate, naming the link:\n{body}"
-            ),
-        }
+        // Refused first by the scope gate, which runs BEFORE the linked signer
+        // gate: these WRITE tools do not reach `refuse_linked_http_signer` on
+        // this listener (the `get_claim` read above does).
+        assert!(
+            body.contains("requires scope 'claims:write'")
+                && body.contains("no authenticated principal"),
+            "{tool}: the listener refuses at the scope gate:\n{body}"
+        );
     }
 
     let labelled: bool =
@@ -679,32 +644,12 @@ async fn principal_less_caller_on_a_retired_signer_cannot_retire_the_humans_item
     assert_eq!(resolutions, 0, "no resolution was written");
 }
 
-/// Default (read-only) principal-less listener on a retired-linked signer:
-/// a read reaches the linked-signer gate and is refused, naming the human;
-/// both write tools are refused (at the scope gate) and nothing is written.
+/// The (read-only) principal-less listener on a retired-linked signer: a read
+/// reaches the linked-signer gate and is refused, naming the human; both write
+/// tools are refused (at the scope gate) and nothing is written.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_principal_less_caller_on_a_retired_linked_signer_cannot_retire_the_humans_item(
     pool: PgPool,
 ) {
-    principal_less_caller_on_a_retired_signer_cannot_retire_the_humans_item(
-        pool,
-        epigraph_mcp::auth::UnauthenticatedWrites::Refused,
-        0x75,
-    )
-    .await;
-}
-
-/// Opted-in (`--allow-unauthenticated-writes`) listener on a retired-linked
-/// signer: the scope gate admits the write tools, and the linked-signer gate
-/// refuses them, naming the human; nothing is written.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_opted_in_principal_less_caller_on_a_retired_linked_signer_is_refused_by_the_link_gate(
-    pool: PgPool,
-) {
-    principal_less_caller_on_a_retired_signer_cannot_retire_the_humans_item(
-        pool,
-        epigraph_mcp::auth::UnauthenticatedWrites::AsListenerSigner,
-        0x76,
-    )
-    .await;
+    principal_less_caller_on_a_retired_signer_cannot_retire_the_humans_item(pool, 0x75).await;
 }

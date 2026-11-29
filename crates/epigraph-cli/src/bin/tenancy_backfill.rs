@@ -2101,6 +2101,13 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // deprecation is refused as unchanged-but-live, and its audit INSERT is
     // refused by `security_events_append`. The owner is load-bearing.
     ("epigraph_admin_deprecate_workflow_row", 237),
+    // 364, `delete_step`'s retirement of a plan's `executes` membership edge
+    // (backlog 99f6dd92). Fails CLOSED under a non-member owner: its UPDATE is
+    // row-security filtered to the edges the caller's own group owns, so a
+    // writer of the plan's owner group is refused (WFO05, loud) on every
+    // edge another writer's group owns (a plan the shared system agent
+    // ingested). The owner is load-bearing.
+    ("epigraph_retire_plan_members", 364),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history
     // listing. It reads the FORCEd `agent_prompt_snapshots` and
@@ -2839,6 +2846,25 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // refuses every run (loud, fail-closed).
     ("epigraph_reprovision_write_scopes", 362),
     ("epigraph_reprovision_write_scopes_reverse", 362),
+    // 363 (backlog 1b2a760b), an outcome report's stamp from its workflow (or
+    // from the reporter's own write group, for a report from a caller without
+    // authority over it). Its read of the FORCEd `workflows` is admitted for
+    // every writer by `epigraph_definer_bypass()` (the owner). Under a
+    // non-member owner it is filtered to what the session reads, so a report
+    // on a workflow the session cannot read is refused 23503 instead of
+    // 42501: fail CLOSED (loud). 240's stamp, re-stated by 363, keeps its
+    // entry above.
+    ("epigraph_workflow_outcome_report_inherit_tenancy", 363),
+    // 363, the reports-follow-their-workflow re-stamp (AFTER UPDATE of a
+    // `workflows` row's pair), 240's follow for plan-tenanted reports. Its
+    // UPDATE is admitted by `workflow_outcome_reports_maintenance_update`
+    // (`epigraph_bypass()` or `epigraph_definer_bypass()`) and needs the
+    // owner's SELECT, UPDATE on the table (363 grants them to
+    // `epigraph_maintenance`). Under a non-member owner a re-tenant from any
+    // other session matches no report or is refused: fail OPEN (quiet, the
+    // narrowed plan's reports keep the old pair) or CLOSED (42501, the
+    // re-tenant refused), as for 240's follow.
+    ("epigraph_workflow_outcome_reports_follow", 363),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -3999,6 +4025,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_admin_deprecate_workflow_row",
         "public.epigraph_admin_deprecate_workflow_row(uuid, uuid, uuid, jsonb)",
+        true,
+    ),
+    // 364: MCP and REST `delete_step` call it on the request DSN; without the
+    // grant every step deletion is 42501.
+    (
+        "epigraph_retire_plan_members",
+        "public.epigraph_retire_plan_members(uuid, uuid[])",
         true,
     ),
     // 255: setting a paper's licence is a maintenance act; an app grant
@@ -6016,6 +6049,9 @@ mod definer_register_tests {
         "epigraph_group_role_bindings_reown_role_edges",
         // 356: the declared agent scopes audit.
         "epigraph_agent_scopes_audit",
+        // 363: the outcome-report tenancy stamp and its follow.
+        "epigraph_workflow_outcome_report_inherit_tenancy",
+        "epigraph_workflow_outcome_reports_follow",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
