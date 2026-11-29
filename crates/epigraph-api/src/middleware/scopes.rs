@@ -8,9 +8,11 @@
 //! gate is visible in the handler's signature.
 //!
 //! [`check_scopes`] is the inline form, for a scope with no extractor yet or a
-//! check that must run after the body is read. There is no route-layer scope
-//! middleware: bearer authentication is the router layer, and scope is checked
-//! per handler.
+//! check that must run after the body is read. New handlers should not add
+//! one: `tests/inline_scope_check_ratchet.rs` holds the per-file count of
+//! inline `check_scopes(` and `has_scope(` calls under `src/routes/`, so the
+//! count can only fall. There is no route-layer scope middleware: bearer
+//! authentication is the router layer, and scope is checked per handler.
 //!
 //! The other guards here ([`require_owner_or_admin`],
 //! [`require_claim_act_authority`]) decide per-row authority, which a

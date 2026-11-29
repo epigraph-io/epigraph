@@ -17,8 +17,88 @@
 //!   `scopes.rs` defines no `require_scope` middleware, and that its module
 //!   doc names the `RequireScope*` extractors rather than telling a reader to
 //!   wrap route groups with a function that no longer exists.
+//! * [`inline_check_scopes_calls_do_not_increase`] and
+//!   [`inline_has_scope_calls_do_not_increase`] compare the per-file count of
+//!   inline `check_scopes(` and `has_scope(` calls under `src/routes/`
+//!   (recursive, comments stripped) with [`INLINE_CHECK_SCOPES`] and
+//!   [`INLINE_HAS_SCOPE`], exactly and in both directions. A new inline call
+//!   fails; so does a removed one until its register entry is lowered, so the
+//!   registers can only fall and always say where the inline checks are.
+//! * [`the_inline_scope_scanner_is_not_vacuous`] is the calibration: the
+//!   counter sees two calls on one line, ignores a call quoted in a comment,
+//!   a declaration and a longer identifier, and the walker reaches the whole
+//!   routes tree.
+//!
+//! # What it does not do
+//!
+//! It converts nothing. Moving an inline check onto an extractor changes the
+//! response (an absent `AuthContext` is a 401 from the extractor, and a scope
+//! refusal moves ahead of body parsing), so each conversion is its own change
+//! with its own test. Not every `has_scope(` is convertible either: an admin
+//! bypass (`auth.has_scope("claims:admin") || is_author`) or an any-of gate
+//! (`evidence:write` or `evidence:submit`) has no single-scope extractor. Such
+//! a call is still counted, so adding one means raising its file's entry in the
+//! same diff, where a reviewer sees it.
 
-use std::path::Path;
+mod lint_text;
+
+use lint_text::strip_comments;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Inline `check_scopes(` calls per file under `src/routes/` (path relative to
+/// `src/routes/`). Lower an entry when a call is removed; remove the entry at 0.
+/// Baseline at introduction: 85 calls in 35 files.
+const INLINE_CHECK_SCOPES: &[(&str, usize)] = &[
+    ("admin.rs", 2),
+    ("agent_keys.rs", 3),
+    ("agent_prompt_history.rs", 2),
+    ("agents.rs", 4),
+    ("audit.rs", 1),
+    ("batch.rs", 1),
+    ("bba_retract.rs", 2),
+    ("challenge.rs", 2),
+    ("claim_visibility.rs", 1),
+    ("claims.rs", 4),
+    ("clusters.rs", 1),
+    ("computation.rs", 1),
+    ("conflicts.rs", 1),
+    ("conventions.rs", 2),
+    ("countersign.rs", 1),
+    ("cross_source.rs", 3),
+    ("crud.rs", 13),
+    ("edges.rs", 5),
+    ("experiment_loop.rs", 2),
+    ("experiments.rs", 1),
+    ("groups.rs", 1),
+    ("mcp_twins.rs", 1),
+    ("papers.rs", 1),
+    ("policies.rs", 1),
+    ("privatization.rs", 2),
+    ("provenance.rs", 1),
+    ("reasoning.rs", 1),
+    ("recall_events.rs", 1),
+    ("revoke_signature.rs", 1),
+    ("structural.rs", 2),
+    ("tasks.rs", 6),
+    ("team_groups.rs", 1),
+    ("versioning.rs", 3),
+    ("webhooks.rs", 1),
+    ("workflows.rs", 10),
+];
+
+/// Inline `has_scope(` calls per file under `src/routes/`, counted per
+/// occurrence (`crud.rs` has two on one line). Baseline at introduction: 14
+/// calls in 7 files.
+const INLINE_HAS_SCOPE: &[(&str, usize)] = &[
+    ("agent_keys.rs", 1),
+    ("agents.rs", 3),
+    ("bba_retract.rs", 2),
+    ("claims.rs", 2),
+    ("crud.rs", 4),
+    ("webhooks.rs", 1),
+    ("workflows.rs", 1),
+];
 
 fn scopes_rs_raw() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/middleware/scopes.rs");
@@ -54,4 +134,176 @@ fn the_scope_module_offers_no_route_layer_middleware() {
         "the scopes.rs module doc must name the `RequireScope*` extractors as the \
          standard scope gate:\n{doc}"
     );
+}
+
+fn routes_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes")
+}
+
+/// Every `.rs` file under `dir`, recursively, as `(path relative to root with
+/// '/' separators, comment-stripped source)`, sorted.
+fn rust_files_under(root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read routes dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .expect("under root")
+                .components()
+                .map(|c| c.as_os_str().to_str().expect("utf-8 path").to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            let body = strip_comments(&std::fs::read_to_string(&path).expect("read route file"));
+            out.push((rel, body));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn route_files() -> Vec<(String, String)> {
+    let out = rust_files_under(&routes_dir());
+    assert!(
+        out.len() > 40,
+        "expected src/routes/ to hold the whole HTTP surface, found {} files: the \
+         lint is probably looking in the wrong place and would pass vacuously",
+        out.len()
+    );
+    out
+}
+
+/// Occurrences of the call `name(` in `src`: not preceded by an identifier
+/// byte (so `recheck_scopes(` is not `check_scopes(`) and not a declaration
+/// (`fn has_scope(`).
+fn count_calls(src: &str, name: &str) -> usize {
+    let needle = format!("{name}(");
+    src.match_indices(&needle)
+        .filter(|(at, _)| {
+            let before = &src[..*at];
+            let ident_byte = before
+                .bytes()
+                .next_back()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+            !ident_byte && !before.trim_end().ends_with("fn")
+        })
+        .count()
+}
+
+fn measure(name: &str) -> BTreeMap<String, usize> {
+    route_files()
+        .into_iter()
+        .filter_map(|(file, body)| {
+            let n = count_calls(&body, name);
+            (n > 0).then_some((file, n))
+        })
+        .collect()
+}
+
+fn expected(list: &[(&str, usize)]) -> BTreeMap<String, usize> {
+    list.iter().map(|(f, n)| ((*f).to_string(), *n)).collect()
+}
+
+/// The per-file delta, plus the measured register to paste when lowering it.
+fn diff_report(actual: &BTreeMap<String, usize>, want: &BTreeMap<String, usize>) -> String {
+    let mut lines = Vec::new();
+    let mut files: Vec<&String> = actual.keys().chain(want.keys()).collect();
+    files.sort();
+    files.dedup();
+    for f in files {
+        let a = actual.get(f).copied().unwrap_or(0);
+        let w = want.get(f).copied().unwrap_or(0);
+        if a != w {
+            let verdict = if a > w {
+                "REGRESSION"
+            } else {
+                "improved: lower the entry"
+            };
+            lines.push(format!("  {f}: expected {w}, found {a}  [{verdict}]"));
+        }
+    }
+    let total: usize = actual.values().sum();
+    lines.push(format!("measured (total {total}):"));
+    for (f, n) in actual {
+        lines.push(format!("    (\"{f}\", {n}),"));
+    }
+    lines.join("\n")
+}
+
+const FIX: &str = "An increase: gate the handler with a `RequireScope*` extractor \
+     (crate::middleware::bearer; add one with `require_scope_extractor!` if the scope has \
+     none) instead of an inline check. If the check cannot be an extractor (a per-row admin \
+     bypass, an any-of gate, a check after the body is read), raise this file's entry in the \
+     same diff and say why there. A decrease: lower the entry (remove it at 0).";
+
+#[test]
+fn inline_check_scopes_calls_do_not_increase() {
+    let actual = measure("check_scopes");
+    let want = expected(INLINE_CHECK_SCOPES);
+    assert_eq!(
+        actual,
+        want,
+        "\n\nInline check_scopes( ratchet (INLINE_CHECK_SCOPES) moved:\n{}\n\n{FIX}\n",
+        diff_report(&actual, &want)
+    );
+}
+
+#[test]
+fn inline_has_scope_calls_do_not_increase() {
+    let actual = measure("has_scope");
+    let want = expected(INLINE_HAS_SCOPE);
+    assert_eq!(
+        actual,
+        want,
+        "\n\nInline has_scope( ratchet (INLINE_HAS_SCOPE) moved:\n{}\n\n{FIX}\n",
+        diff_report(&actual, &want)
+    );
+}
+
+#[test]
+fn the_inline_scope_scanner_is_not_vacuous() {
+    let src = strip_comments(
+        "fn has_scope(&self, s: &str) -> bool { true }\n\
+         // check_scopes(&auth, &[\"claims:write\"])?; quoted in a comment\n\
+         /* auth.has_scope(\"claims:admin\") in a block comment */\n\
+         if !auth.has_scope(\"evidence:write\") && !auth.has_scope(\"evidence:submit\") {}\n\
+         crate::middleware::scopes::check_scopes(&auth, &[\"claims:write\"])?;\n\
+         recheck_scopes(&auth);\n",
+    );
+    assert_eq!(
+        count_calls(&src, "has_scope"),
+        2,
+        "two calls on one line, no decl"
+    );
+    assert_eq!(
+        count_calls(&src, "check_scopes"),
+        1,
+        "one call; comment and longer ident ignored"
+    );
+
+    // The walker recurses and keys nested files by their relative path.
+    let tmp = std::env::temp_dir().join(format!("inline-scope-ratchet-{}", std::process::id()));
+    std::fs::create_dir_all(tmp.join("nested")).expect("mkdir");
+    std::fs::write(tmp.join("top.rs"), "check_scopes(a, b);").expect("write");
+    std::fs::write(tmp.join("nested/inner.rs"), "x.has_scope(\"s\");").expect("write");
+    std::fs::write(tmp.join("nested/skip.js"), "has_scope(\"s\");").expect("write");
+    let files: Vec<String> = rust_files_under(&tmp).into_iter().map(|(f, _)| f).collect();
+    std::fs::remove_dir_all(&tmp).ok();
+    assert_eq!(
+        files,
+        vec!["nested/inner.rs".to_string(), "top.rs".to_string()]
+    );
+
+    // On the real tree, both registers are non-empty: a scanner that found
+    // nothing would let both ratchets pass against empty registers.
+    assert!(measure("check_scopes").values().sum::<usize>() > 50);
+    assert!(measure("has_scope").values().sum::<usize>() > 5);
 }
