@@ -1606,21 +1606,21 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // that read fails. The structural edges now run on ONE loop
     // site each way: `create_signed` on the raw pool for a public claim (as
     // before), `create_signed_conn` on a `begin_claim_write` transaction
-    // stamped with this viewer for a group-visible one.
+    // stamped with this viewer for a group-visible one. Backlog 900c2cb0
+    // retired the `fully_private` create tier, and with it the sealed
+    // submit's membership read, its epoch read and its `claim_encryption`
+    // insert.
     (
         "claims.rs",
         "create_claim_core",
         &[
             "AgentRepository::get_by_id",
-            "ClaimEncryptionRepository::insert_conn",
             "ClaimRepository::create_strict_signed",
             "ClaimRepository::lock_content_hash_agent",
             "ClaimRepository::resolve_write_decl",
             "ClaimRepository::write_tenancy_report",
             "EdgeRepository::create_signed",
             "EdgeRepository::create_signed_conn",
-            "GroupKeyEpochRepository::get_current_epoch",
-            "GroupMembershipRepository::get_member_role_conn",
             "Viewer::resolve",
             "db_pool.acquire",
             "provenance::record_provenance",

@@ -670,12 +670,19 @@ async fn main() {
         // logged once; set but unusable = refuse to start. And while it
         // serves: a key the verifier stops admitting (revoked, rotated out,
         // window closed) stops the process, as it would refuse the boot.
-        // The binary reads both variables; the library takes their values.
+        // A borrowed key (another agent's) is refused unless the operator
+        // overrides it (backlog d03c7e78). The binary reads the variables;
+        // the library takes their values.
         let edge_signer = epigraph_api::edge_signer::boot(
             scoped.inner(),
             std::env::var(epigraph_api::edge_signer::ENV_KEY_FILE)
                 .ok()
                 .as_deref(),
+            epigraph_api::edge_signer::BorrowedSigner::from_env_value(
+                std::env::var(epigraph_api::edge_signer::ENV_ALLOW_BORROWED_SIGNER)
+                    .ok()
+                    .as_deref(),
+            ),
         )
         .await;
         if let Some(signer) = &edge_signer {

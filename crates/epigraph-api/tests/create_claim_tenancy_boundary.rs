@@ -1,38 +1,47 @@
 #![cfg(feature = "db")]
-//! PR-16 — the two handler-level preconditions `create_claim`'s tenancy
+//! PR-16 — the handler-level preconditions `create_claim`'s tenancy
 //! declaration rests on.
 //!
 //! # Why this file exists
 //!
 //! Review raised this as a blocker: in `create_claim`, `create_or_get` can
 //! return an EXISTING row (`was_created = false`) whose tenancy an earlier,
-//! different request decided, while the `if privacy_tier != "public"` block
-//! further down — which writes `claim_encryption` — is NOT gated on
-//! `was_created`. If both could happen in one request, the handler would seal a
-//! pre-existing `visibility = 'public'` row: a state the handler's own comment
-//! calls unrepairable, because `claims_block_widening` is `BEFORE UPDATE` and
-//! cannot see an INSERT that started out public.
+//! different request decided. While the `fully_private` create tier wrote
+//! `claim_encryption` in the same handler, ungated on `was_created`, the two
+//! together would have sealed a pre-existing `visibility = 'public'` row: a
+//! state that cannot be repaired in place, because `claims_block_widening` is
+//! `BEFORE UPDATE` and cannot see an INSERT that started out public.
 //!
-//! They cannot both happen. `was_created = false` is reachable ONLY through the
-//! `if request.if_not_exists` branch (the `else` branch hardcodes `true` on the
-//! success arm and returns 409 otherwise), and `if_not_exists = true` is
-//! rejected with a 400 for every non-public tier, before any database work.
-//!
-//! That is an argument. This file makes it a pinned invariant, so a later
-//! change that relaxes the `if_not_exists` guard fails here instead of silently
-//! opening the path.
+//! Backlog 900c2cb0 retired that tier: `privacy_tier = "fully_private"` is
+//! refused with 400 before any database work, `if_not_exists` or not, and the
+//! handler writes no `claim_encryption` row at all. This file pins the
+//! refusal, so a change that brings a create-time seal back fails here.
 
 use sqlx::postgres::PgPoolOptions;
 mod common;
 
-/// `if_not_exists = true` is refused for every non-public privacy tier.
-///
-/// The guard runs BEFORE the group-membership check and before the
-/// transaction, so no group needs to exist for this to be observable — which is
-/// itself part of the property: nothing has been written by the time it
-/// refuses.
+/// The retired tier's 400 names the field, the retirement and the seal flow,
+/// and says the server holds the plaintext until the seal commits, so a
+/// client that used to encrypt before sending is not misled into thinking
+/// create-then-seal keeps the text from the server.
+fn assert_names_the_seal_flow(text: &str) {
+    assert!(
+        text.contains("privacy_tier")
+            && text.contains("fully_private create tier is retired")
+            && text.contains("/api/v1/admin/privatization/plans")
+            && text.contains("seal-commit")
+            && text.contains("the server stores the plaintext"),
+        "the 400 must name the field, the retirement, the seal flow and that the server \
+         holds the plaintext until the seal: {text}"
+    );
+}
+
+/// `privacy_tier = "fully_private"` with `if_not_exists = true` is refused by
+/// the tier check, before the `if_not_exists` guard and before the
+/// transaction, so no group needs to exist for this to be observable, and
+/// nothing has been written by the time it refuses.
 #[tokio::test(flavor = "multi_thread")]
-async fn if_not_exists_is_refused_for_every_non_public_privacy_tier() {
+async fn if_not_exists_on_the_retired_tier_is_refused_by_the_tier_check() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -46,31 +55,20 @@ async fn if_not_exists_is_refused_for_every_non_public_privacy_tier() {
         common::test_bearer_token_with_seeded_client_for_agent(&pool, &["claims:write"], agent)
             .await;
 
-    let client = reqwest::Client::new();
-    let endpoint = format!("http://{addr}/api/v1/claims");
-
-    // `fully_private` is the only non-public tier `validate_privacy_fields`
-    // accepts (migration 060's `claim_encryption_privacy_tier_check`), so it is
-    // the only tier that can reach the `if_not_exists` guard at all. Every
-    // other value is refused one step earlier, naming `privacy_tier`.
-    //
-    // The request is otherwise WELL FORMED — `encrypted_content` and
-    // `encryption_epoch` are present — precisely so that `if_not_exists` is
-    // what refuses it, and not a missing field.
     let body = serde_json::json!({
         "content": format!("pr16 boundary {}", uuid::Uuid::new_v4()),
         "agent_id": agent,
         "privacy_tier": "fully_private",
-        // A syntactically valid group that does not exist: part of the property
-        // is that the refusal lands before anything looks it up.
+        // A syntactically valid group that does not exist: the refusal lands
+        // before anything looks it up.
         "group_id": uuid::Uuid::new_v4(),
         "encrypted_content": "AAAA",
         "encryption_epoch": 0,
         "if_not_exists": true,
     });
 
-    let r = client
-        .post(&endpoint)
+    let r = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/claims"))
         .bearer_auth(&token)
         .json(&body)
         .send()
@@ -78,21 +76,108 @@ async fn if_not_exists_is_refused_for_every_non_public_privacy_tier() {
         .unwrap();
     let status = r.status();
     let text = r.text().await.unwrap_or_default();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{text}");
+    assert_names_the_seal_flow(&text);
+}
+
+/// Backlog 900c2cb0: `POST /api/v1/claims` refuses the retired
+/// `fully_private` tier on a request the old tier ACCEPTED: the caller created
+/// the group (a live admin of it), `encryption_epoch` is the group's current
+/// epoch (0) and the ciphertext is valid base64. It answers 400 with the
+/// seal-flow hint and writes nothing: no claim with the content, no
+/// `[private]` placeholder claim, no `claim_encryption` row for the group.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_well_formed_fully_private_create_is_refused_and_writes_nothing() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+
+    let agent = common::seed_system_agent(&pool).await;
+    epigraph_db::ClaimRepository::personal_group_of_pool(&pool, agent)
+        .await
+        .expect("provision the agent's personal group");
+    let (addr, _shutdown) = common::spawn_app(&url).await;
+    let (token, _) = common::test_bearer_token_with_seeded_client_for_agent(
+        &pool,
+        &["claims:write", "groups:write"],
+        agent,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let tag = uuid::Uuid::new_v4();
+    let group: serde_json::Value = client
+        .post(format!("http://{addr}/api/v1/groups"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "name": format!("900c2cb0 group {tag}"),
+            "group_public_key": hex::encode(blake3::hash(tag.as_bytes()).as_bytes())
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let group_id: uuid::Uuid = group["group_id"]
+        .as_str()
+        .expect("group created (epoch 0 active)")
+        .parse()
+        .unwrap();
+
+    let count = |sql: &'static str, bind: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(bind)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let content = format!("900c2cb0 sealed create {tag}");
+    let placeholders = "SELECT COUNT(*) FROM claims WHERE agent_id::text = $1 \
+                        AND content = '[private]'";
+    let placeholders_before = count(placeholders, agent.to_string()).await;
+
+    let r = client
+        .post(format!("http://{addr}/api/v1/claims"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "content": content,
+            "agent_id": agent,
+            "privacy_tier": "fully_private",
+            "group_id": group_id,
+            "encrypted_content": "Y2lwaGVydGV4dA==",
+            "encryption_epoch": 0,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let text = r.text().await.unwrap_or_default();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{text}");
+    assert_names_the_seal_flow(&text);
 
     assert_eq!(
-        status,
-        reqwest::StatusCode::BAD_REQUEST,
-        "if_not_exists=true with privacy_tier=fully_private must be refused with \
-         400. If this now succeeds, `create_or_get` can return an EXISTING public \
-         row while the encryption block below writes ciphertext for it — a \
-         sealed claim with visibility='public', which cannot be repaired in \
-         place. Gate the encryption block on `was_created` before relaxing \
-         this. Got {status}: {text}"
+        count(
+            "SELECT COUNT(*) FROM claim_encryption WHERE group_id::text = $1",
+            group_id.to_string()
+        )
+        .await,
+        0,
+        "the refusal wrote a claim_encryption row"
     );
-    assert!(
-        text.contains("if_not_exists"),
-        "the 400 must name the field the caller has to change, not an earlier \
-         validation it happened to trip on the way: {text}"
+    assert_eq!(
+        count("SELECT COUNT(*) FROM claims WHERE content = $1", content).await,
+        0
+    );
+    assert_eq!(
+        count(placeholders, agent.to_string()).await,
+        placeholders_before,
+        "the refusal wrote a [private] placeholder claim"
     );
 }
 

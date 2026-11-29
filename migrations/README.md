@@ -3991,7 +3991,8 @@ restart.
   provisioned with its own signing row). A wrong exclusion only leaves an
   edge world-owned (administrative), the safe direction. `p_exclude_signers` stays mandatory
   (RLE01) for the legacy bulk attestation keys, and for an API signing with another agent's bare
-  public key that no arm names (boot warns about that shape). The audit row gains
+  public key that no arm names (boot warned about that shape; since backlog d03c7e78 it refuses
+  it unless `EPIGRAPH_API_ALLOW_BORROWED_SIGNER=1`). The audit row gains
   `auto_excluded_signers` (count) and `auto_excluded` (the excluded ids per arm) and says
   `migration` 253. Arms (b) and (c) read `claims` and `edges` once per call. Owner and
   grant unchanged. Pinned by `epigraph-db/tests/writer_owned_edges.rs`

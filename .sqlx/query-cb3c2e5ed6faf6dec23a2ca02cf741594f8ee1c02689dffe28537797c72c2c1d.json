@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n                INSERT INTO entities (canonical_name, type_top, type_sub, embedding, properties)\n                VALUES ($1, $2, $3, $4::vector, $5)\n                ON CONFLICT (lower(canonical_name), type_top) WHERE is_canonical = true\n                DO UPDATE SET\n                    canonical_name = EXCLUDED.canonical_name,\n                    properties     = jsonb_strip_nulls(entities.properties || EXCLUDED.properties),\n                    embedding      = EXCLUDED.embedding\n                RETURNING id, canonical_name, type_top, type_sub, properties, is_canonical,\n                          merged_into, created_at\n                ",
+  "query": "\n                INSERT INTO entities (canonical_name, type_top, type_sub, properties)\n                VALUES ($1, $2, $3, $4)\n                ON CONFLICT (lower(canonical_name), type_top) WHERE is_canonical = true\n                DO UPDATE SET canonical_name = entities.canonical_name\n                RETURNING id, canonical_name, type_top, type_sub, properties, is_canonical,\n                          merged_into, created_at\n                ",
   "describe": {
     "columns": [
       {
@@ -49,12 +49,6 @@
         "Text",
         "Varchar",
         "Text",
-        {
-          "Custom": {
-            "name": "vector",
-            "kind": "Simple"
-          }
-        },
         "Jsonb"
       ]
     },
@@ -69,5 +63,5 @@
       false
     ]
   },
-  "hash": "0128c3b96859992239a5ac6c2035d6fa6122554a021c5dacb12aeb008cd42e31"
+  "hash": "cb3c2e5ed6faf6dec23a2ca02cf741594f8ee1c02689dffe28537797c72c2c1d"
 }

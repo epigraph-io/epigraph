@@ -19,8 +19,10 @@ Who signs: the MCP server signs the claims its submission tools write with
 its own key, and the HTTP API signs the claims `POST /api/v1/claims` (and
 `/api/v1/claims/batch`) writes with the API's own key once
 `EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). The
-signer is recorded apart from the author. A `fully_private` claim is never
-attested, because its row holds only a placeholder for the sealed content.
+signer is recorded apart from the author. These routes no longer create
+sealed claims: `privacy_tier: "fully_private"` is refused, and a claim is
+sealed after it exists, through the privatization seal flow (the server
+holds the plaintext until the seal commits).
 Some other writers (signed-packet submit, hypotheses, conventions) still
 store unsigned claims. `system_stats` (`detailed: true`) and
 `GET /api/v1/stats` report `claims_signed` and `claims_unsigned`: whether a

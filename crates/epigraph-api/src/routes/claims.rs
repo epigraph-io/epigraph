@@ -15,8 +15,9 @@
 //! **The group-scoped membership gate runs on the same stamped connection.**
 //! `get_claim` and `list_claims` open with a
 //! `GroupMembershipRepository::is_member_conn` AUTHORIZATION gate (403 before
-//! any content read) when the caller names a `group_id`, and the encrypted
-//! submit in `create_claim_core` gates the same way. Until backlog f712db53
+//! any content read) when the caller names a `group_id`. (The encrypted
+//! submit in `create_claim_core` gated the same way until backlog 900c2cb0
+//! retired the `fully_private` create tier.) Until backlog f712db53
 //! those gates read `group_memberships` on the raw `state.db_pool`, which was
 //! correct only while that pool ran as an RLS-exempt role, refused a member
 //! derived from a role binding (migration 165, no row) and admitted a lapsed
@@ -81,7 +82,7 @@ use epigraph_db::ClaimRepository;
 #[cfg(feature = "db")]
 use epigraph_db::EvidenceRepository;
 #[cfg(feature = "db")]
-use epigraph_db::{ClaimEncryptionRepository, GroupKeyEpochRepository, GroupMembershipRepository};
+use epigraph_db::{ClaimEncryptionRepository, GroupMembershipRepository};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -127,22 +128,30 @@ pub struct CreateClaimRequest {
     pub properties: Option<serde_json::Value>,
     /// Optional evidence ID — if provided, creates a DERIVED_FROM edge (claim→evidence)
     pub evidence_id: Option<Uuid>,
-    /// Privacy tier: "public" (default) or "fully_private".
+    /// Privacy tier: only "public" (the default) is accepted.
     ///
-    /// The former `encrypted_content` tier is rejected: it stored the plaintext
-    /// in `claims.content` alongside the ciphertext, feeding `content_tsv` and
-    /// the BLAKE3 `content_hash`. Migration 060 enforces this with
-    /// `claim_encryption_privacy_tier_check`.
+    /// `"fully_private"` is RETIRED as a create tier (backlog 900c2cb0) and
+    /// refused with 400 ([`FULLY_PRIVATE_CREATE_RETIRED`]): it stored a
+    /// constant placeholder and a client-sealed `claim_encryption` row at
+    /// create time, a second shape beside the privatization seal flow's. To
+    /// keep a claim from other tenants, create it with `visibility`
+    /// `"private"` or `"team"`; to seal it, run the seal flow on it. The
+    /// field stays on the wire so that a client still sending the tier is
+    /// refused, not silently given a plaintext claim. The former
+    /// `encrypted_content` tier is refused too.
     #[serde(default)]
     pub privacy_tier: Option<String>,
-    /// Group ID — required when privacy_tier is not "public"
+    /// On the plain tier, the team the claim is written into (see
+    /// [`Self::visibility`]).
     #[serde(default)]
     pub group_id: Option<Uuid>,
-    /// Base64-encoded ciphertext (client-encrypted content)
+    /// Was the client-encrypted content of the retired `fully_private` tier.
+    /// Ignored: a request that still sends `privacy_tier = "fully_private"`
+    /// is refused before it is read.
     #[serde(default)]
     pub encrypted_content: Option<String>,
-    /// Encryption epoch — must match the group's current epoch (`active`, or
-    /// `rotating` while a removal's re-key obligation is outstanding)
+    /// Was the encryption epoch of the retired `fully_private` tier. Ignored,
+    /// as [`Self::encrypted_content`] is.
     #[serde(default)]
     pub encryption_epoch: Option<i32>,
     /// Optional labels to assign on creation (e.g., ["ndi-roadmap", "fet-sensing"])
@@ -171,8 +180,7 @@ pub struct CreateClaimRequest {
     /// `group_id` names the team, and naming one implies `"team"`. Omitted: the
     /// caller's default team, else its only team, else private, never public.
     /// One exception: a `derived_from` claim with no visibility named is public,
-    /// as its parent must be. Refused on the `fully_private` tier, whose
-    /// `group_id` is the sealing group.
+    /// as its parent must be.
     #[serde(default)]
     pub visibility: Option<String>,
 }
@@ -610,73 +618,32 @@ pub struct PaginatedResponse<T> {
     pub offset: i64,
 }
 
-/// Maximum encrypted content size after base64 decode (64 KB)
-const MAX_ENCRYPTED_CONTENT_SIZE: usize = 65_536;
+/// The 400 reason for `privacy_tier = "fully_private"` on `POST /api/v1/claims`
+/// and each item of `POST /api/v1/claims/batch` (backlog 900c2cb0).
+pub const FULLY_PRIVATE_CREATE_RETIRED: &str = "the fully_private create tier is retired: \
+     create the claim (visibility \"private\" or \"team\" keeps it from other tenants), \
+     then seal it through the privatization seal flow (POST \
+     /api/v1/admin/privatization/plans with mode \"seal\", apply the plan, then its \
+     seal-manifest and seal-commit, or the epigraph-privatize seal command). Until the \
+     seal commits, the server stores the plaintext (content and its search index) and \
+     sends it to the embedding provider, as for any claim it creates";
 
-/// Validate privacy tier fields on a CreateClaimRequest.
-/// Returns the parsed privacy tier string ("public" if omitted).
+/// Validate the privacy tier of a CreateClaimRequest: only `"public"` (or
+/// omitted) is accepted. `"fully_private"` is refused with
+/// [`FULLY_PRIVATE_CREATE_RETIRED`]; any other value is an unknown tier.
 #[cfg(feature = "db")]
-fn validate_privacy_fields(req: &CreateClaimRequest) -> Result<&str, ApiError> {
-    let tier = req.privacy_tier.as_deref().unwrap_or("public");
-
-    match tier {
-        // Narrowed to match migration 060's
-        // `claim_encryption_privacy_tier_check CHECK (privacy_tier = 'fully_private')`.
-        // Accepting `encrypted_content` here would bind straight through to
-        // `ClaimEncryptionRepository::insert_conn` and surface as a 23514 → 500.
-        "public" | "fully_private" => {}
-        other => {
-            return Err(ApiError::ValidationError {
-                field: "privacy_tier".to_string(),
-                reason: format!(
-                    "Unknown privacy tier '{}'. Must be: public, fully_private",
-                    other
-                ),
-            });
-        }
+fn validate_privacy_fields(req: &CreateClaimRequest) -> Result<(), ApiError> {
+    match req.privacy_tier.as_deref().unwrap_or("public") {
+        "public" => Ok(()),
+        "fully_private" => Err(ApiError::ValidationError {
+            field: "privacy_tier".to_string(),
+            reason: FULLY_PRIVATE_CREATE_RETIRED.to_string(),
+        }),
+        other => Err(ApiError::ValidationError {
+            field: "privacy_tier".to_string(),
+            reason: format!("Unknown privacy tier '{other}'. Must be: public"),
+        }),
     }
-
-    if tier != "public" {
-        if req.group_id.is_none() {
-            return Err(ApiError::ValidationError {
-                field: "group_id".to_string(),
-                reason: "group_id required for encrypted/private claims".to_string(),
-            });
-        }
-        let enc = req
-            .encrypted_content
-            .as_deref()
-            .ok_or(ApiError::ValidationError {
-                field: "encrypted_content".to_string(),
-                reason: "encrypted_content required for encrypted/private claims".to_string(),
-            })?;
-        if enc.len() > MAX_ENCRYPTED_CONTENT_SIZE * 4 / 3 + 4 {
-            return Err(ApiError::ValidationError {
-                field: "encrypted_content".to_string(),
-                reason: format!(
-                    "encrypted_content exceeds {} bytes after decode",
-                    MAX_ENCRYPTED_CONTENT_SIZE
-                ),
-            });
-        }
-        match req.encryption_epoch {
-            None => {
-                return Err(ApiError::ValidationError {
-                    field: "encryption_epoch".to_string(),
-                    reason: "encryption_epoch required for encrypted/private claims".to_string(),
-                });
-            }
-            Some(e) if e < 0 => {
-                return Err(ApiError::ValidationError {
-                    field: "encryption_epoch".to_string(),
-                    reason: "encryption_epoch must be >= 0".to_string(),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    Ok(tier)
 }
 
 /// Create a new claim
@@ -689,12 +656,10 @@ fn validate_privacy_fields(req: &CreateClaimRequest) -> Result<&str, ApiError> {
 /// - Valid trace_id (existing reasoning trace)
 /// - Optional initial_truth in [0.0, 1.0] (defaults to 0.5)
 ///
-/// For encrypted claims (privacy_tier == "fully_private"):
-/// - group_id, encrypted_content, and encryption_epoch are required
-/// - Agent must be a live writer or admin of the specified group (a reader is
-///   refused 403)
-/// - encryption_epoch must match the group's current epoch
-/// - Claim + encryption metadata are written atomically in a transaction
+/// `privacy_tier = "fully_private"` is refused with 400
+/// ([`FULLY_PRIVATE_CREATE_RETIRED`]; backlog 900c2cb0) and nothing is
+/// written: a sealed claim is made by the privatization seal flow, after the
+/// claim exists.
 ///
 /// # Transport contract: this route is the RAW write (backlog 9cd904df)
 ///
@@ -737,20 +702,6 @@ pub async fn create_claim(
     .map(Json)
 }
 
-/// BLAKE3 of the `submitted` claim content, for the provenance row.
-/// `stored_digest` is BLAKE3 of the `stored` content, already computed by
-/// [`create_claim_core`]; when the two contents are the same (every tier but
-/// fully_private, which stores a "[private]" placeholder) it is returned as
-/// is rather than hashing the same bytes a second time (backlog 90e994f0).
-#[cfg(feature = "db")]
-fn provenance_content_digest(submitted: &str, stored: &str, stored_digest: [u8; 32]) -> [u8; 32] {
-    if submitted == stored {
-        stored_digest
-    } else {
-        epigraph_crypto::ContentHasher::hash(submitted.as_bytes())
-    }
-}
-
 /// The body of `POST /api/v1/claims`, shared with `POST /api/v1/claims/batch`
 /// (one call per item) so the two cannot drift. Opens and commits its own
 /// transaction.
@@ -784,36 +735,23 @@ pub(crate) async fn create_claim_core(
     };
     crate::middleware::scopes::check_scopes(ctx, &["claims:write"])?;
 
-    // Validate privacy fields first (needed to know if content check applies)
-    let privacy_tier = validate_privacy_fields(&request)?;
+    // The privacy tier first: a retired `fully_private` request is refused
+    // before anything else is read or written (backlog 900c2cb0).
+    validate_privacy_fields(&request)?;
 
     // S1 noun-claims-and-verb-edges validations:
     // (see docs/architecture/noun-claims-and-verb-edges.md)
-    if request.if_not_exists {
-        if privacy_tier != "public" {
-            return Err(ApiError::ValidationError {
-                field: "if_not_exists".to_string(),
-                reason: "if_not_exists=true is only supported for privacy_tier=public; encrypted/private claims do not have a coherent cross-group dedup design (deferred to a future spec)".to_string(),
-            });
-        }
-        if request.content_hash.is_some() {
-            return Err(ApiError::ValidationError {
-                field: "if_not_exists".to_string(),
-                reason: "if_not_exists=true is incompatible with the content_hash override; new ingestion paths should compute hashes server-side".to_string(),
-            });
-        }
+    if request.if_not_exists && request.content_hash.is_some() {
+        return Err(ApiError::ValidationError {
+            field: "if_not_exists".to_string(),
+            reason: "if_not_exists=true is incompatible with the content_hash override; new ingestion paths should compute hashes server-side".to_string(),
+        });
     }
 
     // Derivation evidence copies the parent's text into an evidence row that
     // inherits THIS claim's tenancy; only a public claim has a coherent
-    // answer for that, and the encrypted tiers have their own evidence path.
+    // answer for that (the visibility check below).
     if let Some(ref d) = request.derived_from {
-        if privacy_tier != "public" {
-            return Err(ApiError::ValidationError {
-                field: "derived_from".to_string(),
-                reason: "derived_from is only supported for privacy_tier=public".to_string(),
-            });
-        }
         // `method` lands verbatim in a public evidence row every viewer reads
         // through lineage/provenance, so it is a short machine name
         // (`decompose_claims`), never free text.
@@ -828,8 +766,8 @@ pub(crate) async fn create_claim_core(
         }
     }
 
-    // Validate content is not empty (skip for fully_private — content will be overridden to "[private]")
-    if privacy_tier != "fully_private" && request.content.trim().is_empty() {
+    // Validate content is not empty.
+    if request.content.trim().is_empty() {
         return Err(ApiError::ValidationError {
             field: "content".to_string(),
             reason: "Content cannot be empty".to_string(),
@@ -848,90 +786,6 @@ pub(crate) async fn create_claim_core(
             },
         }
     })?;
-
-    // If encrypted, validate group membership and epoch
-    if privacy_tier != "public" {
-        let group_id = request.group_id.unwrap(); // safe: validated above
-
-        // SECURITY: Use ONLY authenticated identity for membership check, never request body
-        // Prefer agent_id, fall back to client_id (sub) for human clients
-        let caller_agent_id = ctx.agent_id.unwrap_or(ctx.client_id);
-
-        // Verify the caller is a LIVE member of the group that may WRITE into
-        // it (backlog f712db53), on a connection stamped from its own viewer:
-        // since migration 236 the live-membership definer answers only for the
-        // stamped principal, and on an RLS-subject raw pool the old raw read
-        // saw no row at all. The role is the caller's strongest live one: a
-        // member derived from a role binding counts, a lapsed row does not. A
-        // `reader` (explicit or derived) is refused here with a 403: it is not
-        // in the viewer's writable set, so the stamped insert below would only
-        // be refused by row security, which surfaced as a 500.
-        let live_role = {
-            let mut read = state.read_as(viewer).await.map_err(|e| {
-                tracing::error!(
-                    target: "tenancy.scoped_read",
-                    error = %e,
-                    handler = "create_claim_core",
-                    "could not acquire a viewer-stamped connection"
-                );
-                ApiError::InternalError {
-                    message: "Failed to acquire a scoped connection".to_string(),
-                }
-            })?;
-            GroupMembershipRepository::get_member_role_conn(&mut read, group_id, caller_agent_id)
-                .await
-                .map_err(|e| ApiError::DatabaseError {
-                    message: format!("Failed to check group membership: {e}"),
-                })?
-        };
-        match live_role.as_deref() {
-            None => {
-                return Err(ApiError::Forbidden {
-                    reason: "Agent is not a member of the specified group".to_string(),
-                });
-            }
-            Some("admin" | "writer") => {}
-            Some(role) => {
-                return Err(ApiError::Forbidden {
-                    reason: format!(
-                        "Agent's role in the specified group is {role}; sealing a claim into \
-                         it needs writer or admin"
-                    ),
-                });
-            }
-        }
-
-        // Verify the claim is sealed under the group's CURRENT epoch, which is
-        // `active` or — while a removal's re-key obligation is outstanding —
-        // `rotating`. The strings below say "current" rather than "active"
-        // because the row this accepts may be either, and an error that names
-        // the wrong status sends the caller looking for a state the database
-        // does not report.
-        let current_epoch = GroupKeyEpochRepository::get_current_epoch(&state.db_pool, group_id)
-            .await
-            .map_err(|e| ApiError::DatabaseError {
-                message: format!("Failed to query current epoch: {e}"),
-            })?;
-        let current_epoch_num = match current_epoch {
-            Some(e) => e.epoch,
-            None => {
-                return Err(ApiError::ValidationError {
-                    field: "encryption_epoch".to_string(),
-                    reason: "No current epoch found for this group".to_string(),
-                });
-            }
-        };
-        if request.encryption_epoch.unwrap() != current_epoch_num {
-            return Err(ApiError::ValidationError {
-                field: "encryption_epoch".to_string(),
-                reason: format!(
-                    "Epoch {} is not the group's current epoch (current: {})",
-                    request.encryption_epoch.unwrap(),
-                    current_epoch_num,
-                ),
-            });
-        }
-    }
 
     // Validate and create truth value
     let initial_truth = request.initial_truth.unwrap_or(DEFAULT_INITIAL_TRUTH);
@@ -980,12 +834,7 @@ pub(crate) async fn create_claim_core(
     })?
     .public_key;
 
-    // For fully_private tier, override content to "[private]" (spec §5)
-    let content_for_db = if privacy_tier == "fully_private" {
-        "[private]".to_string()
-    } else {
-        request.content.clone()
-    };
+    let content_for_db = request.content.clone();
 
     // KNOWN AND DELIBERATELY UNCHANGED HERE: `claims.agent_id` comes from the
     // request BODY while `claims.public_key` comes from the TOKEN, so a caller
@@ -1031,18 +880,7 @@ pub(crate) async fn create_claim_core(
     // author signed this content". With no key the row stays unsigned, as
     // before (no fail-closed boot), and `system_stats` counts it in
     // `claims_unsigned`.
-    //
-    // A `fully_private` row is NOT attested. It stores the constant
-    // `[private]` placeholder, so a signature over it would cover nothing of
-    // the sealed content, and (Ed25519 being deterministic) every sealed
-    // claim would carry the same bytes while `verify_claim` and
-    // `claims_signed` reported it as attested. It stays unsigned and is
-    // counted as such.
-    let attest = if privacy_tier == "fully_private" {
-        None
-    } else {
-        state.edge_signing_key()
-    };
+    let attest = state.edge_signing_key();
     let row_key = attest.map_or(public_key, |k| k.signer.public_key());
     let mut claim = if let Some(trace_uuid) = request.trace_id {
         Claim::new_with_trace(
@@ -1060,10 +898,10 @@ pub(crate) async fn create_claim_core(
             truth_value,
         )
     };
-    // BLAKE3 of the STORED content (`content_for_db`, so the "[private]"
-    // placeholder for the fully_private tier), computed ONCE and reused by the
-    // attestation below, the (content_hash, agent_id) duplicate check and the
-    // `content_hash` override check (backlog 90e994f0). It is NOT written to
+    // BLAKE3 of the STORED content (`content_for_db`), computed ONCE and
+    // reused by the attestation below, the provenance row, the
+    // (content_hash, agent_id) duplicate check and the `content_hash`
+    // override check (backlog 90e994f0). It is NOT written to
     // `claim.content_hash` here: `Claim::new` leaves that [0u8; 32] and only
     // the attest path fills it, so the override must be compared against this
     // digest, never against `claim.content_hash` (which would accept 64 zeros).
@@ -1076,13 +914,8 @@ pub(crate) async fn create_claim_core(
         );
         k.signer_id
     });
-    // The provenance row hashes the SUBMITTED content. It equals the stored
-    // content on every tier but fully_private, so `content_digest` is reused
-    // there instead of hashing the same bytes again.
-    let provenance_digest =
-        provenance_content_digest(&request.content, &claim.content, content_digest);
 
-    // Use a transaction for claim + encryption metadata atomicity, STAMPED
+    // Use a transaction for the claim and its labels and properties, STAMPED
     // with the authenticated viewer: migration 122's claims trigger binds the
     // session principal whenever it differs from the body's `agent_id`, so the
     // caller must be bound and may name only an author of its own human. On
@@ -1090,11 +923,11 @@ pub(crate) async fn create_claim_core(
     // refuses the write outright rather than checking the body's author).
     // ── Visibility (docs/tenancy/claim-visibility-controls.md) ──
     //
-    // Plain tier only. Resolved for the AUTHENTICATED principal
+    // Resolved for the AUTHENTICATED principal
     // (`author_agent_id`, never the body's `agent_id`, for the reason the
     // PR-16 block below gives), BEFORE the transaction: a team the caller writes
     // only through its human (D-V3) must be stamped into it.
-    let resolved = if privacy_tier == "public" {
+    let resolved = {
         let choice =
             match (request.visibility.as_deref(), &request.derived_from) {
                 // A derivation of a PUBLIC parent stays public unless the caller
@@ -1120,17 +953,7 @@ pub(crate) async fn create_claim_core(
             .map_err(|e| ApiError::DatabaseError {
                 message: format!("Failed to acquire a connection: {e}"),
             })?;
-        Some(ClaimRepository::resolve_write_decl(&mut conn, author_agent_id, choice).await?)
-    } else {
-        if request.visibility.is_some() {
-            return Err(ApiError::ValidationError {
-                field: "visibility".to_string(),
-                reason: "visibility applies to the plain tier; a fully_private claim is sealed \
-                         into its group_id"
-                    .to_string(),
-            });
-        }
-        None
+        ClaimRepository::resolve_write_decl(&mut conn, author_agent_id, choice).await?
     };
     // A home group the resolution just PROVISIONED (`default_decl_for_author`
     // mints a personal group on a miss) is not in the viewer resolved at the
@@ -1139,48 +962,33 @@ pub(crate) async fn create_claim_core(
     // the same batch would land as a second row. Re-resolve the caller once in
     // that case. Production tokens are provisioned at mint (PR-02), so this is
     // the rare first-write path.
-    let refreshed = match &resolved {
-        Some(r)
-            if r.decl.visibility_bind() == Some("group")
-                && r.operator_grant.is_none()
-                && viewer.principal() == Some(author_agent_id)
-                && viewer.group_bind().is_some_and(|g| {
-                    r.decl.owner_group_bind().is_some_and(|o| !g.contains(&o))
-                }) =>
-        {
-            Some(epigraph_db::visibility::Viewer::resolve(&state.db_pool, author_agent_id).await?)
-        }
-        _ => None,
+    let refreshed = if resolved.decl.visibility_bind() == Some("group")
+        && resolved.operator_grant.is_none()
+        && viewer.principal() == Some(author_agent_id)
+        && viewer.group_bind().is_some_and(|g| {
+            resolved
+                .decl
+                .owner_group_bind()
+                .is_some_and(|o| !g.contains(&o))
+        }) {
+        Some(epigraph_db::visibility::Viewer::resolve(&state.db_pool, author_agent_id).await?)
+    } else {
+        None
     };
     let viewer = refreshed.as_ref().unwrap_or(viewer);
     let granted = resolved
+        .operator_grant
         .as_ref()
-        .and_then(|r| r.operator_grant.as_ref())
         .and_then(|g| viewer.with_team_write_grant(g));
     let viewer = granted.as_ref().unwrap_or(viewer);
     let mut tx = state.begin_claim_write(viewer, "create_claim").await?;
 
     // ── Tenancy declaration (PR-16) ──
     //
-    // THIS SURFACE ALREADY HAS A PRIVACY CHOICE, and the declaration must
-    // follow it. `privacy_tier = "fully_private"` requires `group_id`, and the
-    // block above has already verified — against the AUTHENTICATED identity,
-    // never the request body — that the caller is a live member of that group
-    // and that the group has an active key epoch.
-    //
-    // Declaring `('public', <author's personal group>)` on that path would be a
-    // disclosure, not a cosmetic mismatch: the row would carry
-    // `visibility = 'public'` while a `claim_encryption` row is written for it
-    // a few lines below, so every authenticated agent could read the sealed
-    // claim's labels, properties and existence. And it would be UNFIXABLE
-    // in place — migration 074's `claims_block_widening` refuses to make a
-    // sealed claim public on UPDATE, but it is a BEFORE UPDATE trigger and
-    // cannot see an INSERT that starts out public. The row would have to be
-    // unsealed to be corrected.
-    //
-    // For the public tier the declaration is the AUTHENTICATED PRINCIPAL's own
-    // personal group, publicly visible: what the row carried before migration
-    // 074 dropped the defaults, minus the world ownership §8.2 A4 forbids.
+    // The declaration is the one `resolve_write_decl` resolved above for the
+    // AUTHENTICATED PRINCIPAL (by default its team or personal group): what the
+    // row carried before migration 074 dropped the defaults, minus the world
+    // ownership §8.2 A4 forbids.
     //
     // NOT `claim.agent_id`, and that is a correction made in review. The block
     // above spells out at length that `claims.agent_id` comes from the request
@@ -1200,8 +1008,8 @@ pub(crate) async fn create_claim_core(
     //
     // `author_agent_id` above is `ctx.agent_id`, already required, already
     // resolved against `agents`, and already the only identity this handler
-    // trusts for the encrypted-tier membership check a few lines up. It also
-    // cannot mint: PR-02's token mint has provisioned its personal group.
+    // trusts for the visibility resolution above. It also cannot mint:
+    // PR-02's token mint has provisioned its personal group.
     //
     // Authorship and ownership can now disagree on a delegated write. That is
     // the correct direction of the two: `agent_id` records WHO SAID IT,
@@ -1212,20 +1020,9 @@ pub(crate) async fn create_claim_core(
     //
     // Resolved inside the same transaction as the insert, so a rollback takes
     // any minted personal group with it.
-    let decl = if let Some(r) = &resolved {
-        // The plain tier: the caller's visibility, resolved above through
-        // `resolve_write_decl` (which runs `default_decl_for_author` first).
-        r.decl
-    } else {
-        // `validate_privacy_fields` above rejects a non-public tier with no
-        // `group_id`, and the membership check has already run against it.
-        epigraph_core::TenancyDecl::group(request.group_id.ok_or_else(|| {
-            ApiError::ValidationError {
-                field: "group_id".to_string(),
-                reason: "group_id required for encrypted/private claims".to_string(),
-            }
-        })?)
-    };
+    // The caller's visibility, resolved above through `resolve_write_decl`
+    // (which runs `default_decl_for_author` first).
+    let decl = resolved.decl;
 
     // Persist claim — branch on if_not_exists per noun-claims-and-verb-edges S1.
     let (created_claim, was_created) = if request.if_not_exists {
@@ -1254,32 +1051,18 @@ pub(crate) async fn create_claim_core(
         // two branches serialize against each other too) is held on `tx` until
         // this handler commits, so a racer's find runs after this row is
         // visible and answers 409 (backlog 00f1a517).
-        //
-        // NOT for the `fully_private` tier (backlog 55c12085). Its stored
-        // content is the constant "[private]" (set above), so every such claim
-        // by one author has the SAME `(content_hash, agent_id)`: the check
-        // answered 409 to an author's second private claim, and
-        // `if_not_exists=true` is refused for this tier, so there was no way to
-        // write one. The digest of a placeholder says nothing about whether the
-        // ciphertexts are duplicates, and the server cannot compare those.
-        if privacy_tier != "fully_private" {
-            ClaimRepository::lock_content_hash_agent(
-                &mut tx,
-                content_digest.as_slice(),
-                agent_uuid,
-            )
+        ClaimRepository::lock_content_hash_agent(&mut tx, content_digest.as_slice(), agent_uuid)
             .await?;
-            if ClaimRepository::find_by_content_hash_and_agent(
-                &mut tx,
-                viewer,
-                content_digest.as_slice(),
-                agent_uuid,
-            )
-            .await?
-            .is_some()
-            {
-                return Err(dup_conflict());
-            }
+        if ClaimRepository::find_by_content_hash_and_agent(
+            &mut tx,
+            viewer,
+            content_digest.as_slice(),
+            agent_uuid,
+        )
+        .await?
+        .is_some()
+        {
+            return Err(dup_conflict());
         }
         match ClaimRepository::create_strict_signed(&mut tx, &claim, decl, attest_signer_id).await {
             Ok(c) => (c, true),
@@ -1383,50 +1166,6 @@ pub(crate) async fn create_claim_core(
         }
     }
 
-    let mut encryption_response = (None, None, None, None);
-
-    if privacy_tier != "public" {
-        let group_id = request.group_id.unwrap();
-        let epoch = request.encryption_epoch.unwrap();
-        let encrypted_bytes = base64::engine::general_purpose::STANDARD
-            .decode(request.encrypted_content.as_deref().unwrap())
-            .map_err(|e| ApiError::ValidationError {
-                field: "encrypted_content".to_string(),
-                reason: format!("Invalid base64: {e}"),
-            })?;
-
-        if encrypted_bytes.len() > MAX_ENCRYPTED_CONTENT_SIZE {
-            return Err(ApiError::ValidationError {
-                field: "encrypted_content".to_string(),
-                reason: format!(
-                    "Decrypted content exceeds {} bytes",
-                    MAX_ENCRYPTED_CONTENT_SIZE
-                ),
-            });
-        }
-
-        ClaimEncryptionRepository::insert_conn(
-            &mut tx,
-            claim_uuid,
-            group_id,
-            epoch,
-            privacy_tier,
-            &encrypted_bytes,
-            None,
-        )
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to insert claim encryption: {e}"),
-        })?;
-
-        encryption_response = (
-            Some(privacy_tier.to_string()),
-            request.encrypted_content.clone(),
-            Some(epoch),
-            Some(group_id),
-        );
-    }
-
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit transaction: {e}"),
     })?;
@@ -1435,10 +1174,7 @@ pub(crate) async fn create_claim_core(
     // (`routes/submit.rs::submit_packet`, step 8). Failures are warned but
     // never fail the claim create — embedding is recoverable via backfill;
     // the claim is not.
-    // Skip embedding when privacy_tier != "public" — encrypted/fully_private
-    // claims have placeholder or ciphertext content that wouldn't yield a
-    // useful semantic vector.
-    if privacy_tier == "public" && was_created {
+    if was_created {
         if let Some(embedder) = state.storing_embedding_service() {
             match embedder.generate(&request.content).await {
                 Ok(embedding) => {
@@ -1541,10 +1277,8 @@ pub(crate) async fn create_claim_core(
         // visibility need not be the one this request asked for (a public
         // resubmit can match the author's private claim), so that arm always
         // writes as the caller: the author can see and reference its own row.
-        let group_visible = resubmitted_by_author
-            || resolved
-                .as_ref()
-                .is_some_and(|r| r.decl.visibility_bind() == Some("group"));
+        let group_visible =
+            resubmitted_by_author || resolved.decl.visibility_bind() == Some("group");
         for (source, source_type, target, target_type, relationship) in structural {
             if group_visible {
                 let written = async {
@@ -1595,13 +1329,10 @@ pub(crate) async fn create_claim_core(
     }
 
     let mut response: ClaimResponse = created_claim.into();
-    response.privacy_tier = encryption_response.0;
-    response.encrypted_content = encryption_response.1;
-    response.encryption_epoch = encryption_response.2;
-    response.group_id = encryption_response.3;
     response.labels = request.labels;
     response.was_created = was_created;
-    if let Some(r) = &resolved {
+    {
+        let r = &resolved;
         // Read the stored tenancy back AS THE CALLER, on a transaction stamped
         // like the write's (`begin_claim_write`). On the raw application pool
         // a group-visible row is invisible, so the report would echo what was
@@ -1640,7 +1371,8 @@ pub(crate) async fn create_claim_core(
     // `if_not_exists` dedup hit nothing was.
     if was_created {
         // Content hash for provenance: BLAKE3 of the submitted content,
-        // computed above (`provenance_digest`).
+        // computed above (`content_digest`: the stored content is the
+        // submitted content).
         // `provenance_log.provenance_sig` is the AGENT's signature over its
         // request body. An HTTP caller authenticates with a bearer token and
         // signs no body, so it is empty. The row-level attestation is a
@@ -1654,7 +1386,7 @@ pub(crate) async fn create_claim_core(
             "claim",
             claim_uuid,
             "create",
-            &provenance_digest,
+            &content_digest,
             provenance_sig,
             None,
         )
@@ -3428,31 +3160,13 @@ mod tests {
             1,
             "create_claim_core must compute BLAKE3(content_for_db) once and reuse it"
         );
-        // The provenance row's hash goes through `provenance_content_digest`,
-        // which reuses that digest; a direct BLAKE3 call here hashes again.
+        // The provenance row reuses that digest; a direct BLAKE3 call here
+        // hashes again.
         let direct = concat!("blake3", "::hash(");
         assert_eq!(
             body.matches(direct).count(),
             0,
             "create_claim_core must not hash the content again for provenance"
-        );
-    }
-
-    /// The provenance digest reuses the stored-content digest when the
-    /// submitted content was stored as is (a sentinel digest proves it is not
-    /// recomputed), and hashes the submitted content when the stored content
-    /// differs (fully_private's "[private]" placeholder), as before.
-    #[cfg(feature = "db")]
-    #[test]
-    fn provenance_digest_reuses_the_stored_digest() {
-        let sentinel = [7u8; 32];
-        assert_eq!(
-            provenance_content_digest("a claim", "a claim", sentinel),
-            sentinel
-        );
-        assert_eq!(
-            provenance_content_digest("a claim", "[private]", sentinel),
-            *blake3::hash(b"a claim").as_bytes()
         );
     }
 
