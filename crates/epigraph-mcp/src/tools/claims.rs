@@ -2,6 +2,7 @@
 
 use rmcp::model::*;
 
+use crate::caller_authority::CallerAuthority;
 use crate::errors::{db_caller_error, internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::tools::ds_auto;
@@ -1946,8 +1947,10 @@ pub async fn update_with_evidence(
     // question, drain U004 part 1). On stdio free labels stay ungated, the
     // batch H-b bar; the retirement label is gated on every transport below.
     // `claim` was read on THIS stamped tx; a refusal drops `tx` and rolls back.
-    if auth.is_some() && !params.labels.is_empty() {
-        require_owner_or_admin(server, &mut tx, auth, author, claim.agent_id.as_uuid()).await?;
+    if !params.labels.is_empty() {
+        CallerAuthority::of(auth)
+            .must_own(server, &mut tx, author, claim.agent_id.as_uuid())
+            .await?;
     }
 
     // ── THE RETIREMENT LABEL TAKES #374's GATE HERE TOO (drain U004, I253) ──
@@ -2414,7 +2417,7 @@ pub(crate) async fn require_owner_or_admin(
     target_agent_id: uuid::Uuid,
 ) -> Result<OwnershipGrant, McpError> {
     let caller_agent = caller.agent_id();
-    if let Some(auth) = auth {
+    if let CallerAuthority::Http(auth) = CallerAuthority::of(auth) {
         if auth.has_scope("claims:admin") {
             return Ok(OwnershipGrant::Admin);
         }
@@ -3412,15 +3415,15 @@ pub(crate) async fn relabel_claim(
     // gated on every transport below. The read is on the SAME stamped
     // transaction; a refusal drops `tx`, which rolls back, so nothing is
     // written.
-    let grant = if auth.is_some() {
+    let authority = CallerAuthority::of(auth);
+    let grant = if authority.is_http() {
         let target = ClaimRepository::get_by_id(&mut *tx, viewer, ClaimId::from_uuid(id))
             .await
             .map_err(internal_error)?
             .ok_or_else(|| invalid_params(format!("claim {id} not found")))?;
-        Some(
-            require_owner_or_admin(server, &mut *tx, auth, caller, target.agent_id.as_uuid())
-                .await?,
-        )
+        authority
+            .must_own(server, &mut *tx, caller, target.agent_id.as_uuid())
+            .await?
     } else {
         None
     };
@@ -3525,14 +3528,9 @@ pub async fn patch_claim(
     // there stays ungated (batch H-b left stdio unchanged except for the
     // retirement label, which `gate_retirement_label` below now gates on every
     // transport, #374).
-    let grant = if auth.is_some() {
-        Some(
-            require_owner_or_admin(server, &mut tx, auth, caller, target.agent_id.as_uuid())
-                .await?,
-        )
-    } else {
-        None
-    };
+    let grant = CallerAuthority::of(auth)
+        .must_own(server, &mut tx, caller, target.agent_id.as_uuid())
+        .await?;
 
     // Same gate as `update_labels`: `patch_claim` also accepts
     // `add_labels`/`remove_labels`, so leaving it ungated would just move the

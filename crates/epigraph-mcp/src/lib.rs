@@ -1,6 +1,7 @@
 #![allow(clippy::doc_markdown)]
 
 pub mod auth;
+pub mod caller_authority;
 /// The detached-task tracker, moved to the service crate with `Ctx` (backlog
 /// 30133ca8); re-exported so `epigraph_mcp::background` keeps its paths.
 pub use epigraph_service::background;
