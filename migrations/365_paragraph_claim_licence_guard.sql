@@ -25,13 +25,17 @@
 -- ===================================================================
 --
 -- A claim is "a paragraph claim of a paper that does not permit retention"
--- when it is level 2 (`properties->>'level' = '2'`) and an IN-FORCE
+-- when it is level 2 (`properties->>'level' = '2'`) and a
 -- `paper -ingested_claim-> claim` record with `created_claim = true` (the
 -- ingest that CREATED the claim, `ClaimIngestRepository`) comes from a paper
 -- for which this session reads no row whose licence
 -- `epigraph_passage_retention_permitted` (349) admits. NULL is not a licence
 -- that permits (349's rule), so an unlicensed paper's paragraphs stay
--- non-public.
+-- non-public. The creating record counts IN FORCE OR NOT: `delete_edge`, the
+-- REST edge delete and `patch_edge` with `valid_to` all RETRACT (set
+-- `valid_to`, the row survives), and a writer who could retract the record
+-- would otherwise unblock the publicize with two ordinary tool calls. Where
+-- the claim came from does not change when its record is taken out of force.
 --
 --   1. `public.epigraph_paragraph_claim_licence_guard()`, a SECURITY INVOKER
 --      trigger function on `claims`, attached as two BEFORE ROW triggers:
@@ -88,10 +92,16 @@
 --     before publishing it. The guard is provenance- and shape-based, like
 --     349's: it stops the ingest and publicize flows (and bugs in them)
 --     republishing a paragraph, not a determined writer.
---   * An UPDATE of an existing record edge (setting `created_claim`, or
---     reviving a retracted record onto a public claim). The application layer
---     refuses those keys on every edge write (`RESERVED_EDGE_PROPERTIES`) and
---     a public record is administrative; the trigger judges INSERTs only.
+--   * An UPDATE of an existing record edge's `created_claim`. The application
+--     layer refuses that key on every edge write (`RESERVED_EDGE_PROPERTIES`;
+--     the regression test pins it for `patch_edge`); the edges trigger judges
+--     INSERTs only. Retracting the record does NOT unblock the claim (section
+--     1: a retracted creating record still counts).
+--   * A DELETE of the record row. No application tool deletes one
+--     (`delete_edge`, the REST delete and `patch_edge` retract); the
+--     operator's own backfill undo (`epigraph-cli backfill_markers`) deletes
+--     the records it wrote, and a direct SQL session of the edge's owner
+--     group could (115/120's `edges_delete_owner`).
 --   * The maintenance DSN and superuser, which can disable a trigger (as in
 --     349).
 --
@@ -116,7 +126,6 @@
 --     JOIN edges e ON e.target_id = c.id AND e.target_type = 'claim'
 --                 AND e.source_type = 'paper' AND e.relationship = 'ingested_claim'
 --                 AND (e.properties ->> 'created_claim') = 'true'
---                 AND (e.valid_to IS NULL OR e.valid_to > now())
 --    WHERE c.visibility::text = 'public' AND (c.properties ->> 'level') = '2'
 --      AND NOT EXISTS (SELECT 1 FROM papers p WHERE p.id = e.source_id
 --                         AND epigraph_passage_retention_permitted(p.licence));
@@ -138,7 +147,6 @@ BEGIN
                   AND e.source_type = 'paper'
                   AND e.relationship = 'ingested_claim'
                   AND (e.properties ->> 'created_claim') = 'true'
-                  AND (e.valid_to IS NULL OR e.valid_to > pg_catalog.now())
                   AND NOT EXISTS (
                       SELECT 1 FROM public.papers p
                        WHERE p.id = e.source_id
@@ -153,7 +161,8 @@ BEGIN
 END $$;
 
 COMMENT ON FUNCTION public.epigraph_paragraph_claim_licence_guard() IS
-    'Refuses making a level-2 claim public when an in-force created_claim ingest record '
+    'Refuses making a level-2 claim public when a created_claim ingest record (in force or '
+    'retracted) '
     'comes from a paper with no readable row whose licence epigraph_passage_retention_permitted '
     'admits (migration 365, backlog 8f7182ed). SECURITY INVOKER, fails closed.';
 

@@ -24,7 +24,11 @@
 //!   closed paper's ingest only converged on;
 //! * the claims update trigger's level condition dropped:
 //!   `a_converged_paragraph_and_the_other_levels_publicize`, at the thesis;
-//! * the edges trigger dropped: `a_public_ingest_of_a_closed_paper_is_refused`.
+//! * the edges trigger dropped: `a_public_ingest_of_a_closed_paper_is_refused`;
+//! * the claims guard reading only an IN-FORCE creating record (the in-force
+//!   condition put back):
+//!   `retracting_the_creating_record_does_not_unblock_the_publicize`, at the
+//!   publicize after `delete_edge` (review finding: the bypass in two calls).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -38,9 +42,12 @@ use epigraph_db::{PaperRepository, ScopedPool, SessionGucMode};
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::errors::McpError;
 use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools::edge_mutation::{do_delete_edge, do_patch_edge};
 use epigraph_mcp::tools::ingestion::do_ingest_document;
 use epigraph_mcp::tools::visibility::{publicize_claims, share_claims_with_team};
-use epigraph_mcp::types::{PublicizeClaimsParams, ShareClaimsWithTeamParams};
+use epigraph_mcp::types::{
+    DeleteEdgeParams, PatchEdgeParams, PublicizeClaimsParams, ShareClaimsWithTeamParams,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -474,4 +481,108 @@ async fn a_shared_paragraph_is_refused_to_the_teams_admin(pool: PgPool) {
         .expect_err("the team admin cannot publish the paragraph either");
     assert_lic05(&err, "team admin");
     assert_eq!(visibility_of(&pool, paragraph).await, "group");
+}
+
+/// The creating record of `claim`, read on the superuser pool.
+async fn creating_record_of(pool: &PgPool, claim: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT id FROM edges WHERE target_id = $1 AND relationship = 'ingested_claim' \
+            AND (properties ->> 'created_claim') = 'true'",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("the creating record")
+}
+
+/// Review finding (the bypass in two ordinary calls): the writer retracts the
+/// paragraph's creating record (`delete_edge`, or `patch_edge` with
+/// `valid_to`), then publicizes. The retraction itself is the writer's to make
+/// and succeeds, but the record still says where the paragraph came from, so
+/// the publicize is still refused LIC05 and the unauthenticated reader still
+/// cannot read it. Rewriting the record's `created_claim` is refused outright
+/// (a reserved edge property).
+#[sqlx::test(migrations = "../../migrations")]
+async fn retracting_the_creating_record_does_not_unblock_the_publicize(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (alice, _) = fixture::seed_agent_with_group(&pool, "lic-retract").await;
+    for (doi, via_patch) in [
+        ("10.9999/lic-retract-delete", false),
+        ("10.9999/lic-retract-patch", true),
+    ] {
+        ingest(&pool, &server, alice, doi, VisibilityChoice::Private)
+            .await
+            .expect("private ingest");
+        let paragraph = claim_at(&pool, doi, 2).await;
+        let record = creating_record_of(&pool, paragraph).await;
+        let viewer = Viewer::resolve(&pool, alice).await.expect("viewer");
+
+        let rewrite = do_patch_edge(
+            &server,
+            &viewer,
+            PatchEdgeParams {
+                edge_id: record.to_string(),
+                valid_to: None,
+                properties: Some(serde_json::json!({"created_claim": false})),
+            },
+            Some(&token(alice)),
+        )
+        .await
+        .expect_err("the record's created_claim is not the caller's to rewrite");
+        assert!(
+            rewrite.message.contains("created_claim"),
+            "{doi}: refused as a reserved key: {rewrite:?}"
+        );
+
+        assert_lic05(
+            &publicize(&pool, &server, alice, &[paragraph])
+                .await
+                .expect_err("PREMISE: refused while the record is in force"),
+            doi,
+        );
+
+        if via_patch {
+            do_patch_edge(
+                &server,
+                &viewer,
+                PatchEdgeParams {
+                    edge_id: record.to_string(),
+                    valid_to: Some("now".to_string()),
+                    properties: None,
+                },
+                Some(&token(alice)),
+            )
+            .await
+            .expect("the writer retires its own record");
+        } else {
+            do_delete_edge(
+                &server,
+                &viewer,
+                DeleteEdgeParams {
+                    edge_id: record.to_string(),
+                },
+                Some(&token(alice)),
+            )
+            .await
+            .expect("the writer retracts its own record");
+        }
+        let in_force: bool = sqlx::query_scalar(
+            "SELECT valid_to IS NULL OR valid_to > now() FROM edges WHERE id = $1",
+        )
+        .bind(record)
+        .fetch_one(&pool)
+        .await
+        .expect("the record");
+        assert!(!in_force, "{doi}: PREMISE: the record is out of force");
+
+        let err = publicize(&pool, &server, alice, &[paragraph])
+            .await
+            .expect_err("a retracted creating record still holds the paragraph back");
+        assert_lic05(&err, doi);
+        assert_eq!(visibility_of(&pool, paragraph).await, "group", "{doi}");
+        assert!(
+            !unauthenticated_reads(&pool, paragraph).await,
+            "{doi}: the unauthenticated reader still cannot read the paragraph"
+        );
+    }
 }

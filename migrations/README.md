@@ -5570,8 +5570,9 @@ the commit that closes it. No block is open.
 
 - **365**: `paragraph_claim_licence_guard` (backlog 8f7182ed). A level-2 paragraph claim keeps
   the paragraph verbatim (the Tier-1 model is unchanged) and stays team-scoped: the database
-  refuses every write that would make it public while the paper whose ingest CREATED it (an
-  in-force `paper -ingested_claim-> claim` record with `created_claim = true`) has no readable row
+  refuses every write that would make it public while the paper whose ingest CREATED it (a
+  `paper -ingested_claim-> claim` record with `created_claim = true`, in force or retracted, so
+  retracting the record does not unblock the claim) has no readable row
   whose licence `epigraph_passage_retention_permitted` (349) admits; an unset licence does not.
   Two SECURITY INVOKER trigger functions on `pg_catalog, pg_temp`, no table change:
   `epigraph_paragraph_claim_licence_guard()` on `claims` (BEFORE INSERT of a public level-2
@@ -5588,7 +5589,8 @@ the commit that closes it. No block is open.
   `epigraph-mcp/tests/paragraph_claim_licence_guard.rs` (publicize refused for unset, NC and
   reserved licences, all or nothing; CC-BY publicizes; a public ingest of an unlicensed paper is
   refused and writes nothing; the other levels, a non-paper level-2 claim and a converged
-  paragraph publicize; a team admin outside the home group is refused too) and
+  paragraph publicize; a team admin outside the home group is refused too; retracting the record
+  through `delete_edge` or `patch_edge` does not unblock it) and
   `epigraph-api/tests/paragraph_claim_licence_http.rs` (403 with LIC05; the guest read stays
   404). Paragraph claims made public before 365 stay public (the migration header holds the
   read-only count). **Operator note:** a `visibility: public` ingest of a paper with no
