@@ -874,17 +874,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ExperimentResultRepository::get",
         ],
     ),
-    // gated (the result must belong to the named experiment, and that
-    // experiment's hypothesis is read through the viewer and required
-    // writable, `require_experiment_hypothesis` with the result, so a hidden
-    // hypothesis is the same `result` 404 as a missing result, before
-    // anything is written; until
-    // backlog 4815dcf7 and ruling R-51 neither held) then untenanted reads
-    // (experiment_results, frames by name) and writes against it, all on ONE
-    // stamped transaction (backlog 30c84267), so the edges and the BBA, which
-    // take the hypothesis's tenancy, are checked against the caller's
-    // writable set. The hypothesis id is the gate's answer, not a second
-    // `experiments` read.
+    // gated (`require_experiment_hypothesis` with the result: the result must
+    // belong to the named experiment, and that experiment's hypothesis is read
+    // through the viewer and required writable, so a hidden hypothesis is the
+    // same `result` 404 as a missing result, before anything is written) then
+    // an untenanted read (experiment_results) and writes against it, all on ONE
+    // stamped transaction, so the edges and the BBA, which take the
+    // hypothesis's tenancy, are checked against the caller's writable set. The
+    // hypothesis id is the gate's answer, not a second `experiments` read.
     (
         "experiment_loop.rs",
         "analyze_result",
@@ -897,7 +894,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ExperimentResultRepository::update_status",
             "MassFunctionRepository::store",
             "sqlx::query_as(INSERT).fetch_one",
-            "sqlx::query_as(SELECT).fetch_one",
         ],
     ),
     // gated (R-51: `require_hypothesis` reads the body's hypothesis through

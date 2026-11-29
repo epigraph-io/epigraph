@@ -102,7 +102,7 @@ const REGISTER: &[(&str, usize)] = &[
     ("cross_source.rs", 1),
     ("crud.rs", 3),
     ("edges.rs", 6),
-    ("experiment_loop.rs", 2),
+    ("experiment_loop.rs", 1),
     ("graph.rs", 8),
     ("graph_neighborhood.rs", 1),
     ("hypothesis.rs", 10),
@@ -112,61 +112,10 @@ const REGISTER: &[(&str, usize)] = &[
     ("submit.rs", 5),
 ];
 
-/// Total of [`REGISTER`]. Never raise this.
-///
-/// Measured on 2026-11-14 at commit c802844b0 (origin/main, merge of PR #817):
-/// 121 production statements in 24 files. Lowered to 120 when #869 moved
-/// `patch_claim`'s ownership read into the repo layer, and to 115 when the
-/// policies reads and challenge-create statements moved into `PolicyRepository`.
-/// Lowered to 112 when backlog 9bef22f3 deleted the PUT claim and evidence
-/// embedding routes (`rag.rs` 2 -> 0) and `assess` stored its claim vector
-/// through the shared unsealed writer (`assess.rs` 3 -> 2).
-/// Lowered to 105 when backlog batch B08 moved `frame_conflict`'s aggregate
-/// into `MassFunctionRepository::frame_conflict_summary` (`belief.rs` 10 -> 9)
-/// and the compound neighbourhood's graph reads into `GraphViewRepository`
-/// (`graph_neighborhood.rs` 7 -> 1).
-/// Lowered to 103 on staging batch 3a (#922), where the B08 / B22 stack met
-/// the rest of that batch: `belief.rs` measures 7 on the combined tree.
-/// Lowered to 101 on staging batch 4 when the hierarchical outcome report's
-/// counter write (its `SELECT metadata .. FOR UPDATE` and
-/// `UPDATE workflows SET metadata`) moved into `WorkflowRepository`, shared
-/// with the MCP tool (`workflows.rs` 4 -> 2, backlog batch B31).
-/// Lowered to 94 on staging batch 4 by backlog batch B37 (#895): its route
-/// reads moved into the repo layer (`search.rs` 4 -> 3; `conflicts.rs`,
-/// `embeddings.rs`, `political.rs` and `workflows.rs` reached zero).
-/// Lowered to 87 by migration 246 (backlog 34864fb5): `create_paper`'s
-/// lookup, fill-only update, insert and re-fetch became
-/// `PaperRepository::get_or_create` and `registered_row` (`papers.rs` 8 -> 4).
-/// Lowered to 86 by backlog triage T52 (backlog b02347c6; 91 -> 90 on its own
-/// branch): `/bp/propagate`'s factor load moved into
-/// `FactorRepository::load_bp_scope` (`computation.rs` 9 -> 8), and to 84
-/// when its priors and alternative-set reads moved into
-/// `FactorRepository::bp_priors` / `bp_alternative_sets`, both spending the
-/// caller's viewer (finding F-SHARD4-A2, `computation.rs` 8 -> 6).
-/// Lowered to 82 by backlog 52b96600: `/graph/compose`'s neighborhood walk
-/// and belief read moved into `GraphViewRepository::claim_neighborhood_ids`
-/// and `FactorRepository::bp_priors`, both spending the caller's viewer
-/// (`computation.rs` 6 -> 4).
-/// Lowered to 74 by backlog 04ab6607 / 67c905a3: `build_from_bridges`' two
-/// reads, its run / cluster / membership inserts and its retention sweep moved
-/// into `ClusterRunRepository` on one viewer-stamped transaction
-/// (`clusters.rs` 8 -> 0, row removed).
-/// Lowered to 73 by the human-identity visibility branch: `graph_query_utils.rs`'s
-/// one inline read (the subgraph's agent labels) moved into the repository layer,
-/// named through the disclosure rule (`graph_query_utils.rs` 1 -> 0). (Staging
-/// 2026-11-25-3: the branch's 82 -> 81 and backlog 67c905a3's 82 -> 74 compose
-/// to 73 on the merged tree.)
-/// Lowered to 72 by migration 345 (backlog 9a9d6850): the hypothesis
-/// promotion's factor move became `FactorRepository::promote_hypothesis_factors`
-/// (`hypothesis.rs` 11 -> 10). (Staging 2026-11-26: the PR's 82 -> 81 and the merged
-/// tree's 73 compose to 72.)
-/// Lowered to 71 by backlog 1c822492: `learn_convention`'s label write became
-/// `ClaimRepository::update_labels_conn` on the caller's stamped transaction
-/// (`conventions.rs` 3 -> 2).
-/// Lowered to 67 by backlog ec968070: the admin `record_outcome`,
-/// `resolve_challenge` and `decay_sweep` handlers and their four inline
-/// `UPDATE claims` were deleted (`policies.rs` 4 -> 0, row removed).
-const HIGH_WATER: usize = 67;
+/// Total of [`REGISTER`]. Never raise this; lower it with the [`REGISTER`]
+/// row in the same commit. The commit that lowers it says which statements
+/// moved where (`git log -S HIGH_WATER -- <this file>`).
+const HIGH_WATER: usize = 66;
 
 /// The token that marks an inline query. `sqlx::query`, `sqlx::query_as`,
 /// `sqlx::query_scalar` and their `!` macro forms all start with it. Same
