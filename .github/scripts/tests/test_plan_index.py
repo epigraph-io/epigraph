@@ -8,7 +8,8 @@ Fails when:
   after its title, or the header's word disagrees with its row, or the
   header cites no `(checked against origin/main <sha>, <date>)`;
 - a plan that is not `live` stays in `plans/` although no other file cites
-  its path (it belongs in `archive/`);
+  its path (it belongs in `archive/`); the index itself does not count as a
+  citing file;
 - a tracked file outside `plans/archive/` cites a `docs/superpowers/plans/`
   path that does not exist (a move broke the reference).
 
@@ -32,6 +33,7 @@ ROOT = os.environ.get("PLAN_INDEX_ROOT") or os.path.join(HERE, "..", "..", "..")
 
 PLAN_DIR = "docs/superpowers/plans"
 ARCHIVE = "archive/"
+INDEX = f"{PLAN_DIR}/README.md"
 
 VOCABULARY = {"live", "implemented", "partial", "superseded", "abandoned"}
 
@@ -93,7 +95,9 @@ def problems(readme_text, plans, citers):
         for target in sorted(set(CITE_RE.findall(text))):
             if target not in plans and target != "README.md":
                 out.append(f"{path}: cites {PLAN_DIR}/{target}, which does not exist")
-            if path != f"{PLAN_DIR}/{target}":
+            # The index names every plan, so its rows cannot be what keeps a
+            # finished plan out of the archive; only its broken paths count.
+            if path not in (f"{PLAN_DIR}/{target}", INDEX):
                 cited.setdefault(target, path)
 
     for name in sorted(set(rows) & set(plans)):
@@ -240,6 +244,18 @@ class Checks(unittest.TestCase):
                          ["c.md: 'partial' and cited by no other file; move it to archive/"])
         # Citing itself does not count.
         self.assertEqual(len(problems(README, PLANS, {f"{PLAN_DIR}/c.md": f"see {PLAN_DIR}/c.md"})), 1)
+
+    def test_the_index_naming_a_plan_does_not_keep_it_out_of_the_archive(self):
+        # Its own row's Notes cite c.md, but no real file does.
+        readme = README.replace("Stays here: `src/x.rs` cites this path.",
+                                f"see {PLAN_DIR}/c.md")
+        self.assertEqual(problems(readme, PLANS, {INDEX: readme}),
+                         ["c.md: 'partial' and cited by no other file; move it to archive/"])
+
+    def test_a_broken_path_in_the_index_still_fails(self):
+        citers = dict(CITERS, **{INDEX: f"see {PLAN_DIR}/gone.md\n"})
+        self.assertEqual(problems(README, PLANS, citers),
+                         [f"{INDEX}: cites {PLAN_DIR}/gone.md, which does not exist"])
 
     def test_a_citation_of_a_moved_plan_fails(self):
         citers = dict(CITERS, **{"migrations/001.sql": "-- See docs/superpowers/plans/a.md.\n"})
