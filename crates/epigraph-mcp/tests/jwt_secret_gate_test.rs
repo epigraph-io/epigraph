@@ -86,16 +86,29 @@ fn rejects_unauthenticated_tcp_listener() {
     );
 }
 
-/// Batch HTTP-id: `--allow-unauthenticated-writes` means something only on an
-/// `--allow-unauthenticated-http` listener, so `main` refuses it anywhere
-/// else instead of ignoring it: on an authenticated (`--jwt-secret`) unix
-/// listener, and on stdio. Asserted on the flag's own refusal text, so the
-/// bogus database URL (what a missing gate would reach) cannot pass.
+/// Backlog 1646c653: `--allow-unauthenticated-writes` is REMOVED. It let the
+/// callers of an `--allow-unauthenticated-http` listener write as the
+/// listener's signer and read with that agent's groups. Every unauthenticated
+/// listener is now the read-only, public-only reader, and a caller that writes
+/// uses an authenticated listener. An operator whose unit still passes the
+/// flag must learn that at start-up, in words that name the alternative, on
+/// every shape the flag used to be given in: the unauthenticated unix listener
+/// it was for, an authenticated listener, and stdio.
+///
+/// Asserted on the removal text, so neither clap's generic unknown-argument
+/// error nor the bogus database URL (what an old binary that accepts the flag
+/// reaches) can pass.
 #[test]
-fn rejects_unauthenticated_writes_without_an_unauthenticated_listener() {
-    let socket = std::env::temp_dir().join(format!("httpid-gate-{}.sock", std::process::id()));
+fn refuses_the_removed_unauthenticated_writes_flag_naming_the_jwt_listener() {
+    let socket = std::env::temp_dir().join(format!("removed-writes-{}.sock", std::process::id()));
     let listen = format!("unix:{}", socket.display());
     for args in [
+        vec![
+            "--listen",
+            listen.as_str(),
+            "--allow-unauthenticated-http",
+            "--allow-unauthenticated-writes",
+        ],
         vec![
             "--listen",
             listen.as_str(),
@@ -119,13 +132,14 @@ fn rejects_unauthenticated_writes_without_an_unauthenticated_listener() {
             .expect("run mcp bin");
         assert!(
             !out.status.success(),
-            "{args:?}: the writes opt-in must be refused"
+            "{args:?}: the removed flag must refuse to start"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("--allow-unauthenticated-writes applies only to an")
-                && stderr.contains("--allow-unauthenticated-http"),
-            "{args:?}: stderr must name the flag's scope; got: {stderr}"
+            stderr.contains("--allow-unauthenticated-writes was removed")
+                && stderr.contains("read-only")
+                && stderr.contains("--jwt-secret"),
+            "{args:?}: stderr must say the flag was removed and name --jwt-secret; got: {stderr}"
         );
     }
     let _ = std::fs::remove_file(&socket);

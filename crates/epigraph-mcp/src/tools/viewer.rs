@@ -89,12 +89,13 @@
 //! injected context carries an agent principal (`auth.rs::unauthenticated_context`).
 //! PR-09 made that the server's own agent, which was a **widening**: every
 //! holder of that listener's shared credential read with the server agent's
-//! group set. Backlog fe514fc3 (operator decision) narrowed it again: on the
-//! READ-ONLY listener (the default) the principal is a dedicated agent with no
-//! group (`crate::unauthenticated_reader`), so it reads public rows only, and
-//! [`request_viewer`] refuses such a context whose viewer carries any group.
-//! The `--allow-unauthenticated-writes` opt-in keeps the server agent, whose
-//! writes its callers author.
+//! group set. Backlog fe514fc3 (operator decision) narrowed it again: the
+//! principal is a dedicated agent with no group
+//! (`crate::unauthenticated_reader`), so it reads public rows only, and
+//! [`request_viewer`] refuses any principal-less context whose viewer carries
+//! a group. Backlog 1646c653 removed the write opt-in that kept the server
+//! agent (and its groups) for its callers, so that holds for every
+//! unauthenticated listener, whatever scopes its context carries.
 //!
 //! **The stdio arm widens by exactly the same amount, and for the same
 //! reason.** `server.rs::agent_id` now calls
@@ -256,7 +257,7 @@ pub async fn request_viewer(
     }
     let viewer =
         viewer.map_err(|e| crate::errors::internal_error_logged("viewer resolution failed", e))?;
-    if auth.is_some_and(is_read_only_principal_less) {
+    if auth.is_some_and(crate::auth::is_principal_less) {
         refuse_a_grouped_principal_less_viewer(&viewer)?;
     }
     Ok(viewer)
@@ -284,16 +285,11 @@ fn unresolved_listener_principal() -> McpError {
     )
 }
 
-/// Whether `auth` is the READ-ONLY `--allow-unauthenticated-http` context: no
-/// token was presented (`auth::is_principal_less`) and it carries no write
-/// scope (`auth::UnauthenticatedWrites::Refused`). The same test
-/// `EpiGraphMcpFull::write_identity` applies before it refuses a write.
-fn is_read_only_principal_less(auth: &epigraph_auth::AuthContext) -> bool {
-    crate::auth::is_principal_less(auth) && !auth.has_scope("claims:write")
-}
-
-/// The read-only unauthenticated listener reads PUBLIC rows only (backlog
-/// fe514fc3): its viewer must be a scoped one over ZERO groups. Its principal
+/// The unauthenticated listener reads PUBLIC rows only (backlog fe514fc3):
+/// the viewer of ANY principal-less context (`auth::is_principal_less`) must
+/// be a scoped one over ZERO groups, whatever scopes the context carries
+/// (backlog 1646c653: keying this on the absence of `claims:write` let the
+/// removed write opt-in read with its signer's groups). Its principal
 /// is the dedicated zero-membership agent (`unauthenticated_reader`), whose
 /// resolution already refuses a membership; this re-checks on every call, so
 /// a membership granted to that agent after boot (or a wiring that injects

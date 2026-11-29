@@ -64,7 +64,9 @@
 //!   and still signs every digest, so a membership that predates the retire
 //!   would widen what that listener's callers read;
 //! * "authors nothing" is a runtime property the start-up gate cannot verify
-//!   (`--allow-unauthenticated-writes` turns signer authoring back on);
+//!   (every unauthenticated listener is read-only since backlog 1646c653
+//!   removed the write opt-in, but a future flag or wiring could turn signer
+//!   authoring back on);
 //! * a retired identity's key may be exposed (migration 107 section 7), and a
 //!   key that ever served as a shared signer should not run again.
 //!
