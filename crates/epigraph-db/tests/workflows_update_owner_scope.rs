@@ -182,6 +182,15 @@ async fn row(pool: &PgPool, id: Uuid) -> (serde_json::Value, f64) {
         .expect("workflow row")
 }
 
+/// Whether the row is retired (`retired_at` set; migration 364).
+async fn retired(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("workflow row")
+}
+
 fn counters(v: &serde_json::Value) -> HierarchicalOutcomeCounters {
     serde_json::from_value(v.clone()).expect("counters decode")
 }
@@ -402,7 +411,7 @@ async fn write(w: &World, viewer: &Viewer, sql: &str, id: Uuid) -> Result<u64, S
 }
 
 const DEPRECATE: &str =
-    "UPDATE workflows SET truth_value = 0.05 WHERE id = $1 AND $2::text IS NOT NULL";
+    "UPDATE workflows SET retired_at = now() WHERE id = $1 AND $2::text IS NOT NULL";
 const TAKE_OVER: &str = "UPDATE workflows \
      SET metadata = jsonb_set(metadata, '{epigraph_submitted_by}', to_jsonb($2::text)) \
      WHERE id = $1";
@@ -412,7 +421,7 @@ const LOCK: &str = "SELECT id FROM workflows WHERE id = $1 AND $2::text IS NOT N
 
 /// THE DEFECT. A non-member of a PUBLIC row, and a READER of a group row (on
 /// that row and on the group's public row), reach neither with a direct
-/// UPDATE of `truth_value` (deprecation), of `epigraph_submitted_by` (taking
+/// UPDATE of `retired_at` (deprecation), of `epigraph_submitted_by` (taking
 /// the row over through the entry points' submitter arm) or of the counters,
 /// nor with a row lock. Below 237 each statement here wrote 1 row.
 #[sqlx::test(migrations = "../../migrations")]
@@ -474,7 +483,7 @@ async fn a_maintenance_session_still_updates_any_row(pool: PgPool) {
     let ids = vec![w.public, w.private];
     let r: Result<u64, String> =
         fixture::as_role(&pool, "epigraph_maintenance", move |mut conn| async move {
-            let r = sqlx::query("UPDATE workflows SET truth_value = 0.05 WHERE id = ANY($1)")
+            let r = sqlx::query("UPDATE workflows SET retired_at = now() WHERE id = ANY($1)")
                 .bind(ids)
                 .execute(&mut *conn)
                 .await
@@ -484,8 +493,8 @@ async fn a_maintenance_session_still_updates_any_row(pool: PgPool) {
         })
         .await;
     assert_eq!(r, Ok(2));
-    assert_eq!(row(&pool, w.public).await.1, 0.05);
-    assert_eq!(row(&pool, w.private).await.1, 0.05);
+    assert!(retired(&pool, w.public).await);
+    assert!(retired(&pool, w.private).await);
 }
 
 // ===================================================================
@@ -776,7 +785,8 @@ async fn admin_audits(pool: &PgPool, agent: Uuid) -> Vec<serde_json::Value> {
 /// to a public row) deprecates it only through the definer, and only with a
 /// live `claims:admin` grant through its client: no client, a de-scoped one
 /// and a revoked one are refused (42501) with nothing written and no audit
-/// row. With the grant it sets `truth_value` to 0.05 (and only that), and
+/// row. With the grant it sets `retired_at` (and only that: the row's
+/// `truth_value`, belief, is kept; migration 364, backlog 99f6dd92), and
 /// writes one `workflows.admin_write` row naming the admin, the client and
 /// the row before and after, under which the caller's own details sit; a
 /// clash is decided by the definer's facts. A re-run changes nothing and says
@@ -810,10 +820,7 @@ async fn the_admin_deprecation_rechecks_the_live_grant_and_audits(pool: PgPool) 
             "{label}"
         );
     }
-    assert!(
-        (row(&pool, w.private).await.1 - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, w.private).await, "row untouched");
     assert!(
         admin_audits(&pool, admin).await.is_empty(),
         "nothing audited"
@@ -829,14 +836,16 @@ async fn the_admin_deprecation_rechecks_the_live_grant_and_audits(pool: PgPool) 
     // CALIBRATION: the same session's direct UPDATE reaches no row.
     assert_eq!(write(&w, &w.stranger, DEPRECATE, w.public).await, Ok(0));
 
-    // With a live grant: deprecated, audited, only `truth_value` moved.
-    let (meta_before, _) = row(&pool, w.public).await;
+    // With a live grant: deprecated, audited, only `retired_at` moved.
+    let (meta_before, truth_before) = row(&pool, w.public).await;
+    assert!(!retired(&pool, w.public).await, "CALIBRATION: live before");
     assert_eq!(
         admin_deprecate(&w, &w.stranger, granted, w.public, details.clone()).await,
         Ok(1)
     );
     let (meta_after, truth) = row(&pool, w.public).await;
-    assert!((truth - 0.05).abs() < 1e-12, "deprecated: {truth}");
+    assert!(retired(&pool, w.public).await, "deprecated: retired_at set");
+    assert_eq!(truth, truth_before, "the row's belief is kept");
     assert_eq!(meta_after, meta_before, "metadata untouched");
     let audits = admin_audits(&pool, admin).await;
     assert_eq!(audits.len(), 1, "{audits:?}");
@@ -853,7 +862,18 @@ async fn the_admin_deprecation_rechecks_the_live_grant_and_audits(pool: PgPool) 
         a["workflow_row"]["owner_group_id"],
         serde_json::json!(w.g.to_string())
     );
-    assert_eq!(a["workflow_row"]["truth_value_before"].as_f64(), Some(1.0));
+    assert!(
+        a["workflow_row"]["retired_at_before"].is_null(),
+        "live before: {a}"
+    );
+    assert!(
+        a["workflow_row"]["retired_at_after"].is_string(),
+        "retired after: {a}"
+    );
+    assert!(
+        a["workflow_row"].get("truth_value_after").is_none(),
+        "no sentinel in the audit: {a}"
+    );
     assert_eq!(a["workflow_row"]["changed"], serde_json::json!(true));
 
     // A re-run changes nothing, and its audit row says so.
@@ -908,10 +928,7 @@ async fn the_admin_deprecation_needs_the_session_principal(pool: PgPool) {
         message.contains("ADM01"),
         "refused for the missing principal, not the grant: {message}"
     );
-    assert!(
-        (row(&pool, w.public).await.1 - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, w.public).await, "row untouched");
 }
 
 // ===================================================================

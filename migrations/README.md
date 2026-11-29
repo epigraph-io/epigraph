@@ -5567,6 +5567,46 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **364**: `workflow_retired_at` (backlog 99f6dd92). Workflow lifecycle moves out of the belief
+  column. (1) `workflows.retired_at timestamptz` (nullable, no default: catalog-only); NULL is live.
+  `deprecate_workflow` (MCP and HTTP) sets it through `WorkflowRepository::retire_if_live` and no
+  longer writes `workflows.truth_value`. (2) Backfill: every row at `truth_value <= 0.05 + 1e-6`
+  (the old sentinel) gets `retired_at = now()` (the migration time; the deprecation time was never
+  recorded), with its `truth_value` left as it is; and the in-force `executes` edge from each
+  lineage HEAD (highest `generation`) into a current level-2 claim at the sentinel with no
+  `workflow_deprecation_retired` marker (a `delete_step`, which recorded no workflow) is retired
+  (`valid_to = now()`); older generations' edges are left, so their frozen-plan digests do not
+  move. (3) 237's `epigraph_admin_deprecate_workflow_row` re-bodied, same signature, owner, grants
+  and search path (`pg_catalog, pg_temp`): it sets `retired_at` where NULL and nothing else; the
+  audit's row facts are `retired_at_before` / `retired_at_after`. (4) 259's
+  `epigraph_plan_step_skeleton` re-bodied, same signature: an out-of-force `executes` edge keeps its
+  slot and ordinal with `level = NULL`, so the outcome reports' `step_index` mapping drops a deleted
+  step without cutting the positions after it, as the plan-order readers now do. (5)
+  `epigraph_retire_plan_members(workflow, edges uuid[])`, a new SECURITY DEFINER (owner
+  `epigraph_maintenance`, `pg_catalog, pg_temp`, EXECUTE for `epigraph_app` only, registered in
+  `tenancy_backfill`): `delete_step` retires the head's membership edges through it, all or nothing,
+  and no longer writes the step claim. Edges are writer-owned since 120, so a legacy plan's
+  `executes` edge belongs to the shared system agent's (or the world) group; the definer admits a
+  session that writes the `workflows` row's owner group, or each edge's owner or co-owner group
+  (117's rule), refuses anyone else (WFO05, 42501), refuses an id that is not an in-force
+  `executes` edge of that workflow (WFO06, 22023) and an elevated session (WFO01), and writes only
+  `valid_to`. Pinned by `epigraph-db/tests/workflow_retired_at_364.rs` (both backfill populations,
+  the f32 round trip, an older generation and a marked step left alone, a section-3 re-run that
+  changes nothing; the definer as the application role: the plan-owner writer retires a legacy
+  edge, a non-writer and another plan's edge are refused with nothing written; the undo twice
+  against the catalog below 364),
+  `workflows_update_owner_scope.rs::the_admin_deprecation_rechecks_the_live_grant_and_audits` (the
+  definer keeps the belief), `repos::workflow` unit tests (a live row at truth 0.05 is not
+  deprecated) and `epigraph-mcp/tests/delete_step_membership.rs`. Undo: `docs/runbooks/364-undo.sql`
+  (roll the binary back FIRST; it writes 0.05 back on every retired row, restores both re-bodied
+  definers, drops the new one and the column; `executes` edges a 364 `delete_step` retired stay retired, and the
+  pre-364 readers do not filter on them). **Deploy order:** migrate, then deploy the binary, then
+  re-run section 3 (a deprecation the old binary made in between wrote 0.05 and no `retired_at`).
+  **Measure** before applying: the count of `workflows` rows at the sentinel, and of head
+  `executes` edges into current level-2 claims at the sentinel without the marker (the second is
+  the population whose old "soft delete" becomes a removal from the plan). Optional afterwards:
+  the belief reset the undo runbook names. **Applied to throwaway databases only, NOT to any
+  deployed database.**
 
 ## `-- no-transaction` migrations
 
