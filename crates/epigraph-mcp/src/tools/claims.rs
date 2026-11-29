@@ -1416,6 +1416,16 @@ pub async fn get_claim(
 /// recomputing a compound digest from an inferred seed would reintroduce
 /// exactly that, one level deeper. The workflow seed is read off the graph, and
 /// a match against it requires a blake3 preimage of the stored digest.
+///
+/// # A sealed claim is reported as sealed, not as tampered (backlog 0a6ce179)
+///
+/// The seal (`PrivatizationRepository::seal_claims_conn`) replaces the body
+/// with an id sentinel, the digest with BLAKE3 of the CIPHERTEXT, and the
+/// signature with the server's v1 signature over that digest (backlog
+/// aa366aa6, migration 357). Compared as a plain row, every sealed claim
+/// reported `mismatch`, the tampering signal. See [`VerifyClaimReport`] for
+/// what a sealed row reports to a member of the sealing group and to anyone
+/// else who reads it.
 pub async fn verify_claim(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1446,7 +1456,7 @@ pub async fn verify_claim_report(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     id: Uuid,
-) -> Result<Option<VerifyResponse>, McpError> {
+) -> Result<Option<VerifyClaimReport>, McpError> {
     let claim_id = ClaimId::from_uuid(id);
     let Some(claim) = ClaimRepository::get_by_id(&mut *conn, viewer, claim_id)
         .await
@@ -1454,6 +1464,10 @@ pub async fn verify_claim_report(
     else {
         return Ok(None);
     };
+
+    // A sealed row's digest is BLAKE3 of its ciphertext, never of its body
+    // (the sentinel), so it is checked against the ciphertext or not at all.
+    let seal = read_seal(&mut *conn, viewer, id, &claim.content).await?;
 
     // Integrity: BLAKE3 over the body vs. the digest STORED on the row.
     //
@@ -1463,7 +1477,17 @@ pub async fn verify_claim_report(
     // against itself, the answer was unconditionally "matches", and a claim
     // whose body had been mutated without rewriting its digest verified clean.
     let computed_hash = ContentHasher::hash(claim.content.as_bytes());
-    let hash_check = if computed_hash == claim.content_hash {
+    let hash_check = if let Some(seal) = &seal {
+        match seal {
+            Seal::Readable {
+                ciphertext_digest, ..
+            } if *ciphertext_digest == claim.content_hash => HashCheck::Match,
+            // The ciphertext, or the digest beside it, was rewritten.
+            Seal::Readable { .. } => HashCheck::Mismatch,
+            // The ciphertext is not this caller's to read: nothing to compare.
+            Seal::Unreadable => HashCheck::NotApplicable,
+        }
+    } else if computed_hash == claim.content_hash {
         HashCheck::Match
     } else {
         // The digest is not blake3(body). Two very different causes, and only
@@ -1569,7 +1593,7 @@ pub async fn verify_claim_report(
     );
     let signature_valid = binding.signature_valid;
 
-    Ok(Some(VerifyResponse {
+    let check = VerifyResponse {
         claim_id: id.to_string(),
         signature_valid,
         signed,
@@ -1584,7 +1608,121 @@ pub async fn verify_claim_report(
             HashCheck::NotApplicable => None,
         },
         truth_value: claim.truth_value.value(),
+    };
+    Ok(Some(VerifyClaimReport {
+        check,
+        sealed: seal.is_some(),
+        pre_seal_signature_present: match seal {
+            Some(Seal::Readable {
+                pre_seal_signature_present,
+                ..
+            }) => Some(pre_seal_signature_present),
+            Some(Seal::Unreadable) | None => None,
+        },
     }))
+}
+
+/// What `verify_claim` and `GET /api/v1/claims/:id/verify` answer:
+/// [`VerifyResponse`] (flattened, so every field it had keeps its name and
+/// place) plus whether the row is SEALED (backlog 0a6ce179).
+///
+/// # A sealed row
+///
+/// The seal empties the body to an id sentinel, binds `content_hash` to
+/// BLAKE3 of the ciphertext, and replaces the signature with the server's v1
+/// signature over that digest, signed as the server's signer agent (backlog
+/// aa366aa6). So on a sealed row:
+///
+/// * `signed` / `signature_valid` / `key_kind` are the SERVER's attestation
+///   of the sealed form, checked exactly as on any row; `key_bound` is false
+///   unless the server's key is the author's. The author's original signature
+///   is not on the row.
+/// * `hash_check`, for a member of the sealing group (a reader of the
+///   `claim_encryption` row): `match` when BLAKE3 of the stored ciphertext is
+///   the stored digest, `mismatch` when it is not (the ciphertext or the
+///   digest was rewritten). For any other reader of the claim:
+///   `not_applicable`, because the ciphertext is not its to read.
+///
+/// A row whose digest was altered WITHOUT a seal has no `claim_encryption`
+/// row and no sentinel body, so it is compared as a plain row and still
+/// reports `mismatch`. A sentinel body with no row is treated as sealed only
+/// for a caller outside the claim's owner group: a member would have read
+/// the row (migration 232 binds it to the owner group), so for a member a
+/// sentinel alone is a rewritten body and is compared as one.
+#[derive(Debug, serde::Serialize)]
+pub struct VerifyClaimReport {
+    /// The crypto report; see [`VerifyResponse`].
+    #[serde(flatten)]
+    pub check: VerifyResponse,
+    /// Whether the claim is sealed (above).
+    pub sealed: bool,
+    /// Present only to a member of the sealing group: whether the seal stashed
+    /// an original signature (`claim_encryption.pre_seal_signature`, migration
+    /// 357). Presence only. It is NOT verified: its digest is BLAKE3 of the
+    /// plaintext, which the server does not hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_seal_signature_present: Option<bool>,
+}
+
+/// What [`verify_claim_report`] knows about a claim's seal.
+enum Seal {
+    /// The caller reads the claim's `claim_encryption` row.
+    Readable {
+        /// BLAKE3 over the stored ciphertext.
+        ciphertext_digest: [u8; 32],
+        pre_seal_signature_present: bool,
+    },
+    /// A sentinel body, and a caller outside the claim's owner group, which
+    /// cannot read the row.
+    Unreadable,
+}
+
+/// The seal of claim `id` (body `content`) as the caller reads it on `conn`;
+/// `None` for a claim that is not sealed. See [`VerifyClaimReport`].
+async fn read_seal(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    id: Uuid,
+    content: &str,
+) -> Result<Option<Seal>, McpError> {
+    if let Some((ciphertext, pre_seal_signature_present)) =
+        epigraph_db::ClaimEncryptionRepository::sealed_form_conn(&mut *conn, viewer, id)
+            .await
+            .map_err(internal_error)?
+    {
+        return Ok(Some(Seal::Readable {
+            ciphertext_digest: ContentHasher::hash(&ciphertext),
+            pre_seal_signature_present,
+        }));
+    }
+    if content != epigraph_db::repos::privatization::seal_content_sentinel(id) {
+        return Ok(None);
+    }
+    let owner = ClaimRepository::tenancy_of_conn(&mut *conn, viewer, &[id])
+        .await
+        .map_err(internal_error)?
+        .first()
+        .map(|(_, _, group)| *group);
+    Ok(sentinel_without_row_is_a_seal(owner, viewer.group_bind()).then_some(Seal::Unreadable))
+}
+
+/// Whether a claim whose body is the seal sentinel, but whose
+/// `claim_encryption` row the caller does not read, counts as SEALED for this
+/// caller. `owner` is the claim's owner group; `viewer_groups` is the
+/// viewer's scoped group set (`None` for an elevated or bypass viewer, whose
+/// in-query read predicate is always-true).
+///
+/// A sealed claim's row is under its owner group (migration 232 binds the
+/// two at the seal, and a sealed claim is refused share and publicize), and
+/// 077's policy reads it by that group's membership. So a caller whose group
+/// set holds the owner group WOULD read the row: for it the sentinel alone is
+/// a rewritten body, compared as one (and reported `mismatch`). Anyone else
+/// cannot tell, and is told `sealed` with no integrity verdict.
+fn sentinel_without_row_is_a_seal(owner: Option<Uuid>, viewer_groups: Option<&[Uuid]>) -> bool {
+    !matches!(
+        (owner, viewer_groups),
+        (Some(group), Some(groups)) if groups.contains(&group)
+    )
 }
 
 /// The steps of `ds_auto::auto_wire_ds_update` (and the helpers it calls)
@@ -3684,6 +3822,33 @@ pub async fn undecomposed_claims_page(
 mod tests {
     // Nested in `tests` because `tests/no_inline_sql_in_tools.rs` requires the first
     // `#[cfg(test)]` in a tools file to introduce `mod tests` and be the last item.
+    mod sealed_sentinel_tests {
+        //! Who is told `sealed` for a sentinel body whose `claim_encryption` row
+        //! it does not read (backlog 0a6ce179). The reads around it are
+        //! measured end-to-end in `epigraph-api/tests/mcp_twin_read_routes.rs`.
+        use super::super::sentinel_without_row_is_a_seal;
+        use uuid::Uuid;
+
+        #[test]
+        fn a_member_of_the_owner_group_is_not_told_sealed_without_the_row() {
+            let owner = Uuid::new_v4();
+            let groups = [Uuid::new_v4(), owner];
+            assert!(
+                !sentinel_without_row_is_a_seal(Some(owner), Some(&groups)),
+                "a member would read the row: a sentinel alone is a rewritten body"
+            );
+        }
+
+        #[test]
+        fn a_reader_outside_the_owner_group_is_told_sealed() {
+            let owner = Uuid::new_v4();
+            let groups = [Uuid::new_v4()];
+            assert!(sentinel_without_row_is_a_seal(Some(owner), Some(&groups)));
+            // An elevated viewer: an always-true read predicate, no scoped set.
+            assert!(sentinel_without_row_is_a_seal(Some(owner), None));
+        }
+    }
+
     mod dedup_block_tests {
         //! The lists `dedup_block` reports per path. Both arms are also measured
         //! end-to-end: the content-hash arm in `tests/dedup_response_signal.rs`,
