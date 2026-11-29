@@ -2411,6 +2411,99 @@ async fn catch_up_moves_every_own_row_of_a_private_re_ingest(pool: PgPool) {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Seal `claim` under `group`'s key epoch 0 (`claim_encryption`).
+async fn seal_claim(pool: &PgPool, group: Uuid, claim: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("the group's key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, \
+                                       encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', ''::bytea)",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seal the claim");
+}
+
+/// A catch-up MOVE hands a stray generation's own private rows to the target
+/// ([`catch_up_moves_every_own_row_of_a_private_re_ingest`]), so a SEALED one
+/// holds its lineage exactly as in a private move: its ciphertext is keyed to
+/// the source, and a move does not re-key it. The dry run names the seal and
+/// takes nothing; an `--apply` writes nothing and exits 3 (a hand-off).
+#[sqlx::test(migrations = "../../migrations")]
+async fn catch_up_in_a_move_holds_a_stray_generations_sealed_step(pool: PgPool) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    let dir = scratch_dir();
+    main_move(&pool, &fx, &dir).await;
+    let main = dir.join("main.jsonl");
+    let s = private_reingest(&pool, &fx).await;
+    seal_claim(&pool, fx.src, s.ns).await;
+    let src_private = (fx.src, "group".to_string());
+    assert_eq!(tenancy(&pool, "claims", s.ns).await, src_private, "PREMISE");
+    let before = snapshot(&pool).await;
+    let audits = security_events(&pool, "operator.workflows_reowned").await;
+
+    let m = dir.join("c.jsonl");
+    let dry = reown_run(
+        &pool,
+        &fx,
+        &dir,
+        &m,
+        fx.target,
+        None,
+        &catch_up_after(&main),
+    )
+    .await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        line_with(
+            &dry.stdout,
+            "HELD-LINEAGE\talpha\t",
+            &[&s.ns.to_string(), "sealed"]
+        ),
+        "the sealed stray step holds its lineage: {}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout.contains("ELIGIBLE-WORKFLOW-ROWS\t0"),
+        "{}",
+        dry.show()
+    );
+    let r = reown_run(
+        &pool,
+        &fx,
+        &dir,
+        &m,
+        fx.target,
+        Some("0"),
+        &catch_up_after(&main),
+    )
+    .await;
+    assert_eq!(r.code, 3, "a sealed hold is a hand-off: {}", r.show());
+    assert!(
+        line_with(&r.stdout, "SHORTFALL\theld\talpha", &[]),
+        "{}",
+        r.show()
+    );
+    assert_eq!(tenancy(&pool, "workflows", s.w_a2).await, src_private);
+    assert_eq!(tenancy(&pool, "claims", s.ns).await, src_private);
+    assert_eq!(snapshot(&pool).await, before, "nothing is written");
+    assert_eq!(
+        security_events(&pool, "operator.workflows_reowned").await,
+        audits,
+        "no audit row for a run that wrote nothing"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `alpha` is held by the main act (the source's private evidence on S2), then
 /// gets a private generation 2 with NO generation in the target state. That is
 /// the main act's lineage, not a stray one: `--catch-up` takes none of it, and
@@ -3025,6 +3118,514 @@ async fn catch_up_in_a_move_holds_a_public_generation_beside_a_native_target_one
         before,
         "nothing is written"
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// One lineage the target already owns: --lineage --expect-target-head
+// ─────────────────────────────────────────────────────────────────────────────
+
+const LINEAGE_RULING: &str =
+    "test ruling: the source's generations of missing belong with the team";
+
+/// `reown-workflows --lineage missing --expect-target-head <head>` into the
+/// target, `--visibility group`, plus `extra`: an `--apply` confirming
+/// `confirm` when given, else a dry run.
+async fn lineage_run(
+    pool: &PgPool,
+    fx: &Fx,
+    manifest: &Path,
+    head: Uuid,
+    confirm: Option<&str>,
+    extra: &[&str],
+) -> Run {
+    let (target, operator, head) = (
+        fx.target.to_string(),
+        fx.operator.to_string(),
+        head.to_string(),
+    );
+    let mut args = vec![
+        "reown-workflows",
+        "--lineage",
+        "missing",
+        "--expect-target-head",
+        &head,
+        "--target-group",
+        &target,
+        "--operator",
+        &operator,
+        "--manifest-out",
+        manifest.to_str().unwrap(),
+    ];
+    if let Some(n) = confirm {
+        args.extend([
+            "--apply",
+            "--confirm-count",
+            n,
+            "--ruling",
+            LINEAGE_RULING,
+            "--reason",
+            "the team runs this plan",
+        ]);
+    }
+    if !extra.contains(&"--visibility") {
+        args.extend(GROUP.iter().copied());
+    }
+    args.extend(extra.iter().copied());
+    run_op(pool, &args).await
+}
+
+/// The one `security_events` row of `event_type`'s `details`.
+async fn audit_details(pool: &PgPool, event_type: &str) -> serde_json::Value {
+    sqlx::query_scalar("SELECT details FROM security_events WHERE event_type = $1")
+        .bind(event_type)
+        .fetch_one(pool)
+        .await
+        .expect("one audit row")
+}
+
+/// A lineage every other act holds by design (generation 0 the TARGET's own,
+/// generation 1 and its step the source's public rows) moves with `--lineage`
+/// and the reviewed head: the dry run lists both sides and the head, the
+/// apply narrows exactly the source's generation and step into the target
+/// beside the target's untouched generation 0, writes one audit row naming
+/// the lineage and both heads, and `reown-reverse` restores every row
+/// byte-for-byte (`to_jsonb` of every row of every table the run reaches,
+/// minus `claims.updated_at`, which migration 001's trigger restamps, and the
+/// atlas epoch, which a narrowing bumps and nothing decrements).
+#[sqlx::test(migrations = "../../migrations")]
+async fn lineage_moves_a_held_lineage_beside_the_targets_head_and_reverses_exactly(pool: PgPool) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    let dir = scratch_dir();
+    let (n0, n1, np) = native_beside_public(&pool, &fx, fx.target).await;
+    let to = (fx.target, "group".to_string());
+    let src_public = (fx.src, "public".to_string());
+
+    // PREMISE: a plain catch-up move holds it (no act moved generation 0).
+    let names = names_file(&dir, &["missing"]);
+    let m0 = dir.join("plain.jsonl");
+    let r = run_op(
+        &pool,
+        &[
+            "reown-workflows",
+            "--canonical-names-file",
+            names.to_str().unwrap(),
+            "--target-group",
+            &fx.target.to_string(),
+            "--operator",
+            &fx.operator.to_string(),
+            "--manifest-out",
+            m0.to_str().unwrap(),
+            "--visibility",
+            "group",
+            "--catch-up",
+        ],
+    )
+    .await;
+    assert!(
+        r.code == 0 && line_with(&r.stdout, "HELD-LINEAGE\tmissing\t", &["held by design"]),
+        "PREMISE: {}",
+        r.show()
+    );
+
+    let before = snapshot_sans_epoch(&pool).await;
+    let applied = security_events(&pool, "operator.workflows_reowned").await;
+    let reversed = security_events(&pool, "operator.workflows_reown_reversed").await;
+    let m = dir.join("lineage.jsonl");
+    let dry = lineage_run(&pool, &fx, &m, n0, None, &[]).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    let (n0s, n1s) = (n0.to_string(), n1.to_string());
+    assert!(
+        line_with(
+            &dry.stdout,
+            "LINEAGE-SOURCE\tmissing\t",
+            &[&n1s, "generation 1"]
+        ) && line_with(
+            &dry.stdout,
+            "LINEAGE-TARGET\tmissing\t",
+            &[&n0s, "generation 0"]
+        ) && line_with(
+            &dry.stdout,
+            "LINEAGE-TARGET-HEAD\tmissing\t",
+            &[&n0s, "MATCH"]
+        ),
+        "the dry run lists both sides and the head: {}",
+        dry.show()
+    );
+    assert!(
+        !dry.stdout.contains("HELD-LINEAGE\tmissing\t")
+            && line_with(&dry.stdout, "WORKFLOW\t", &[&n1s])
+            && !line_with(&dry.stdout, "WORKFLOW\t", &[&n0s])
+            && dry.stdout.contains("ELIGIBLE-WORKFLOW-ROWS\t1")
+            && dry.stdout.contains("act=LINEAGE-MOVE-AND-NARROW"),
+        "{}",
+        dry.show()
+    );
+    assert_eq!(
+        snapshot_sans_epoch(&pool).await,
+        before,
+        "a dry run writes nothing"
+    );
+    assert!(!m.exists(), "a dry run writes no manifest");
+
+    let r = lineage_run(&pool, &fx, &m, n0, Some("1"), &[]).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(tenancy(&pool, "workflows", n1).await, to);
+    assert_eq!(tenancy(&pool, "claims", np).await, to);
+    assert_eq!(
+        tenancy(&pool, "workflows", n0).await,
+        to,
+        "the head is untouched"
+    );
+    assert_eq!(
+        app_reads_claims(&pool, &[np]).await,
+        Vec::<String>::new(),
+        "an unstamped session still reads the narrowed step"
+    );
+    assert_eq!(
+        security_events(&pool, "operator.workflows_reowned").await,
+        applied + 1
+    );
+    let d = audit_details(&pool, "operator.workflows_reowned").await;
+    assert_eq!(d["lineage"], "missing", "{d}");
+    assert_eq!(d["expect_target_head"], n0s, "{d}");
+    assert_eq!(d["target_head_observed"], n0s, "{d}");
+    assert_eq!(d["ruling"], LINEAGE_RULING, "{d}");
+    let header = std::fs::read_to_string(&m).expect("the manifest");
+    assert!(
+        header
+            .lines()
+            .next()
+            .is_some_and(|h| h.contains("\"lineage\":\"missing\"")
+                && h.contains(&format!("\"expect_target_head\":\"{n0}\""))),
+        "{header}"
+    );
+
+    let rev = reverse(&pool, &m, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(
+        snapshot_sans_epoch(&pool).await,
+        before,
+        "the reversal restores every row exactly: {}",
+        rev.show()
+    );
+    assert_eq!(tenancy(&pool, "workflows", n1).await, src_public);
+    assert_eq!(
+        security_events(&pool, "operator.workflows_reown_reversed").await,
+        reversed + 1
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The target ingests generation 2 after the operator reviewed generation 0 as
+/// its head: a dry run and an `--apply` with the reviewed head are both
+/// REFUSED (exit 1), the dry run names the head it found, and nothing is
+/// written: no row, no manifest, no audit row. So is a head that is not the
+/// target's at all (the source's own generation).
+#[sqlx::test(migrations = "../../migrations")]
+async fn lineage_refuses_a_stale_target_head_and_writes_nothing(pool: PgPool) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    let dir = scratch_dir();
+    let (n0, n1, _) = native_beside_public(&pool, &fx, fx.target).await;
+    let n2 = {
+        let mut c = pool.acquire().await.expect("acquire");
+        workflow(&mut c, "missing", 2, Some(n1), fx.target, "group").await
+    };
+    let before = snapshot(&pool).await;
+    let audits = security_events(&pool, "operator.workflows_reowned").await;
+    let m = dir.join("lineage.jsonl");
+
+    let dry = lineage_run(&pool, &fx, &m, n0, None, &[]).await;
+    assert_eq!(dry.code, 1, "{}", dry.show());
+    assert!(
+        line_with(
+            &dry.stdout,
+            "LINEAGE-TARGET-HEAD\tmissing\t",
+            &[&n2.to_string(), "generation 2", "STALE"]
+        ) && dry.stderr.contains("stale")
+            && dry.stderr.contains(&n2.to_string()),
+        "{}",
+        dry.show()
+    );
+    for head in [n0, n1] {
+        let r = lineage_run(&pool, &fx, &m, head, Some("1"), &[]).await;
+        assert_eq!(r.code, 1, "head {head}: {}", r.show());
+        assert!(r.stderr.contains("stale"), "head {head}: {}", r.show());
+        assert!(
+            !m.exists(),
+            "head {head}: a refused run creates no manifest"
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before, "nothing is written");
+    assert_eq!(
+        security_events(&pool, "operator.workflows_reowned").await,
+        audits
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The target's head changes AFTER the dry plan read it and before the batch
+/// takes its lock: a generation 2 of the target's, inserted but uncommitted
+/// while the run plans (its `ROW EXCLUSIVE` on `workflows` blocks the batch's
+/// `SHARE ROW EXCLUSIVE`, not the plan's reads), committed once the batch is
+/// waiting on that lock. The batch re-plans under its lock, finds the stale
+/// head, holds the lineage (`HELD-UNDER-LOCK`, exit 3), and writes nothing:
+/// the source's generation and step stay where they were, and no audit row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn lineage_holds_under_the_lock_a_head_that_changed_after_the_dry_plan(pool: PgPool) {
+    use std::time::{Duration, Instant};
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    let dir = scratch_dir();
+    let (n0, n1, np) = native_beside_public(&pool, &fx, fx.target).await;
+    let src_public = (fx.src, "public".to_string());
+    let audits = security_events(&pool, "operator.workflows_reowned").await;
+
+    let mut tx = pool.begin().await.expect("begin");
+    let n2 = workflow(&mut tx, "missing", 2, None, fx.target, "group").await;
+    let url = fixture::database_url_for(&pool).await;
+    let m = dir.join("lineage.jsonl");
+    let args: Vec<String> = [
+        "reown-workflows",
+        "--lineage",
+        "missing",
+        "--expect-target-head",
+        &n0.to_string(),
+        "--target-group",
+        &fx.target.to_string(),
+        "--operator",
+        &fx.operator.to_string(),
+        "--manifest-out",
+        m.to_str().unwrap(),
+        "--visibility",
+        "group",
+        "--lock-timeout",
+        "120s",
+        "--apply",
+        "--confirm-count",
+        "1",
+        "--ruling",
+        LINEAGE_RULING,
+        "--reason",
+        "the team runs this plan",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    let child = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args(&args)
+            .env("RUST_LOG", "warn")
+            .env_remove("DATABASE_URL")
+            .env_remove("MAINTENANCE_DATABASE_URL")
+            .env(DSN_ENV, &url)
+            .output()
+            .expect("spawn epigraph-operator")
+    });
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+              WHERE l.locktype = 'relation' AND NOT l.granted AND c.relname = 'workflows' \
+                AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("pg_locks");
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            !child.is_finished(),
+            "the run ended before its batch waited on the workflows lock"
+        );
+        if Instant::now() > deadline {
+            let activity: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT wait_event_type, wait_event, query FROM pg_stat_activity \
+                  WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("pg_stat_activity");
+            panic!("the batch never waited on the workflows lock: {activity:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tx.commit().await.expect("commit the new head");
+    let out = child.await.expect("join");
+    let r = Run {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert!(
+        line_with(
+            &r.stdout,
+            "LINEAGE-TARGET-HEAD\tmissing\t",
+            &[&n0.to_string(), "MATCH"]
+        ) && line_with(&r.stdout, "HELD-UNDER-LOCK\tmissing\t", &[]),
+        "the dry plan saw the reviewed head; the batch, under its lock, did not: {}",
+        r.show()
+    );
+    assert!(
+        !r.stdout.contains(&n2.to_string()),
+        "the plan never saw the uncommitted head: {}",
+        r.show()
+    );
+    assert_eq!(tenancy(&pool, "workflows", n1).await, src_public);
+    assert_eq!(tenancy(&pool, "claims", np).await, src_public);
+    assert_eq!(
+        security_events(&pool, "operator.workflows_reowned").await,
+        audits,
+        "no audit row"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A source-private generation of the lineage, with a private step only it
+/// executes: `--lineage` would take both into the target (the dry run says
+/// so), until the step is SEALED under the source's key. Then the lineage is
+/// held (a move does not re-key ciphertext), an `--apply` exits 3, and
+/// nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn lineage_holds_a_lineage_with_a_sealed_row(pool: PgPool) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    let dir = scratch_dir();
+    let (n0, n1, nc) = {
+        let mut c = pool.acquire().await.expect("acquire");
+        let n0 = workflow(&mut c, "missing", 0, None, fx.target, "group").await;
+        let n1 = workflow(&mut c, "missing", 1, Some(n0), fx.src, "group").await;
+        let nc = claim(
+            &mut c,
+            fx.operator,
+            fx.src,
+            "group",
+            2,
+            "a private step of the source's generation",
+        )
+        .await;
+        edge(&mut c, (n1, "workflow"), (nc, "claim"), "executes").await;
+        (n0, n1, nc)
+    };
+    let m = dir.join("lineage.jsonl");
+    let dry = lineage_run(&pool, &fx, &m, n0, None, &[]).await;
+    assert!(
+        dry.code == 0
+            && line_with(&dry.stdout, "WORKFLOW\t", &[&n1.to_string()])
+            && dry.stdout.contains("ELIGIBLE-WORKFLOW-ROWS\t1"),
+        "PREMISE: unsealed, the private generation moves: {}",
+        dry.show()
+    );
+
+    seal_claim(&pool, fx.src, nc).await;
+    let before = snapshot(&pool).await;
+    let audits = security_events(&pool, "operator.workflows_reowned").await;
+    let dry = lineage_run(&pool, &fx, &m, n0, None, &[]).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        line_with(
+            &dry.stdout,
+            "HELD-LINEAGE\tmissing\t",
+            &[&nc.to_string(), "sealed"]
+        ) && dry.stdout.contains("ELIGIBLE-WORKFLOW-ROWS\t0"),
+        "{}",
+        dry.show()
+    );
+    let r = lineage_run(&pool, &fx, &m, n0, Some("0"), &[]).await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    let src_private = (fx.src, "group".to_string());
+    assert_eq!(tenancy(&pool, "workflows", n1).await, src_private);
+    assert_eq!(tenancy(&pool, "claims", nc).await, src_private);
+    assert_eq!(snapshot(&pool).await, before, "nothing is written");
+    assert_eq!(
+        security_events(&pool, "operator.workflows_reowned").await,
+        audits
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `--lineage` is a catch-up MOVE of one lineage: refused without a head, with
+/// a names file, with `--visibility keep`, `--from-visibility group` or an
+/// `--after-manifest`, and in place; each before anything is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn lineage_refuses_every_other_shape(pool: PgPool) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    let dir = scratch_dir();
+    let (n0, _, _) = native_beside_public(&pool, &fx, fx.target).await;
+    let before = snapshot(&pool).await;
+    let m = dir.join("lineage.jsonl");
+    let names = names_file(&dir, &["missing"]);
+    let (target, operator) = (fx.target.to_string(), fx.operator.to_string());
+    let no_head = run_op(
+        &pool,
+        &[
+            "reown-workflows",
+            "--lineage",
+            "missing",
+            "--target-group",
+            &target,
+            "--operator",
+            &operator,
+            "--manifest-out",
+            m.to_str().unwrap(),
+            "--visibility",
+            "group",
+        ],
+    )
+    .await;
+    assert_ne!(no_head.code, 0, "{}", no_head.show());
+    assert!(
+        no_head.stderr.contains("expect-target-head"),
+        "{}",
+        no_head.show()
+    );
+    for (extra, why) in [
+        (
+            vec!["--canonical-names-file", names.to_str().unwrap()],
+            "cannot be used with",
+        ),
+        (vec!["--visibility", "keep"], "needs --visibility group"),
+        (
+            vec!["--from-visibility", "group"],
+            "does not take --from-visibility group",
+        ),
+        (
+            vec!["--after-manifest", m.to_str().unwrap()],
+            "does not take --after-manifest",
+        ),
+    ] {
+        let r = lineage_run(&pool, &fx, &m, n0, None, &extra).await;
+        assert_ne!(r.code, 0, "{extra:?}: {}", r.show());
+        assert!(r.stderr.contains(why), "{extra:?}: {}", r.show());
+    }
+    let src = fx.src.to_string();
+    let in_place = run_op(
+        &pool,
+        &[
+            "reown-workflows",
+            "--lineage",
+            "missing",
+            "--expect-target-head",
+            &n0.to_string(),
+            "--target-group",
+            &src,
+            "--operator",
+            &operator,
+            "--manifest-out",
+            m.to_str().unwrap(),
+            "--visibility",
+            "group",
+        ],
+    )
+    .await;
+    assert_eq!(in_place.code, 1, "{}", in_place.show());
+    assert!(
+        in_place.stderr.contains("between two groups"),
+        "{}",
+        in_place.show()
+    );
+    assert_eq!(snapshot(&pool).await, before, "nothing is written");
+    assert!(!m.exists());
     std::fs::remove_dir_all(&dir).ok();
 }
 

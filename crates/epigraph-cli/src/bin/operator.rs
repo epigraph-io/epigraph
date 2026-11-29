@@ -28,6 +28,7 @@
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
 //!   `split-paper` / `reverse-split-paper`,
+//!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -94,6 +95,10 @@
 //!         --target-group <team-uuid> --operator <uuid> [--from-group <uuid>] \
 //!         [--visibility keep|group] [--from-visibility public|group] \
 //!         --manifest-out reown-wf-1.jsonl [--apply --confirm-count N --ruling TEXT \
+//!         --reason TEXT]
+//!     epigraph-operator reown-workflows --lineage NAME --expect-target-head <workflow-uuid> \
+//!         --target-group <uuid> --operator <uuid> [--from-group <uuid>] --visibility group \
+//!         --manifest-out reown-wf-2.jsonl [--apply --confirm-count N --ruling TEXT \
 //!         --reason TEXT]
 //!     epigraph-operator reown-reverse --manifest reown-wf-1.jsonl [--apply]
 //!     epigraph-operator reown-seed claims --operator <uuid> --manifest-out seed-claims-1.jsonl \
@@ -189,6 +194,12 @@
 //!     epigraph-operator revoke-client --client <uuid> --reason TEXT [--apply]
 //!     epigraph-operator set-default-group --operator <uuid> --agent <uuid> [--agent <uuid> ...] \
 //!         (--group <uuid> | --private | --clear) [--apply]
+//!     epigraph-operator factor-audit --class B,D,E [--class C1,C2,C3] --operator <uuid> \
+//!         --manifest-out audit-dry.jsonl [--sample N]
+//!     epigraph-operator factor-audit --class ... --operator <uuid> --manifest-out audit-1.jsonl \
+//!         --apply --reviewed audit-dry.jsonl --ruling TEXT --reason TEXT
+//!     epigraph-operator factor-audit-reverse --manifest audit-1.jsonl --operator <uuid> \
+//!         --reason TEXT [--apply]
 //!     epigraph-operator privatization abort --plan <uuid> --actor <uuid> --assignment <uuid> \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator privatization revert --plan <uuid> --actor <uuid> --assignment <uuid> \
@@ -199,7 +210,7 @@ use clap::{Parser, Subcommand};
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, group_role, hide, human, legacy, link, passkey, privatization,
+    evidence_edges, factor_audit, group_role, hide, human, legacy, link, passkey, privatization,
     reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
     retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
     workflow_submitter, write_scopes,
@@ -1144,6 +1155,59 @@ enum Command {
         #[arg(long)]
         refuse_irreversible: bool,
     },
+    /// Classify the belief-propagation factors that do not match the edge
+    /// they name (A null source edge, A2 unparseable, B dangling, C1 pair, C2
+    /// type, C3 potential mismatch, D retracted edge, E a missing or retired
+    /// claim; the decomposition rows are never touched), and, with `--apply`,
+    /// delete the selected classes (C1-C3: delete, then mint the edge's factor
+    /// afresh with the edge trigger's mapping). A dry run writes the review
+    /// manifest; an apply deletes exactly what that reviewed dry run listed,
+    /// or nothing. Reversed exactly by `factor-audit-reverse`.
+    FactorAudit {
+        /// The classes to select (repeatable, or comma-separated): A, A2, B,
+        /// C1, C2, C3, D, E, or their full names.
+        #[arg(long = "class", required = true)]
+        classes: Vec<String>,
+        /// The person's agent id the act is attributed to (the audit row).
+        #[arg(long)]
+        operator: Uuid,
+        /// Where to write the manifest (must not exist): the review on a dry
+        /// run, the undo record on an apply (fsynced before the first write).
+        #[arg(long)]
+        manifest_out: PathBuf,
+        /// Perform the repair. Needs `--reviewed`, `--ruling`, `--reason`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's manifest: the live selection must
+        /// equal it, id for id and class for class.
+        #[arg(long)]
+        reviewed: Option<PathBuf>,
+        /// The decision this act carries out (manifest and audit row).
+        #[arg(long, default_value = "")]
+        ruling: String,
+        /// Why (manifest and audit row).
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// How many ids per class the run prints.
+        #[arg(long, default_value_t = 3)]
+        sample: usize,
+    },
+    /// Reverse one applied `factor-audit` manifest exactly (remove the
+    /// factors it minted, put back every factor it deleted, whole), or refuse
+    /// it whole and write nothing.
+    FactorAuditReverse {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The person's agent id the reversal is attributed to.
+        #[arg(long)]
+        operator: Uuid,
+        /// Why (audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Perform the reversal (otherwise it runs and rolls back).
+        #[arg(long)]
+        apply: bool,
+    },
     /// Move listed workflow LINEAGES (every generation, the plan claims they
     /// execute, the rows those carry, and their plan edges) out of the source
     /// group into a TEAM group, keeping every row's visibility
@@ -1155,8 +1219,26 @@ enum Command {
     ReownWorkflows {
         /// One `workflows.canonical_name` per line (`#` comments and blank
         /// lines ignored); only these lineages are ever touched.
-        #[arg(long)]
-        canonical_names_file: PathBuf,
+        #[arg(long, required_unless_present = "lineage", conflicts_with = "lineage")]
+        canonical_names_file: Option<PathBuf>,
+        /// Move ONE lineage into a target that already owns a generation of
+        /// it (a lineage every other act holds by design: the target may own
+        /// it natively). A catch-up MOVE (needs `--visibility group`, never
+        /// `--from-visibility group` or `--after-manifest`): the source's
+        /// public and private generations and their own rows narrow into the
+        /// target's private state beside the target's generations, which are
+        /// recorded as seen and never written. The dry run lists the source's
+        /// generations, the target's, and the target's head (its highest
+        /// generation there); a run is refused, with nothing written, unless
+        /// that head is `--expect-target-head`. A sealed row holds the
+        /// lineage. Audited and reversed exactly like every reown-workflows
+        /// act.
+        #[arg(long, requires = "expect_target_head")]
+        lineage: Option<String>,
+        /// With `--lineage`: the target's head of the lineage (a `workflows`
+        /// id) that the operator reviewed in the dry run.
+        #[arg(long, requires = "lineage")]
+        expect_target_head: Option<Uuid>,
         /// The team group the lineages move into: active, `kind = 'team'`, and
         /// `--operator` is a live admin of it. Or the source group itself, for
         /// an in-place narrowing (needs `--visibility group`).
@@ -1912,6 +1994,29 @@ async fn main_inner() -> anyhow::Result<i32> {
     if let Command::DeleteFrames { reason, .. } = &cli.command {
         delete_frames::validate_reason(reason)?;
     }
+    // factor-audit's options, refused before any connection.
+    if let Command::FactorAudit {
+        classes,
+        operator: op,
+        manifest_out,
+        apply,
+        reviewed,
+        ruling,
+        reason,
+        sample,
+    } = &cli.command
+    {
+        factor_audit::validate(&factor_audit::Options {
+            classes: factor_audit::parse_classes(classes)?,
+            manifest_out: manifest_out.clone(),
+            apply: *apply,
+            reviewed: reviewed.clone(),
+            operator: *op,
+            ruling: ruling.clone(),
+            reason: reason.clone(),
+            sample: *sample,
+        })?;
+    }
     // A grant names its window explicitly; refused before any connection.
     let window = if let Command::GrantRole {
         role,
@@ -1956,6 +2061,8 @@ async fn main_inner() -> anyhow::Result<i32> {
     // reown-workflows' options, likewise refused before any connection.
     let reown_wf_opts = if let Command::ReownWorkflows {
         canonical_names_file,
+        lineage,
+        expect_target_head,
         target_group,
         visibility,
         from_visibility,
@@ -1974,6 +2081,8 @@ async fn main_inner() -> anyhow::Result<i32> {
     {
         let o = reown_workflows::Options {
             names_file: canonical_names_file.clone(),
+            lineage: lineage.clone(),
+            expect_target_head: *expect_target_head,
             target: *target_group,
             operator: *op,
             from_group: *from_group,
@@ -1991,7 +2100,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             from_seed: false,
         };
         reown_workflows::validate(&o)?;
-        let names = reown_workflows::read_names_file(canonical_names_file)?;
+        let names = reown_workflows::read_names(&o)?;
         Some((o, names))
     } else {
         None
@@ -2029,7 +2138,9 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &common.reason,
             )?;
             let o = reown_workflows::Options {
-                names_file: PathBuf::new(),
+                names_file: None,
+                lineage: None,
+                expect_target_head: None,
                 target: *target_group,
                 operator: common.operator,
                 from_group: None,
@@ -3446,6 +3557,45 @@ async fn main_inner() -> anyhow::Result<i32> {
             }
             (None, None) => unreachable!("built above"),
         },
+        Command::FactorAudit {
+            classes,
+            operator: op,
+            manifest_out,
+            apply,
+            reviewed,
+            ruling,
+            reason,
+            sample,
+        } => {
+            let opts = factor_audit::Options {
+                classes: factor_audit::parse_classes(&classes)?,
+                manifest_out,
+                apply,
+                reviewed,
+                operator: op,
+                ruling,
+                reason,
+                sample,
+            };
+            factor_audit::validate(&opts)?;
+            factor_audit::run(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::FactorAuditReverse {
+            manifest,
+            operator: op,
+            reason,
+            apply,
+        } => {
+            let opts = factor_audit::ReverseOptions {
+                manifest,
+                apply,
+                operator: op,
+                reason,
+            };
+            factor_audit::reverse(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
+        }
         Command::ReownWorkflows { .. } => {
             let (opts, names) = reown_wf_opts.expect("built above");
             let report = reown_workflows::run(&mut conn, &opts, &names, &mut stdout).await?;

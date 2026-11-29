@@ -119,6 +119,34 @@
 //!   reverses it exactly, without arming 074's declassify guard (no claim
 //!   widens).
 //!
+//! # One lineage the target already owns (`--lineage`)
+//!
+//! A move holds, by design, a lineage with a generation the target owns in
+//! the TO state that no act on record moved there (`NotActed`): the target may
+//! own it natively, and no rule may hand the source's rows to a group on a
+//! shared name alone. `--lineage NAME --expect-target-head ID` is the
+//! explicit, audited act that takes such a lineage when the operator rules
+//! that it belongs with the target. It is a catch-up MOVE of that ONE lineage
+//! (`--visibility group`; never in place, never `--from-visibility group` or
+//! `--after-manifest`), and the reviewed head stands in for the act on
+//! record:
+//!
+//! * the dry run lists the source's generations (`LINEAGE-SOURCE`), the
+//!   target's generations in the TO state (`LINEAGE-TARGET`), and the target's
+//!   head, its highest generation there (`LINEAGE-TARGET-HEAD`);
+//! * any run whose plan finds a head other than `--expect-target-head` (or no
+//!   target generation at all) is refused before the manifest is created
+//!   (`StaleHead`, exit 1, nothing written); a head that changes after the
+//!   dry plan holds the lineage under the batch's lock (exit 3, nothing of it
+//!   written);
+//! * otherwise the source's generations are the catch-up's stray generations,
+//!   and every catch-up rule holds: only their own rows pass into the TO
+//!   state, a hand-off or a SEALED row holds the lineage (an `--apply` exits
+//!   3), and the target's generations are recorded as seen and never written;
+//! * the manifest header and the `security_events` row name the lineage, the
+//!   expected head and (the audit row) the head the plan found, and
+//!   `reown-reverse` restores the manifest exactly, as for every act here.
+//!
 //! # What moves, table by table
 //!
 //! * `workflows`: every generation of a listed lineage, which must all be in
@@ -162,7 +190,9 @@
 //!   generations' OWN rows ([`StrayScope`]): their `workflows` rows, the
 //!   source's private plan claims only they reach, and those claims' plan
 //!   edges among themselves, the lineage's TO rows and their author agent.
-//!   These go into exactly the TO state. Every other row keeps the hand-off
+//!   These go into exactly the TO state; in a MOVE a SEALED one holds the
+//!   lineage, as in a private move ([`Act::holds_sealed`]: a move does not
+//!   re-key ciphertext). Every other row keeps the hand-off
 //!   rule, so a catch-up never widens anything else: a private derived row
 //!   (evidence on a new step), a private edge to a row outside the plans, or
 //!   a private step the main act left holds the lineage, and an `--apply`
@@ -432,6 +462,13 @@ pub struct Act {
     /// `('group', source)`, the TO state `('group', target)`, and the target
     /// is another group ([`resolve_groups`]). Public input is never taken.
     pub from_private: bool,
+    /// `--lineage --expect-target-head` (a catch-up MOVE of ONE lineage the
+    /// target already owns a generation of): the `workflows` row the operator
+    /// expects to be the target's head of that lineage, i.e. its highest
+    /// generation in the TO state. It stands in for an act on record
+    /// ([`LineageHold::NotActed`]), and only while the target's head is
+    /// exactly this row ([`LineageHold::StaleHead`] otherwise).
+    pub expect_head: Option<Uuid>,
 }
 
 impl Act {
@@ -487,6 +524,17 @@ impl Act {
         self.source == self.target
     }
 
+    /// Whether a SEALED row holds its lineage ([`LineageHold::Sealed`]): in a
+    /// private move, and in a catch-up MOVE, whose stray generations' own
+    /// private rows pass to the target ([`StrayScope`]). A move never re-keys
+    /// ciphertext, so a sealed row the source owns would reach a group that
+    /// cannot decrypt it. In place nothing changes owner, and the public act
+    /// takes only public rows, which no seal names.
+    #[must_use]
+    pub fn holds_sealed(&self) -> bool {
+        self.from_private || (self.catch_up && !self.in_place())
+    }
+
     /// A seed-group act (`reown-seed workflows`; only [`resolve_groups`]'
     /// seed path yields the seed group as a source). It REUNITES: a lineage
     /// whose other generations the target already owns, public or private to
@@ -504,6 +552,9 @@ impl Act {
         if self.from_private {
             return "PRIVATE-MOVE";
         }
+        if self.expect_head.is_some() {
+            return "LINEAGE-MOVE-AND-NARROW";
+        }
         match (self.in_place(), self.visibility, self.catch_up) {
             (true, _, false) => "NARROW-IN-PLACE",
             (true, _, true) => "CATCH-UP-NARROW-IN-PLACE",
@@ -517,7 +568,15 @@ impl Act {
 /// Everything `reown-workflows` was told.
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub names_file: PathBuf,
+    /// `--canonical-names-file`; `None` with `--lineage`.
+    pub names_file: Option<PathBuf>,
+    /// `--lineage`: move this ONE lineage into a target that already owns a
+    /// generation of it (see [`Act::expect_head`]); needs
+    /// `--expect-target-head`.
+    pub lineage: Option<String>,
+    /// `--expect-target-head`: the target's head of `--lineage` the operator
+    /// reviewed. A run whose plan finds another head is refused.
+    pub expect_target_head: Option<Uuid>,
     pub target: Uuid,
     pub operator: Uuid,
     pub from_group: Option<Uuid>,
@@ -564,6 +623,47 @@ pub struct Options {
 pub fn validate(opts: &Options) -> anyhow::Result<()> {
     if opts.batch_size == 0 {
         bail!("--batch-size must be at least 1");
+    }
+    match (&opts.names_file, &opts.lineage) {
+        (Some(_), Some(_)) => {
+            bail!("--canonical-names-file and --lineage are exclusive: name the lineages one way")
+        }
+        // A seed-group act reads its names from the database.
+        (None, None) if !opts.from_seed => {
+            bail!("name the lineages: --canonical-names-file F, or --lineage NAME")
+        }
+        _ => {}
+    }
+    if let Some(l) = &opts.lineage {
+        if l.trim().is_empty() || l.trim() != l {
+            bail!("--lineage must be a canonical name, with no surrounding whitespace");
+        }
+        if opts.expect_target_head.is_none() {
+            bail!(
+                "--lineage needs --expect-target-head <workflow id>: the target's head of the \
+                 lineage that the dry run lists and the operator reviewed"
+            );
+        }
+        if opts.visibility != Visibility::Group {
+            bail!(
+                "--lineage needs --visibility group: it narrows the source's generations into \
+                 the target's private state, beside the target's own"
+            );
+        }
+        if opts.from_private {
+            bail!(
+                "--lineage does not take --from-visibility group: it is a catch-up move, which \
+                 takes the source's public and private generations alike"
+            );
+        }
+        if !opts.after_manifests.is_empty() {
+            bail!(
+                "--lineage does not take --after-manifest: the reviewed target head \
+                 (--expect-target-head) stands in for an act on record"
+            );
+        }
+    } else if opts.expect_target_head.is_some() {
+        bail!("--expect-target-head is for --lineage only");
     }
     if opts.catch_up && opts.visibility != Visibility::Group {
         bail!(
@@ -639,6 +739,18 @@ pub fn read_names_file(path: &Path) -> anyhow::Result<Vec<String>> {
         bail!("no canonical names in {}", path.display());
     }
     Ok(out)
+}
+
+/// The lineages a run names: `--lineage`, or the names file's.
+///
+/// # Errors
+/// As [`read_names_file`]; neither given.
+pub fn read_names(opts: &Options) -> anyhow::Result<Vec<String>> {
+    match (&opts.lineage, &opts.names_file) {
+        (Some(l), _) => Ok(vec![l.clone()]),
+        (None, Some(f)) => read_names_file(f),
+        (None, None) => bail!("name the lineages: --canonical-names-file F, or --lineage NAME"),
+    }
 }
 
 /// The source and target groups, refusing every combination this verb must
@@ -858,6 +970,14 @@ pub enum LineageHold {
     NotActed {
         target_gens: Vec<i32>,
     },
+    /// `--lineage`: the target's head of the lineage (its highest generation
+    /// in the TO state; `None` when it has none) is not
+    /// `--expect-target-head`. The run is refused ([`run`]), or, when the head
+    /// moved after the dry plan, the batch holds the lineage under its lock.
+    StaleHead {
+        expected: Uuid,
+        head: Option<(Uuid, i32)>,
+    },
     /// Some generations are in the TO state already and some in the FROM
     /// state.
     PartlyMoved {
@@ -962,6 +1082,18 @@ impl fmt::Display for LineageHold {
                     MOVE_CATCH_UP_HINT
                 }
             ),
+            Self::StaleHead { expected, head } => match head {
+                Some((id, g)) => write!(
+                    f,
+                    "--expect-target-head {expected} is stale: the target's head of this lineage \
+                     is {id} (generation {g}); review the dry run again; nothing is written"
+                ),
+                None => write!(
+                    f,
+                    "--expect-target-head {expected} is stale: the target owns no generation of \
+                     this lineage in this run's target state; nothing is written"
+                ),
+            },
             Self::NotActed { target_gens } => write!(
                 f,
                 "its generations in this run's target state ({target_gens:?}) were not moved there \
@@ -1169,6 +1301,20 @@ pub struct Plan {
     /// `--catch-up`: lineages with no stray generation (the main act's).
     pub skipped: Vec<String>,
     pub components: Vec<Component>,
+    /// `--lineage`: what the dry run lists of it.
+    pub lineage: Option<LineageView>,
+}
+
+/// `--lineage`'s generations as the plan found them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageView {
+    pub name: String,
+    /// The source's generations (its public and private states).
+    pub source: Vec<WfRow>,
+    /// The target's generations in the TO state.
+    pub target: Vec<WfRow>,
+    /// The target's head: its highest generation in the TO state.
+    pub head: Option<(Uuid, i32)>,
 }
 
 /// A tiny union-find over lineage names.
@@ -1704,6 +1850,29 @@ pub async fn plan(
             visibility: w.tenancy.visibility.clone(),
             catch_up,
         };
+        if let Some(expected) = act.expect_head {
+            // `--lineage`: refused unless the target's head is the reviewed
+            // one, before any other rule (a stale head refuses the run).
+            let head = to_g
+                .iter()
+                .max_by_key(|w| (w.generation, w.id))
+                .map(|w| (w.id, w.generation));
+            out.lineage = Some(LineageView {
+                name: name.clone(),
+                source: from_g
+                    .iter()
+                    .chain(priv_g.iter())
+                    .map(|w| (*w).clone())
+                    .collect(),
+                target: to_g.iter().map(|w| (*w).clone()).collect(),
+                head,
+            });
+            if head.map(|h| h.0) != Some(expected) {
+                out.held
+                    .push((name.clone(), LineageHold::StaleHead { expected, head }));
+                continue;
+            }
+        }
         if let Some(w) = other {
             out.held.push((
                 name.clone(),
@@ -1756,7 +1925,10 @@ pub async fn plan(
                 Some(w) => out.held.push((name.clone(), not_public(w, false))),
             }
             continue;
-        } else if !act.in_place() && !to_g.is_empty() && !to_g.iter().any(|w| acted.contains(&w.id))
+        } else if !act.in_place()
+            && act.expect_head.is_none()
+            && !to_g.is_empty()
+            && !to_g.iter().any(|w| acted.contains(&w.id))
         {
             // A stray lineage of a MOVE, but no act on record moved its TO
             // generations: the target may own it natively, so its source rows
@@ -1764,7 +1936,8 @@ pub async fn plan(
             // state, so a catch-up only narrows the source's own public rows
             // into it, and no act need be on record. Vacuous without a TO
             // generation: whether such a lineage is a catch-up's at all is
-            // the stray rule's alone.
+            // the stray rule's alone. With `--lineage` the reviewed target
+            // head (checked above) stands in for the act on record.
             out.held.push((
                 name.clone(),
                 LineageHold::NotActed {
@@ -2039,7 +2212,7 @@ pub async fn plan(
         kept_edges = n.kept;
         ev_edges = n.ev_edges;
         hand_offs = n.hand_offs;
-        if act.from_private {
+        if act.holds_sealed() {
             // Every plan claim the move started from (step members
             // included), every evidence row of one, every moving edge.
             hand_offs.extend(sealed_holds(conn, &cand, &ev_claim, &moving_edges).await?);
@@ -3134,7 +3307,7 @@ pub async fn run_batch(
         .await?;
     let lock_claims: Vec<Uuid> = planned.iter().flat_map(|c| c.claim_ids()).collect();
     fetch_claims(conn, &lock_claims, true).await?;
-    if act.from_private {
+    if act.holds_sealed() {
         // A seal inserted now would take FOR KEY SHARE on its row: the claims
         // (and moving edges, below) are locked FOR UPDATE already, and an
         // UPDATE's own lock does not block it, so the evidence rows are
@@ -3705,6 +3878,38 @@ pub fn exit_code(report: &RunReport, opts: &Options) -> i32 {
 }
 
 fn print_plan(out: &mut dyn std::io::Write, p: &Plan, act: &Act) -> anyhow::Result<usize> {
+    if let Some(v) = &p.lineage {
+        for (tag, gens) in [("LINEAGE-SOURCE", &v.source), ("LINEAGE-TARGET", &v.target)] {
+            for w in gens {
+                writeln!(
+                    out,
+                    "{tag}\t{}\t{}\tgeneration {}\t{}",
+                    v.name,
+                    w.id,
+                    w.generation,
+                    tuple_text(&w.tenancy)
+                )?;
+            }
+        }
+        let expected = act.expect_head.map(|h| h.to_string()).unwrap_or_default();
+        match v.head {
+            Some((id, g)) => writeln!(
+                out,
+                "LINEAGE-TARGET-HEAD\t{}\t{id}\tgeneration {g}\texpected {expected}\t{}",
+                v.name,
+                if Some(id) == act.expect_head {
+                    "MATCH"
+                } else {
+                    "STALE"
+                }
+            )?,
+            None => writeln!(
+                out,
+                "LINEAGE-TARGET-HEAD\t{}\tnone\t-\texpected {expected}\tSTALE",
+                v.name
+            )?,
+        }
+    }
     for (n, h) in &p.held {
         writeln!(out, "HELD-LINEAGE\t{n}\t{h}")?;
     }
@@ -3862,14 +4067,25 @@ pub async fn run(
         source,
         target,
         visibility: opts.visibility,
-        catch_up: opts.catch_up,
+        // `--lineage` is a catch-up move of one lineage.
+        catch_up: opts.catch_up || opts.lineage.is_some(),
         from_private: opts.from_private,
+        expect_head: opts.expect_target_head.filter(|_| opts.lineage.is_some()),
     };
+    if act.expect_head.is_some() && act.in_place() {
+        bail!(
+            "--lineage moves a lineage between two groups: --target-group {target} is the \
+             source group; refusing"
+        );
+    }
     tables::probe_session_switch(conn).await?;
-    let names_sha256 = if opts.from_seed {
-        sha256_hex(names.join("\n").as_bytes())
-    } else {
-        sha256_file(&opts.names_file)?
+    let names_sha256 = match (opts.from_seed, &opts.names_file, &opts.lineage) {
+        (true, _, _) => sha256_hex(names.join("\n").as_bytes()),
+        (false, Some(f), _) => sha256_file(f)?,
+        (false, None, Some(l)) => sha256_hex(format!("{l}\n").as_bytes()),
+        (false, None, None) => {
+            bail!("name the lineages: --canonical-names-file F, or --lineage NAME")
+        }
     };
     // A narrowing is enforced only where row security hides a `group` row.
     // `workflows` (183's `workflows_read`) is checked empirically by every
@@ -3915,6 +4131,13 @@ pub async fn run(
     )?;
     let eligible = print_plan(out, &p, &act)?;
     report.eligible_workflow_rows = eligible;
+    if let Some((_, h)) = p
+        .held
+        .iter()
+        .find(|(_, h)| matches!(h, LineageHold::StaleHead { .. }))
+    {
+        bail!("{h}. Refusing; nothing was written.");
+    }
     report.held_hand_off = p
         .held
         .iter()
@@ -4112,6 +4335,8 @@ pub async fn run(
         "from_visibility": act.from_state().visibility,
         "catch_up": act.catch_up,
         "act": act.name(),
+        "lineage": opts.lineage,
+        "expect_target_head": act.expect_head,
         "seed_source": opts.from_seed,
         "created_at": chrono::Utc::now().to_rfc3339(),
         "ruling": opts.ruling,
@@ -4142,6 +4367,9 @@ pub async fn run(
         "visibility": act.visibility.as_str(),
         "from_visibility": act.from_state().visibility,
         "catch_up": act.catch_up,
+        "lineage": opts.lineage,
+        "expect_target_head": act.expect_head,
+        "target_head_observed": p.lineage.as_ref().and_then(|v| v.head).map(|h| h.0),
         "behavioral_executions_unhidden": if report.behavioral_follow {
             report.behavioral_other_plans
         } else {
@@ -4579,6 +4807,12 @@ pub async fn reverse_manifest(
                 .and_then(Value::as_str)
                 .unwrap_or("public"),
         )?,
+        // The reversal never re-plans; the head only names the act.
+        expect_head: m
+            .header
+            .get("expect_target_head")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok()),
     };
     let rec = read_records(m, &specs, path)?;
     let (wf_ids, claim_ids, edge_ids) = (
@@ -5307,7 +5541,9 @@ mod tests {
 
     fn opts() -> Options {
         Options {
-            names_file: PathBuf::from("n"),
+            names_file: Some(PathBuf::from("n")),
+            lineage: None,
+            expect_target_head: None,
             target: Uuid::new_v4(),
             operator: Uuid::new_v4(),
             from_group: None,
@@ -5454,6 +5690,7 @@ mod tests {
             visibility: Visibility::Keep,
             catch_up: false,
             from_private: false,
+            expect_head: None,
         };
         assert_eq!(mv.to_state().visibility, "public");
         assert_eq!(mv.name(), "MOVE");
@@ -5500,6 +5737,7 @@ mod tests {
             visibility: Visibility::Group,
             catch_up: false,
             from_private: false,
+            expect_head: None,
         };
         let held = |prior: Tenancy, post: Tenancy, taken: bool| {
             hand_off(&act, &prior, &post, taken, false).is_some()
@@ -5545,6 +5783,7 @@ mod tests {
             visibility: Visibility::Group,
             catch_up: false,
             from_private: true,
+            expect_head: None,
         };
         assert_eq!(act.from_state(), t(1, "group", None));
         assert_eq!(act.to_state(), t(2, "group", None));
