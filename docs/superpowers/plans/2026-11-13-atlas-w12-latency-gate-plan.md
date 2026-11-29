@@ -1,5 +1,7 @@
 # Atlas W12: the latency budget as a gate
 
+**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). Landed through staging #923, which carried PR #827 (closed, not merged itself): `crates/epigraph-api/tests/atlas_latency_gate.rs`, `services/explorer/tests/atlas_latency.rs`.
+
 Backlog W12 824ac5ac (epic 8fa0282d). Stacked on `feat/atlas-w10` (#813), which
 carries W11 through `atlas/wave4-base`. Design:
 `docs/superpowers/specs/2026-11-12-atlas-nested-groups-and-subgraph-view-design.md`

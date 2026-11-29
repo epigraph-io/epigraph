@@ -78,8 +78,8 @@ pub fn no_agent_principal_refusal() -> ServiceError {
 }
 
 /// A principal-less caller (an unauthenticated listener's injected context,
-/// [`is_principal_less`]) without a write scope has no author that belongs to a
-/// human, so it writes nothing (batch HTTP-id). The per-tool scope gate refuses
+/// [`is_principal_less`]) has no author that belongs to a human, so it writes
+/// nothing, whatever scopes it carries (batch HTTP-id, backlog 1646c653). The per-tool scope gate refuses
 /// the same calls first; this is a second layer for the AUTHOR-STAMPED writes
 /// only, keyed on the resolver every author-stamped transaction goes through.
 #[must_use]

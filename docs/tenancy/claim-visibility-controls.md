@@ -14,9 +14,10 @@ Every caller-facing claim write lands `('public', <author's personal group>)`:
   `claim_helper::create_claim_idempotent`, which calls
   `ClaimRepository::default_decl_for_author`.
 * MCP `ingest_document*` resolves the same declaration in `tools/ingestion.rs`.
-* REST `POST /api/v1/submit` (`routes/submit.rs`) and the plain tier of `POST /api/v1/claims`
-  (`routes/claims.rs`) do the same. `/claims` has an encrypted tier (`privacy_tier` + `group_id`)
-  and nothing in between.
+* REST `POST /api/v1/submit` (`routes/submit.rs`) and `POST /api/v1/claims`
+  (`routes/claims.rs`) do the same. `/claims` had an encrypted create tier (`privacy_tier` +
+  `group_id`); it is retired (backlog 900c2cb0), and `privacy_tier: "fully_private"` is refused
+  with 400.
 
 The owner wants agents and API callers to write to their **team** by default, with `private`
 and `public` as explicit options. Owners must also be able to **publish** team work later.
@@ -135,9 +136,7 @@ Added to:
 * REST `POST /api/v1/submit`, as top-level `visibility` / `group_id` packet fields. They are
   **outside** `signable_bytes`: a routing choice of the authenticated caller, so existing
   signatures still verify. A team must also be writable by the caller's own stamp.
-* REST `POST /api/v1/claims`, on the plain tier only. There `group_id` names the team. The
-  `fully_private` tier refuses `visibility`, because its `group_id` is the sealing group. A
-  `derived_from` claim with no visibility named stays **public**: its parent must be public, and
+* REST `POST /api/v1/claims`. There `group_id` names the team. A `derived_from` claim with no visibility named stays **public**: its parent must be public, and
   `decompose_claims` posts its atoms that way. A non-public `derived_from` is refused as before.
 
 `submit_claim`, `memorize`, the batch entries, `POST /submit` and `POST /claims` responses gain

@@ -305,7 +305,7 @@ pub use workflow::{
     hierarchical_outcome_variance, validate_outcome_idempotency_key, ExecutedClaim,
     FlatWorkflowClaim, FrozenPlanEdgeRow, FrozenPlanRead, FrozenPlanRow,
     HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
-    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, ResolvedStep,
+    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, ReporterStanding, ResolvedStep,
     ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow, WorkflowRecallResult,
     WorkflowReferenceRow, WorkflowRepository,
 };

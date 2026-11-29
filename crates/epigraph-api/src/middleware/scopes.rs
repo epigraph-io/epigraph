@@ -1,9 +1,22 @@
-//! Scope enforcement middleware.
+//! Scope and authority guards called from route handlers.
 //!
-//! Usage: wrap route groups with `require_scope` or call `check_scopes`
-//! directly from handlers.
-
-use axum::{extract::Request, middleware::Next, response::Response};
+//! The standard way for a handler to require a scope is a `RequireScope*`
+//! extractor in its signature (`RequireScopeWrite`, `RequireScopeAdmin`, ...,
+//! defined with `require_scope_extractor!` in [`crate::middleware::bearer`]).
+//! An extractor rejects a wrong-scope request with 403 before any body
+//! extractor runs, so a scope failure is never a 422 (issue #128), and the
+//! gate is visible in the handler's signature.
+//!
+//! [`check_scopes`] is the inline form, for a scope with no extractor yet or a
+//! check that must run after the body is read. New handlers should not add
+//! one: `tests/inline_scope_check_ratchet.rs` holds the per-file count of
+//! inline `check_scopes(` and `has_scope(` calls under `src/routes/`, so the
+//! count can only fall. There is no route-layer scope middleware: bearer
+//! authentication is the router layer, and scope is checked per handler.
+//!
+//! The other guards here ([`require_owner_or_admin`],
+//! [`require_claim_act_authority`]) decide per-row authority, which a
+//! request-level extractor cannot.
 
 use crate::errors::ApiError;
 use crate::middleware::bearer::AuthContext;
@@ -73,29 +86,6 @@ pub fn require_claim_act_authority(
             claim_id,
             message: epigraph_auth::claim_act::not_claim_writer_message(claim_id, action),
         })
-}
-
-/// Middleware: check that the request has a specific scope.
-/// Use with `axum::middleware::from_fn`.
-pub async fn require_scope(
-    required_scope: &'static str,
-    request: Request,
-    next: Next,
-) -> Result<Response, ApiError> {
-    let auth = request
-        .extensions()
-        .get::<AuthContext>()
-        .ok_or(ApiError::Unauthorized {
-            reason: "No auth context".to_string(),
-        })?;
-
-    if !auth.has_scope(required_scope) {
-        return Err(ApiError::Forbidden {
-            reason: format!("Missing required scope: {required_scope}"),
-        });
-    }
-
-    Ok(next.run(request).await)
 }
 
 #[cfg(test)]

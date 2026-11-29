@@ -42,7 +42,9 @@ fn axis_vec(axis: usize) -> String {
     format!("[{}]", v.join(","))
 }
 
-async fn insert_workflow(pool: &PgPool, canonical_name: &str, truth_value: f64) -> Uuid {
+/// A `workflows` row; `retired` retires it as `deprecate_workflow` does
+/// (`retired_at`, backlog 99f6dd92).
+async fn insert_workflow(pool: &PgPool, canonical_name: &str, retired: bool) -> Uuid {
     let id = Uuid::new_v4();
     WorkflowRepository::insert_root(
         pool,
@@ -56,12 +58,11 @@ async fn insert_workflow(pool: &PgPool, canonical_name: &str, truth_value: f64) 
     )
     .await
     .expect("insert workflows row");
-    sqlx::query("UPDATE workflows SET truth_value = $1 WHERE id = $2")
-        .bind(truth_value)
-        .bind(id)
-        .execute(pool)
-        .await
-        .expect("set truth_value");
+    if retired {
+        WorkflowRepository::retire_if_live(pool, id)
+            .await
+            .expect("retire the workflows row");
+    }
     id
 }
 
@@ -105,7 +106,7 @@ async fn public_viewer(pool: &PgPool) -> Viewer {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn hierarchical_executions_reach_affinity(pool: PgPool) {
-    let wf = insert_workflow(&pool, "u033-affinity-live", 1.0).await;
+    let wf = insert_workflow(&pool, "u033-affinity-live", false).await;
     let q = axis_vec(0);
     let t0 = Utc::now();
     // Two successful reports, of 3 steps and 2 steps, plus one failed report.
@@ -141,8 +142,8 @@ async fn hierarchical_executions_reach_affinity(pool: PgPool) {
 async fn deprecated_hierarchical_workflows_stay_out_of_affinity(pool: PgPool) {
     // Same shape as the live case; only the deprecation differs, so a missing
     // row here is the truth_value filter and nothing else.
-    let live = insert_workflow(&pool, "u033-affinity-live-control", 1.0).await;
-    let dead = insert_workflow(&pool, "u033-affinity-deprecated", 0.05).await;
+    let live = insert_workflow(&pool, "u033-affinity-live-control", false).await;
+    let dead = insert_workflow(&pool, "u033-affinity-deprecated", true).await;
     let q = axis_vec(1);
     let t0 = Utc::now();
     insert_report(&pool, live, true, 2, t0, &q).await;
@@ -155,13 +156,13 @@ async fn deprecated_hierarchical_workflows_stay_out_of_affinity(pool: PgPool) {
     );
     assert!(
         hits.iter().all(|(id, _, _)| *id != dead),
-        "a deprecated (truth 0.05) workflow must not appear: {hits:?}"
+        "a deprecated (retired) workflow must not appear: {hits:?}"
     );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn hierarchical_affinity_respects_the_similarity_floor(pool: PgPool) {
-    let wf = insert_workflow(&pool, "u033-affinity-orthogonal", 1.0).await;
+    let wf = insert_workflow(&pool, "u033-affinity-orthogonal", false).await;
     insert_report(&pool, wf, true, 2, Utc::now(), &axis_vec(2)).await;
 
     // Positive control: the aligned query finds it, so a missing row below is
@@ -206,7 +207,7 @@ async fn flat_and_hierarchical_executions_are_scored_by_separate_queries(pool: P
     .fetch_one(&pool)
     .await
     .unwrap();
-    let hier = insert_workflow(&pool, "u033-affinity-beside-flat", 1.0).await;
+    let hier = insert_workflow(&pool, "u033-affinity-beside-flat", false).await;
     let q = axis_vec(4);
     let t0 = Utc::now();
     // Two flat reports (one row each) and one 2-step hierarchical report.
@@ -293,7 +294,7 @@ async fn flat_roots_keep_their_affinity_when_more_than_limit_hierarchical_roots_
     insert_report(&pool, flat, true, 1, t0, &tilted_vec(5, 0.9)).await;
     const LIMIT: i64 = 20;
     for i in 0..=LIMIT {
-        let hier = insert_workflow(&pool, &format!("u033-outranking-{i}"), 1.0).await;
+        let hier = insert_workflow(&pool, &format!("u033-outranking-{i}"), false).await;
         insert_report(&pool, hier, true, 1, t0, &q).await;
     }
 

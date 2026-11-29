@@ -461,6 +461,70 @@ async fn the_sweep_cli_is_a_dry_run_by_default_and_audits_each_applied_collapse(
     drop_login(&pool, &maint_role).await;
 }
 
+/// `--agent-scope` restricts what `--apply` collapses: the scoped agents'
+/// pair collapses and an identical-shaped pair by two other agents stays
+/// current. The flags reach the service sweep through the binary's
+/// conversion (backlog ac09c8d7); one that dropped the scope would collapse
+/// both pairs across every agent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_sweep_cli_collapses_only_within_its_agent_scope(pool: PgPool) {
+    let (app_role, app_url) = create_login(&pool, "epigraph_app").await;
+    let (maint_role, maint_url) = create_login(&pool, "epigraph_maintenance").await;
+    let (a1, a2, a3, a4, operator) = (
+        seed_agent(&pool).await,
+        seed_agent(&pool).await,
+        seed_agent(&pool).await,
+        seed_agent(&pool).await,
+        seed_agent(&pool).await,
+    );
+    // Two exact-restatement pairs on axes far apart, so neither is the
+    // other's neighbour.
+    let in_strong = seed_embedded(&pool, a1, "scoped twice", 0.9, &pgvec(0, 0.0)).await;
+    let in_weak = seed_embedded(&pool, a2, "scoped twice", 0.4, &pgvec(0, 0.001)).await;
+    let out_a = seed_embedded(&pool, a3, "unscoped twice", 0.9, &pgvec(4, 0.0)).await;
+    let out_b = seed_embedded(&pool, a4, "unscoped twice", 0.4, &pgvec(4, 0.001)).await;
+
+    let (op, s1, s2) = (operator.to_string(), a1.to_string(), a2.to_string());
+    let r = run(
+        SWEEP,
+        &[
+            "--acting-agent",
+            &op,
+            "--apply",
+            "--agent-scope",
+            &s1,
+            "--agent-scope",
+            &s2,
+        ],
+        &app_url,
+        Some(&maint_url),
+    );
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+    let report: serde_json::Value = serde_json::from_str(&r.stdout).expect("JSON report");
+    assert_eq!(report["pairs_marked"], 1, "{report}");
+    let supersedes: Option<Uuid> =
+        sqlx::query_scalar("SELECT supersedes FROM claims WHERE id = $1")
+            .bind(in_weak)
+            .fetch_one(&pool)
+            .await
+            .expect("weak");
+    assert_eq!(supersedes, Some(in_strong), "the scoped pair collapsed");
+    assert_eq!(
+        count(
+            &pool,
+            &format!(
+                "SELECT count(*) FROM claims WHERE is_current AND id IN ('{out_a}', '{out_b}')"
+            )
+        )
+        .await,
+        2,
+        "the out-of-scope pair was collapsed"
+    );
+
+    drop_login(&pool, &app_role).await;
+    drop_login(&pool, &maint_role).await;
+}
+
 // ── unmark_duplicate (backlog e8113079) ─────────────────────────────────────
 
 /// Two identical claims on their own embedding axis (so each pair is its own

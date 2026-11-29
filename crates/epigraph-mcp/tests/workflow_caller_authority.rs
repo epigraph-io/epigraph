@@ -257,20 +257,25 @@ async fn legacy_workflow(
     .expect("a step lineage")
 }
 
-/// The truth of every claim of a step lineage, in id order.
-async fn lineage_truths(pool: &PgPool, lineage: Uuid) -> Vec<f64> {
-    sqlx::query_scalar("SELECT truth_value FROM claims WHERE step_lineage_id = $1 ORDER BY id")
-        .bind(lineage)
-        .fetch_all(pool)
-        .await
-        .expect("lineage truths")
+/// Every `executes` edge into the lineage's claims, as `(edge, in force)`:
+/// what `delete_step` writes (it retires the head's membership edge; backlog
+/// 99f6dd92), so a refusal must leave it as it was.
+async fn lineage_members(pool: &PgPool, lineage: Uuid) -> Vec<(Uuid, bool)> {
+    sqlx::query_as(
+        "SELECT e.id, e.valid_to IS NULL FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE c.step_lineage_id = $1 AND e.relationship = 'executes' ORDER BY e.id",
+    )
+    .bind(lineage)
+    .fetch_all(pool)
+    .await
+    .expect("lineage members")
 }
 
 /// U005 (backlog 84b2a98d): a workflow with no recorded submitter has no
 /// submitter arm. Over the authenticated transport a `claims:write` caller
 /// that does not write its owner group may not mutate it. Before batch H-b
-/// every arm below was admitted with a WARN (`delete_step` drove the step's
-/// truth to 0.05). A writer of the row's owner group (here the agent that
+/// every arm below was admitted with a WARN (`delete_step` soft-deleted the
+/// step). A writer of the row's owner group (here the agent that
 /// ingested it, whose own group owns it) IS admitted: the owner-group writer
 /// arm, recorded as such.
 #[sqlx::test(migrations = "../../migrations")]
@@ -280,7 +285,7 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
     let (_stranger, stranger_token, stranger_viewer) = seed_caller(&pool, &["claims:write"]).await;
     let lineage = legacy_workflow(&pool, &server, &owner_viewer, &owner_token, "h3-legacy").await;
     let before = steps(&pool, "h3-legacy").await;
-    let truths = lineage_truths(&pool, lineage).await;
+    let members = lineage_members(&pool, lineage).await;
 
     let err = tools::step_ops::add_step(
         &server,
@@ -327,9 +332,9 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
         err.message
     );
     assert_eq!(
-        lineage_truths(&pool, lineage).await,
-        truths,
-        "the step's truth is untouched (not driven to 0.05)"
+        lineage_members(&pool, lineage).await,
+        members,
+        "the step's membership is untouched"
     );
 
     // A refined phase, as the admin arm's improve uses: the call differs from
@@ -377,11 +382,11 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
         "refused by the legacy rule on stdio too: {}",
         err.message
     );
-    assert_eq!(lineage_truths(&pool, lineage).await, truths);
+    assert_eq!(lineage_members(&pool, lineage).await, members);
 
     // CALIBRATION: the lineage the stranger was refused on IS deletable — the
-    // original ingester, a writer of the row's owner group, drives its head to
-    // 0.05 — so the refusals above were the authority gate, not an unknown
+    // original ingester, a writer of the row's owner group, retires its
+    // membership edge — so the refusals above were the authority gate, not an unknown
     // lineage.
     tools::step_ops::delete_step(
         &server,
@@ -394,14 +399,14 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
     )
     .await
     .expect("a writer of the owner group soft-deletes the same step");
-    let after = lineage_truths(&pool, lineage).await;
+    let after = lineage_members(&pool, lineage).await;
     assert_ne!(
-        after, truths,
+        after, members,
         "the owner-group writer's delete changed the lineage"
     );
     assert!(
-        after.iter().any(|t| (t - 0.05).abs() < 1e-9),
-        "its head is driven to 0.05: {after:?}"
+        after.iter().any(|(_, open)| !open),
+        "its membership edge is retired: {after:?}"
     );
 
     // The ORIGINAL ingester writes the row's owner group: admitted through

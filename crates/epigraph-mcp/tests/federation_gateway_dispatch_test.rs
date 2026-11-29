@@ -117,10 +117,7 @@ async fn the_http_manifest_of_a_bearer_caller_lists_the_federated_tool() {
 #[tokio::test]
 async fn the_unauthenticated_listener_lists_no_federated_tool() {
     let server = mounted_server("federated_probe").await;
-    let principal_less = epigraph_mcp::auth::unauthenticated_context(
-        Some(uuid::Uuid::new_v4()),
-        epigraph_mcp::auth::UnauthenticatedWrites::Refused,
-    );
+    let principal_less = epigraph_mcp::auth::unauthenticated_context(Some(uuid::Uuid::new_v4()));
     let listed = names(&server.manifest_for(true, Some(&principal_less)).await);
     assert!(
         !listed.contains("federated_probe"),

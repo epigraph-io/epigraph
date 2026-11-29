@@ -130,12 +130,14 @@ async fn a1_no_tier_a_tenancy_column_has_a_default_or_is_nullable(pool: PgPool) 
     // 33 -> 34 (backlog f214b84e): migration 347's harvester concepts table.
     // 34 -> 29 (backlog a6e3dba2): migration 354 drops the five harvester tables
     // (two of 062's tier A, 173's two, 347's one).
+    // 29 -> 30 (backlog 1b2a760b): migration 363's `workflow_outcome_reports`.
     assert_eq!(
-        covered, 29,
+        covered, 30,
         "expected the 25 tier-A tables from migration 062's tier_a array less the two \
          harvester tables migration 354 drops, plus migration 183's workflows (ruling \
          R-74), migration 210's three atlas_map_* tables, migration 240's \
-         behavioral_executions and migration 246's papers, to carry owner_group_id; \
+         behavioral_executions, migration 246's papers and migration 363's \
+         workflow_outcome_reports, to carry owner_group_id; \
          found {covered}. A different number means the tier-A set \
          moved, which is a D1 change and needs a decision, not a silent edit — and \
          it means A1 above was measured over the wrong population."

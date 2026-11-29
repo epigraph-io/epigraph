@@ -23,25 +23,33 @@
 
 use std::path::Path;
 
-/// `(file under src/tools, function)` for each maintenance tool: the function
-/// that SPENDS the session. For the dedup sweep that is `sweep`, which both the
-/// MCP tool body (`sweep_semantic_duplicates`, a thin wrapper that hands its
-/// session straight on) and the operator CLI of the same name call (batch
-/// W12a, operator decision D9). The wrapper is checked for pool names too, in
-/// [`WRAPPERS`].
+/// `(file relative to this crate's manifest, function)` for each maintenance
+/// tool: the function that SPENDS the session. For the dedup sweep that is the
+/// service crate's `dedup_sweep::sweep` (moved there with backlog ac09c8d7),
+/// which both this crate's tool body and the operator CLI of the same name
+/// call (batch W12a, operator decision D9). The wrappers on this side are
+/// checked for pool names too, in [`WRAPPERS`].
 const MAINTENANCE_TOOLS: &[(&str, &str)] = &[
-    ("cdst_maintenance.rs", "recompute_beliefs"),
-    ("dedup_sweep.rs", "sweep"),
-    ("embeddings.rs", "backfill_embeddings"),
+    ("src/tools/cdst_maintenance.rs", "recompute_beliefs"),
+    ("../epigraph-service/src/dedup_sweep.rs", "sweep"),
+    ("src/tools/embeddings.rs", "backfill_embeddings"),
 ];
 
-/// Tool bodies that take the session and hand it, whole, to a function in
-/// [`MAINTENANCE_TOOLS`]: they must name no pool, and must pass the session on.
-const WRAPPERS: &[(&str, &str, &str)] = &[(
-    "dedup_sweep.rs",
-    "sweep_semantic_duplicates",
-    "sweep(session,",
-)];
+/// Bodies that take the session and hand it, whole, on to a function in
+/// [`MAINTENANCE_TOOLS`] (directly, or through another wrapper here): they
+/// must name no pool, and must pass the session on.
+const WRAPPERS: &[(&str, &str, &str)] = &[
+    (
+        "src/tools/dedup_sweep.rs",
+        "sweep",
+        "epigraph_service::dedup_sweep::sweep(session,",
+    ),
+    (
+        "src/tools/dedup_sweep.rs",
+        "sweep_semantic_duplicates",
+        "sweep(session,",
+    ),
+];
 
 const POOL_NEEDLES: [&str; 4] = [
     "server.pool",
@@ -80,44 +88,45 @@ fn function_body<'a>(src: &'a str, name: &str) -> &'a str {
     &rest[..end]
 }
 
-fn tools_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools")
+fn source(file: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 #[test]
 fn the_three_maintenance_tools_name_no_server_pool() {
     let mut findings = Vec::new();
     for (file, func) in MAINTENANCE_TOOLS {
-        let src = std::fs::read_to_string(tools_dir().join(file)).expect("read tool source");
+        let src = source(file);
         let stripped = strip_line_comments(&src);
         let body = function_body(&stripped, func);
         for needle in POOL_NEEDLES {
             if body.contains(needle) {
-                findings.push(format!("tools/{file}::{func} names `{needle}`"));
+                findings.push(format!("{file}::{func} names `{needle}`"));
             }
         }
         assert!(
             body.contains("MaintenanceSession"),
-            "tools/{file}::{func} no longer takes a MaintenanceSession; the bypass viewer and \
+            "{file}::{func} no longer takes a MaintenanceSession; the bypass viewer and \
              its connection must arrive as one value"
         );
         assert!(
             body.contains("session.split()"),
-            "tools/{file}::{func} must take its connection and viewer from the session"
+            "{file}::{func} must take its connection and viewer from the session"
         );
     }
     for (file, func, hand_on) in WRAPPERS {
-        let src = std::fs::read_to_string(tools_dir().join(file)).expect("read tool source");
+        let src = source(file);
         let stripped = strip_line_comments(&src);
         let body = function_body(&stripped, func);
         for needle in POOL_NEEDLES {
             if body.contains(needle) {
-                findings.push(format!("tools/{file}::{func} names `{needle}`"));
+                findings.push(format!("{file}::{func} names `{needle}`"));
             }
         }
         assert!(
             body.contains("MaintenanceSession") && body.contains(hand_on),
-            "tools/{file}::{func} no longer hands its MaintenanceSession on whole (`{hand_on}`)"
+            "{file}::{func} no longer hands its MaintenanceSession on whole (`{hand_on}`)"
         );
     }
     assert!(

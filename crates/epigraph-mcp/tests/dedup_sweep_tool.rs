@@ -297,6 +297,59 @@ async fn transitive_similarity_forms_one_cluster(pool: PgPool) {
     assert_eq!(clusters[0]["duplicates"].as_array().unwrap().len(), 2);
 }
 
+/// `agent_scope` restricts what an executing sweep collapses: a pair by the
+/// scoped agents collapses, an identical-shaped pair by two other agents is
+/// left current. The tool's string scope reaches the service sweep through its
+/// conversion (`sweep_input`, backlog ac09c8d7), so a conversion that dropped
+/// the scope would collapse BOTH pairs across every agent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn agent_scope_limits_an_executing_sweep_to_the_scoped_agents(pool: PgPool) {
+    let (a1, a2, a3, a4) = (
+        seed_agent(&pool).await,
+        seed_agent(&pool).await,
+        seed_agent(&pool).await,
+        seed_agent(&pool).await,
+    );
+    // Two exact-restatement pairs on axes far apart, so neither is the
+    // other's neighbour.
+    let in_strong = seed(&pool, a1, "scoped pair", 0.9, &pgvec(0, 0.0), &[]).await;
+    let in_weak = seed(&pool, a2, "scoped pair", 0.4, &pgvec(0, 0.001), &[]).await;
+    let out_a = seed(&pool, a3, "unscoped pair", 0.9, &pgvec(4, 0.0), &[]).await;
+    let out_b = seed(&pool, a4, "unscoped pair", 0.4, &pgvec(4, 0.001), &[]).await;
+
+    let mut p = params(false);
+    p.agent_scope = Some(vec![a1.to_string(), a2.to_string()]);
+    let j = json_of(
+        sweep_semantic_duplicates(
+            &mut fixture::scoped_pool(&pool)
+                .await
+                .maintenance_session(epigraph_db::visibility::SystemReason::DedupSweep)
+                .await
+                .expect("a maintenance session over the test database"),
+            p,
+            acting_agent(&pool).await,
+        )
+        .await
+        .expect("sweep"),
+    );
+
+    assert_eq!(j["pairs_marked"], serde_json::json!(1), "{j}");
+    let supersedes: Option<Uuid> =
+        sqlx::query_scalar("SELECT supersedes FROM claims WHERE id = $1")
+            .bind(in_weak)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(supersedes, Some(in_strong), "the scoped pair collapsed");
+    let out_current: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM claims WHERE id = ANY($1) AND is_current")
+            .bind(vec![out_a, out_b])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(out_current, 2, "the out-of-scope pair was collapsed");
+}
+
 /// Policy exclusions: telemetry claims and document-structure rows never enter
 /// the sweep, and neither do already-superseded claims.
 #[sqlx::test(migrations = "../../migrations")]

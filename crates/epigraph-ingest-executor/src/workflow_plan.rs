@@ -69,6 +69,7 @@ pub async fn frozen_plan(
         goal: row.goal,
         parent_id: row.parent_id,
         truth_value: row.truth_value,
+        retired: row.retired_at.is_some(),
         submitter,
         edges: read.edges.into_iter().map(executes_edge).collect(),
         chain_order: read.chain_order,

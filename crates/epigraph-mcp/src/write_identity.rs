@@ -44,16 +44,18 @@
 //!
 //! # The principal-less listener (batch HTTP-id)
 //!
-//! The `--allow-unauthenticated-http` listener injects a context naming the
-//! listener's own signer (`auth::unauthenticated_context`). Measured at the
+//! The `--allow-unauthenticated-http` listener injects a principal-less
+//! context (`auth::unauthenticated_context`); it named the listener's own
+//! signer until backlog fe514fc3 gave it a zero-membership reader. Measured at the
 //! batch H-b tip (`scripts/e2e/probe-httpid.sh`, `unauth` arm), every write
 //! there was authored by that signer and owned by its personal group: an
 //! agent that belongs to no human. Since batch HTTP-id that context is
-//! read-only by default, and [`crate::server::EpiGraphMcpFull::write_identity`]
-//! refuses it without a write scope, so an HTTP write is authored only by an
-//! authenticated caller's own agent. `--allow-unauthenticated-writes` restores
-//! signer-authored writes for a trusted local socket; the listener gates keep
-//! that signer unlinked, so it never carries a human's authority.
+//! read-only, and [`crate::server::EpiGraphMcpFull::write_identity`] refuses
+//! any principal-less context whatever its scopes, so an HTTP write is
+//! authored only by an authenticated caller's own agent. Batch HTTP-id kept a
+//! write opt-in flag that restored signer-authored writes on a trusted local
+//! socket; backlog 1646c653 removed it, and `main` refuses to start when it is
+//! passed.
 //!
 //! # The ratchet
 //!

@@ -32,12 +32,19 @@
 //!
 //! 1. the key is carried by an attested `agent_keys` row: it must be an ACTIVE `signing`
 //!    key, inside its window now, of exactly one agent, and that agent signs
-//!    (the separate-signing-key shape the MCP server uses);
+//!    (the separate-signing-key shape the MCP server uses). Step 1 does NOT
+//!    check that the agent is the API's own: another server's active
+//!    `signing` key (the MCP server's separate key) resolves to that server's
+//!    agent with no refusal and no warning, because an API signer provisioned
+//!    with a `signing` row looks the same in the database. Only a distinct key
+//!    keeps the attribution apart (backlog d03c7e78 stays open for it);
 //! 2. otherwise the agent whose `agents.public_key` is the key. When that is
 //!    not a signer agent step 3 registered (display name
-//!    [`SIGNER_DISPLAY_NAME`]), the key is another agent's (the MCP server's,
-//!    an author's) and the API would sign as it: boot logs a WARNING
-//!    ([`NOT_A_DEDICATED_SIGNER`]) and still starts;
+//!    [`SIGNER_DISPLAY_NAME`]), the key is BORROWED: another agent's (the MCP
+//!    server's, an author's), and the API would sign as it. Boot REFUSES it
+//!    ([`NOT_A_DEDICATED_SIGNER`]; backlog d03c7e78) unless
+//!    [`ENV_ALLOW_BORROWED_SIGNER`] is exactly `1`, in which case it starts and
+//!    logs a WARNING naming the override ([`BORROWED_SIGNER_ALLOWED`]);
 //! 3. otherwise a new agent is registered with that public key (as the MCP
 //!    server does for its own key), named [`SIGNER_DISPLAY_NAME`], and boot
 //!    logs a WARNING ([`REGISTERED_A_SIGNER`]), so an unplanned rotation that
@@ -275,12 +282,52 @@ pub struct BootDecision {
     pub warnings: Vec<String>,
 }
 
-/// The warning when the key resolves to an agent that is not a dedicated API
-/// signer (step 2 with `dedicated: false`). Not a refusal: refusing to start
-/// over database state is an operator decision, not this module's default.
+/// The refusal when the key resolves to an agent that is not a dedicated API
+/// signer (step 2 with `dedicated: false`): a BORROWED key (backlog
+/// d03c7e78). With [`ENV_ALLOW_BORROWED_SIGNER`] set to `1` it is a warning
+/// instead, and [`BORROWED_SIGNER_ALLOWED`] follows it.
 pub const NOT_A_DEDICATED_SIGNER: &str = "is not a dedicated API signer agent: the API signs its \
      HTTP edges AS that agent. Ruling R-50 gives the API a SEPARATE signer agent; point the \
      variable at a key of the API's own";
+
+/// The variable that lets the server start on a borrowed key (one that is
+/// another agent's `agents.public_key`). Only the exact value `1` allows it;
+/// anything else, or unset, refuses the boot (backlog d03c7e78). The binary
+/// reads it and passes [`BorrowedSigner::from_env_value`] of it to [`boot`].
+pub const ENV_ALLOW_BORROWED_SIGNER: &str = "EPIGRAPH_API_ALLOW_BORROWED_SIGNER";
+
+/// The warning's tail when [`ENV_ALLOW_BORROWED_SIGNER`] let a borrowed key
+/// start the server.
+pub const BORROWED_SIGNER_ALLOWED: &str = "STARTING ANYWAY because \
+     EPIGRAPH_API_ALLOW_BORROWED_SIGNER=1 overrides the refusal: every HTTP edge and claim \
+     this server attests is attributed to that agent. Unset the override once the API has a \
+     key of its own";
+
+/// What boot does with a borrowed key ([`NOT_A_DEDICATED_SIGNER`]): refuse it
+/// (the default) or, under the operator's explicit override, start on it with
+/// a warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorrowedSigner {
+    /// Refuse to start on a borrowed key.
+    #[default]
+    Refuse,
+    /// Start on a borrowed key, warning that the override is in force.
+    Allow,
+}
+
+impl BorrowedSigner {
+    /// From the value of [`ENV_ALLOW_BORROWED_SIGNER`]: [`Allow`](Self::Allow)
+    /// for exactly `1`, otherwise [`Refuse`](Self::Refuse). `true`, ` 1` and
+    /// `yes` refuse, so a typo never grants the override.
+    #[must_use]
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        if value == Some("1") {
+            Self::Allow
+        } else {
+            Self::Refuse
+        }
+    }
+}
 
 /// The warning when boot registered a new signer agent (step 3).
 pub const REGISTERED_A_SIGNER: &str = "registered a NEW signer agent for the configured key. On \
@@ -289,11 +336,17 @@ pub const REGISTERED_A_SIGNER: &str = "registered a NEW signer agent for the con
      (docs/architecture/noun-claims-and-verb-edges.md, rotation)";
 
 /// The boot decision for `key_file` (the value of [`ENV_KEY_FILE`]; unset or
-/// empty means no key).
+/// empty means no key). `borrowed` says what to do with a borrowed key (step 2
+/// of the module docs, [`NOT_A_DEDICATED_SIGNER`]).
 ///
 /// # Errors
-/// When a key is configured and cannot be used (see the module docs).
-pub async fn decide(pool: &PgPool, key_file: Option<&str>) -> Result<BootDecision, String> {
+/// When a key is configured and cannot be used (see the module docs),
+/// including a borrowed key under [`BorrowedSigner::Refuse`].
+pub async fn decide(
+    pool: &PgPool,
+    key_file: Option<&str>,
+    borrowed: BorrowedSigner,
+) -> Result<BootDecision, String> {
     let Some(path) = key_file.map(str::trim).filter(|p| !p.is_empty()) else {
         return Ok(BootDecision {
             signer: None,
@@ -325,10 +378,19 @@ pub async fn decide(pool: &PgPool, key_file: Option<&str>) -> Result<BootDecisio
     }
     let mut warnings = Vec::new();
     match how {
-        SignerResolution::AgentPublicKey { dedicated: false } => warnings.push(format!(
-            "{ENV_KEY_FILE}: the key is the public key of agent {signer_id}, which \
-             {NOT_A_DEDICATED_SIGNER}"
-        )),
+        SignerResolution::AgentPublicKey { dedicated: false } => match borrowed {
+            BorrowedSigner::Refuse => {
+                return Err(format!(
+                    "{ENV_KEY_FILE}: the key is the public key of agent {signer_id}, which \
+                     {NOT_A_DEDICATED_SIGNER}. Set {ENV_ALLOW_BORROWED_SIGNER}=1 to start \
+                     anyway"
+                ))
+            }
+            BorrowedSigner::Allow => warnings.push(format!(
+                "{ENV_KEY_FILE}: the key is the public key of agent {signer_id}, which \
+                 {NOT_A_DEDICATED_SIGNER}. {BORROWED_SIGNER_ALLOWED}"
+            )),
+        },
         SignerResolution::Created => warnings.push(format!(
             "{ENV_KEY_FILE}: {REGISTERED_A_SIGNER} (agent {signer_id})"
         )),
@@ -420,21 +482,29 @@ pub fn spawn_admission_watch(pool: PgPool, signer: Arc<ApiEdgeSigner>, recheck_s
 }
 
 /// The API's signer from `key_file` (the value of [`ENV_KEY_FILE`]).
-/// `Ok(None)` when unset or empty. [`decide`] without its warnings.
+/// `Ok(None)` when unset or empty. [`decide`] without its warnings, and with
+/// no override: a borrowed key is refused.
 ///
 /// # Errors
 /// When a key is configured and cannot be used (see the module docs).
 pub async fn load(pool: &PgPool, key_file: Option<&str>) -> Result<Option<ApiEdgeSigner>, String> {
-    decide(pool, key_file).await.map(|d| d.signer)
+    decide(pool, key_file, BorrowedSigner::Refuse)
+        .await
+        .map(|d| d.signer)
 }
 
 /// [`decide`] on `key_file` (the value of [`ENV_KEY_FILE`], which
-/// `bin/server.rs` reads from the environment), for `bin/server.rs`: logs the
-/// outcome and each warning once, and exits the process non-zero on a
+/// `bin/server.rs` reads from the environment) and `borrowed` (from
+/// [`ENV_ALLOW_BORROWED_SIGNER`], read there too), for `bin/server.rs`: logs
+/// the outcome and each warning once, and exits the process non-zero on a
 /// configured key it cannot use. The only part not under test: the logging and
 /// the exit.
-pub async fn boot(pool: &PgPool, key_file: Option<&str>) -> Option<Arc<ApiEdgeSigner>> {
-    match decide(pool, key_file).await {
+pub async fn boot(
+    pool: &PgPool,
+    key_file: Option<&str>,
+    borrowed: BorrowedSigner,
+) -> Option<Arc<ApiEdgeSigner>> {
+    match decide(pool, key_file, borrowed).await {
         Ok(decision) => {
             for w in &decision.warnings {
                 tracing::warn!("{w}");
@@ -474,6 +544,31 @@ mod tests {
         // The error never echoes the file's content.
         let secretish = "zz".repeat(32);
         assert!(!parse_key_text(&secretish).unwrap_err().contains(&secretish));
+    }
+
+    /// Backlog d03c7e78: only the exact value `1` grants the borrowed-key
+    /// override; a near miss refuses, as unset does.
+    #[test]
+    fn only_exactly_1_allows_a_borrowed_signer() {
+        assert_eq!(
+            BorrowedSigner::from_env_value(Some("1")),
+            BorrowedSigner::Allow
+        );
+        for refused in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some(" 1"),
+            Some("yes"),
+        ] {
+            assert_eq!(
+                BorrowedSigner::from_env_value(refused),
+                BorrowedSigner::Refuse,
+                "{refused:?}"
+            );
+        }
+        assert_eq!(BorrowedSigner::default(), BorrowedSigner::Refuse);
     }
 
     #[test]

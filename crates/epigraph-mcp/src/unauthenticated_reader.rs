@@ -1,5 +1,6 @@
-//! The principal of the READ-ONLY `--allow-unauthenticated-http` listener: a
-//! dedicated agent that belongs to no group (backlog fe514fc3).
+//! The principal of the `--allow-unauthenticated-http` listener, which is
+//! always read-only: a dedicated agent that belongs to no group (backlog
+//! fe514fc3).
 //!
 //! # The decision
 //!
@@ -37,21 +38,21 @@
 //!   reaches the reader some other way (a derived membership) therefore closes
 //!   the listener; it never widens it.
 //!
-//! # The opt-in listener is different, on purpose
+//! # There is no other unauthenticated principal (backlog 1646c653)
 //!
-//! With `--allow-unauthenticated-writes` the listener's callers write as the
-//! listener's own signer (`auth::UnauthenticatedWrites::AsListenerSigner`), and
-//! a write's author must be the principal its viewer names
-//! (`EpiGraphMcpFull::write_identity`). That listener keeps the server agent as
-//! its principal, and so its group set. It is the explicit trusted-socket
-//! opt-in (e.g. the e2e harness), refused anywhere but a unix socket.
+//! Batch HTTP-id had a write opt-in flag whose listener kept the server agent
+//! as its principal: its callers wrote as that agent and read with its group
+//! set. It was removed, and `main` refuses to start when it is passed, so
+//! EVERY unauthenticated listener injects this reader. A caller that writes,
+//! or reads a group's rows, uses an authenticated (`--jwt-secret` /
+//! `--jwt-jwks`) listener, where it acts as its own agent.
 
 use std::sync::Arc;
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::auth::{ServerPrincipalSource, UnauthenticatedPrincipal, UnauthenticatedWrites};
+use crate::auth::{ServerPrincipalSource, UnauthenticatedPrincipal};
 
 /// The reader agent's public key: 32 ASCII bytes, chosen to be readable in an
 /// `agents` row rather than derived from a keypair. No private key for it is
@@ -62,7 +63,7 @@ pub const READER_PUBLIC_KEY: [u8; 32] = *b"epigraph-mcp:unauthenticated-rdr";
 /// The reader agent's `display_name`.
 pub const READER_DISPLAY_NAME: &str = "mcp-unauthenticated-reader";
 
-/// Resolves the dedicated zero-membership agent of the read-only
+/// Resolves the dedicated zero-membership agent of the
 /// `--allow-unauthenticated-http` listener (migration 241's reserved row).
 /// See the module doc.
 ///
@@ -166,24 +167,17 @@ impl ServerPrincipalSource for UnauthenticatedReader {
 }
 
 /// The principal the `--allow-unauthenticated-http` listener injects, as
-/// `main` builds it (and the tests that stand in for `main`).
+/// `main` builds it (and the tests that stand in for `main`): the dedicated
+/// zero-membership [`UnauthenticatedReader`] on `pool`. Public reads only.
 ///
-/// * [`UnauthenticatedWrites::Refused`] (the default): the dedicated
-///   zero-membership [`UnauthenticatedReader`] on `pool`. Public reads only.
-/// * [`UnauthenticatedWrites::AsListenerSigner`]: `server`, the listener's own
-///   signer, which its callers' writes are authored by.
+/// It takes no other principal source on purpose (backlog 1646c653): before
+/// it, a second arm handed the write opt-in listener the server agent, and
+/// with it the server agent's groups.
 ///
 /// Warmed once here; a failed warm-up is logged and retried per request.
-pub async fn listener_principal(
-    writes: UnauthenticatedWrites,
-    server: Arc<dyn ServerPrincipalSource>,
-    pool: PgPool,
-) -> UnauthenticatedPrincipal {
-    let source: Arc<dyn ServerPrincipalSource> = match writes {
-        UnauthenticatedWrites::Refused => Arc::new(UnauthenticatedReader::new(pool)),
-        UnauthenticatedWrites::AsListenerSigner => server,
-    };
-    let principal = UnauthenticatedPrincipal::lazily_from(source.clone()).with_writes(writes);
+pub async fn listener_principal(pool: PgPool) -> UnauthenticatedPrincipal {
+    let source: Arc<dyn ServerPrincipalSource> = Arc::new(UnauthenticatedReader::new(pool));
+    let principal = UnauthenticatedPrincipal::lazily_from(source.clone());
     match source.resolve_server_agent_id().await {
         Ok(id) => principal.warmed_with(id),
         Err(e) => {

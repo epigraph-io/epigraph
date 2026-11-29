@@ -37,7 +37,8 @@ pub struct UnthemedAssignmentPreviewRow {
 /// adding `member_count` / `centroid_dim` to `ClaimThemeRow` would make every
 /// existing `query_as::<_, ClaimThemeRow>` whose SELECT omits them fail when
 /// executed, not when compiled — the same hazard documented on `ClaimRow` in
-/// `claim.rs::list_by_belief_range`.
+/// `claim.rs` (which every `ClaimRow` statement avoids by projecting the one
+/// `claim_row_columns!` list).
 ///
 /// ## Why there is no stored count
 ///

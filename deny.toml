@@ -1,0 +1,80 @@
+# cargo-deny policy for the workspace (backlog 4ea6edba).
+#
+# Checked by the advisory `deny` job in .github/workflows/deny.yml, which runs
+#   cargo deny --locked check licenses bans sources
+# with the cargo-deny version pinned there. Run the same command locally to
+# see what the job sees.
+#
+# There is no [advisories] section and the job does not run that check:
+# RustSec advisories are cargo audit's (the `audit` job, triaged in
+# .cargo/audit.toml).
+
+[graph]
+# Every feature of every workspace crate (genai, tls, scratch, integration,
+# ...), so a dependency only a feature pulls in is checked too. No `targets`:
+# every platform's dependencies are checked, as Cargo.lock holds them.
+all-features = true
+
+[licenses]
+# The licences a dependency may be under. An SPDX expression passes when it
+# can be satisfied from this list (for `A OR B`, either one), so a crate under
+# "MIT OR Apache-2.0 OR LGPL-2.1-or-later" passes on MIT. A licence is added
+# here only when a dependency needs it and it is permissive; a weak-copyleft
+# licence is allowed per crate, under [[licenses.exceptions]], so a second
+# crate under it is a finding rather than silently allowed.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    # The data licence of the Mozilla root store (webpki-roots).
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+# Unpublished workspace crates (`publish = false`, e.g. the engine
+# integration tests) declare no licence and are not distributed.
+[licenses.private]
+ignore = true
+
+# MPL-2.0, a file-level copyleft: the passkey stack (webauthn-rs and its
+# parts). Its terms attach to these crates' own source files, which the
+# workspace uses unmodified from crates.io. Named per crate so that another
+# MPL-2.0 dependency is a finding to review, not silently allowed.
+[[licenses.exceptions]]
+crate = "webauthn-rs"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "webauthn-rs-core"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "webauthn-rs-proto"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "webauthn-attestation-ca"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "base64urlsafedata"
+allow = ["MPL-2.0"]
+
+[bans]
+# Every crate present in more than one version is listed as a warning: the
+# duplicates are visible on every run without making the job red on today's
+# tree. Turn this to "deny" (with `skip` entries for the accepted ones) to
+# make a NEW duplicate a finding.
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+# crates.io only: another registry or a git dependency is a finding.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
