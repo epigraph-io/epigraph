@@ -5655,6 +5655,30 @@ the commit that closes it. No block is open.
   the population whose old "soft delete" becomes a removal from the plan). Optional afterwards:
   the belief reset the undo runbook names. **Applied to throwaway databases only, NOT to any
   deployed database.**
+- **377**: `papers_source_digest` (backlog c9c19007, split 1/3 of 7c909c49). `papers.source_digest
+  text NULL` with the CHECK `papers_source_digest_blake3_hex` (64 lowercase hex, as
+  `blake3::Hash::to_hex` writes it): the unkeyed BLAKE3 of the exact UTF-8 `source_text` of the
+  FIRST Tier-1 document ingest that set it; NULL for a Tier-2 paper, a registered paper and every
+  earlier row (no backfill: nothing recorded the text). Set once: the BEFORE UPDATE trigger
+  `papers_source_digest_immutable` (`epigraph_papers_source_digest_guard()`, SECURITY INVOKER,
+  `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC) refuses changing a non-NULL value, to another
+  value or to NULL, for every session, with the SQLSTATE `PSD01` (message `PSD01: `, the paper id in
+  DETAIL; registered in `refusal_codes.rs` as a state refusal of `Family::Psd`). Column grants to
+  `epigraph_app`: INSERT and UPDATE on `source_digest` only (255's ratchet holds the role to INSERT
+  on every column but `licence`; the ingest walk sets the digest through
+  `PaperRepository::set_source_digest_if_null`, whose UPDATE is guarded on `IS NULL` and reports a
+  different stored value instead of meeting the trigger). First writer wins on a PUBLIC row, as for
+  the fill-only title (246's `papers_update` admits any session there). Operator correction: as the
+  migration login, disable the trigger, UPDATE, re-enable, in one transaction. Pinned by
+  `epigraph-db/tests/papers_source_digest_377.rs` (the application role sets a NULL digest on its
+  own paper, the same value is a no-op, another is reported and kept; PSD01 for a move or a clear
+  by the application role and the superuser; the CHECK; the undo twice against the catalog below
+  377, then 377 re-applied) and `paper_licence_operator_only.rs`'s catalog ratchet (UPDATE
+  allowlist now `title`, `journal`, `source_digest`). Undo: `docs/runbooks/377-undo.sql` (roll the
+  binary back FIRST; drops the trigger, its function and the column, losing every recorded
+  digest). **Deploy order:** migrate FIRST, then the binary: a 377 binary's ingest walk writes the
+  column and `query_paper` reads it, so on a database without it every Tier-1 ingest rolls back.
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

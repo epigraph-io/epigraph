@@ -292,6 +292,10 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the registry knows every code a caller answers (the ratchet ties the
     // two: tests/refusal_code_matches_ratchet.rs).
     in_42501("CX03", Answer::Route),
+    // Migration 377: `papers.source_digest` is set once. Answered by
+    // `PaperRepository::set_source_digest_if_null`, whose guarded UPDATE
+    // never meets it unless another writer moves the column.
+    sqlstate("PSD01", STATE),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
@@ -310,6 +314,8 @@ pub enum Family {
     Bug,
     /// `TGPnn`, migration 263: person team groups and invitations.
     Tgp,
+    /// `PSDnn`, migration 377: the set-once `papers.source_digest`.
+    Psd,
 }
 
 impl Family {
@@ -320,6 +326,7 @@ impl Family {
             Self::Csg => "CSG",
             Self::Bug => "BUG",
             Self::Tgp => "TGP",
+            Self::Psd => "PSD",
         }
     }
 
@@ -661,5 +668,15 @@ mod tests {
             assert_eq!(caller_refusal_code(other), None, "{other:?}");
             assert_eq!(supersede_refusal_code(other), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn the_source_digest_refusal_is_a_state_refusal_of_its_own_family() {
+        let psd = db("PSD01", "PSD01: x").expect("PSD01");
+        assert_eq!(psd.answer, Answer::Refused(RefusalKind::State));
+        assert!(Family::Psd.holds("PSD01"));
+        assert!(!Family::Tgp.holds("PSD01"));
+        // Carried by its SQLSTATE only.
+        assert_eq!(db("P0001", "PSD01: x"), None);
     }
 }
