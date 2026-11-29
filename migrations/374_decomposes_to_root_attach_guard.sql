@@ -20,50 +20,55 @@
 -- ===================================================================
 -- 2. THE GUARD (`edges_decomposes_to_root_attach_guard`)
 --
--- A SECURITY INVOKER BEFORE INSERT row trigger on `edges`. It refuses the
--- INSERT, DCR01 (SQLSTATE 42501), exactly when ALL of:
---   * the edge is `decomposes_to` (any spelling: `lower()`, so a writer that
---     is canonicalised later is still judged) from a claim to a claim. A
---     `decomposes_to` edge from any other node type is no parent in the
---     role rule, so it cannot take a root's place;
---   * the session is not privileged (`epigraph_bypass()`: a maintenance
---     member or a superuser, i.e. the seed, backfill and migration writers);
---   * the target claim is a ROOT: no in-force `decomposes_to` in-edge from a
---     CURRENT claim, the same root test the role rule uses
---     (`claim_role.rs::decomposed_from!`, canonical spelling);
+-- A SECURITY INVOKER BEFORE INSERT OR UPDATE row trigger on `edges`. It
+-- refuses the write, DCR01 (SQLSTATE 42501), exactly when ALL of:
+--   * the row as written is an IN-FORCE `decomposes_to` edge (any spelling:
+--     `lower()`, so a writer canonicalised later is still judged) from a
+--     claim to a claim. A `decomposes_to` edge from any other node type is no
+--     parent in the role rule, so it cannot take a root's place;
+--   * on UPDATE, the write MOVES or REVIVES it: a change of `source_id`,
+--     `source_type`, `target_id`, `target_type` or the relationship, or an
+--     edge that was out of force (`valid_to` in the past) put back in force.
+--     117 lets an edge's owner re-point it, so without this arm a writer
+--     inserts `S -> own claim` and re-points it onto another group's root.
+--     A retraction, a properties merge or a tenancy re-meet passes;
+--   * the session is not privileged: `epigraph_bypass()` (a maintenance
+--     member or a superuser: the seed, backfill and migration writers) on
+--     INSERT; on UPDATE, `epigraph_session_is_privileged_writer()` (114), the
+--     predicate the supersede, dedup and consolidate cascades already require
+--     (`require_privileged_session`) before they re-point in-edges onto the
+--     replacement or canonical claim, so none of them is refused here;
+--   * the target claim is a ROOT for some reader: it has no in-force PUBLIC
+--     `decomposes_to` in-edge from a CURRENT PUBLIC claim (other than the row
+--     being updated). That is the role rule's root test
+--     (`claim_role.rs::decomposed_from!`, canonical spelling) restricted to
+--     the parents EVERY reader can see. A private in-edge does not count even
+--     when the writer can read it: a reader who cannot would see the target
+--     as a root whose only parent is the new one, which is the attack;
 --   * the session does not write the target's owner group
 --     (115's caller-bound `epigraph_session_writes_node(id, 'claim')`).
 --
 -- So a writer may still decompose its own claim into new atoms it wrote (the
 -- atoms are its group's), attach anything under a node that already has a
--- parent, and attach above a root of a group it writes. A writer of the root's
--- group is the one who may change what the tree is.
+-- public parent, and attach above a root of a group it writes. A writer of
+-- the root's group is the one who may change what the tree is.
 --
--- WHY INVOKER. The in-edge probe runs under the caller's row security: an
--- in-edge the caller cannot read does not count, so the target reads as a
--- root and the attach is refused unless the caller writes the target. That
--- is the stricter answer (a hidden parent never lets an attach through), and
--- it discloses nothing: the refusal is the same for a hidden in-edge, a
--- hidden target and a missing target. A definer probe would have let the
--- caller learn whether a claim it may not read has a parent.
+-- INVOKER, no definer probe: the probe reads only public rows, which every
+-- session reads, so its answer does not depend on who asks, and it discloses
+-- nothing: the refusal is the same for a private parent, a hidden target and
+-- a missing target.
 --
--- WHAT IT DOES NOT GUARD.
---   * An UPDATE that re-points an existing edge (`target_id`) or renames its
---     relationship onto a root (117 section 1a lets the edge's owner re-point
---     it). The supersede and dedup migrations re-point in-edges onto the
---     replacement claim through that UPDATE; judging them here is a separate
---     decision for the operator, not this file's.
---   * An un-retract (`valid_to` back to NULL) of an edge written before the
---     guard.
---   * Existing rows: no edge already in the graph is judged or changed.
+-- WHAT IT DOES NOT GUARD: existing rows. No edge already in the graph is
+-- judged or changed; a tree some writer attached above before 374 stays as
+-- it is until an operator measures and retracts it.
 --
 -- Shape: plpgsql, SECURITY INVOKER, `SET search_path = pg_catalog, pg_temp`
 -- (271's rule for trigger functions), every relation and function
 -- schema-qualified. EXECUTE revoked from PUBLIC (a trigger function needs
 -- none to fire). It calls `epigraph_session_writes_node`, EXECUTE-granted to
--- `epigraph_app` and `epigraph_maintenance` by 115, only after the bypass and
--- root tests, so no other role reaches it unless that role inserts a
--- decomposes_to edge onto a root without bypass.
+-- `epigraph_app` and `epigraph_maintenance` by 115, only after the privilege
+-- and root tests, so no other role reaches it unless that role writes a
+-- decomposes_to edge onto a root without privilege.
 --
 -- The application reads DCR01 through `epigraph_db::refusal_codes`
 -- (`DECOMPOSES_TO_ROOT_ATTACH_REFUSED`): `From<sqlx::Error>` answers it as
@@ -72,10 +77,11 @@
 --
 -- ===================================================================
 -- DEPLOY: HOLD until the pre-deploy breakdown of backlog bf139ec8 and its
--- expected refusal rate are recorded (how many decomposes_to INSERTs by
--- non-privileged sessions land on a root of a group the writer does not
--- write: the decompose runner's `if_not_exists` dedup onto an existing
--- standalone claim, a document ingest's reuse of an existing claim).
+-- expected refusal rate are recorded (how many decomposes_to writes by
+-- non-privileged sessions land on a claim with no public parent in a group
+-- the writer does not write: the decompose runner's `if_not_exists` dedup
+-- onto an existing standalone claim, a document or workflow ingest reusing
+-- an existing claim, a cross-group attach under a privately parented node).
 -- No binary depends on it; a binary built without the DCR01 registry entry
 -- answers the refusal as the redacted 500.
 --
@@ -93,21 +99,39 @@ SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF pg_catalog.lower(NEW.relationship::text) IS DISTINCT FROM 'decomposes_to'
        OR NEW.source_type IS DISTINCT FROM 'claim'
-       OR NEW.target_type IS DISTINCT FROM 'claim' THEN
+       OR NEW.target_type IS DISTINCT FROM 'claim'
+       OR NOT (NEW.valid_to IS NULL OR NEW.valid_to > pg_catalog.now()) THEN
         RETURN NEW;
     END IF;
-    IF public.epigraph_bypass() THEN
+    IF TG_OP = 'UPDATE' THEN
+        -- Only a move onto a target, or a revival, attaches anything.
+        IF (NEW.source_id, NEW.source_type, NEW.target_id, NEW.target_type,
+            pg_catalog.lower(NEW.relationship::text))
+               IS NOT DISTINCT FROM
+           (OLD.source_id, OLD.source_type, OLD.target_id, OLD.target_type,
+            pg_catalog.lower(OLD.relationship::text))
+           AND (OLD.valid_to IS NULL OR OLD.valid_to > pg_catalog.now()) THEN
+            RETURN NEW;
+        END IF;
+        IF public.epigraph_session_is_privileged_writer() THEN
+            RETURN NEW;
+        END IF;
+    ELSIF public.epigraph_bypass() THEN
         RETURN NEW;
     END IF;
-    -- The role rule's root test: an in-force in-edge from a current claim.
+    -- The role rule's root test over the parents every reader sees: an
+    -- in-force public in-edge from a current public claim, not this row.
     IF EXISTS (SELECT 1
                  FROM public.edges e
                  JOIN public.claims p ON p.id = e.source_id
                 WHERE e.target_id = NEW.target_id
+                  AND e.id IS DISTINCT FROM NEW.id
                   AND e.source_type = 'claim'
                   AND e.target_type = 'claim'
                   AND e.relationship = 'decomposes_to'
                   AND (e.valid_to IS NULL OR e.valid_to > pg_catalog.now())
+                  AND e.visibility = 'public'
+                  AND p.visibility = 'public'
                   AND COALESCE(p.is_current, true)) THEN
         RETURN NEW;
     END IF;
@@ -124,5 +148,7 @@ REVOKE ALL ON FUNCTION public.epigraph_edges_decomposes_to_root_attach_guard() F
 
 DROP TRIGGER IF EXISTS edges_decomposes_to_root_attach_guard ON public.edges;
 CREATE TRIGGER edges_decomposes_to_root_attach_guard
-    BEFORE INSERT ON public.edges
+    BEFORE INSERT OR UPDATE OF source_id, source_type, target_id, target_type, relationship,
+                               valid_to
+    ON public.edges
     FOR EACH ROW EXECUTE FUNCTION public.epigraph_edges_decomposes_to_root_attach_guard();

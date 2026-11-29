@@ -10,9 +10,9 @@
 -- redacted 500, and its `decompose_claims` fails the refused parent's whole
 -- line instead of skipping one atom.
 --
--- WHAT GOES: the database's refusal of a `decomposes_to` edge onto a claim
--- that is the root of its tree, by a non-privileged session that does not
--- write the claim's group. A stamped workflow root attached above another
+-- WHAT GOES: the database's refusal of a `decomposes_to` edge inserted,
+-- re-pointed or revived onto a claim with no public parent, by a
+-- non-privileged session that does not write the claim's group. A stamped workflow root attached above another
 -- group's ordinary root can again make that whole tree procedural for every
 -- reader (`epigraph_db::repos::claim_role`).
 --

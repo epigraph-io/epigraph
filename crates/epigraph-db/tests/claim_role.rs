@@ -1752,3 +1752,211 @@ async fn a_bypass_session_may_attach_above_any_root(pool: PgPool) {
     let above = owned(&pool, h_writer, g, "G's claim").await;
     decomposes_to(&pool, above, root).await;
 }
+
+/// `writer` runs `sql` (binding `$1`, and `$2` when given) on an
+/// `epigraph_app` session stamped as [`app_edge`] stamps one; the rows it
+/// touched, or the database's error.
+async fn app_exec(
+    pool: &PgPool,
+    writer: Uuid,
+    sql: &'static str,
+    first: Uuid,
+    second: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    let v = Viewer::resolve(pool, writer).await.expect("resolve writer");
+    let csv = |ids: &[Uuid]| {
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let groups = csv(v.group_bind().expect("a scoped viewer"));
+    let writable = csv(v.writable_groups());
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        let got = async {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            sqlx::query(
+                "SELECT set_config('epigraph.group_ids', $1, true), \
+                        set_config('epigraph.writable_group_ids', $2, true), \
+                        set_config('epigraph.principal_id', $3, true)",
+            )
+            .bind(&groups)
+            .bind(&writable)
+            .bind(writer.to_string())
+            .execute(&mut *tx)
+            .await?;
+            let mut q = sqlx::query(sql).bind(first);
+            if let Some(second) = second {
+                q = q.bind(second);
+            }
+            let n = q.execute(&mut *tx).await?.rows_affected();
+            tx.commit().await?;
+            Ok(n)
+        }
+        .await;
+        (conn, got)
+    })
+    .await
+}
+
+/// [`assert_root_attach_refused`] for a statement that returns a row count.
+#[track_caller]
+fn assert_refused_write(got: Result<u64, sqlx::Error>, what: &str) {
+    assert_root_attach_refused(got.map(|_| Uuid::nil()), what);
+}
+
+/// The guard judges the edge as WRITTEN, not only as inserted: 117 lets an
+/// edge's owner re-point it, so G could insert `stamped -> G's own claim`
+/// (allowed, G writes it) and then move the edge onto H's root, or revive a
+/// retracted edge onto a node that has since become a root. Both are refused;
+/// a retraction and a properties merge on the same edge are not, and a
+/// privileged session's re-point (the supersede, dedup and consolidate
+/// cascades) is exempt.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_point_or_a_revival_onto_another_groups_root_is_refused(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let s = seed(&pool).await;
+    let (g_writer, g) = fixture::seed_agent_with_group(&pool, "claim-role-g").await;
+    let (h_writer, h) = fixture::seed_agent_with_group(&pool, "claim-role-h").await;
+
+    let root = owned(&pool, h_writer, h, "H's root").await;
+    let leaf = owned(&pool, h_writer, h, "H's leaf").await;
+    decomposes_to(&pool, root, leaf).await;
+    let stamped = public_claim_of(
+        &pool,
+        s.agent,
+        g,
+        "G's stamped workflow thesis",
+        serde_json::json!({"level": 0, "source_type": "workflow"}),
+    )
+    .await;
+    let own = owned(&pool, g_writer, g, "G's own claim").await;
+    let e = app_decomposes_to(&pool, g_writer, stamped, own)
+        .await
+        .expect("G attaches above its own root");
+
+    // A properties merge on the edge is no move.
+    assert_eq!(
+        app_exec(
+            &pool,
+            g_writer,
+            "UPDATE edges SET properties = COALESCE(properties, '{}'::jsonb) || '{\"k\": 1}' \
+             WHERE id = $1",
+            e,
+            None,
+        )
+        .await
+        .expect("a properties merge"),
+        1
+    );
+    // The re-point onto H's root is refused.
+    assert_refused_write(
+        app_exec(
+            &pool,
+            g_writer,
+            "UPDATE edges SET target_id = $2 WHERE id = $1",
+            e,
+            Some(root),
+        )
+        .await,
+        "G re-points its edge onto H's root",
+    );
+    assert_eq!(
+        roles(&pool, &viewer, &[root, leaf]).await[&root],
+        ClaimRole::Compound { spine: false }
+    );
+
+    // A revival: H's node has a public parent, so G may attach under it;
+    // G retracts its edge (passes), the parent goes, and G's revival of its
+    // edge onto what is now a root is refused.
+    let parent = owned(&pool, h_writer, h, "H's parent").await;
+    let node = owned(&pool, h_writer, h, "H's node").await;
+    let parent_edge = decomposes_to(&pool, parent, node).await;
+    let attached = app_decomposes_to(&pool, g_writer, stamped, node)
+        .await
+        .expect("attaching under a node with a public parent");
+    app_exec(
+        &pool,
+        g_writer,
+        "UPDATE edges SET valid_to = now() WHERE id = $1",
+        attached,
+        None,
+    )
+    .await
+    .expect("a retraction is no attach");
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(parent_edge)
+        .execute(&pool)
+        .await
+        .expect("retire the node's parent");
+    assert_refused_write(
+        app_exec(
+            &pool,
+            g_writer,
+            "UPDATE edges SET valid_to = NULL WHERE id = $1",
+            attached,
+            None,
+        )
+        .await,
+        "G revives its edge onto a node that is now a root",
+    );
+
+    // Privileged (the harness superuser, as the cascades' maintenance
+    // connection): exempt.
+    sqlx::query("UPDATE edges SET target_id = $2 WHERE id = $1")
+        .bind(e)
+        .bind(root)
+        .execute(&pool)
+        .await
+        .expect("a privileged re-point");
+}
+
+/// Only a parent EVERY reader can see makes a claim a non-root for the
+/// guard. A private parent the writer can read does not count: a reader who
+/// cannot read it would see the claim as a root whose only parent is the new
+/// one, so the new parent's stamp would decide the tree for that reader.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_parent_does_not_make_a_root_attachable(pool: PgPool) {
+    let s = seed(&pool).await;
+    let (g_writer, g) = fixture::seed_agent_with_group(&pool, "claim-role-g").await;
+    let (h_writer, h) = fixture::seed_agent_with_group(&pool, "claim-role-h").await;
+
+    let root = owned(&pool, h_writer, h, "H's public root").await;
+    // A G-private claim decomposes into it (written privileged, so the edge
+    // takes the private meet and G's writer can read it).
+    let private_parent = claim_full(
+        &pool,
+        &s,
+        "G-private parent",
+        serde_json::json!({}),
+        &[],
+        Some(g),
+        true,
+    )
+    .await;
+    let hidden = decomposes_to(&pool, private_parent, root).await;
+    let vis: String = sqlx::query_scalar("SELECT visibility::text FROM edges WHERE id = $1")
+        .bind(hidden)
+        .fetch_one(&pool)
+        .await
+        .expect("edge visibility");
+    assert_eq!(vis, "group", "the in-edge is private");
+    let stamped = public_claim_of(
+        &pool,
+        s.agent,
+        g,
+        "G's stamped workflow thesis",
+        serde_json::json!({"level": 0, "source_type": "workflow"}),
+    )
+    .await;
+    assert_root_attach_refused(
+        app_decomposes_to(&pool, g_writer, stamped, root).await,
+        "a private parent G can read does not count",
+    );
+    // Calibration: a public parent does.
+    let public_parent = owned(&pool, h_writer, h, "H's public parent").await;
+    decomposes_to(&pool, public_parent, root).await;
+    app_decomposes_to(&pool, g_writer, stamped, root)
+        .await
+        .expect("a public parent makes it a non-root");
+}

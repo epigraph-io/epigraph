@@ -187,12 +187,12 @@ macro_rules! procedural_root_stamp {
 /// cannot tell apart by itself is a stamped claim attached above an ordinary
 /// ROOT: that root then has an in-edge, and the stamped claim is the only
 /// root left. The database closes that write (migration 374,
-/// `edges_decomposes_to_root_attach_guard`): a `decomposes_to` INSERT onto a
-/// claim that is a root by this same test is refused `DCR01` unless the
-/// session writes the root's group or is privileged, so only a writer of a
-/// tree's own group can put a claim above its root. Still open: an UPDATE
-/// that re-points an existing edge onto a root (the edge owner's re-point,
-/// migration 117), and edges written before 374.
+/// `edges_decomposes_to_root_attach_guard`): a `decomposes_to` edge INSERTED,
+/// re-pointed or revived onto a claim with no in-force public in-edge from a
+/// current public claim (this root test over the parents every reader sees)
+/// is refused `DCR01` unless the session writes the claim's group or is
+/// privileged, so only a writer of a tree's own group can put a claim above
+/// its root. Edges written before 374 are not judged.
 macro_rules! is_procedural {
     () => {
         concat!(
