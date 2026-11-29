@@ -121,6 +121,14 @@ pub const AK03: &str = "AK03";
 /// routes answer it as the not-found every other miss gets.
 pub const PROMPT_HISTORY_REFUSED: &str = "AID06";
 
+/// `AGS01: ` as `42501` (migration 370): once `agent_scope_arming` is armed,
+/// an agent wrote through a door (claims, evidence, edges, labels, share or
+/// publicize) for a group where it holds no live declared scope of that
+/// action class (356's `agent_scopes`), or under another isolation level than
+/// READ COMMITTED. Raised from triggers on every write path, so the REST and
+/// MCP error mappings answer it (403, and a coded caller error), not a route.
+pub const AGENT_SCOPE_REFUSED: &str = "AGS01";
+
 /// How a refusal carries its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
@@ -292,6 +300,10 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the registry knows every code a caller answers (the ratchet ties the
     // two: tests/refusal_code_matches_ratchet.rs).
     in_42501("CX03", Answer::Route),
+    // Migration 370: the declared agent scope arm of the write doors, as
+    // 42501, answered by the REST and MCP error mappings (any write path can
+    // reach it).
+    in_42501(AGENT_SCOPE_REFUSED, Answer::Route),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and

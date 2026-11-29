@@ -5567,6 +5567,34 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **370**: `agent_scope_write_doors` (backlogs 30ef13a8, f363aea6; splits 2/5 and 3/5 of the
+  f8cde19f scope model). Enforces 356's declared agent scopes at the write doors once
+  `agent_scope_arming.armed` is true; installed state (disarmed) changes nothing. The check
+  `epigraph_require_agent_scope(agent, group, class)` (SECURITY DEFINER, maintenance-owned,
+  `pg_catalog, pg_temp`, EXECUTE for its owner only) returns when disarmed, for no agent, for a
+  privileged session (`epigraph_bypass()`) and for a human (registered human operator, or
+  `agent_type` 'human' / 'role'); otherwise it admits only a live `agent_scopes` row (agent, group,
+  class) at `clock_timestamp()` under READ COMMITTED, and refuses `AGS01` (42501) naming the
+  agent, the class and the group. Doors: `claim_write` in `epigraph_require_writer_scope` (361's
+  body plus one first statement; reached only while the operator binding is armed);
+  `evidence_write`, `edge_write` and `label_write` as AFTER ROW triggers
+  (`evidence_agent_scope_door` INSERT/UPDATE, `edges_agent_scope_door` INSERT/UPDATE,
+  `claims_agent_scope_label_door` UPDATE OF labels when changed) on the INVOKER body
+  `epigraph_agent_scope_row_door(class)`, which checks only statements run as the application
+  role and asks the principal-bound wrapper `epigraph_require_session_agent_scope(group, class)`
+  (EXECUTE for `epigraph_app`) about `epigraph_principal_id()`; the group is the row's
+  `owner_group_id`, or the writer's own group for a `('public', world)` row; `share_publicize` in
+  `epigraph_publicize_claims` (each owner group widened) and `epigraph_share_claims_with_team` (the
+  home group), 354's bodies plus one statement each. 123's membership door
+  (`epigraph_require_operator_scope`) is unchanged: it takes no class. Each restated body minus its
+  statement is its predecessor's md5 (precondition 55000 otherwise). `AGS01` is registered in
+  `refusal_codes.rs` and answered 403 (REST) and as a coded caller error (MCP). Pinned by
+  `epigraph-db/tests/agent_scope_write_doors.rs`. Undo: `docs/runbooks/370-undo.sql` (run BEFORE
+  361's, 356's and 354's). **Arming** (operator, not done here): superuser `UPDATE
+  agent_scope_arming SET armed = true, ...` after every writing agent holds its rows; evidence
+  writes also write an edge (edge_write), and claim_write needs the operator binding armed.
+  **Deploy order:** either; the binary's 403 mapping is needed only before arming. **Applied to
+  throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -698,7 +698,16 @@ async fn disarm(conn: &mut sqlx::PgConnection) {
 /// 126 names two harvester tables that migration 354 dropped, so its file
 /// re-runs only where they exist: `docs/runbooks/354-undo.sql` recreates them
 /// (in their pre-354 shape, 126's elevated policies included) before a rerun.
+/// 370 re-states two of 354's bodies, so its undo runs first.
 async fn restore_126_tables(pool: &PgPool) {
+    let undo_370 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/370-undo.sql"),
+    )
+    .expect("370-undo.sql");
+    sqlx::raw_sql(&undo_370)
+        .execute(pool)
+        .await
+        .expect("the 370 undo applies at head");
     let undo = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/354-undo.sql"),
     )

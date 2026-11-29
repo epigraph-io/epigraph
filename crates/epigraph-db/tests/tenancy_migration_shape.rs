@@ -905,9 +905,18 @@ async fn no_public_hnsw_index_exists(pool: PgPool) {
 /// asserted as `indisvalid` above instead.)
 ///
 /// 062 names two harvester tables migration 354 dropped, so the replay first
-/// recreates them with `docs/runbooks/354-undo.sql` (their pre-354 shape).
+/// recreates them with `docs/runbooks/354-undo.sql` (their pre-354 shape),
+/// after `docs/runbooks/370-undo.sql` (370 re-states two of 354's bodies).
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_062_is_idempotent(pool: PgPool) {
+    let undo_370 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/370-undo.sql"),
+    )
+    .expect("370-undo.sql");
+    sqlx::raw_sql(&undo_370)
+        .execute(&pool)
+        .await
+        .expect("the 370 undo applies at head");
     let undo = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/354-undo.sql"),
     )
