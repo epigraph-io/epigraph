@@ -535,13 +535,9 @@ pub async fn require_outsider_write_group(
     }
 }
 
-/// The refusal [`require_outsider_write_group`] answers, shared with the HTTP
-/// route.
-pub const OUTSIDER_WITHOUT_GROUP: &str =
-    "you have no authority over this workflow (its submitter, the submitter's operator, an \
-     agent acting for either, a writer of its owner group, or an admin), so your report and its \
-     step rows are owned by your own group and readable only there; you write no such group \
-     (no live personal group). Nothing was written.";
+/// The refusal [`require_outsider_write_group`] answers; the HTTP route
+/// answers the same text from [`epigraph_db::ReporterStanding`].
+pub const OUTSIDER_WITHOUT_GROUP: &str = epigraph_db::ReporterStanding::OUTSIDER_WITHOUT_GROUP;
 
 /// The `goal_text` the step rows fall back to when a report names no goal.
 const GOAL_PLACEHOLDER: &str = "hierarchical";

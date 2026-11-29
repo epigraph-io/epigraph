@@ -1740,7 +1740,7 @@ pub async fn report_hierarchical_outcome(
             .is_none()
     {
         return Err(ApiError::Forbidden {
-            reason: epigraph_mcp::tools::workflow_hierarchical::OUTSIDER_WITHOUT_GROUP.to_string(),
+            reason: epigraph_db::ReporterStanding::OUTSIDER_WITHOUT_GROUP.to_string(),
         });
     }
     let quality = request.quality.unwrap_or(if success { 1.0 } else { 0.0 });
@@ -3388,8 +3388,8 @@ async fn workflow_authority(
 }
 
 /// A hierarchical outcome reporter's standing over the workflow (migration
-/// 363, backlog 1b2a760b; the MCP twin is
-/// `epigraph_mcp::tools::workflow_authority::ReporterAuthority`), decided by
+/// 363, backlog 1b2a760b; the MCP twin is `ReporterAuthority` in the MCP
+/// crate's `tools/workflow_authority.rs`), decided by
 /// [`workflow_authority`] on the report's own transaction and NEVER refusing:
 /// a caller it would refuse is an
 /// [`epigraph_db::ReporterStanding::Outsider`], whose report is private to its

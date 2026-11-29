@@ -385,6 +385,15 @@ pub enum ReporterStanding {
 }
 
 impl ReporterStanding {
+    /// The refusal both report transports answer an [`Self::Outsider`] that
+    /// writes no default group, before any row is written. Kept here, below
+    /// both front ends, so neither names the other's crate.
+    pub const OUTSIDER_WITHOUT_GROUP: &'static str =
+        "you have no authority over this workflow (its submitter, the submitter's operator, an \
+         agent acting for either, a writer of its owner group, or an admin), so your report and \
+         its step rows are owned by your own group and readable only there; you write no such \
+         group (no live personal group). Nothing was written.";
+
     /// The rows are the reporter's, not the plan's (`reporter_owned`).
     #[must_use]
     pub const fn reporter_owned(self) -> bool {
