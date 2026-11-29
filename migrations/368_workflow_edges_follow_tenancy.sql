@@ -53,9 +53,14 @@
 --      see only the edges the re-tenanting session's stamp reads.
 --   2. One opt-out, for a caller that re-meets the edges itself: a
 --      PRIVILEGED session (`epigraph_bypass()`, keyed on session_user) that
---      sets the transaction-local `epigraph.workflow_edges_remeet` to
---      `caller` around its `workflows` UPDATE (074's `allow_declassify`
---      shape). `reown-workflows` does, forward and reverse: it narrows the
+--      sets `epigraph.workflow_edges_remeet_xact` to ITS OWN transaction id
+--      (`pg_current_xact_id()::text`) around its `workflows` UPDATE. The
+--      value names one transaction, so the opt-out cannot outlive it: a
+--      session-level `SET`, an `ALTER ROLE ... SET`, or a `-c` option on a
+--      connection string holds a fixed value that no later transaction's id
+--      matches, and a constant such as `on` matches none (the
+--      `epigraph.atlas_layout_bumped_xact` shape, 197).
+--      `reown-workflows` does, forward and reverse: it narrows the
 --      plan's workflow-only edges itself, compare-and-swapped on their prior,
 --      and its census counts every update on `edges` against its plan, so a
 --      trigger write ahead of it (or a second write of an edge between a
@@ -136,9 +141,11 @@ BEGIN
     -- census accounts for every edge write it makes. `epigraph_bypass()`
     -- reads session_user, so no application session can opt out, through a
     -- definer or otherwise.
+    -- The marker must name THIS transaction (section 1, item 2), so a
+    -- session-, role- or connection-level setting never opts out.
     IF public.epigraph_bypass()
-       AND COALESCE(pg_catalog.current_setting('epigraph.workflow_edges_remeet', true), '')
-           = 'caller' THEN
+       AND pg_catalog.current_setting('epigraph.workflow_edges_remeet_xact', true)
+           = pg_catalog.pg_current_xact_id()::text THEN
         RETURN NULL;
     END IF;
     -- 354's arm (d) statement, byte for byte but for `e2`: the edges with the

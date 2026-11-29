@@ -5582,17 +5582,20 @@ the commit that closes it. No block is open.
   the meet is `group` and the triple differs, so it narrows or moves and never widens (the
   privatization restore and the `reown-workflows` reversal widen their own edges). It refuses
   42501 without `epigraph_definer_bypass()`. One opt-out: a privileged SESSION
-  (`epigraph_bypass()`) that sets the transaction-local `epigraph.workflow_edges_remeet = 'caller'`
-  around its `workflows` UPDATE; `reown-workflows` does, forward and reverse, because it writes
-  and counts those edges itself (without it the trigger's writes break the tool's
-  compare-and-swap and census on every narrowing batch). The privatization batch needs none: its
+  (`epigraph_bypass()`) that sets `epigraph.workflow_edges_remeet_xact` to its own transaction id
+  (`pg_current_xact_id()`, 197's `atlas_layout_bumped_xact` shape) around its `workflows` UPDATE,
+  so a session-, role- or connection-level setting never opts a later transaction out;
+  `reown-workflows` does, forward and reverse, because it writes and counts those edges itself
+  (without it the trigger's writes break the tool's compare-and-swap and census on every
+  narrowing batch). The privatization batch needs none: its
   own re-meet runs after and finds the same answer. The trigger is in the `%_inherit_tenancy`
   family, so the enabled checks cover it, and `AppState::assert_tenancy_triggers_armed` requires
   it once its function exists (`TENANCY_TRIGGERS_368`). No shared body is re-stated, no table,
   policy or row. Pinned by `epigraph-db/tests/workflow_retenant_edges.rs` (as the application role:
   a move A to B hides the edges from A's member and shows them to B's; a narrowing hides them from
   a stranger and an unstamped session; a declared edge goes to its declaration intersected with
-  the meet; a widening leaves them; the opt-out, exact value only; `368-measure.sql`; the undo),
+  the meet; a widening leaves them; the opt-out for its own transaction only, and never for an
+  application session calling a maintenance-owned definer; `368-measure.sql`; the undo),
   `epigraph-api/tests/tenancy_trigger_boot_refusal.rs` (dropped and disabled refused, undone
   boots), the trigger counts in `tenancy_triggers.rs` and `locked_decisions.rs` (22 to 23) and
   `epigraph-cli/tests/operator_reown_workflows.rs` (unchanged; it fails without the opt-out) and

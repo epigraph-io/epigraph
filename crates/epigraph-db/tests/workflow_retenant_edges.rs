@@ -28,7 +28,9 @@
 //!   rule never widens; the privatization restore and `reown-workflows`'
 //!   reversal widen their own edges);
 //! * the opt-out a caller that re-meets its own edges arms (`reown-workflows`)
-//!   holds for the exact value only;
+//!   holds for the transaction whose id it names only (not for a constant,
+//!   nor for a session-level setting a later transaction inherits), and never
+//!   for an application session, even through a maintenance-owned definer;
 //! * `docs/runbooks/368-measure.sql` counts an edge left in the OLD group by
 //!   a move made with the trigger off, and nothing after a move made with it;
 //! * the undo runbook takes the trigger and its function out, idempotently.
@@ -347,17 +349,28 @@ async fn widening_a_workflow_leaves_its_edges_where_they_are(pool: PgPool) {
     assert!(edges_as(&w, &w.stranger, &edges).await.is_empty());
 }
 
+/// The opt-out's value: this transaction's id, computed on the server, as
+/// `reown-workflows` sets it.
+const ARM_OPT_OUT: &str = "SELECT set_config('epigraph.workflow_edges_remeet_xact', \
+                           pg_current_xact_id()::text, true)";
+
 /// `reown-workflows` re-meets (and counts) its own edges, so it arms 368's
-/// transaction-local opt-out around its `workflows` UPDATE: the trigger then
-/// leaves the row's edges to it, for that statement's transaction only, and
-/// only the exact value `caller` opts out.
+/// opt-out around its `workflows` UPDATE: the trigger then leaves the row's
+/// edges to it. The marker names one transaction, so neither a constant nor
+/// a session-level setting (as `SET`, `ALTER ROLE ... SET` or a connection
+/// option would leave) opts a later transaction out.
+///
+/// Verified to fail with the function's comparison mutated to "any non-empty
+/// value" (the constant half keeps the edges in A) and to "any number" (the
+/// session-level half keeps them in B).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_privileged_caller_that_re_meets_itself_opts_out(pool: PgPool) {
     let w = world(&pool).await;
     let (wf, edges) = plan(&w, &pool, "group", w.a).await;
+    let moved = |to: Uuid| ("group".to_string(), to, None::<Uuid>);
 
     let mut tx = pool.begin().await.expect("begin");
-    sqlx::query("SELECT set_config('epigraph.workflow_edges_remeet', 'caller', true)")
+    sqlx::query(ARM_OPT_OUT)
         .execute(&mut *tx)
         .await
         .expect("arm the opt-out");
@@ -371,17 +384,17 @@ async fn a_privileged_caller_that_re_meets_itself_opts_out(pool: PgPool) {
     for e in &edges {
         assert_eq!(
             edge_tenancy(&pool, *e).await,
-            ("group".to_string(), w.a, None),
+            moved(w.a),
             "under the opt-out the caller, not the trigger, re-meets the edges"
         );
     }
 
-    // Any other value is no opt-out.
+    // A constant is no opt-out.
     let mut tx = pool.begin().await.expect("begin");
-    sqlx::query("SELECT set_config('epigraph.workflow_edges_remeet', 'yes', true)")
+    sqlx::query("SELECT set_config('epigraph.workflow_edges_remeet_xact', 'caller', true)")
         .execute(&mut *tx)
         .await
-        .expect("set another value");
+        .expect("set a constant");
     sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE id = $1")
         .bind(wf)
         .bind(w.a)
@@ -398,10 +411,123 @@ async fn a_privileged_caller_that_re_meets_itself_opts_out(pool: PgPool) {
     for e in &edges {
         assert_eq!(
             edge_tenancy(&pool, *e).await,
-            ("group".to_string(), w.b, None),
-            "without the exact opt-out the trigger re-meets the edges"
+            moved(w.b),
+            "a constant marker does not opt out: the trigger re-meets the edges"
         );
     }
+
+    // A SESSION-level marker, armed in one transaction, outlives it on the
+    // connection; the next transaction's re-tenant is not opted out.
+    let mut conn = pool.acquire().await.expect("one connection");
+    sqlx::query("BEGIN")
+        .execute(&mut *conn)
+        .await
+        .expect("tx 1");
+    sqlx::query(
+        "SELECT set_config('epigraph.workflow_edges_remeet_xact', \
+                pg_current_xact_id()::text, false)",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("arm at session level");
+    sqlx::query("COMMIT")
+        .execute(&mut *conn)
+        .await
+        .expect("tx 1 commit");
+    let held: String =
+        sqlx::query_scalar("SELECT current_setting('epigraph.workflow_edges_remeet_xact')")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("read the marker");
+    assert!(
+        !held.is_empty(),
+        "calibration: the session still holds the marker"
+    );
+    sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE id = $1")
+        .bind(wf)
+        .bind(w.a)
+        .execute(&mut *conn)
+        .await
+        .expect("re-tenant to A in a later transaction");
+    drop(conn);
+    for e in &edges {
+        assert_eq!(
+            edge_tenancy(&pool, *e).await,
+            moved(w.a),
+            "a marker naming an earlier transaction does not opt a later one out"
+        );
+    }
+}
+
+/// The opt-out is honoured for a privileged SESSION only (`epigraph_bypass()`,
+/// keyed on session_user). An application session that reaches a re-tenant
+/// through a maintenance-owned definer (183's guards admit it: the definer's
+/// current_user is maintenance) and arms the marker there is still re-met.
+/// The definer is test-local: no shipped definer re-tenants a workflow.
+///
+/// Verified to fail with `public.epigraph_bypass() AND` deleted from the
+/// function (run together with the comparison mutated to "any non-empty
+/// value"; the application caller's marker is its own transaction id, so the
+/// deletion alone opts it out): the application caller's edges stay in A.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_application_session_cannot_opt_out_through_a_definer(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.wre_test_retenant_opted_out(wf uuid, g uuid) RETURNS void \
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ \
+         BEGIN \
+             PERFORM pg_catalog.set_config('epigraph.workflow_edges_remeet_xact', \
+                                           pg_catalog.pg_current_xact_id()::text, true); \
+             UPDATE public.workflows SET owner_group_id = g WHERE id = wf; \
+         END $$; \
+         ALTER FUNCTION public.wre_test_retenant_opted_out(uuid, uuid) \
+             OWNER TO epigraph_maintenance; \
+         REVOKE EXECUTE ON FUNCTION public.wre_test_retenant_opted_out(uuid, uuid) FROM PUBLIC; \
+         GRANT EXECUTE ON FUNCTION public.wre_test_retenant_opted_out(uuid, uuid) \
+             TO epigraph_app;",
+    )
+    .execute(&pool)
+    .await
+    .expect("test-local maintenance-owned definer");
+    let call = "SELECT public.wre_test_retenant_opted_out($1, $2)";
+
+    // Calibration: a privileged session through the same definer opts out.
+    let (wf1, edges1) = plan(&w, &pool, "group", w.a).await;
+    sqlx::query(call)
+        .bind(wf1)
+        .bind(w.b)
+        .execute(&pool)
+        .await
+        .expect("privileged call");
+    for e in &edges1 {
+        assert_eq!(
+            edge_tenancy(&pool, *e).await,
+            ("group".to_string(), w.a, None),
+            "calibration: a privileged session's marker opts out"
+        );
+    }
+
+    let (wf2, edges2) = plan(&w, &pool, "group", w.a).await;
+    sqlx::query(call)
+        .bind(wf2)
+        .bind(w.b)
+        .execute(&w.plain)
+        .await
+        .expect("the application session's call is admitted (183's guards see the definer)");
+    let moved: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM workflows WHERE id = $1")
+        .bind(wf2)
+        .fetch_one(&pool)
+        .await
+        .expect("read the row");
+    assert_eq!(moved, w.b, "calibration: the definer moved the row");
+    for e in &edges2 {
+        assert_eq!(
+            edge_tenancy(&pool, *e).await,
+            ("group".to_string(), w.b, None),
+            "an application session's marker is ignored: the trigger re-meets the edges"
+        );
+    }
+    assert!(edges_as(&w, &w.a_member, &edges2).await.is_empty());
 }
 
 async fn measure(pool: &PgPool) -> i64 {

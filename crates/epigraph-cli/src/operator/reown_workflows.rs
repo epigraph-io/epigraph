@@ -249,7 +249,7 @@
 //!     change only (since migration 219 it meets a workflow endpoint with the
 //!     workflow's own row; since migration 368 a `workflows` trigger
 //!     re-meets a re-tenanted row's edges too, but this tool arms that
-//!     trigger's transaction-local opt-out around its `workflows` UPDATE,
+//!     trigger's per-transaction opt-out around its `workflows` UPDATE,
 //!     forward and reverse, because it writes and counts these edges itself).
 //!     Left public, it would publish the existence,
 //!     author and step links of a now private plan. This tool narrows each
@@ -4472,21 +4472,26 @@ fn read_records(
     Ok(r)
 }
 
-/// Arm (`true`) or clear migration 368's transaction-local opt-out
-/// (`epigraph.workflow_edges_remeet = 'caller'`): while armed, the
-/// `workflows_edges_inherit_tenancy` trigger leaves the re-tenanted rows'
-/// edges to this tool, which writes and counts them itself. Honoured only for
-/// a privileged session (`epigraph_bypass()`), which this tool's maintenance
-/// connection is. On a database below 368 nothing reads the setting.
+/// Arm (`true`) or clear migration 368's opt-out
+/// (`epigraph.workflow_edges_remeet_xact` = this transaction's id, computed
+/// on the server): while armed, the `workflows_edges_inherit_tenancy` trigger
+/// leaves the re-tenanted rows' edges to this tool, which writes and counts
+/// them itself. The value names this transaction only, so it can never opt a
+/// later one out. Honoured only for a privileged session (`epigraph_bypass()`),
+/// which this tool's maintenance connection is. On a database below 368
+/// nothing reads the setting.
 ///
 /// # Errors
 /// When the statement fails.
 async fn caller_remeets_workflow_edges(conn: &mut PgConnection, on: bool) -> anyhow::Result<()> {
-    sqlx::query("SELECT set_config('epigraph.workflow_edges_remeet', $1, true)")
-        .bind(if on { "caller" } else { "" })
-        .execute(&mut *conn)
-        .await
-        .context("setting epigraph.workflow_edges_remeet")?;
+    sqlx::query(
+        "SELECT set_config('epigraph.workflow_edges_remeet_xact', \
+                CASE WHEN $1 THEN pg_current_xact_id()::text ELSE '' END, true)",
+    )
+    .bind(on)
+    .execute(&mut *conn)
+    .await
+    .context("setting epigraph.workflow_edges_remeet_xact")?;
     Ok(())
 }
 
