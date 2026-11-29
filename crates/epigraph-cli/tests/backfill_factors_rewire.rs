@@ -706,6 +706,73 @@ async fn rewire_written_before_selects_only_older_rows_and_rewritten_rows_drop_o
     );
 }
 
+/// Backlog d36606ef: the BBA upsert no longer rewrites a row it would store
+/// unchanged, so a re-wire that derives the masses already stored keeps the
+/// row's `created_at` and the row stays inside the same `--written-before`
+/// cutoff. It is counted `unchanged` and PERSISTING, not `rewired`: a page of
+/// such rows makes no progress, and the next `--offset` steps past them
+/// instead of re-selecting them forever.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_identical_rewire_is_counted_unchanged_and_persisting(pool: PgPool) {
+    let old = seed_world(&pool, "identical").await;
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let backdate = |pool: PgPool, edge: Uuid| async move {
+        sqlx::query(
+            "UPDATE mass_functions SET created_at = now() - interval '1 day' \
+              WHERE slot_kind = 'edge' AND slot_id = $1",
+        )
+        .bind(edge)
+        .execute(&pool)
+        .await
+        .expect("backdate the edge row");
+    };
+    backdate(pool.clone(), old.edge).await;
+    let cutoff: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT now() - interval '1 hour'")
+            .fetch_one(&pool)
+            .await
+            .expect("cutoff");
+    let opts = RewireOptions {
+        written_before: Some(cutoff),
+        ..RewireOptions::default()
+    };
+    let first = run_rewire_phase(&pool, &viewer, &opts)
+        .await
+        .expect("first rewire");
+    assert_eq!(
+        (first.rewired, first.unchanged),
+        (1, 0),
+        "CALIBRATION: the stale row is rewritten: {first:?}"
+    );
+
+    // The same row, already holding what a wire derives, written "before"
+    // the cutoff again: the second wire stores nothing new.
+    backdate(pool.clone(), old.edge).await;
+    let second = run_rewire_phase(&pool, &viewer, &opts)
+        .await
+        .expect("second rewire");
+    assert_eq!(
+        (
+            second.eligible,
+            second.rewired,
+            second.unchanged,
+            second.failed
+        ),
+        (1, 0, 1, 0),
+        "an identical re-wire is unchanged, not rewired: {second:?}"
+    );
+    assert_eq!(second.persisting(), 1, "{second:?}");
+    assert!(!second.made_progress(), "{second:?}");
+    assert_eq!(
+        select_rewire_edges(&pool, &opts)
+            .await
+            .expect("re-select")
+            .len(),
+        1,
+        "the unchanged row keeps its created_at, so it is still selected"
+    );
+}
+
 /// A stored edge-factor row whose relationship now maps to no epistemic
 /// restriction (`cites`) is left untouched and counted, and it PERSISTS in the
 /// selection: paging must step past it (`RewireSummary::persisting`), or a

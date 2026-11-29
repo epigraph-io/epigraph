@@ -126,6 +126,11 @@ pub struct RewireSummary {
     /// agent key or another frame for the same edge, merged into one row.
     pub duplicate_rows_deleted: usize,
     pub failed: usize,
+    /// Re-wired to exactly the masses already stored, so the upsert wrote
+    /// nothing and the row kept its `created_at` (backlog d36606ef): it stays
+    /// inside the same `--written-before` cutoff and is counted in
+    /// [`Self::persisting`], not in `rewired`.
+    pub unchanged: usize,
 }
 
 /// Rewire-phase selection: every in-force claim-to-claim edge that already
@@ -143,18 +148,21 @@ pub struct RewireSummary {
 ///   `SheafRepository::get_epistemic_edge_pairs` uses: `auto_wire_ds_for_edge`
 ///   does not check `is_in_force`, so selecting one would resurrect it.
 /// - `$3` (`--written-before`) restricts to rows last written before an
-///   instant. The upsert stamps `created_at = NOW()`, so a REWRITTEN or
-///   REMOVED row drops out of a fixed cutoff, and so does a `skipped_stale`
-///   one (no longer in force). Two outcomes do NOT drop out and come back at
-///   the head of every page: `skipped_non_epistemic` (the selection has no
-///   relationship filter, on purpose, so it cannot drift from
-///   `restriction_kind_with_profile`) and `failed` (rolled back).
+///   instant. The upsert stamps `created_at = NOW()` when it changes the row,
+///   so a REWRITTEN or REMOVED row drops out of a fixed cutoff, and so does a
+///   `skipped_stale` one (no longer in force). Three outcomes do NOT drop out
+///   and come back at the head of every page: `skipped_non_epistemic` (the
+///   selection has no relationship filter, on purpose, so it cannot drift
+///   from `restriction_kind_with_profile`), `unchanged` (re-wired to the
+///   masses it already held, which the upsert leaves as stored, backlog
+///   d36606ef) and `failed` (rolled back).
 ///
 /// # Paging
 ///
 /// With a fixed `--written-before`, page with `--limit N` and an `--offset`
 /// that starts at 0 and advances by each page's
-/// [`RewireSummary::persisting`] (skipped_non_epistemic + failed), which the
+/// [`RewireSummary::persisting`] (skipped_non_epistemic + unchanged +
+/// failed), which the
 /// binary prints as the next offset. The run is done when a page makes no
 /// progress ([`RewireSummary::made_progress`] is false), NOT when `eligible`
 /// reaches 0: repeating offset 0 alone stalls once N persisting rows lead the
@@ -225,6 +233,9 @@ pub async fn select_rewire_edges(
 /// What happened to one edge inside its transaction.
 enum EdgeRewrite {
     Rewired,
+    /// Un-targeted mode: wired, but to exactly the stored row, which the
+    /// upsert left as it was (its `created_at` included).
+    RewiredUnchanged,
     RemovedVacuous,
     RemovedSourceFactorless,
     SkippedNonEpistemic,
@@ -325,6 +336,7 @@ pub async fn rewire_edges(
                 summary.duplicate_rows_deleted += r.duplicate_rows_deleted;
                 match r.outcome {
                     EdgeRewrite::Rewired => summary.rewired += 1,
+                    EdgeRewrite::RewiredUnchanged => summary.unchanged += 1,
                     EdgeRewrite::RemovedVacuous => summary.removed_vacuous += 1,
                     EdgeRewrite::RemovedSourceFactorless => {
                         summary.removed_source_factorless += 1;
@@ -655,7 +667,26 @@ async fn rewire_one(
                     capture,
                 ))));
             }
-            EdgeRewrite::Rewired
+            // Whether the upsert wrote the row: it stamps `created_at =
+            // NOW()` (this transaction's start) only when a column changed
+            // or the row is new.
+            let restamped: bool = sqlx::query_scalar(
+                "SELECT COALESCE(bool_or(created_at = now()), false) FROM mass_functions \
+                  WHERE slot_kind = 'edge' AND slot_id = $1 AND claim_id = $2 AND frame_id = $3 \
+                    AND source_agent_id = $4 AND retracted_at IS NULL",
+            )
+            .bind(edge.edge_id)
+            .bind(edge.target_id)
+            .bind(binary)
+            .bind(edge.agent_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| format!("read the wired row's created_at: {e}"))?;
+            if restamped {
+                EdgeRewrite::Rewired
+            } else {
+                EdgeRewrite::RewiredUnchanged
+            }
         }
         EdgeFactorOutcome::Vacuous | EdgeFactorOutcome::SourceFactorless => {
             let mut frames = other_frames.clone();
@@ -1488,6 +1519,7 @@ pub async fn rewire_edge_targeted(
         EdgeRewrite::SkippedStale => TargetedOutcome::SkippedStale,
         EdgeRewrite::SkippedNonEpistemic => TargetedOutcome::Held(HeldBucket::NonEpistemic),
         EdgeRewrite::Rewired
+        | EdgeRewrite::RewiredUnchanged
         | EdgeRewrite::RemovedVacuous
         | EdgeRewrite::RemovedSourceFactorless => {
             return Err(format!(
@@ -1500,10 +1532,11 @@ pub async fn rewire_edge_targeted(
 
 impl RewireSummary {
     /// Rows this page left in place that a re-selection with the same
-    /// `--written-before` returns again: `skipped_non_epistemic + failed`.
+    /// `--written-before` returns again: `skipped_non_epistemic + unchanged +
+    /// failed`.
     #[must_use]
     pub fn persisting(&self) -> usize {
-        self.skipped_non_epistemic + self.failed
+        self.skipped_non_epistemic + self.unchanged + self.failed
     }
 
     /// Whether this page rewrote or removed any edge factor.
@@ -1517,7 +1550,7 @@ impl std::fmt::Display for RewireSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "eligible={} rewired={} removed_vacuous={} removed_source_factorless={} skipped_non_epistemic={} skipped_stale={} duplicate_rows_deleted={} failed={}",
+            "eligible={} rewired={} removed_vacuous={} removed_source_factorless={} skipped_non_epistemic={} skipped_stale={} duplicate_rows_deleted={} failed={} unchanged={}",
             self.eligible,
             self.rewired,
             self.removed_vacuous,
@@ -1525,7 +1558,8 @@ impl std::fmt::Display for RewireSummary {
             self.skipped_non_epistemic,
             self.skipped_stale,
             self.duplicate_rows_deleted,
-            self.failed
+            self.failed,
+            self.unchanged
         )
     }
 }

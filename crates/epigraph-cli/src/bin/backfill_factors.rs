@@ -352,7 +352,7 @@ async fn run(
         let summary = run_rewire_phase(&pool, viewer, &opts).await?;
         println!("rewire-edges phase: {summary}");
         if !cli.dry_run && summary.eligible > 0 {
-            // Skipped-non-epistemic and failed rows stay selected; the next
+            // Skipped-non-epistemic, unchanged and failed rows stay selected; the next
             // page must step past them or it reselects them forever.
             println!(
                 "rewire-edges paging: next --offset {} (same --written-before)",
