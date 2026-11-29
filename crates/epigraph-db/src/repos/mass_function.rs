@@ -858,7 +858,9 @@ impl MassFunctionRepository {
     /// The ON CONFLICT is what makes a stamped caller's RETRY safe after a
     /// failure further down its own pipeline: the row is keyed on
     /// `(claim_id, frame_id, source_agent_id, perspective_id, slot)` and
-    /// re-storing the same BBA updates it rather than combining mass twice.
+    /// re-storing the same BBA returns the stored row, unchanged and with its
+    /// `created_at` (backlog d36606ef), rather than combining mass twice; a
+    /// changed BBA replaces it.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -979,6 +981,28 @@ impl MassFunctionRepository {
     }
 
     /// The one upsert every public writer shares.
+    ///
+    /// # An identical resubmission writes nothing (backlog d36606ef)
+    ///
+    /// The `DO UPDATE` runs only when a column it writes differs from the
+    /// stored row (`IS DISTINCT FROM` over the seven written columns), or when
+    /// the stored row is RETRACTED. Re-sending the same BBA used to rewrite the
+    /// row with `created_at = NOW()`, and `created_at` elects a claim's
+    /// cache-owner frame when none is recorded
+    /// ([`Self::cache_owner_frame_for_claim`]), so a resubmission could move
+    /// the claim's cache to another frame. Unchanged, the row keeps its
+    /// `created_at` and its row version, and the statement returns the stored
+    /// row's id from the same key.
+    ///
+    /// A retracted row is always "updated", so 184's
+    /// `mass_functions_retracted_rewrite_guard` (which reads `created_at`)
+    /// still refuses the write as RT07 instead of the identical case
+    /// returning the retracted row's id as if it had been stored.
+    ///
+    /// The fallback read is the statement's own snapshot. A conflicting row a
+    /// concurrent transaction committed after that snapshot was taken is seen
+    /// by `ON CONFLICT` but not by the read; that identical concurrent write is
+    /// answered [`DbError::Conflict`] (retry it) rather than a wrong id.
     #[allow(clippy::too_many_arguments)]
     async fn store_keyed<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
@@ -998,21 +1022,42 @@ impl MassFunctionRepository {
             BbaKey::Perspective(p) => (p, None, None),
             BbaKey::Slot(s) => (None, Some(s.kind()), Some(s.id())),
         };
-        let row: (Uuid,) = sqlx::query_as(
+        let row: Option<(Uuid,)> = sqlx::query_as(
             r#"
-            INSERT INTO mass_functions
-                (claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-            ON CONFLICT (claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id) DO UPDATE
-            SET masses = EXCLUDED.masses,
-                conflict_k = EXCLUDED.conflict_k,
-                combination_method = EXCLUDED.combination_method,
-                source_strength = EXCLUDED.source_strength,
-                evidence_type = EXCLUDED.evidence_type,
-                locality_tag = EXCLUDED.locality_tag,
-                evidence_id = EXCLUDED.evidence_id,
-                created_at = NOW()
-            RETURNING id
+            WITH upserted AS (
+                INSERT INTO mass_functions
+                    (claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                ON CONFLICT (claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id) DO UPDATE
+                SET masses = EXCLUDED.masses,
+                    conflict_k = EXCLUDED.conflict_k,
+                    combination_method = EXCLUDED.combination_method,
+                    source_strength = EXCLUDED.source_strength,
+                    evidence_type = EXCLUDED.evidence_type,
+                    locality_tag = EXCLUDED.locality_tag,
+                    evidence_id = EXCLUDED.evidence_id,
+                    created_at = NOW()
+                WHERE mass_functions.retracted_at IS NOT NULL
+                   OR (mass_functions.masses, mass_functions.conflict_k,
+                       mass_functions.combination_method, mass_functions.source_strength,
+                       mass_functions.evidence_type, mass_functions.locality_tag,
+                       mass_functions.evidence_id)
+                      IS DISTINCT FROM
+                      (EXCLUDED.masses, EXCLUDED.conflict_k, EXCLUDED.combination_method,
+                       EXCLUDED.source_strength, EXCLUDED.evidence_type, EXCLUDED.locality_tag,
+                       EXCLUDED.evidence_id)
+                RETURNING id
+            )
+            SELECT id FROM upserted
+            UNION ALL
+            SELECT k.id FROM mass_functions k
+             WHERE NOT EXISTS (SELECT 1 FROM upserted)
+               AND k.retracted_at IS NULL
+               AND k.claim_id = $1 AND k.frame_id = $2
+               AND k.source_agent_id IS NOT DISTINCT FROM $3
+               AND k.perspective_id IS NOT DISTINCT FROM $4
+               AND k.slot_kind IS NOT DISTINCT FROM $5
+               AND k.slot_id IS NOT DISTINCT FROM $6
             "#,
         )
         .bind(claim_id)
@@ -1028,10 +1073,14 @@ impl MassFunctionRepository {
         .bind(evidence_type)
         .bind(locality_tag)
         .bind(evidence_id)
-        .fetch_one(executor)
+        .fetch_optional(executor)
         .await?;
 
-        Ok(row.0)
+        row.map(|(id,)| id).ok_or_else(|| DbError::Conflict {
+            reason: "a concurrent write stored this BBA's key with the same values first; \
+                     retry the write"
+                .to_string(),
+        })
     }
 
     /// Whether the assessment slot row `(claim_id, frame_id, source_agent_id,
