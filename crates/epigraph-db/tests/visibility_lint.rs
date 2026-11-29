@@ -2964,6 +2964,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "unretract_at_stamp_conn",
+        "WRITE on the MAINTENANCE connection only: the stamp-checked inverse of `retract_by_id` \
+         that an operator undo manifest replays (the reverse of the edge-repair verbs). It reads \
+         nothing for display; its one UPDATE on `edges` clears `valid_to` only where the row \
+         still carries exactly the retraction stamp the manifest recorded, so an edge retracted \
+         again since, or never retracted by that act, is left alone and reads back as `false`. \
+         Migration 117's owner-scoped UPDATE would match no row on an application session, which \
+         is why the act runs on the maintenance connection and a viewer would be the wrong bound.",
+    ),
+    (
+        "edge.rs",
         "withdrawn_edges_with_bbas_conn",
         "READ on the MAINTENANCE connection only: the one-shot legacy sweep's candidates across \
          every owner, which a viewer would hide from it.",

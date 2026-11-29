@@ -258,6 +258,13 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
          (acts only on an absent or out-of-force edge)",
     ),
     (
+        "edge.rs::unretract_at_stamp_conn",
+        "the operator undo of an edge-repair retraction (backlog burndown D1128ba-02), on the \
+         maintenance connection only: a compare-and-swap that clears `valid_to` on one edge only \
+         while it still equals the retraction stamp the undo manifest recorded; state-derived, \
+         and a row the manifest's act did not retract is left untouched",
+    ),
+    (
         "mass_function.rs::backfill_evidence_type_where_untyped",
         "legacy evidence-type backfill (backlog bc06ec6f), on the maintenance connection only \
          (`backfill_evidence_type` refuses an unset MAINTENANCE_DATABASE_URL); corpus-wide by \
