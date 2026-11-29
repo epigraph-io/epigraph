@@ -111,16 +111,18 @@ class AffectedSelection(unittest.TestCase):
         # else: it walks docs/ (the index docs/README.md must link every entry
         # there), so an added or removed docs file is a change it reads. It is
         # a std-only source scan, in the source-scans shard; no package suite
-        # and no gated job runs. (The runbooks are also read by db tests, and
-        # the configuration docs by env_var_docs; see the tests below.)
+        # and no package-scoped gated job runs. (The runbooks are also read by
+        # db tests, and the configuration docs by env_var_docs; see the tests
+        # below.) The NON_LIGHT_JOBS are not package-scoped: PythonGate pins
+        # them.
         d = pr_plan(["docs/superpowers/plans/2026-11-14-a-plan.md", "docs/governance/release-policy.md"])
         self.assertEqual(d["mode"], "affected")
         self.assertEqual(d["ids"], [ts.SCANS])
         self.assertEqual(d["whole"], {})
         self.assertEqual({k: sorted(v) for k, v in d["partial"].items()}, {"epigraph-core": ["doc_links"]})
         self.assertEqual(
-            {job: on for job, on in d["run"].items() if job != "test-shard"},
-            {job: False for job in d["run"] if job != "test-shard"},
+            {job: on for job, on in d["run"].items() if job in ts.EXTRA_JOBS},
+            {job: False for job in ts.EXTRA_JOBS},
         )
 
     def test_a_configuration_doc_change_runs_the_env_var_docs_lint(self):
@@ -526,7 +528,9 @@ class LightPlan(unittest.TestCase):
         self.assertEqual(entry["shard"], ts.SCANS)
         self.assertFalse(entry["save"])
         self.assertEqual(json.loads(entry["targets"]), {p: sorted(t) for p, t in ts.LIGHT_TARGETS.items()})
-        self.assertEqual(d["run"], {"test-shard": True, "test-extra": False, "lint-features": False})
+        self.assertEqual(
+            d["run"], {"test-shard": True, "test-extra": False, "lint-features": False, "python": False}
+        )
 
     def test_a_light_head_is_light_whatever_it_changes(self):
         # Every FULL_PATHS kind and an api change that would select 4+ shards.
@@ -565,7 +569,10 @@ class LightPlan(unittest.TestCase):
             self.assertEqual(d["mode"], "full", event)
 
     def test_the_gate_passes_a_light_run_and_fails_a_red_ratchet(self):
-        run = json.dumps({"test-shard": True, "test-extra": False, "lint-features": False})
+        # The run flags the planner gives a light head, and the results a
+        # light run reports: the `python` job is skipped there (LIGHT PLAN in
+        # ci.yml) and the gate, which needs it, must accept that skip.
+        run = json.dumps(pr_plan(["docs/x.md"], GITHUB_HEAD_REF=self.LIGHT_HEAD)["run"])
 
         def needs(shard):
             return {
@@ -573,6 +580,7 @@ class LightPlan(unittest.TestCase):
                 "test-shard": {"result": shard},
                 "test-extra": {"result": "skipped"},
                 "lint-features": {"result": "skipped"},
+                "python": {"result": "skipped"},
             }
 
         self.assertEqual(ts.gate(needs("success")), [])
@@ -594,6 +602,47 @@ class LightPlan(unittest.TestCase):
                 self.assertIn("FAIL LIGHT_TARGETS", out.getvalue())
             finally:
                 ts.LIGHT_TARGETS = saved
+
+
+class PythonGate(unittest.TestCase):
+    """The `python` job is a gate, not advisory (backlog 4ea6edba): the `test`
+    check fails when it fails, on every plan that runs it."""
+
+    LIGHT_HEAD = LightPlan.LIGHT_HEAD
+
+    def needs(self, d, python):
+        out = {"plan": {"result": "success", "outputs": {"run": json.dumps(d["run"])}}}
+        for job in ("test-shard",) + tuple(ts.EXTRA_JOBS):
+            out[job] = {"result": "success" if d["run"][job] else "skipped"}
+        out["python"] = {"result": python}
+        return out
+
+    def test_it_runs_on_every_plan_but_a_light_one(self):
+        # Not package-scoped (its suites read scripts/, tests/, services/,
+        # migrations/ and three binaries), so a docs or Python-only change
+        # runs it as one to a crate does; it ran on all of these when advisory.
+        for d in (
+            pr_plan(["docs/x.md"]),
+            pr_plan(["scripts/lib/x.py"]),
+            pr_plan(["crates/epigraph-db/src/lib.rs"]),
+            pr_plan(["docs/x.md"], GITHUB_EVENT_NAME="push"),
+            pr_plan(["docs/x.md"], GITHUB_HEAD_REF=self.LIGHT_HEAD, PR_LABELS=json.dumps(["ci:full"])),
+        ):
+            self.assertIs(d["run"]["python"], True, d["reason"])
+        self.assertIs(pr_plan(["docs/x.md"], GITHUB_HEAD_REF=self.LIGHT_HEAD)["run"]["python"], False)
+
+    def test_a_failed_or_cancelled_python_job_fails_the_gate(self):
+        for d in (pr_plan(["docs/x.md"]), pr_plan(["docs/x.md"], GITHUB_EVENT_NAME="push")):
+            self.assertEqual(ts.gate(self.needs(d, "success")), [], d["mode"])
+            for result in ("failure", "cancelled", "skipped"):
+                problems = ts.gate(self.needs(d, result))
+                self.assertEqual(len(problems), 1, (d["mode"], result))
+                self.assertTrue(problems[0].startswith("python: "), problems)
+
+    def test_a_light_run_needs_the_python_job_skipped(self):
+        d = pr_plan(["docs/x.md"], GITHUB_HEAD_REF=self.LIGHT_HEAD)
+        self.assertEqual(ts.gate(self.needs(d, "skipped")), [])
+        self.assertTrue(ts.gate(self.needs(d, "failure")))
 
 
 class RunnerSwitch(unittest.TestCase):
@@ -739,7 +788,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(shard["if"], "${{ fromJSON(needs.plan.outputs.run)['test-shard'] }}")
 
     def test_gated_jobs_follow_their_run_flag(self):
-        for job in ts.EXTRA_JOBS:
+        for job in tuple(ts.EXTRA_JOBS) + ts.NON_LIGHT_JOBS:
             self.assertEqual(self.jobs[job]["needs"], "plan", job)
             self.assertEqual(self.jobs[job]["if"], "${{ fromJSON(needs.plan.outputs.run)['%s'] }}" % job, job)
 
@@ -764,9 +813,11 @@ class Workflow(unittest.TestCase):
         gate = self.jobs["test"]
         self.assertEqual(gate["if"], "${{ !cancelled() }}")
         # commit-message-lint is in it so that the required `test` check
-        # blocks a merge on an error-class message finding (backlog ad3001f9).
+        # blocks a merge on an error-class message finding (backlog ad3001f9),
+        # and `python` so that it blocks one on a red Python suite (backlog
+        # 4ea6edba).
         self.assertEqual(set(gate["needs"]),
-                         {"plan", "test-shard", "test-extra", "lint-features", "commit-message-lint"})
+                         {"plan", "test-shard", "test-extra", "lint-features", "commit-message-lint", "python"})
         # It runs on every event (no `if:`), so the gate's "a job the plan
         # does not gate must succeed" rule applies to it.
         self.assertNotIn("if", self.jobs["commit-message-lint"])
@@ -774,6 +825,26 @@ class Workflow(unittest.TestCase):
         self.assertIn("test-shard.py gate", run)
         env = [s for s in gate["steps"] if "run" in s][0]["env"]
         self.assertEqual(env["NEEDS"], "${{ toJSON(needs) }}")
+
+    def test_the_python_job_is_a_gate_not_advisory(self):
+        # Promoted from advisory once it was green on main (backlog 4ea6edba):
+        # a failure must fail the job, so `test` (which needs it) fails too.
+        python = self.jobs["python"]
+        self.assertNotIn("continue-on-error", python)
+        self.assertNotIn("advisory", python["name"].lower())
+        self.assertEqual(python["needs"], "plan")
+
+    def test_advisory_jobs_are_named_so_and_never_gate(self):
+        # continue-on-error turns a failure into a green job, so a job that
+        # has it must say "(advisory)" in its check name and must not be one
+        # the gate needs (the gate would read its `success` as a pass), and a
+        # job named advisory must have it.
+        gate_needs = set(self.jobs["test"]["needs"])
+        for name, job in self.jobs.items():
+            advisory = job.get("continue-on-error") is True
+            self.assertEqual(advisory, "(advisory)" in job.get("name", ""), name)
+            if advisory:
+                self.assertNotIn(name, gate_needs, name)
 
     # The jobs a light plan (fix/triage-* heads) keeps. Every other job of
     # ci.yml must be turned off by the plan: a run flag, or `mode`.
@@ -785,7 +856,7 @@ class Workflow(unittest.TestCase):
             if name in self.LIGHT_KEEPS:
                 self.assertNotIn("outputs.mode", json.dumps(job.get("if", "")), name)
                 continue
-            if name in ts.EXTRA_JOBS:
+            if name in ts.EXTRA_JOBS or name in ts.NON_LIGHT_JOBS:
                 continue  # their run flag; LightPlan pins it off
             self.assertEqual(job.get("needs"), "plan", name)
             self.assertEqual(job.get("if"), self.LIGHT_IF, name)
