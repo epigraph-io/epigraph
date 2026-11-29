@@ -333,7 +333,7 @@ mod genai_handler_tests {
             agent_id: None,
             owner_id: None,
             client_type: epigraph_auth::ClientType::Service,
-            scopes: vec!["claims:admin".to_string()],
+            scopes: vec![epigraph_core::canonical_scopes::CLAIMS_ADMIN.to_string()],
             jti: uuid::Uuid::nil(),
             family_id: None,
             elevation_claim: None,
