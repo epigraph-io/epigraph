@@ -5567,8 +5567,8 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
-- **376**: `paper_metadata_correction` (backlog 8173292a). Audited operator corrections of a
-  `papers` row. Two definer-only tables, no privilege for PUBLIC or `epigraph_app`:
+- **376**: `paper_metadata_correction` (backlogs 8173292a and 3be6b9f1). Audited operator
+  corrections of a `papers` row. Two definer-only tables, no privilege for PUBLIC or `epigraph_app`:
   `paper_correction_audit` (one row per correction: `act`, the paper, `old_doi`/`new_doi`, the
   reason, the stamped principal if any, `session_user` as `actor`, `at`; SELECT and INSERT for
   `epigraph_maintenance`) and `paper_key_unresolved` (the unresolved flag, one row per paper,
@@ -5583,10 +5583,17 @@ the commit that closes it. No block is open.
   otherwise it sets the key, clears the flag and writes one `doi.correct` row.
   `epigraph_mark_paper_key_unresolved(paper, reason)` refuses PKC01/02/04 and an already-marked
   paper (PKC09) and otherwise writes one `key.mark_unresolved` row and the flag; the key is kept
-  (`papers.doi` is NOT NULL). Registered in `tenancy_backfill` (deferred definers, the grant
-  register). Pinned by `epigraph-db/tests/paper_key_correction.rs` (each refusal with nothing
-  written, the audit rows, the per-scope holder rule, the flag, the app role denied 42501, the
-  catalog shape) and `paper_correction_undo.rs`. Undo: `docs/runbooks/376-undo.sql` (refuses
+  (`papers.doi` is NOT NULL). `epigraph_correct_paper_metadata(paper, title, journal, reason)`
+  (backlog 3be6b9f1; NULL leaves a field as it is) refuses a NULL paper (PMC01), a blank reason
+  (PMC02), a blank or padded value (PMC03), an unknown paper (PMC04) and a call that changes
+  nothing (PMC05), and otherwise writes one `metadata.correct` row with both fields before and
+  after. It records into `paper_correction_audit`, not `epigraph_record_custodial_act`, which
+  admits only a live custodian assignment's allowlisted acts. Registered in `tenancy_backfill`
+  (deferred definers, the grant register). Pinned by
+  `epigraph-db/tests/paper_key_correction.rs` (each refusal with nothing written, the audit rows,
+  the per-scope holder rule, the flag, the app role denied 42501, the catalog shape),
+  `paper_metadata_correction.rs` (the same for the metadata definer) and
+  `paper_correction_undo.rs`. Undo: `docs/runbooks/376-undo.sql` (refuses
   while an audit row exists; export and delete them first). **Deploy order:** none; no binary
   depends on it. **Applied to throwaway databases only, NOT to any deployed database.**
 

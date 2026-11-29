@@ -1,5 +1,5 @@
 //! `docs/runbooks/376-undo.sql`, the rollback of migration 376 (audited
-//! operator corrections of a `papers` row, backlog 8173292a).
+//! operator corrections of a `papers` row, backlogs 8173292a and 3be6b9f1).
 //!
 //! [`the_376_undo_returns_the_catalog_below_376`]: on a database migrated
 //! through 376, the undo leaves the `public` catalog it touches (functions
@@ -94,6 +94,7 @@ async fn the_376_undo_returns_the_catalog_below_376(pool: PgPool) {
     for calibration in [
         "fn epigraph_correct_paper_doi(",
         "fn epigraph_mark_paper_key_unresolved(",
+        "fn epigraph_correct_paper_metadata(",
         "rel paper_correction_audit r ",
         "rel paper_key_unresolved r ",
         "con paper_key_unresolved.paper_key_unresolved_paper_id_fkey ",

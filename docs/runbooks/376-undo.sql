@@ -11,12 +11,13 @@
 -- then, in one session on this DSN, `DELETE FROM paper_key_unresolved;
 -- DELETE FROM paper_correction_audit;` and run this file.
 --
--- WHAT IT DOES: drops the definers `epigraph_correct_paper_doi` and
--- `epigraph_mark_paper_key_unresolved`, the tables `paper_key_unresolved`
+-- WHAT IT DOES: drops the definers `epigraph_correct_paper_doi`,
+-- `epigraph_mark_paper_key_unresolved` and `epigraph_correct_paper_metadata`,
+-- the tables `paper_key_unresolved`
 -- and `paper_correction_audit`.
 --
--- WHAT IT LEAVES: every `papers` row as it stands (a corrected key stays
--- corrected) and 376's `_sqlx_migrations` row, so the migrator never runs
+-- WHAT IT LEAVES: every `papers` row as it stands (a corrected key, title
+-- or journal stays corrected) and 376's `_sqlx_migrations` row, so the migrator never runs
 -- 376 again: re-introducing it is a NEW migration. Idempotent.
 -- ===================================================================
 BEGIN;
@@ -40,6 +41,7 @@ END $$;
 
 DROP FUNCTION IF EXISTS public.epigraph_correct_paper_doi(uuid, text, text);
 DROP FUNCTION IF EXISTS public.epigraph_mark_paper_key_unresolved(uuid, text);
+DROP FUNCTION IF EXISTS public.epigraph_correct_paper_metadata(uuid, text, text, text);
 DROP TABLE IF EXISTS public.paper_key_unresolved;
 DROP TABLE IF EXISTS public.paper_correction_audit;
 

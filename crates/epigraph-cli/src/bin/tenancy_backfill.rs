@@ -2849,6 +2849,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // superuser both keep working with more authority than intended.
     ("epigraph_correct_paper_doi", 376),
     ("epigraph_mark_paper_key_unresolved", 376),
+    // 376 (backlog 3be6b9f1), the operator's audited title and journal
+    // correction: the same reads, the same audit INSERT, the same stake
+    // (fail-closed under a non-member owner).
+    ("epigraph_correct_paper_metadata", 376),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4253,6 +4257,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_mark_paper_key_unresolved",
         "public.epigraph_mark_paper_key_unresolved(uuid, text)",
+        false,
+    ),
+    // 376: the audited title and journal correction is a maintenance act
+    // too; an app grant would let the request DSN write an operator's audit
+    // row for its own edit.
+    (
+        "epigraph_correct_paper_metadata",
+        "public.epigraph_correct_paper_metadata(uuid, text, text, text)",
         false,
     ),
 ];

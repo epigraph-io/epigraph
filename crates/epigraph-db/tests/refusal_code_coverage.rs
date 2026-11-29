@@ -283,14 +283,19 @@ const REDACTED: &[(&[&str], &str)] = &[
     // holds no privilege on the table or the verbs), so no Rust arm answers
     // the code and no caller sees it (backlog d7ee64a6).
     (&["AGS02"], "migration 356's agent-scope guard and maintenance verbs; no Rust caller"),
-    // Migration 376: the paper key correction definers, reached only by a
+    // Migration 376: the paper key and metadata correction definers, reached only by a
     // maintenance or superuser SESSION over SQL (the application role holds
-    // no EXECUTE), so no Rust arm answers the code (backlog 8173292a).
+    // no EXECUTE), so no Rust arm answers the code (backlogs 8173292a and
+    // 3be6b9f1).
     (
         &[
             "PKC01", "PKC02", "PKC03", "PKC04", "PKC05", "PKC06", "PKC07", "PKC08", "PKC09",
         ],
         "migration 376's paper key correction definers; no Rust caller",
+    ),
+    (
+        &["PMC01", "PMC02", "PMC03", "PMC04", "PMC05", "PMC06"],
+        "migration 376's paper title and journal correction definer; no Rust caller",
     ),
 ];
 

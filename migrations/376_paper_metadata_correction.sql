@@ -1,5 +1,6 @@
 -- 376: audited operator corrections of a `papers` row: its document key
--- (DOI), the mark that a key could not be resolved (backlog 8173292a).
+-- (DOI), the mark that a key could not be resolved (backlog 8173292a), and
+-- its title and journal (backlog 3be6b9f1).
 --
 -- ===================================================================
 -- 0. WHY
@@ -12,14 +13,17 @@
 -- (a licensed row moved onto another DOI makes that DOI read as open), so
 -- the only remaining route is a hand-written UPDATE on the maintenance DSN,
 -- with no record of what the key was, who changed it or why. The same holds
--- for a key nobody can resolve: there is nowhere to say so.
+-- for a key nobody can resolve: there is nowhere to say so. A wrong title or
+-- journal can be rewritten (the application role keeps UPDATE on both, 255),
+-- but never with a record of the old value and the reason.
 --
 -- ===================================================================
 -- 1. WHAT THIS FILE DOES
 -- ===================================================================
 --
 --   1. `public.paper_correction_audit`: one row per operator correction
---      (`act`, the paper, the key before and after, the reason, the session
+--      (`act`, the paper, the key before and after, the title and journal
+--      before and after for a metadata correction, the reason, the session
 --      principal when one is stamped, `session_user` as `actor`, and `at`).
 --      Definer-only, as 272's marker table: no privilege for PUBLIC or the
 --      application role, SELECT and INSERT for `epigraph_maintenance`. No
@@ -62,7 +66,20 @@
 --        PKC09 a paper already marked;
 --      otherwise one `key.mark_unresolved` audit row (the key it had) and the
 --      flag.
---   Both are SECURITY DEFINER on 172's form (`search_path = pg_catalog,
+--   5. `public.epigraph_correct_paper_metadata(paper uuid, title text,
+--      journal text, reason text) RETURNS uuid` (the audit row). A NULL
+--      title or journal leaves that field as it is (neither can be cleared
+--      here). It refuses, changing nothing,
+--        PMC01 no paper id;
+--        PMC02 a NULL reason, or one of white space only;
+--        PMC03 a given title or journal that is blank or padded;
+--        PMC04 an unknown paper;
+--        PMC05 a call that changes nothing (both NULL, or each given value
+--              the one the paper already has);
+--        PMC06 an UPDATE that did not change exactly one row.
+--      Otherwise it locks the row, sets what was given and writes one
+--      `metadata.correct` audit row with both fields before and after.
+--   All three are SECURITY DEFINER on 172's form (`search_path = pg_catalog,
 --   pg_temp`, every public object qualified), owned by
 --   `epigraph_maintenance`, EXECUTE revoked from PUBLIC and from
 --   `epigraph_app` and granted to `epigraph_maintenance` only (255's shape).
@@ -75,6 +92,14 @@
 --     UPDATE on `papers` and INSERT on the audit table, so a holder of that
 --     DSN can still move a key, or write an audit row, by hand (255's
 --     residual).
+--   * The application's own title and journal writes. 255 left the
+--     application role UPDATE on `title` and `journal` (the request path's
+--     fill-only upsert needs it), so this definer is the AUDITED path for an
+--     operator, not the only path that writes those two columns.
+--   * `epigraph_record_custodial_act` (123/130) is not the audit sink: it
+--     records only a live `role:platform-custodian` assignment's acts, from
+--     an allowlist of three claim and privatization acts, and needs the
+--     assignment and actor, which a maintenance correction does not carry.
 --   * Other copies of the key. A correction rewrites `papers.doi` only: the
 --     `doi:` labels a document ingest put on its claims, and evidence rows
 --     that name the old DOI, keep it. Evidence for the old key now finds no
@@ -91,6 +116,8 @@
 --                                     'publisher page lists 10.1234/right');
 --   SELECT epigraph_mark_paper_key_unresolved('<paper id>',
 --                                             'no resolver answers this key');
+--   SELECT epigraph_correct_paper_metadata('<paper id>', 'The right title', NULL,
+--                                          'title as printed on the article');
 --   SELECT * FROM paper_correction_audit WHERE paper_id = '<paper id>' ORDER BY at;
 --
 -- No binary depends on this migration. Undo: docs/runbooks/376-undo.sql.
@@ -105,9 +132,13 @@ CREATE TABLE public.paper_correction_audit (
     paper_id     uuid NOT NULL,
     act          text NOT NULL
         CONSTRAINT paper_correction_audit_act_check
-        CHECK (act IN ('doi.correct', 'key.mark_unresolved')),
+        CHECK (act IN ('doi.correct', 'key.mark_unresolved', 'metadata.correct')),
     old_doi      text,
     new_doi      text,
+    old_title    text,
+    new_title    text,
+    old_journal  text,
+    new_journal  text,
     reason       text NOT NULL
         CONSTRAINT paper_correction_audit_reason_check CHECK (reason !~ '^[[:space:]]*$'),
     principal_id uuid,
@@ -116,10 +147,11 @@ CREATE TABLE public.paper_correction_audit (
 );
 COMMENT ON TABLE public.paper_correction_audit IS
     'Migration 376: one row per operator correction of a papers row, written by the '
-    'maintenance definers epigraph_correct_paper_doi (act doi.correct) and '
-    'epigraph_mark_paper_key_unresolved (act key.mark_unresolved): the key before and '
-    'after, the reason, the stamped principal if any and the session user (actor). No '
-    'foreign key: an audit row outlives its paper.';
+    'maintenance definers epigraph_correct_paper_doi (act doi.correct), '
+    'epigraph_mark_paper_key_unresolved (act key.mark_unresolved) and '
+    'epigraph_correct_paper_metadata (act metadata.correct): the key, or the title and '
+    'journal, before and after, the reason, the stamped principal if any and the session '
+    'user (actor). No foreign key: an audit row outlives its paper.';
 CREATE INDEX paper_correction_audit_paper ON public.paper_correction_audit (paper_id, at);
 
 CREATE TABLE public.paper_key_unresolved (
@@ -293,16 +325,85 @@ BEGIN
 END $$;
 
 -- ===================================================================
--- 7. OWNER AND EXECUTE: the maintenance role only
+-- 7. THE TITLE AND JOURNAL CORRECTION
+-- ===================================================================
+CREATE OR REPLACE FUNCTION public.epigraph_correct_paper_metadata(
+    p_paper uuid, p_title text, p_journal text, p_reason text)
+RETURNS uuid
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_doi         text;
+    v_old_title   text;
+    v_old_journal text;
+    v_new_title   text;
+    v_new_journal text;
+    v_n           bigint;
+    v_audit       uuid;
+BEGIN
+    IF p_paper IS NULL THEN
+        RAISE EXCEPTION 'PMC01: correcting a paper''s title or journal needs the paper id; '
+                        'nothing was changed' USING ERRCODE = '22023';
+    END IF;
+    IF p_reason IS NULL OR p_reason ~ '^[[:space:]]*$' THEN
+        RAISE EXCEPTION 'PMC02: correcting a paper''s title or journal needs a reason (where '
+                        'the right value was read); nothing was changed'
+            USING ERRCODE = '22023';
+    END IF;
+    IF p_title ~ '^[[:space:]]*$' OR p_title ~ '^[[:space:]]|[[:space:]]$'
+       OR p_journal ~ '^[[:space:]]*$' OR p_journal ~ '^[[:space:]]|[[:space:]]$' THEN
+        RAISE EXCEPTION 'PMC03: a corrected title or journal may be neither blank nor padded '
+                        '(pass NULL to leave a field as it is); nothing was changed'
+            USING ERRCODE = '22023';
+    END IF;
+
+    SELECT p.doi, p.title, p.journal INTO v_doi, v_old_title, v_old_journal
+      FROM public.papers p WHERE p.id = p_paper FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'PMC04: no paper %; nothing was changed', p_paper
+            USING ERRCODE = '22023';
+    END IF;
+    v_new_title := COALESCE(p_title, v_old_title);
+    v_new_journal := COALESCE(p_journal, v_old_journal);
+    IF v_new_title IS NOT DISTINCT FROM v_old_title
+       AND v_new_journal IS NOT DISTINCT FROM v_old_journal THEN
+        RAISE EXCEPTION 'PMC05: the call changes neither the title nor the journal of paper '
+                        '%; nothing was changed', p_paper USING ERRCODE = '22023';
+    END IF;
+
+    UPDATE public.papers SET title = v_new_title, journal = v_new_journal
+     WHERE id = p_paper;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    IF v_n <> 1 THEN
+        RAISE EXCEPTION 'PMC06: the title and journal of paper % were not changed (% rows); '
+                        'nothing was changed', p_paper, v_n USING ERRCODE = '55000';
+    END IF;
+
+    INSERT INTO public.paper_correction_audit
+        (paper_id, act, old_doi, new_doi, old_title, new_title, old_journal, new_journal,
+         reason, principal_id, actor)
+    VALUES (p_paper, 'metadata.correct', v_doi, NULL, v_old_title, v_new_title,
+            v_old_journal, v_new_journal, p_reason, public.epigraph_principal_id(),
+            session_user::text)
+    RETURNING id INTO v_audit;
+    RETURN v_audit;
+END $$;
+
+-- ===================================================================
+-- 8. OWNER AND EXECUTE: the maintenance role only
 -- ===================================================================
 REVOKE EXECUTE ON FUNCTION public.epigraph_correct_paper_doi(uuid, text, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.epigraph_mark_paper_key_unresolved(uuid, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.epigraph_correct_paper_metadata(uuid, text, text, text)
+    FROM PUBLIC;
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN
         EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_correct_paper_doi(uuid, text, '
                 'text) FROM epigraph_app';
         EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_mark_paper_key_unresolved(uuid, '
                 'text) FROM epigraph_app';
+        EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_correct_paper_metadata(uuid, text, '
+                'text, text) FROM epigraph_app';
     END IF;
     -- Under a non-member owner each definer fails CLOSED: the owner holds no
     -- INSERT on the audit table, so every call errors 42501 and its UPDATE
@@ -313,9 +414,13 @@ DO $$ BEGIN
             OWNER TO epigraph_maintenance;
         ALTER FUNCTION public.epigraph_mark_paper_key_unresolved(uuid, text)
             OWNER TO epigraph_maintenance;
+        ALTER FUNCTION public.epigraph_correct_paper_metadata(uuid, text, text, text)
+            OWNER TO epigraph_maintenance;
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_correct_paper_doi(uuid, text, '
                 'text) TO epigraph_maintenance';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_mark_paper_key_unresolved(uuid, '
                 'text) TO epigraph_maintenance';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_correct_paper_metadata(uuid, text, '
+                'text, text) TO epigraph_maintenance';
     END IF;
 END $$;
