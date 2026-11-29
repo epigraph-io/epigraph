@@ -371,8 +371,8 @@ async fn an_unreadable_challenge_answers_exactly_as_a_nonexistent_one(pool: PgPo
 /// Migration 166's ROL01 raised under the resolution definer's UPDATE is the
 /// caller's coded denial, `INVALID_REQUEST` naming ROL01 (backlog 9122935f):
 /// `resolve_challenge` answers the codes the definer does not own as every
-/// other write tool does, where `internal_error` redacted the classified
-/// `RoleHolderRequired`. The challenge is left unresolved.
+/// other write tool does, not as the `INTERNAL_ERROR` that `internal_error`
+/// answers it with. The challenge is left unresolved.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_rol01_under_the_resolution_is_the_callers_coded_denial(pool: PgPool) {
     let (server, server_agent, server_viewer) = app_role_server(&pool).await;

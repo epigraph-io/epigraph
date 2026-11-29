@@ -417,8 +417,8 @@ async fn force_on_challenges(pool: &PgPool, op: &str, sqlstate: &str, message: &
 /// application role writes, is the caller's coded denial: `INVALID_REQUEST`
 /// naming ROL01, as on every other write tool (backlog 9122935f). Since
 /// `ChallengeRepository` returns `DbError` the code arrives classified as
-/// `RoleHolderRequired`, which `internal_error` redacts; before, the raw
-/// driver error reached the caller as `INTERNAL_ERROR`.
+/// `RoleHolderRequired`; before, the raw driver error reached the caller as
+/// `INTERNAL_ERROR` (as `internal_error` still relays the classified one).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_rol01_on_the_challenge_insert_is_the_callers_coded_denial(pool: PgPool) {
     let (server, agent, viewer) = app_role_server(&pool).await;

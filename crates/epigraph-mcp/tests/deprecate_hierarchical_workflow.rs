@@ -1326,3 +1326,56 @@ async fn authority_is_rechecked_under_the_lineage_lock(pool: PgPool) {
         assert!(is_current(&pool, *c).await, "claim {c} untouched");
     }
 }
+
+/// Migration 166's ROL01 (a role's agent with no live holder), which the
+/// role-holder write trigger raises on `workflows` as on every table the
+/// application role writes, is the caller's coded denial when it refuses the
+/// deprecation's row write: `INVALID_REQUEST` naming ROL01, as on every other
+/// write tool, and nothing is written (backlog 9122935f). Since
+/// `WorkflowRepository` returns `DbError` the code arrives classified as
+/// `RoleHolderRequired`; before `deprecate_write_error` answered it, that
+/// reached `internal_error` and was the redacted fault.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rol01_on_the_row_write_is_the_callers_coded_denial(pool: PgPool) {
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let (_owner, token, viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let wf = ingest(&pool, &server, &viewer, Some(&token), "rol01-deprecate").await;
+    let owned = executed(&pool, wf, &["1", "2"]).await;
+    assert!(!owned.is_empty(), "calibration: the plan executes claims");
+    sqlx::query(
+        "CREATE FUNCTION test_force_refusal() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'ROL01: agent forced-9d41 is attached to a role' \
+         USING ERRCODE = 'ROL01'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("create the forcing function");
+    sqlx::query("GRANT EXECUTE ON FUNCTION test_force_refusal() TO PUBLIC")
+        .execute(&pool)
+        .await
+        .expect("grant execute");
+    sqlx::query(
+        "CREATE TRIGGER test_force_refusal BEFORE UPDATE ON workflows \
+         FOR EACH ROW EXECUTE FUNCTION test_force_refusal()",
+    )
+    .execute(&pool)
+    .await
+    .expect("create the forcing trigger");
+
+    let err =
+        tools::workflows::deprecate_workflow(&server, &viewer, params(wf, false), Some(&token))
+            .await
+            .expect_err("the forced ROL01 refuses the row write");
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert!(
+        err.message.contains("ROL01") && err.message.contains("forced-9d41"),
+        "the code and the database's words reach the caller: {err:?}"
+    );
+    assert!(
+        (truth(&pool, wf).await - 1.0).abs() < 1e-12,
+        "the workflows row is unchanged"
+    );
+    for c in &owned {
+        assert!(is_current(&pool, *c).await, "claim {c} is still current");
+    }
+}
