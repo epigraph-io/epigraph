@@ -382,6 +382,21 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          DELETE to nobody, and its guard refuses DELETE and TRUNCATE for every role, a \
          superuser included, short of disabling triggers.",
     ),
+    (
+        "paper_ingest_records",
+        "UPDATE",
+        "A recorded paper ingest (366) is written once, at the ingest, and never changed: it \
+         is the record of who ran that ingest, for whom, with which snapshot and workflow. \
+         Under FORCE the absent UPDATE policy default-denies every non-superuser role, and \
+         366 grants UPDATE to nobody (the application role holds no privilege on the table).",
+    ),
+    (
+        "paper_ingest_records",
+        "DELETE",
+        "A recorded paper ingest (366) is never deleted by a session: it goes only with its \
+         paper or its agent, by the foreign keys' cascade. Under FORCE the absent DELETE \
+         policy default-denies every non-superuser role, and 366 grants DELETE to nobody.",
+    ),
 ];
 
 /// Every relation the migrations FORCE.
@@ -464,6 +479,8 @@ const PROTECTED: &[&str] = &[
     // list when migration 354 dropped them.
     // Migration 356 (backlog d7ee64a6): 166's posture, privileged policies only.
     "agent_scopes",
+    // Migration 366 (backlog b7354adc): the same posture, privileged policies only.
+    "paper_ingest_records",
 ];
 
 // ===========================================================================
@@ -2153,6 +2170,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
         "mass_function_purge_grants",
         "migration 194 (H10): the purge definer's grant rows; REVOKE ALL from epigraph_app \
          (SPEC 2.8), read only through the epigraph_mf_purge_granted definer",
+    ),
+    (
+        "paper_ingest_records",
+        "migration 366 (backlog b7354adc): each paper ingest's recorded agent, human, snapshot \
+         and workflow; REVOKE ALL from epigraph_app, written by epigraph_record_paper_ingest \
+         and read through epigraph_paper_ingest_records only",
     ),
     (
         "person_team_groups",

@@ -5567,6 +5567,34 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **366**: `paper_ingest_records` (backlog b7354adc). A document ingest RECORDS its entry when it
+  runs: `public.paper_ingest_records`, one row per (paper, ingesting principal), the first
+  recorded ingest only, with the human the agent was bound to (199's `epigraph_operator_bound_at`
+  at the ingest), the prompt snapshot it ran and that snapshot's start (199's
+  `epigraph_agent_prompt_snapshot_at`, open), the ingest workflow the caller named (a `workflows`
+  row, or NULL), the tool and the instant. Before it every paper ingest in `GET /api/v1/papers`
+  was derived from the binding and snapshot history at the first write, which cannot name a
+  workflow and can name the wrong snapshot when a prompt state recurs. FORCEd, with
+  definer-only policies, and no application privilege (077's default grant revoked); reached
+  through two SECURITY DEFINER functions owned by `epigraph_maintenance` on `pg_catalog,
+  pg_temp`, EXECUTE for the application and maintenance roles:
+  `epigraph_record_paper_ingest(paper, agent, workflow, tool)` (the walk, inside its transaction;
+  computes the human and snapshot itself; refuses 42501 an agent other than the session principal
+  unless the session bypasses, and a paper or workflow the session may not read) and
+  `epigraph_paper_ingest_records(paper, agents[], open)` (the listing; nothing to a session that
+  may not read the paper; the snapshot behind 161's gate, copied as 199 copies it, unless
+  `open`). No tenancy columns: a record is read only through a reader that answers only readers
+  of its paper, and since 246 the paper row carries its ingest's tenancy; no `claim_id` and no
+  claims FK, so 069's protected set does not contain it. The listing names a recorded workflow
+  only to a caller who may read it, and uses a record only when it is not younger than the
+  principal's oldest readable write (a re-ingest's record of a paper first ingested before 366
+  stays derived). Registered in `tenancy_backfill` (deferred definers, the grant register) and
+  `elevation_arms_census` (excluded). Pinned by `epigraph-db/tests/paper_ingest_records.rs` and
+  `epigraph-api/tests/claim_authored_by_route.rs`. Undo: `docs/runbooks/366-undo.sql` (drops the
+  table and both functions; every record is lost and entries fall back to derived; roll the
+  binary back FIRST). **Deploy order:** 366, then the binary (the binary's ingest and listing
+  call both functions; without 366 they error 42883). **Applied to throwaway databases only, NOT
+  to any deployed database.**
 
 ## `-- no-transaction` migrations
 

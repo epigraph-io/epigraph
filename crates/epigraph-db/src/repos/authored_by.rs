@@ -137,15 +137,24 @@
 //!
 //! # The same three parts for a paper's ingest
 //!
-//! `GET /api/v1/papers` shows, per ingest of a paper, who ingested it and
-//! with which model (backlog b7354adc). Nothing records that when an ingest
-//! runs, so it is DERIVED: [`AuthoredByRepository::for_paper_ingests`] takes
-//! each ingest principal the caller may read with the instant of its oldest
-//! readable ingest-written edge on the paper
-//! (`PaperRepository::ingest_principals`) and reads the agent, the human and
-//! the snapshot for that (agent, instant) pair with the reads `for_claim`
-//! uses for (filer, `created_at`): one spelling of the binding read and one
-//! of the snapshot gate, shared by both.
+//! `GET /api/v1/papers` shows, per ingest of a paper, who ingested it, with
+//! which model and in which ingest workflow (backlog b7354adc).
+//! [`AuthoredByRepository::for_paper_ingests`] takes each ingest principal the
+//! caller may read with the instant of its oldest readable ingest-written edge
+//! on the paper (`PaperRepository::ingest_principals`; nothing else decides
+//! which ingests are listed). Then, per principal:
+//!
+//! * RECORDED, when the document walk wrote the principal's ingest record
+//!   ([`AuthoredByRepository::record_paper_ingest`], migration 366) at that
+//!   ingest: the human, the snapshot and the workflow it recorded then, read
+//!   through 366's reader, which applies the snapshot gate itself. A record
+//!   counts only when it is not younger than the principal's oldest readable
+//!   write: a record written by a re-ingest of a paper the principal first
+//!   ingested before 366 is not about that first ingest.
+//! * DERIVED otherwise (papers ingested before 366): the human and the
+//!   snapshot for the (agent, instant) pair with the reads `for_claim` uses
+//!   for (filer, `created_at`): one spelling of the binding read and one of
+//!   the snapshot gate, shared by both. No workflow is derivable.
 
 use std::collections::HashMap;
 
@@ -370,25 +379,71 @@ impl AuthoredBy {
 
 /// One ingest of a paper as a reader sees it
 /// ([`AuthoredByRepository::for_paper_ingests`]): the principal whose
-/// document ingest wrote the paper's edges, with its human and prompt
-/// snapshot at that ingest's first readable write.
+/// document ingest wrote the paper's edges, with its human, its prompt
+/// snapshot and its ingest workflow.
 ///
-/// DERIVED, not recorded: nothing is written at ingest that names the
-/// ingest's human or model. These are read from the binding record and the
-/// snapshot history at `first_written_at`, which is itself the oldest
-/// in-force ingest-written edge of the principal on the paper that the
-/// caller can read.
+/// RECORDED (`derived: false`) when the walk wrote the ingest's record
+/// (migration 366): the human, snapshot and workflow are the ones it recorded
+/// at `ingested_at`. DERIVED (`derived: true`) for an ingest with no record
+/// (one that ran before 366): the human and snapshot are read from the
+/// binding record and the snapshot history at `first_written_at`, and there
+/// is no workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PaperIngest {
-    /// The ingesting agent, the human it was bound to at `first_written_at`
-    /// (for every reader; `None` when it was bound to no human then, and for
-    /// a human's own ingest), and the prompt snapshot it was running then
+    /// The ingesting agent, the human it was bound to at the ingest (for
+    /// every reader; `None` when it was bound to no human then, and for a
+    /// human's own ingest), and the prompt snapshot it was running then
     /// (`None` both when none was active and when the caller is not in the
     /// audience).
     pub ingested_by: Filer,
     /// The principal's oldest readable in-force ingest-written edge on the
     /// paper.
     pub first_written_at: DateTime<Utc>,
+    /// When the ingest ran: the recorded instant, or `first_written_at` for a
+    /// derived entry.
+    pub ingested_at: DateTime<Utc>,
+    /// The `workflows` row the ingest recorded it followed, when the caller
+    /// may read that workflow; `None` otherwise, for no workflow, and for a
+    /// derived entry.
+    pub workflow_id: Option<Uuid>,
+    /// `false`: recorded at the ingest; `true`: derived after the fact.
+    pub derived: bool,
+}
+
+/// One row of migration 366's reader, as it answers the calling session.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct RecordedIngest {
+    ingested_by: Uuid,
+    human_id: Option<Uuid>,
+    workflow_id: Option<Uuid>,
+    ingested_at: DateTime<Utc>,
+    snapshot_id: Option<Uuid>,
+    model: Option<String>,
+    prompt_hash: Option<String>,
+    started_at: Option<DateTime<Utc>>,
+}
+
+impl RecordedIngest {
+    /// The recorded snapshot, when the reader returned it (the gate admitted
+    /// the caller and the ingest ran one).
+    fn prompt_snapshot(&self) -> Option<PromptSnapshotAt> {
+        match (
+            self.snapshot_id,
+            self.model.as_ref(),
+            self.prompt_hash.as_ref(),
+            self.started_at,
+        ) {
+            (Some(snapshot_id), Some(model), Some(prompt_hash), Some(started_at)) => {
+                Some(PromptSnapshotAt {
+                    snapshot_id,
+                    model: model.clone(),
+                    prompt_hash: prompt_hash.clone(),
+                    started_at,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 pub struct AuthoredByRepository;
@@ -626,26 +681,37 @@ impl AuthoredByRepository {
 
     /// Each ingest of paper `paper_id` that `viewer` may read
     /// ([`PaperRepository::ingest_principals`]: oldest first, at most
-    /// `limit`), with the parts a claim read gives its filer, taken at the
-    /// ingest's first readable write: the ingesting agent, the human it was
-    /// bound to then, and the prompt snapshot it was running then, under
-    /// `audience` (backlog b7354adc).
+    /// `limit`), with the parts a claim read gives its filer and the ingest
+    /// workflow, under `audience` (backlog b7354adc).
     ///
-    /// The three parts come from the reads [`Self::for_claim`] uses, for the
-    /// pair (principal, `first_written_at`) in place of (filer,
-    /// `created_at`): the binding record (`bound_at`), the snapshot
-    /// gate (`snapshot_at`) and the agents' names. So a paper's
-    /// ingest and a claim of that ingest name the same human and admit the
-    /// same callers to the snapshot. No prompt text is read.
+    /// An ingest whose record the walk wrote (migration 366,
+    /// [`Self::record_paper_ingest`]) is RECORDED: its human, snapshot and
+    /// workflow are the recorded ones, read through 366's reader (which
+    /// answers only a session that may read the paper and applies the
+    /// snapshot gate itself), and `ingested_at` is the recorded instant. The
+    /// record counts only when `ingested_at <= first_written_at`: the record
+    /// is written in the transaction of the ingest's first edges, so a record
+    /// YOUNGER than the oldest edge the caller reads was written by a later
+    /// re-ingest of a paper the principal first ingested before 366, and is
+    /// not about that first ingest. The workflow is named only when `viewer`
+    /// may read that `workflows` row.
+    ///
+    /// Every other ingest is DERIVED, as before 366: the parts come from the
+    /// reads [`Self::for_claim`] uses, for the pair (principal,
+    /// `first_written_at`) in place of (filer, `created_at`): the binding
+    /// record (`bound_at`), the snapshot gate (`snapshot_at`) and the
+    /// agents' names. So a paper's ingest and a claim of that ingest name the
+    /// same human and admit the same callers to the snapshot. No prompt text
+    /// is read.
     ///
     /// `conn` must be `viewer`'s own stamped connection: `viewer` decides
     /// which ingests exist for this caller (nothing is resolved for an ingest
-    /// whose edges the caller cannot read), and the snapshot gate reads the
+    /// whose edges the caller cannot read), and both snapshot gates read the
     /// connection's session principal.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if a read fails, including on a database
-    /// without migration 199 (42883).
+    /// without migration 199 or 366 (42883).
     pub async fn for_paper_ingests(
         conn: &mut sqlx::PgConnection,
         viewer: &Viewer,
@@ -662,9 +728,37 @@ impl AuthoredByRepository {
             .iter()
             .map(|p| (p.ingested_by, p.first_written_at))
             .collect();
+        let agents: Vec<Uuid> = asks.iter().map(|(a, _)| *a).collect();
+        let first_at: HashMap<Uuid, DateTime<Utc>> = asks.iter().copied().collect();
+        let records: HashMap<Uuid, RecordedIngest> =
+            Self::recorded_ingests(&mut *conn, paper_id, &agents, audience)
+                .await?
+                .into_iter()
+                .filter(|r| {
+                    first_at
+                        .get(&r.ingested_by)
+                        .is_some_and(|first| r.ingested_at <= *first)
+                })
+                .map(|r| (r.ingested_by, r))
+                .collect();
+        let mut workflows: Vec<Uuid> = records.values().filter_map(|r| r.workflow_id).collect();
+        workflows.sort_unstable();
+        workflows.dedup();
+        let readable_workflows = crate::repos::workflow::WorkflowRepository::readable_ids(
+            &mut *conn, viewer, &workflows,
+        )
+        .await?;
         let bound = Self::bound_at(&mut *conn, &asks).await?;
-        let mut wanted: Vec<Uuid> = asks.iter().map(|(a, _)| *a).collect();
-        wanted.extend(bound.iter().flatten().copied());
+        let humans: Vec<Option<Uuid>> = asks
+            .iter()
+            .zip(bound.iter())
+            .map(|((agent, _), derived)| match records.get(agent) {
+                Some(r) => r.human_id,
+                None => *derived,
+            })
+            .collect();
+        let mut wanted = agents.clone();
+        wanted.extend(humans.iter().flatten().copied());
         wanted.sort_unstable();
         wanted.dedup();
         let names =
@@ -676,18 +770,98 @@ impl AuthoredByRepository {
         };
         let mut out = Vec::with_capacity(asks.len());
         for (i, (agent_id, at)) in asks.iter().enumerate() {
-            let prompt_snapshot = Self::snapshot_at(&mut *conn, *agent_id, *at, audience).await?;
-            let human = bound.get(i).copied().flatten();
-            out.push(PaperIngest {
-                ingested_by: Filer {
-                    agent: author_ref(*agent_id),
-                    human: human.filter(|h| h != agent_id).map(author_ref),
-                    prompt_snapshot,
+            let human = humans.get(i).copied().flatten();
+            let human = human.filter(|h| h != agent_id).map(author_ref);
+            out.push(match records.get(agent_id) {
+                Some(r) => PaperIngest {
+                    ingested_by: Filer {
+                        agent: author_ref(*agent_id),
+                        human,
+                        prompt_snapshot: r.prompt_snapshot(),
+                    },
+                    first_written_at: *at,
+                    ingested_at: r.ingested_at,
+                    workflow_id: r.workflow_id.filter(|w| readable_workflows.contains(w)),
+                    derived: false,
                 },
-                first_written_at: *at,
+                None => PaperIngest {
+                    ingested_by: Filer {
+                        agent: author_ref(*agent_id),
+                        human,
+                        prompt_snapshot: Self::snapshot_at(&mut *conn, *agent_id, *at, audience)
+                            .await?,
+                    },
+                    first_written_at: *at,
+                    ingested_at: *at,
+                    workflow_id: None,
+                    derived: true,
+                },
             });
         }
         Ok(out)
+    }
+
+    /// Record the document ingest of paper `paper_id` by `agent_id` (backlog
+    /// b7354adc, migration 366's `epigraph_record_paper_ingest`): the human
+    /// the agent is bound to now, the prompt snapshot it is running now, the
+    /// ingest workflow `workflow_id` it follows (if any) and the instant. The
+    /// definer computes the human and the snapshot itself; the caller names
+    /// only the paper, the agent, the workflow and the tool. The FIRST record
+    /// of a (paper, agent) pair is kept: a re-run records nothing and returns
+    /// `false`.
+    ///
+    /// Call it on the ingest's own transaction, after the paper row, so a
+    /// walk that rolls back records nothing and the record's instant is the
+    /// instant of the ingest's edges. On a stamped connection `agent_id` must
+    /// be the session principal, and the session must read the paper and the
+    /// workflow; a bypass session (the operator CLI's maintenance pool) may
+    /// name any agent.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the definer refuses (42501: another
+    /// principal, or a paper or workflow the session may not read) or the
+    /// write fails, including on a database without migration 366 (42883).
+    pub async fn record_paper_ingest(
+        conn: &mut sqlx::PgConnection,
+        paper_id: Uuid,
+        agent_id: Uuid,
+        workflow_id: Option<Uuid>,
+        tool: &str,
+    ) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT public.epigraph_record_paper_ingest($1, $2, $3, $4)",
+        )
+        .bind(paper_id)
+        .bind(agent_id)
+        .bind(workflow_id)
+        .bind(tool)
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
+    /// The ingest records of paper `paper_id` by the agents in `agents`, as
+    /// the session of `conn` may see them under `audience`: migration 366's
+    /// `epigraph_paper_ingest_records`, which returns nothing to a session
+    /// that may not read the paper and nulls the snapshot for a caller the
+    /// prompt-history gate refuses. Private; its one caller passes only
+    /// principals `PaperRepository::ingest_principals` already listed for the
+    /// viewer.
+    async fn recorded_ingests(
+        conn: &mut sqlx::PgConnection,
+        paper_id: Uuid,
+        agents: &[Uuid],
+        audience: PromptSnapshotAudience,
+    ) -> Result<Vec<RecordedIngest>, DbError> {
+        Ok(sqlx::query_as::<_, RecordedIngest>(
+            "SELECT ingested_by, human_id, workflow_id, ingested_at, snapshot_id, model, \
+                    prompt_hash, started_at \
+               FROM public.epigraph_paper_ingest_records($1, $2, $3)",
+        )
+        .bind(paper_id)
+        .bind(agents)
+        .bind(audience.is_open())
+        .fetch_all(&mut *conn)
+        .await?)
     }
 
     /// The human each agent of `asks` was bound to at its instant (migration

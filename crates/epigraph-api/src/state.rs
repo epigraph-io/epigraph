@@ -889,6 +889,10 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // that creates them, on the same precedent; privileged policies only. Inert
     // on a database below 356 (the count is over relations that exist).
     "agent_scopes",
+    // Recorded paper ingests (366, backlog b7354adc), FORCEd by the migration
+    // that creates them, on the same precedent; privileged policies only, read
+    // and written through its two definers. Inert on a database below 366.
+    "paper_ingest_records",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.
