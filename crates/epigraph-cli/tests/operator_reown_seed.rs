@@ -1038,6 +1038,108 @@ async fn claims_carry_non_public_for_moves_a_listed_claim_with_its_edges(pool: P
     );
 }
 
+/// A listed claim whose non-public edge is NOT at its meet cannot be carried:
+/// moving the claim makes the propagation re-meet the edge (here from bob's
+/// group to the team), which re-owns it, so the batch's invariants refuse it
+/// ("rewrote 1 edge row(s)", the edge ended off its plan) and the batch rolls
+/// back. Under `--apply` the run stops there and neither the claim nor its
+/// edge changes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_carry_non_public_for_refuses_an_edge_off_its_meet(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let t =
+        fixture::seed_group_claim(&pool, fx.operator, fx.team, "the team's private claim").await;
+    let l = claim(
+        &pool,
+        fx.alice,
+        SEED,
+        "alice, seed-owned, an off-meet edge (listed)",
+    )
+    .await;
+    let e: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(l)
+    .bind(t)
+    .fetch_one(&pool)
+    .await
+    .expect("edge to the team's claim");
+    // Off its meet, as no writer path leaves it: re-owned with the triggers off.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    sqlx::query("UPDATE edges SET owner_group_id = $2 WHERE id = $1")
+        .bind(e)
+        .bind(fx.gb)
+        .execute(&mut *tx)
+        .await
+        .expect("off-meet owner");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        tenancy(&pool, "edges", e).await,
+        (fx.gb, "group".to_string()),
+        "control: the edge is off its meet (the team's)"
+    );
+    let e_before = row_json(&pool, "edges", e).await;
+    let dir = scratch_dir();
+    let list = dir.join("carry.txt");
+    std::fs::write(&list, format!("{l}\n")).expect("carry file");
+
+    let dry = carry_run(&pool, &fx, &dir.join("dry.jsonl"), Some(&list), None).await;
+    assert_eq!(dry.code, 2, "a rolled-back batch: {}", dry.show());
+    assert!(
+        line_with(
+            &dry.stdout,
+            "CARRY\t",
+            &[&l.to_string(), "1 non-public edge"]
+        ),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout.contains("ROLLED BACK"),
+        "the batch is refused: {}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout.contains("the re-own rewrote 1 edge row(s)"),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout.contains(&format!("edges {e} ended as")),
+        "the edge did not end as it was: {}",
+        dry.show()
+    );
+    assert_eq!(row_json(&pool, "edges", e).await, e_before);
+
+    let r = carry_run(&pool, &fx, &dir.join("apply.jsonl"), Some(&list), Some("5")).await;
+    assert_eq!(r.code, 2, "{}", r.show());
+    assert!(
+        r.stdout.contains("ROLLED BACK") && r.stdout.contains("STOPPED"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        tenancy(&pool, "claims", l).await,
+        public(SEED),
+        "the listed claim did not move"
+    );
+    assert_eq!(
+        row_json(&pool, "edges", e).await,
+        e_before,
+        "its edge is untouched"
+    );
+    assert_eq!(
+        tenancy(&pool, "claims", fx.a1).await,
+        public(SEED),
+        "nor did the rest of its (rolled-back) batch"
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // workflows
 // ─────────────────────────────────────────────────────────────────────────────
