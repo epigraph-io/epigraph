@@ -10,7 +10,7 @@ If you want to add features to EpiGraph itself, start with [`CLAUDE.md`](../../C
 
 The hypothesis and experiment loop belongs to the kernel: a hypothesis is a claim, experiments and their results are kernel tables, and the `analyze` step stores the belief update as a mass function on the hypothesis. [The hypothesis and experiment loop](02-concepts.md#7--the-hypothesis-and-experiment-loop) names its HTTP routes, CLIs and tables. It is not exposed as MCP tools: no tool on the kernel's MCP server creates a hypothesis or an experiment, so an MCP-only client cannot drive the loop, and the routes and CLIs are the kernel's surface for it.
 
-If your use case needs samples, structured protocols, blobs, countersignatures or synthesis claims on top of that loop, you want the **episcience** layer, which consumes the kernel's loop. See https://github.com/epigraph-io/episcience.
+If your use case needs samples, structured protocols, blobs, countersignatures or synthesis claims on top of that loop, you want the **episcience** layer, which builds on the kernel's loop. See https://github.com/epigraph-io/episcience.
 
 ## Deploying in production
 
@@ -28,7 +28,7 @@ Newest first. Where a commit reached `main` through a merge, the PR is given
 as "via #N".
 
 - 2026-11-29 (backlog f4af78cb): said the hypothesis and experiment loop
-  belongs to the kernel and that episcience consumes it, and moved the loop's
+  belongs to the kernel and that episcience builds on it, and moved the loop's
   route, CLI and table list into
   [`02-concepts.md` §7](02-concepts.md#7--the-hypothesis-and-experiment-loop).
 - 2026-11-04 (PR #764): pointed the deploy link at the production install

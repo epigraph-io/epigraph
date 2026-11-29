@@ -532,7 +532,7 @@ Related but not the same:
 
 ## 7 — The hypothesis and experiment loop
 
-The [README](../../README.md) opens with the loop EpiGraph runs in place of the static paper: hypothesis, experiment, data, analysis, belief update. The kernel owns this loop. Its state is in kernel tables, its steps are kernel HTTP routes and CLIs, and its output is an ordinary mass function on the hypothesis claim, combined by the same DST machinery as any other evidence (§3). Downstream applications such as [episcience](https://github.com/epigraph-io/episcience) consume the kernel's loop; they do not keep a second one.
+The [README](../../README.md) opens with the loop EpiGraph runs in place of the static paper: hypothesis, experiment, data, analysis, belief update. The kernel owns this loop. Its state is in kernel tables, its steps are kernel HTTP routes and CLIs, and its output is an ordinary mass function on the hypothesis claim, combined by the same DST machinery as any other evidence (§3). Downstream applications such as [episcience](https://github.com/epigraph-io/episcience) build on it: the loop's tables, routes and semantics are defined here, in the kernel.
 
 A hypothesis is a claim. An experiment tests it, a result records the data, and an analysis turns the data into evidence on the hypothesis:
 
