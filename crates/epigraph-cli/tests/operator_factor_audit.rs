@@ -281,6 +281,14 @@ async fn seed(pool: &PgPool) -> Fx {
     )
     .await;
     let a = forge_factor(pool, [k[5], k[6]], "{}", "a hand-written factor").await;
+    // A framed factor with no source edge (the shape a framed writer leaves):
+    // the dry run counts it for the operator's review.
+    exec(
+        pool,
+        "UPDATE factors SET frame_id = (SELECT id FROM frames ORDER BY id LIMIT 1) WHERE id = $1",
+        a,
+    )
+    .await;
     let a2 = forge_factor(
         pool,
         [k[6], k[7]],
@@ -386,6 +394,8 @@ async fn factor_audit_repairs_each_class_and_reverses_exactly(pool: PgPool) {
     }
     assert!(
         r.stdout.contains("E-FROM\tA_null_source_edge\t1")
+            && r.stdout.contains("WITH-FRAME\tA_null_source_edge\t1")
+            && !r.stdout.contains("WITH-FRAME\tB_")
             && r.stdout.contains("SELECTED-FACTORS\t9"),
         "{}",
         r.show()

@@ -228,6 +228,7 @@ fn classify_sql(restrict: bool) -> String {
         r#"-- VISIBILITY-EXEMPT: maintenance read; the factor audit runs on the privileged connection.
          WITH f AS (
              SELECT f.id, f.factor_type, f.variable_ids, f.potential, f.description, f.properties,
+                    f.frame_id,
                     CASE WHEN f.properties->>'source_edge_id'
                               ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
                          THEN (f.properties->>'source_edge_id')::uuid END AS seid,
@@ -264,7 +265,7 @@ fn classify_sql(restrict: bool) -> String {
                            END AS score) ms
                ) m ON e.id IS NOT NULL
          ), k AS (
-             SELECT j.id, j.seid, j.description,
+             SELECT j.id, j.seid, j.description, j.frame_id,
                     CASE WHEN j.hidden THEN 'X_decomposes_to'
                          WHEN NOT j.has_key THEN 'A_null_source_edge'
                          WHEN j.seid IS NULL THEN 'A2_unparseable_source_edge'
@@ -290,7 +291,8 @@ fn classify_sql(restrict: bool) -> String {
          SELECT id, cls, kit_cls, seid,
                 CASE WHEN description LIKE 'Auto-generated from %' THEN 'trigger'
                      WHEN description LIKE 'Backfilled from %' THEN 'migration_011'
-                     WHEN description IS NULL THEN 'none' ELSE 'other' END AS writer_shape
+                     WHEN description IS NULL THEN 'none' ELSE 'other' END AS writer_shape,
+                frame_id IS NOT NULL AS framed
            FROM c
           WHERE cls NOT IN ('OK', 'X_decomposes_to')
           ORDER BY id"#,
@@ -311,6 +313,9 @@ pub struct Classified {
     pub source_edge_id: Option<Uuid>,
     /// `trigger`, `migration_011`, `other` or `none` (from `description`).
     pub writer_shape: String,
+    /// The factor has a `frame_id` (a framed factor, e.g. a hypothesis
+    /// assessment's, written without a source edge by design).
+    pub framed: bool,
 }
 
 async fn classify(
@@ -318,7 +323,7 @@ async fn classify(
     ids: Option<&[Uuid]>,
 ) -> anyhow::Result<Vec<Classified>> {
     let sql = classify_sql(ids.is_some());
-    let mut q = sqlx::query_as::<_, (Uuid, String, String, Option<Uuid>, String)>(&sql);
+    let mut q = sqlx::query_as::<_, (Uuid, String, String, Option<Uuid>, String, bool)>(&sql);
     if let Some(ids) = ids {
         q = q.bind(ids.to_vec());
     }
@@ -327,12 +332,13 @@ async fn classify(
         .context("classifying factors")?
         .into_iter()
         .map(
-            |(id, class, kit_class, source_edge_id, writer_shape)| Classified {
+            |(id, class, kit_class, source_edge_id, writer_shape, framed)| Classified {
                 id,
                 class,
                 kit_class,
                 source_edge_id,
                 writer_shape,
+                framed,
             },
         )
         .collect())
@@ -619,6 +625,7 @@ fn deleted_line(s: &Selected) -> Value {
         "action": if regen { "regenerate" } else { "delete" },
         "source_edge_id": s.c.source_edge_id,
         "writer_shape": s.c.writer_shape,
+        "framed": s.c.framed,
         "bp_messages": s.bp_messages,
         "freed_slot_edges": s.freed_slot_edges,
         "row": s.row,
@@ -633,12 +640,16 @@ fn print_selection(
 ) -> anyhow::Result<()> {
     let mut shapes: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut e_from: BTreeMap<String, usize> = BTreeMap::new();
+    let mut framed: BTreeMap<String, usize> = BTreeMap::new();
     let mut samples: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
     for s in sel {
         *report.by_class.entry(s.c.class.clone()).or_default() += 1;
         *shapes
             .entry((s.c.class.clone(), s.c.writer_shape.clone()))
             .or_default() += 1;
+        if s.c.framed {
+            *framed.entry(s.c.class.clone()).or_default() += 1;
+        }
         if s.c.class == Class::E.name() {
             *e_from.entry(s.c.kit_class.clone()).or_default() += 1;
         }
@@ -659,6 +670,13 @@ fn print_selection(
     }
     for ((class, shape), n) in &shapes {
         writeln!(out, "WRITER-SHAPE\t{class}\t{shape}\t{n}")?;
+    }
+    for (class, n) in &framed {
+        writeln!(
+            out,
+            "WITH-FRAME\t{class}\t{n}\t(framed factors: a framed writer may mint a factor with no \
+             source edge by design; review these before deleting them)"
+        )?;
     }
     for (kit, n) in &e_from {
         writeln!(
