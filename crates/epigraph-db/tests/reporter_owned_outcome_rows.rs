@@ -429,6 +429,57 @@ async fn a_plan_change_moves_only_the_plan_tenanted_rows(pool: PgPool) {
     );
 }
 
+/// `(workflow, report count)` of `behavioral_affinity_hierarchical` for
+/// `goal`, read on `viewer`'s stamped session.
+async fn affinity(w: &World, viewer: &Viewer, goal: &str) -> Vec<(Uuid, i64)> {
+    let mut read = w.scoped.read_as(viewer).await.expect("stamped read");
+    let hits = BehavioralExecutionRepository::behavioral_affinity_hierarchical(
+        &mut *read, goal, 0.5, 1, 20,
+    )
+    .await
+    .expect("affinity");
+    read.commit().await.expect("close read");
+    hits.into_iter().map(|(id, _, n)| (id, n)).collect()
+}
+
+/// Backlog 8a6d11e3's second half: a reporter-owned run still feeds
+/// `behavioral_affinity_hierarchical` (find_workflow's hierarchical affinity,
+/// run on the caller's stamped read) for the reporter's own group, and for
+/// nobody else.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reporter_owned_run_feeds_its_own_groups_affinity_only(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::query("UPDATE workflows SET truth_value = 0.9 WHERE id = $1")
+        .bind(w.plan)
+        .execute(&pool)
+        .await
+        .expect("a live plan");
+    let mut v = vec!["0"; 1536];
+    v[7] = "1";
+    let goal = format!("[{}]", v.join(","));
+
+    let mut tx = w.scoped.begin_as(&w.outsider).await.expect("tx");
+    BehavioralExecutionRepository::create_reported(
+        &mut *tx,
+        run_row(w.plan, true, "affinity run"),
+        Some(&goal),
+        ReporterStanding::Outsider,
+    )
+    .await
+    .expect("reporter-owned run with a goal embedding");
+    tx.commit().await.expect("commit");
+
+    assert_eq!(
+        affinity(&w, &w.outsider, &goal).await,
+        vec![(w.plan, 1)],
+        "the reporter's own group still sees its run in the affinity"
+    );
+    assert!(
+        affinity(&w, &w.stranger, &goal).await.is_empty(),
+        "a reader of the public plan outside the reporter's group does not"
+    );
+}
+
 /// `Err(SQLSTATE)` or `Ok(())` of `sql` (binding `a`, `b`) on a transaction
 /// stamped from `viewer` (or the unstamped application pool), rolled back.
 async fn try_write(w: &World, viewer: Option<&Viewer>, sql: &str, a: Uuid) -> Result<(), String> {
