@@ -4390,8 +4390,8 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "UPDATE `workflows` SET `retired_at` by primary key where it is NULL, so \
          `rows_affected` means the state changed (migration 364, backlog 99f6dd92), for \
          `deprecate_workflow`'s cascade from the flat claim onto the hierarchical row and its \
-         hierarchical path (one deprecation, one transaction). Since migration 183 (ruling \
-         R-74) `workflows` carries its plan's tenancy and row security, so the stamp of the \
+         hierarchical path (one deprecation, one transaction). Since migration 183 \
+         `workflows` carries its plan's tenancy and row security, so the stamp of the \
          connection it runs on bounds what it sees: REST and MCP run it on the caller's stamped \
          transaction after their authority check (`require_workflow_authority` over the same \
          row on the hierarchical path), so it updates only a row the caller reads; there is no \

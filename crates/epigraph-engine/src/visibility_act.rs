@@ -50,7 +50,8 @@
 //! same fold copy, and an outcome track kept without a BBA (the REST outcome
 //! route) is derived from reports the new audience may not read. Only a
 //! value at the deprecation marker (0.05) is kept, current or not: it is a
-//! retirement or a step's soft delete, not a fold, and carries no input.
+//! retirement or a step's soft delete written before migration 364 (a 364
+//! `delete_step` writes no truth), not a fold, and carries no input.
 //!
 //! # Scoped beliefs
 //!

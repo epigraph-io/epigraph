@@ -31,7 +31,10 @@
 --   * After the 364 binary is live, re-run 364's section 3 (both UPDATEs, as
 --     written in `migrations/364_workflow_retired_at.sql`): a deprecation the
 --     old binary made during the deploy window wrote 0.05 and no
---     `retired_at`. Idempotent.
+--     `retired_at`. Idempotent. The other direction has no re-run: an ADMIN
+--     deprecation the old binary makes in the window goes through 364's
+--     re-bodied definer, which sets only `retired_at`, so the old binary
+--     keeps listing that row as live until the swap. Keep the window short.
 --   * Optional, after that: give rows 364 retired their belief back. Before
 --     364 the only writer of a value other than the 1.0 default was
 --     deprecation, so this is exact for rows the server wrote; measure first

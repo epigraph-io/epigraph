@@ -61,9 +61,15 @@
 --     left as they are, so their frozen-plan digests do not move. The step
 --     claim's truth is not restored: its earlier value is unknown.
 --
--- A deprecation the OLD binary makes during the deploy window writes 0.05 and
--- no `retired_at`. Re-run section 3 after the binary swap (the statements are
--- idempotent; the runbook carries them).
+-- The deploy window, both directions:
+--   * a deprecation the OLD binary makes writes 0.05 and no `retired_at`.
+--     Re-run section 3 after the binary swap (the statements are idempotent;
+--     the runbook names them);
+--   * an ADMIN deprecation the old binary makes goes through section 4's
+--     re-bodied definer, which sets only `retired_at`: the old binary's
+--     readers, which filter on `truth_value`, keep listing that row as live
+--     until the swap. Keep the window short (no re-run fixes this one; the
+--     new binary reads `retired_at`).
 --
 -- ===================================================================
 -- 4. THE ADMIN DEFINER
