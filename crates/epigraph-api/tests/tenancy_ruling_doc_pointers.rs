@@ -10,6 +10,10 @@
 //!   "Delegated run tokens" section, naming the precondition for arming run
 //!   tokens beyond the operator (backlog f8cde19f) and the webhook carve-out
 //!   (backlog 9cd4592b); mirrored in `oauth/run_token.rs`'s module doc.
+//! * **The end state of the two read layers** (ruling 98b19197, backlog
+//!   99242548): in `docs/tenancy.md`'s row-level-security section and in
+//!   `docs/tenancy/COMPLETION-PLAN.md`, naming BOTH ratchets step 11d waits on
+//!   and the conversion-tail items 30c84267 and 4cbd4192.
 //!
 //! A dropped paragraph, a paragraph moved out of its section, a renamed
 //! heading a pointer names, or a pointer dropped from the source fails here.
@@ -97,4 +101,34 @@ fn the_delegator_credential_reach_is_recorded_beside_the_run_token_grant() {
             "\"Delegator credential reach\"",
         ],
     );
+}
+
+/// Catches: the end-state ruling missing from either tenancy document, or
+/// either of them naming only one of the two ratchets step 11d waits on.
+#[test]
+fn the_read_layer_end_state_is_recorded_in_both_tenancy_documents() {
+    let tenancy = read("docs/tenancy.md");
+    let rls = section(
+        &tenancy,
+        "## Row-level security, and who may declassify (PR-17)",
+    );
+    let plan = read("docs/tenancy/COMPLETION-PLAN.md");
+    let plan_s1 = section(&plan, "## §1 — What step 11d actually buys, measured");
+    for (what, text) in [
+        ("docs/tenancy.md, the row-level-security section", &rls),
+        ("COMPLETION-PLAN.md §1", &plan_s1),
+    ] {
+        assert_names(
+            text,
+            what,
+            &[
+                "**End state (ruling 98b19197, 2026-11-24; backlog 99242548).**",
+                "`Viewer::splice`",
+                "`crates/epigraph-db/tests/no_unscoped_pool.rs`",
+                "`crates/epigraph-mcp/tests/raw_pool_register.rs`",
+                "backlog 30c84267",
+                "4cbd4192",
+            ],
+        );
+    }
 }

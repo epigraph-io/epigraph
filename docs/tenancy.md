@@ -2097,6 +2097,25 @@ split: while `DATABASE_URL` still names the owning superuser, **all three
 migrations are observably inert**. The risk lives in deploy step 11d, not in
 the schema change.
 
+**End state (ruling 98b19197, 2026-11-24; backlog 99242548).** Read
+visibility is enforced twice, and BOTH layers are permanent defence in
+depth. Neither is deleted once the conversion tail drains:
+
+* the Rust `Viewer::splice` predicates stay the application's enforcement
+  boundary;
+* row-level security on a GUC-stamped connection guards every other role
+  (a `pg_dump` as a non-member, a maintenance session, a second
+  application).
+
+Step 11d (pointing the application at a role without `BYPASSRLS`) stays
+gated on BOTH ratchets reaching zero: `HIGH_WATER` in
+`crates/epigraph-db/tests/no_unscoped_pool.rs` (API routes) and `HIGH_WATER`
+in `crates/epigraph-mcp/tests/raw_pool_register.rs` (MCP). A cutover ahead
+of that broke `submit_claim` and `memorize` writes
+(`docs/tenancy/progress.json`). The conversion tail is tracked by backlog
+30c84267 (API routes) and 4cbd4192 (MCP and engine residuals); the ratchet
+constants are the measurement, so no count is restated here.
+
 ### Same query, different principal
 
 A REST read and a REST edge write act as the principal of the token that calls
