@@ -647,11 +647,25 @@ pub async fn run_workflows(
     {
         0
     } else {
-        sqlx::query_scalar(
+        // Since migration 363 a reporter-owned run is its reporter's group's
+        // and never follows its generation, so it is not counted as moving.
+        let reporter_owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+                             WHERE table_schema = 'public' \
+                               AND table_name = 'behavioral_executions' \
+                               AND column_name = 'reporter_owned')",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        sqlx::query_scalar(if reporter_owned {
             "SELECT count(*) FROM behavioral_executions be \
                JOIN workflows w ON w.id = be.workflow_id \
-              WHERE w.owner_group_id = $1",
-        )
+              WHERE w.owner_group_id = $1 AND NOT be.reporter_owned"
+        } else {
+            "SELECT count(*) FROM behavioral_executions be \
+               JOIN workflows w ON w.id = be.workflow_id \
+              WHERE w.owner_group_id = $1"
+        })
         .bind(SEED)
         .fetch_one(&mut *conn)
         .await?

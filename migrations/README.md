@@ -5594,7 +5594,11 @@ the commit that closes it. No block is open.
   moves only plan-tenanted rows; refusals; the backfill from 362; the undo's refusal, flag,
   verbatim 240 bodies and re-apply) and `epigraph-mcp/tests/reporter_owned_outcome_reports.rs`.
   Undo: `docs/runbooks/363-undo.sql` (refuses while reporter-owned rows exist unless
-  `epigraph.undo_363_widen = 'on'`, an operator decision: it widens them). **Deploy order:**
+  `epigraph.undo_363_widen = 'on'`, an operator decision: it widens them). The operator's
+  re-tenancy batches (`reown-workflows`, `reown-reverse`, and `reown-seed workflows` through them)
+  account for the report follow and check it (`tables::RunsFollow`), skip reporter-owned rows,
+  and name those in the dry run (`REPORTER-OWNED`); pinned by
+  `epigraph-cli/tests/operator_reown_workflows.rs`. **Deploy order:**
   migrate before or with the binary; an older binary keeps working (plan tenancy as before), its
   hierarchical runs simply stop counting toward promotion. Apply as a superuser or maintenance
   login when reports exist (BEX01). **Applied to throwaway databases only, NOT to any deployed
