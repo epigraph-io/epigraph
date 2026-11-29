@@ -2839,6 +2839,16 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // refuses every run (loud, fail-closed).
     ("epigraph_reprovision_write_scopes", 362),
     ("epigraph_reprovision_write_scopes_reverse", 362),
+    // 376 (backlog 8173292a), the operator's audited paper key correction and
+    // unresolved mark. Their reads and UPDATE of the FORCEd `papers` are
+    // admitted by `epigraph_definer_bypass()` (the owner) or by the caller's
+    // maintenance SESSION (`epigraph_bypass()` reads session_user). What a
+    // non-member owner costs is privileges: an owner without INSERT on
+    // `paper_correction_audit` refuses every call 42501 and the key UPDATE
+    // rolls back with it (loud, fail-closed). Under the migration runner's
+    // superuser both keep working with more authority than intended.
+    ("epigraph_correct_paper_doi", 376),
+    ("epigraph_mark_paper_key_unresolved", 376),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4230,6 +4240,19 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_reprovision_write_scopes_reverse",
         "public.epigraph_reprovision_write_scopes_reverse(uuid, text[], text[], text[], text[], jsonb, text, jsonb)",
+        false,
+    ),
+    // 376: correcting a paper's document key, or marking it unresolved, is a
+    // maintenance act; an app grant would let the request DSN move any
+    // paper's key (the lookup ingest finds a paper and its licence by).
+    (
+        "epigraph_correct_paper_doi",
+        "public.epigraph_correct_paper_doi(uuid, text, text)",
+        false,
+    ),
+    (
+        "epigraph_mark_paper_key_unresolved",
+        "public.epigraph_mark_paper_key_unresolved(uuid, text)",
         false,
     ),
 ];

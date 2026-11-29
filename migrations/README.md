@@ -5567,6 +5567,28 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **376**: `paper_metadata_correction` (backlog 8173292a). Audited operator corrections of a
+  `papers` row. Two definer-only tables, no privilege for PUBLIC or `epigraph_app`:
+  `paper_correction_audit` (one row per correction: `act`, the paper, `old_doi`/`new_doi`, the
+  reason, the stamped principal if any, `session_user` as `actor`, `at`; SELECT and INSERT for
+  `epigraph_maintenance`) and `paper_key_unresolved` (the unresolved flag, one row per paper,
+  naming its audit row; cascades with the paper). Two SECURITY DEFINER verbs on `pg_catalog,
+  pg_temp`, owned by `epigraph_maintenance`, EXECUTE for it only:
+  `epigraph_correct_paper_doi(paper, new_doi, reason)` refuses a NULL paper (PKC01), a blank
+  reason (PKC02), a blank, padded or resolver-prefixed key (PKC03), an unknown paper (PKC04), the
+  key it already has (PKC05), a licensed paper (PKC06: clear the licence with
+  `epigraph_set_paper_licence` first, 255's rule that a licensed row never moves key), and a key
+  another row of the SAME scope holds, matched folded and with a stored resolver prefix removed
+  (PKC07; since 246 a key is unique per scope, so a group copy may take a public row's key);
+  otherwise it sets the key, clears the flag and writes one `doi.correct` row.
+  `epigraph_mark_paper_key_unresolved(paper, reason)` refuses PKC01/02/04 and an already-marked
+  paper (PKC09) and otherwise writes one `key.mark_unresolved` row and the flag; the key is kept
+  (`papers.doi` is NOT NULL). Registered in `tenancy_backfill` (deferred definers, the grant
+  register). Pinned by `epigraph-db/tests/paper_key_correction.rs` (each refusal with nothing
+  written, the audit rows, the per-scope holder rule, the flag, the app role denied 42501, the
+  catalog shape) and `paper_correction_undo.rs`. Undo: `docs/runbooks/376-undo.sql` (refuses
+  while an audit row exists; export and delete them first). **Deploy order:** none; no binary
+  depends on it. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
