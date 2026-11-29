@@ -252,6 +252,12 @@ async fn a_placeholder_paper_splits_by_thesis_provenance_and_reverses(pool: PgPo
     assert_eq!(label_of(fx.t3), report);
     assert!(dry.stdout.contains("1 shared claim(s)"), "{}", dry.show());
     assert!(dry.stdout.contains("1 authorship(s)"), "{}", dry.show());
+    assert!(
+        dry.stdout
+            .contains("narrower than the merged row: 0 claim(s) in the works\n"),
+        "{}",
+        dry.show()
+    );
 
     let manifest = scratch("split.jsonl");
     let apply = run_op(
@@ -273,10 +279,15 @@ async fn a_placeholder_paper_splits_by_thesis_provenance_and_reverses(pool: PgPo
     )
     .await;
     assert_eq!(apply.code, 0, "{}", apply.show());
-    let book_paper = paper_by_key(&pool, &work_key(fx.merged, &book))
+    let book_key = work_key(fx.merged, &book, None);
+    assert!(
+        !book_key.contains("example"),
+        "a work's key never carries its source URL: {book_key}"
+    );
+    let book_paper = paper_by_key(&pool, &book_key)
         .await
         .expect("the book's paper row");
-    let report_paper = paper_by_key(&pool, &work_key(fx.merged, &report))
+    let report_paper = paper_by_key(&pool, &work_key(fx.merged, &report, None))
         .await
         .expect("the report's paper row");
     // Read as `query_paper` reads: only MARKED assertions count.
@@ -308,12 +319,12 @@ async fn a_placeholder_paper_splits_by_thesis_provenance_and_reverses(pool: PgPo
     assert_eq!(asserted(&pool, fx.merged).await, 8, "{}", rev.show());
     assert_eq!(ingest_paper_of(&pool, fx.a1).await, vec![fx.merged]);
     assert!(
-        paper_by_key(&pool, &work_key(fx.merged, &book))
+        paper_by_key(&pool, &work_key(fx.merged, &book, None))
             .await
             .is_none(),
         "a work row the run created and nothing uses is deleted"
     );
-    assert!(paper_by_key(&pool, &work_key(fx.merged, &report))
+    assert!(paper_by_key(&pool, &work_key(fx.merged, &report, None))
         .await
         .is_none());
 
@@ -366,7 +377,7 @@ async fn a_work_key_someone_already_holds_is_refused(pool: PgPool) {
     let fx = seed(&pool, "unknown").await;
     let label = format!("url:{REPORT}");
     // A row pre-created under the computable key of the report's work.
-    paper(&pool, &work_key(fx.merged, &label)).await;
+    paper(&pool, &work_key(fx.merged, &label, None)).await;
     let works = scratch("works.tsv");
     std::fs::write(&works, format!("{}\t{label}\n", fx.t3)).unwrap();
     let manifest = scratch("split.jsonl");
@@ -391,4 +402,85 @@ async fn a_work_key_someone_already_holds_is_refused(pool: PgPool) {
     assert_eq!(r.code, 1, "{}", r.show());
     assert!(r.stderr.contains("already exists"), "{}", r.show());
     assert_eq!(asserted(&pool, fx.merged).await, 8, "nothing moved");
+    assert!(
+        !manifest.exists(),
+        "a refused apply leaves no manifest, so a retry may name the same path"
+    );
+}
+
+/// A work holding a claim private to a group, out of a PUBLIC merged row:
+/// its new row (public, as the merged row) would carry the work's title to
+/// readers the claim is hidden from, so `--apply` refuses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_work_narrower_than_the_merged_row_is_refused(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "split-paper-narrow").await;
+    let merged = paper(&pool, "unknown").await;
+    let t = fixture::seed_public_claim(&pool, agent, "split thesis, public").await;
+    let x = fixture::seed_group_claim(&pool, agent, group, "split atom, group-private").await;
+    decomposes(&pool, t, x).await;
+    cite(&pool, t, REPORT).await;
+    for claim in [t, x] {
+        ingest_edges(&pool, merged, claim, agent).await;
+    }
+    let works = scratch("works.tsv");
+    std::fs::write(&works, format!("{t}\tone\tA Title\n")).unwrap();
+    let dry = run_op(
+        &pool,
+        &[
+            "split-paper",
+            "--paper",
+            &merged.to_string(),
+            "--works",
+            p(&works),
+        ],
+    )
+    .await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        dry.stdout
+            .contains("narrower than the merged row: 1 claim(s) in the works (--apply refuses"),
+        "{}",
+        dry.show()
+    );
+    assert_eq!(to_move(&dry.stdout), 4, "{}", dry.show());
+    let manifest = scratch("split.jsonl");
+    let r = run_op(
+        &pool,
+        &[
+            "split-paper",
+            "--paper",
+            &merged.to_string(),
+            "--works",
+            p(&works),
+            "--apply",
+            "--confirm-count",
+            "4",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.show());
+    assert!(
+        r.stderr.contains("narrower than the merged row"),
+        "{}",
+        r.show()
+    );
+    assert!(
+        paper_by_key(&pool, &work_key(merged, "one", Some("A Title")))
+            .await
+            .is_none(),
+        "no work row is created"
+    );
+    assert!(!manifest.exists(), "a refused apply leaves no manifest");
+    let on_merged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'asserts'",
+    )
+    .bind(merged)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(on_merged, 2, "nothing moved");
 }

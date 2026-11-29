@@ -31,11 +31,18 @@
 //! share), from a named and an unnamed thesis, or from no thesis at all (a
 //! `decomposes_to` cycle) stays on the merged row and is counted.
 //!
+//! A work holding a claim NARROWER than the merged row (a claim some reader
+//! of the merged row may not read: the merged row public and the claim not,
+//! or the merged row a group's and the claim another group's) is counted per
+//! work, and `--apply` refuses while any is: the new row, in the merged row's
+//! tenancy, would carry a title typed for that claim's work to readers the
+//! claim is hidden from.
+//!
 //! # What moves
 //!
 //! Each work gets a NEW `papers` row keyed on a synthetic `urn:epigraph:doc:`
 //! key ([`work_key`]: deterministic from the merged row's id and the work
-//! label), in the merged row's own tenancy, written by
+//! label, legible from its title alone), in the merged row's own tenancy, written by
 //! [`PaperRepository::get_or_create_stored`]. The key is computable, so a row
 //! already holding it may be anyone's: the run refuses, rather than re-point
 //! a principal's assertions onto a row it did not create (a reversal deletes
@@ -109,12 +116,15 @@ pub const SYNTHETIC_KEY_PREFIX: &str = "urn:epigraph:doc:";
 
 /// The synthetic document key of work `label` split out of `source`:
 /// `urn:epigraph:doc:split-<slug>-<16 hex>`, the hex half a BLAKE3 of the
-/// source row's id and the label (the identity), the slug a legible prefix.
+/// source row's id and the label (the identity), the slug a legible prefix
+/// taken from the work's reviewed TITLE only, never from the label: a
+/// proposed label carries a thesis's evidence `source_url`, which the new
+/// row's key would otherwise publish in the merged row's tenancy.
 #[must_use]
-pub fn work_key(source: Uuid, label: &str) -> String {
+pub fn work_key(source: Uuid, label: &str, title: Option<&str>) -> String {
     let digest = blake3::hash(format!("split\u{1f}{source}\u{1f}{label}").as_bytes());
     let hex = digest.to_hex();
-    let slug = slug(label);
+    let slug = slug(title.unwrap_or(""));
     if slug.is_empty() {
         format!("{SYNTHETIC_KEY_PREFIX}split-{}", &hex[..16])
     } else {
@@ -291,6 +301,9 @@ pub struct Shape {
     pub unreached: BTreeSet<Uuid>,
     /// The merged row's in-force authorships (never moved).
     pub authorships: i64,
+    /// The paper's asserted claims some reader of the merged row may not
+    /// read (module doc).
+    pub narrower: BTreeSet<Uuid>,
 }
 
 async fn read_shape(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Shape> {
@@ -386,6 +399,19 @@ async fn read_shape(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Shap
             (id, label)
         })
         .collect();
+    let narrower: BTreeSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+        "SELECT c.id FROM public.claims c \
+          WHERE c.id = ANY($1) \
+            AND NOT (c.visibility::text = 'public' \
+                     OR ($2 = 'group' AND c.owner_group_id = $3))",
+    )
+    .bind(&asserted)
+    .bind(&visibility)
+    .bind(owner_group_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
     let authorships: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.edges e \
           WHERE e.target_type = 'paper' AND e.target_id = $1 AND e.relationship = 'authored' \
@@ -406,6 +432,7 @@ async fn read_shape(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Shap
         reached_by,
         unreached,
         authorships,
+        narrower,
     })
 }
 
@@ -432,6 +459,8 @@ pub struct WorkPlan {
     pub theses: BTreeSet<Uuid>,
     pub claims: BTreeSet<Uuid>,
     pub edges: Vec<PaperEdge>,
+    /// Of `claims`, those narrower than the merged row.
+    pub narrower: usize,
 }
 
 /// The split of one merged row under one works file.
@@ -444,6 +473,9 @@ pub struct Plan {
     /// Claims only unnamed theses reach: they stay.
     pub unassigned: BTreeSet<Uuid>,
     pub to_move: u64,
+    /// Claims narrower than the merged row, over every work: `--apply`
+    /// refuses while this is not 0.
+    pub narrower: usize,
 }
 
 /// Assign every claim of the merged row to a work (see the module doc).
@@ -491,13 +523,16 @@ pub fn plan(shape: &Shape, works: &Works) -> anyhow::Result<Plan> {
             .cloned()
             .collect();
         out.to_move += edges.len() as u64;
+        let narrower = claims.intersection(&shape.narrower).count();
+        out.narrower += narrower;
         out.works.push(WorkPlan {
             label: label.clone(),
-            key: work_key(source.id, label),
+            key: work_key(source.id, label, w.title.as_deref()),
             title: w.title.clone(),
             theses: w.theses.clone(),
             claims,
             edges,
+            narrower,
         });
     }
     Ok(out)
@@ -531,8 +566,8 @@ fn describe(shape: &Shape, plan: &Plan, out: &mut impl Write) -> anyhow::Result<
             .count();
         writeln!(
             out,
-            "work {:?}: key {}, title {:?}, theses [{}], {} claim(s), {} edge(s) ({} asserts, \
-             {} ingested_claim)",
+            "work {:?}: key {}, title {:?}, theses [{}], {} claim(s) ({} narrower than the \
+             merged row), {} edge(s) ({} asserts, {} ingested_claim)",
             w.label,
             w.key,
             w.title.as_deref().unwrap_or(""),
@@ -542,6 +577,7 @@ fn describe(shape: &Shape, plan: &Plan, out: &mut impl Write) -> anyhow::Result<
                 .collect::<Vec<_>>()
                 .join(","),
             w.claims.len(),
+            w.narrower,
             w.edges.len(),
             asserts,
             w.edges.len() - asserts,
@@ -556,6 +592,17 @@ fn describe(shape: &Shape, plan: &Plan, out: &mut impl Write) -> anyhow::Result<
         plan.unassigned.len(),
         shape.unreached.len(),
         shape.authorships,
+    )?;
+    writeln!(
+        out,
+        "narrower than the merged row: {} claim(s) in the works{}",
+        plan.narrower,
+        if plan.narrower > 0 {
+            " (--apply refuses: a work's new row would be readable by readers of those claims' \
+             merged row who cannot read the claims)"
+        } else {
+            ""
+        }
     )?;
     writeln!(out, "to_move: {} edge(s)", plan.to_move)?;
     Ok(())
@@ -733,28 +780,19 @@ async fn apply(
             p.to_move
         );
     }
+    if p.narrower > 0 {
+        bail!(
+            "refusing --apply: {} claim(s) of the works are narrower than the merged row (a \
+             reader of the merged row may not read them), and each work's new row takes the \
+             merged row's tenancy; leave those theses out of the works file or have the split \
+             of such a work ruled. Nothing was written",
+            p.narrower
+        );
+    }
     let path = o
         .manifest_out
         .as_ref()
         .ok_or_else(|| anyhow!("validated"))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("creating manifest {}", path.display()))?;
-    manifest_line(
-        &mut file,
-        &json!({
-            "manifest": OPERATION,
-            "version": VERSION,
-            "created_at": Utc::now().to_rfc3339(),
-            "session_user": session_user,
-            "reason": o.reason,
-            "source_paper": source.id,
-            "confirm_count": confirm,
-        }),
-    )?;
-    file.sync_all()?;
     sqlx::query(
         "INSERT INTO public.security_events (event_type, agent_id, success, details) \
          VALUES ($1, NULL, true, $2)",
@@ -837,7 +875,26 @@ async fn apply(
         }
         report.moved += ids.len() as u64;
     }
-    // Durable BEFORE the commit.
+    // Created only now, after every refusal above (a refused run leaves no
+    // manifest, so a retry may name the same path), and durable BEFORE the
+    // commit. A failure here drops `tx`, which rolls the split back.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("creating manifest {}", path.display()))?;
+    manifest_line(
+        &mut file,
+        &json!({
+            "manifest": OPERATION,
+            "version": VERSION,
+            "created_at": Utc::now().to_rfc3339(),
+            "session_user": session_user,
+            "reason": o.reason,
+            "source_paper": source.id,
+            "confirm_count": confirm,
+        }),
+    )?;
     for l in &lines {
         manifest_line(&mut file, l)?;
     }
@@ -1075,15 +1132,27 @@ mod tests {
     #[test]
     fn work_keys_are_synthetic_deterministic_and_distinct() {
         let src = Uuid::from_u128(7);
-        let a = work_key(src, "url:https://example.org/a");
-        assert!(
-            a.starts_with("urn:epigraph:doc:split-url-https-example-org-a-"),
-            "{a}"
+        let a = work_key(src, "url:https://example.org/a", None);
+        // The label (a proposed one carries a source URL) never shows.
+        assert!(!a.contains("example"), "{a}");
+        assert_eq!(a.len(), "urn:epigraph:doc:split-".len() + 16, "{a}");
+        assert_eq!(a, work_key(src, "url:https://example.org/a", None));
+        assert_ne!(a, work_key(src, "url:https://example.org/b", None));
+        assert_ne!(
+            a,
+            work_key(Uuid::from_u128(8), "url:https://example.org/a", None)
         );
-        assert_eq!(a, work_key(src, "url:https://example.org/a"));
-        assert_ne!(a, work_key(src, "url:https://example.org/b"));
-        assert_ne!(a, work_key(Uuid::from_u128(8), "url:https://example.org/a"));
         assert!(!is_placeholder_document_key(&a));
+        let titled = work_key(src, "url:https://example.org/a", Some("A Book, Vol. 2"));
+        assert!(
+            titled.starts_with("urn:epigraph:doc:split-a-book-vol-2-"),
+            "{titled}"
+        );
+        assert!(!titled.contains("example"), "{titled}");
+        assert!(
+            titled.ends_with(&a[a.len() - 16..]),
+            "the identity is the label's"
+        );
     }
 
     #[test]
