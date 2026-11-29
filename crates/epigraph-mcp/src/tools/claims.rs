@@ -1640,15 +1640,19 @@ pub async fn verify_claim_report(
 /// * `hash_check`, for a member of the sealing group (a reader of the
 ///   `claim_encryption` row): `match` when BLAKE3 of the stored ciphertext is
 ///   the stored digest, `mismatch` when it is not (the ciphertext or the
-///   digest was rewritten). For any other reader of the claim:
-///   `not_applicable`, because the ciphertext is not its to read.
+///   digest was rewritten). For an elevated reader outside the sealing
+///   group (the only other reader a sealed claim has): `not_applicable`,
+///   because the ciphertext is not its to read.
 ///
-/// A row whose digest was altered WITHOUT a seal has no `claim_encryption`
-/// row and no sentinel body, so it is compared as a plain row and still
-/// reports `mismatch`. A sentinel body with no row is treated as sealed only
-/// for a caller outside the claim's owner group: a member would have read
-/// the row (migration 232 binds it to the owner group), so for a member a
-/// sentinel alone is a rewritten body and is compared as one.
+/// `sealed` means the privatization SEAL: a sentinel body. A row whose body
+/// is not the sentinel is compared as a plain row, whatever side row it has:
+/// so a digest altered without a seal still reports `mismatch`, a sealed
+/// row whose body was rewritten reports `mismatch`, and a `fully_private`
+/// row the claims route created (`[private]` body, client ciphertext in
+/// `claim_encryption`) reports `sealed: false` and `match` as before. A
+/// sentinel body with no readable row is treated as sealed only for an
+/// elevated reader of a non-public claim; for anyone else it is a rewritten
+/// body (see `sentinel_without_row_is_a_seal`).
 #[derive(Debug, serde::Serialize)]
 pub struct VerifyClaimReport {
     /// The crypto report; see [`VerifyResponse`].
@@ -1672,19 +1676,30 @@ enum Seal {
         ciphertext_digest: [u8; 32],
         pre_seal_signature_present: bool,
     },
-    /// A sentinel body, and a caller outside the claim's owner group, which
-    /// cannot read the row.
+    /// A sentinel body on a non-public claim, and an elevated caller that
+    /// cannot read the row (see [`sentinel_without_row_is_a_seal`]).
     Unreadable,
 }
 
 /// The seal of claim `id` (body `content`) as the caller reads it on `conn`;
 /// `None` for a claim that is not sealed. See [`VerifyClaimReport`].
+///
+/// The body is checked FIRST: the seal always writes the id sentinel, so a
+/// body that is not the sentinel is no seal, whatever side row exists. That
+/// keeps two rows on the plain comparison: a `fully_private` row the claims
+/// route created (`[private]` body, digest over that body, a
+/// `claim_encryption` row of client ciphertext), which is honest and
+/// reports `match`; and a sealed row whose body was rewritten, which reports
+/// `mismatch` (BLAKE3 of the new body is not the ciphertext digest).
 async fn read_seal(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     id: Uuid,
     content: &str,
 ) -> Result<Option<Seal>, McpError> {
+    if content != epigraph_db::repos::privatization::seal_content_sentinel(id) {
+        return Ok(None);
+    }
     if let Some((ciphertext, pre_seal_signature_present)) =
         epigraph_db::ClaimEncryptionRepository::sealed_form_conn(&mut *conn, viewer, id)
             .await
@@ -1695,34 +1710,44 @@ async fn read_seal(
             pre_seal_signature_present,
         }));
     }
-    if content != epigraph_db::repos::privatization::seal_content_sentinel(id) {
-        return Ok(None);
-    }
-    let owner = ClaimRepository::tenancy_of_conn(&mut *conn, viewer, &[id])
+    let visibility = ClaimRepository::tenancy_of_conn(&mut *conn, viewer, &[id])
         .await
         .map_err(internal_error)?
-        .first()
-        .map(|(_, _, group)| *group);
-    Ok(sentinel_without_row_is_a_seal(owner, viewer.group_bind()).then_some(Seal::Unreadable))
+        .into_iter()
+        .next()
+        .map(|(_, visibility, _)| visibility);
+    Ok(
+        sentinel_without_row_is_a_seal(visibility.as_deref(), viewer.group_bind())
+            .then_some(Seal::Unreadable),
+    )
 }
 
 /// Whether a claim whose body is the seal sentinel, but whose
 /// `claim_encryption` row the caller does not read, counts as SEALED for this
-/// caller. `owner` is the claim's owner group; `viewer_groups` is the
-/// viewer's scoped group set (`None` for an elevated or bypass viewer, whose
-/// in-query read predicate is always-true).
+/// caller. `visibility` is the claim's; `viewer_groups` is the viewer's
+/// scoped group set (`None` for an elevated or bypass viewer, whose in-query
+/// read predicate is always-true).
 ///
-/// A sealed claim's row is under its owner group (migration 232 binds the
-/// two at the seal, and a sealed claim is refused share and publicize), and
-/// 077's policy reads it by that group's membership. So a caller whose group
-/// set holds the owner group WOULD read the row: for it the sentinel alone is
-/// a rewritten body, compared as one (and reported `mismatch`). Anyone else
-/// cannot tell, and is told `sealed` with no integrity verdict.
-fn sentinel_without_row_is_a_seal(owner: Option<Uuid>, viewer_groups: Option<&[Uuid]>) -> bool {
-    !matches!(
-        (owner, viewer_groups),
-        (Some(group), Some(groups)) if groups.contains(&group)
-    )
+/// Only an elevated (or bypass) reader of a NON-public claim can honestly
+/// miss the row of a real seal:
+///
+/// * a public claim is never sealed (trigger `claim_encryption_no_public_sealed`,
+///   migration 081; a sealed claim is refused share and publicize), so a
+///   sentinel body on one is a rewritten body, for every reader;
+/// * a scoped viewer reads a non-public claim only as a member of its owner
+///   group, and a seal's row is under that group (migration 232) and read by
+///   its membership (077), so that viewer WOULD read the row;
+/// * an elevated session gets no widened read of `claim_encryption`
+///   (migration 126 adds write refusals only), so outside the sealing group
+///   it reads the claim but not the row, and is told `sealed` with no
+///   integrity verdict.
+///
+/// Everyone else compares the row as a plain one (and gets `mismatch`).
+fn sentinel_without_row_is_a_seal(
+    visibility: Option<&str>,
+    viewer_groups: Option<&[Uuid]>,
+) -> bool {
+    viewer_groups.is_none() && visibility.is_some_and(|v| v != "public")
 }
 
 /// The steps of `ds_auto::auto_wire_ds_update` (and the helpers it calls)
@@ -3854,22 +3879,33 @@ mod tests {
         use uuid::Uuid;
 
         #[test]
-        fn a_member_of_the_owner_group_is_not_told_sealed_without_the_row() {
-            let owner = Uuid::new_v4();
-            let groups = [Uuid::new_v4(), owner];
-            assert!(
-                !sentinel_without_row_is_a_seal(Some(owner), Some(&groups)),
-                "a member would read the row: a sentinel alone is a rewritten body"
-            );
+        fn a_scoped_reader_is_never_told_sealed_without_the_row() {
+            let groups = [Uuid::new_v4()];
+            // A scoped reader of a non-public claim is in its owner group and
+            // would read the row: a sentinel alone is a rewritten body.
+            assert!(!sentinel_without_row_is_a_seal(
+                Some("group"),
+                Some(&groups)
+            ));
+            assert!(!sentinel_without_row_is_a_seal(
+                Some("public"),
+                Some(&groups)
+            ));
+            // The public viewer: a scoped viewer with no groups.
+            assert!(!sentinel_without_row_is_a_seal(Some("public"), Some(&[])));
         }
 
         #[test]
-        fn a_reader_outside_the_owner_group_is_told_sealed() {
-            let owner = Uuid::new_v4();
-            let groups = [Uuid::new_v4()];
-            assert!(sentinel_without_row_is_a_seal(Some(owner), Some(&groups)));
-            // An elevated viewer: an always-true read predicate, no scoped set.
-            assert!(sentinel_without_row_is_a_seal(Some(owner), None));
+        fn a_public_claim_is_never_taken_for_sealed() {
+            // Even by an elevated viewer: a public claim cannot be sealed.
+            assert!(!sentinel_without_row_is_a_seal(Some("public"), None));
+            assert!(!sentinel_without_row_is_a_seal(None, None));
+        }
+
+        #[test]
+        fn an_elevated_reader_of_a_non_public_claim_is_told_sealed() {
+            assert!(sentinel_without_row_is_a_seal(Some("group"), None));
+            assert!(sentinel_without_row_is_a_seal(Some("private"), None));
         }
     }
 
