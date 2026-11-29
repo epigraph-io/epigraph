@@ -44,6 +44,10 @@ A row in the `edges` table representing a timestamped occurrence or relationship
 
 A noun-claim attached to a submission that records the supporting material an agent cited for a claim — quoted text, links, observations. Evidence is linked to the target claim with a `HAS_TRACE` verb-edge so the provenance chain is graph-traversable. See [docs/architecture/noun-claims-and-verb-edges.md](../architecture/noun-claims-and-verb-edges.md) for the noun/verb split that governs evidence and trace.
 
+## experiment
+
+A row in `experiments` that tests one hypothesis claim, linked to it by a `tests_hypothesis` edge. Its results (`experiment_results`) hold the raw measurements, and the analysis of a result files a mass function on the hypothesis. [see 02-concepts.md §7 (The hypothesis and experiment loop)](02-concepts.md#7--the-hypothesis-and-experiment-loop)
+
 ## factor
 
 A node in the factor-graph representation of belief propagation: a local function that constrains the mass on one or more atoms. Factors are how DST combination is structured for incremental, message-passing updates rather than a single all-at-once combination.
@@ -55,6 +59,10 @@ The frame of discernment — the finite set of mutually-exclusive hypotheses ove
 ## hierarchical extraction
 
 The canonical ingest pipeline that decomposes a source into thesis (level 0) → section (level 1) → paragraph (level 2) → atom (level 3), with `decomposes_to` edges linking each level to its children; the source itself is a `papers` row that `asserts` each of those claims. The `extract-claims` skill produces it with `structure_source` (verbatim sections and paragraphs) → LLM atoms → `ingest_document_inline`; `ingest_document` and the two-phase `ingest_document_spine` write the same tree. Flat extraction (the `ingest_literature` CLI) gives recall no tree to draw context from, and Jina embeddings must not go in the primary embedding column. [see 02-concepts.md §5 (Hierarchical extraction)](02-concepts.md#5--hierarchical-extraction)
+
+## hypothesis
+
+A claim labelled `hypothesis`, created by `POST /api/v1/hypothesis` on the `hypothesis_assessment` frame. Experiments test it, their analyses update its belief, and promotion moves its evidence to the `research_validity` frame. [see 02-concepts.md §7 (The hypothesis and experiment loop)](02-concepts.md#7--the-hypothesis-and-experiment-loop)
 
 ## MCP
 

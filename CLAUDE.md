@@ -319,6 +319,21 @@ must stay inside and the incident; `tests/conventions` runs in CI's blocking
 text that lives in the `epiclaw-workflows` repository instead (stored
 workflow step text) gets a `content_pins` entry in that repository's registry.
 
+## Code comments
+
+A comment, and above all a doc comment, states what the code guarantees now: its
+contract, the invariants it keeps or relies on, and the errors it returns and
+when (`d3a0d078`). History belongs in the commit message, or in `docs/` when a
+design record has to outlive the commit: why a line changed, which PR or review
+found what, dated measurements, and corrections of what an earlier comment
+said. A backlog prefix, issue number or PR number is fine as a pointer where a
+reader needs to find the decision; the story behind it goes with the commit.
+
+The rule applies on touch. A comment you write or edit follows it, and when you
+change code, rewrite the history in the comments you are already editing into
+the contract it describes. Do not rewrite a file's other comments in an
+unrelated change: existing commentary shrinks as files are edited.
+
 ## Embedding policy
 
 **Invariant:** every **non-telemetry** claim with `is_current = true` should

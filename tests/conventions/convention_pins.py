@@ -336,6 +336,76 @@ PINS: tuple[Pin, ...] = (
         needle="gets a `content_pins` entry in that repository's registry",
         incident="4caaec8e",
     ),
+    # --- CLAUDE.md, "Code comments": contract in comments, history elsewhere -
+    Pin(
+        id="comments-state-contract-invariants-errors",
+        file="CLAUDE.md",
+        section_start="## Code comments",
+        section_end=None,
+        needle=(
+            "states what the code guarantees now: its contract, the invariants "
+            "it keeps or relies on, and the errors it returns and when"
+        ),
+        incident="d3a0d078",
+    ),
+    Pin(
+        id="comment-history-goes-to-commits-and-docs",
+        file="CLAUDE.md",
+        section_start="## Code comments",
+        section_end=None,
+        needle="History belongs in the commit message, or in `docs/`",
+        incident="d3a0d078",
+    ),
+    Pin(
+        id="comment-policy-applies-on-touch",
+        file="CLAUDE.md",
+        section_start="## Code comments",
+        section_end=None,
+        needle="The rule applies on touch",
+        incident="d3a0d078",
+    ),
+    # --- README.md, "Status": the schema is not frozen ----------------------
+    Pin(
+        id="readme-status-no-frozen-schema",
+        file="README.md",
+        section_start="## Status",
+        section_end=None,
+        needle="No schema or API contract is frozen yet.",
+        incident="bd0759fd",
+    ),
+    Pin(
+        id="readme-status-migration-head-moves",
+        file="README.md",
+        section_start="## Status",
+        section_end=None,
+        needle="The migration head moves several times a week",
+        incident="bd0759fd",
+    ),
+    Pin(
+        id="readme-status-points-at-migrations-readme",
+        file="README.md",
+        section_start="## Status",
+        section_end=None,
+        needle="[`migrations/README.md`](migrations/README.md)",
+        incident="bd0759fd",
+    ),
+    # --- The kernel owns the hypothesis and experiment loop -----------------
+    Pin(
+        id="concepts-kernel-owns-the-experiment-loop",
+        file="docs/intro/02-concepts.md",
+        section_start="## 7 — The hypothesis and experiment loop",
+        section_end=None,
+        needle="The kernel owns this loop",
+        incident="f4af78cb",
+    ),
+    Pin(
+        id="next-steps-points-at-the-loop-concepts",
+        file="docs/intro/05-next-steps.md",
+        section_start="## Adding science-specific tooling",
+        section_end=None,
+        needle="(02-concepts.md#7--the-hypothesis-and-experiment-loop)",
+        incident="f4af78cb",
+    ),
     # --- The conjunct screen's one gated refusal (atomicity.rs, CLAUDE.md) ---
     Pin(
         id="atomicity-module-doc-names-the-gated-refusal",

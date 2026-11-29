@@ -1,6 +1,6 @@
 //! Experiment lifecycle endpoints.
 //!
-//! - POST /api/v1/experiments — Create experiment for hypothesis
+//! - POST /api/v1/experiments/new — Create experiment for hypothesis
 //! - POST /api/v1/experiments/:id/start — Set status to running
 //! - POST /api/v1/experiments/:id/results — Submit results with measurements
 //! - POST /api/v1/experiments/:eid/results/:rid/measurements — Add more measurements
@@ -739,19 +739,20 @@ pub async fn analyze_result(
     let evidence_frame =
         epigraph_engine::promotion::hypothesis_evidence_frame(&mut tx, &viewer, hypothesis_id)
             .await?;
-    let frame_id: (Uuid,) = sqlx::query_as("SELECT id FROM frames WHERE name = $1")
-        .bind(evidence_frame)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("{evidence_frame} frame not found: {e}"),
-        })?;
+    // The frame is read through the caller's viewer. Frames are instance-wide
+    // (public), so a missing row means the frame was never seeded: a 500.
+    let frame_id = epigraph_db::FrameRepository::get_by_name(&mut *tx, &viewer, evidence_frame)
+        .await?
+        .ok_or_else(|| ApiError::InternalError {
+            message: format!("{evidence_frame} frame not found"),
+        })?
+        .id;
 
     let masses_json = mass_result.mass_function.masses_to_json();
     epigraph_db::MassFunctionRepository::store(
         &mut *tx,
         hypothesis_id,
-        frame_id.0,
+        frame_id,
         Some(author),
         &masses_json,
         None,
