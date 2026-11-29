@@ -25,8 +25,11 @@
 mod common;
 
 const SERVER_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/server.rs");
+const BOOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/boot.rs");
 
-/// The wiring half: `bin/server.rs` must actually install the URL.
+/// The wiring half: `bin/server.rs` must actually install the URL, and only
+/// after the environment gates (`boot::check_env_gates`, backlog b2017136)
+/// have validated it.
 ///
 /// Same technique as `public_router_allowlist.rs::require_signature_middleware_is_gone`
 /// — a source assertion is the only way to cover a `main` no test executes.
@@ -34,6 +37,7 @@ const SERVER_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/server.rs
 fn server_main_installs_the_resource_metadata_url() {
     let src = std::fs::read_to_string(SERVER_BIN)
         .unwrap_or_else(|e| panic!("cannot read {SERVER_BIN}: {e}"));
+    let boot = std::fs::read_to_string(BOOT).unwrap_or_else(|e| panic!("cannot read {BOOT}: {e}"));
 
     assert!(
         src.contains("init_resource_metadata_url("),
@@ -43,17 +47,27 @@ fn server_main_installs_the_resource_metadata_url() {
          discover the authorization server. The behavioural test below cannot \
          catch this: it installs the URL itself."
     );
+    // The validation lives in the environment gates, which return the URL
+    // they validated (`EnvPosture::resource_metadata_url`).
     assert!(
-        src.contains("validate_resource_metadata_url("),
-        "bin/server.rs no longer validates the resource-metadata URL before \
-         installing it. The validation is what turns an operator typo into a \
-         refused boot instead of 401s that silently drop the challenge."
+        boot.contains("validate_resource_metadata_url(&resource_metadata_url)"),
+        "boot::check_env_gates no longer validates the resource-metadata URL. \
+         The validation is what turns an operator typo into a refused boot \
+         instead of 401s that silently drop the challenge."
+    );
+    assert!(
+        src.contains("boot::check_env_gates()"),
+        "bin/server.rs no longer runs the environment gates, so nothing \
+         validates the resource-metadata URL before it is installed"
+    );
+    assert!(
+        src.contains("let resource_metadata_url = env.resource_metadata_url;"),
+        "bin/server.rs must install the URL the gates validated, not one it \
+         reads itself"
     );
     // Ordering matters: validate, then install. Installing first would make the
     // exit(1) pointless for the request that arrives between the two.
-    let validate_at = src
-        .find("validate_resource_metadata_url(")
-        .expect("checked above");
+    let validate_at = src.find("boot::check_env_gates()").expect("checked above");
     let init_at = src
         .find("init_resource_metadata_url(")
         .expect("checked above");
