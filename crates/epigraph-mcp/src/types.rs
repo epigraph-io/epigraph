@@ -3,6 +3,53 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// The `novelty_threshold` parameter text of `submit_claim` and `memorize`,
+/// written ONCE (backlog 093a17b1). The two tools differ only in what
+/// corroborates a matched claim (`$corroborates`) and the verb for the
+/// near-duplicate flag (`$flagged`). The status-label list is pinned to
+/// `epigraph_core::labels::STATUS_CLAIM_LABELS` by
+/// `novelty_gate::tests::tool_schema_descriptions_list_every_status_label`;
+/// write each label as a bare token there (no quotes or colons touching it).
+macro_rules! novelty_threshold_doc {
+    ($corroborates:literal, $flagged:literal) => {
+        concat!(
+            "Semantic novelty gate threshold on ANN cosine distance to the nearest existing \
+             (is_current) claim, checked only on genuinely new content (after content-hash \
+             dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of \
+             inserting a new claim, and ",
+            $corroborates,
+            " (an evidence row, its BBA combined into the claim's belief, an AUTHORED edge \
+             from you; the claim's truth_value, labels and content stay its owner's): the \
+             response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. \
+             If you cannot write that claim, or it has a different visibility than this \
+             write, your own claim is inserted instead, ",
+            $flagged,
+            " 'near-duplicate' when everyone who can read it can also read the match, and \
+             corroboration.refused says why. A match in [threshold, 0.15) still inserts but \
+             is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the \
+             0.15 near-duplicate label still applies. Not needed for recurring status \
+             reports: a claim labelled status or telemetry, the generic status labels, or \
+             with one of the legacy product labels gen-status, generator-summary, \
+             review-status, revise-status, research-scan, norcal-rfp-gen-status, \
+             norcal-rfp-review-status, norcal-rfp-revise-status, norcal-rfp-dedup-status, \
+             grant-gen-status, grant-run-status, grant-dedup-status or journal-status (kept \
+             until their reporters relabel to status) is never deduplicated by this gate \
+             (as if 0.0 were passed), so successive runs that differ only in numbers and \
+             dates each persist as their own claim."
+        )
+    };
+}
+
+/// `submit_claim`'s `novelty_threshold` description (the `novelty_threshold_doc` template).
+pub const SUBMIT_CLAIM_NOVELTY_THRESHOLD_DOC: &str =
+    novelty_threshold_doc!("this call's evidence corroborates it", "labeled");
+
+/// `memorize`'s `novelty_threshold` description (the `novelty_threshold_doc` template).
+pub const MEMORIZE_NOVELTY_THRESHOLD_DOC: &str = novelty_threshold_doc!(
+    "this memory corroborates it as testimony evidence",
+    "tagged"
+);
+
 // Defensive deserializer for `Option<Vec<String>>` parameters.
 //
 // Some MCP clients double-encode array arguments when they appear
@@ -139,7 +186,7 @@ pub struct SubmitClaimParams {
     pub labels: Vec<String>,
 
     #[schemars(
-        description = "Semantic novelty gate threshold on ANN cosine distance to the nearest existing (is_current) claim, checked only on genuinely new content (after content-hash dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of inserting a new claim, and this call's evidence corroborates it (an evidence row, its BBA combined into the claim's belief, an AUTHORED edge from you; the claim's truth_value, labels and content stay its owner's): the response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. If you cannot write that claim, or it has a different visibility than this write, your own claim is inserted instead, labeled 'near-duplicate' when everyone who can read it can also read the match, and corroboration.refused says why. A match in [threshold, 0.15) still inserts but is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the 0.15 near-duplicate label still applies. Not needed for recurring status reports: a claim labelled telemetry, gen-status, generator-summary, review-status, revise-status, research-scan, norcal-rfp-gen-status, norcal-rfp-review-status, norcal-rfp-revise-status, norcal-rfp-dedup-status, grant-gen-status, grant-run-status, grant-dedup-status or journal-status is never deduplicated by this gate (as if 0.0 were passed), so successive runs that differ only in numbers and dates each persist as their own claim."
+        description = SUBMIT_CLAIM_NOVELTY_THRESHOLD_DOC
     )]
     #[serde(default)]
     pub novelty_threshold: Option<f64>,
@@ -806,7 +853,7 @@ pub struct MemorizeParams {
     pub tags: Option<Vec<String>>,
 
     #[schemars(
-        description = "Semantic novelty gate threshold on ANN cosine distance to the nearest existing (is_current) claim, checked only on genuinely new content (after content-hash dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of inserting a new claim, and this memory corroborates it as testimony evidence (an evidence row, its BBA combined into the claim's belief, an AUTHORED edge from you; the claim's truth_value, labels and content stay its owner's): the response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. If you cannot write that claim, or it has a different visibility than this write, your own claim is inserted instead, tagged 'near-duplicate' when everyone who can read it can also read the match, and corroboration.refused says why. A match in [threshold, 0.15) still inserts but is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the 0.15 near-duplicate label still applies. Not needed for recurring status reports: a claim labelled telemetry, gen-status, generator-summary, review-status, revise-status, research-scan, norcal-rfp-gen-status, norcal-rfp-review-status, norcal-rfp-revise-status, norcal-rfp-dedup-status, grant-gen-status, grant-run-status, grant-dedup-status or journal-status is never deduplicated by this gate (as if 0.0 were passed), so successive runs that differ only in numbers and dates each persist as their own claim."
+        description = MEMORIZE_NOVELTY_THRESHOLD_DOC
     )]
     #[serde(default)]
     pub novelty_threshold: Option<f64>,

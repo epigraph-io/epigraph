@@ -102,12 +102,19 @@ impl From<Label> for String {
 /// skips them too). Shared from here so neither front end names the other
 /// (crate layering, backlog 93e01896).
 ///
-/// These are the labels recurring reporters already attach to their own
-/// summaries, not a new taxonomy:
+/// `status` and `telemetry` are the kernel's GENERIC opt-outs, the labels a
+/// new recurring reporter should use (backlog 093a17b1):
 ///
+/// * `status`: a per-run status or summary report of any reporter.
 /// * `telemetry`: the marker this repo's embedding policy already keys on;
 ///   scheduled agents also put it on per-run observations (url-discovery
 ///   results, filter-drop lists, fetch outages).
+///
+/// The rest are LEGACY product labels that existing reporters already attach
+/// to their own summaries. They are transitional: they stay until those
+/// reporters relabel their summaries `status`, and are then removed
+/// (backlog 2b3db4d1).
+///
 /// * The per-run summary labels the host's scheduled agent prompts write
 ///   today: the norcal-rfp generators, reviewers,
 ///   revisers and cross-generator dedup (`norcal-rfp-*-status`), and the
@@ -128,9 +135,10 @@ impl From<Label> for String {
 /// although they co-occur with status claims: TOPIC labels such as
 /// `graph-integrity`, `maintenance` or `rfp`. They say what a claim is about,
 /// not that it is a periodic report, and exempting one would silently disable
-/// dedup for genuine content on that topic. A new recurring reporter adds its
-/// summary label here.
-pub const STATUS_CLAIM_LABELS: [&str; 14] = [
+/// dedup for genuine content on that topic. A new recurring reporter labels
+/// its summaries `status` rather than adding a product label here.
+pub const STATUS_CLAIM_LABELS: [&str; 15] = [
+    "status",
     "telemetry",
     "gen-status",
     "generator-summary",

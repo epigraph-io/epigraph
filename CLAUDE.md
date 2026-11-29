@@ -217,16 +217,18 @@ instead. Recurring reports are templated (only numbers and dates move), so
 each run used to collapse into the prior run's claim and the time series was
 lost (backlog `a3e63a12`, `0a97ba24`).
 
-A claim carrying any label in `novelty_gate::STATUS_CLAIM_LABELS` (`telemetry`,
-the scheduled writers' `norcal-rfp-*-status` / `grant-*-status` labels,
-`journal-status` for the daily journal's dated summary, and the older bare
-`gen-status`, `generator-summary`, `review-status`, `revise-status`,
-`research-scan`) is exempt: `novelty_gate::decide` pins its
+A claim carrying any label in `novelty_gate::STATUS_CLAIM_LABELS` (the generic
+`status` and `telemetry`, then the legacy product labels kept until their
+reporters relabel to `status`: the scheduled writers' `norcal-rfp-*-status` /
+`grant-*-status` labels, `journal-status` for the daily journal's dated
+summary, and the older bare `gen-status`, `generator-summary`,
+`review-status`, `revise-status`, `research-scan`) is exempt: `novelty_gate::decide` pins its
 effective threshold to 0.0. Suppression only; the fixed 0.15 `near-duplicate`
 soft-flag still applies.
 
-- Writing a recurring reporter? **Label its per-run summary claim** with a
-  status label, and add a new label to `STATUS_CLAIM_LABELS` (exact match).
+- Writing a recurring reporter? **Label its per-run summary claim** `status`
+  (or `telemetry` for per-run observations); do not add a product label to
+  `STATUS_CLAIM_LABELS` (exact match).
   Do not rely on passing `novelty_threshold=0` on every call.
 - Keep the list to *shape* labels. Topic labels (`graph-integrity`,
   `maintenance`, `rfp`, `daily-journal`) stay out: exempting a topic disables dedup for genuine

@@ -42,13 +42,16 @@ use epigraph_mcp::{tools, EpiGraphMcpFull};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The status labels the host's scheduled agent prompts attach to
+/// The status labels: the kernel's generic `status` (backlog 093a17b1; a
+/// near-paraphrase of the prior run labelled `status` must insert, not
+/// collapse), then the labels the host's scheduled agent prompts attach to
 /// their per-run summary claims (norcal-rfp and grant-monitor generators,
 /// reviewers, revisers, cross-generator dedup, the grant run summary), plus
 /// `telemetry` (per-run observations such as url-discovery and A/E filter
 /// drops) and the bare forms the same reporters used before their labels were
 /// prefixed, and the daily journal's dated summary.
-const STATUS_LABELS_IN_USE: [&str; 14] = [
+const STATUS_LABELS_IN_USE: [&str; 15] = [
+    "status",
     "telemetry",
     "gen-status",
     "generator-summary",
