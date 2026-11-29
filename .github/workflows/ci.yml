@@ -88,7 +88,8 @@ jobs:
   #     migration still fails), the `test` gate, secrets and
   #     commit-message-lint;
   #   * skipped: every other shard, test-extra, lint-features, kanban,
-  #     python, audit and layout-digest-arm64 (and the MSRV workflow).
+  #     python, audit and layout-digest-arm64 (and the MSRV and cargo-deny
+  #     workflows, msrv.yml and deny.yml).
   # The `ci:full` label still runs everything on such a head. A skipped job
   # reports `skipped`, which no branch rule requires and the staging
   # selector reads as passing.
@@ -155,8 +156,9 @@ jobs:
           toolchain: stable
       - name: Unit-test the shard planner
         # The affected-set rules, the fork guard and the job graph below are
-        # tested here, where a failure blocks the run (the `python` job is
-        # advisory). PyYAML is in the runner image; install it if not.
+        # tested here, where a failure blocks the run (the `python` job does
+        # not run on a light plan). PyYAML is in the runner image; install it
+        # if not.
         run: |
           python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update -y && sudo apt-get install -y python3-yaml; }
           python3 -m unittest discover -s .github/scripts/tests -v
@@ -577,10 +579,14 @@ jobs:
   # error-class finding in a commit message (E1-E6) blocks the merge through
   # this required check; its warnings (W2, W3) still do not. It runs on every
   # event and the plan has no run flag for it, so the gate requires `success`.
+  #
+  # `python` is in `needs` too (backlog 4ea6edba): a red Python suite blocks
+  # the merge through this check. Its run flag (test-shard.py NON_LIGHT_JOBS)
+  # is on for every plan but a light one, where the job is skipped.
   test:
     name: test
     if: ${{ !cancelled() }}
-    needs: [plan, test-shard, test-extra, lint-features, commit-message-lint]
+    needs: [plan, test-shard, test-extra, lint-features, commit-message-lint, python]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -953,21 +959,25 @@ jobs:
   # login is not privileged and that row security on claims is forced. The API
   # server itself still connects as the superuser.
   #
-  # Advisory at first (continue-on-error, the `audit` precedent): promote it to
-  # a hard gate once it has been stable on main.
+  # A GATE (backlog 4ea6edba): the `test` check needs this job, so a failure
+  # here blocks the merge. It was advisory (continue-on-error) until it had
+  # been green on main, and was promoted after 15 consecutive green runs on
+  # main (2026-11-22 to 2026-11-28). The local gate does not run it yet, so a
+  # change can pass locally and fail here.
   python:
-    name: Python tests (advisory)
+    name: Python tests
     needs: plan
-    # Off in a light plan (fix/triage-* heads, see LIGHT PLAN above). Not
-    # `success()`: if `plan` fails, `mode` is empty and the job still runs.
-    if: ${{ !cancelled() && needs.plan.outputs.mode != 'light' }}
+    # Its run flag (test-shard.py NON_LIGHT_JOBS): on for every full and
+    # affected plan, off in a light plan (fix/triage-* heads, see LIGHT PLAN
+    # above). The `test` gate reads the same flag, so a skip it did not ask
+    # for fails the gate.
+    if: ${{ fromJSON(needs.plan.outputs.run)['python'] }}
     # Pinned, not ubuntu-latest: tests/requirements-ci.txt pins wheels built
     # for the image's system python3 (3.12; numpy 1.26.4 has none past cp312),
     # so a newer default image would turn the install into a source build.
     runs-on: ubuntu-24.04
     # A cold debug build of the three binaries plus the suites; 60 cuts off a hang.
     timeout-minutes: 60
-    continue-on-error: true
     services:
       postgres:
         image: pgvector/pgvector:pg16
