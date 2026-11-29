@@ -81,6 +81,7 @@ pub mod lineage;
 pub mod maintenance_lock;
 pub mod mass_function;
 pub mod match_candidate;
+pub mod match_features;
 pub mod method;
 pub mod oauth_client;
 pub mod paper;
@@ -329,6 +330,7 @@ pub use group_key_epoch::{GroupKeyEpochRepository, KeyEpochRow, RotateOutcome};
 pub use group_membership::{GroupMembershipRepository, MembershipRow, RevokeOutcome};
 pub use instance_admin::{InstanceAdminRepository, InstanceAdminRow};
 pub use job::{JobRepository, JobRow, JobTxError, ReapedRow, StrandedPlanRow};
+pub use match_features::{MatchFeatureRepository, PairFeatureRow};
 pub use oauth_client::{OAuthClientRepository, OAuthClientRow};
 pub use passkey::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use passkey_ceremony::{

@@ -307,8 +307,8 @@ fn the_named_readers_are_scanned() {
             "compound_own_rows",
         ),
         (
-            "crates/epigraph-engine/src/matching/scorer.rs",
-            "score_pair",
+            "crates/epigraph-db/src/repos/match_features.rs",
+            "pair_features",
         ),
         ("crates/epigraph-cli/src/recompute_betp.rs", "select_cohort"),
     ] {

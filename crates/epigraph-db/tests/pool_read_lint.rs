@@ -42,10 +42,11 @@
 //!   `PgExecutor`).
 //! * Writes are selected too (`DELETE FROM claims`, `UPDATE ... FROM edges`).
 //!   Every entry is registered with the reason it needs no viewer, so the
-//!   register is the review record. All but one file's entries are writes; the
-//!   exception is `cluster_run.rs`'s nightly Louvain run (backlog c6a964f8),
-//!   whose corpus-wide reads run on the maintenance pool, where a scoped viewer
-//!   would be wrong rather than safer.
+//!   register is the review record. Most entries are writes; the exceptions
+//!   are maintenance reads moved out of epigraph-jobs and epigraph-engine by
+//!   backlog c6a964f8 (`cluster_run.rs`'s nightly Louvain run and
+//!   `match_features.rs`'s pair scorer), which run only on the maintenance
+//!   pool, where a scoped viewer would be wrong rather than safer.
 //! * [`TENANTED_TABLES`] names six tables: the claim graph's core (`claims`,
 //!   `edges`, `evidence`, `mass_functions`, `reasoning_traces`,
 //!   `claim_versions`). It is NOT the full tier-A list from migration 062
@@ -76,9 +77,10 @@ const TENANTED_TABLES: &[&str] = &[
 ///
 /// Do not add a READ here. A read gets a `&Viewer` parameter and a spliced
 /// marker; this register is for statements that must not be narrowed by a
-/// caller's visibility. The one class of read admitted is a corpus-wide
-/// maintenance enumerator that runs on the maintenance pool with no caller
-/// at all (the `cluster_run.rs` rows): there a scoped viewer would be wrong.
+/// caller's visibility. The one class of read admitted is a maintenance read
+/// that runs only on the maintenance pool with no caller at all (the
+/// `cluster_run.rs` and `match_features.rs` rows): there a scoped viewer would
+/// be wrong.
 const POOL_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "claim.rs",
@@ -142,6 +144,17 @@ const POOL_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE. Retracts every in-force edge between two entities (`UPDATE edges`); the `seen` \
          CTE over `FROM edges` only counts what the session could see against what it closed, \
          so a policy refusal surfaces as WriteRefused. Returns counts, never row content.",
+    ),
+    (
+        "match_features.rs",
+        "pair_features",
+        "READ for one claim pair the caller already holds: the cross-source matcher's five \
+         similarity statements (embedding cosine, triple / cluster / citation Jaccards, \
+         Adamic-Adar over in-force edges, the newest unretracted BBA's BetP, theme \
+         proximity), moved out of epigraph-engine's scorer by backlog c6a964f8. The matcher \
+         runs only on the maintenance pool (`MaintenancePool` in cross_source_sweep and \
+         bridge_component) over pairs its blockers drew corpus-wide; it returns numbers, \
+         never claim content.",
     ),
     (
         "mass_function.rs",

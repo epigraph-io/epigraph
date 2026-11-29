@@ -63,7 +63,6 @@ const REGISTER: &[(&str, usize)] = &[
     ("matching/blocker/stance_probe.rs", 2),
     ("matching/blocker/theme_cluster.rs", 1),
     ("matching/contamination.rs", 1),
-    ("matching/scorer.rs", 5),
     ("matching/source_key.rs", 3),
     ("retraction_cascade.rs", 2),
     ("supersede_delta.rs", 8),
@@ -73,8 +72,11 @@ const REGISTER: &[(&str, usize)] = &[
 
 /// Total of [`REGISTER`]. Never raise this.
 ///
-/// Measured when this file was written (backlog c6a964f8).
-const HIGH_WATER: usize = 39;
+/// Measured when this file was written (backlog c6a964f8): 39. Lowered to 34
+/// when `matching/scorer.rs`'s five statements moved into
+/// `epigraph_db::repos::match_features::MatchFeatureRepository`
+/// (`matching/scorer.rs` 5 -> 0, row removed).
+const HIGH_WATER: usize = 34;
 
 /// The token that marks an inline query. Same needle as
 /// `epigraph-api/tests/no_inline_sql_in_routes.rs::QUERY_TOKEN`.
