@@ -616,9 +616,11 @@ pub struct MassFunctionRow {
 }
 
 impl MassFunctionRow {
-    /// The slot this row is keyed on, if any (migration 267). A row with an
-    /// unknown `slot_kind` (none exists: `mass_functions_slot_shape`) reads as
-    /// unslotted.
+    /// The slot this row is keyed on, if any (migration 267). A row on a
+    /// `dedup_moved` slot (migration 372) reads as unslotted, on purpose: it is
+    /// an unslotted row a dedup repair moved onto its canonical past a
+    /// retracted row holding its key, and the slot exists only to give it a
+    /// free key there; every reader treats it as the row it was.
     #[must_use]
     pub fn slot(&self) -> Option<BbaSlot> {
         BbaSlot::from_columns(self.slot_kind.as_deref(), self.slot_id)
@@ -681,7 +683,8 @@ impl BbaSlot {
     }
 
     /// The slot two stored columns name; `None` when either is NULL or the
-    /// kind is not one of the three.
+    /// kind is not one of the three (`dedup_moved`, migration 372, is not: see
+    /// [`MassFunctionRow::slot`]).
     #[must_use]
     pub fn from_columns(kind: Option<&str>, id: Option<Uuid>) -> Option<Self> {
         match (kind?, id?) {

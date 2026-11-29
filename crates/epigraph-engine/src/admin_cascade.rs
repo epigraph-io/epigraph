@@ -1088,6 +1088,8 @@ pub async fn apply_after_dedup(
             "bbas_pooled": r.pooled_bbas.len(),
             "bbas_kept_on_duplicate": r.kept_on_duplicate.len(),
             "bbas_kept_on_duplicate_by_retracted_holder": r.kept_on_duplicate_by_retracted_holder.len(),
+            "bbas_rekeyed_onto_dedup_slot": r.rekeyed_bbas.len(),
+            "bbas_live_left_on_duplicate": r.live_rows_left_on_duplicate.len(),
         }),
         record: serde_json::to_value(&r.revert).ok()
     );

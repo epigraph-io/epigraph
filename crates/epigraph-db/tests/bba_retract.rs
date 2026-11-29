@@ -1273,14 +1273,114 @@ async fn a_retracted_refuting_citer_drops_out_of_compound_own_rows(pool: PgPool)
     );
 }
 
-/// Known limit, pinned so a change is deliberate: in a dedup repair a
-/// canonical's RETRACTED row still holds its upsert key (migration 034's
-/// unique key covers it), so the duplicate's LIVE row at the same key is kept
-/// on the duplicate and the merged claim folds neither. The retracted row is
-/// not displaced by the repair; the source re-submits on the canonical to
-/// count again.
+/// `(claim_id, perspective_id, slot_kind, slot_id)` of one row, on the
+/// harness connection.
+async fn key_of(pool: &PgPool, id: Uuid) -> (Uuid, Option<Uuid>, Option<String>, Option<Uuid>) {
+    sqlx::query_as(
+        "SELECT claim_id, perspective_id, slot_kind, slot_id FROM mass_functions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("read the key of mass function {id}: {e}"))
+}
+
+/// Backlog f592b351, deliberately replacing the known limit this test used to
+/// pin (`a_dedup_keeps_a_live_row_whose_key_a_retracted_canonical_row_holds`):
+/// in a dedup repair a canonical's RETRACTED row still holds its upsert key
+/// (migration 034's unique key covers it, ruling R-103), so the duplicate's
+/// LIVE row at that key used to stay on the duplicate and the merged claim
+/// folded neither. A live duplicate row with no perspective and no slot is
+/// now MOVED onto the canonical on the slot `('dedup_moved', <duplicate>)`
+/// (migration 372): every fold reader of the canonical returns it, and the
+/// retracted row stays retracted, at its own key, on the canonical.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_dedup_keeps_a_live_row_whose_key_a_retracted_canonical_row_holds(pool: PgPool) {
+async fn a_dedup_moves_a_live_row_whose_key_a_retracted_canonical_row_holds_onto_a_dedup_slot(
+    pool: PgPool,
+) {
+    let w = world(&pool).await;
+    let owner_group: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+        .bind(w.claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim's group");
+    let canonical = w.claim;
+    let dup = public_claim_owned_by(&pool, w.owner, owner_group, "duplicate").await;
+    // The other writer's row has no perspective and no slot: the duplicate's
+    // live row below sits at exactly its key, (frame_b, other, -, -).
+    let on_dup = MassFunctionRepository::store_with_perspective(
+        &pool,
+        dup,
+        w.frame_b,
+        Some(w.other),
+        None,
+        &serde_json::json!({"0": 0.7, "0,1": 0.3}),
+        None,
+        None,
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("the duplicate's live row at the canonical's key");
+    mark_retracted_directly(&pool, w.other_bba, w.other).await;
+    let before = readers(&pool, &w).await;
+    assert_eq!(
+        before.for_claim,
+        vec![w.owner_bba],
+        "CALIBRATION: the canonical folds only the owner's row before the dedup"
+    );
+
+    let repair = epigraph_db::ClaimRepository::mark_duplicate_with_repair(
+        &pool,
+        epigraph_core::ClaimId::from_uuid(dup),
+        epigraph_core::ClaimId::from_uuid(canonical),
+    )
+    .await
+    .expect("dedup");
+    assert_eq!(repair.rekeyed_bbas, vec![on_dup], "{repair:?}");
+    assert!(repair.pooled_bbas.contains(&on_dup), "{repair:?}");
+    assert!(!repair.kept_on_duplicate.contains(&on_dup), "{repair:?}");
+    assert!(repair.live_rows_left_on_duplicate.is_empty(), "{repair:?}");
+    assert_eq!(
+        key_of(&pool, on_dup).await,
+        (canonical, None, Some("dedup_moved".to_string()), Some(dup)),
+        "the live row is on the canonical, on the duplicate's dedup slot"
+    );
+    assert_eq!(
+        key_of(&pool, w.other_bba).await,
+        (canonical, None, None, None),
+        "the retracted row keeps its key on the canonical"
+    );
+    assert_eq!(
+        retract_columns(&pool, w.other_bba).await,
+        (true, Some(w.other), Some("fixture".to_string())),
+        "and stays retracted"
+    );
+
+    let after = readers(&pool, &w).await;
+    let both = sorted(vec![w.owner_bba, on_dup]);
+    assert_eq!(after.for_claim, both, "the canonical folds the moved row");
+    assert_eq!(after.for_claims, both);
+    assert_eq!(after.binary_frames, both);
+    assert_eq!(after.count_for_claim, 2);
+    assert_eq!(after.derived_count, 2);
+    assert_eq!(after.atom_inputs, both, "the atom fold reads the moved row");
+    assert_eq!(after.compound_own, both);
+    assert!(after.frames.contains(&w.frame_b), "{after:?}");
+}
+
+/// Backlog f592b351's boundary: migration 267 lets a BBA carry a perspective
+/// OR a slot, never both, so a duplicate's live row that already carries a
+/// perspective (or a slot) cannot take the dedup slot. Where the canonical
+/// holds its key only with a RETRACTED row, such a row stays on the duplicate
+/// as before, and the repair reports it in `live_rows_left_on_duplicate`
+/// (it is in `kept_on_duplicate` too).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dedup_leaves_a_live_perspective_row_at_a_retracted_canonical_key_and_reports_it(
+    pool: PgPool,
+) {
     let w = world(&pool).await;
     let owner_group: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
         .bind(w.claim)
@@ -1315,22 +1415,66 @@ async fn a_dedup_keeps_a_live_row_whose_key_a_retracted_canonical_row_holds(pool
     .await
     .expect("dedup");
     assert_eq!(
-        repair.kept_on_duplicate,
+        repair.live_rows_left_on_duplicate,
         vec![on_dup],
-        "the live row stays on the duplicate"
+        "the live row a retracted holder blocks, and that cannot be re-keyed, is reported"
     );
-    let on_dup_claim: Uuid =
-        sqlx::query_scalar("SELECT claim_id FROM mass_functions WHERE id = $1")
-            .bind(on_dup)
-            .fetch_one(&pool)
-            .await
-            .expect("read");
-    assert_eq!(on_dup_claim, dup);
+    assert_eq!(repair.kept_on_duplicate, vec![on_dup], "{repair:?}");
+    assert!(repair.rekeyed_bbas.is_empty(), "{repair:?}");
+    assert_eq!(
+        key_of(&pool, on_dup).await,
+        (dup, Some(w.perspective), None, None),
+        "the row stays on the duplicate at its own key"
+    );
     let canonical_frame_a: Vec<Uuid> = readers(&pool, &w).await.for_claim_frame_a;
     assert!(
         canonical_frame_a.is_empty(),
         "the canonical folds neither row at that key: {canonical_frame_a:?}"
     );
+}
+
+/// The other half of the split collision test: where the canonical holds the
+/// key with a LIVE row, the duplicate's live row is the same source's view of
+/// the same proposition and stays on the duplicate as before (counted once,
+/// on the canonical). It is neither re-keyed nor reported as left by a
+/// retracted holder.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dedup_keeps_a_live_row_whose_key_a_live_canonical_row_holds(pool: PgPool) {
+    let w = world(&pool).await;
+    let owner_group: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+        .bind(w.claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim's group");
+    let dup = public_claim_owned_by(&pool, w.owner, owner_group, "duplicate").await;
+    let on_dup = MassFunctionRepository::store_with_perspective(
+        &pool,
+        dup,
+        w.frame_b,
+        Some(w.other),
+        None,
+        &serde_json::json!({"0": 0.7, "0,1": 0.3}),
+        None,
+        None,
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("the duplicate's live row at the canonical's live key");
+
+    let repair = epigraph_db::ClaimRepository::mark_duplicate_with_repair(
+        &pool,
+        epigraph_core::ClaimId::from_uuid(dup),
+        epigraph_core::ClaimId::from_uuid(w.claim),
+    )
+    .await
+    .expect("dedup");
+    assert_eq!(repair.kept_on_duplicate, vec![on_dup], "{repair:?}");
+    assert!(repair.rekeyed_bbas.is_empty(), "{repair:?}");
+    assert!(repair.live_rows_left_on_duplicate.is_empty(), "{repair:?}");
+    assert_eq!(key_of(&pool, on_dup).await, (dup, None, None, None));
 }
 
 /// Operator ruling R-103's way back: the owner un-retracts its retracted BBA
