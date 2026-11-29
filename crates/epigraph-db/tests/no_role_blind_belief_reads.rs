@@ -121,6 +121,7 @@ const ROW_TYPES: &[&str] = &[
     "FrameClaimBeliefHit",
     "GraphNodeRow",
     "GroundedNeighbor",
+    "LouvainClaimNode",
     "ScopedBeliefRow",
     "SemanticFlatHit",
     "SemanticSelectedClaim",
@@ -198,6 +199,7 @@ const REGISTER: &[(&str, &str, Tag)] = &[
     ("crates/epigraph-db/src/repos/claim.rs", "semantic_selected_claims", Tag::Todo { pr: "PR-R5", why: "the diverse /search/semantic row carries c.belief / c.plausibility, the read moved out of routes/search.rs's inline full_sql (backlog 67c905a3); SPEC §7.2" }),
     ("crates/epigraph-db/src/repos/claim.rs", "sql_expr", Tag::Todo { pr: "PR-R3", why: "BeliefSort column for frame_claims_sorted; SPEC §7.2" }),
     ("crates/epigraph-db/src/repos/claim_visibility.rs", "mirror_refolded_cache_into_truth_conn", Tag::Writer("one UPDATE copies a widened claim's refolded pignistic_prob into its own truth_value on the act's stamped transaction (backlog 0d9dfd24); it serves no belief")),
+    ("crates/epigraph-db/src/repos/cluster_run.rs", "louvain_claim_nodes", Tag::Todo { pr: "PR-M2", why: "the cluster_graph job's node read (moved out of epigraph-jobs' runner by backlog c6a964f8): cluster mean_betp over claims, compounds included; SPEC §7.2" }),
     ("crates/epigraph-db/src/repos/divergence.rs", "get_latest", Tag::Todo { pr: "PR-R1b", why: "divergence row BetP; SPEC §7.2 derived, see leaves" }),
     ("crates/epigraph-db/src/repos/divergence.rs", "store", Tag::Writer("writes ds_bayesian_divergence.pignistic_prob; reads no claim belief")),
     ("crates/epigraph-db/src/repos/divergence.rs", "top_divergent", Tag::Todo { pr: "PR-R1b", why: "divergence rows ordered by BetP gap; SPEC §7.2" }),
@@ -231,8 +233,6 @@ const REGISTER: &[(&str, &str, Tag)] = &[
     ("crates/epigraph-engine/src/edge_factor.rs", "auto_wire_ds_for_edge", Tag::Todo { pr: "PR-F2", why: "builds an edge BBA from the source's cached Bel/Pl, compound sources included; SPEC §4.1 W8" }),
     ("crates/epigraph-engine/src/retraction_cascade.rs", "claim_holds_belief_cache", Tag::ByDesign("operator ruling (2026-11-24, backlog 5a4d94b7): stays role-blind by design; the retraction cascade's report reads whether a claim still holds any raw cache column (the columns clear_claim_belief's guard tests), compounds included, to tell a declined clear from nothing to clear; it decides only the report's bucket and serves no belief")),
     ("crates/epigraph-engine/src/supersede_delta.rs", "delta_block", Tag::ByDesign("operator ruling (2026-11-17) and backlog 5a4d94b7 (2026-11-24): stays role-blind by design; the supersede dry-run delta (supersede SPEC §11 K0) must read the raw cache the supersede cascade's repair recomputes, compounds included, to report old beside new; it serves no belief")),
-    // --- epigraph-jobs ------------------------------------------------------
-    ("crates/epigraph-jobs/src/cluster_graph/runner.rs", "run_clustering", Tag::Todo { pr: "PR-M2", why: "cluster mean_betp over claims, compounds included; SPEC §7.2" }),
     // --- epigraph-mcp -------------------------------------------------------
     ("crates/epigraph-mcp/src/tools/claims.rs", "update_with_evidence", Tag::Todo { pr: "PR-5b1", why: "reads the cache for the monotonicity clamp and the response; SPEC §4.1 W1" }),
     ("crates/epigraph-mcp/src/tools/ds.rs", "get_divergence", Tag::Todo { pr: "PR-R1b", why: "MCP divergence serves BetP; SPEC §7.2" }),
@@ -1009,8 +1009,8 @@ fn the_spec_named_readers_are_measured() {
             "get_belief_conn",
         ),
         (
-            "crates/epigraph-jobs/src/cluster_graph/runner.rs",
-            "run_clustering",
+            "crates/epigraph-db/src/repos/cluster_run.rs",
+            "louvain_claim_nodes",
         ),
     ] {
         assert!(

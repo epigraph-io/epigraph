@@ -54,10 +54,7 @@ use std::path::{Path, PathBuf};
 
 /// Production inline-SQL statements per file, as
 /// `(path relative to epigraph-jobs/src, count)`, sorted by path.
-const REGISTER: &[(&str, usize)] = &[
-    ("cluster_graph/neighborhood.rs", 9),
-    ("coordination.rs", 2),
-];
+const REGISTER: &[(&str, usize)] = &[("cluster_graph/neighborhood.rs", 9), ("coordination.rs", 2)];
 
 /// Total of [`REGISTER`]. Never raise this.
 ///
