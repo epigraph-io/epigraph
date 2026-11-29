@@ -2048,7 +2048,7 @@ async fn a_sealed_claims_kept_challenge_is_resolved_only_by_the_claims_owner(poo
     );
 
     let sqlstate = |e: &epigraph_db::DbError| {
-        e.as_database_error()
+        e.unclassified_database_error()
             .and_then(|d| d.code())
             .map(|c| c.into_owned())
     };

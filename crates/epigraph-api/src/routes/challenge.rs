@@ -566,7 +566,7 @@ pub struct ChallengeResolutionResponse {
 /// The SQLSTATE of a database error.
 #[cfg(feature = "db")]
 fn sqlstate(e: &epigraph_db::DbError) -> Option<String> {
-    e.as_database_error()
+    e.unclassified_database_error()
         .and_then(sqlx::error::DatabaseError::code)
         .map(std::borrow::Cow::into_owned)
 }

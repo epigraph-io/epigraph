@@ -581,7 +581,7 @@ impl AsDatabaseError for sqlx::Error {
 }
 impl AsDatabaseError for epigraph_db::DbError {
     fn database_error(&self) -> Option<&(dyn sqlx::error::DatabaseError + 'static)> {
-        self.as_database_error()
+        self.unclassified_database_error()
     }
 }
 

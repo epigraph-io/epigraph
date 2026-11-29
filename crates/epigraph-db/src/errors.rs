@@ -483,8 +483,15 @@ impl DbError {
     /// `DbError` (backlog 9122935f). A classified error (`DuplicateKey`,
     /// `ForeignKeyViolation`, `CheckViolation`, a coded refusal) has none: its
     /// variant is the answer.
+    ///
+    /// Deliberately NOT named `as_database_error`: a site converted from
+    /// `sqlx::Error` must fail to compile, so its author checks whether any
+    /// SQLSTATE it matches is one the conversion now classifies (and this
+    /// returns `None` for).
     #[must_use]
-    pub fn as_database_error(&self) -> Option<&(dyn sqlx::error::DatabaseError + 'static)> {
+    pub fn unclassified_database_error(
+        &self,
+    ) -> Option<&(dyn sqlx::error::DatabaseError + 'static)> {
         match self {
             Self::QueryFailed { source } => source.as_database_error(),
             _ => None,

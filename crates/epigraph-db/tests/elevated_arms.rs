@@ -651,7 +651,9 @@ async fn an_elevated_claim_owner_sets_no_challenge_status(pool: PgPool) {
     release(conn).await;
     let e = refused.expect_err("an elevated session sets no challenge status");
     assert_eq!(
-        e.as_database_error().and_then(|d| d.code()).as_deref(),
+        e.unclassified_database_error()
+            .and_then(|d| d.code())
+            .as_deref(),
         Some("42501"),
         "refused as elevated: {e}"
     );

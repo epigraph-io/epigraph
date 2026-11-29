@@ -97,7 +97,7 @@ fn challenge_refused_after_preflight(claim_id: uuid::Uuid, e: &epigraph_db::DbEr
 /// `true` for PostgreSQL's `insufficient_privilege` (SQLSTATE `42501`), which
 /// a row-security `WITH CHECK` raises.
 fn is_insufficient_privilege(e: &epigraph_db::DbError) -> bool {
-    e.as_database_error()
+    e.unclassified_database_error()
         .and_then(sqlx::error::DatabaseError::code)
         .as_deref()
         == Some("42501")
@@ -399,7 +399,7 @@ pub async fn resolve_challenge(
     .await
     .map_err(|e| {
         match e
-            .as_database_error()
+            .unclassified_database_error()
             .and_then(sqlx::error::DatabaseError::code)
             .as_deref()
         {

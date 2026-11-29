@@ -117,7 +117,7 @@ async fn maintenance_pool(pool: &PgPool) -> PgPool {
 fn code<E: Into<epigraph_db::DbError>>(r: Result<Uuid, E>) -> Result<Uuid, String> {
     r.map_err(|e| {
         let e: epigraph_db::DbError = e.into();
-        e.as_database_error()
+        e.unclassified_database_error()
             .and_then(|d| d.code().map(|c| c.into_owned()))
             .unwrap_or_else(|| e.to_string())
     })
