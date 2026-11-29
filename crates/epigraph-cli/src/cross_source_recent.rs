@@ -39,11 +39,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use epigraph_core::labels::STATUS_CLAIM_LABELS;
 use epigraph_embeddings::EmbeddingService;
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
 use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs, RunReport};
 use epigraph_engine::matching::verifier::VerifierClient;
-use epigraph_mcp::tools::novelty_gate::STATUS_CLAIM_LABELS;
 use sqlx::PgPool;
 use uuid::Uuid;
 
