@@ -451,7 +451,9 @@ async fn retire_as_app(
 ///   owns (PREMISE: the edge's owner is not the row's), which 117's
 ///   `edges_update_owner` would refuse it on the stamp;
 /// * a writer of neither the plan's owner group nor the edge's is refused
-///   (WFO05, 42501) and nothing moves;
+///   (WFO05, 42501) and nothing moves, and it gets the same answer for an
+///   id that names no edge or an edge of another plan (no membership
+///   oracle);
 /// * an edge of ANOTHER workflow named with a plan the caller owns is
 ///   refused (WFO06, 22023), all or nothing, even beside an edge it may
 ///   retire; so is an edge already retired.
@@ -485,6 +487,20 @@ async fn the_364_membership_definer_admits_the_plan_owner_group_and_no_one_else(
     assert_eq!(code, "42501", "{message}");
     assert!(message.starts_with("WFO05:"), "{message}");
     assert!(edge_is_open(&pool, their_edge).await, "nothing written");
+
+    // No membership oracle: to that same non-writer, an id that names no
+    // edge at all, and an edge of the plan it may not write, answer exactly
+    // as a real member does (WFO05 before any membership check).
+    for (label, ids) in [
+        ("an unknown id", vec![Uuid::new_v4()]),
+        ("an edge of another plan", vec![mine_edge]),
+    ] {
+        let refused = retire_as_app(&pool, mine, their_plan, ids).await;
+        let (code, message) = refused.expect_err(label);
+        assert_eq!(code, "42501", "{label}: {message}");
+        assert!(message.starts_with("WFO05:"), "{label}: {message}");
+    }
+    assert!(edge_is_open(&pool, mine_edge).await, "nothing written");
 
     // Another plan's edge, named with the caller's own plan: refused whole.
     let mixed = retire_as_app(&pool, mine, own_plan, vec![mine_edge, their_edge]).await;

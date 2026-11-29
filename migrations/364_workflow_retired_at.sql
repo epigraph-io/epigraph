@@ -100,12 +100,14 @@
 -- edges named (the caller read them on its own stamp, so it never names an
 -- edge it cannot see), all or nothing:
 --   * an elevated session is refused (WFO01, 42501);
---   * every id must be an in-force `executes` edge whose source is
---     `p_workflow` (WFO06, 22023, nothing written);
---   * the session must be privileged (`epigraph_bypass()`, as in 117's
---     `edges_update_owner`), or write the `workflows` row's owner group, or
---     each edge's owner or co-owner group (117's rule) (WFO05, 42501, nothing
---     written);
+--   * ADMISSION, first, so that a refusal says nothing about the ids named:
+--     the session must be privileged (`epigraph_bypass()`, as in 117's
+--     `edges_update_owner`), or write the `workflows` row's owner group (237's
+--     `workflows_update_owner` predicate), or write the owner or co-owner
+--     group of every id named, each an existing edge (117's rule); otherwise
+--     WFO05, 42501, nothing written;
+--   * then MEMBERSHIP: every id must be an in-force `executes` edge whose
+--     source is `p_workflow` (WFO06, 22023, nothing written);
 --   * then `valid_to = now()` on each, and the count is returned.
 -- It writes no other column and no other row. SECURITY DEFINER on
 -- `pg_catalog, pg_temp`, every name qualified, owned by
@@ -337,6 +339,25 @@ BEGIN
       FROM public.workflows w
      WHERE w.id = p_workflow;
 
+    -- ADMISSION FIRST, on positive evidence, so a refusal discloses nothing
+    -- about the ids: a privileged session; a writer of the row's owner group
+    -- (the row must exist); or a writer of the owner or co-owner group of
+    -- EVERY id named, each an existing edge. An id that names no edge, or an
+    -- edge of a group the session does not write, earns WFO05 like any other.
+    IF NOT public.epigraph_bypass()
+       AND NOT COALESCE(v_owner = ANY (v_writable), false)
+       AND (SELECT pg_catalog.count(*)
+              FROM public.edges e
+             WHERE e.id = ANY (v_ids)
+               AND (COALESCE(e.owner_group_id = ANY (v_writable), false)
+                    OR COALESCE(e.co_owner_group_id = ANY (v_writable), false)))
+           <> pg_catalog.cardinality(v_ids) THEN
+        RAISE EXCEPTION 'WFO05: this session writes neither the owner group of workflow % '
+                        'nor the group that owns each edge named; nothing was written', p_workflow
+            USING ERRCODE = '42501';
+    END IF;
+
+    -- Then MEMBERSHIP: every id an in-force `executes` edge of this workflow.
     SELECT pg_catalog.count(*) INTO v_members
       FROM public.edges e
      WHERE e.id = ANY (v_ids)
@@ -348,17 +369,6 @@ BEGIN
         RAISE EXCEPTION 'WFO06: an edge named is not an in-force executes edge of workflow %; '
                         'nothing was written', p_workflow
             USING ERRCODE = '22023';
-    END IF;
-
-    IF NOT public.epigraph_bypass()
-       AND NOT COALESCE(v_owner = ANY (v_writable), false) AND EXISTS (
-        SELECT 1 FROM public.edges e
-         WHERE e.id = ANY (v_ids)
-           AND NOT (COALESCE(e.owner_group_id = ANY (v_writable), false)
-                    OR COALESCE(e.co_owner_group_id = ANY (v_writable), false))) THEN
-        RAISE EXCEPTION 'WFO05: this session writes neither the owner group of workflow % '
-                        'nor the group that owns its executes edge; nothing was written', p_workflow
-            USING ERRCODE = '42501';
     END IF;
 
     UPDATE public.edges e
