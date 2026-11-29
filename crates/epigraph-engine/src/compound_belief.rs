@@ -427,11 +427,11 @@ struct Served {
 /// With `~` on a visible leaf the closed form is the ow = 0 reading and is
 /// served labelled inexact. The exact-CDST value exists
 /// ([`epigraph_ds::conjunction::conj_belief_with_valuation`] with the pair's
-/// positions) but is deliberately not served here: under `~` it can RAISE
-/// Bel and Pl over the no-edge value (the annihilated O mass is renormalized
-/// away), and whether a refuting valuation may do that is an open ruling
-/// (backlog 4657136b). Switching to it changes served values and waits on
-/// that ruling.
+/// positions) but is not served here yet: under `~` it can RAISE Bel and Pl
+/// over the no-edge value (the annihilated O mass is renormalized away). That
+/// is ruled the intended semantics (backlog 4657136b, documented with its
+/// worked example in [`epigraph_ds::measures`]); serving the exact value here
+/// changes served values and is backlog 3448371a's switch.
 fn one_sibling(
     leaves: &[Uuid],
     batch: &[BatchItem],

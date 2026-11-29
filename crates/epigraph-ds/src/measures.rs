@@ -9,6 +9,26 @@
 //! - **Belief** Bel(A): total mass committed to A and its subsets
 //! - **Plausibility** Pl(A): total mass not contradicting A
 //! - **Pignistic probability** `BetP`: decision-making transform
+//!
+//! # Refutation under open-world mass (exact CDST)
+//!
+//! A refutation (a `not_all` valuation, or an F row on the atom) is one more
+//! positive BBA, and in exact CDST any positive focal element meets the
+//! open-world `~` mass as conflict. Dempster's rule renormalizes that conflict
+//! away, so with `~` on a claim a refutation can RAISE both Bel and Pl. The
+//! worked case, pinned by `tests/conjunction_properties.rs`
+//! (`not_all_with_open_world_follows_the_served_fold_even_upward`):
+//!
+//! - leaf {T .5, `~` .3, Θ .2}: Bel .5, Pl .7;
+//! - a refuting valuation at m = .1 (F .1, Θ .9) annihilates the `~` .3 and
+//!   T .5 × F .1, so K = .35; T .45, F .02 and Θ .18 survive;
+//! - after renormalizing by .65: Bel = .45 / .65 ≈ .692, Pl = .63 / .65 ≈ .969.
+//!
+//! This is intended, not a defect. It is exactly what the served Dempster
+//! fold (R-107) gives for the same rows, and the operator ruled on 2026-11-17
+//! to keep exact CDST here (backlog 4657136b) rather than special-case
+//! refutations. [`crate::conjunction::conj_belief`] and
+//! [`crate::conjunction::conj_belief_with_valuation`] follow the same reading.
 
 use crate::mass::{FocalElement, MassFunction};
 use epigraph_core::TruthValue;
