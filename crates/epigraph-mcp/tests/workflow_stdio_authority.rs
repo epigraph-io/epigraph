@@ -691,15 +691,57 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
         .unwrap_or_else(|e| panic!("CALIBRATION: the writer adds: {}", e.message));
 }
 
-/// The undeclared-signer arm (`--agent-key` / `--agent-model` absent) admits
-/// a non-submitter with a WARN only AFTER the read and group-write checks. An
-/// outsider server with a generated signer identity is refused by every tool
-/// on a group-private lineage, nothing written and the id not named. The
-/// accepted residual is pinned too: on a PUBLIC lineage another agent
-/// submitted, that server is admitted and the write is recorded as
-/// `arm = undeclared_signer` over stdio.
+/// The refusal every tool must give a server with no declared signer.
+const NEEDS_DECLARED_SIGNER: &str = "over stdio needs a declared signer identity (--agent-key)";
+
+/// Every tool refused `server`'s stdio agent on lineage `name`, and nothing
+/// of `name` (nor any claim or provenance row) changed. With `readable`, the
+/// agent reads the row, so each refusal must be the declared-signer rule's;
+/// a row it cannot read may be answered by a tool's own not-found first.
+async fn refused_for_no_declared_signer(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    name: &str,
+    tag: &str,
+    readable: bool,
+) {
+    let before = snapshot(pool, name).await;
+    let outcomes = every_tool(pool, server, viewer, name, tag, None).await;
+    for (tool, message) in all_refused(&outcomes) {
+        if !readable {
+            continue;
+        }
+        assert!(
+            message.contains(NEEDS_DECLARED_SIGNER),
+            "{tool} on {name}: the refusal must be the declared-signer rule's: {message}"
+        );
+        assert!(message.contains("Nothing was written"), "{tool}: {message}");
+    }
+    assert_eq!(
+        snapshot(pool, name).await,
+        before,
+        "{name}: nothing written"
+    );
+}
+
+/// Backlog a37edb42 (operator ruling): a stdio server with NO declared signer
+/// identity (no `--agent-key`, so its agent is generated per process) is
+/// refused EVERY mutation of an existing workflow, with nothing written
+/// (row counts, step truths, claims and `workflows.caller_write` rows
+/// unchanged):
+///
+/// * a group-private lineage it cannot read;
+/// * a PUBLIC lineage another agent submitted. FAILS before the fix: that
+///   server was admitted there with a WARN and the write recorded as
+///   `arm = undeclared_signer`;
+/// * a lineage its OWN agent submitted. FAILS before the fix: admitted
+///   through the submitter arm.
+///
+/// CALIBRATION: the declared member server then mutates the same public
+/// lineage, so each refusal is the rule and not a broken fixture.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_undeclared_signer_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
+async fn a_stdio_server_without_a_declared_signer_cannot_mutate_any_workflow(pool: PgPool) {
     let member_server = app_role_server(&pool, MEMBER_SEED).await;
     let outsider_server = app_role_server(&pool, OUTSIDER_SEED)
         .await
@@ -708,58 +750,67 @@ async fn an_undeclared_signer_stdio_outsider_cannot_mutate_a_group_private_linea
     let name = "stdio-auth-undeclared";
     let (_g, member) = private_lineage(&pool, &member_server, name).await;
     assert_ne!(member, outsider);
-    let wf = head(&pool, name).await;
-    let before = snapshot(&pool, name).await;
-    let outcomes = every_tool(
+    refused_for_no_declared_signer(
         &pool,
         &outsider_server,
         &outsider_viewer,
         name,
-        "undeclared",
-        None,
+        "private",
+        false,
     )
     .await;
-    for (tool, message) in all_refused(&outcomes) {
-        assert!(
-            tool == "deprecate_workflow" || !message.contains(&wf.to_string()),
-            "{tool}: the refusal must not name the hidden workflow: {message}"
-        );
-    }
-    assert_eq!(snapshot(&pool, name).await, before, "nothing written");
 
-    // The residual, pinned: a PUBLIC lineage the member submitted.
+    // A PUBLIC lineage the member submitted.
     let (member_viewer, _) = stdio(&pool, &member_server, MEMBER_SEED).await;
     let public = "stdio-auth-undeclared-public";
     ingest_public(&pool, &member_server, &member_viewer, public).await;
-    tools::step_ops::add_step(
+    refused_for_no_declared_signer(
+        &pool,
         &outsider_server,
         &outsider_viewer,
-        add(public, "undeclared public add"),
-        None,
+        public,
+        "public",
+        true,
     )
+    .await;
+
+    // A lineage the undeclared server's own agent submitted: creating a NEW
+    // workflow is not a mutation of an existing one and stays open.
+    let own = "stdio-auth-undeclared-own";
+    ingest_public(&pool, &outsider_server, &outsider_viewer, own).await;
+    let submitter: Option<String> = sqlx::query_scalar(
+        "SELECT metadata->>'epigraph_submitted_by' FROM workflows WHERE canonical_name = $1",
+    )
+    .bind(own)
+    .fetch_one(&pool)
     .await
-    .unwrap_or_else(|e| {
-        panic!(
-            "the accepted residual: an undeclared stdio signer is admitted on a public lineage: {}",
-            e.message
-        )
-    });
-    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT details FROM security_events WHERE event_type = 'workflows.caller_write' \
+    .expect("the own lineage");
+    assert_eq!(
+        submitter,
+        Some(outsider.to_string()),
+        "CALIBRATION: the undeclared server's agent is the submitter"
+    );
+    refused_for_no_declared_signer(&pool, &outsider_server, &outsider_viewer, own, "own", true)
+        .await;
+
+    let acted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE event_type = 'workflows.caller_write' \
           AND details->>'acting_agent' = $1",
     )
     .bind(outsider.to_string())
-    .fetch_all(&pool)
+    .fetch_one(&pool)
     .await
     .expect("caller writes");
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["arm"], "undeclared_signer", "{}", rows[0]);
-    assert_eq!(rows[0]["transport"], "stdio", "{}", rows[0]);
-    assert!(
-        rows[0]["client_id"].is_null() && rows[0]["token_jti"].is_null(),
-        "{}",
-        rows[0]
-    );
+    assert_eq!(acted, 0, "no write by the undeclared server was recorded");
+
+    tools::step_ops::add_step(
+        &member_server,
+        &member_viewer,
+        add(public, "declared member add"),
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CALIBRATION: the declared submitter adds: {}", e.message));
 }
 
 /// A stdio server whose ONE pool holds a single connection: its plain pool
