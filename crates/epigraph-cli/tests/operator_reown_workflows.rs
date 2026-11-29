@@ -3364,6 +3364,124 @@ async fn lineage_refuses_a_stale_target_head_and_writes_nothing(pool: PgPool) {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The target's head changes AFTER the dry plan read it and before the batch
+/// takes its lock: a generation 2 of the target's, inserted but uncommitted
+/// while the run plans (its `ROW EXCLUSIVE` on `workflows` blocks the batch's
+/// `SHARE ROW EXCLUSIVE`, not the plan's reads), committed once the batch is
+/// waiting on that lock. The batch re-plans under its lock, finds the stale
+/// head, holds the lineage (`HELD-UNDER-LOCK`, exit 3), and writes nothing:
+/// the source's generation and step stay where they were, and no audit row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn lineage_holds_under_the_lock_a_head_that_changed_after_the_dry_plan(pool: PgPool) {
+    use std::time::{Duration, Instant};
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    let dir = scratch_dir();
+    let (n0, n1, np) = native_beside_public(&pool, &fx, fx.target).await;
+    let src_public = (fx.src, "public".to_string());
+    let audits = security_events(&pool, "operator.workflows_reowned").await;
+
+    let mut tx = pool.begin().await.expect("begin");
+    let n2 = workflow(&mut tx, "missing", 2, None, fx.target, "group").await;
+    let url = fixture::database_url_for(&pool).await;
+    let m = dir.join("lineage.jsonl");
+    let args: Vec<String> = [
+        "reown-workflows",
+        "--lineage",
+        "missing",
+        "--expect-target-head",
+        &n0.to_string(),
+        "--target-group",
+        &fx.target.to_string(),
+        "--operator",
+        &fx.operator.to_string(),
+        "--manifest-out",
+        m.to_str().unwrap(),
+        "--visibility",
+        "group",
+        "--lock-timeout",
+        "120s",
+        "--apply",
+        "--confirm-count",
+        "1",
+        "--ruling",
+        LINEAGE_RULING,
+        "--reason",
+        "the team runs this plan",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    let child = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args(&args)
+            .env("RUST_LOG", "warn")
+            .env_remove("DATABASE_URL")
+            .env_remove("MAINTENANCE_DATABASE_URL")
+            .env(DSN_ENV, &url)
+            .output()
+            .expect("spawn epigraph-operator")
+    });
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+              WHERE l.locktype = 'relation' AND NOT l.granted AND c.relname = 'workflows' \
+                AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("pg_locks");
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            !child.is_finished(),
+            "the run ended before its batch waited on the workflows lock"
+        );
+        if Instant::now() > deadline {
+            let activity: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT wait_event_type, wait_event, query FROM pg_stat_activity \
+                  WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("pg_stat_activity");
+            panic!("the batch never waited on the workflows lock: {activity:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tx.commit().await.expect("commit the new head");
+    let out = child.await.expect("join");
+    let r = Run {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert!(
+        line_with(
+            &r.stdout,
+            "LINEAGE-TARGET-HEAD\tmissing\t",
+            &[&n0.to_string(), "MATCH"]
+        ) && line_with(&r.stdout, "HELD-UNDER-LOCK\tmissing\t", &[]),
+        "the dry plan saw the reviewed head; the batch, under its lock, did not: {}",
+        r.show()
+    );
+    assert!(
+        !r.stdout.contains(&n2.to_string()),
+        "the plan never saw the uncommitted head: {}",
+        r.show()
+    );
+    assert_eq!(tenancy(&pool, "workflows", n1).await, src_public);
+    assert_eq!(tenancy(&pool, "claims", np).await, src_public);
+    assert_eq!(
+        security_events(&pool, "operator.workflows_reowned").await,
+        audits,
+        "no audit row"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A source-private generation of the lineage, with a private step only it
 /// executes: `--lineage` would take both into the target (the dry run says
 /// so), until the step is SEALED under the source's key. Then the lineage is
