@@ -221,6 +221,7 @@ pub mod default_group;
 pub mod delete_frames;
 pub mod elevation;
 pub mod evidence_edges;
+pub mod factor_audit;
 pub mod group_role;
 pub mod hide;
 pub mod human;

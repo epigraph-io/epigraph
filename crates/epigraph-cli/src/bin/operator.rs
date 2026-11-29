@@ -26,6 +26,7 @@
 //! * repairs with a reverse verb or an audited record:
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
+//!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -191,6 +192,12 @@
 //!     epigraph-operator revoke-client --client <uuid> --reason TEXT [--apply]
 //!     epigraph-operator set-default-group --operator <uuid> --agent <uuid> [--agent <uuid> ...] \
 //!         (--group <uuid> | --private | --clear) [--apply]
+//!     epigraph-operator factor-audit --class B,D,E [--class C1,C2,C3] --operator <uuid> \
+//!         --manifest-out audit-dry.jsonl [--sample N]
+//!     epigraph-operator factor-audit --class ... --operator <uuid> --manifest-out audit-1.jsonl \
+//!         --apply --reviewed audit-dry.jsonl --ruling TEXT --reason TEXT
+//!     epigraph-operator factor-audit-reverse --manifest audit-1.jsonl --operator <uuid> \
+//!         --reason TEXT [--apply]
 //!     epigraph-operator privatization abort --plan <uuid> --actor <uuid> --assignment <uuid> \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator privatization revert --plan <uuid> --actor <uuid> --assignment <uuid> \
@@ -201,9 +208,9 @@ use clap::{Parser, Subcommand};
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, group_role, hide, human, legacy, link, passkey, privatization, regroup, reown,
-    reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
-    role_restore, system_agent, team_group, workflow_submitter, write_scopes,
+    evidence_edges, factor_audit, group_role, hide, human, legacy, link, passkey, privatization,
+    regroup, reown, reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse,
+    role_agent, role_restore, system_agent, team_group, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1153,6 +1160,59 @@ enum Command {
     /// `--visibility group`, narrow them IN PLACE within the source group.
     /// Only `('public', source)` rows change. Reversed exactly by
     /// `reown-reverse --manifest`.
+    /// Classify the belief-propagation factors that do not match the edge
+    /// they name (A null source edge, A2 unparseable, B dangling, C1 pair, C2
+    /// type, C3 potential mismatch, D retracted edge, E a missing or retired
+    /// claim; the decomposition rows are never touched), and, with `--apply`,
+    /// delete the selected classes (C1-C3: delete, then mint the edge's factor
+    /// afresh with the edge trigger's mapping). A dry run writes the review
+    /// manifest; an apply deletes exactly what that reviewed dry run listed,
+    /// or nothing. Reversed exactly by `factor-audit-reverse`.
+    FactorAudit {
+        /// The classes to select (repeatable, or comma-separated): A, A2, B,
+        /// C1, C2, C3, D, E, or their full names.
+        #[arg(long = "class", required = true)]
+        classes: Vec<String>,
+        /// The person's agent id the act is attributed to (the audit row).
+        #[arg(long)]
+        operator: Uuid,
+        /// Where to write the manifest (must not exist): the review on a dry
+        /// run, the undo record on an apply (fsynced before the first write).
+        #[arg(long)]
+        manifest_out: PathBuf,
+        /// Perform the repair. Needs `--reviewed`, `--ruling`, `--reason`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's manifest: the live selection must
+        /// equal it, id for id and class for class.
+        #[arg(long)]
+        reviewed: Option<PathBuf>,
+        /// The decision this act carries out (manifest and audit row).
+        #[arg(long, default_value = "")]
+        ruling: String,
+        /// Why (manifest and audit row).
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// How many ids per class the run prints.
+        #[arg(long, default_value_t = 3)]
+        sample: usize,
+    },
+    /// Reverse one applied `factor-audit` manifest exactly (remove the
+    /// factors it minted, put back every factor it deleted, whole), or refuse
+    /// it whole and write nothing.
+    FactorAuditReverse {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The person's agent id the reversal is attributed to.
+        #[arg(long)]
+        operator: Uuid,
+        /// Why (audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Perform the reversal (otherwise it runs and rolls back).
+        #[arg(long)]
+        apply: bool,
+    },
     ReownWorkflows {
         /// One `workflows.canonical_name` per line (`#` comments and blank
         /// lines ignored); only these lineages are ever touched.
@@ -1831,6 +1891,29 @@ async fn main_inner() -> anyhow::Result<i32> {
     // bound, before any connection is made (not at the apply's purge).
     if let Command::DeleteFrames { reason, .. } = &cli.command {
         delete_frames::validate_reason(reason)?;
+    }
+    // factor-audit's options, refused before any connection.
+    if let Command::FactorAudit {
+        classes,
+        operator: op,
+        manifest_out,
+        apply,
+        reviewed,
+        ruling,
+        reason,
+        sample,
+    } = &cli.command
+    {
+        factor_audit::validate(&factor_audit::Options {
+            classes: factor_audit::parse_classes(classes)?,
+            manifest_out: manifest_out.clone(),
+            apply: *apply,
+            reviewed: reviewed.clone(),
+            operator: *op,
+            ruling: ruling.clone(),
+            reason: reason.clone(),
+            sample: *sample,
+        })?;
     }
     // A grant names its window explicitly; refused before any connection.
     let window = if let Command::GrantRole {
@@ -3318,6 +3401,45 @@ async fn main_inner() -> anyhow::Result<i32> {
             }
             (None, None) => unreachable!("built above"),
         },
+        Command::FactorAudit {
+            classes,
+            operator: op,
+            manifest_out,
+            apply,
+            reviewed,
+            ruling,
+            reason,
+            sample,
+        } => {
+            let opts = factor_audit::Options {
+                classes: factor_audit::parse_classes(&classes)?,
+                manifest_out,
+                apply,
+                reviewed,
+                operator: op,
+                ruling,
+                reason,
+                sample,
+            };
+            factor_audit::validate(&opts)?;
+            factor_audit::run(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::FactorAuditReverse {
+            manifest,
+            operator: op,
+            reason,
+            apply,
+        } => {
+            let opts = factor_audit::ReverseOptions {
+                manifest,
+                apply,
+                operator: op,
+                reason,
+            };
+            factor_audit::reverse(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
+        }
         Command::ReownWorkflows { .. } => {
             let (opts, names) = reown_wf_opts.expect("built above");
             let report = reown_workflows::run(&mut conn, &opts, &names, &mut stdout).await?;
