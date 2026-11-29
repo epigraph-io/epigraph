@@ -3,6 +3,7 @@
 //! Learning events record lessons from conflict resolution,
 //! including extraction adjustments for pipeline improvement.
 
+use crate::errors::DbError;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -33,7 +34,7 @@ impl LearningEventRepository {
         resolution: &str,
         lesson: &str,
         extraction_adjustments: Option<&serde_json::Value>,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, DbError> {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO learning_events \
@@ -59,7 +60,7 @@ impl LearningEventRepository {
         claim_id: Option<Uuid>,
         search_text: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<LearningEventRow>, sqlx::Error> {
+    ) -> Result<Vec<LearningEventRow>, DbError> {
         if let Some(cid) = challenge_id {
             sqlx::query_as::<_, LearningEventRow>(
                 "SELECT id, challenge_id, conflict_claim_a, conflict_claim_b, resolution, lesson, \
@@ -70,6 +71,7 @@ impl LearningEventRepository {
             .bind(limit)
             .fetch_all(pool)
             .await
+            .map_err(DbError::from)
         } else if let Some(cid) = claim_id {
             sqlx::query_as::<_, LearningEventRow>(
                 "SELECT id, challenge_id, conflict_claim_a, conflict_claim_b, resolution, lesson, \
@@ -82,6 +84,7 @@ impl LearningEventRepository {
             .bind(limit)
             .fetch_all(pool)
             .await
+            .map_err(DbError::from)
         } else if let Some(text) = search_text {
             let pattern = format!("%{text}%");
             sqlx::query_as::<_, LearningEventRow>(
@@ -95,6 +98,7 @@ impl LearningEventRepository {
             .bind(limit)
             .fetch_all(pool)
             .await
+            .map_err(DbError::from)
         } else {
             sqlx::query_as::<_, LearningEventRow>(
                 "SELECT id, challenge_id, conflict_claim_a, conflict_claim_b, resolution, lesson, \
@@ -104,6 +108,7 @@ impl LearningEventRepository {
             .bind(limit)
             .fetch_all(pool)
             .await
+            .map_err(DbError::from)
         }
     }
 }

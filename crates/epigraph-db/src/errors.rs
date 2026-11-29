@@ -476,6 +476,21 @@ impl DbError {
         Self::from(e)
     }
 
+    /// The driver's database error this carries, when the central conversion
+    /// left it unclassified ([`Self::QueryFailed`]): what a site that answers
+    /// a definer's own SQLSTATE (`42501`, `P0002`, `55000`, ...) reads, as it
+    /// read `sqlx::Error::as_database_error` before its repo returned
+    /// `DbError` (backlog 9122935f). A classified error (`DuplicateKey`,
+    /// `ForeignKeyViolation`, `CheckViolation`, a coded refusal) has none: its
+    /// variant is the answer.
+    #[must_use]
+    pub fn as_database_error(&self) -> Option<&(dyn sqlx::error::DatabaseError + 'static)> {
+        match self {
+            Self::QueryFailed { source } => source.as_database_error(),
+            _ => None,
+        }
+    }
+
     /// `true` for migration 105's two refusals of a personal-group provisioning
     /// call ([`Self::MembershipRevoked`], [`Self::PersonalGroupNotOwned`]): a
     /// denial the caller cannot fix, never a server fault. Every surface that

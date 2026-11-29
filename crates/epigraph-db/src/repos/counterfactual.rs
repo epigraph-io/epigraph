@@ -3,6 +3,7 @@
 //! Counterfactuals are "what-if" scenarios generated during conflict
 //! resolution to identify discriminating tests between competing claims.
 
+use crate::errors::DbError;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -33,7 +34,7 @@ impl CounterfactualRepository {
         scenario_a: &serde_json::Value,
         scenario_b: &serde_json::Value,
         discriminating_tests: Option<&serde_json::Value>,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, DbError> {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO counterfactual_scenarios \
@@ -58,7 +59,7 @@ impl CounterfactualRepository {
         pool: &PgPool,
         claim_a_id: Uuid,
         claim_b_id: Uuid,
-    ) -> Result<Vec<CounterfactualRow>, sqlx::Error> {
+    ) -> Result<Vec<CounterfactualRow>, DbError> {
         sqlx::query_as::<_, CounterfactualRow>(
             "SELECT id, conflict_event_id, claim_a_id, claim_b_id, scenario_a, scenario_b, \
                     discriminating_tests, created_at \
@@ -70,5 +71,6 @@ impl CounterfactualRepository {
         .bind(claim_b_id)
         .fetch_all(pool)
         .await
+        .map_err(DbError::from)
     }
 }

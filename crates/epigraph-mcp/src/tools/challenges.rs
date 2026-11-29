@@ -71,7 +71,7 @@ fn challenge_no_writer_group(claim_id: uuid::Uuid) -> McpError {
 /// server-side GRANT / policy fault. So it is logged, and answered as an
 /// `INTERNAL_ERROR` with a fixed message: neither the raw row-security text
 /// nor a `not_writer` refusal that would blame the caller.
-fn challenge_refused_after_preflight(claim_id: uuid::Uuid, e: &sqlx::Error) -> McpError {
+fn challenge_refused_after_preflight(claim_id: uuid::Uuid, e: &epigraph_db::DbError) -> McpError {
     tracing::error!(
         target: "tenancy.scoped_write",
         tool = "challenge_claim",
@@ -96,7 +96,7 @@ fn challenge_refused_after_preflight(claim_id: uuid::Uuid, e: &sqlx::Error) -> M
 
 /// `true` for PostgreSQL's `insufficient_privilege` (SQLSTATE `42501`), which
 /// a row-security `WITH CHECK` raises.
-fn is_insufficient_privilege(e: &sqlx::Error) -> bool {
+fn is_insufficient_privilege(e: &epigraph_db::DbError) -> bool {
     e.as_database_error()
         .and_then(sqlx::error::DatabaseError::code)
         .as_deref()

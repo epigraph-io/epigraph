@@ -1,5 +1,6 @@
 //! Repository for agent span operations (OTel-compatible tracing).
 
+use crate::errors::DbError;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use tracing::instrument;
@@ -49,7 +50,7 @@ impl SpanRepository {
         user_id: Option<Uuid>,
         session_id: Option<Uuid>,
         attributes: &serde_json::Value,
-    ) -> Result<SpanRow, sqlx::Error> {
+    ) -> Result<SpanRow, DbError> {
         sqlx::query_as::<_, SpanRow>(
             r#"
             INSERT INTO agent_spans (
@@ -73,6 +74,7 @@ impl SpanRepository {
         .bind(attributes)
         .fetch_one(executor)
         .await
+        .map_err(DbError::from)
     }
 
     /// Close a span: set ended_at, duration_ms, status, merge attributes,
@@ -86,7 +88,7 @@ impl SpanRepository {
         attributes: Option<&serde_json::Value>,
         generated_ids: &[Uuid],
         consumed_ids: &[Uuid],
-    ) -> Result<SpanRow, sqlx::Error> {
+    ) -> Result<SpanRow, DbError> {
         sqlx::query_as::<_, SpanRow>(
             r#"
             UPDATE agent_spans
@@ -112,11 +114,12 @@ impl SpanRepository {
         .bind(consumed_ids)
         .fetch_one(pool)
         .await
+        .map_err(DbError::from)
     }
 
     /// List all spans for a trace, ordered by started_at (waterfall view).
     #[instrument(skip(pool))]
-    pub async fn list_by_trace(pool: &PgPool, trace_id: &str) -> Result<Vec<SpanRow>, sqlx::Error> {
+    pub async fn list_by_trace(pool: &PgPool, trace_id: &str) -> Result<Vec<SpanRow>, DbError> {
         sqlx::query_as::<_, SpanRow>(
             r#"
             SELECT * FROM agent_spans
@@ -127,14 +130,16 @@ impl SpanRepository {
         .bind(trace_id)
         .fetch_all(pool)
         .await
+        .map_err(DbError::from)
     }
 
     /// Get a single span by ID.
     #[instrument(skip(pool))]
-    pub async fn get_by_id(pool: &PgPool, id: Uuid) -> Result<Option<SpanRow>, sqlx::Error> {
+    pub async fn get_by_id(pool: &PgPool, id: Uuid) -> Result<Option<SpanRow>, DbError> {
         sqlx::query_as::<_, SpanRow>("SELECT * FROM agent_spans WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await
+            .map_err(DbError::from)
     }
 }
