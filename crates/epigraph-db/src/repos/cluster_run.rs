@@ -483,12 +483,18 @@ impl ClusterRunRepository {
         Ok(())
     }
 
-    /// Every claim with its cached `pignistic_prob` and one frame: the node
-    /// set of the nightly Louvain run. `DISTINCT ON (c.id)` over
+    /// Every CURRENT claim with its cached `pignistic_prob` and one frame: the
+    /// node set of the nightly Louvain run. `DISTINCT ON (c.id)` over
     /// `LEFT JOIN claim_frames` keeps one row per claim, the lowest frame id,
     /// so the pick is deterministic.
     ///
-    /// Corpus-wide and unfiltered by design: see the module doc.
+    /// `c.is_current`, the spelling every reader of a run joins on
+    /// (`graph_view.rs`): a superseded claim is not a node, so it gets no
+    /// membership row and does not count toward a cluster's stored `size` and
+    /// `mean_betp`, and its edges (skipped by the job for want of a node, and
+    /// by the `cluster_edges` aggregate for want of a membership row) do not
+    /// connect clusters (backlog c6a964f8's review). Otherwise corpus-wide and
+    /// unfiltered by design: see the module doc.
     ///
     /// # Errors
     /// The statement's error.
@@ -498,6 +504,7 @@ impl ClusterRunRepository {
                     c.id, c.pignistic_prob, cf.frame_id
              FROM claims c
              LEFT JOIN claim_frames cf ON cf.claim_id = c.id
+             WHERE c.is_current
              ORDER BY c.id, cf.frame_id",
         )
         .fetch_all(pool)

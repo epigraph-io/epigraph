@@ -106,8 +106,8 @@ const POOL_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "cluster_run.rs",
         "louvain_claim_nodes",
-        "READ, corpus-wide maintenance enumerator: every claim's id, cached `pignistic_prob` and \
-         one `claim_frames` frame, the node set of the nightly Louvain job (`cluster_graph`, \
+        "READ, corpus-wide maintenance enumerator: every current claim's id, cached \
+         `pignistic_prob` and one `claim_frames` frame, the node set of the nightly Louvain job (`cluster_graph`, \
          moved out of epigraph-jobs by backlog c6a964f8). It runs only on the drain timer's \
          maintenance pool (operator decision D9), with no caller to scope by; the membership \
          rows it leads to inherit each claim's tenancy (migration 070) and every reader of them \
