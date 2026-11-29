@@ -25,6 +25,8 @@
 #      stubs walk up from their working directory as dotenvy does) finds the
 #      EMPTY .env in the state directory, not the poisoned one planted above
 #      it, and a child is refused in a directory without that stopper.
+#   8. no secret (the superuser password, the login password, the client
+#      secret, the JWT secret, the token) appears in any recorded argv.
 # `up`'s stdout goes to a file, not a pipe: a server left holding the caller's
 # stdout would hang a `$(...)` caller (an ssh session, a CI step) forever, so
 # the test asserts directly that the server holds no descriptor on it. Each
@@ -50,14 +52,19 @@ check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; f
 # --- stubs ----------------------------------------------------------------------
 mkdir -p "$T/bin" "$T/cat" "$T/state"
 # Every stub writes its environment to $T/env.<name> (one VAR=value a line).
+# Every stub also appends its argv to $T/argv.log: no secret may appear there.
 cat >"$T/bin/psql" <<EOF
 #!/usr/bin/env bash
 env >>"$T/env.psql"
-sql=; db=
+printf 'psql %s\n' "\$*" >>"$T/argv.log"
+sql=; db=; have_c=
 while [[ \$# -gt 0 ]]; do
-  case "\$1" in -c) sql=\$2; shift 2 ;; -d) db=\$2; shift 2 ;; *) shift ;; esac
+  case "\$1" in -c) sql=\$2; have_c=1; shift 2 ;; -d) db=\$2; shift 2 ;; *) shift ;; esac
 done
+# Like psql: no -c means the script is on stdin (empty stdin: nothing runs).
+[[ -n \$have_c ]] || sql=\$(cat)
 printf '%s\t%s\n' "\$db" "\$sql" >>"$T/sql.log"
+sql=\${sql#BEGIN; }
 C="$T/cat"
 case "\$sql" in
   "CREATE DATABASE "*) n=\${sql#CREATE DATABASE }; [[ ! -e \$C/db-\$n ]] || { echo "exists" >&2; exit 1; }; : >"\$C/db-\$n" ;;
@@ -96,14 +103,15 @@ EOF
 cat >"$T/bin/epigraph-migrate" <<EOF
 #!/usr/bin/env bash
 STUB_T="$T"; . "$T/dotenv.sh"; stub_dotenv migrate
+printf 'migrate %s\n' "\$*" >>"$T/argv.log"
 env >"$T/env.migrate"
 echo "migrations: ok db_head=1 binary_head=1 applied=1"
 EOF
 cat >"$T/bin/bootstrap_clients" <<EOF
 #!/usr/bin/env bash
 STUB_T="$T"; . "$T/dotenv.sh"; stub_dotenv bootstrap
+printf 'bootstrap %s\n' "\$*" >>"$T/argv.log"
 env >"$T/env.bootstrap"
-printf '%s\n' "\$*" >"$T/args.bootstrap"
 [[ -e "$T/fail-bootstrap" ]] && { echo "stub: asked to fail" >&2; exit 1; }
 echo "CREATED: name=epigraph-admin   client_id=epigraph_0123 client_secret=s3cr3t"
 echo "CREATED: name=epigraph-ro      client_id=epigraph_4567 client_secret=other"
@@ -111,6 +119,7 @@ EOF
 cat >"$T/bin/server" <<EOF
 #!/usr/bin/env bash
 STUB_T="$T"; . "$T/dotenv.sh"; stub_dotenv server
+printf 'server %s\n' "\$*" >>"$T/argv.log"
 env >"$T/env.server"
 echo "\$\$" >>"$T/pids"
 echo "INFO epigraph_api: Server listening on 127.0.0.1:45999"
@@ -120,11 +129,15 @@ EOF
 cat >"$T/bin/curl" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$T/curl.log"
-url=\${*: -1}
+printf 'curl %s\n' "\$*" >>"$T/argv.log"
+# Like curl: '@-' (a -d/--data-binary body or a -H header file) is stdin.
+in=
+case " \$* " in *" @- "*) in=\$(cat); printf 'STDIN %s\n' "\$in" >>"$T/curl.log" ;; esac
 case "\$*" in
   *"/health"*) echo '{"status":"healthy","version":"x"}' ;;
-  *"/oauth/token"*) echo '{"access_token":"tok123","token_type":"bearer","expires_in":900}' ;;
-  *"/api/v1/claims"*) grep -q 'Bearer tok123' <<<"\$*" && printf 200 || printf 401 ;;
+  *"/oauth/token"*) grep -q '"client_secret":"s3cr3t"' <<<"\$in" || exit 22
+    echo '{"access_token":"tok123","token_type":"bearer","expires_in":900}' ;;
+  *"/api/v1/claims"*) grep -qx 'Authorization: Bearer tok123' <<<"\$in" && printf 200 || printf 401 ;;
   *) exit 7 ;;
 esac
 EOF
@@ -141,6 +154,8 @@ EPIGRAPH_MIGRATE_ON_BOOT=1
 EPIGRAPH_ALLOW_ALL_IDENTITIES=1
 PGHOST=prod.invalid
 EOF
+# A distinctive superuser password, so a leak into argv cannot hide.
+SUPW=Su9erSecretPw
 
 # --- 1. the cluster DSN guard -------------------------------------------------------
 guard() {
@@ -172,7 +187,7 @@ run_up() {
   env DATABASE_URL="$POISON" MIGRATION_DATABASE_URL="$POISON" MAINTENANCE_DATABASE_URL="$POISON" \
     PGHOST=prod.invalid PGPORT=5432 PGDATABASE=epigraph PGUSER=prod PGPASSWORD=prod \
     PGSERVICE=prod EPIGRAPH_MIGRATE_GRANT_SEED_TO_SELF=1 EPIGRAPH_PORT=8080 \
-    timeout 60 "$SCRIPT" up --cluster 'postgres://su:pw@127.0.0.1:55432/postgres' --bin-dir "$T/bin"
+    timeout 60 "$SCRIPT" up --cluster "postgres://su:$SUPW@127.0.0.1:55432/postgres" --bin-dir "$T/bin"
 }
 rc=0; run_up >"$T/up.out" 2>"$T/up.err" || rc=$?
 out=$(cat "$T/up.out")
@@ -191,19 +206,28 @@ for c in migrate bootstrap server psql; do
   check "$c sees no inherited PG* variable" bash -c '! grep -Eq "^PG(HOST|PORT|DATABASE|USER|SERVICE)=" "$1"' _ "$T/env.$c"
   check "$c sees no seed grant" bash -c '! grep -q "^EPIGRAPH_MIGRATE_GRANT_SEED_TO_SELF=" "$1"' _ "$T/env.$c"
 done
-check "migrate's MIGRATION_DATABASE_URL is the scratch database" grep -qx "MIGRATION_DATABASE_URL=postgres://su:pw@127.0.0.1:55432/$db" "$T/env.migrate"
-check "bootstrap's MAINTENANCE_DATABASE_URL is the scratch database" grep -qx "MAINTENANCE_DATABASE_URL=postgres://su:pw@127.0.0.1:55432/$db" "$T/env.bootstrap"
+check "migrate's MIGRATION_DATABASE_URL is the scratch database" grep -qx "MIGRATION_DATABASE_URL=postgres://su:$SUPW@127.0.0.1:55432/$db" "$T/env.migrate"
+check "bootstrap's MAINTENANCE_DATABASE_URL is the scratch database" grep -qx "MAINTENANCE_DATABASE_URL=postgres://su:$SUPW@127.0.0.1:55432/$db" "$T/env.bootstrap"
+check "bootstrap's DATABASE_URL is the scratch database" grep -qx "DATABASE_URL=postgres://su:$SUPW@127.0.0.1:55432/$db" "$T/env.bootstrap"
 for c in migrate bootstrap server; do
   check "$c's dotenv search stops at the state directory's .env" grep -qx "$state/.env" "$T/dotenv.$c"
   check "$c sees none of the planted .env's settings" bash -c '! grep -Eq "^EPIGRAPH_(MIGRATE_ON_BOOT|ALLOW_ALL_IDENTITIES)=" "$1"' _ "$T/env.$c"
 done
 check "the state directory's .env is empty" bash -c '[[ -f $1/.env && ! -s $1/.env ]]' _ "$state"
+# --- 8. no secret on any command line ----------------------------------------------------
+app_pw=$(sed -nE "s#^DATABASE_URL=postgres://${db}_app:([0-9a-f]{32})@.*#\1#p" "$T/env.server")
+jwt=$(sed -n 's/^EPIGRAPH_JWT_SECRET=//p' "$T/env.server")
+check "the login password and JWT secret were generated" bash -c '[[ ${#1} == 32 && ${#2} == 64 ]]' _ "$app_pw" "$jwt"
+for secret in "$SUPW" "$app_pw" s3cr3t "$jwt" tok123; do
+  check "no argv holds the secret ${secret:0:4}..." bash -c '! grep -qF -- "$1" "$2"' _ "$secret" "$T/argv.log"
+done
+check "the role's password went to psql on stdin" grep -qF "PASSWORD '$app_pw'" "$T/sql.log"
 check "the server connects as the scratch login to the scratch database" grep -Eqx "DATABASE_URL=postgres://${db}_app:[0-9a-f]{32}@127.0.0.1:55432/$db" "$T/env.server"
 check "the server binds loopback on a kernel-chosen port" bash -c 'grep -qx EPIGRAPH_BIND_ADDR=127.0.0.1 "$1" && grep -qx EPIGRAPH_PORT=0 "$1"' _ "$T/env.server"
 check "the server's metrics listener is not on the default port" grep -qx 'EPIGRAPH_METRICS_ADDR=127.0.0.1:0' "$T/env.server"
 check "the database was created and marked" test -e "$T/cat/db-$db"
 check "the login role was created, a member of epigraph_app, without BYPASSRLS" grep -q "CREATE ROLE ${db}_app LOGIN NOSUPERUSER NOBYPASSRLS .* IN ROLE epigraph_app" "$T/sql.log"
-check "the admin token was checked on an authenticated route" grep -q 'Bearer tok123 http://127.0.0.1:45999/api/v1/claims' "$T/curl.log"
+check "the admin token was checked on an authenticated route" bash -c 'grep -q "http://127.0.0.1:45999/api/v1/claims" "$1" && grep -qx "STDIN Authorization: Bearer tok123" "$1"' _ "$T/curl.log"
 
 # --- 4. teardown -------------------------------------------------------------------------------
 pid=$(sed -n 's/^MB_SERVER_PID=//p' "$state/state.env")

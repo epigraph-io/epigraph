@@ -16,6 +16,9 @@
 #     because the binaries call dotenvy::dotenv(), which walks from the
 #     working directory up to / and loads the first .env it finds (so a
 #     planted /tmp/.env would otherwise fill every variable env -i cleared);
+#   * no secret is put on a command line (ps shows argv to every user): SQL
+#     goes to psql on stdin, passwords reach docker and psql by environment,
+#     and curl reads the token request and the bearer header on stdin;
 #   * the state file is parsed, not sourced, and every value is checked
 #     against the shape `up` wrote, so a tampered file cannot name another
 #     database, role, container or process for teardown to destroy.

@@ -42,7 +42,8 @@
 # point a child anywhere else. Each child runs in the state directory, which
 # holds an empty .env: dotenv searches the working directory and then its
 # parents and loads the first .env it finds, so the empty one keeps a .env
-# planted further up (in /tmp, say) from refilling that environment.
+# planted further up (in /tmp, say) from refilling that environment. No
+# secret goes on a command line, where any local user could read it with ps.
 #
 # Binaries: --bin-dir, else ${CARGO_TARGET_DIR:-<repo>/target}/debug. --build
 # first runs `cargo build --locked -p epigraph-api -p epigraph-cli --bin server
@@ -84,22 +85,29 @@ state_put() {
 
 # --- SQL on the scratch cluster, as its superuser ---------------------------
 
-# mb_sql <database> <sql>: one statement, tuples only, stop on error.
+# mb_sql <database> <sql>: SQL on psql's STDIN (never -c: a CREATE ROLE ...
+# PASSWORD in argv is readable by every local user), tuples only, stop on
+# error. psql runs each statement of a script in its own transaction; a
+# caller that needs several in one wraps them in BEGIN; ... COMMIT;.
+# The password reaches psql by environment, never as an argument.
 mb_sql() {
   local db=$1 sql=$2
   [[ -n ${STATE:-} ]] || die "mb_sql before the state directory exists"
   if [[ $MB_BACKEND == docker ]]; then
     # Inside the container, over its unix socket (trust auth for local).
-    docker exec "$MB_CONTAINER" psql -X -q -tA -v ON_ERROR_STOP=1 \
-      -U "$MB_SU_USER" -d "$db" -c "$sql"
+    # -i: without it docker gives psql an empty stdin, and psql runs nothing
+    # and exits 0.
+    docker exec -i "$MB_CONTAINER" psql -X -q -tA -v ON_ERROR_STOP=1 \
+      -U "$MB_SU_USER" -d "$db" <<<"$sql"
   elif command -v psql >/dev/null; then
     mb_child "$STATE" PGPASSWORD="$MB_SU_PASS" PGCONNECT_TIMEOUT=10 -- \
       psql -X -q -tA -v ON_ERROR_STOP=1 -h "$MB_PG_HOST" -p "$MB_PG_PORT" \
-      -U "$MB_SU_USER" -d "$db" -c "$sql"
+      -U "$MB_SU_USER" -d "$db" <<<"$sql"
   else
-    docker run --rm --network host -e PGPASSWORD="$MB_SU_PASS" "$PG_IMAGE" \
+    # `-e NAME` with no value: docker copies NAME from its own environment.
+    PGPASSWORD="$MB_SU_PASS" docker run --rm -i --network host -e PGPASSWORD "$PG_IMAGE" \
       psql -X -q -tA -v ON_ERROR_STOP=1 -h "$MB_PG_HOST" -p "$MB_PG_PORT" \
-      -U "$MB_SU_USER" -d "$db" -c "$sql"
+      -U "$MB_SU_USER" -d "$db" <<<"$sql"
   fi
 }
 
@@ -109,8 +117,11 @@ mb_sql() {
 # kernel-chosen loopback port (read back afterwards, so runs never collide).
 start_container() {
   local i port
-  docker run -d --name "$MB_CONTAINER" --label "epigraph.membench.nonce=$MB_NONCE" \
-    -e POSTGRES_USER="$MB_SU_USER" -e POSTGRES_PASSWORD="$MB_SU_PASS" -e POSTGRES_DB="$MB_SU_DB" \
+  # POSTGRES_PASSWORD by name: docker copies it from its own environment, so
+  # the password is not in docker's argv.
+  POSTGRES_PASSWORD="$MB_SU_PASS" docker run -d --name "$MB_CONTAINER" \
+    --label "epigraph.membench.nonce=$MB_NONCE" \
+    -e POSTGRES_USER="$MB_SU_USER" -e POSTGRES_PASSWORD -e POSTGRES_DB="$MB_SU_DB" \
     -p 127.0.0.1::5432 --shm-size=256m "$PG_IMAGE" \
     postgres -c max_connections=200 -c max_locks_per_transaction=256 -c fsync=off \
     -c full_page_writes=off >/dev/null
@@ -217,14 +228,16 @@ cmd_up() {
   # The API's login, as docs/deploy.md section 2 step 4 makes it: a member of
   # epigraph_app (created by the migrations), no superuser, no BYPASSRLS, so
   # the benchmark runs under the row-level security production runs under.
-  # One -c string is one transaction: the role exists only with its marker.
+  # One transaction: the role exists only with its marker.
   app_pass=$(mb_hex 32)
-  mb_sql "$MB_DB" "CREATE ROLE $MB_ROLE LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT PASSWORD '$app_pass' IN ROLE epigraph_app; COMMENT ON ROLE $MB_ROLE IS '$MB_COMMENT_PREFIX$MB_NONCE'; ALTER ROLE $MB_ROLE SET role = 'epigraph_app'"
+  mb_sql "$MB_DB" "BEGIN; CREATE ROLE $MB_ROLE LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT PASSWORD '$app_pass' IN ROLE epigraph_app; COMMENT ON ROLE $MB_ROLE IS '$MB_COMMENT_PREFIX$MB_NONCE'; ALTER ROLE $MB_ROLE SET role = 'epigraph_app'; COMMIT;"
   app_dsn=$(mb_scratch_dsn "$MB_ROLE" "$app_pass" "$MB_PG_HOST" "$MB_PG_PORT" "$MB_DB")
 
   say "provisioning the canonical OAuth clients"
+  # The DSN by environment only (clap reads --database-url from DATABASE_URL):
+  # as an argument it would show the superuser password in ps.
   out=$(mb_child "$STATE" DATABASE_URL="$su_dsn" MAINTENANCE_DATABASE_URL="$su_dsn" -- \
-    "$bindir/bootstrap_clients" --database-url "$su_dsn" \
+    "$bindir/bootstrap_clients" \
     --legal-entity-name "memory-bench scratch" --legal-contact-email "bench@example.com" \
     2>"$STATE/bootstrap.log") || { tail -20 "$STATE/bootstrap.log" >&2; die "bootstrap_clients failed"; }
   local admin_id admin_secret
@@ -249,13 +262,14 @@ cmd_up() {
   base="http://$addr"
 
   curl -fsS --max-time 10 "$base/health" | grep -q '"status":"healthy"' || die "GET /health is not healthy"
+  # The client secret and the token go to curl on stdin, not in argv.
   token=$(curl -fsS --max-time 20 -X POST "$base/oauth/token" -H 'Content-Type: application/json' \
-    -d "{\"grant_type\":\"client_credentials\",\"client_id\":\"$admin_id\",\"client_secret\":\"$admin_secret\"}" |
+    --data-binary @- <<<"{\"grant_type\":\"client_credentials\",\"client_id\":\"$admin_id\",\"client_secret\":\"$admin_secret\"}" |
     sed -nE 's/.*"access_token":"([^"]+)".*/\1/p')
   [[ -n $token ]] || die "the client_credentials grant returned no access token"
   # The token reaches the database: an authenticated read, through RLS, as the
   # least-privilege login.
-  code=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$base/api/v1/claims")
+  code=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' -H @- "$base/api/v1/claims" <<<"Authorization: Bearer $token")
   [[ $code == 200 ]] || die "GET /api/v1/claims with the admin token answered $code, not 200"
 
   (umask 077 && cat >"$STATE/bench.env" <<EOF

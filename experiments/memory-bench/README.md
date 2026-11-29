@@ -62,6 +62,10 @@ first one expires. If any step fails, `up` removes what it had created.
   default state root, writable by every local user) or a checkout's `.env`
   would refill the variables `env -i` cleared. A child is refused in a
   directory without that empty file.
+- No secret is put on a command line, where `ps` shows it to every local
+  user. SQL goes to `psql` on stdin, passwords reach `psql` and `docker` by
+  environment, the DSN reaches `bootstrap_clients` by environment, and `curl`
+  reads the token request and the bearer header on stdin.
 - `teardown` parses the state file and does not source it. It refuses (exit
   2) any value that does not have the shape `up` writes. It drops a database
   or role only when that object carries the run's nonce in its
