@@ -215,21 +215,28 @@ pub const SUPERSEDE_GROUP_WRITE_REFUSED: &str =
 
 /// The stable code of [`borrowed_supersede_refusal`]'s denial (backlog
 /// `bafff75d`): a `claims:admin` supersede that borrowed this server's
-/// agent's stamp, refused because that agent does not write the claim's owning
-/// group either. Sent as `data.error` and at the head of the message.
+/// agent's stamp, whose write to the claim's owning group the database then
+/// refused too. Sent as `data.error` and at the head of the message.
 pub const BORROW_SERVER_CANNOT_WRITE_GROUP: &str = "borrow_server_cannot_write_group";
 
 /// The answer `supersede_claim` gives when the database refuses an act that
 /// runs on the `claims:admin` borrow of this server's agent
-/// ([`begin_claim_act`] step 3). Row security refusing that stamp
+/// ([`begin_claim_act`] step 3). A group-write refusal of that stamp
 /// ([`ClaimActRefusal::NotWriter`], or the deferral definer's
-/// [`ClaimActRefusal::Cx03`]) means the SERVER AGENT does not write the
-/// claim's owning group: the borrow cannot write there, whoever holds
-/// `claims:admin`. That is the caller's denial, coded
-/// [`BORROW_SERVER_CANNOT_WRITE_GROUP`] and naming the group and the audited
-/// routes that can write it, never a fault; the act's transaction rolls back,
-/// so nothing was written. Every other kind is answered as
-/// [`supersede_refusal`] answers it.
+/// [`ClaimActRefusal::Cx03`]) is the database refusing the SERVER AGENT's
+/// write to the claim's owning group: the borrow cannot write there, whoever
+/// holds `claims:admin`. That is the caller's denial, coded
+/// [`BORROW_SERVER_CANNOT_WRITE_GROUP`], keeping the
+/// [`SUPERSEDE_GROUP_WRITE_REFUSED`] words the off-borrow denial carries, and
+/// naming the group and the audited routes that can write it, never a fault;
+/// the act's transaction rolls back, so nothing was written. Every other kind
+/// is answered as [`supersede_refusal`] answers it.
+///
+/// The kind is `epigraph_auth::claim_act::ClaimActRefusal::of_act`'s, shared
+/// with HTTP and with the off-borrow answer: it reads every uncoded `42501`
+/// as [`ClaimActRefusal::NotWriter`]. The text therefore says the database
+/// refused the agent's write to the group, not that the agent is no member of
+/// it.
 pub fn borrowed_supersede_refusal(
     claim: uuid::Uuid,
     borrow: BorrowedStamp,
@@ -256,12 +263,12 @@ fn borrow_server_cannot_write_group(claim: uuid::Uuid, group: uuid::Uuid) -> Mcp
     McpError {
         code: rmcp::model::ErrorCode::INVALID_REQUEST,
         message: std::borrow::Cow::from(format!(
-            "{BORROW_SERVER_CANNOT_WRITE_GROUP}: you do not write group {group}, which owns \
-             claim {claim}, so this claims:admin supersede ran as this server's own agent, \
-             and that agent does not write group {group} either; row security refused the \
-             write and nothing was written. Supersede it as an agent that writes group \
-             {group}, or through the audited custodial path (the operator's \
-             `custodial-supersede`, on the maintenance connection)."
+            "{BORROW_SERVER_CANNOT_WRITE_GROUP}: {SUPERSEDE_GROUP_WRITE_REFUSED}. You do not \
+             write group {group}, which owns claim {claim}, so this claims:admin supersede \
+             ran as this server's own agent, and the database refused that agent's write to \
+             group {group}. Supersede it as an agent that writes group {group}, or through \
+             the audited custodial path (the operator's `custodial-supersede`, on the \
+             maintenance connection)."
         )),
         data: Some(serde_json::json!({
             "error": BORROW_SERVER_CANNOT_WRITE_GROUP,
@@ -1385,9 +1392,12 @@ mod tests {
         }
 
         /// The `claims:admin` BORROW (backlog bafff75d): a group-write refusal
-        /// of the borrowed stamp (row security's uncoded 42501, or CX03) is the
-        /// coded borrow denial naming the claim and its owning group; every
-        /// other kind reads exactly as it does off the borrow.
+        /// of the borrowed stamp (row security's refusal, or CX03) is the coded
+        /// borrow denial naming the claim and its owning group, and it keeps
+        /// the off-borrow group-write words a client may already match; every
+        /// other kind reads exactly as it does off the borrow. (An engine
+        /// privilege 42501 is classified by `ClaimActRefusal::of_act`, shared
+        /// with HTTP and the off-borrow answer; it is not pinned here.)
         #[test]
         fn a_borrowed_act_refused_for_the_group_is_the_coded_borrow_denial() {
             let c = uuid::Uuid::new_v4();
@@ -1395,7 +1405,6 @@ mod tests {
             let borrow = BorrowedStamp { owner_group: g };
             for (row, message) in [
                 ("row security", RLS),
-                ("uncoded engine 42501", "permission denied for table claims"),
                 ("cx03", "CX03: not recorded as one this session made"),
             ] {
                 let got = borrowed_supersede_refusal(c, borrow, db("42501", message));
@@ -1409,7 +1418,7 @@ mod tests {
                     c.to_string(),
                     g.to_string(),
                     "custodial-supersede".to_string(),
-                    "nothing was written".to_string(),
+                    GROUP_WRITE.to_string(),
                 ] {
                     assert!(got.message.contains(&needle), "{row}: {needle}: {got:?}");
                 }

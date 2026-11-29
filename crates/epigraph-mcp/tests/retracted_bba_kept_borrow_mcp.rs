@@ -23,7 +23,9 @@
 //! caller denial `borrow_server_cannot_write_group`
 //! (`tools::supersede::BORROW_SERVER_CANNOT_WRITE_GROUP`, backlog bafff75d),
 //! naming the group and the audited alternatives, with nothing written; the
-//! last test below pins it on an `epigraph_app` pool. The CASCADE is H10's surface:
+//! last test below pins it on an `epigraph_app` pool for the server agent's own
+//! `claims:admin` token, and `supersede_coded_denials.rs` pins it for a
+//! distinct `claims:admin` caller, with its control. The CASCADE is H10's surface:
 //! the inline cascade and the deferred replay run on a NOSUPERUSER
 //! `epigraph_maintenance` login, the privileged deleter SPEC §10.1 orders the
 //! 194 deploy behind. The retracted row is made by migration 184's definer on
@@ -353,6 +355,13 @@ async fn act_footprint(pool: &PgPool) -> (i64, i64, i64) {
 /// agent's stamp, and row security refuses that stamp's write. The answer is
 /// the coded borrow denial (backlog bafff75d): a caller error naming the
 /// group and the audited alternatives, not a fault, and nothing is written.
+///
+/// The caller here is the server agent's own `claims:admin` token (the
+/// file's `granted_server_admin`), so the borrow is onto its own stamp; this
+/// test pins the full footprint (claims, `supersedes` edges, security events).
+/// A DISTINCT `claims:admin` caller, with the control that the same borrow
+/// lands on the server agent's own group, is
+/// `supersede_coded_denials.rs::a_borrow_onto_a_group_the_server_does_not_write_is_a_named_denial`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn supersede_claim_borrow_the_server_agent_cannot_write_is_a_coded_denial_on_the_app_role(
     pool: PgPool,
