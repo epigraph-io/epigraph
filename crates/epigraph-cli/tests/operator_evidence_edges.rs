@@ -11,7 +11,10 @@
 //!   re-written.
 //! * `on_sealed_claim`: no edge, but its claim is sealed (`claim_encryption`).
 //! * `sealed`: no edge, and the evidence row itself is sealed
-//!   (`evidence_encryption`). Both sealed rows are skipped and reported.
+//!   (`evidence_encryption`). Both sealed rows get their edge like any other
+//!   (backlog db5d8829): an edge has no content, and the edges trigger gives
+//!   it the meet of its endpoints' tenancy. The census counts them as an
+//!   informational column, not a skip.
 
 mod viewer_fixture;
 
@@ -231,18 +234,23 @@ async fn the_dry_run_counts_exactly_the_missing_edges_and_writes_nothing(pool: P
         "evidence rows: 6",
         "  SUPPORTS: 1",
         "rows whose only edges to their claim are retracted (left alone): 1",
-        "SKIPPED, sealed: 2 missing row(s) (1 on a sealed claim, 1 sealed evidence;",
-        "to_write: 2",
+        "to_write: 4",
+        "  of which sealed: 2 row(s) (1 on a sealed claim, 1 sealed evidence;",
         "ground the claim): 0",
-        "    supports: 2",
-        "    no_bba_default_supports: 2",
-        "    group/personal -> group/personal: 1",
-        "    public/world -> public/world: 1",
+        "    supports: 4",
+        "    no_bba_default_supports: 4",
+        "    group/personal -> group/personal: 2",
+        "    public/world -> public/world: 2",
         "DRY RUN",
     ] {
         assert!(out.contains(line), "missing {line:?}:\n{}", run.show());
     }
     assert!(!out.contains("refutes"), "{}", run.show());
+    assert!(
+        !out.contains("SKIPPED"),
+        "a sealed row is written, not skipped: {}",
+        run.show()
+    );
     assert_eq!(
         edges_snapshot(&pool).await,
         before,
@@ -275,7 +283,7 @@ async fn apply_leaves_none_missing_reverse_restores_exactly_and_a_second_apply_w
             "backfill-evidence-edges",
             "--apply",
             "--confirm-count",
-            "2",
+            "4",
             "--manifest-out",
             p(&m1),
             "--reason",
@@ -301,7 +309,7 @@ async fn apply_leaves_none_missing_reverse_restores_exactly_and_a_second_apply_w
             "backfill-evidence-edges",
             "--apply",
             "--confirm-count",
-            "1",
+            "3",
             "--manifest-out",
             p(&m2),
             "--reason",
@@ -310,16 +318,22 @@ async fn apply_leaves_none_missing_reverse_restores_exactly_and_a_second_apply_w
     )
     .await;
     assert_eq!(run.code, 0, "{}", run.show());
-    assert!(run.stdout.contains("APPLIED: 1 edge(s)"), "{}", run.show());
+    assert!(run.stdout.contains("APPLIED: 3 edge(s)"), "{}", run.show());
 
-    // Zero missing, the sealed rows excepted (and reported).
+    // The 2d60f619 invariant: zero evidence rows lack an edge, sealed ones
+    // included.
     assert_eq!(
         missing(&pool).await,
-        sorted(vec![fx.on_sealed_claim, fx.sealed]),
-        "after apply only the sealed rows lack an edge"
+        Vec::<Uuid>::new(),
+        "after apply no evidence row lacks an edge"
     );
     // Each written edge: `supports`, never wider than its evidence row.
-    for ev in [fx.missing_public, fx.missing_group] {
+    for ev in [
+        fx.missing_public,
+        fx.missing_group,
+        fx.on_sealed_claim,
+        fx.sealed,
+    ] {
         let edges = edges_of(&pool, ev).await;
         assert_eq!(edges.len(), 1, "{edges:?}");
         assert_eq!(edges[0].0, "supports");
@@ -363,12 +377,13 @@ async fn apply_leaves_none_missing_reverse_restores_exactly_and_a_second_apply_w
     assert_eq!(edges_snapshot(&pool).await, after_apply, "nothing written");
 
     // Reverse: a dry run changes nothing; apply restores the exact rows.
-    for m in [&m2, &m1] {
+    for (m, n) in [(&m2, 3), (&m1, 1)] {
         let dry = run_op(&pool, &["reverse-evidence-edges", "--manifest", p(m)]).await;
         assert_eq!(dry.code, 0, "{}", dry.show());
         assert!(
-            dry.stdout
-                .contains("DRY RUN (rolled back): 1 recorded edge(s); 1 deleted"),
+            dry.stdout.contains(&format!(
+                "DRY RUN (rolled back): {n} recorded edge(s); {n} deleted"
+            )),
             "{}",
             dry.show()
         );
@@ -424,16 +439,16 @@ async fn a_wrong_confirm_count_refuses_and_writes_nothing(pool: PgPool) {
             "backfill-evidence-edges",
             "--apply",
             "--confirm-count",
-            "3",
+            "2",
             "--manifest-out",
             p(&m),
             "--reason",
-            "wrong count",
+            "wrong count (the unsealed rows only)",
         ],
     )
     .await;
     assert_ne!(run.code, 0, "{}", run.show());
-    assert!(run.stderr.contains("--confirm-count 3"), "{}", run.show());
+    assert!(run.stderr.contains("--confirm-count 2"), "{}", run.show());
     assert_eq!(edges_snapshot(&pool).await, before);
     assert!(!m.exists(), "no manifest for a refused run");
 }
@@ -523,8 +538,8 @@ async fn evidence_filed_against_its_claim_is_backfilled_refutes(pool: PgPool) {
 }
 
 /// The census counts a row sealed BOTH ways (its claim and itself) once in
-/// its skipped total, and names the rows whose edge will not ground their
-/// claim (a derivation row here).
+/// its sealed total (informational: the row is written), and names the rows
+/// whose edge will not ground their claim (a derivation row here).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_census_counts_a_doubly_sealed_row_once_and_names_provenance_rows(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "ev-edge-census").await;
@@ -576,8 +591,8 @@ async fn the_census_counts_a_doubly_sealed_row_once_and_names_provenance_rows(po
     let run = run_op(&pool, &["backfill-evidence-edges"]).await;
     assert_eq!(run.code, 0, "{}", run.show());
     for line in [
-        "SKIPPED, sealed: 1 missing row(s) (1 on a sealed claim, 1 sealed evidence;",
-        "to_write: 1",
+        "  of which sealed: 1 row(s) (1 on a sealed claim, 1 sealed evidence;",
+        "to_write: 2",
         "ground the claim): 1",
     ] {
         assert!(
@@ -609,7 +624,7 @@ async fn an_applied_run_or_reversal_refuses_while_another_holds_the_lock(pool: P
         "backfill-evidence-edges",
         "--apply",
         "--confirm-count",
-        "2",
+        "4",
         "--manifest-out",
         p(&m),
         "--reason",
@@ -663,7 +678,7 @@ async fn reverse_keeps_an_edge_retracted_or_keyed_by_a_bba_since(pool: PgPool) {
             "backfill-evidence-edges",
             "--apply",
             "--confirm-count",
-            "2",
+            "4",
             "--manifest-out",
             p(&m),
             "--reason",
@@ -725,15 +740,163 @@ async fn reverse_keeps_an_edge_retracted_or_keyed_by_a_bba_since(pool: PgPool) {
     assert_eq!(r.code, 0, "{}", r.show());
     assert!(
         r.stdout.contains(
-            "REVERSED: 2 recorded edge(s); 0 deleted; 0 already gone or changed (left alone); \
+            "REVERSED: 4 recorded edge(s); 2 deleted; 0 already gone or changed (left alone); \
              2 retracted or carrying a BBA since (kept)"
         ),
         "{}",
         r.show()
     );
+    let kept: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM edges WHERE id = ANY($1) ORDER BY id")
+        .bind(vec![retracted, keyed])
+        .fetch_all(&pool)
+        .await
+        .expect("kept edges");
     assert_eq!(
-        edges_snapshot(&pool).await,
-        built_on,
+        kept,
+        sorted(vec![retracted, keyed]),
         "both built-on edges are kept"
     );
+    assert_eq!(
+        edges_snapshot(&pool).await.len(),
+        built_on.len() - 2,
+        "the two edges nobody built on are deleted"
+    );
+}
+
+/// The ids among `ids` of `table` an `epigraph_app` session whose read set is
+/// exactly `groups` can read (the tenancy policies read `epigraph.group_ids`).
+async fn reads_as(pool: &PgPool, groups: &[Uuid], table: &str, ids: &[Uuid]) -> Vec<Uuid> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL SESSION AUTHORIZATION epigraph_app")
+        .execute(&mut *tx)
+        .await
+        .expect("become epigraph_app");
+    let csv = groups
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    sqlx::query(
+        "SELECT set_config('epigraph.group_ids', $1, true), \
+                set_config('epigraph.writable_group_ids', '', true), \
+                set_config('epigraph.principal_id', '', true)",
+    )
+    .bind(csv)
+    .execute(&mut *tx)
+    .await
+    .expect("stamp");
+    let mut out: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT id FROM {table} WHERE id = ANY($1) ORDER BY id"
+    ))
+    .bind(ids)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("read as epigraph_app");
+    tx.rollback().await.expect("rollback");
+    out.sort();
+    out
+}
+
+/// Backlog db5d8829: the evidence row of a SEALED claim gets its
+/// `evidence -> claim` edge, and the edges trigger stamps it with the sealed
+/// claim's group tenancy (the meet of its endpoints): a member of the claim's
+/// group reads it, a non-member does not, and the edge carries no plaintext
+/// of the sealed claim. The census then reports nothing missing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claims_evidence_gets_an_edge_in_the_claims_group_tenancy(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (_, outsider) = fixture::seed_agent_with_group(&pool, "ev-edge-outsider").await;
+    let m = scratch("sealed.jsonl");
+    let run = run_op(
+        &pool,
+        &[
+            "backfill-evidence-edges",
+            "--apply",
+            "--confirm-count",
+            "4",
+            "--manifest-out",
+            p(&m),
+            "--reason",
+            "sealed rows too",
+        ],
+    )
+    .await;
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert!(run.stdout.contains("APPLIED: 4 edge(s)"), "{}", run.show());
+
+    let edge: (Uuid, String, Uuid, String, Option<Uuid>) = sqlx::query_as(
+        "SELECT id, relationship, owner_group_id, visibility::text, co_owner_group_id \
+           FROM edges WHERE source_type = 'evidence' AND source_id = $1 \
+            AND target_type = 'claim' AND target_id = $2",
+    )
+    .bind(fx.on_sealed_claim)
+    .bind(fx.sealed_claim)
+    .fetch_one(&pool)
+    .await
+    .expect("the sealed claim's evidence has its edge");
+    let (id, rel, owner, vis, co) = edge;
+    assert_eq!(rel, "supports");
+    let claim_tenancy: (Uuid, String) =
+        sqlx::query_as("SELECT owner_group_id, visibility::text FROM claims WHERE id = $1")
+            .bind(fx.sealed_claim)
+            .fetch_one(&pool)
+            .await
+            .expect("claim tenancy");
+    assert_eq!(
+        (owner, vis.clone(), co),
+        (claim_tenancy.0, claim_tenancy.1, None),
+        "the edge takes the sealed claim's group tenancy"
+    );
+    assert_eq!(
+        (owner, vis.as_str()),
+        (fx.group, "group"),
+        "control: the claim is the group's"
+    );
+    assert_eq!(
+        reads_as(&pool, &[fx.group], "edges", &[id]).await,
+        vec![id],
+        "a member of the claim's group reads the edge"
+    );
+    assert_eq!(
+        reads_as(&pool, &[outsider], "edges", &[id]).await,
+        Vec::<Uuid>::new(),
+        "a non-member does not"
+    );
+    assert_eq!(
+        reads_as(&pool, &[], "edges", &[id]).await,
+        Vec::<Uuid>::new(),
+        "nor does an unstamped session"
+    );
+    let row: String = sqlx::query_scalar("SELECT to_jsonb(e)::text FROM edges e WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("edge row");
+    let content: String = sqlx::query_scalar("SELECT content FROM claims WHERE id = $1")
+        .bind(fx.sealed_claim)
+        .fetch_one(&pool)
+        .await
+        .expect("claim content");
+    let raw: Option<String> = sqlx::query_scalar("SELECT raw_content FROM evidence WHERE id = $1")
+        .bind(fx.on_sealed_claim)
+        .fetch_one(&pool)
+        .await
+        .expect("evidence body");
+    assert!(
+        !row.contains(&content),
+        "the edge carries no claim plaintext: {row}"
+    );
+    if let Some(raw) = raw.filter(|r| !r.is_empty()) {
+        assert!(!row.contains(&raw), "nor evidence plaintext: {row}");
+    }
+
+    let dry = run_op(&pool, &["backfill-evidence-edges"]).await;
+    assert!(dry.stdout.contains("to_write: 0"), "{}", dry.show());
+    assert!(
+        dry.stdout
+            .contains("  of which sealed: 0 row(s) (0 on a sealed claim, 0 sealed evidence;"),
+        "{}",
+        dry.show()
+    );
+    assert_eq!(missing(&pool).await, Vec::<Uuid>::new());
 }

@@ -19,7 +19,15 @@
 //! re-written (the census counts those rows on their own).
 //!
 //! A row whose claim is SEALED (`claim_encryption`) or which is sealed itself
-//! (`evidence_encryption`) is never touched: it is counted and skipped.
+//! (`evidence_encryption`) is written like any other (backlog db5d8829). An
+//! edge has no content, so it carries no plaintext of either endpoint, and
+//! the edges trigger stamps it with the meet of its endpoints' tenancy: the
+//! sealed claim's (or sealed evidence row's) group, never wider. The census
+//! still counts the sealed rows, as an informational column, not a skip.
+//!
+//! So the invariant this verb establishes is: zero evidence rows lack an
+//! edge to their claim (backlog 2d60f619), sealed or not, except a row whose
+//! only edges are retracted (never re-written; counted on its own).
 //!
 //! # Direction
 //!
@@ -277,7 +285,7 @@ const UNSEALED_PREDICATE: &str = "\
     NOT EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = ev.claim_id) \
     AND NOT EXISTS (SELECT 1 FROM public.evidence_encryption ee WHERE ee.evidence_id = ev.id)";
 
-/// The next page of missing, unsealed rows after `after`, in id order.
+/// The next page of missing rows after `after`, in id order, sealed or not.
 async fn missing_page(
     conn: &mut PgConnection,
     after: Uuid,
@@ -293,7 +301,7 @@ async fn missing_page(
            JOIN public.claims c ON c.id = ev.claim_id \
            LEFT JOIN public.groups ge ON ge.id = ev.owner_group_id \
            LEFT JOIN public.groups gc ON gc.id = c.owner_group_id \
-          WHERE ev.id > $1 AND {MISSING_PREDICATE} AND {UNSEALED_PREDICATE} \
+          WHERE ev.id > $1 AND {MISSING_PREDICATE} \
           ORDER BY ev.id \
           LIMIT $2"
     );
@@ -372,15 +380,16 @@ pub struct Census {
     pub present_by_relationship: BTreeMap<String, i64>,
     /// Rows whose only edges to their claim are retracted (never re-written).
     pub retracted_only: i64,
-    /// Missing rows skipped because they are sealed either way: each row
-    /// once, whatever [`Self::sealed_claim`] and [`Self::sealed_evidence`]
-    /// say (a row sealed both ways is in both of those).
+    /// Of the missing rows, those sealed either way, each row once whatever
+    /// [`Self::sealed_claim`] and [`Self::sealed_evidence`] say (a row sealed
+    /// both ways is in both of those). Informational: they are in
+    /// [`Self::to_write`] and written like any other row.
     pub sealed_total: i64,
     /// Missing rows whose claim is sealed.
     pub sealed_claim: i64,
     /// Missing rows that are themselves sealed.
     pub sealed_evidence: i64,
-    /// Missing, unsealed rows: what `--apply` writes.
+    /// Missing rows, sealed or not: what `--apply` writes.
     pub to_write: u64,
     /// Of [`Self::to_write`], derivation rows and memorize stamps: their
     /// edges are written but do not ground the claim.
@@ -489,12 +498,13 @@ pub fn describe(c: &Census) -> Vec<String> {
         "rows whose only edges to their claim are retracted (left alone): {}",
         c.retracted_only
     ));
+    out.push(format!("to_write: {}", c.to_write));
     out.push(format!(
-        "SKIPPED, sealed: {} missing row(s) ({} on a sealed claim, {} sealed evidence; a row \
-         sealed both ways is in each)",
+        "  of which sealed: {} row(s) ({} on a sealed claim, {} sealed evidence; a row sealed \
+         both ways is in each). Written like any other: an edge has no content, and the edges \
+         trigger gives it the meet of its endpoints' tenancy",
         c.sealed_total, c.sealed_claim, c.sealed_evidence
     ));
-    out.push(format!("to_write: {}", c.to_write));
     out.push(format!(
         "  of which provenance only (derivation rows, memorize stamps; the edge does not \
          ground the claim): {}",

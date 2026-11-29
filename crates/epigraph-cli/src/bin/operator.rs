@@ -1324,7 +1324,9 @@ enum Command {
     /// (backlog 2d60f619), through the same writer every evidence insert
     /// calls: `supports`, or `refutes` where the row's BBAs argue against its
     /// claim. Rows with any edge to their claim (any relationship, any state)
-    /// and SEALED rows are left alone and counted. Dry run (default) is
+    /// are left alone and counted; a SEALED row is written like any other (the
+    /// edge has no content and takes its endpoints' meet) and counted on its
+    /// own line. Dry run (default) is
     /// read-only. Reversed by `reverse-evidence-edges --manifest`.
     BackfillEvidenceEdges {
         /// Perform the writes. Without it, the census only (read-only).
