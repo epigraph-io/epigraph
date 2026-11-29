@@ -316,6 +316,13 @@ jobs:
         # else runs its parsers, so a regression to a hard-coded loopback host
         # would go unseen. Synthetic DSNs only: no database, no network.
         run: scripts/e2e/test-dsn-guard.sh
+      - name: Self-test the memory-bench scratch database script
+        # experiments/memory-bench/scratch-db.sh starts a throwaway API for
+        # the memory benchmark. Its safety rules: a cluster DSN only on a
+        # loopback non-5432 port, children under a scrubbed environment,
+        # teardown only of what carries the run's marker. Stub binaries
+        # only: no database, no network, no docker.
+        run: experiments/memory-bench/test-scratch-db.sh
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
