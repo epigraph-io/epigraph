@@ -35,20 +35,35 @@
 --   * UPDATE that ADDS the key or CHANGES its value
 --     (`NEW.properties -> 'dedup' IS DISTINCT FROM OLD.properties -> 'dedup'`
 --     with the key present on NEW): refused the same way;
---   * every other UPDATE passes: one that keeps the key (a tenancy re-meet,
---     which the claims propagation and the re-point triggers run on
---     existing identity edges; the un-mark's retraction, `valid_to`; a merge
---     of other properties) or drops it (the edge then no longer reads as a
---     dedup record, as 198 lets an ingest marker be dropped).
+--   * UPDATE that keeps the key's value but MOVES or REVIVES a keyed
+--     `same_as` row (OLD or NEW `relationship = 'same_as'`): a change of any
+--     of `source_id`, `source_type`, `target_id`, `target_type` or
+--     `relationship`, or a revival of a retracted row (`valid_to` from a
+--     value to NULL, or from the past to the future): refused the same way.
+--     Without this arm an undeclared UPDATE re-pointing an existing identity
+--     edge (or un-retracting one) forges a dedup record as surely as an
+--     INSERT: the index view's walk trusts any in-force keyed `same_as`
+--     claim -> claim edge out of a retired claim;
+--   * every other UPDATE passes: one that keeps the key on a row it does not
+--     move or revive (a tenancy re-meet, which the claims propagation and the
+--     re-point triggers run on existing identity edges; the un-mark's
+--     retraction, `valid_to` to now(); a merge of other properties) or drops
+--     it (the edge then no longer reads as a dedup record, as 198 lets an
+--     ingest marker be dropped).
 --
--- Unlike 198 it does NOT drop the key on a re-point: the dedup repair and the
--- supersede re-points exclude identity edges (`NOT (relationship = 'same_as'
--- AND properties ? 'dedup')`), and moving one is not this guard's question.
--- Nor does it judge an UPDATE that leaves the key as it is but changes the
--- rest of the row: re-pointing an existing keyed edge, or un-retracting one
--- (`valid_to` back to NULL), passes. No application path does either today
--- (the edge patch can only set `valid_to`, never clear it); a guard on those
--- is the writer-owned-edges question, not this key's.
+-- The move/revive arm is scoped to `same_as` on purpose. Every reader of a
+-- dedup record (the index view, the un-mark, the revert-record lookup) asks
+-- for `relationship = 'same_as'`, and the dedup repair's, the supersede's and
+-- the consolidate's re-points exclude only keyed `same_as` rows
+-- (`NOT (relationship = 'same_as' AND properties ? 'dedup')`). A keyed row of
+-- another relationship (only a forgery from before this guard can be one) is
+-- no record, and refusing its re-point would make the repair of any claim it
+-- touches fail DIE01, so that claim could never be deduped. Turning such a
+-- row INTO `same_as` is a move of a `same_as` row (NEW) and is refused.
+--
+-- Unlike 198 it does NOT drop the key on a re-point: the re-points above
+-- never move an identity edge, and the un-mark's reverse only moves edges
+-- the repair recorded, which are never keyed `same_as` rows.
 --
 -- No privileged arm: the superuser and maintenance roles are refused like the
 -- application role. A database login can set the setting itself, as it can
@@ -83,17 +98,35 @@ RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    IF NEW.properties ? 'dedup'
-       AND (TG_OP = 'INSERT'
-            OR NOT (OLD.properties ? 'dedup')
-            OR (NEW.properties -> 'dedup') IS DISTINCT FROM (OLD.properties -> 'dedup'))
-       -- COALESCE: an unset setting reads NULL on a session that never set
-       -- it (and '' on one that did), and a NULL here would admit the write.
-       AND NOT COALESCE(
-               pg_catalog.current_setting('epigraph.dedup_identity_edge', true) = 'on',
-               false) THEN
+    -- COALESCE: a NULL `properties` has no key; an unset setting reads NULL
+    -- on a session that never set it (and '' on one that did).
+    IF NOT COALESCE(NEW.properties ? 'dedup', false)
+       OR COALESCE(pg_catalog.current_setting('epigraph.dedup_identity_edge', true) = 'on',
+                   false) THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'INSERT' THEN
         RAISE EXCEPTION 'DIE01: properties.dedup is reserved for the identity edge a '
                         'dedup act writes (mark_duplicate); nothing was written'
+            USING ERRCODE = '42501';
+    END IF;
+    -- UPDATE from here, the key on NEW.
+    IF NOT COALESCE(OLD.properties ? 'dedup', false)
+       OR (NEW.properties -> 'dedup') IS DISTINCT FROM (OLD.properties -> 'dedup') THEN
+        RAISE EXCEPTION 'DIE01: properties.dedup is reserved for the identity edge a '
+                        'dedup act writes (mark_duplicate); nothing was written'
+            USING ERRCODE = '42501';
+    END IF;
+    IF (OLD.relationship = 'same_as' OR NEW.relationship = 'same_as')
+       AND ((NEW.source_id, NEW.source_type, NEW.target_id, NEW.target_type, NEW.relationship)
+                IS DISTINCT FROM
+            (OLD.source_id, OLD.source_type, OLD.target_id, OLD.target_type, OLD.relationship)
+            OR (OLD.valid_to IS NOT NULL
+                AND (NEW.valid_to IS NULL
+                     OR (OLD.valid_to <= pg_catalog.now()
+                         AND NEW.valid_to > pg_catalog.now())))) THEN
+        RAISE EXCEPTION 'DIE01: a dedup identity edge (same_as carrying properties.dedup) '
+                        'is moved or revived only by a dedup act; nothing was written'
             USING ERRCODE = '42501';
     END IF;
     RETURN NEW;

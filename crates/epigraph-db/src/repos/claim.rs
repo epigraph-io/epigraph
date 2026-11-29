@@ -1156,9 +1156,11 @@ pub const DUPLICATE_IDENTITY_PROPERTY: &str = "dedup";
 
 /// The transaction-local setting a writer of a dedup identity edge declares
 /// (`on`) around its own INSERT. Migration 369's `edges_dedup_identity_guard`
-/// refuses (`DIE01`) any INSERT carrying [`DUPLICATE_IDENTITY_PROPERTY`], and
-/// any UPDATE that adds the key or changes its value, on a transaction that
-/// has not declared it; there is no privileged arm. Only the dedup act's
+/// refuses (`DIE01`) any INSERT carrying [`DUPLICATE_IDENTITY_PROPERTY`], any
+/// UPDATE that adds the key or changes its value, and any UPDATE that moves
+/// (endpoints or relationship) or revives (`valid_to` back to NULL or into the
+/// future) a keyed `same_as` row, on a transaction that has not declared it;
+/// there is no privileged arm. Only the dedup act's
 /// writer (`mark_duplicate_act`) and the legacy backfill
 /// ([`ClaimRepository::backfill_legacy_dedup_identity_edges_conn`]) declare
 /// it, each inside a savepoint of its own that clears it again, so no other

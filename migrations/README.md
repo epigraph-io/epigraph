@@ -5575,19 +5575,27 @@ the commit that closes it. No block is open.
   `edges_dedup_identity_guard` (`epigraph_edges_dedup_identity_guard()`, `pg_catalog, pg_temp`,
   EXECUTE revoked from PUBLIC), on 198's model and sharing no function with it: an INSERT carrying
   the key (any value, JSON null included, any relationship), or an UPDATE that adds the key or
-  changes its value, is refused `DIE01` (42501) unless the transaction-local setting
+  changes its value, or an UPDATE that keeps the key but moves a keyed `same_as` row (any of
+  `source_id`, `source_type`, `target_id`, `target_type`, `relationship` changed, on OLD or NEW
+  `same_as`) or revives a retracted one (`valid_to` to NULL, or from the past into the future), is
+  refused `DIE01` (42501) unless the transaction-local setting
   `epigraph.dedup_identity_edge` (`epigraph_db::DEDUP_IDENTITY_SETTING`) is `on`. Only the act's
   identity-edge writer (`mark_duplicate_act`, signed or not) and the legacy-mark backfill
   (`ClaimRepository::backfill_legacy_dedup_identity_edges_conn`) declare it, each around its own
-  INSERT inside a savepoint that clears it. An UPDATE that keeps the key (the claims tenancy
-  propagation and the re-point re-meets, the un-mark's retraction, a merge of other properties) or
-  drops it passes. No privileged arm; a database login can still set the setting itself, so the
+  INSERT inside a savepoint that clears it. An UPDATE that keeps the key on a row it neither moves
+  nor revives (the claims tenancy propagation and the re-point re-meets, the un-mark's retraction,
+  a merge of other properties) or drops it passes. The move/revive arm is scoped to `same_as`
+  because every dedup-record reader asks for `same_as` and the repair, supersede and consolidate
+  re-points exclude only keyed `same_as` rows: refusing the re-point of a pre-guard forged keyed
+  row of another relationship would make every repair touching it fail. No privileged arm; a database login can still set the setting itself, so the
   guarantee is against every writer that does not declare itself the act, not a deliberate forger
   holding a login. `DIE01` is listed REDACTED in `refusal_code_coverage.rs` (the application layer
   answers the key first). Existing rows are untouched. Pinned by
   `epigraph-db/tests/dedup_identity_edges_guard.rs` (undeclared INSERT refused on the app role and
   the harness, `EdgeRepository::create` too; an UPDATE adding or changing the key refused, keeping
-  or dropping it admitted; the act unsigned and signed, the un-mark and a re-mark, the legacy
+  or dropping it admitted; a re-point, relationship change or revival of a keyed `same_as` row
+  refused, declared admitted; a keyed non-`same_as` row the repair re-points does not block a
+  mark; the act unsigned and signed, the un-mark and a re-mark, the legacy
   backfill and a tenancy re-meet still write; the declaration ends with the act's INSERT; the
   undo). Undo: `docs/runbooks/369-undo.sql`. **Deploy window:** migrate, then roll the binaries of
   this change. Between the two, every identity-edge write of an OLDER binary is refused `DIE01`

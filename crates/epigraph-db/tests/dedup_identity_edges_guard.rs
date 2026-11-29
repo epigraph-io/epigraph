@@ -17,8 +17,14 @@
 //!   act's writer and the legacy backfill set around their own INSERT), on
 //!   the application role AND on a privileged session;
 //! * an UPDATE that adds the key or changes its value is refused the same
-//!   way; one that keeps it (a tenancy re-meet, a retraction, a merge of
-//!   other properties) or drops it is not;
+//!   way; so is one that keeps it but moves a keyed `same_as` row (an
+//!   endpoint or the relationship) or revives a retracted one (`valid_to`
+//!   back to NULL, or from the past into the future); one that keeps it on a
+//!   row it neither moves nor revives (a tenancy re-meet, a retraction, a
+//!   merge of other properties) or drops it is not;
+//! * the move/revive arm is `same_as`'s only: a keyed row of another
+//!   relationship (a pre-guard forgery) that the dedup repair re-points does
+//!   not make the act fail;
 //! * the act (unsigned and signed), its un-mark and a re-mark, and the legacy
 //!   backfill still write, and the declaration does not outlive the act's own
 //!   INSERT.
@@ -304,6 +310,222 @@ async fn an_undeclared_update_cannot_add_or_change_the_key_but_may_keep_or_drop_
         .execute(&pool)
         .await;
     assert!(refused(&r), "the key was put back undeclared: {r:?}");
+}
+
+/// A keyed edge written on a transaction that declares the act, as only the
+/// act's writers do: the fixture of a row an UPDATE then probes.
+async fn insert_declared(
+    pool: &PgPool,
+    src: Uuid,
+    tgt: Uuid,
+    rel: &str,
+    props: serde_json::Value,
+) -> Uuid {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+        .bind(SETTING)
+        .execute(&mut *tx)
+        .await
+        .expect("declare");
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES ($1, 'claim', $2, 'claim', $3, $4) RETURNING id",
+    )
+    .bind(src)
+    .bind(tgt)
+    .bind(rel)
+    .bind(props)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("fixture: a declared keyed edge");
+    tx.commit().await.expect("commit");
+    id
+}
+
+/// `(source_id, source_type, target_id, target_type, relationship, valid_to
+/// IS NULL)` of an edge.
+async fn shape_of(pool: &PgPool, edge: Uuid) -> (Uuid, String, Uuid, String, String, bool) {
+    sqlx::query_as(
+        "SELECT source_id, source_type, target_id, target_type, relationship, \
+                valid_to IS NULL FROM edges WHERE id = $1",
+    )
+    .bind(edge)
+    .fetch_one(pool)
+    .await
+    .expect("edge row")
+}
+
+/// Backlog 69c78f9a's UPDATE arm: with the key kept as it is, an undeclared
+/// UPDATE that re-points an identity edge, changes its relationship, or
+/// un-retracts it still forges a dedup record (the index view's walk trusts
+/// any in-force keyed `same_as` claim -> claim edge out of a retired claim).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_undeclared_update_cannot_move_or_revive_a_dedup_identity_edge(pool: PgPool) {
+    let (w, _) = fixture::seed_agent_with_group(&pool, "die-mover").await;
+    let dup = fixture::seed_public_claim(&pool, w, "move: the duplicate").await;
+    let canonical = fixture::seed_public_claim(&pool, w, "move: the canonical").await;
+    let x = fixture::seed_public_claim(&pool, w, "move: some retired claim").await;
+    let y = fixture::seed_public_claim(&pool, w, "move: some other canonical").await;
+    mark(&pool, dup, canonical).await;
+    let (edge, _, _) = identity_edges(&pool, dup).await.remove(0);
+    let before = shape_of(&pool, edge).await;
+    assert_eq!(
+        before,
+        (
+            dup,
+            "claim".into(),
+            canonical,
+            "claim".into(),
+            "same_as".into(),
+            true
+        ),
+        "CALIBRATION: the act's identity edge"
+    );
+
+    let w_s = w.to_string();
+    let x_s = x.to_string();
+    let y_s = y.to_string();
+    for (what, sql) in [
+        (
+            "re-point the source",
+            format!("UPDATE edges SET source_id = '{x_s}' WHERE id = $1"),
+        ),
+        (
+            "re-point the target",
+            format!("UPDATE edges SET target_id = '{y_s}' WHERE id = $1"),
+        ),
+        (
+            "re-point both ends",
+            format!("UPDATE edges SET source_id = '{x_s}', target_id = '{y_s}' WHERE id = $1"),
+        ),
+        (
+            "change an endpoint's type",
+            format!("UPDATE edges SET source_type = 'agent', source_id = '{w_s}' WHERE id = $1"),
+        ),
+        (
+            "change the relationship",
+            "UPDATE edges SET relationship = 'supports' WHERE id = $1".to_string(),
+        ),
+    ] {
+        let r = update_privileged(&pool, &sql, edge).await;
+        assert!(refused(&r), "an undeclared UPDATE could {what}: {r:?}");
+        assert_eq!(shape_of(&pool, edge).await, before, "{what}");
+    }
+
+    // The flag is the gate, not the shape: the same re-point on a transaction
+    // that declares the act is written (and put back the same way).
+    for target in [y, canonical] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+            .bind(SETTING)
+            .execute(&mut *tx)
+            .await
+            .expect("declare");
+        sqlx::query("UPDATE edges SET target_id = $2 WHERE id = $1")
+            .bind(edge)
+            .bind(target)
+            .execute(&mut *tx)
+            .await
+            .expect("a declared re-point is written");
+        tx.commit().await.expect("commit");
+        assert_eq!(shape_of(&pool, edge).await.2, target);
+    }
+
+    // Revival: the un-mark retracts the identity edge (admitted: an UPDATE
+    // that keeps the key and only retracts), and no undeclared UPDATE may
+    // bring it back into force.
+    let bypass = fixture::bypass(&pool).await.1;
+    let mut conn = pool.acquire().await.expect("conn");
+    ClaimRepository::unmark_duplicate_act_conn(&mut conn, &bypass, ClaimId::from_uuid(dup))
+        .await
+        .expect("the un-mark retracts the identity edge");
+    drop(conn);
+    let retracted = shape_of(&pool, edge).await;
+    assert!(!retracted.5, "CALIBRATION: the un-mark retracted it");
+    for (what, sql) in [
+        (
+            "un-retract it (valid_to = NULL)",
+            "UPDATE edges SET valid_to = NULL WHERE id = $1",
+        ),
+        (
+            "move its retraction into the future",
+            "UPDATE edges SET valid_to = now() + interval '1 day' WHERE id = $1",
+        ),
+    ] {
+        let r = update_privileged(&pool, sql, edge).await;
+        assert!(refused(&r), "an undeclared UPDATE could {what}: {r:?}");
+        assert_eq!(shape_of(&pool, edge).await, retracted, "{what}");
+    }
+    // A retracted record that is neither moved nor revived may still be
+    // written (a merge of other properties).
+    update_privileged(
+        &pool,
+        "UPDATE edges SET properties = properties || '{\"note\": 1}'::jsonb WHERE id = $1",
+        edge,
+    )
+    .await
+    .expect("a property merge on a retracted record is admitted");
+
+    // A keyed row of another relationship (a pre-guard forgery, seeded here
+    // declared): turning it INTO `same_as` makes a record, refused; moving it
+    // as it is reads as no record and is admitted (the repair's re-points
+    // move such rows; see the next test).
+    let forged = insert_declared(
+        &pool,
+        x,
+        y,
+        "supports",
+        serde_json::json!({ KEY: {"tool": "forged"} }),
+    )
+    .await;
+    let r = update_privileged(
+        &pool,
+        "UPDATE edges SET relationship = 'same_as' WHERE id = $1",
+        forged,
+    )
+    .await;
+    assert!(
+        refused(&r),
+        "a keyed supports row was turned into same_as: {r:?}"
+    );
+    assert_eq!(shape_of(&pool, forged).await.4, "supports");
+    update_privileged(
+        &pool,
+        &format!("UPDATE edges SET target_id = '{}' WHERE id = $1", canonical),
+        forged,
+    )
+    .await
+    .expect("a keyed non-same_as row may be re-pointed");
+}
+
+/// The move arm is `same_as`'s only. The dedup repair re-points every
+/// in-force edge onto the canonical except the keyed `same_as` ones, so a
+/// keyed row of another relationship touching the duplicate is moved by it:
+/// were that refused, no mark of a claim such a row touches could commit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_repair_re_points_a_keyed_edge_of_another_relationship(pool: PgPool) {
+    let (w, _) = fixture::seed_agent_with_group(&pool, "die-repair").await;
+    let dup = fixture::seed_public_claim(&pool, w, "repair: the duplicate").await;
+    let canonical = fixture::seed_public_claim(&pool, w, "repair: the canonical").await;
+    let x = fixture::seed_public_claim(&pool, w, "repair: a supporter").await;
+    let forged = insert_declared(
+        &pool,
+        x,
+        dup,
+        "supports",
+        serde_json::json!({ KEY: {"tool": "forged"} }),
+    )
+    .await;
+
+    mark(&pool, dup, canonical).await;
+    let (src, _, tgt, _, rel, live) = shape_of(&pool, forged).await;
+    assert_eq!(
+        (src, tgt, rel.as_str(), live),
+        (x, canonical, "supports", true),
+        "the repair re-pointed the keyed supports row onto the canonical"
+    );
+    assert_eq!(identity_edges(&pool, dup).await.len(), 1, "the act wrote");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
