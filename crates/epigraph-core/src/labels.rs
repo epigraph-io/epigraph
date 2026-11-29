@@ -96,6 +96,57 @@ impl From<Label> for String {
     }
 }
 
+/// Labels that mark a claim as a templated per-run status or telemetry report,
+/// exempt from novelty suppression (the MCP crate's novelty gate, escape
+/// hatch 2 of its module docs; the CLI's `cross_source_sweep --recent` drain
+/// skips them too). Shared from here so neither front end names the other
+/// (crate layering, backlog 93e01896).
+///
+/// These are the labels recurring reporters already attach to their own
+/// summaries, not a new taxonomy:
+///
+/// * `telemetry`: the marker this repo's embedding policy already keys on;
+///   scheduled agents also put it on per-run observations (url-discovery
+///   results, filter-drop lists, fetch outages).
+/// * The per-run summary labels the host's scheduled agent prompts write
+///   today: the norcal-rfp generators, reviewers,
+///   revisers and cross-generator dedup (`norcal-rfp-*-status`), and the
+///   grant-monitor generators, dedup and run summary (`grant-*-status`). Those
+///   writers rebuild their roster of completed cycles from these labels, so a
+///   collapsed run reads as a cycle that never ran.
+/// * The bare forms the same reporters used before their labels were prefixed
+///   (`gen-status`, `generator-summary`, `review-status`, `revise-status`,
+///   `research-scan`).
+/// * `journal-status`: the dated daily-journal summary (backlog `ea5fdd7f`).
+///   Day N+1's summary is templated on day N's, so without its own status label
+///   it was answered with the earlier day's claim id and never written. The
+///   journal's TOPIC label, `daily-journal`, is deliberately NOT exempt: the
+///   journal also stamps it on the backlog items it files, and those must stay
+///   deduplicated against each other.
+///
+/// Matching is EXACT (no prefix, suffix or case folding). Deliberately excluded
+/// although they co-occur with status claims: TOPIC labels such as
+/// `graph-integrity`, `maintenance` or `rfp`. They say what a claim is about,
+/// not that it is a periodic report, and exempting one would silently disable
+/// dedup for genuine content on that topic. A new recurring reporter adds its
+/// summary label here.
+pub const STATUS_CLAIM_LABELS: [&str; 14] = [
+    "telemetry",
+    "gen-status",
+    "generator-summary",
+    "review-status",
+    "revise-status",
+    "research-scan",
+    "norcal-rfp-gen-status",
+    "norcal-rfp-review-status",
+    "norcal-rfp-revise-status",
+    "norcal-rfp-dedup-status",
+    "grant-gen-status",
+    "grant-run-status",
+    "grant-dedup-status",
+    "journal-status",
+];
+
 /// Well-known labels for `EpiGraph` domain types
 ///
 /// These are lazily initialized on first access to avoid

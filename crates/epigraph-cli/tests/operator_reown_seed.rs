@@ -1,0 +1,975 @@
+//! `epigraph-operator reown-seed claims|workflows` and their reversal through
+//! `reown-reverse`, driven through the real binary against a `#[sqlx::test]`
+//! database migrated 001 -> head (backlog 4785ff1b).
+//!
+//! # The fixture
+//!
+//! What migration 074's seed arm left before 216: public rows owned by the
+//! memberless seed group.
+//!
+//! * Claims: A1, A2 and the plan step P1 by author ALICE; B1 by author BOB;
+//!   N1 by NOBODY, an agent with no personal group of its own; and the
+//!   control W1, alice's world-owned claim, which is not the seed group's.
+//! * Derived rows that inherit their claim's seed tenancy: evidence on A1, a
+//!   reasoning trace on A2, a BBA on B1. An edge A1 -> B1.
+//! * Workflows: lineage `seed-plan` (generations 0 and 1, both seed-owned;
+//!   generation 0 executes P1) with a recorded run of generation 1; lineage
+//!   `seed-mixed` whose generation 0 is seed-owned and generation 1 a team's,
+//!   with a recorded run of generation 0 (the lineage is HELD whole, so its
+//!   run stays seed-owned: the "left behind" the operator asked to see).
+//! * Reunions, the shape the operator's ruling describes (the target already
+//!   owns every other generation of the lineage): `seed-reunion`, whose
+//!   generation 0 is seed-owned and generation 1 is `('public', OP_GROUP)`,
+//!   both executing Q1, a plan step already `('public', OP_GROUP)`; and
+//!   `seed-reunion-private`, whose generation 0 is `('group', OP_GROUP)` and
+//!   generation 1 seed-owned. Every generation has a recorded run.
+//! * E_SEED: an edge A2 -> B1 the seed arm stamped seed-owned. Neither act
+//!   moves it (no act here rewrites an edge outside a moving plan).
+//!
+//! # What a snapshot is
+//!
+//! Every row of every table the acts could reach, as `to_jsonb(row)::text`,
+//! sorted, with `claims.updated_at` stripped (migration 001's trigger stamps
+//! it and no tool can put it back). `security_events` is compared on its own.
+
+mod viewer_fixture;
+
+use sqlx::PgPool;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use uuid::Uuid;
+use viewer_fixture as fixture;
+
+const BIN: &str = env!("CARGO_BIN_EXE_epigraph-operator");
+const DSN_ENV: &str = "EPIGRAPH_OPERATOR_MAINTENANCE_DSN";
+const WORLD: Uuid = Uuid::nil();
+const SEED: Uuid = Uuid::from_u128(0xdead);
+const EVENT_CLAIMS: &str = "operator.seed_claims_reowned";
+const EVENT_WORKFLOWS: &str = "operator.workflows_reowned";
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn show(&self) -> String {
+        format!(
+            "exit={}\n--- stdout\n{}\n--- stderr\n{}",
+            self.code, self.stdout, self.stderr
+        )
+    }
+}
+
+async fn run_op(pool: &PgPool, args: &[&str]) -> Run {
+    let url = fixture::database_url_for(pool).await;
+    let out = Command::new(BIN)
+        .args(args)
+        .env("RUST_LOG", "warn")
+        .env_remove("DATABASE_URL")
+        .env_remove("MAINTENANCE_DATABASE_URL")
+        .env(DSN_ENV, &url)
+        .output()
+        .expect("spawn epigraph-operator");
+    Run {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn scratch_dir() -> PathBuf {
+    let d = std::env::temp_dir().join(format!("operator-reown-seed-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&d).expect("scratch dir");
+    d
+}
+
+fn h32(seed: Uuid) -> Vec<u8> {
+    seed.as_bytes().iter().copied().cycle().take(32).collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fixture
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[allow(dead_code)]
+struct Fx {
+    operator: Uuid,
+    op_group: Uuid,
+    alice: Uuid,
+    ga: Uuid,
+    bob: Uuid,
+    gb: Uuid,
+    nobody: Uuid,
+    team: Uuid,
+    a1: Uuid,
+    a2: Uuid,
+    p1: Uuid,
+    b1: Uuid,
+    n1: Uuid,
+    w1: Uuid,
+    ev_a1: Uuid,
+    trace_a2: Uuid,
+    mf_b1: Uuid,
+    e_ab: Uuid,
+    wf0: Uuid,
+    wf1: Uuid,
+    m0: Uuid,
+    m1: Uuid,
+    run_wf1: Uuid,
+    run_m0: Uuid,
+    q1: Uuid,
+    r1_0: Uuid,
+    r1_1: Uuid,
+    r2_0: Uuid,
+    r2_1: Uuid,
+    run_r1_0: Uuid,
+    run_r1_1: Uuid,
+    run_r2_0: Uuid,
+    run_r2_1: Uuid,
+    e_seed: Uuid,
+}
+
+async fn claim(pool: &PgPool, author: Uuid, owner: Uuid, text: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             owner_group_id, visibility) \
+         VALUES ($1, $2, $3, 0.7, $4, true, $5, 'public')",
+    )
+    .bind(id)
+    .bind(text)
+    .bind(h32(id))
+    .bind(author)
+    .bind(owner)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
+async fn workflow(
+    pool: &PgPool,
+    name: &str,
+    generation: i32,
+    parent: Option<Uuid>,
+    owner: Uuid,
+    visibility: &str,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, parent_id, \
+                                owner_group_id, visibility) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(generation)
+    .bind(format!("goal of {name}"))
+    .bind(parent)
+    .bind(owner)
+    .bind(visibility)
+    .execute(pool)
+    .await
+    .expect("seed workflow");
+    id
+}
+
+async fn recorded_run(pool: &PgPool, workflow: Uuid, goal: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO behavioral_executions (workflow_id, goal_text, success) \
+         VALUES ($1, $2, true) RETURNING id",
+    )
+    .bind(workflow)
+    .bind(goal)
+    .fetch_one(pool)
+    .await
+    .expect("a recorded run")
+}
+
+async fn seed(pool: &PgPool) -> Fx {
+    let (operator, op_group) = fixture::seed_human_operator(pool, "operator").await;
+    let (alice, ga) = fixture::seed_agent_with_group(pool, "alice").await;
+    let (bob, gb) = fixture::seed_agent_with_group(pool, "bob").await;
+    let nobody = Uuid::new_v4();
+    sqlx::query("INSERT INTO agents (id, public_key, agent_type) VALUES ($1, $2, 'system')")
+        .bind(nobody)
+        .bind(h32(nobody))
+        .execute(pool)
+        .await
+        .expect("an agent with no personal group");
+    let team = fixture::verb_team_group(pool, "seed-fixture-team", operator).await;
+
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses, owner_group_id, visibility) \
+         VALUES ('reown-seed-frame', ARRAY['a','b'], $1, 'public') RETURNING id",
+    )
+    .bind(WORLD)
+    .fetch_one(pool)
+    .await
+    .expect("seed frame");
+
+    let a1 = claim(pool, alice, SEED, "alice, seed-owned 1").await;
+    let a2 = claim(pool, alice, SEED, "alice, seed-owned 2").await;
+    let p1 = claim(pool, alice, SEED, "alice, a seed-owned plan step").await;
+    let b1 = claim(pool, bob, SEED, "bob, seed-owned").await;
+    let n1 = claim(pool, nobody, SEED, "an author with no personal group").await;
+    let w1 = claim(pool, alice, WORLD, "alice, world-owned (control)").await;
+
+    let ev_a1 = fixture::seed_evidence(pool, a1, "document").await;
+    let trace_a2 = fixture::seed_reasoning_trace(pool, a2, "deductive").await;
+    let mf_b1: Uuid = sqlx::query_scalar(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses) \
+         VALUES ($1, $2, $3, '{\"a\": 1.0}') RETURNING id",
+    )
+    .bind(b1)
+    .bind(frame)
+    .bind(bob)
+    .fetch_one(pool)
+    .await
+    .expect("seed mass function");
+    let e_ab: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(a1)
+    .bind(b1)
+    .fetch_one(pool)
+    .await
+    .expect("seed edge");
+
+    // What the seed arm stamped on an edge: owner and writer the seed group.
+    // Written with the tenancy triggers off, as no session can write that
+    // tuple since 216.
+    let e_seed = Uuid::new_v4();
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, \
+                            owner_group_id, visibility, writer_group_id) \
+         VALUES ($1, $2, 'claim', $3, 'claim', 'refutes', $4, 'public', $4)",
+    )
+    .bind(e_seed)
+    .bind(a2)
+    .bind(b1)
+    .bind(SEED)
+    .execute(&mut *tx)
+    .await
+    .expect("a seed-owned edge");
+    tx.commit().await.expect("commit");
+
+    let executes = |w: Uuid, c: Uuid| async move {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'workflow', $2, 'claim', 'executes')",
+        )
+        .bind(w)
+        .bind(c)
+        .execute(pool)
+        .await
+        .expect("seed executes edge");
+    };
+    let wf0 = workflow(pool, "seed-plan", 0, None, SEED, "public").await;
+    let wf1 = workflow(pool, "seed-plan", 1, Some(wf0), SEED, "public").await;
+    executes(wf0, p1).await;
+    let m0 = workflow(pool, "seed-mixed", 0, None, SEED, "public").await;
+    let m1 = workflow(pool, "seed-mixed", 1, Some(m0), team, "public").await;
+    let run_wf1 = recorded_run(pool, wf1, "a run of the seed plan").await;
+    let run_m0 = recorded_run(pool, m0, "a run of the mixed lineage").await;
+
+    // Reunions: the target (the operator's own group) owns the lineage's
+    // other generations already.
+    let q1 = claim(pool, operator, op_group, "the operator's plan step").await;
+    let r1_0 = workflow(pool, "seed-reunion", 0, None, SEED, "public").await;
+    let r1_1 = workflow(pool, "seed-reunion", 1, Some(r1_0), op_group, "public").await;
+    executes(r1_0, q1).await;
+    executes(r1_1, q1).await;
+    let r2_0 = workflow(pool, "seed-reunion-private", 0, None, op_group, "group").await;
+    let r2_1 = workflow(pool, "seed-reunion-private", 1, Some(r2_0), SEED, "public").await;
+    let run_r1_0 = recorded_run(pool, r1_0, "a run of a seed generation").await;
+    let run_r1_1 = recorded_run(pool, r1_1, "a run of the target's generation").await;
+    let run_r2_0 = recorded_run(pool, r2_0, "a run of the target's private generation").await;
+    let run_r2_1 = recorded_run(pool, r2_1, "a run of a seed generation").await;
+
+    Fx {
+        operator,
+        op_group,
+        alice,
+        ga,
+        bob,
+        gb,
+        nobody,
+        team,
+        a1,
+        a2,
+        p1,
+        b1,
+        n1,
+        w1,
+        ev_a1,
+        trace_a2,
+        mf_b1,
+        e_ab,
+        wf0,
+        wf1,
+        m0,
+        m1,
+        run_wf1,
+        run_m0,
+        q1,
+        r1_0,
+        r1_1,
+        r2_0,
+        r2_1,
+        run_r1_0,
+        run_r1_1,
+        run_r2_0,
+        run_r2_1,
+        e_seed,
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Reads
+// ─────────────────────────────────────────────────────────────────────────────
+
+const SNAPSHOT_TABLES: &[&str] = &[
+    "workflows",
+    "behavioral_executions",
+    "claims",
+    "edges",
+    "evidence",
+    "reasoning_traces",
+    "mass_functions",
+    "groups",
+    "group_memberships",
+    "atlas_layout_epoch",
+];
+
+async fn snapshot(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for t in SNAPSHOT_TABLES {
+        let strip = if *t == "claims" {
+            " - 'updated_at'"
+        } else {
+            ""
+        };
+        let rows: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT (to_jsonb(x){strip})::text FROM {t} x ORDER BY 1"
+        ))
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|e| panic!("snapshot {t}: {e}"));
+        out.insert((*t).to_string(), rows);
+    }
+    out
+}
+
+async fn tenancy(pool: &PgPool, table: &str, id: Uuid) -> (Uuid, String) {
+    sqlx::query_as(&format!(
+        "SELECT owner_group_id, visibility::text FROM {table} WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("tenancy of {table} {id}: {e}"))
+}
+
+async fn security_events(pool: &PgPool, event_type: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM security_events WHERE event_type = $1")
+        .bind(event_type)
+        .fetch_one(pool)
+        .await
+        .expect("count security events")
+}
+
+fn public(g: Uuid) -> (Uuid, String) {
+    (g, "public".to_string())
+}
+
+fn line_with(stdout: &str, prefix: &str, needles: &[&str]) -> bool {
+    stdout
+        .lines()
+        .any(|l| l.starts_with(prefix) && needles.iter().all(|n| l.contains(n)))
+}
+
+const RULING: &str = "test ruling: the author's own group, workflows to a named group";
+
+async fn claims_run(pool: &PgPool, fx: &Fx, manifest: &Path, confirm: Option<&str>) -> Run {
+    let operator = fx.operator.to_string();
+    let mut args = vec![
+        "reown-seed",
+        "claims",
+        "--operator",
+        &operator,
+        "--manifest-out",
+        manifest.to_str().unwrap(),
+    ];
+    if let Some(n) = confirm {
+        args.extend([
+            "--apply",
+            "--confirm-count",
+            n,
+            "--ruling",
+            RULING,
+            "--reason",
+            "re-home the seed group's claims",
+        ]);
+    }
+    run_op(pool, &args).await
+}
+
+async fn workflows_run(
+    pool: &PgPool,
+    operator: Uuid,
+    target: Uuid,
+    manifest: &Path,
+    confirm: Option<&str>,
+) -> Run {
+    let operator = operator.to_string();
+    let target = target.to_string();
+    let mut args = vec![
+        "reown-seed",
+        "workflows",
+        "--target-group",
+        &target,
+        "--operator",
+        &operator,
+        "--manifest-out",
+        manifest.to_str().unwrap(),
+    ];
+    if let Some(n) = confirm {
+        args.extend([
+            "--apply",
+            "--confirm-count",
+            n,
+            "--ruling",
+            RULING,
+            "--reason",
+            "re-home the seed group's workflows",
+        ]);
+    }
+    run_op(pool, &args).await
+}
+
+async fn reverse(pool: &PgPool, manifest: &Path) -> Run {
+    run_op(
+        pool,
+        &[
+            "reown-reverse",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--apply",
+        ],
+    )
+    .await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// claims
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_dry_run_writes_nothing_and_plans_one_target_per_author(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let manifest = dir.join("seed-claims.jsonl");
+    let before = snapshot(&pool).await;
+    let r = claims_run(&pool, &fx, &manifest, None).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(snapshot(&pool).await, before, "a dry run writes nothing");
+    assert!(!manifest.exists(), "a dry run writes no manifest");
+    assert!(r.stdout.contains("ELIGIBLE-CLAIMS\t4\n"), "{}", r.show());
+    assert!(
+        line_with(
+            &r.stdout,
+            "TARGET",
+            &[
+                &format!("author={}", fx.alice),
+                &format!("group={}", fx.ga),
+                "3 claim"
+            ]
+        ),
+        "alice's three seed claims go to alice's own group: {}",
+        r.show()
+    );
+    assert!(
+        line_with(
+            &r.stdout,
+            "TARGET",
+            &[
+                &format!("author={}", fx.bob),
+                &format!("group={}", fx.gb),
+                "1 claim"
+            ]
+        ),
+        "{}",
+        r.show()
+    );
+    assert!(
+        line_with(
+            &r.stdout,
+            "HELD",
+            &[&fx.n1.to_string(), "no personal group"]
+        ),
+        "a claim whose author has no personal group is held: {}",
+        r.show()
+    );
+    assert!(
+        !r.stdout.contains(&fx.w1.to_string()),
+        "a claim the seed group does not own is not selected: {}",
+        r.show()
+    );
+    assert!(r.stdout.contains("RESIDUE\tclaims\t5\t"), "{}", r.show());
+    assert_eq!(security_events(&pool, EVENT_CLAIMS).await, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_apply_needs_the_dry_runs_count_a_ruling_and_a_reason(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let before = snapshot(&pool).await;
+    let operator = fx.operator.to_string();
+    let manifest = dir.join("m.jsonl");
+    let m = manifest.to_str().unwrap();
+    for args in [
+        vec![
+            "reown-seed",
+            "claims",
+            "--operator",
+            &operator,
+            "--manifest-out",
+            m,
+            "--apply",
+        ],
+        vec![
+            "reown-seed",
+            "claims",
+            "--operator",
+            &operator,
+            "--manifest-out",
+            m,
+            "--apply",
+            "--confirm-count",
+            "4",
+            "--reason",
+            "why",
+        ],
+        vec![
+            "reown-seed",
+            "claims",
+            "--operator",
+            &operator,
+            "--manifest-out",
+            m,
+            "--apply",
+            "--confirm-count",
+            "4",
+            "--ruling",
+            "r",
+        ],
+    ] {
+        let r = run_op(&pool, &args).await;
+        assert_ne!(r.code, 0, "{args:?}: {}", r.show());
+    }
+    // A population that differs from what the operator confirmed refuses
+    // before the manifest and before any write.
+    let r = claims_run(&pool, &fx, &manifest, Some("3")).await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(r.stderr.contains("does not match"), "{}", r.show());
+    assert!(!manifest.exists(), "refused before the manifest");
+    assert_eq!(snapshot(&pool).await, before, "nothing was written");
+    assert_eq!(security_events(&pool, EVENT_CLAIMS).await, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_apply_moves_each_claim_to_its_authors_own_group(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let manifest = dir.join("seed-claims.jsonl");
+    let edge_before = tenancy(&pool, "edges", fx.e_ab).await;
+    let on_operator = |pool: PgPool, op_group: Uuid| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM claims WHERE owner_group_id = $1")
+            .bind(op_group)
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+    };
+    let on_operator_before = on_operator(pool.clone(), fx.op_group).await;
+    let r = claims_run(&pool, &fx, &manifest, Some("4")).await;
+    // N1 is held (its author has no personal group): the seed group still
+    // owns a claim, so the act did not finish its job and says so.
+    assert_eq!(r.code, 3, "{}", r.show());
+    for c in [fx.a1, fx.a2, fx.p1] {
+        assert_eq!(
+            tenancy(&pool, "claims", c).await,
+            public(fx.ga),
+            "{}",
+            r.show()
+        );
+    }
+    assert_eq!(tenancy(&pool, "claims", fx.b1).await, public(fx.gb));
+    assert_eq!(
+        tenancy(&pool, "claims", fx.n1).await,
+        public(SEED),
+        "held: never handed to anyone in its author's place"
+    );
+    assert_eq!(tenancy(&pool, "claims", fx.w1).await, public(WORLD));
+    // Derived rows follow their claim; the edge is not rewritten (120).
+    assert_eq!(tenancy(&pool, "evidence", fx.ev_a1).await, public(fx.ga));
+    assert_eq!(
+        tenancy(&pool, "reasoning_traces", fx.trace_a2).await,
+        public(fx.ga)
+    );
+    assert_eq!(
+        tenancy(&pool, "mass_functions", fx.mf_b1).await,
+        public(fx.gb)
+    );
+    assert_eq!(tenancy(&pool, "edges", fx.e_ab).await, edge_before);
+    // An edge the seed arm stamped stays the seed group's: the claims act
+    // moves claims and the rows that follow them, never an edge (120).
+    assert_eq!(
+        tenancy(&pool, "edges", fx.e_seed).await,
+        public(SEED),
+        "{}",
+        r.show()
+    );
+    // Nothing went to the operator's group.
+    assert_eq!(
+        on_operator(pool.clone(), fx.op_group).await,
+        on_operator_before
+    );
+    assert_eq!(
+        security_events(&pool, EVENT_CLAIMS).await,
+        1,
+        "{}",
+        r.show()
+    );
+    assert!(r.stdout.contains("RESIDUE\tclaims\t1\t"), "{}", r.show());
+    assert!(manifest.exists());
+
+    // A second run selects only what is left (the held claim) and moves
+    // nothing.
+    let again = claims_run(&pool, &fx, &dir.join("again.jsonl"), None).await;
+    assert!(
+        again.stdout.contains("ELIGIBLE-CLAIMS\t0\n"),
+        "{}",
+        again.show()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_reverse_restores_every_row_exactly(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let manifest = dir.join("seed-claims.jsonl");
+    let before = snapshot(&pool).await;
+    let r = claims_run(&pool, &fx, &manifest, Some("4")).await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert_ne!(snapshot(&pool).await, before, "the apply moved rows");
+    let rev = reverse(&pool, &manifest).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(
+        snapshot(&pool).await,
+        before,
+        "every claim and row is back on the seed group: {}",
+        rev.show()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_operator_must_be_a_registered_human(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let before = snapshot(&pool).await;
+    let alice = fx.alice.to_string();
+    let m = dir.join("m.jsonl");
+    let r = run_op(
+        &pool,
+        &[
+            "reown-seed",
+            "claims",
+            "--operator",
+            &alice,
+            "--manifest-out",
+            m.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(
+        r.stderr.contains("registered human operator"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(snapshot(&pool).await, before);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// workflows
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn workflows_refuse_while_a_plan_claim_is_still_seed_owned(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let before = snapshot(&pool).await;
+    let manifest = dir.join("seed-wf.jsonl");
+    let r = workflows_run(&pool, fx.operator, fx.op_group, &manifest, None).await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(
+        line_with(&r.stdout, "SEED-PLAN-CLAIM", &[&fx.p1.to_string()]),
+        "{}",
+        r.show()
+    );
+    assert!(r.stderr.contains("reown-seed claims"), "{}", r.show());
+    // Not even under --apply: the plan step would otherwise go to the
+    // workflows' target instead of its author's group.
+    let r = workflows_run(&pool, fx.operator, fx.op_group, &manifest, Some("2")).await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(!manifest.exists());
+    assert_eq!(snapshot(&pool).await, before, "nothing was written");
+    assert_eq!(tenancy(&pool, "claims", fx.p1).await, public(SEED));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn workflows_refuse_a_target_the_operator_may_not_name(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let claims = claims_run(&pool, &fx, &dir.join("c.jsonl"), Some("4")).await;
+    assert_eq!(claims.code, 3, "{}", claims.show());
+    let before = snapshot(&pool).await;
+    for (target, why) in [
+        (SEED, "the seed group"),
+        (WORLD, "the world group"),
+        (fx.ga, "another person's personal group"),
+        (Uuid::new_v4(), "no such group"),
+    ] {
+        let r = workflows_run(&pool, fx.operator, target, &dir.join("w.jsonl"), None).await;
+        assert_ne!(r.code, 0, "{why}: {}", r.show());
+    }
+    // And the operator must be a registered human.
+    let r = workflows_run(&pool, fx.alice, fx.ga, &dir.join("w.jsonl"), None).await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(
+        r.stderr.contains("registered human operator"),
+        "{}",
+        r.show()
+    );
+    // The target is a required argument: no default group is guessed.
+    let operator = fx.operator.to_string();
+    let r = run_op(
+        &pool,
+        &[
+            "reown-seed",
+            "workflows",
+            "--operator",
+            &operator,
+            "--manifest-out",
+            dir.join("w.jsonl").to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(r.stderr.contains("--target-group"), "{}", r.show());
+    assert_eq!(snapshot(&pool).await, before, "nothing was written");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn workflows_apply_moves_seed_lineages_and_reports_the_runs_left_behind(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let claims = claims_run(&pool, &fx, &dir.join("c.jsonl"), Some("4")).await;
+    assert_eq!(claims.code, 3, "{}", claims.show());
+
+    let manifest = dir.join("seed-wf.jsonl");
+    let dry = workflows_run(&pool, fx.operator, fx.op_group, &manifest, None).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        dry.stdout.contains("ELIGIBLE-WORKFLOW-ROWS\t4\n"),
+        "the seed generations only (2 of seed-plan, 1 of each reunion): {}",
+        dry.show()
+    );
+    assert!(
+        line_with(&dry.stdout, "HELD-LINEAGE", &["seed-mixed"]),
+        "a lineage with a generation another group owns is held whole: {}",
+        dry.show()
+    );
+
+    let r = workflows_run(&pool, fx.operator, fx.op_group, &manifest, Some("4")).await;
+    // The held lineage leaves a seed-owned workflows row: a shortfall.
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert_eq!(
+        tenancy(&pool, "workflows", fx.wf0).await,
+        public(fx.op_group)
+    );
+    assert_eq!(
+        tenancy(&pool, "workflows", fx.wf1).await,
+        public(fx.op_group)
+    );
+    assert_eq!(
+        tenancy(&pool, "behavioral_executions", fx.run_wf1).await,
+        public(fx.op_group),
+        "a run follows its generation (migration 240)"
+    );
+    assert_eq!(tenancy(&pool, "workflows", fx.m0).await, public(SEED));
+    assert_eq!(tenancy(&pool, "workflows", fx.m1).await, public(fx.team));
+    assert_eq!(
+        tenancy(&pool, "behavioral_executions", fx.run_m0).await,
+        public(SEED)
+    );
+    // The plan step stays on its author's group: the workflows act takes no
+    // claim the claims act placed.
+    assert_eq!(tenancy(&pool, "claims", fx.p1).await, public(fx.ga));
+    assert!(r.stdout.contains("RESIDUE\tworkflows\t1\t"), "{}", r.show());
+    assert!(
+        r.stdout.contains("RESIDUE\tbehavioral_executions\t1\t"),
+        "the run left behind is reported: {}",
+        r.show()
+    );
+    assert_eq!(security_events(&pool, EVENT_WORKFLOWS).await, 1);
+    let command: String =
+        sqlx::query_scalar("SELECT details->>'command' FROM security_events WHERE event_type = $1")
+            .bind(EVENT_WORKFLOWS)
+            .fetch_one(&pool)
+            .await
+            .expect("the audit row's command");
+    assert_eq!(command, "reown-seed workflows");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn workflows_reverse_restores_every_row_exactly(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let claims = claims_run(&pool, &fx, &dir.join("c.jsonl"), Some("4")).await;
+    assert_eq!(claims.code, 3, "{}", claims.show());
+    let before = snapshot(&pool).await;
+    let manifest = dir.join("seed-wf.jsonl");
+    let r = workflows_run(&pool, fx.operator, fx.op_group, &manifest, Some("4")).await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert_ne!(snapshot(&pool).await, before);
+    assert_eq!(
+        tenancy(&pool, "workflows", fx.r2_1).await,
+        public(fx.op_group),
+        "the reunion moved: {}",
+        r.show()
+    );
+    let rev = reverse(&pool, &manifest).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(snapshot(&pool).await, before, "{}", rev.show());
+}
+
+/// The ruling's shape: the target already owns every other generation of a
+/// lineage with a seed generation (public, or private to it). The seed
+/// generations join it and their runs follow; the target's own generations,
+/// their runs and their plan steps are seen, never written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn workflows_reunite_a_seed_generation_with_the_targets_own_lineage(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let claims = claims_run(&pool, &fx, &dir.join("c.jsonl"), Some("4")).await;
+    assert_eq!(claims.code, 3, "{}", claims.show());
+    let group = |g: Uuid| (g, "group".to_string());
+
+    let manifest = dir.join("seed-wf.jsonl");
+    let dry = workflows_run(&pool, fx.operator, fx.op_group, &manifest, None).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    for name in ["seed-reunion", "seed-reunion-private"] {
+        assert!(
+            !line_with(&dry.stdout, "HELD-LINEAGE", &[name]),
+            "{name} is the target's lineage, not another group's: {}",
+            dry.show()
+        );
+    }
+    assert!(
+        line_with(
+            &dry.stdout,
+            "REUNITE-LINEAGE",
+            &["seed-reunion", "1:public"]
+        ),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        line_with(
+            &dry.stdout,
+            "REUNITE-LINEAGE",
+            &["seed-reunion-private", "0:group"]
+        ),
+        "a reunion beside a private generation is said, not silent: {}",
+        dry.show()
+    );
+    assert!(
+        line_with(&dry.stdout, "HELD-LINEAGE", &["seed-mixed"]),
+        "a third group's generation still holds its lineage: {}",
+        dry.show()
+    );
+
+    let r = workflows_run(&pool, fx.operator, fx.op_group, &manifest, Some("4")).await;
+    assert_eq!(r.code, 3, "seed-mixed is still held: {}", r.show());
+    for (w, run) in [(fx.r1_0, fx.run_r1_0), (fx.r2_1, fx.run_r2_1)] {
+        assert_eq!(
+            tenancy(&pool, "workflows", w).await,
+            public(fx.op_group),
+            "{}",
+            r.show()
+        );
+        assert_eq!(
+            tenancy(&pool, "behavioral_executions", run).await,
+            public(fx.op_group),
+            "a run follows its generation (migration 240)"
+        );
+    }
+    // The target's own rows are untouched, visibility included.
+    assert_eq!(
+        tenancy(&pool, "workflows", fx.r1_1).await,
+        public(fx.op_group)
+    );
+    assert_eq!(
+        tenancy(&pool, "behavioral_executions", fx.run_r1_1).await,
+        public(fx.op_group)
+    );
+    assert_eq!(
+        tenancy(&pool, "workflows", fx.r2_0).await,
+        group(fx.op_group)
+    );
+    assert_eq!(
+        tenancy(&pool, "behavioral_executions", fx.run_r2_0).await,
+        group(fx.op_group)
+    );
+    assert_eq!(tenancy(&pool, "claims", fx.q1).await, public(fx.op_group));
+    // Only the held lineage's generation and run are left on the seed group.
+    assert!(r.stdout.contains("RESIDUE\tworkflows\t1\t"), "{}", r.show());
+    assert!(
+        r.stdout.contains("RESIDUE\tbehavioral_executions\t1\t"),
+        "{}",
+        r.show()
+    );
+}
+
+/// Each verb's help opens with its own summary (the new verb must not take
+/// `reown-reverse`'s).
+#[test]
+fn help_names_each_verb_by_its_own_summary() {
+    let help = |verb: &str| {
+        let out = Command::new(BIN)
+            .args([verb, "--help"])
+            .env_remove(DSN_ENV)
+            .output()
+            .expect("spawn epigraph-operator");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let seed = help("reown-seed");
+    assert!(seed.starts_with("Re-home the rows"), "{seed}");
+    assert!(!seed.contains("Restore every row"), "{seed}");
+    let reverse = help("reown-reverse");
+    assert!(
+        reverse.starts_with("Restore every row a manifest's run moved"),
+        "{reverse}"
+    );
+}

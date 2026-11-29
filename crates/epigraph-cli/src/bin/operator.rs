@@ -16,7 +16,8 @@
 //!   `arm-operator-binding`, `approve-client`, `suspend-client`,
 //!   `revoke-client`, `allow-author-binding-client`,
 //!   `revoke-author-binding-client`, `grant-client-scope`,
-//!   `revoke-client-scope`, `list-dcr-clients`, `sweep-dcr-clients`;
+//!   `revoke-client-scope`, `list-dcr-clients`, `sweep-dcr-clients`,
+//!   `reprovision-write-scopes`;
 //! * custody, ownership and restriction: `custodial-supersede`,
 //!   `reown-claims`, `reown-linked`, `restrict-claims`, `regroup-claims`,
 //!   `reown-workflows`, `hide-evidence`, `set-workflow-submitter`,
@@ -60,6 +61,8 @@
 //! (NOT-A-MEMBER: nothing to revoke, usually a mistyped id).
 //! `retire-link` exits 1 when the agent has no operator link (NO-LINK: nothing
 //! to retire, usually a mistyped id); a link already retired exits 0.
+//! `reprovision-write-scopes --reverse` exits 3 when it held at least one
+//! client or chain (changed since the run) or a client no longer exists.
 //! `set-default-group` exits 1 when `--operator` is not a registered live
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
@@ -95,6 +98,12 @@
 //!         --manifest-out reown-wf-2.jsonl [--apply --confirm-count N --ruling TEXT \
 //!         --reason TEXT]
 //!     epigraph-operator reown-reverse --manifest reown-wf-1.jsonl [--apply]
+//!     epigraph-operator reown-seed claims --operator <uuid> --manifest-out seed-claims-1.jsonl \
+//!         [--apply --confirm-count N --ruling TEXT --reason TEXT]
+//!     epigraph-operator reown-seed workflows --target-group <uuid> --operator <uuid> \
+//!         --manifest-out seed-wf-1.jsonl [--apply --confirm-count N --ruling TEXT --reason TEXT]
+//!         (claims first: the workflows act refuses while a plan claim is seed-owned)
+//!     epigraph-operator reown-reverse --manifest seed-claims-1.jsonl [--apply]
 //!     epigraph-operator set-workflow-submitter (--ids-file F | --canonical-names-file F | \
 //!         --without-submitter) --submitter <agent> --operator <uuid> [--force-reassign] \
 //!         [--apply --confirm-count N --manifest-out wf-sub-1.jsonl --ruling TEXT --reason TEXT]
@@ -171,6 +180,10 @@
 //!     epigraph-operator group-member remove --group <uuid> --agent <uuid> --reason TEXT [--apply]
 //!     epigraph-operator sweep-dcr-clients [--older-than-hours 24] [--reason TEXT] [--apply]
 //!     epigraph-operator list-dcr-clients [--older-than-hours 24]
+//!     epigraph-operator reprovision-write-scopes --reason TEXT \
+//!         [--apply --confirm-count N --manifest-out rws-1.jsonl]
+//!     epigraph-operator reprovision-write-scopes --reverse --manifest rws-1.jsonl --reason TEXT \
+//!         [--apply]
 //!     epigraph-operator approve-client (--client <uuid> | --client-id <string>) \
 //!         --scope S [--scope S ...] [--approved-by <uuid>] [--owner <uuid>] --reason TEXT [--apply]
 //!         (--owner is required for an agent client and refused otherwise: migration 348)
@@ -189,8 +202,8 @@ use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
     evidence_edges, group_role, hide, human, legacy, link, passkey, privatization, regroup, reown,
-    reown_linked, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    system_agent, team_group, workflow_submitter,
+    reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
+    role_restore, system_agent, team_group, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1427,6 +1440,35 @@ enum Command {
         #[arg(long, default_value_t = 24)]
         older_than_hours: u32,
     },
+    /// Add `edges:write` and `evidence:write` to every ACTIVE client that
+    /// holds `claims:write` (both scope arrays) and to each of its live
+    /// refresh tokens that holds `claims:write` (migration 362), one
+    /// `oauth.write_scopes_reprovisioned` audit row per client. Dry run
+    /// (default) rolls back. With `--reverse --manifest F`, restore the exact
+    /// prior arrays of a run (exit 3: a client or chain changed since and was
+    /// held).
+    ReprovisionWriteScopes {
+        /// Recorded in every audit row (and the manifest).
+        #[arg(long)]
+        reason: String,
+        /// Commit. A forward run needs `--confirm-count` and
+        /// `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under a forward `--apply`, the dry run's client count, repeated back.
+        #[arg(long, conflicts_with = "reverse")]
+        confirm_count: Option<usize>,
+        /// Under a forward `--apply`, where to write the undo manifest (must
+        /// not exist); fsynced before the commit.
+        #[arg(long, conflicts_with = "reverse")]
+        manifest_out: Option<PathBuf>,
+        /// Undo a run from its manifest instead (`--manifest`).
+        #[arg(long, requires = "manifest")]
+        reverse: bool,
+        /// The run's manifest, for `--reverse`.
+        #[arg(long, requires = "reverse")]
+        manifest: Option<PathBuf>,
+    },
     /// Arm migration 128's admin-scope switch: from then on every mint strips
     /// the admin-only scopes and every path that hands scopes out refuses
     /// them. Audited. Without `--apply`, the change is rolled back.
@@ -1491,6 +1533,15 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Re-home the rows migration 074's seed arm stamped onto the memberless
+    /// seed group before migration 216: `claims` (each to its author's own
+    /// personal group), then `workflows` (to a group the operator names).
+    /// Visibility is kept. Dry run by default; reversed by `reown-reverse
+    /// --manifest`.
+    ReownSeed {
+        #[command(subcommand)]
+        act: ReownSeedAct,
+    },
     /// Restore every row a manifest's run moved to the owner it recorded.
     ReownReverse {
         /// A manifest to reverse. Repeatable: several are applied newest-first
@@ -1513,6 +1564,71 @@ enum Command {
         #[arg(long)]
         allow_truncated_tail: bool,
     },
+}
+
+/// The two acts of `reown-seed`.
+#[derive(Subcommand)]
+enum ReownSeedAct {
+    /// Move every claim the seed group owns, and every row that follows it,
+    /// to the claim's AUTHOR's own personal group, keeping visibility. A
+    /// claim whose author has no personal group of its own, or that carries a
+    /// non-public row, is HELD (an `--apply` then exits 3).
+    Claims {
+        #[command(flatten)]
+        common: SeedCommon,
+        /// Claims per transaction (one author per batch).
+        #[arg(long, default_value_t = 200)]
+        batch_size: usize,
+    },
+    /// Move every workflow lineage with a seed-owned generation (its rows,
+    /// its plan edges) into `--target-group`, keeping visibility, as
+    /// `reown-workflows --visibility keep` moves it. Refuses while a plan
+    /// claim it would move is still seed-owned (run `claims` first), and
+    /// reports the `behavioral_executions` rows the seed group still owns.
+    Workflows {
+        /// The group the lineages move into, named by the operator: an
+        /// active team or community group `--operator` administers, or the
+        /// operator's OWN personal group. Never world, seed, or another
+        /// person's or an operated agent's personal group.
+        #[arg(long)]
+        target_group: Uuid,
+        #[command(flatten)]
+        common: SeedCommon,
+        /// Lineages per transaction.
+        #[arg(long, default_value_t = 25)]
+        batch_size: usize,
+    },
+}
+
+/// What both `reown-seed` acts take.
+#[derive(clap::Args)]
+struct SeedCommon {
+    /// The registered human operator the act is attributed to.
+    #[arg(long)]
+    operator: Uuid,
+    /// Where to write the undo manifest. Must not exist. Written and fsynced
+    /// before any write under `--apply`.
+    #[arg(long)]
+    manifest_out: PathBuf,
+    /// Perform the writes. Without it, every batch runs in its own
+    /// transaction that is rolled back, and no manifest or audit row is
+    /// written.
+    #[arg(long)]
+    apply: bool,
+    /// Under `--apply`, the dry run's eligible count (ELIGIBLE-CLAIMS, or
+    /// ELIGIBLE-WORKFLOW-ROWS), repeated back.
+    #[arg(long)]
+    confirm_count: Option<usize>,
+    /// The decision this act carries out (manifest and audit row). Required
+    /// under `--apply`.
+    #[arg(long, default_value = "")]
+    ruling: String,
+    /// Why (manifest and audit row). Required under `--apply`.
+    #[arg(long, default_value = "")]
+    reason: String,
+    /// `lock_timeout` for each batch (a PostgreSQL interval).
+    #[arg(long, default_value = "5s")]
+    lock_timeout: String,
 }
 
 /// The arguments of `arm-admin-scopes` and `disarm-admin-scopes`.
@@ -1680,6 +1796,28 @@ async fn main_inner() -> anyhow::Result<i32> {
     {
         dcr_sweep::validate_age(*older_than_hours)?;
     }
+    // reprovision-write-scopes: a blank reason, or an --apply without its
+    // count or a new manifest path, before any connection is made.
+    let write_scopes_opts = if let Command::ReprovisionWriteScopes {
+        reason,
+        apply,
+        confirm_count,
+        manifest_out,
+        reverse: false,
+        ..
+    } = &cli.command
+    {
+        let o = write_scopes::Options {
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+        };
+        write_scopes::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
     // Refuse a non-admin-only scope before any connection is made.
     if let Command::GrantClientScope(a) | Command::RevokeClientScope(a) = &cli.command {
         client_scope::validate_scope(&a.scope)?;
@@ -1774,12 +1912,70 @@ async fn main_inner() -> anyhow::Result<i32> {
             after_manifests: after_manifest.clone(),
             batch_size: *batch_size,
             lock_timeout: lock_timeout.clone(),
+            from_seed: false,
         };
         reown_workflows::validate(&o)?;
         let names = reown_workflows::read_names(&o)?;
         Some((o, names))
     } else {
         None
+    };
+    // reown-seed's options, likewise refused before any connection.
+    let seed_opts = match &cli.command {
+        Command::ReownSeed {
+            act: ReownSeedAct::Claims { common, batch_size },
+        } => {
+            let o = reown_seed::ClaimsOptions {
+                operator: common.operator,
+                manifest_out: common.manifest_out.clone(),
+                apply: common.apply,
+                confirm_count: common.confirm_count,
+                ruling: common.ruling.clone(),
+                reason: common.reason.clone(),
+                batch_size: *batch_size,
+                lock_timeout: common.lock_timeout.clone(),
+            };
+            reown_seed::validate_claims(&o)?;
+            Some((Some(o), None))
+        }
+        Command::ReownSeed {
+            act:
+                ReownSeedAct::Workflows {
+                    target_group,
+                    common,
+                    batch_size,
+                },
+        } => {
+            reown_seed::validate_apply(
+                common.apply,
+                common.confirm_count,
+                &common.ruling,
+                &common.reason,
+            )?;
+            let o = reown_workflows::Options {
+                names_file: None,
+                lineage: None,
+                expect_target_head: None,
+                target: *target_group,
+                operator: common.operator,
+                from_group: None,
+                manifest_out: common.manifest_out.clone(),
+                apply: common.apply,
+                confirm_count: common.confirm_count,
+                ruling: common.ruling.clone(),
+                reason: common.reason.clone(),
+                visibility: reown_workflows::Visibility::Keep,
+                catch_up: false,
+                from_private: false,
+                after_manifests: Vec::new(),
+                batch_size: *batch_size,
+                lock_timeout: common.lock_timeout.clone(),
+                from_seed: true,
+            };
+            reown_workflows::validate(&o)?;
+            Some((None, Some(o)))
+        }
+        _ => None,
     };
     // restrict-claims' options, refused before any connection when they cannot
     // describe a valid run (no ruling, reason or confirmed count under --apply).
@@ -3111,6 +3307,17 @@ async fn main_inner() -> anyhow::Result<i32> {
                 2
             })
         }
+        Command::ReownSeed { .. } => match seed_opts.expect("built above") {
+            (Some(opts), _) => {
+                let report = reown_seed::run_claims(&mut conn, &opts, &mut stdout).await?;
+                Ok(reown_seed::claims_exit_code(&report, &opts))
+            }
+            (None, Some(opts)) => {
+                let report = reown_seed::run_workflows(&mut conn, &opts, &mut stdout).await?;
+                Ok(reown_seed::workflows_exit_code(&report, &opts))
+            }
+            (None, None) => unreachable!("built above"),
+        },
         Command::ReownWorkflows { .. } => {
             let (opts, names) = reown_wf_opts.expect("built above");
             let report = reown_workflows::run(&mut conn, &opts, &names, &mut stdout).await?;
@@ -3239,6 +3446,30 @@ async fn main_inner() -> anyhow::Result<i32> {
             let outcome =
                 dcr_sweep::run(&mut conn, older_than_hours, apply, reason.as_deref(), &who).await?;
             for line in dcr_sweep::describe(&outcome) {
+                println!("{line}");
+            }
+            Ok(0)
+        }
+        Command::ReprovisionWriteScopes {
+            reverse: true,
+            manifest,
+            reason,
+            apply,
+            ..
+        } => {
+            let manifest = manifest.expect("clap: --reverse requires --manifest");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let outcome = write_scopes::reverse(&mut conn, &manifest, &reason, apply, &who).await?;
+            for line in write_scopes::describe_reverse(&outcome) {
+                println!("{line}");
+            }
+            Ok(if outcome.incomplete() { 3 } else { 0 })
+        }
+        Command::ReprovisionWriteScopes { .. } => {
+            let opts = write_scopes_opts.expect("built above");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let outcome = write_scopes::run(&mut conn, &opts, &who).await?;
+            for line in write_scopes::describe(&outcome) {
                 println!("{line}");
             }
             Ok(0)

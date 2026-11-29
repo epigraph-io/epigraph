@@ -82,10 +82,10 @@ on a deployed `epigraph-migrate`. Audit: `SELECT r.rolname FROM pg_auth_members
 m JOIN pg_roles r ON r.oid = m.member WHERE m.roleid = 'epigraph_seed'::regrole`
 must return no rows.
 
-Six `epigraph-operator` verbs need a SUPERUSER DSN, because their probe
+Seven `epigraph-operator` verbs need a SUPERUSER DSN, because their probe
 switches the session to the application role: `reown-claims`,
-`reown-linked`, `reown-reverse`, `restrict-claims`, `regroup-claims` and
-`hide-evidence` (its `--apply`). For those runs only, point `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` at
+`reown-linked`, `reown-reverse`, `restrict-claims`, `regroup-claims`,
+`reown-seed` and `hide-evidence` (its `--apply`). For those runs only, point `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` at
 a superuser login (the migration login, if it is one). The standing maintenance login, the one in
 `MAINTENANCE_DATABASE_URL` and in every other operator run, stays a
 non-superuser.
@@ -685,7 +685,7 @@ not to the API.
 
 | Variable | Meaning |
 |---|---|
-| `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` | The only DSN it reads. A login outside `epigraph_maintenance` is refused. Six verbs need a superuser DSN instead and say so (`reown-claims`, `reown-linked`, `reown-reverse`, `restrict-claims`, `regroup-claims`, and `hide-evidence` for its `--apply`). |
+| `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` | The only DSN it reads. A login outside `epigraph_maintenance` is refused. Seven verbs need a superuser DSN instead and say so (`reown-claims`, `reown-linked`, `reown-reverse`, `restrict-claims`, `regroup-claims`, `reown-seed`, and `hide-evidence` for its `--apply`). |
 | `EPIGRAPH_WEBAUTHN_RP_ID`, `EPIGRAPH_WEBAUTHN_ORIGIN` | Required by `verify-confirmations`: the values the API's ceremonies ran under. |
 
 ### Other CLIs and scripts
@@ -718,7 +718,7 @@ at a time.
 | `RERANK_ENDPOINT`, `RERANK_MODEL` | as above, only when `RERANK_API_KEY` is set | `https://api.cohere.com/v2/rerank`, `rerank-english-v3.0` | The rerank endpoint and the model it is asked for. |
 | `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` | the built-in Anthropic client (`epigraph-cli`, `enrichment::llm_client`): the CLIs that call an LLM (`decompose_claims`, `protocol_gen`, `method_search`, `embed_bridge`, `rerank_bridges`, `ingest_git --enricher llm`) and the API server in a `genai` build | unset | Credentials for the Anthropic API. The OAuth token is used when both are set. With neither, the `epigraph` auto-detect selector finds no active provider and the caller fails. |
 | `ENRICHMENT_MODEL` | the same client | `claude-sonnet-4-5-20250929` | The model that client requests. |
-| `EPIGRAPH_LLM_PROVIDER` | the API server, in a build with the `genai` feature | `anthropic` | The provider behind `POST /api/v1/analyze/unconstrained`: `anthropic`, `epigraph` (the first active registered provider), `mock`, or the name of a registered extension. The request's question is sent to it; the route requires `claims:admin`. A build without `genai` answers that route 503. |
+| `EPIGRAPH_LLM_PROVIDER` | the API server, in a build with the `genai` feature | `anthropic` | The provider behind `POST /api/v1/analyze/unconstrained`: `anthropic`, `epigraph` (the first active registered provider), `mock`, or the name of a registered extension. Read once at startup (empty or blank is `anthropic`); a change needs a restart. The request's question is sent to it; the route requires `claims:admin`. A build without `genai` answers that route 503. |
 | `ENRICHMENT_LLM_PROVIDER` | `ingest_git --enricher llm` | `epigraph` | The provider selector for the commit enricher; same values. |
 | `ENRICHMENT_WINDOW_SIZE`, `ENRICHMENT_WINDOW_OVERLAP` | `ingest_git --enricher llm` | `20`, `5` | Commits per enrichment window, and how many of them overlap the next window. |
 | `EPIGRAPH_GIT_AUTHOR_KEY_FILE` | `ingest_git` (when `--author-key-file` is not given), the git-ingest reconciler (when its config has no `author_key_file`) | unset | A file holding 64 hex characters (32 bytes, e.g. `openssl rand -hex 32`, mode 0600). Every git-author agent key, and the repository node's system agent key, is derived from this secret, so the key is not computable from the public `git log`. A live `--pr-ingest` or `--agent-key per-author` run without it is refused; a dry run uses a random secret. Changing it changes every author agent. |
@@ -2139,6 +2139,64 @@ dynamically registered (RFC 7591) client with its authorization-code count.
 those that never completed an authorization and are older than the floor,
 with one audit row per client.
 
+**Write-scope re-provision (migration 362): a GATE for the MCP scope remap.**
+The remap that moves the MCP edge writers to `edges:write` and the evidence
+writers to `evidence:write` (backlog c2dbcf27) must not deploy until this verb
+has run on the target database. Before it, those writers need only
+`claims:write`, and many writing clients and their live refresh chains hold
+neither new scope. A grant on the client alone would not reach a connected
+agent, because the refresh grant issues the chain's stored scopes narrowed to
+the client's grant. In order:
+
+1. Migrate to 362 and install the `epigraph-operator` that has the verb.
+2. `epigraph-operator reprovision-write-scopes --reason <text>` (dry run):
+   one `CLIENT` line per active `claims:write` client it would change, one
+   `CHAIN` line per live refresh family, and the totals. Compare them with a
+   census of the same predicate. The dry run runs the real statements and
+   rolls them back. Until then it holds row locks on every candidate client
+   and on each live refresh token it would widen. A refresh of one of those
+   tokens, and any change to a candidate client's scopes or status, waits
+   for it. Other new tokens for those clients (a refresh of another chain, a
+   client_credentials mint, an authorization-code exchange) do not wait: the
+   client rows are locked `FOR NO KEY UPDATE`, which the refresh-token
+   foreign key's lock does not conflict with. `--apply` holds the same locks
+   until it commits. Run both off-peak. A run that waits more than 5 seconds
+   for a row another transaction holds fails with a lock timeout and writes
+   nothing; re-run it.
+3. `... --reason <text> --apply --confirm-count <N from step 2>
+   --manifest-out <new file>`. A different count rolls back everything. Keep
+   the manifest: it is the undo.
+4. Run the dry run again; it must report `0 client(s)`. A rotation in flight
+   during step 3 can mint a successor the run did not see. Re-run step 3 for
+   any that remain.
+5. Wait out the longest access-token lifetime (1 hour for human and service
+   clients, 15 minutes for agents; `access_token_ttl` in
+   `epigraph-api/src/oauth/token.rs`) after the last `--apply`. An access
+   token minted before the run keeps its old scopes until it expires. Under
+   the remap it is refused `insufficient_scope`, which a client does not
+   usually answer by refreshing.
+6. Check that every path that creates a NEW writing client also grants both
+   scopes. The agent provisioning set already does. A human's per-user
+   client takes the provider's `default_scopes` from the deployment's
+   provider configuration: if those list `claims:write`, add `edges:write`
+   and `evidence:write`, or clients created after step 4 are cut off.
+7. Immediately before deploying the remap, after the wait in step 5, run
+   the dry run once more; it must report `0 client(s)`. Step 4 can pass
+   while a client or chain without the new scopes is still to come. An
+   authorization started before step 3 keeps the client's scopes as they
+   were when its consent page opened (the authorize session lasts 10
+   minutes, its code 60 seconds), so its exchange after step 4 mints such a
+   chain; the step 5 wait outlasts it. A pending client approved with
+   `claims:write` after step 3 may lack both scopes, and a suspended client
+   reinstated after step 3 was never re-provisioned. If any client remains,
+   re-run step 3 for it, then repeat steps 5 and 7.
+8. Only then deploy the remap.
+
+The undo is `reprovision-write-scopes --reverse --manifest <file> --reason
+<text> --apply`. It restores each client's exact prior arrays and its chains
+(by family), and leaves alone (HELD, exit 3) any client whose arrays changed
+since. Undo the remap first.
+
 **Access-token revocation (migration 141).** `POST /oauth/revoke` with an
 access token records its `jti` in a durable denylist, which the API and the
 MCP bearer middleware read. A binary built with it on a database without 141
@@ -2881,7 +2939,8 @@ has a live attachment is refused `ROL01` unless, for every live attachment,
 the role has a live human holder and the agent's live-linked human is that
 holder. That also refuses an agent still linked to the previous holder after
 a handover: grant the role back to its human, or detach the agent and attach
-an identity linked to the new holder. `epigraph-mcp-full` asks the same question
+an identity linked to the new holder (not for a curator; see "A curator is
+re-linked, never replaced" below). `epigraph-mcp-full` asks the same question
 at boot, on every transport, and refuses to start on `may_run = false`.
 Attachments are written by a maintenance session
 (`epigraph-operator role-attach` / `role-detach`, dry run by default, over
@@ -2902,6 +2961,26 @@ enforces the rule against a writer that does not choose its own principal
 (the API, which stamps the authenticated viewer). A container that holds the
 application DSN directly can stamp another identity of the same human; the
 migration's header states that limit in full.
+
+**A curator is re-linked, never replaced** (backlog `ee290133`). For an
+attached agent that submitted workflow lineages (a curator), detaching it and
+attaching an identity linked to the new holder is the wrong remedy: keep the
+same agent across holders and re-link it to the new holder. A new generation
+of a lineage inherits the lineage's recorded submitter, and only that
+submitter, its operator, a delegate (an agent live-linked to either), a live
+writer of the lineage's owner group, or the audited admin path over HTTP may
+add one (`crates/epigraph-mcp/src/tools/workflow_authority.rs`). A replacement
+identity linked to the new holder is none of the first three, so it can extend
+only the lineages owned by a group it writes; a lineage the curator published
+into any other group (its first holder's personal group, for example) stops at
+its last generation. No verb performs that re-link yet: an agent is linked to
+one operator, ever (`epigraph_link_operator` refuses a second with `55000`),
+and `crates/epigraph-api/tests/role_handover_curator.rs` (backlog `6a1825ef`)
+pins that a handover today cuts the curator off. Until a re-link path lands,
+the only remedy that keeps a curator's lineages extensible by the curator is
+granting the role back to its human. The `ROL01` hint the database returns
+(migration 166) still names only the two generic remedies; for a curator,
+this paragraph overrides it. The handover plan is backlog `cdfc586a`.
 
 **Group bindings that admit only attached agents (migration 179).**
 `define-group-role` and `bind-group-role` take
@@ -3355,6 +3434,80 @@ personal group. `hide-evidence` hides and pins selected evidence on the
 operator's claims; it needs a SUPERUSER DSN for `--apply`, like
 `reown-claims`, and `--apply` also requires `--manifest-out <new file>`.
 Both are reversed by `reown-reverse`.
+
+### `epigraph-operator reown-seed` — re-home the seed group's rows (no migration)
+
+Before migration 216, migration 074's seed arm stamped every undeclared row a
+SUPERUSER session wrote onto `('public', seed)` (`00000000-…-dead`), because
+`pg_has_role` treats a superuser as a member of `epigraph_seed`. 216 closed
+the arm and left the rows where they were. They are public, so they stay
+readable, but the seed group has no members: nobody can act as their owner,
+group-scoped views leave them out, and a successor, a new step or a new BBA of
+a seed claim inherits the seed owner. `reown-claims`, `regroup-claims` and
+`reown-workflows` all refuse a seed owner. This verb has two acts, run in this
+order. Both keep visibility, so no reader gains or loses a row. Both select by
+`owner_group_id = seed`, not by a list. Module doc:
+`crates/epigraph-cli/src/operator/reown_seed.rs`.
+
+```bash
+# 1. claims: each to its AUTHOR's own personal group (dry run, then apply)
+epigraph-operator reown-seed claims --operator <person> --manifest-out seed-claims-1.jsonl
+epigraph-operator reown-seed claims --operator <person> --manifest-out seed-claims-1.jsonl \
+    --apply --confirm-count <ELIGIBLE-CLAIMS> --ruling "<decision>" --reason "<why>"
+# 2. workflows: every lineage with a seed-owned generation, into a group the operator names
+epigraph-operator reown-seed workflows --target-group <group> --operator <person> \
+    --manifest-out seed-wf-1.jsonl
+epigraph-operator reown-seed workflows ... --apply --confirm-count <ELIGIBLE-WORKFLOW-ROWS> \
+    --ruling "<decision>" --reason "<why>"
+# undo either act
+epigraph-operator reown-reverse --manifest seed-claims-1.jsonl [--apply]
+```
+
+- **Who**: `--operator` must be a registered human operator. The seed group has
+  no admin who could authorize the act. Both acts need a SUPERUSER DSN, like
+  `reown-claims` and `reown-workflows`: they make the same writes on the same
+  path, and no new definer is involved. The standing maintenance login stays
+  non-superuser.
+- **claims**: each seed-owned claim moves to its author's own personal group
+  (`did:epigraph:personal:<author>`, created by the author). It is the
+  `reown-claims` batch with the author's group as the target. Every row the
+  claim carries must be public. Derived rows follow the claim, a writer-owned
+  row keeps its writer's group, and edges are not rewritten. A claim whose
+  author has no personal group of its own is HELD (`HELD` line). It is never
+  given to the world, the operator or anyone else in the author's place.
+  `TARGET` lines give each author's group and claim count.
+- **workflows**: this is `reown-workflows --visibility keep` with the seed
+  group as the source. The target is required and is never guessed. It must be
+  an active `team` or `community` group the operator administers, or the
+  operator's own personal group. Only the seed generations move. When the
+  target already owns the lineage's other generations, public or private to
+  it, the seed generations join them (`REUNITE-LINEAGE` names the target's
+  generations and their visibility). The target's own generations are
+  recorded in the manifest as seen and are never written, so the reversal
+  restores exactly what moved. No row changes visibility, so a seed
+  generation stays public beside a private one of the target's, as it was
+  before. A lineage with a generation that a THIRD group owns is HELD whole
+  (`HELD-LINEAGE`). The act refuses while a plan claim it would move is still
+  seed-owned (`SEED-PLAN-CLAIM`), so run `claims` first. A seed plan claim
+  that the claims act HELD blocks the workflows act until it is resolved (by
+  a ruling on that claim); there is no override. A recorded run
+  (`behavioral_executions`) follows its generation (migration 240).
+- **What stays**: each act ends with `RESIDUE <table> <n>` lines. For claims
+  it counts `claims`. For workflows it counts `workflows` and
+  `behavioral_executions`: the runs of a held lineage keep the seed owner.
+  `BEHAVIORAL-EXECUTIONS-LEFT-BEHIND` counts seed-owned runs whose workflow is
+  not seed-owned. An `--apply` that leaves a seed-owned claim or workflow row
+  exits 3. Seed-owned edges and other root tables are not counted, because on
+  a large corpus that needs a sequential scan of each table. Count them with
+  a read-only `count(*)` per table `WHERE owner_group_id = <seed>` after both
+  acts. Neither act moves a seed-owned edge between claims, nor a
+  writer-owned derived row whose writer group is the seed group: the claims
+  act moves claims and the rows that follow them, and the workflows act moves
+  only the seed-owned public plan edges of the lineages it moves. Those rows
+  stay seed-owned and show up in that count.
+- **Audit**: the claims act writes `operator.seed_claims_reowned`. The
+  workflows act writes `operator.workflows_reowned` with `details.command =
+  "reown-seed workflows"`. There is one row per applied act.
 
 ### `backfill_evidence_type` — legacy BBA typing (no migration, operator-gated)
 

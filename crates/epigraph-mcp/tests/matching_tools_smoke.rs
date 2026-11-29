@@ -1826,3 +1826,55 @@ async fn retire_with_an_admin_connection_rederives_endpoints_and_reports_only_vi
         );
     }
 }
+
+/// Backlog 4194b4a7: a caller who sees `never_swept: true` or an empty
+/// candidate list must learn from the description how a new claim gets
+/// matched at all. No MCP route runs the matcher; the scheduled
+/// `cross_source_sweep --apply` run does, seeding never-scanned or stale
+/// claims newest first up to its `--limit`. The description must say so,
+/// say what `never_swept: true` means, and promise no fixed latency (a day
+/// with more new claims than one run's limit leaves the rest for later runs).
+/// No DB: static router metadata.
+#[test]
+fn find_cross_source_matches_description_states_how_new_claims_get_matched() {
+    let d = EpiGraphMcpFull::all_tools_json()
+        .as_array()
+        .expect("all_tools_json returns an array")
+        .iter()
+        .find(|t| t["name"] == "find_cross_source_matches")
+        .and_then(|t| t["description"].as_str())
+        .expect("find_cross_source_matches is registered with a description")
+        .to_string();
+    for needle in [
+        "`never_swept: true` means the matcher has not scanned this claim yet",
+        "no MCP tool runs the matcher on demand",
+        "nightly `cross_source_sweep --apply` run",
+        "never scanned or last scanned over 7 days ago, newest first, up to its --limit",
+        "No fixed latency is promised",
+    ] {
+        assert!(d.contains(needle), "missing {needle:?}; got: {d}");
+    }
+    // The old pointer sent callers to run the CLI themselves.
+    assert!(!d.contains("use the `cross_source_sweep` CLI"), "{d}");
+}
+
+/// The module doc said "no pipeline invocation here" and stopped, leaving a
+/// reader of the code with the same gap (backlog 4194b4a7).
+#[test]
+fn matching_module_doc_states_how_new_claims_get_matched() {
+    let src = include_str!("../src/tools/matching.rs");
+    let doc: String = src
+        .lines()
+        .take_while(|l| l.starts_with("//!") || l.trim().is_empty())
+        .map(|l| l.trim_start_matches("//!").trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for needle in [
+        "nightly `cross_source_sweep --apply` run",
+        "newest first",
+        "`never_swept: true`",
+        "No fixed latency",
+    ] {
+        assert!(doc.contains(needle), "module doc missing {needle:?}: {doc}");
+    }
+}
