@@ -389,6 +389,23 @@ PINS: tuple[Pin, ...] = (
         needle="[`migrations/README.md`](migrations/README.md)",
         incident="bd0759fd",
     ),
+    # --- The kernel owns the hypothesis and experiment loop -----------------
+    Pin(
+        id="concepts-kernel-owns-the-experiment-loop",
+        file="docs/intro/02-concepts.md",
+        section_start="## 7 — The hypothesis and experiment loop",
+        section_end=None,
+        needle="The kernel owns this loop",
+        incident="f4af78cb",
+    ),
+    Pin(
+        id="next-steps-points-at-the-loop-concepts",
+        file="docs/intro/05-next-steps.md",
+        section_start="## Adding science-specific tooling",
+        section_end=None,
+        needle="(02-concepts.md#7--the-hypothesis-and-experiment-loop)",
+        incident="f4af78cb",
+    ),
     # --- The conjunct screen's one gated refusal (atomicity.rs, CLAUDE.md) ---
     Pin(
         id="atomicity-module-doc-names-the-gated-refusal",

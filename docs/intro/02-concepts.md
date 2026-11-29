@@ -12,6 +12,7 @@ If you have not yet run through [`01-quickstart.md`](01-quickstart.md), do that 
 4. [Perspectives, frames, themes](#4--perspectives-frames-themes) — viewpoints, hypothesis spaces, topical clusters
 5. [Hierarchical extraction](#5--hierarchical-extraction) — thesis → sections → paragraphs → atoms and why paragraphs are primary
 6. [Backlog discipline](#6--backlog-discipline) — how operational follow-ups live inside the graph
+7. [The hypothesis and experiment loop](#7--the-hypothesis-and-experiment-loop) — the routes, CLIs and tables that take a hypothesis to a belief update
 
 ---
 
@@ -526,3 +527,45 @@ Related but not the same:
   open-backlog query.
 
 **See also:** [`docs/conventions/backlog-retirement.md`](../conventions/backlog-retirement.md) for the canonical convention; `CLAUDE.md` for the rule of thumb every session loads; the design spec at `docs/superpowers/specs/2026-05-16-backlog-retirement-design.md` for the full rationale.
+
+---
+
+## 7 — The hypothesis and experiment loop
+
+The [README](../../README.md) opens with the loop EpiGraph runs in place of the static paper: hypothesis, experiment, data, analysis, belief update. The kernel owns this loop. Its state is in kernel tables, its steps are kernel HTTP routes and CLIs, and its output is an ordinary mass function on the hypothesis claim, combined by the same DST machinery as any other evidence (§3). Downstream applications such as [episcience](https://github.com/epigraph-io/episcience) consume the kernel's loop; they do not keep a second one.
+
+A hypothesis is a claim. An experiment tests it, a result records the data, and an analysis turns the data into evidence on the hypothesis:
+
+```
+experiment ──tests_hypothesis──▶ hypothesis (claim)
+result     ──result_of─────────▶ experiment
+analysis   ──analyzes──────────▶ result
+analysis   ──provides_evidence─▶ hypothesis    + an error-derived mass function on the hypothesis
+```
+
+**The steps.** Every route is in `crates/epigraph-api/src/routes/` and is registered in `routes/mod.rs`.
+
+| Step | Route | What it writes |
+|---|---|---|
+| Hypothesize | `POST /api/v1/hypothesis` (`hypothesis.rs`) | a claim labelled `hypothesis` with `properties.hypothesis_status = "active"`, its `claim_frames` row on the `hypothesis_assessment` frame, and a vacuous prior mass function there |
+| Explore | `POST /api/v1/experiments/hypothesize`, `POST /api/v1/experiments/design`, `GET /api/v1/methods/search`, `GET /api/v1/methods/gap-analysis` (`experiments.rs`) | nothing: similar claims and a prior from the hypothesis's neighbourhood, a protocol drafted from the method catalogue, and the method gaps for the capabilities a hypothesis requires |
+| Design | `POST /api/v1/experiments/new` (`experiment_loop.rs`) | an `experiments` row (status `designed`) and its `tests_hypothesis` edge |
+| Run | `POST /api/v1/experiments/:id/start` | experiment status `running` |
+| Collect | `POST /api/v1/experiments/:id/results`, then `POST /api/v1/experiments/:eid/results/:rid/measurements` | an `experiment_results` row holding the raw measurements and its `result_of` edge (experiment status `collecting`); further measurements on that result |
+| Analyze | `POST /api/v1/experiments/:eid/results/:rid/analyze` | an `analyses` row, its `analyzes` and `provides_evidence` edges, and a mass function on the hypothesis built from the measurements' error budget and the declared scope limitations; result and experiment status `complete` |
+| Check | `GET /api/v1/hypothesis/:id/status`, `GET /api/v1/experiments?hypothesis_id=` | nothing: the hypothesis's belief, its experiments and whether it may be promoted |
+| Promote | `POST /api/v1/hypothesis/:id/promote` | `hypothesis_status = "promoted"`; the hypothesis's evidence moves from `hypothesis_assessment` to `research_validity` |
+
+`POST /api/v1/methods` adds an entry to the method catalogue the explore step reads (`methods`, `method_capabilities`).
+
+**The belief update.** `analyze` is the step that changes belief. Before it writes, it refuses (400) a measurement whose `source` names the hypothesis itself, and one whose source claim has no grounded evidence, so a hypothesis cannot be supported by claim-to-claim propagation alone. The mass function goes to the frame the hypothesis's readers read: `hypothesis_assessment`, or `research_validity` once the hypothesis is promoted. Promotion requires a completed experiment with an analysis, an analysis with explicit scope limitations, and `Bel(supported)` or `Bel(unsupported)` of at least 0.60 (`crates/epigraph-engine/src/promotion.rs`).
+
+**Access.** Every route that names an existing hypothesis, experiment or result checks the hypothesis through the caller's viewer. A read needs the hypothesis readable, a write needs it writable and the `claims:write` scope, and a hypothesis the caller cannot read answers the same 404 as a missing one. Creating a hypothesis also takes `claims:write`.
+
+**Tables.** `claims` (the hypothesis), `experiments` and `experiment_results` (migration 023), `analyses`, `edges`, `mass_functions`, and `frames` with `claim_frames`.
+
+**CLIs** in `crates/epigraph-cli/src/bin/`: `hypothesis` (create, status, promote), `experiment` (create, design, search-methods, start, submit, add, analyze), `protocol_gen` (drafts a protocol for a hypothesis with an LLM) and `method_search` (searches the web for evidence about methods). They are operator tools: they connect to the database directly, not through the HTTP API.
+
+**MCP.** No tool on the kernel's MCP server creates a hypothesis or an experiment, so an MCP-only client cannot drive the loop. It can read what the loop wrote (the hypothesis claim, its edges and its belief) with the ordinary claim and belief tools.
+
+**See also:** [`05-next-steps.md`](05-next-steps.md) for where the loop fits among the layers built on the kernel; `crates/epigraph-api/src/routes/experiment_loop.rs` for the experiment routes' access rules.

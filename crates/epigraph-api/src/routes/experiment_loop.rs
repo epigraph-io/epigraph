@@ -1,6 +1,6 @@
 //! Experiment lifecycle endpoints.
 //!
-//! - POST /api/v1/experiments — Create experiment for hypothesis
+//! - POST /api/v1/experiments/new — Create experiment for hypothesis
 //! - POST /api/v1/experiments/:id/start — Set status to running
 //! - POST /api/v1/experiments/:id/results — Submit results with measurements
 //! - POST /api/v1/experiments/:eid/results/:rid/measurements — Add more measurements
