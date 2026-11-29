@@ -39,7 +39,9 @@ first one expires. If any step fails, `up` removes what it had created.
 `teardown <state dir>` does the following:
 
 1. Stops the server PID it recorded, after checking that the PID still runs
-   the server binary.
+   the server binary and that its environment carries this run's nonce
+   (`MEMBENCH_NONCE`), so a recycled PID held by another run's server is
+   never signalled.
 2. Removes the container, or drops the database and the login role.
 3. Removes the state directory.
 

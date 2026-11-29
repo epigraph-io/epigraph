@@ -21,8 +21,11 @@
 #     goes to psql on stdin, passwords reach docker and psql by environment,
 #     and curl reads the token request and the bearer header on stdin;
 #   * the state file is parsed, not sourced, and every value is checked
-#     against the shape `up` wrote, so a tampered file cannot name another
-#     database, role, container or process for teardown to destroy.
+#     against the shape `up` wrote, and every object is checked live for the
+#     run's random nonce before teardown acts on it (the database and role
+#     comments, the container label, the server's MEMBENCH_NONCE), so a
+#     tampered file cannot name another database, role, container or process
+#     for teardown to destroy.
 
 # The DSN parsers (e2e_dsn_host, e2e_dsn_port) are shared with the e2e harness.
 # shellcheck source=../../scripts/e2e/dsn-lib.sh
@@ -205,17 +208,29 @@ mb_state_check() {
   fi
 }
 
-# mb_pid_is_server <pid> <binary>: the live process <pid> runs <binary>: its
-# executable is <binary>, or (an interpreted <binary>, as the self-test's stub
-# is) its argv[1] is. Guards the kill in teardown against a recycled PID: only
-# the server `up` started is ever signalled, never a process found by name.
+# mb_pid_is_server <pid> <binary> <nonce>: the live process <pid> is the
+# server THIS run started: it runs <binary> (its executable is <binary>, or,
+# for an interpreted <binary> such as the self-test's stub, its argv[1] is),
+# AND its environment holds MEMBENCH_NONCE=<nonce>, which `up` gives only its
+# own server. The binary alone is not enough: a later run from the same
+# binary directory may have been handed a recycled PID. Guards the kill in
+# teardown: only the server this run started is ever signalled, never a
+# process found by name.
 mb_pid_is_server() {
-  local pid=$1 bin=$2 exe want argv1
-  [[ $pid =~ ^[1-9][0-9]*$ && -n $bin ]] || return 1
+  local pid=$1 bin=$2 nonce=$3 exe want argv1 environ ok=
+  [[ $pid =~ ^[1-9][0-9]*$ && -n $bin ]] && mb_is_nonce "$nonce" || return 1
   exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
   exe=${exe% (deleted)}
   want=$(readlink -f "$bin" 2>/dev/null) || want=$bin
-  [[ $exe == "$want" ]] && return 0
-  argv1=$(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | sed -n 2p)
-  [[ -n $argv1 && $(readlink -f "$argv1" 2>/dev/null) == "$want" ]]
+  if [[ $exe == "$want" ]]; then
+    ok=1
+  else
+    argv1=$(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | sed -n 2p)
+    [[ -n $argv1 && $(readlink -f "$argv1" 2>/dev/null) == "$want" ]] && ok=1
+  fi
+  [[ -n $ok ]] || return 1
+  # Read whole, then match: piped into `grep -q`, tr could take a SIGPIPE when
+  # grep exits on the first match, and pipefail would turn a match into a miss.
+  environ=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null) || return 1
+  grep -qxF "MEMBENCH_NONCE=$nonce" <<<"$environ"
 }

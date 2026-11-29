@@ -249,8 +249,9 @@ cmd_up() {
   say "starting the API server"
   # Its own session (setsid) with every stream redirected, so it outlives
   # this shell and holds no terminal or ssh channel open. `exec` all the way
-  # down: the PID recorded is the server's own.
-  (mb_child_exec "$STATE" DATABASE_URL="$app_dsn" EPIGRAPH_JWT_SECRET="$(mb_hex 64)" \
+  # down: the PID recorded is the server's own. MEMBENCH_NONCE marks it as
+  # this run's (mb_pid_is_server), so teardown never signals another run's.
+  (mb_child_exec "$STATE" MEMBENCH_NONCE="$MB_NONCE" DATABASE_URL="$app_dsn" EPIGRAPH_JWT_SECRET="$(mb_hex 64)" \
     EPIGRAPH_PROVIDERS_CONFIG="$STATE/providers.toml" EPIGRAPH_BIND_ADDR=127.0.0.1 \
     EPIGRAPH_PORT=0 EPIGRAPH_METRICS_ADDR=127.0.0.1:0 \
     RUST_LOG="${RUST_LOG:-info}" -- setsid "$bindir/server") </dev/null >"$STATE/server.log" 2>&1 3>&- &
@@ -258,7 +259,7 @@ cmd_up() {
   state_put MB_SERVER_PID "$MB_SERVER_PID"
   local addr base token code
   addr=$(wait_for_listen) || die "the server did not start"
-  mb_pid_is_server "$MB_SERVER_PID" "$MB_SERVER_BIN" || die "PID $MB_SERVER_PID is not the server binary"
+  mb_pid_is_server "$MB_SERVER_PID" "$MB_SERVER_BIN" "$MB_NONCE" || die "PID $MB_SERVER_PID is not this run's server"
   base="http://$addr"
 
   curl -fsS --max-time 10 "$base/health" | grep -q '"status":"healthy"' || die "GET /health is not healthy"
@@ -294,8 +295,8 @@ stop_server() {
     say "server PID $MB_SERVER_PID is not running"
     return 0
   fi
-  if ! mb_pid_is_server "$MB_SERVER_PID" "$MB_SERVER_BIN"; then
-    say "NOT signalling PID $MB_SERVER_PID: it is not $MB_SERVER_BIN (the PID was reused)"
+  if ! mb_pid_is_server "$MB_SERVER_PID" "$MB_SERVER_BIN" "$MB_NONCE"; then
+    say "NOT signalling PID $MB_SERVER_PID: it is not this run's $MB_SERVER_BIN (the PID was reused)"
     return 0
   fi
   kill -TERM "$MB_SERVER_PID"

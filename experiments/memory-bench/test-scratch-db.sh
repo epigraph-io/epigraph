@@ -28,6 +28,8 @@
 #   8. no secret (the superuser password, the login password, the client
 #      secret, the JWT secret, the token) appears in any recorded argv.
 #   9. a 5432 port with leading zeros is refused, in a DSN and in a state file.
+#  10. teardown does not signal a process running the same server binary for
+#      ANOTHER run (another nonce in its environment).
 # `up`'s stdout goes to a file, not a pipe: a server left holding the caller's
 # stdout would hang a `$(...)` caller (an ssh session, a CI step) forever, so
 # the test asserts directly that the server holds no descriptor on it. Each
@@ -121,7 +123,7 @@ cat >"$T/bin/server" <<EOF
 #!/usr/bin/env bash
 STUB_T="$T"; . "$T/dotenv.sh"; stub_dotenv server
 printf 'server %s\n' "\$*" >>"$T/argv.log"
-env >"$T/env.server"
+[[ -n \${STUB_NO_ENV_RECORD:-} ]] || env >"$T/env.server"
 echo "\$\$" >>"$T/pids"
 echo "INFO epigraph_api: Server listening on 127.0.0.1:45999"
 trap 'exit 0' TERM
@@ -276,6 +278,20 @@ sed -i "s/^MB_SERVER_PID=.*/MB_SERVER_PID=$other/" "$state/state.env"
 rc=0; timeout 60 "$SCRIPT" teardown "$state" 2>"$T/td.err" || rc=$?
 check "teardown does not signal a recorded PID that is not the server" kill -0 "$other"
 check "... and still drops the database" grep -q "DROP DATABASE $db WITH (FORCE)" "$T/sql.log"
+kill "$other" 2>/dev/null || true
+
+fresh_up
+pid=$(sed -n 's/^MB_SERVER_PID=//p' "$state/state.env")
+kill "$pid"; sleep 0.5
+# The same server binary, started for ANOTHER run (another nonce), now holds
+# the PID this run recorded.
+(cd "$T" && exec env -i PATH="$PATH" STUB_NO_ENV_RECORD=1 MEMBENCH_NONCE=0123456789abcdef0123456789abcdef \
+  setsid "$T/bin/server" </dev/null >/dev/null 2>&1) & other=$!; echo "$other" >>"$T/pids"
+sleep 0.5
+sed -i "s/^MB_SERVER_PID=.*/MB_SERVER_PID=$other/" "$state/state.env"
+rc=0; timeout 60 "$SCRIPT" teardown "$state" 2>"$T/td.err" || rc=$?
+check "teardown does not signal the same server binary running for another run" kill -0 "$other"
+check "... and still completes" test "$rc" = 0
 kill "$other" 2>/dev/null || true
 
 fresh_up
