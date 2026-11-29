@@ -54,7 +54,7 @@ fn sweep_input(params: &SweepSemanticDuplicatesParams) -> Result<SweepInput, epi
 /// `session`'s connection, attributed to `acting_agent`.
 ///
 /// # Errors
-/// A malformed `agent_scope` entry ([`sweep_input`]), or the sweep's read
+/// A malformed `agent_scope` entry (`sweep_input`), or the sweep's read
 /// failure.
 pub async fn sweep(
     session: &mut epigraph_db::MaintenanceSession<'_>,
