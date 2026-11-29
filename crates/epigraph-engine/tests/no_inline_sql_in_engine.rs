@@ -54,7 +54,7 @@ use std::path::{Path, PathBuf};
 /// Production inline-SQL statements per file, as
 /// `(path relative to epigraph-engine/src, count)`, sorted by path.
 const REGISTER: &[(&str, usize)] = &[
-    ("edge_factor.rs", 3),
+    ("edge_factor.rs", 1),
     ("matching/blocker/compound_nbhd.rs", 1),
     ("matching/blocker/content_hash_prefix.rs", 1),
     ("matching/blocker/embedding_ann.rs", 1),
@@ -78,8 +78,10 @@ const REGISTER: &[(&str, usize)] = &[
 /// `supersede_delta.rs`'s statements moved into
 /// `epigraph_db::repos::supersede_delta::SupersedeDeltaRepository`
 /// (`supersede_delta.rs` 8 -> 0, row removed; `supersede_delta/r173.rs` keeps
-/// its 3).
-const HIGH_WATER: usize = 26;
+/// its 3). Lowered to 24 when `edge_factor.rs`'s source-interval and
+/// `is_current` reads became viewer-spliced `ClaimRepository` reads
+/// (`edge_factor.rs` 3 -> 1; `edge_source_is_intra` keeps its DOI read).
+const HIGH_WATER: usize = 24;
 
 /// The token that marks an inline query. Same needle as
 /// `epigraph-api/tests/no_inline_sql_in_routes.rs::QUERY_TOKEN`.

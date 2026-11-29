@@ -264,7 +264,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "MassFunctionRepository::store_in_slot",
             "edge_intra_locality_factor",
             "edge_source_is_intra",
-            "sqlx::query_as(SELECT).fetch_optional",
         ],
     ),
     // keyed: whether the edge the caller just wrote is in force.
@@ -300,13 +299,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "MassFunctionRepository::update_claim_belief",
             "MassFunctionRepository::update_claim_classification",
         ],
-    ),
-    // keyed: `is_current` of the claim `roles_batch` just read through the
-    // viewer (an unreadable claim answers `NotVisible` before it).
-    (
-        "edge_factor.rs",
-        "vacate_refusal",
-        &["sqlx::query_scalar(SELECT).fetch_optional"],
     ),
     // write
     (
