@@ -726,11 +726,15 @@ async fn a_symmetric_reference_needs_authority_over_both_workflows(pool: PgPool)
     .expect("a workflow may declare another agent's public workflow a prerequisite");
 }
 
-/// A reference stored public whose OTHER end later went group-private: the
-/// reference edge stays public, so only the reader's check on the other
-/// workflow keeps that workflow's name and goal from an outsider. A member
-/// still sees it. Also: `at_step` is an `invokes`-only field, so a
-/// `depends_on` carrying an `at_step` property reads back without one.
+/// A reference stored public whose OTHER end later went group-private. Since
+/// migration 368 the re-tenant narrows the reference edge itself into the
+/// workflow's group, so an outsider no longer reads it at all. An edge left
+/// public by a re-tenant made before 368 (no one-time re-meet) still relies
+/// on the reader's check on the other workflow, which is what keeps that
+/// workflow's name and goal from an outsider; that case is rebuilt with the
+/// trigger disabled. A member sees the reference in both. Also: `at_step` is
+/// an `invokes`-only field, so a `depends_on` carrying an `at_step` property
+/// reads back without one.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_reference_to_a_workflow_gone_private_is_named_to_members_only(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -751,41 +755,105 @@ async fn a_reference_to_a_workflow_gone_private_is_named_to_members_only(pool: P
             .await
             .expect("the prerequisite is written");
     }
-    make_private(&pool, gone).await;
-    let (vis,): (String,) = sqlx::query_as(
-        "SELECT visibility::text FROM edges WHERE source_id = $1 AND target_id = $2 \
-           AND relationship = 'depends_on'",
-    )
-    .bind(asker)
-    .bind(gone)
-    .fetch_one(&pool)
-    .await
-    .expect("the edge");
-    assert_eq!(vis, "public", "the reference edge itself stays public");
-
+    let gone_group = make_private(&pool, gone).await;
+    assert_eq!(
+        reference_tenancy(&pool, asker, gone).await,
+        ("group".to_string(), Some(gone_group)),
+        "migration 368: the reference edge is narrowed with the workflow it names"
+    );
     let goal = goal_of(&pool, asker).await;
+    assert_named_to_members_only(
+        (&server, &viewer),
+        (&outsider, &outsider_viewer),
+        &goal,
+        asker,
+        gone,
+        stays,
+    )
+    .await;
+
+    // The same reference left public by a re-tenant made before 368.
+    let stale = store(&server, &["stale private step"]).await;
+    do_link_hierarchical(
+        &server,
+        &viewer,
+        link(asker, "workflow", stale, "workflow", "depends_on"),
+        None,
+    )
+    .await
+    .expect("the second prerequisite is written");
+    sqlx::raw_sql("ALTER TABLE workflows DISABLE TRIGGER workflows_edges_inherit_tenancy")
+        .execute(&pool)
+        .await
+        .expect("disable 368's trigger");
+    make_private(&pool, stale).await;
+    sqlx::raw_sql("ALTER TABLE workflows ENABLE TRIGGER workflows_edges_inherit_tenancy")
+        .execute(&pool)
+        .await
+        .expect("re-enable 368's trigger");
+    assert_eq!(
+        reference_tenancy(&pool, asker, stale).await.0,
+        "public",
+        "calibration: without the trigger the reference edge stays public"
+    );
+    assert_named_to_members_only(
+        (&server, &viewer),
+        (&outsider, &outsider_viewer),
+        &goal,
+        asker,
+        stale,
+        stays,
+    )
+    .await;
+}
+
+/// The `depends_on` edge from `source` to `target`: (visibility, owner group).
+async fn reference_tenancy(pool: &PgPool, source: Uuid, target: Uuid) -> (String, Option<Uuid>) {
+    sqlx::query_as(
+        "SELECT visibility::text, owner_group_id FROM edges WHERE source_id = $1 \
+           AND target_id = $2 AND relationship = 'depends_on'",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(pool)
+    .await
+    .expect("the edge")
+}
+
+/// `asker`'s prerequisites as a member reads them (both `gone` and `stays`)
+/// and as an outsider does (`stays` only, and `gone` named nowhere).
+async fn assert_named_to_members_only(
+    (server, viewer): (
+        &epigraph_mcp::EpiGraphMcpFull,
+        &epigraph_db::visibility::Viewer,
+    ),
+    (outsider, outsider_viewer): (
+        &epigraph_mcp::EpiGraphMcpFull,
+        &epigraph_db::visibility::Viewer,
+    ),
+    goal: &str,
+    asker: Uuid,
+    gone: Uuid,
+    stays: Uuid,
+) {
     let s = |u: Uuid| u.to_string();
     let public_view: Vec<RefShape> =
         vec![("depends_on".into(), "outgoing".into(), s(stays), None, None)];
-    let member_view = {
-        let mut v = public_view.clone();
-        v.push(("depends_on".into(), "outgoing".into(), s(gone), None, None));
-        v.sort();
-        v
-    };
     for answer in [
-        find_hierarchical(&server, &viewer, &goal).await,
-        find_flat_and_hierarchical(&server, &viewer, &goal).await,
+        find_hierarchical(server, viewer, goal).await,
+        find_flat_and_hierarchical(server, viewer, goal).await,
     ] {
-        assert_eq!(
-            shape(&references_of(&answer, asker)),
-            member_view,
-            "a member sees both prerequisites: {answer}"
-        );
+        let refs = shape(&references_of(&answer, asker));
+        for want in [
+            &public_view[0],
+            &("depends_on".into(), "outgoing".into(), s(gone), None, None),
+        ] {
+            assert!(refs.contains(want), "a member sees {want:?}: {answer}");
+        }
     }
     for answer in [
-        find_hierarchical(&outsider, &outsider_viewer, &goal).await,
-        find_flat_and_hierarchical(&outsider, &outsider_viewer, &goal).await,
+        find_hierarchical(outsider, outsider_viewer, goal).await,
+        find_flat_and_hierarchical(outsider, outsider_viewer, goal).await,
     ] {
         assert_eq!(
             shape(&references_of(&answer, asker)),

@@ -5595,7 +5595,9 @@ the commit that closes it. No block is open.
   the meet; a widening leaves them; the opt-out, exact value only; the undo),
   `epigraph-api/tests/tenancy_trigger_boot_refusal.rs` (dropped and disabled refused, undone
   boots), the trigger counts in `tenancy_triggers.rs` and `locked_decisions.rs` (22 to 23) and
-  `epigraph-cli/tests/operator_reown_workflows.rs` (unchanged; it fails without the opt-out).
+  `epigraph-cli/tests/operator_reown_workflows.rs` (unchanged; it fails without the opt-out) and
+  `epigraph-mcp/tests/workflow_references.rs` (a reference edge to a workflow made private is
+  narrowed with it; an edge left public by a re-tenant before 368 is still named to members only).
   Undo: `docs/runbooks/368-undo.sql` (drops the trigger and the function; re-met edges stay
   re-met). **Deploy order:** the operator binary with this change before or with the migration
   (an older `reown-workflows --apply` on a 368 database is refused by its own census, nothing
