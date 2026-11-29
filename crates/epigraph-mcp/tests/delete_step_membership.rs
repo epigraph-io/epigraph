@@ -250,6 +250,59 @@ async fn a_deleted_step_comes_back_through_add_step(pool: PgPool) {
     assert_eq!(read_order(&pool, &viewer, wf).await, [A, C, B]);
 }
 
+/// Replacing the LAST step: `delete_step` retires its edge, and an append
+/// then takes the same `plan_index` (a retired edge takes no part in where a
+/// new item goes). The outcome reports' step mapping must still reach the
+/// appended step: the retired edge whose ordinal a live edge now holds is no
+/// hole, so it must not read as a repeated ordinal that cuts the plan there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn replacing_the_last_step_keeps_every_step_attributable(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let (caller, _group) = fixture::seed_agent_with_group(&pool, "delete-step-replace").await;
+    let canonical = format!("delete-step-replace-{}", Uuid::new_v4());
+    let wf = ingest(&pool, &viewer, &canonical, &[A, B, C]).await;
+    let (a, _, _, _) = step(&pool, wf, A).await;
+    let (b, _, _, _) = step(&pool, wf, B).await;
+    let (c, c_lineage, _, _) = step(&pool, wf, C).await;
+    let index_of = |claim: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT properties->>'plan_index' FROM edges \
+                  WHERE source_id = $1 AND target_id = $2 AND relationship = 'executes' \
+                  ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(wf)
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("plan_index")
+        }
+    };
+    let c_index = index_of(c).await;
+
+    delete(&pool, &canonical, c_lineage)
+        .await
+        .expect("delete_step");
+    assert!(!add(&pool, caller, &canonical, X, None).await);
+    let (x, _, _, _) = step(&pool, wf, X).await;
+    assert_eq!(
+        index_of(x).await,
+        c_index,
+        "PRECONDITION: the append reuses the retired edge's plan_index"
+    );
+
+    assert_eq!(read_order(&pool, &viewer, wf).await, [A, B, X]);
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert_eq!(
+        epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut conn, &viewer, wf)
+            .await
+            .expect("plan_step_claim_ids"),
+        [a, b, x],
+        "the appended step is attributable in the outcome reports"
+    );
+}
+
 /// The step claim is shared by every generation that keeps its text; deleting
 /// it from the head leaves an older generation's plan as it was.
 #[sqlx::test(migrations = "../../migrations")]
