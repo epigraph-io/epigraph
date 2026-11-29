@@ -200,6 +200,22 @@ name = "atomicity_sweep"
 path = "src/bin/atomicity_sweep.rs"
 required-features = ["db"]
 
+# Backlog 8c0cae6f: the sampled atom-faithfulness audit. Samples atoms whose
+# paragraph edge was written within --window, asks the NLI service
+# (NLI_SERVICE_URL) whether the paragraph entails each, and labels the ones no
+# audience paragraph entails `atom-unfaithful`. Dry run unless --apply;
+# maintenance connection.
+[[bin]]
+name = "atom_faithfulness_audit"
+path = "src/bin/atom_faithfulness_audit.rs"
+required-features = ["db"]
+
+# The audit's library on a fresh database with a pair-keyed mock NLI.
+[[test]]
+name = "atom_faithfulness_audit"
+path = "tests/atom_faithfulness_audit.rs"
+required-features = ["db"]
+
 [[bin]]
 name = "prune_recall_events"
 path = "src/bin/prune_recall_events.rs"
