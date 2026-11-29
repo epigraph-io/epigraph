@@ -22,19 +22,24 @@
 //!
 //! | class | the factor |
 //! |---|---|
-//! | `X_decomposes_to` | is a decomposition's (keyed or edge relationship `decomposes_to`): `decomposes_to_factor_sweep`'s, NEVER this verb's |
+//! | `X_decomposes_to` | is one BP never reads (`NOT bp_readable_factor_sql()`: keyed `decomposes_to`, or a legacy row on a decomposition pair): `decomposes_to_factor_sweep`'s set exactly, NEVER this verb's |
 //! | `E_retired_or_missing_claim` | names a variable that is no claim, or a claim that is not current |
 //! | `A_null_source_edge` | has no `source_edge_id` |
 //! | `A2_unparseable_source_edge` | has a `source_edge_id` that is not a uuid |
 //! | `B_dangling_edge` | names an edge that does not exist |
 //! | `C1_pair_mismatch` | is not exactly its edge's sorted claim pair (or the edge is not claim-to-claim) |
-//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none) |
+//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads |
 //! | `C3_potential_mismatch` | has a potential other than today's mapping (with the cross-source matcher's score override) |
 //! | `D_edge_retracted` | names an edge that is no longer in force |
 //! | `OK` | matches its edge |
 //!
 //! The A-D order and their tests restate the read-only measurement the
-//! operator ran before ruling. E is decided before A-D because a factor on a
+//! operator ran before ruling, with one difference: that measurement put
+//! every factor keyed to a `decomposes_to` EDGE in X, but BP reads such a row
+//! unless its own key says `decomposes_to`, and the sweep (which takes exactly
+//! the rows BP does not read) never selects it. X here is the sweep's set
+//! exactly, so no factor BP reads is left to neither tool: such a row is C2,
+//! and its regeneration mints nothing. E is decided before A-D because a factor on a
 //! missing or retired claim can be neither kept nor regenerated (the mint
 //! skips an edge with a non-current endpoint), so the A-D counts are the
 //! measurement's minus the rows E takes; the dry run prints, for each E row,
@@ -98,6 +103,7 @@
 //! (`operator.factors_audit_reversed`); a dry run writes and rolls back.
 
 use anyhow::{anyhow, bail, Context};
+use epigraph_db::repos::factor::bp_readable_factor_sql;
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use serde_json::{json, Value};
 use sqlx::PgConnection;
@@ -225,7 +231,8 @@ fn classify_sql(restrict: bool) -> String {
                     CASE WHEN f.properties->>'source_edge_id'
                               ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
                          THEN (f.properties->>'source_edge_id')::uuid END AS seid,
-                    f.properties ? 'source_edge_id' AS has_key
+                    f.properties ? 'source_edge_id' AS has_key,
+                    NOT ({readable}) AS hidden
                FROM factors f
               {filter}
          ), j AS (
@@ -258,16 +265,15 @@ fn classify_sql(restrict: bool) -> String {
                ) m ON e.id IS NOT NULL
          ), k AS (
              SELECT j.id, j.seid, j.description,
-                    CASE WHEN lower(COALESCE(j.properties->>'relationship', '')) = 'decomposes_to'
-                           OR lower(COALESCE(j.relationship, '')) = 'decomposes_to'
-                           THEN 'X_decomposes_to'
+                    CASE WHEN j.hidden THEN 'X_decomposes_to'
                          WHEN NOT j.has_key THEN 'A_null_source_edge'
                          WHEN j.seid IS NULL THEN 'A2_unparseable_source_edge'
                          WHEN j.edge_id IS NULL THEN 'B_dangling_edge'
                          WHEN j.source_type <> 'claim' OR j.target_type <> 'claim'
                            OR cardinality(j.variable_ids) <> 2
                            OR j.variable_ids <> j.edge_pair THEN 'C1_pair_mismatch'
-                         WHEN j.map_ft IS NULL OR j.factor_type <> j.map_ft THEN 'C2_type_mismatch'
+                         WHEN j.map_ft IS NULL OR j.factor_type <> j.map_ft
+                           OR lower(j.relationship) = 'decomposes_to' THEN 'C2_type_mismatch'
                          WHEN j.potential <> j.map_pot THEN 'C3_potential_mismatch'
                          WHEN NOT j.edge_in_force THEN 'D_edge_retracted'
                          ELSE 'OK' END AS kit_cls,
@@ -290,6 +296,7 @@ fn classify_sql(restrict: bool) -> String {
           ORDER BY id"#,
         filter = if restrict { "WHERE f.id = ANY($1)" } else { "" },
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE,
+        readable = bp_readable_factor_sql(),
     )
 }
 

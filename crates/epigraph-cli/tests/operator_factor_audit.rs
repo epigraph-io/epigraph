@@ -189,6 +189,8 @@ struct Fx {
     /// (edge, the trigger's original factor columns) for the C rows.
     regen: Vec<(Uuid, String)>,
     x: Uuid,
+    /// The decomposition edge whose (BP-read) factor is C2.
+    e_dec: Uuid,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -300,6 +302,25 @@ async fn seed(pool: &PgPool) -> Fx {
         "a decomposition",
     )
     .await;
+    // A factor keyed to a DECOMPOSITION edge whose own key does not say so:
+    // BP reads it (its key is not `decomposes_to`), so it is not the
+    // decomposition sweep's; type, pair and potential are the old mapping's,
+    // so only the edge's relationship makes it a mismatch (C2).
+    let e_dec = edge(pool, k[5], k[7], "decomposes_to", "{}").await;
+    let dec: Uuid = sqlx::query_scalar(
+        "INSERT INTO factors (factor_type, variable_ids, potential, description, properties) \
+         SELECT 'directional_support', \
+                ARRAY[LEAST(e.source_id, e.target_id), GREATEST(e.source_id, e.target_id)], \
+                jsonb_build_object('forward_strength', 0.0::float8, 'reverse_strength', 0.6::float8, \
+                                   'source_var', e.source_id::text), \
+                format('Auto-generated from supports edge %s', e.id), \
+                jsonb_build_object('source_edge_id', e.id, 'relationship', 'supports') \
+           FROM edges e WHERE e.id = $1 RETURNING id",
+    )
+    .bind(e_dec)
+    .fetch_one(pool)
+    .await
+    .expect("forge a factor on a decomposition edge");
     Fx {
         operator,
         ok,
@@ -312,9 +333,11 @@ async fn seed(pool: &PgPool) -> Fx {
             ("C3", c3),
             ("D", d),
             ("E", e),
+            ("C2", dec),
         ],
         regen,
         x,
+        e_dec,
     }
 }
 
@@ -351,7 +374,7 @@ async fn factor_audit_repairs_each_class_and_reverses_exactly(pool: PgPool) {
         "A2_unparseable_source_edge\t1\tdelete",
         "B_dangling_edge\t1\tdelete",
         "C1_pair_mismatch\t1\tdelete and regenerate",
-        "C2_type_mismatch\t1\tdelete and regenerate",
+        "C2_type_mismatch\t2\tdelete and regenerate",
         "C3_potential_mismatch\t1\tdelete and regenerate",
         "D_edge_retracted\t1\tdelete",
     ] {
@@ -363,7 +386,7 @@ async fn factor_audit_repairs_each_class_and_reverses_exactly(pool: PgPool) {
     }
     assert!(
         r.stdout.contains("E-FROM\tA_null_source_edge\t1")
-            && r.stdout.contains("SELECTED-FACTORS\t8"),
+            && r.stdout.contains("SELECTED-FACTORS\t9"),
         "{}",
         r.show()
     );
@@ -376,10 +399,13 @@ async fn factor_audit_repairs_each_class_and_reverses_exactly(pool: PgPool) {
     assert_eq!(factors(&pool).await, before, "a dry run writes nothing");
 
     let applied = dir.join("apply.jsonl");
+    let e_dec_s = fx.e_dec.to_string();
     let r = audit(&pool, fx.operator, ALL, &applied, Some(&dry)).await;
     assert_eq!(r.code, 0, "{}", r.show());
     assert!(
-        r.stdout.contains("deleted: 8") && r.stdout.contains("regenerated (minted): 3"),
+        r.stdout.contains("deleted: 9")
+            && r.stdout.contains("regenerated (minted): 3")
+            && line_with(&r.stdout, "REGENERATED-NONE\t", &[&e_dec_s]),
         "{}",
         r.show()
     );
