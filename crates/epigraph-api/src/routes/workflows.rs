@@ -3418,14 +3418,32 @@ async fn api_reporter_standing(
     )
     .await
     {
-        Ok(grant) => Ok(match grant.arm {
-            ApiWorkflowArm::Submitter | ApiWorkflowArm::Operator | ApiWorkflowArm::Admin => {
-                epigraph_db::ReporterStanding::Promoting
+        Ok(grant) => {
+            // The admin arm moves the promotion sample of a workflow it does
+            // not own: audited on this transaction, as every admin workflow
+            // write is (the MCP twin does the same). Reached only by a
+            // recorded report (a replay returns before the standing is read).
+            if let (true, Some(admin)) = (grant.is_admin(), auth.agent_id) {
+                audit_api_admin_workflow_write(
+                    conn,
+                    auth,
+                    admin,
+                    "report_hierarchical_outcome",
+                    workflow_id,
+                    grant.owner,
+                    serde_json::json!({ "counts_for_promotion": true }),
+                )
+                .await?;
             }
-            ApiWorkflowArm::Delegate(_) | ApiWorkflowArm::OwnerGroupWriter(_) => {
-                epigraph_db::ReporterStanding::PlanTenant
-            }
-        }),
+            Ok(match grant.arm {
+                ApiWorkflowArm::Submitter | ApiWorkflowArm::Operator | ApiWorkflowArm::Admin => {
+                    epigraph_db::ReporterStanding::Promoting
+                }
+                ApiWorkflowArm::Delegate(_) | ApiWorkflowArm::OwnerGroupWriter(_) => {
+                    epigraph_db::ReporterStanding::PlanTenant
+                }
+            })
+        }
         // A failed read is a failed report; a refusal is a reader without
         // authority (the refusal paths write nothing).
         Err(e @ (ApiError::InternalError { .. } | ApiError::DatabaseError { .. })) => Err(e),
@@ -5319,6 +5337,121 @@ mod tests {
         let (metadata, rows) = outcome_counters_and_rows(&pool, workflow_id).await;
         assert_eq!(metadata["use_count"], 2, "both reports counted: {metadata}");
         assert_eq!(rows, 4, "the refused report wrote no step row");
+    }
+
+    /// Migration 363, the two arms the submitter / outsider test does not
+    /// reach. A writer of the workflow's owner group (not its submitter)
+    /// keeps the plan's pair and does NOT count toward promotion. A live
+    /// `claims:admin` grant keeps the plan's pair, counts, and writes exactly
+    /// one `workflows.admin_write` audit row on the report's transaction; a
+    /// replay of its key writes no second one.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn report_hierarchical_outcome_maps_the_writer_and_admin_arms(pool: PgPool) {
+        let (app, workflow_id) = outcome_fixture(&pool, "outcome-arms-http").await;
+        let (writer_group, _) = seed_outcome_reporters(&pool).await;
+        // Submitted by OTHER and owned by REPORTER's group: REPORTER is
+        // admitted through the owner-group writer arm.
+        sqlx::query(
+            "UPDATE workflows SET owner_group_id = $3, \
+                    metadata = jsonb_build_object('epigraph_submitted_by', $2::text) \
+             WHERE id = $1",
+        )
+        .bind(workflow_id)
+        .bind(OUTCOME_REPORTER_OTHER)
+        .bind(writer_group)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stamps = |details: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let rows: Vec<(uuid::Uuid, String, bool, bool)> = sqlx::query_as(
+                    "SELECT r.owner_group_id, r.visibility::text, r.reporter_owned, \
+                            r.counts_for_promotion \
+                       FROM workflow_outcome_reports r WHERE r.outcome_details = $1 \
+                     UNION ALL \
+                     SELECT be.owner_group_id, be.visibility::text, be.reporter_owned, \
+                            be.counts_for_promotion \
+                       FROM behavioral_executions be WHERE be.goal_text = $1",
+                )
+                .bind(details)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                rows
+            }
+        };
+
+        let mut body = two_step_body(None);
+        body["outcome_details"] = serde_json::json!("writer run");
+        body["goal_text"] = serde_json::json!("writer run");
+        let (status, json) =
+            post_outcome_as(app.clone(), workflow_id, body, outcome_reporter()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let plan = (writer_group, "public".to_string(), false, false);
+        assert_eq!(
+            stamps("writer run").await,
+            vec![plan.clone(), plan.clone(), plan],
+            "an owner-group writer keeps the plan's pair and does not count"
+        );
+
+        let admin_agent = uuid::Uuid::new_v4();
+        let mut admin = outcome_reporter_as(admin_agent);
+        admin.scopes.push(CLAIMS_ADMIN.to_string());
+        sqlx::query(
+            "INSERT INTO agents (id, public_key, display_name) \
+             VALUES ($1, decode(md5(random()::text) || md5(random()::text), 'hex'), \
+                     'outcome admin')",
+        )
+        .bind(admin_agent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                        granted_scopes, status, agent_id) \
+             VALUES ($1, $2, 'outcome admin', 'human', ARRAY['claims:admin'], \
+                     ARRAY['claims:admin'], 'active', $3)",
+        )
+        .bind(admin.client_id)
+        .bind(format!("outcome-admin-{}", admin.client_id))
+        .bind(admin_agent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let audits = || {
+            let pool = pool.clone();
+            async move {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM security_events \
+                      WHERE event_type = 'workflows.admin_write' AND agent_id = $1 \
+                        AND details->>'action' = 'report_hierarchical_outcome'",
+                )
+                .bind(admin_agent)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                n
+            }
+        };
+        let mut body = two_step_body(None);
+        body["outcome_details"] = serde_json::json!("admin run");
+        body["goal_text"] = serde_json::json!("admin run");
+        body["idempotency_key"] = serde_json::json!("admin-run-1");
+        let (status, json) =
+            post_outcome_as(app.clone(), workflow_id, body.clone(), admin.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let counted = (writer_group, "public".to_string(), false, true);
+        assert_eq!(
+            stamps("admin run").await,
+            vec![counted.clone(), counted.clone(), counted],
+            "the audited admin arm keeps the plan's pair and counts"
+        );
+        assert_eq!(audits().await, 1, "the admin's counting report is audited");
+        let (status, json) = post_outcome_as(app, workflow_id, body, admin).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["idempotent_replay"], serde_json::json!(true), "{json}");
+        assert_eq!(audits().await, 1, "a replay writes no second audit row");
     }
 
     /// A blank key is refused 400 before anything is written.

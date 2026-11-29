@@ -10,6 +10,9 @@
 //!   reads them. One report from the submitter moves the promotion sample.
 //! * A retry with the reporter's idempotency key is answered with the stored
 //!   report and moves nothing.
+//! * A writer of the plan's owner group keeps the plan's pair without
+//!   counting; a live `claims:admin` grant keeps it and counts, with one
+//!   `workflows.admin_write` audit row (none more on a replay).
 //!
 //! # Verified to fail
 //!
@@ -280,4 +283,93 @@ async fn an_outsiders_retry_replays_its_stored_report(pool: PgPool) {
     assert_eq!(again["report_id"], first["report_id"]);
     assert_eq!(use_count(&pool, wf).await, 1, "the retry moved nothing");
     assert_eq!(readable(&scoped, &o_view, "keyed").await, (1, 1));
+}
+
+/// `(owner, visibility, reporter_owned, counts_for_promotion)` of the report
+/// row and then the step rows with these details, read on the harness.
+async fn stamps(pool: &PgPool, details: &str) -> Vec<(Uuid, String, bool, bool)> {
+    sqlx::query_as(
+        "SELECT * FROM ( \
+             SELECT 0 AS k, owner_group_id, visibility::text, reporter_owned, \
+                    counts_for_promotion \
+               FROM workflow_outcome_reports WHERE outcome_details = $1 \
+             UNION ALL \
+             SELECT 1, owner_group_id, visibility::text, reporter_owned, counts_for_promotion \
+               FROM behavioral_executions WHERE goal_text = $1) s ORDER BY k",
+    )
+    .bind(details)
+    .fetch_all(pool)
+    .await
+    .expect("stamps")
+    .into_iter()
+    .map(|(_, g, v, o, c): (i32, Uuid, String, bool, bool)| (g, v, o, c))
+    .collect()
+}
+
+/// The two arms the outsider test does not reach. A writer of the plan's
+/// owner group (not its submitter) keeps the plan's pair and does NOT count
+/// toward promotion. A live `claims:admin` grant keeps the plan's pair,
+/// counts, and writes exactly one `workflows.admin_write` audit row on the
+/// report's transaction; a replay of its key writes no second one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_writer_arm_does_not_count_and_the_admin_arm_counts_audited(pool: PgPool) {
+    let scopes = ["claims:read", "claims:write"];
+    let (submitter, _s_auth, _s_view) = seed_caller(&pool, &scopes).await;
+    let (writer, w_auth, w_view) = seed_caller(&pool, &scopes).await;
+    let (admin, a_auth, a_view) =
+        seed_caller(&pool, &["claims:read", "claims:write", "claims:admin"]).await;
+    seed_admin_grant(&pool, &a_auth).await;
+    let group = personal_group_of(&pool, writer).await;
+    let wf = plan(&pool, submitter, group).await;
+    let (server, _scoped) = app_role_server(&pool).await;
+
+    report(&server, &w_view, &w_auth, wf, true, None, "writer run").await;
+    let plan_pair = (group, "public".to_string(), false, false);
+    assert_eq!(
+        stamps(&pool, "writer run").await,
+        vec![plan_pair.clone(), plan_pair],
+        "an owner-group writer keeps the plan's pair and does not count"
+    );
+
+    let audits = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM security_events \
+              WHERE event_type = 'workflows.admin_write' AND agent_id = $1 \
+                AND details->>'action' = 'report_hierarchical_outcome'",
+        )
+        .bind(admin)
+        .fetch_one(&pool)
+        .await
+        .expect("admin audits")
+    };
+    let first = report(
+        &server,
+        &a_view,
+        &a_auth,
+        wf,
+        true,
+        Some("admin-1"),
+        "admin run",
+    )
+    .await;
+    assert_eq!(first["idempotent_replay"], false, "{first}");
+    let counted = (group, "public".to_string(), false, true);
+    assert_eq!(
+        stamps(&pool, "admin run").await,
+        vec![counted.clone(), counted],
+        "the audited admin arm keeps the plan's pair and counts"
+    );
+    assert_eq!(audits().await, 1, "the admin's counting report is audited");
+    let again = report(
+        &server,
+        &a_view,
+        &a_auth,
+        wf,
+        true,
+        Some("admin-1"),
+        "admin run",
+    )
+    .await;
+    assert_eq!(again["idempotent_replay"], true, "{again}");
+    assert_eq!(audits().await, 1, "a replay writes no second audit row");
 }

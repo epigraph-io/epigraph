@@ -1544,6 +1544,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::reporter_write_group",
         ],
     ),
+    // audit: the admin arm's `workflows.admin_write` row for a report that
+    // counts toward promotion (migration 112's definer, on the report's own
+    // transaction); the authority read itself is `workflow_authority`,
+    // handed the viewer.
+    (
+        "workflows.rs",
+        "api_reporter_standing",
+        &["audit_api_admin_workflow_write"],
+    ),
     // gated (`get_by_id_with_labels`) then write on the stamped transaction.
     // The counter read on that transaction left this list when it became
     // `WorkflowRepository::flat_workflow_claim(.., &viewer, ..)` (backlog

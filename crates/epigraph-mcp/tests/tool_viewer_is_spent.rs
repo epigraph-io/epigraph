@@ -1799,6 +1799,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "unrecorded_row_owner_group_arm",
         ],
     ),
+    // audit: `audit_admin_workflow_write`, the admin arm's `workflows.admin_write`
+    // row for a report that counts toward promotion, written through migration
+    // 112's definer on the report's own transaction (it reads no tenant row).
+    // The authority read itself is `require_workflow_authority`, handed the
+    // viewer.
+    (
+        "workflow_authority.rs",
+        "standing",
+        &["audit_admin_workflow_write"],
+    ),
     // write: `BehavioralExecutionRepository::create_reported` (the step rows,
     // stamped by the database from the workflow or the reporter, migration
     // 363). standing: `standing` (the `ReporterStandingProbe`, which reads the

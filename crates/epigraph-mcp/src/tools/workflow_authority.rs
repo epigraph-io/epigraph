@@ -473,7 +473,27 @@ impl crate::tools::workflow_hierarchical::ReporterStandingProbe for ReporterAuth
         )
         .await
         {
-            Ok(grant) => Ok(reporter_standing(grant.arm)),
+            Ok(grant) => {
+                let standing = reporter_standing(grant.arm);
+                // The admin arm moves the promotion sample of a workflow it
+                // does not own: audited on this transaction, as every admin
+                // workflow write is, so the report and its audit row commit
+                // together. Reached only by a recorded report (a replay
+                // returns before the standing is read).
+                if grant.is_admin() {
+                    audit_admin_workflow_write(
+                        conn,
+                        auth,
+                        caller,
+                        "report_hierarchical_outcome",
+                        workflow_id,
+                        grant.owner,
+                        serde_json::json!({ "counts_for_promotion": true }),
+                    )
+                    .await?;
+                }
+                Ok(standing)
+            }
             // A failed read is a failed report; a refusal is a reader without
             // authority (the refusal paths write nothing and log nothing).
             Err(e) if e.code == rmcp::model::ErrorCode::INTERNAL_ERROR => Err(e),
