@@ -500,3 +500,95 @@ async fn sealed_rows_are_never_judged(pool: PgPool) {
     assert!(!has(&labels(&pool, under_sealed).await));
     assert!(has(&labels(&pool, plain_atom).await));
 }
+
+/// Make a group claim public with its owner group KEPT, as the publicize
+/// definers do. The declassify GUC is transaction-local, so the flip runs in
+/// one transaction.
+async fn publicize_keeping_owner(pool: &PgPool, claim: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE claims SET visibility = 'public' WHERE id = $1")
+        .bind(claim)
+        .execute(&mut *tx)
+        .await
+        .expect("publicize the claim");
+    tx.commit().await.unwrap();
+}
+
+const P_GRP: &str = "Group notes: loop B was drained twice before the inspection.";
+const P_PUB: &str = "The inspection report was published on Friday.";
+const A_PUB_UNDER_GRP: &str = "Loop B was never drained.";
+const A_PUB_GRP_EDGE: &str = "The inspection report was never published.";
+const A_GRP_CONTROL: &str = "Loop B was drained only once.";
+
+/// A group atom that was later PUBLICIZED keeps its owner group, so the
+/// owner-group half of each audience clause matches the group's own rows; only
+/// the `a.visibility <> 'public'` guard keeps them out. (Every other public
+/// atom in this file is world-owned, which the owner-group half already
+/// excludes.) Its group's private paragraph, and a public paragraph reached
+/// through its group's private edge, are not in its audience: it is skipped
+/// and neither row reaches the NLI. A group atom that stayed private is judged
+/// against the same private paragraph, so the skip is the atom's visibility.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicized_atom_is_not_judged_by_its_groups_private_rows(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "faithpub").await;
+    let world = fixture::world_group(&pool).await;
+    let p_grp = fixture::seed_group_claim(&pool, agent, group, P_GRP).await;
+    let p_pub = fixture::seed_public_claim(&pool, agent, P_PUB).await;
+    for p in [p_grp, p_pub] {
+        set_props(&pool, p, 2, "Paper").await;
+    }
+    let under_grp = fixture::seed_group_claim(&pool, agent, group, A_PUB_UNDER_GRP).await;
+    let grp_edge = fixture::seed_group_claim(&pool, agent, group, A_PUB_GRP_EDGE).await;
+    let control = fixture::seed_group_claim(&pool, agent, group, A_GRP_CONTROL).await;
+    for a in [under_grp, grp_edge, control] {
+        set_props(&pool, a, 3, "Paper").await;
+    }
+    // Publicized BEFORE the edges are written and forced, so nothing
+    // re-derives an edge's tenancy afterwards.
+    publicize_keeping_owner(&pool, under_grp).await;
+    publicize_keeping_owner(&pool, grp_edge).await;
+    let owners: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT visibility, owner_group_id FROM claims WHERE id = ANY($1)")
+            .bind(vec![under_grp, grp_edge])
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        owners,
+        vec![("public".to_string(), group), ("public".to_string(), group)],
+        "publicized with the owner group kept"
+    );
+    // (a) The group's private paragraph through a PUBLIC edge: only the
+    //     paragraph clause's guard hides it.
+    decomposes_owned_by(&pool, p_grp, under_grp, "public", world).await;
+    // (b) A public paragraph through the group's PRIVATE edge: only the edge
+    //     clause's guard hides it.
+    decomposes_owned_by(&pool, p_pub, grp_edge, "group", group).await;
+    // The control: a group atom under the same private paragraph.
+    decomposes_owned_by(&pool, p_grp, control, "group", group).await;
+
+    let mut nli = PairNli::default();
+    nli.on(P_GRP, A_PUB_UNDER_GRP, Some(CONTRADICT));
+    nli.on(P_PUB, A_PUB_GRP_EDGE, Some(CONTRADICT));
+    nli.on(P_GRP, A_GRP_CONTROL, Some(CONTRADICT));
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let r = audit(&pool, &viewer, &nli, &cfg(true)).await.unwrap();
+
+    let verdict_of = |id: Uuid| r.atoms.iter().find(|a| a.atom_id == id).map(|a| a.verdict);
+    assert_eq!(verdict_of(under_grp), Some(Verdict::Skipped), "{r:?}");
+    assert_eq!(verdict_of(grp_edge), Some(Verdict::Skipped), "{r:?}");
+    assert_eq!(verdict_of(control), Some(Verdict::Contradicted), "{r:?}");
+    let calls = nli.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![(P_GRP.to_string(), A_GRP_CONTROL.to_string())],
+        "only the private atom is judged by the private paragraph"
+    );
+    assert!(!has(&labels(&pool, under_grp).await));
+    assert!(!has(&labels(&pool, grp_edge).await));
+    assert!(has(&labels(&pool, control).await));
+}

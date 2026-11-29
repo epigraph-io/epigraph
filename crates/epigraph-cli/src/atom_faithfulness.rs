@@ -281,6 +281,7 @@ async fn audience_paragraphs(
            AND (p.visibility = 'public'
                 OR (a.visibility <> 'public'
                     AND p.owner_group_id = a.owner_group_id))
+           /* {VISIBILITY:a} */
            /* {EDGE_VISIBILITY:e} */
            /* {VISIBILITY:p} */
          ORDER BY a.id, p.id
