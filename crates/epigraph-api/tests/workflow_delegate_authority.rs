@@ -1009,7 +1009,7 @@ async fn a_delegate_write_is_recorded_as_delegate_not_as_an_owner_group_write(po
             .await
             .unwrap_or_else(|e| panic!("{label}: delete_step: {e}"));
         assert!(
-            truth(&pool, deleted).await < 0.5,
+            soft_deleted(&pool, deleted).await,
             "{label}: the step was soft-deleted"
         );
     }
@@ -1684,7 +1684,7 @@ async fn a_delegate_passes_the_gate_but_not_tenancy_on_a_group_it_does_not_write
             (
                 "delete_step",
                 delete_err,
-                "this session cannot write its claim, so it was not soft-deleted",
+                "cannot write the workflow's executes edge into it, so it was not removed from the plan",
             ),
         ] {
             assert!(
@@ -1771,12 +1771,28 @@ async fn a_delegate_publishes_the_next_generation_and_the_submitter_is_inherited
     }
 }
 
-async fn workflow_truth(pool: &PgPool, wf: Uuid) -> f64 {
-    sqlx::query_scalar("SELECT truth_value FROM workflows WHERE id = $1")
+/// The row's `(truth_value, retired)`: a deprecation sets `retired_at` and
+/// leaves the belief alone (migration 364, backlog 99f6dd92).
+async fn workflow_truth(pool: &PgPool, wf: Uuid) -> (f64, bool) {
+    sqlx::query_as("SELECT truth_value, retired_at IS NOT NULL FROM workflows WHERE id = $1")
         .bind(wf)
         .fetch_one(pool)
         .await
         .expect("workflow truth")
+}
+
+/// Whether `delete_step` took the step claim out of its plan: every
+/// `executes` edge into it is out of force (it retires the membership edge
+/// and does not write the claim; backlog 99f6dd92).
+async fn soft_deleted(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT count(*) > 0 AND bool_and(valid_to IS NOT NULL) FROM edges \
+          WHERE target_id = $1 AND relationship = 'executes'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("membership")
 }
 
 /// The token facts of every `workflows.caller_write` row about `wf` written by
@@ -1983,7 +1999,7 @@ async fn a_delegate_deprecates_its_operators_workflow(pool: PgPool) {
             .await
             .unwrap_or_else(|e| panic!("{label}: the delegate deprecates it: {e}"));
         assert!(
-            workflow_truth(&pool, wf).await < 0.5,
+            workflow_truth(&pool, wf).await.1,
             "{label}: deprecated: {out}"
         );
         let arms: Vec<(String, String, Option<String>)> = caller_writes(&pool, wf, w.d)

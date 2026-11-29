@@ -1,8 +1,11 @@
 //! Calibration configuration for the CDST BBA engine.
 //!
-//! Loads SciFact-calibrated constants from `calibration.toml` at the repository
-//! root. All values originate from `scripts/lib/cdst_bba.py` and are kept in
-//! sync via the TOML file (single source of truth for both Python and Rust).
+//! Loads calibration constants from `calibration.toml` at the repository
+//! root. The SciFact-calibrated values originate from `scripts/lib/cdst_bba.py`
+//! and are kept in sync via the TOML file (single source of truth for both
+//! Python and Rust). Not every key is calibrated: the edge-derived `derived_*`
+//! evidence-type weights are provisional placeholders that no SciFact fit
+//! covered (retune tracked by backlog ab17ea6e).
 
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -78,8 +81,8 @@ pub struct CalibrationConfig {
     pub evidence_type_weights: HashMap<String, f64>,
 
     /// Alias → canonical evidence-type key. Bridges the DB's
-    /// `evidence.evidence_type` vocabulary onto the SciFact-calibrated
-    /// canonical keys in `evidence_type_weights`.
+    /// `evidence.evidence_type` vocabulary (and the edge relationship
+    /// vocabulary) onto the canonical keys in `evidence_type_weights`.
     #[serde(default)]
     pub evidence_type_aliases: HashMap<String, String>,
 

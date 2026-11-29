@@ -1,5 +1,7 @@
 # Plan: BBA locality tagging — stop inferring BBA typing from source_strength
 
+**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). Phases 1a (migration 045) in #200, 1b (`scripts/backfill_locality_tag.py`) in #202, 2 (`effective_source_strength`) in #205, 3 (migration 046) in #203, 4 (per-frame weights) in #207. Whether the backfill ran is a production fact this check cannot see.
+
 Status: draft / in-flight
 Issue: #197
 Date: 2026-05-28

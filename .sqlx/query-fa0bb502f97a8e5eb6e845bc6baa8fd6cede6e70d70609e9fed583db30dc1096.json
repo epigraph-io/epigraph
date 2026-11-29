@@ -1,0 +1,73 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                INSERT INTO entities (canonical_name, type_top, type_sub, embedding, properties)\n                VALUES ($1, $2, $3, $4::vector, $5)\n                ON CONFLICT (lower(canonical_name), type_top) WHERE is_canonical = true\n                DO UPDATE SET canonical_name = entities.canonical_name\n                RETURNING id, canonical_name, type_top, type_sub, properties, is_canonical,\n                          merged_into, created_at\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "canonical_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "type_top",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 3,
+        "name": "type_sub",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "properties",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 5,
+        "name": "is_canonical",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 6,
+        "name": "merged_into",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Varchar",
+        "Text",
+        {
+          "Custom": {
+            "name": "vector",
+            "kind": "Simple"
+          }
+        },
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "fa0bb502f97a8e5eb6e845bc6baa8fd6cede6e70d70609e9fed583db30dc1096"
+}

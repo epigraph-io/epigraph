@@ -26,6 +26,9 @@
 //! * repairs with a reverse verb or an audited record:
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
+//!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
+//!   `split-paper` / `reverse-split-paper`,
+//!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -92,6 +95,10 @@
 //!         --target-group <team-uuid> --operator <uuid> [--from-group <uuid>] \
 //!         [--visibility keep|group] [--from-visibility public|group] \
 //!         --manifest-out reown-wf-1.jsonl [--apply --confirm-count N --ruling TEXT \
+//!         --reason TEXT]
+//!     epigraph-operator reown-workflows --lineage NAME --expect-target-head <workflow-uuid> \
+//!         --target-group <uuid> --operator <uuid> [--from-group <uuid>] --visibility group \
+//!         --manifest-out reown-wf-2.jsonl [--apply --confirm-count N --ruling TEXT \
 //!         --reason TEXT]
 //!     epigraph-operator reown-reverse --manifest reown-wf-1.jsonl [--apply]
 //!     epigraph-operator reown-seed claims --operator <uuid> --manifest-out seed-claims-1.jsonl \
@@ -187,6 +194,12 @@
 //!     epigraph-operator revoke-client --client <uuid> --reason TEXT [--apply]
 //!     epigraph-operator set-default-group --operator <uuid> --agent <uuid> [--agent <uuid> ...] \
 //!         (--group <uuid> | --private | --clear) [--apply]
+//!     epigraph-operator factor-audit --class B,D,E [--class C1,C2,C3] --operator <uuid> \
+//!         --manifest-out audit-dry.jsonl [--sample N]
+//!     epigraph-operator factor-audit --class ... --operator <uuid> --manifest-out audit-1.jsonl \
+//!         --apply --reviewed audit-dry.jsonl --ruling TEXT --reason TEXT
+//!     epigraph-operator factor-audit-reverse --manifest audit-1.jsonl --operator <uuid> \
+//!         --reason TEXT [--apply]
 //!     epigraph-operator privatization abort --plan <uuid> --actor <uuid> --assignment <uuid> \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator privatization revert --plan <uuid> --actor <uuid> --assignment <uuid> \
@@ -197,9 +210,10 @@ use clap::{Parser, Subcommand};
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, group_role, hide, human, legacy, link, passkey, privatization, regroup, reown,
-    reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
-    role_restore, system_agent, team_group, workflow_submitter, write_scopes,
+    evidence_edges, factor_audit, group_role, hide, human, legacy, link, passkey, privatization,
+    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
+    retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
+    workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1141,6 +1155,59 @@ enum Command {
         #[arg(long)]
         refuse_irreversible: bool,
     },
+    /// Classify the belief-propagation factors that do not match the edge
+    /// they name (A null source edge, A2 unparseable, B dangling, C1 pair, C2
+    /// type, C3 potential mismatch, D retracted edge, E a missing or retired
+    /// claim; the decomposition rows are never touched), and, with `--apply`,
+    /// delete the selected classes (C1-C3: delete, then mint the edge's factor
+    /// afresh with the edge trigger's mapping). A dry run writes the review
+    /// manifest; an apply deletes exactly what that reviewed dry run listed,
+    /// or nothing. Reversed exactly by `factor-audit-reverse`.
+    FactorAudit {
+        /// The classes to select (repeatable, or comma-separated): A, A2, B,
+        /// C1, C2, C3, D, E, or their full names.
+        #[arg(long = "class", required = true)]
+        classes: Vec<String>,
+        /// The person's agent id the act is attributed to (the audit row).
+        #[arg(long)]
+        operator: Uuid,
+        /// Where to write the manifest (must not exist): the review on a dry
+        /// run, the undo record on an apply (fsynced before the first write).
+        #[arg(long)]
+        manifest_out: PathBuf,
+        /// Perform the repair. Needs `--reviewed`, `--ruling`, `--reason`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's manifest: the live selection must
+        /// equal it, id for id and class for class.
+        #[arg(long)]
+        reviewed: Option<PathBuf>,
+        /// The decision this act carries out (manifest and audit row).
+        #[arg(long, default_value = "")]
+        ruling: String,
+        /// Why (manifest and audit row).
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// How many ids per class the run prints.
+        #[arg(long, default_value_t = 3)]
+        sample: usize,
+    },
+    /// Reverse one applied `factor-audit` manifest exactly (remove the
+    /// factors it minted, put back every factor it deleted, whole), or refuse
+    /// it whole and write nothing.
+    FactorAuditReverse {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The person's agent id the reversal is attributed to.
+        #[arg(long)]
+        operator: Uuid,
+        /// Why (audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Perform the reversal (otherwise it runs and rolls back).
+        #[arg(long)]
+        apply: bool,
+    },
     /// Move listed workflow LINEAGES (every generation, the plan claims they
     /// execute, the rows those carry, and their plan edges) out of the source
     /// group into a TEAM group, keeping every row's visibility
@@ -1152,8 +1219,26 @@ enum Command {
     ReownWorkflows {
         /// One `workflows.canonical_name` per line (`#` comments and blank
         /// lines ignored); only these lineages are ever touched.
-        #[arg(long)]
-        canonical_names_file: PathBuf,
+        #[arg(long, required_unless_present = "lineage", conflicts_with = "lineage")]
+        canonical_names_file: Option<PathBuf>,
+        /// Move ONE lineage into a target that already owns a generation of
+        /// it (a lineage every other act holds by design: the target may own
+        /// it natively). A catch-up MOVE (needs `--visibility group`, never
+        /// `--from-visibility group` or `--after-manifest`): the source's
+        /// public and private generations and their own rows narrow into the
+        /// target's private state beside the target's generations, which are
+        /// recorded as seen and never written. The dry run lists the source's
+        /// generations, the target's, and the target's head (its highest
+        /// generation there); a run is refused, with nothing written, unless
+        /// that head is `--expect-target-head`. A sealed row holds the
+        /// lineage. Audited and reversed exactly like every reown-workflows
+        /// act.
+        #[arg(long, requires = "expect_target_head")]
+        lineage: Option<String>,
+        /// With `--lineage`: the target's head of the lineage (a `workflows`
+        /// id) that the operator reviewed in the dry run.
+        #[arg(long, requires = "lineage")]
+        expect_target_head: Option<Uuid>,
         /// The team group the lineages move into: active, `kind = 'team'`, and
         /// `--operator` is a live admin of it. Or the source group itself, for
         /// an in-place narrowing (needs `--visibility group`).
@@ -1542,6 +1627,105 @@ enum Command {
         #[arg(long)]
         allow_truncated_tail: bool,
     },
+    /// Retract ONE direction of every reciprocal claim pair of a relationship
+    /// (backlog 9f9c96a2; only `corroborates`): the edge from the EARLIER
+    /// claim is retracted and the one from the later claim kept. Later is
+    /// decided by (1) the publication date of each claim's paper, (2)
+    /// `claims.created_at`, (3) the lexically larger claim id, recorded as a
+    /// tie. Dry run (default) is read-only and prints every pair, its kept
+    /// and retracted edges and the deciding step. Reversed by
+    /// `reverse-reciprocal-edges --manifest`.
+    RetractReciprocalEdges {
+        /// The relationship (case-folded); only `corroborates` is accepted.
+        #[arg(long)]
+        relationship: String,
+        /// Retract. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_retract`, repeated back.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist; nor may
+        /// `<file>.claims`, the touched claims). Required under `--apply`.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Pairs per transaction.
+        #[arg(long, default_value_t = 500)]
+        batch_size: usize,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the read-only census.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+    },
+    /// Reverse a `retract-reciprocal-edges` run from its manifest: put back
+    /// in force exactly the edges it retracted, each only while it still
+    /// runs between the recorded endpoints and carries the exact `valid_to`
+    /// the run left. Dry run rolls back.
+    ReverseReciprocalEdges {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, every batch is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for each batch.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Split a placeholder-keyed paper that merged several works into one
+    /// paper per work (backlog 4ef74e83): each work's thesis subtrees move to
+    /// a new `urn:epigraph:doc:` paper, their `asserts` edges and
+    /// `ingested_claim` records re-pointed with their ingest markers kept.
+    /// The dry run (default, read-only) proposes the works from each
+    /// thesis's ingest provenance (`--works-out`); `--apply` takes only a
+    /// reviewed works file. Reversed by `reverse-split-paper --manifest`.
+    SplitPaper {
+        /// The merged paper's id.
+        #[arg(long)]
+        paper: Uuid,
+        /// The reviewed works file: `<thesis id> TAB <work label> [TAB
+        /// <title>]` per line. Required under `--apply`.
+        #[arg(long)]
+        works: Option<PathBuf>,
+        /// Write the proposed works file here (a new file).
+        #[arg(long)]
+        works_out: Option<PathBuf>,
+        /// Split. Without it, the plan only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_move` (same works file).
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the split's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `split-paper` run from its manifest: re-point every
+    /// recorded edge back to the merged paper (only while it is where the run
+    /// left it) and delete each work paper the run created once nothing
+    /// names it. Dry run rolls back.
+    ReverseSplitPaper {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the reversal's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
 }
 
 /// The two acts of `reown-seed`.
@@ -1810,6 +1994,29 @@ async fn main_inner() -> anyhow::Result<i32> {
     if let Command::DeleteFrames { reason, .. } = &cli.command {
         delete_frames::validate_reason(reason)?;
     }
+    // factor-audit's options, refused before any connection.
+    if let Command::FactorAudit {
+        classes,
+        operator: op,
+        manifest_out,
+        apply,
+        reviewed,
+        ruling,
+        reason,
+        sample,
+    } = &cli.command
+    {
+        factor_audit::validate(&factor_audit::Options {
+            classes: factor_audit::parse_classes(classes)?,
+            manifest_out: manifest_out.clone(),
+            apply: *apply,
+            reviewed: reviewed.clone(),
+            operator: *op,
+            ruling: ruling.clone(),
+            reason: reason.clone(),
+            sample: *sample,
+        })?;
+    }
     // A grant names its window explicitly; refused before any connection.
     let window = if let Command::GrantRole {
         role,
@@ -1854,6 +2061,8 @@ async fn main_inner() -> anyhow::Result<i32> {
     // reown-workflows' options, likewise refused before any connection.
     let reown_wf_opts = if let Command::ReownWorkflows {
         canonical_names_file,
+        lineage,
+        expect_target_head,
         target_group,
         visibility,
         from_visibility,
@@ -1872,6 +2081,8 @@ async fn main_inner() -> anyhow::Result<i32> {
     {
         let o = reown_workflows::Options {
             names_file: canonical_names_file.clone(),
+            lineage: lineage.clone(),
+            expect_target_head: *expect_target_head,
             target: *target_group,
             operator: *op,
             from_group: *from_group,
@@ -1889,7 +2100,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             from_seed: false,
         };
         reown_workflows::validate(&o)?;
-        let names = reown_workflows::read_names_file(canonical_names_file)?;
+        let names = reown_workflows::read_names(&o)?;
         Some((o, names))
     } else {
         None
@@ -1927,7 +2138,9 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &common.reason,
             )?;
             let o = reown_workflows::Options {
-                names_file: PathBuf::new(),
+                names_file: None,
+                lineage: None,
+                expect_target_head: None,
                 target: *target_group,
                 operator: common.operator,
                 from_group: None,
@@ -2048,6 +2261,60 @@ async fn main_inner() -> anyhow::Result<i32> {
             statement_timeout: statement_timeout.clone(),
         };
         evidence_edges::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // retract-reciprocal-edges' options, likewise refused before any connection.
+    let reciprocal_opts = if let Command::RetractReciprocalEdges {
+        relationship,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        batch_size,
+        lock_timeout,
+        statement_timeout,
+    } = &cli.command
+    {
+        let o = reciprocal_edges::Options {
+            relationship: relationship.trim().to_lowercase(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            batch_size: *batch_size,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
+        };
+        reciprocal_edges::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // split-paper's options, likewise refused before any connection.
+    let split_opts = if let Command::SplitPaper {
+        paper,
+        works,
+        works_out,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = split_paper::Options {
+            paper: *paper,
+            works: works.clone(),
+            works_out: works_out.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            lock_timeout: lock_timeout.clone(),
+        };
+        split_paper::validate(&o)?;
         Some(o)
     } else {
         None
@@ -3290,6 +3557,45 @@ async fn main_inner() -> anyhow::Result<i32> {
             }
             (None, None) => unreachable!("built above"),
         },
+        Command::FactorAudit {
+            classes,
+            operator: op,
+            manifest_out,
+            apply,
+            reviewed,
+            ruling,
+            reason,
+            sample,
+        } => {
+            let opts = factor_audit::Options {
+                classes: factor_audit::parse_classes(&classes)?,
+                manifest_out,
+                apply,
+                reviewed,
+                operator: op,
+                ruling,
+                reason,
+                sample,
+            };
+            factor_audit::validate(&opts)?;
+            factor_audit::run(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::FactorAuditReverse {
+            manifest,
+            operator: op,
+            reason,
+            apply,
+        } => {
+            let opts = factor_audit::ReverseOptions {
+                manifest,
+                apply,
+                operator: op,
+                reason,
+            };
+            factor_audit::reverse(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
+        }
         Command::ReownWorkflows { .. } => {
             let (opts, names) = reown_wf_opts.expect("built above");
             let report = reown_workflows::run(&mut conn, &opts, &names, &mut stdout).await?;
@@ -3566,6 +3872,49 @@ async fn main_inner() -> anyhow::Result<i32> {
             } else {
                 0
             })
+        }
+        Command::RetractReciprocalEdges { .. } => {
+            let opts = reciprocal_opts.expect("built above");
+            let report =
+                reciprocal_edges::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(if report.batch_failure.is_none() { 0 } else { 2 })
+        }
+        Command::ReverseReciprocalEdges {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            reciprocal_edges::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(0)
+        }
+        Command::SplitPaper { .. } => {
+            let opts = split_opts.expect("built above");
+            split_paper::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::ReverseSplitPaper {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            split_paper::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(0)
         }
     }
 }

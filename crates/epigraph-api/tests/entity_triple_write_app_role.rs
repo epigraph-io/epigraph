@@ -234,3 +234,125 @@ async fn a_strangers_batch_is_refused_on_the_application_role(pool: PgPool) {
     assert!(tenancy_of_rows(&pool, "triples", mine).await.is_empty());
     assert!(tenancy_of_rows(&pool, "triples", theirs).await.is_empty());
 }
+
+/// Backlog 093289b5: `POST /api/v1/entities` is insert-only. Writer A creates
+/// `("Foo …", Organism)` with `{a: 1}`; writer B, in another group and with
+/// only `claims:write`, posts the same pair in another case with an
+/// overlapping and a new property key and a `type_sub`. B gets A's row back,
+/// and the stored row keeps A's spelling, `type_sub` and properties: neither a
+/// rewrite nor a merge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_writer_cannot_rewrite_an_existing_canonical_entity(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (writer_a, group_a) = seed_agent_with_group(&pool, "093-writer-a").await;
+    let (writer_b, group_b) = seed_agent_with_group(&pool, "093-writer-b").await;
+    assert_ne!(group_a, group_b, "CALIBRATION: the writers share no group");
+    let tag = Uuid::new_v4().simple().to_string();
+    let name_a = format!("Foo {tag}");
+
+    let Json(first) = create_entity(
+        State(state.clone()),
+        write_scope(writer_a),
+        viewer(&pool, writer_a).await,
+        Json(CreateEntityRequest {
+            canonical_name: name_a.clone(),
+            type_top: "Organism".to_string(),
+            type_sub: None,
+            properties: Some(serde_json::json!({"a": 1})),
+        }),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("writer A's create_entity: {err:?}"));
+    assert_eq!(first.canonical_name, name_a);
+
+    let Json(second) = create_entity(
+        State(state.clone()),
+        write_scope(writer_b),
+        viewer(&pool, writer_b).await,
+        Json(CreateEntityRequest {
+            canonical_name: format!("foo {tag}"),
+            type_top: "Organism".to_string(),
+            type_sub: Some("Hijacked".to_string()),
+            properties: Some(serde_json::json!({"a": 2, "b": 3})),
+        }),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("writer B's create_entity: {err:?}"));
+    assert_eq!(second.id, first.id, "B resolved to A's canonical entity");
+    assert_eq!(second.canonical_name, name_a, "B's response renamed it");
+    assert_eq!(second.type_sub, None);
+
+    let (name, type_sub, properties): (String, Option<String>, serde_json::Value) =
+        sqlx::query_as("SELECT canonical_name, type_sub, properties FROM entities WHERE id = $1")
+            .bind(first.id)
+            .fetch_one(&pool)
+            .await
+            .expect("the stored entity");
+    assert_eq!(name, name_a, "a later writer renamed the canonical entity");
+    assert_eq!(type_sub, None);
+    assert_eq!(
+        properties,
+        serde_json::json!({"a": 1}),
+        "a later writer rewrote or merged the canonical entity's properties"
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM entities WHERE lower(canonical_name) = lower($1)")
+            .bind(&name_a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1, "the conflict arm inserted a second row");
+}
+
+/// Backlog 093289b5, the arm `POST /api/v1/entities` does not reach (it
+/// passes no embedding): `EntityRepository::upsert` with an embedding, on the
+/// application role, returns the existing canonical row with its name,
+/// properties and EMBEDDING untouched by the second writer's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_embedding_arm_keeps_the_first_writers_entity_on_the_application_role(pool: PgPool) {
+    use epigraph_db::EntityRepository;
+    let app = downgraded_pool(&pool, "epigraph_app").await;
+    let tag = Uuid::new_v4().simple().to_string();
+    let name_a = format!("Foo {tag}");
+    let emb_a = vec![0.25_f32; 1536];
+    let emb_b = vec![-0.5_f32; 1536];
+
+    let first = EntityRepository::upsert(
+        &app,
+        &name_a,
+        "Organism",
+        None,
+        Some(&emb_a),
+        serde_json::json!({"a": 1}),
+    )
+    .await
+    .expect("writer A on the application role");
+    let second = EntityRepository::upsert(
+        &app,
+        &format!("foo {tag}"),
+        "Organism",
+        None,
+        Some(&emb_b),
+        serde_json::json!({"a": 2, "b": 3}),
+    )
+    .await
+    .expect("writer B on the application role");
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.canonical_name, name_a);
+    assert_eq!(second.properties, serde_json::json!({"a": 1}));
+
+    let (name, properties, embedding_is_a): (String, serde_json::Value, bool) = sqlx::query_as(
+        "SELECT canonical_name, properties, embedding = $2::vector FROM entities WHERE id = $1",
+    )
+    .bind(first.id)
+    .bind(epigraph_db::pgvector_literal(&emb_a))
+    .fetch_one(&pool)
+    .await
+    .expect("the stored entity");
+    assert_eq!(name, name_a);
+    assert_eq!(properties, serde_json::json!({"a": 1}));
+    assert!(
+        embedding_is_a,
+        "a later writer replaced the stored embedding"
+    );
+}

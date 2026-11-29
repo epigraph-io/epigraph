@@ -832,13 +832,25 @@ async fn mcp_delete_step(
     )
 }
 
-/// Every `truth_value` of the lineage's claims, to show a refusal changed none.
-async fn lineage_truths(pool: &PgPool, lineage: Uuid) -> Vec<f64> {
-    sqlx::query_scalar("SELECT truth_value FROM claims WHERE step_lineage_id = $1 ORDER BY id")
-        .bind(lineage)
-        .fetch_all(pool)
-        .await
-        .expect("lineage truths")
+/// Every `executes` edge into the lineage's claims, as `(edge, in force)`,
+/// and every claim's `truth_value`, to show a refusal changed none of them
+/// (`delete_step` retires the membership edge; backlog 99f6dd92).
+async fn lineage_truths(pool: &PgPool, lineage: Uuid) -> (Vec<(Uuid, bool)>, Vec<f64>) {
+    let members = sqlx::query_as(
+        "SELECT e.id, e.valid_to IS NULL FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE c.step_lineage_id = $1 AND e.relationship = 'executes' ORDER BY e.id",
+    )
+    .bind(lineage)
+    .fetch_all(pool)
+    .await
+    .expect("lineage members");
+    let truths =
+        sqlx::query_scalar("SELECT truth_value FROM claims WHERE step_lineage_id = $1 ORDER BY id")
+            .bind(lineage)
+            .fetch_all(pool)
+            .await
+            .expect("lineage truths");
+    (members, truths)
 }
 
 /// `(agent_id, details)` of every `workflows.admin_write` row for `delete_step`.

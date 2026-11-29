@@ -2451,14 +2451,26 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "workflow.rs",
         "admin_deprecate_row",
-        "WRITE through migration 237's SECURITY DEFINER `epigraph_admin_deprecate_workflow_row`, \
-         for the workflow authority gate's admin arm only (the `admin_patch_claim_conn` shape). \
-         The function takes the admin from the session's `epigraph.principal_id`, re-checks the \
-         token's live `claims:admin` grant in `oauth_clients` through `client_id`, and writes \
-         `workflows.truth_value` (0.05, nothing else) plus its `workflows.admin_write` \
+        "WRITE through migration 237's SECURITY DEFINER `epigraph_admin_deprecate_workflow_row` \
+         (re-bodied by 364), for the workflow authority gate's admin arm only (the \
+         `admin_patch_claim_conn` shape). The function takes the admin from the session's \
+         `epigraph.principal_id`, re-checks the token's live `claims:admin` grant in \
+         `oauth_clients` through `client_id`, and writes `workflows.retired_at` (now, where it \
+         is NULL; nothing else) plus its `workflows.admin_write` \
          `security_events` audit row on the caller's transaction; it returns a changed-row \
          count. There is no read to filter, and the target is the one row \
          `require_workflow_authority`'s admin arm admitted.",
+    ),
+    (
+        "workflow.rs",
+        "retire_plan_members",
+        "WRITE through migration 364's SECURITY DEFINER `epigraph_retire_plan_members`, for \
+         `delete_step`: `valid_to = now()` on the `executes` edges named, each an in-force \
+         membership edge of the one workflow (WFO06 otherwise), admitted only for a session \
+         that writes the `workflows` row's owner group or each edge's owner or co-owner group \
+         (WFO05, 42501). The edge ids were read on the caller's own stamped transaction (row \
+         security bounds that read), so it names no edge the caller cannot see; it returns a \
+         count, and there is no read for a viewer to filter.",
     ),
     (
         "workflow.rs",
@@ -2961,6 +2973,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "remove_withdrawn_edge_bbas_conn",
         "WRITE on the MAINTENANCE connection only (the `edge_retract` replay and the one-shot \
          sweep): administrative by design, so it filters nothing; state-derived.",
+    ),
+    (
+        "edge.rs",
+        "unretract_at_stamp_conn",
+        "WRITE on the MAINTENANCE connection only: the stamp-checked inverse of `retract_by_id` \
+         that an operator undo manifest replays (the reverse of the edge-repair verbs). It reads \
+         nothing for display; its one UPDATE on `edges` clears `valid_to` only where the row \
+         still carries exactly the retraction stamp the manifest recorded, so an edge retracted \
+         again since, or never retracted by that act, is left alone and reads back as `false`. \
+         Migration 117's owner-scoped UPDATE would match no row on an application session, which \
+         is why the act runs on the maintenance connection and a viewer would be the wrong bound.",
     ),
     (
         "edge.rs",
@@ -3835,6 +3858,31 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          on the same transaction as the counters it records, all or nothing.",
     ),
     (
+        "workflow.rs",
+        "reporter_write_group",
+        "SELECT public.epigraph_writer_group(): reads no table row of any tenant, only the \
+         session principal's own default write group from its stamp (migration 114's rule), \
+         which a report from a caller without workflow authority is owned by (migration 363); \
+         a Viewer parameter would have nothing to filter.",
+    ),
+    (
+        "behavioral_execution.rs",
+        "create_reported",
+        "INSERT INTO `behavioral_executions` of one hierarchical report step row with the \
+         reporter's standing (migration 363): the database stamps the row with its workflow's \
+         tenancy or the reporter's own write group and admits it only for a session that reads \
+         that workflow, so a Viewer parameter would have nothing to add. Runs on the report's \
+         stamped transaction, all or nothing.",
+    ),
+    (
+        "behavioral_execution.rs",
+        "insert",
+        "The one INSERT INTO `behavioral_executions` behind `create` and `create_reported`; \
+         the row's tenancy is stamped by the database at INSERT and its policy admits it only \
+         for a session that reads the run's workflow (migrations 240 and 363), so a Viewer \
+         parameter would have nothing to add.",
+    ),
+    (
         "claim_theme.rs",
         "create",
         "INSERT INTO `claim_themes` (no row security). Widened so a theme row commits only with \
@@ -4374,24 +4422,27 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "workflow.rs",
-        "set_truth_value",
-        "UPDATE `workflows` SET `truth_value` by primary key, for `deprecate_workflow`'s \
-         cascade from the flat claim onto the hierarchical row (one deprecation, one \
-         transaction). Since migration 183 (ruling R-74) `workflows` carries its plan's tenancy \
-         and row security, so the stamp of the connection it runs on bounds what it sees: the \
-         REST handler runs it on the caller's stamped transaction after its authority check, so \
-         it updates only a row the caller reads; there is no read for a viewer to filter.",
+        "retire_if_live",
+        "UPDATE `workflows` SET `retired_at` by primary key where it is NULL, so \
+         `rows_affected` means the state changed (migration 364, backlog 99f6dd92), for \
+         `deprecate_workflow`'s cascade from the flat claim onto the hierarchical row and its \
+         hierarchical path (one deprecation, one transaction). Since migration 183 \
+         `workflows` carries its plan's tenancy and row security, so the stamp of the \
+         connection it runs on bounds what it sees: REST and MCP run it on the caller's stamped \
+         transaction after their authority check (`require_workflow_authority` over the same \
+         row on the hierarchical path), so it updates only a row the caller reads; there is no \
+         read for a viewer to filter.",
     ),
     (
         "workflow.rs",
-        "truth_value_of",
-        "READ of `workflows` only: one `truth_value` scalar by primary key, asked by \
-         `deprecate_workflow` (REST and MCP) after a `set_truth_value` that changed 0 rows, to \
-         tell an already-deprecated row (0.05) from a write migration 237's owner-scoped UPDATE \
-         policy filtered out. It runs on the same caller-stamped transaction as that write, so \
-         183's `workflows_read` row security bounds it exactly as it bounds `set_truth_value`: \
-         a hidden row reads `None`, the same answer as a missing one (MCP answers it as \
-         not-found). A viewer predicate would restate the policy; no content leaves.",
+        "retired_at_of",
+        "READ of `workflows` only: one `retired_at` scalar by primary key, asked by \
+         `deprecate_workflow` (REST and MCP) after a `retire_if_live` that changed 0 rows, to \
+         tell an already-retired row from a write migration 237's owner-scoped UPDATE policy \
+         filtered out. It runs on the same caller-stamped transaction as that write, so 183's \
+         `workflows_read` row security bounds it exactly as it bounds `retire_if_live`: a hidden \
+         row reads `None`, the same answer as a missing one (MCP answers it as not-found). A \
+         viewer predicate would restate the policy; no content leaves.",
     ),
     // ── Unit E (R3 release gate). Every entry below was a viewer-less `&PgPool`
     // function before this branch; ONLY its executor widened, so the ingest
@@ -4639,15 +4690,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          and links on its stamp. Its one subquery (`NOT EXISTS ... supersedes = c.id`) projects \
          nothing. The control is `claims_tenancy`'s `WITH CHECK`; the callers run it in a \
          savepoint, so a refusal leaves the claim as it was.",
-    ),
-    (
-        "workflow.rs",
-        "set_truth_value_if_changed",
-        "UPDATE `workflows` SET `truth_value` WHERE it differs, so `rows_affected` means the \
-         state changed. Since migration 183 (ruling R-74) `workflows` carries its plan's \
-         tenancy and row security, so the stamp of the connection it runs on bounds what it \
-         sees: the caller's authority is `require_workflow_authority` over the same row, and \
-         there is no read for a viewer to filter.",
     ),
     (
         "workflow.rs",

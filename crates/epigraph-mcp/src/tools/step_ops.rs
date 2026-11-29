@@ -55,7 +55,9 @@ pub struct DeleteStepResponse {
     pub workflow_id: Uuid,
     pub step_claim_id: Uuid,
     pub step_lineage_id: Uuid,
-    pub truth_value: f64,
+    /// The head workflow's `executes` edges into the lineage that were
+    /// retired. The step claim itself is not written (backlog 99f6dd92).
+    pub retired_edge_ids: Vec<Uuid>,
 }
 
 fn success_json<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
@@ -250,14 +252,18 @@ pub async fn add_step(
     })
 }
 
-/// Soft-delete a step lineage by setting its head claim's `truth_value` to 0.05.
+/// Take a step lineage out of the head workflow's plan: its `executes`
+/// membership edge is retired (`valid_to`), and the step claim, which other
+/// generations may share, is not written (backlog 99f6dd92; see
+/// `epigraph_ingest_executor::delete_step`).
 ///
-/// Same stamp as [`add_step`], the caller's own: `claims_tenancy`'s `WITH
-/// CHECK` governs an UPDATE as well as an INSERT, so the caller must write the
-/// step claim's owner group (a step the shared system agent wrote before
-/// workflow writes moved to the caller included). On the unstamped pool this
-/// was admitted in production only by the orphan `claims_privacy` policy and
-/// refused on a clean migrate.
+/// Same stamp as [`add_step`], the caller's own. The retirement runs through
+/// migration 364's definer `epigraph_retire_plan_members`, which admits a
+/// session that writes the `workflows` row's owner group, or the owner or
+/// co-owner group of each membership edge; anyone else is `StepNotWritable`,
+/// and nothing is written. The `step_follows` edge that then links the
+/// step's neighbours is an ordinary INSERT on that stamp, signed by this
+/// server's key.
 pub async fn delete_step(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -266,6 +272,9 @@ pub async fn delete_step(
 ) -> Result<CallToolResult, McpError> {
     let lineage = parse_uuid(&params.step_lineage_id)?;
     let caller = server.write_identity(auth, viewer).await?;
+    // The bridge `step_follows` edge `delete_step` may write is attested by the
+    // server's own key, resolved before the transaction begins (as `add_step`).
+    let edge_key = server.edge_signing_key().await?;
     let mut tx =
         crate::claim_helper::begin_caller_workflow_tx(server, caller, "delete_step").await?;
     // H3 (batch H-b); see `add_step`.
@@ -279,9 +288,14 @@ pub async fn delete_step(
         "delete_step",
     )
     .await?;
-    let r = epigraph_ingest_executor::delete_step(&mut tx, &params.canonical_name, lineage)
-        .await
-        .map_err(map_step_err)?;
+    let r = epigraph_ingest_executor::delete_step(
+        &mut tx,
+        Some(edge_key),
+        &params.canonical_name,
+        lineage,
+    )
+    .await
+    .map_err(map_step_err)?;
     // The arm that admitted the caller is recorded with the write: the admin
     // arm's audit row, or the provenance row of any other arm (stdio included,
     // backlog 222289f3).
@@ -297,7 +311,7 @@ pub async fn delete_step(
                 "canonical_name": params.canonical_name,
                 "step_claim_id": r.step_claim_id,
                 "step_lineage_id": r.step_lineage_id,
-                "truth_value_after": r.truth_value,
+                "retired_edge_ids": r.retired_edge_ids,
             }),
         )
         .await?;
@@ -309,7 +323,7 @@ pub async fn delete_step(
         workflow_id: r.workflow_id,
         step_claim_id: r.step_claim_id,
         step_lineage_id: r.step_lineage_id,
-        truth_value: r.truth_value,
+        retired_edge_ids: r.retired_edge_ids,
     })
 }
 

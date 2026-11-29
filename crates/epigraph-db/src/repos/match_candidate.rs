@@ -658,8 +658,9 @@ impl MatchCandidateRepo {
     /// [`Self::corroborates_edges_for_claim`] — the cross-source match view of
     /// a claim — and [`Self::corroborates_edges_for_claim`] already sets the
     /// precedent of querying another table from this repo. Putting it on
-    /// `ClaimRepository` instead would mean widening a claim row struct, which
-    /// `claim_from_row`'s ~20 callers make a much larger change than this is.
+    /// `ClaimRepository` instead would mean widening the shared `ClaimRow`
+    /// projection every `Claim`-returning statement decodes, for one column
+    /// that no `Claim` carries.
     ///
     /// # Three-state return
     ///

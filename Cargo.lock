@@ -1542,6 +1542,7 @@ dependencies = [
  "epigraph-mcp",
  "epigraph-passkey",
  "epigraph-privacy",
+ "epigraph-service",
  "futures",
  "hex",
  "http-body-util",
@@ -1860,11 +1861,14 @@ dependencies = [
 name = "epigraph-service"
 version = "0.3.0"
 dependencies = [
+ "chrono",
  "epigraph-auth",
  "epigraph-core",
  "epigraph-crypto",
  "epigraph-db",
+ "epigraph-engine",
  "epigraph-service",
+ "serde",
  "sqlx",
  "thiserror 1.0.69",
  "tokio",

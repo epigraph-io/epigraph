@@ -365,10 +365,7 @@ async fn the_list_is_the_callers_own_reports(pool: PgPool) {
     submit(&pool, &server, listener, params("the listener's own"))
         .await
         .expect("the listener's agent files one");
-    let anon = epigraph_mcp::auth::unauthenticated_context(
-        Some(listener),
-        epigraph_mcp::auth::UnauthenticatedWrites::Refused,
-    );
+    let anon = epigraph_mcp::auth::unauthenticated_context(Some(listener));
     let e = tools::bug_report::list_my_bug_reports(
         &server,
         &viewer(&pool, listener).await,

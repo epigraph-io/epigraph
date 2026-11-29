@@ -16,8 +16,15 @@
 //! whether rows were written at all, not a `42501`. The RLS half is the probe's.
 //!
 //! Load-bearing, verified by reverting the `is_principal_less` refusal in
-//! `write_identity`: `a_principal_less_caller_writes_nothing_by_default` fails
-//! (the claim is written, authored by the signer).
+//! `write_identity`: `a_principal_less_caller_writes_nothing` fails (the claim
+//! is written, authored by the signer).
+//!
+//! Backlog 1646c653 removed the write opt-in (a principal-less context that
+//! carried `claims:write`, authored as the listener's signer and read with its
+//! groups). The `*_with_a_write_scope_*` tests hand-build that context and pin
+//! that neither the author resolver nor `request_viewer` admits it any more:
+//! both FAILED on the pre-1646c653 code (the claim was written as the signer;
+//! the viewer carried the signer's personal group).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -27,7 +34,7 @@ mod common;
 use common::build_scoped_test_server;
 use epigraph_auth::{AuthContext, ClientType};
 use epigraph_db::visibility::Viewer;
-use epigraph_mcp::auth::{unauthenticated_context, UnauthenticatedWrites};
+use epigraph_mcp::auth::unauthenticated_context;
 use epigraph_mcp::tools;
 use epigraph_mcp::types::{
     MemorizeParams, ResolveBacklogItemParams, SubmitClaimParams, UpdateLabelsParams,
@@ -224,16 +231,16 @@ async fn a_human_retires_its_own_backlog_item_over_http(pool: PgPool) {
     );
 }
 
-/// A principal-less caller (the default `--allow-unauthenticated-http`
-/// context) authors nothing: every write tool refuses, naming the cause, and
-/// no row is written. Reached through the tool functions, so this is the
+/// A principal-less caller (the `--allow-unauthenticated-http` context)
+/// authors nothing: every write tool refuses, naming the cause, and no row is
+/// written. Reached through the tool functions, so this is the
 /// `write_identity` layer, not the scope gate.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_principal_less_caller_writes_nothing_by_default(pool: PgPool) {
+async fn a_principal_less_caller_writes_nothing(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let signer = server.server_agent_id().await.expect("signer");
     let viewer = Viewer::resolve(&pool, signer).await.expect("viewer");
-    let ctx = unauthenticated_context(Some(signer), UnauthenticatedWrites::default());
+    let ctx = unauthenticated_context(Some(signer));
 
     let c = "HTTP-id: principal-less submit";
     let err = tools::claims::submit_claim(&server, &viewer, submit(c, &[]), Some(&ctx))
@@ -258,11 +265,10 @@ async fn a_principal_less_caller_writes_nothing_by_default(pool: PgPool) {
     assert!(row_of(&pool, m).await.is_none(), "nothing written");
 }
 
-/// A principal-less caller gets NO human's authority over a human's items,
-/// whether the listener is read-only (the default) or opted into writes: the
-/// human's backlog item stays open and no resolution is written. With the
-/// opt-in the context carries `claims:admin`, and the audited admin path
-/// refuses it because no client record names an admin to audit.
+/// A principal-less caller gets NO human's authority over a human's items:
+/// the human's backlog item stays open and no resolution is written, whether
+/// the context is the listener's (reads only) or a hand-built one that
+/// carries the write scopes the removed opt-in granted (backlog 1646c653).
 ///
 /// A REGRESSION PIN, not a test of this batch's change: the refusal it
 /// observes is the ownership / ADM02 path that already refused at the batch
@@ -279,11 +285,10 @@ async fn a_principal_less_caller_cannot_retire_a_humans_item(pool: PgPool) {
     let item = humans_backlog_item(&pool, &server, human, "HTTP-id: a human's open item").await;
     let viewer = Viewer::resolve(&pool, signer).await.expect("viewer");
 
-    for writes in [
-        UnauthenticatedWrites::Refused,
-        UnauthenticatedWrites::AsListenerSigner,
+    for (writes, ctx) in [
+        ("read-only", unauthenticated_context(Some(signer))),
+        ("write-scoped", principal_less_with_a_write_scope(signer)),
     ] {
-        let ctx = unauthenticated_context(Some(signer), writes);
         tools::claims::resolve_backlog_item(&server, &viewer, resolve(item, "no"), Some(&ctx))
             .await
             .expect_err("a principal-less caller must not retire a human's item");
@@ -301,45 +306,13 @@ async fn a_principal_less_caller_cannot_retire_a_humans_item(pool: PgPool) {
         .expect_err("nor label it resolved");
         assert!(
             !has_label(&pool, item, "resolved").await,
-            "{writes:?}: still open"
+            "{writes}: still open"
         );
         assert!(
             resolutions_of(&pool, item).await.is_empty(),
-            "{writes:?}: no resolution"
+            "{writes}: no resolution"
         );
     }
-}
-
-/// With `--allow-unauthenticated-writes` a principal-less write is authored by
-/// the listener's own signer, in the signer's own group: never by or into a
-/// human, and the signer carries no operator link.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_opt_in_principal_less_write_is_the_unlinked_signers(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-    let signer = server.server_agent_id().await.expect("signer");
-    let signer_group: Uuid =
-        sqlx::query_scalar("SELECT id FROM groups WHERE did_key = 'did:epigraph:personal:' || $1")
-            .bind(signer.to_string())
-            .fetch_one(&pool)
-            .await
-            .expect("signer's personal group");
-    let viewer = Viewer::resolve(&pool, signer).await.expect("viewer");
-    let ctx = unauthenticated_context(Some(signer), UnauthenticatedWrites::AsListenerSigner);
-
-    let c = "HTTP-id: opted-in principal-less submit";
-    tools::claims::submit_claim(&server, &viewer, submit(c, &[]), Some(&ctx))
-        .await
-        .expect("the opt-in admits the write");
-    assert_eq!(
-        row_of(&pool, c).await.map(|r| (r.1, r.2)),
-        Some((signer, signer_group))
-    );
-    let links: i64 = sqlx::query_scalar("SELECT count(*) FROM operator_links WHERE agent_id = $1")
-        .bind(signer)
-        .fetch_one(&pool)
-        .await
-        .expect("links");
-    assert_eq!(links, 0, "the signer is linked to no human");
 }
 
 /// The payoff of goal 2: a FORMER shared signer's backlog item becomes its
@@ -405,5 +378,93 @@ async fn a_human_retires_a_former_signers_item_after_the_attested_link(pool: PgP
     assert_eq!(
         resolutions_of(&pool, item).await,
         vec![(human, human_group)]
+    );
+}
+
+/// A principal-less context that carries every scope in the map, write and
+/// admin included, with the admin-scope switch unarmed: what the removed write
+/// opt-in listener injected (backlog 1646c653). No listener builds one now,
+/// and the layers below the scope gate must not admit one either, so a future
+/// wiring that grants a principal-less caller a write scope still finds no
+/// author and no group.
+fn principal_less_with_a_write_scope(principal: Uuid) -> AuthContext {
+    let mut ctx = unauthenticated_context(Some(principal));
+    ctx.scopes = epigraph_mcp::scope_map::SCOPE_MAP
+        .iter()
+        .map(|(_, scope)| (*scope).to_string())
+        .collect();
+    ctx.scopes.sort();
+    ctx.scopes.dedup();
+    ctx.admin_scopes = epigraph_auth::AdminScopePosture::Unarmed;
+    assert!(ctx.has_scope("claims:write") && ctx.has_scope("claims:admin"));
+    assert!(epigraph_mcp::auth::is_principal_less(&ctx));
+    ctx
+}
+
+/// Backlog 1646c653: the author resolver refuses EVERY principal-less context,
+/// whatever scopes it carries. Before it a principal-less context with
+/// `claims:write` was authored as the listener's signer (the opt-in's arm in
+/// `Ctx::write_identity`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_principal_less_context_with_a_write_scope_still_writes_nothing(pool: PgPool) {
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let signer = server.server_agent_id().await.expect("signer");
+    let viewer = Viewer::resolve(&pool, signer).await.expect("viewer");
+    let ctx = principal_less_with_a_write_scope(signer);
+
+    for (c, write) in [
+        ("1646c653: principal-less submit with a write scope", true),
+        (
+            "1646c653: principal-less memorize with a write scope",
+            false,
+        ),
+    ] {
+        let err = if write {
+            tools::claims::submit_claim(&server, &viewer, submit(c, &[]), Some(&ctx))
+                .await
+                .expect_err("a principal-less submit_claim has no author, whatever its scopes")
+        } else {
+            tools::memory::memorize(&server, &viewer, memorize(c), Some(&ctx))
+                .await
+                .expect_err("a principal-less memorize has no author, whatever its scopes")
+        };
+        assert!(
+            err.message.contains("no authenticated principal"),
+            "{c}: {}",
+            err.message
+        );
+        assert!(row_of(&pool, c).await.is_none(), "{c}: nothing written");
+    }
+}
+
+/// Backlog 1646c653: `request_viewer` gives EVERY principal-less context a
+/// zero-group viewer or nothing, whatever scopes it carries. Before it the
+/// grouped-viewer refusal applied only to a context WITHOUT `claims:write`, so
+/// the opt-in listener read with its signer's groups.
+///
+/// CALIBRATION: the same principal behind a real token reads with its personal
+/// group, so the refusal is the principal-less check's, not an empty set.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_principal_less_context_with_a_write_scope_reads_with_no_group(pool: PgPool) {
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let signer = server.server_agent_id().await.expect("signer");
+
+    let token = human_token(signer);
+    let grouped = tools::viewer::request_viewer(&server, Some(&token))
+        .await
+        .expect("CALIBRATION: the signer behind a real token has a viewer");
+    assert!(
+        grouped.group_bind().is_some_and(|g| !g.is_empty()),
+        "CALIBRATION: the signer reads with its personal group"
+    );
+
+    let ctx = principal_less_with_a_write_scope(signer);
+    let err = tools::viewer::request_viewer(&server, Some(&ctx))
+        .await
+        .expect_err("a principal-less context must not read with the signer's groups");
+    assert!(
+        err.message.contains("reads public rows only"),
+        "{}",
+        err.message
     );
 }

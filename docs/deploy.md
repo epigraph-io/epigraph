@@ -468,10 +468,12 @@ EPIGRAPH_PUBLIC_BASE_URL=https://<your-host> \
   Its write tools are refused, it records no `OPERATED_BY`
   auth-lineage edge (nobody authenticated), and `recall` audit rows on it are
   dropped (the reader has no personal group to own them). Group reads
-  and writes go through a `--jwt-secret` listener. With
-  `--allow-unauthenticated-writes` the listener instead acts as its own signer
-  agent: its callers write as that agent and read with that agent's groups,
-  so keep that opt-in to a trusted local socket.
+  and writes go through a `--jwt-secret` listener. There is no write
+  opt-in: `--allow-unauthenticated-writes`, which made the listener act as
+  its own signer agent (its callers wrote as that agent and read with its
+  groups), was removed (backlog 1646c653), and a unit that still passes it
+  refuses to start with a message naming `--jwt-secret`. Remove the flag
+  from the unit before deploying a binary of that change.
 - The HTTP listener rejects any request whose `Host` (or `Origin`) is outside
   its allowlist. The list always holds `localhost`, `127.0.0.1`, `::1` and
   the `--listen` authority. Behind a reverse proxy that preserves the
@@ -510,13 +512,15 @@ neither.
 | Scheduled job enqueue | `enqueue_job --job '{"ClusterGraph":{"resolution":1.0,"retain_runs":3}}' --unique` (`epigraph-cli`) | your choice (e.g. nightly, before a drain) | Validates the job as an `EpiGraphJob` (an unknown or removed kind, a retired kind with no handler (`TruthPropagation`, `ReputationUpdate`, `WebhookNotification`, `DataCleanup`), a stray field and the privatization kinds are refused, nothing written) and enqueues it through `PostgresJobQueue`, the queue `drain_jobs` runs; never `INSERT INTO jobs` by hand. `MAINTENANCE_DATABASE_URL` is required (no fallback). `--unique` writes nothing when a job of the same type is already pending (report `outcome: already_pending`, exit 0); `--dry-run` validates and connects to nothing; the job may come on stdin. Enqueue only a type `drain_jobs` has a handler for (`cluster_graph`), or every drain exits 4. After the drain has run a `ClusterGraph`, name its neighbourhoods with `scripts/label_themes_llm.py --neighborhoods`. |
 | Embedding backfill | `embed_backfill` | as needed | Fills `NULL` claim embeddings and `workflows.goal_embedding`. Needs `OPENAI_API_KEY`. `--allow-mock` (deterministic mock vectors, for a smoke run) is refused, exit 1 with nothing read or written, unless the database's name ends in `_test` or `EPIGRAPH_ENV=test` is set: a mock vector in a real database is served by recall as a real one and never refilled. |
 | Retention | `prune_recall_events` | daily | Prunes `recall_events` and telemetry `events` past `RECALL_EVENTS_RETENTION_DAYS` (default 90). Runs on a NOSUPERUSER maintenance login only from migration 186 on. |
+| Atom faithfulness audit | `atom_faithfulness_audit` (`epigraph-cli`) | daily (the default `--window 1d`) | Samples up to `--sample` (default 200) atoms whose paragraph edge was written within the window, asks the NLI service whether each paragraph entails its atom, and prints one `atom_faithfulness_audit:` line with `failure_rate` (also a tracing event on the `epigraph::telemetry` target; `--json <path>` writes every verdict). A dry run unless `--apply`, which labels the unfaithful atoms `atom-unfaithful` and removes a stale label. Needs `NLI_SERVICE_URL` pointing at `services/nli` with the real model (not `NLI_STUB=1`); refuses without it, and exits 1 when every sampled atom errored. Calibrate on dry runs before you add `--apply`: a neutral verdict on every paragraph counts as unsupported, which is also what a paragraph past the model's input limit produces. |
 | Theme maintenance | `assign_unthemed_themes --apply` (`epigraph-cli`), then `python3 scripts/maintain_themes.py` | nightly | Keeps the themes `recall(diverse=true)` samples from current between rebuilds: assigns unthemed claims, reassigns misplaced ones, splits at most three high-variance themes, recomputes the affected centroids. `maintain_themes.py` works over the HTTP API, not a DSN: it needs `EPIGRAPH_API_URL` and `EPIGRAPH_TOKEN`, a token with `claims:write` and `claims:admin` minted through the token endpoint (the script's docstring shows how), and refuses to start without the token. On a row-secured deployment its first phase can only assign claims the token may write, so run `assign_unthemed_themes --apply` first (maintenance DSN; a dry run without `--apply`). Small in memory: a split clusters at most 5,000 2-D projections. `--dry-run` reports without writing. |
 | Theme rebuild | `python3 scripts/theme_pipeline.py grow --i-understand-full-rebuild` | on demand, run by an operator (for example monthly, or after a large ingest); not a timer job | The full UMAP rebuild `theme_cluster` used to point at: base clustering, split loop, projection onto `claim_themes`, then labelling. It replaces every theme, so do not put it on a timer. Once `claim_themes` has rows, a run without `--i-understand-full-rebuild` refuses before it clusters anything and exits 1 with nothing written, printing the theme count and the rows it would drop (a first run on an empty `claim_themes` needs no flag). A confirmed run mints new theme ids, and the `ON DELETE CASCADE` foreign keys on `claim_themes` delete every graph neighbourhood, every Atlas layout position and every level of every Atlas map (the public map and each team map) with the old themes; nothing rebuilds them by itself. Run the rebuild steps it prints (stdout `rebuild_next`) straight after, in order: `docs/ops/theme-v2-promotion-runbook.md`, "A projection is a full rebuild". Never store a theme id across a rebuild. Connects on `MAINTENANCE_DATABASE_URL` (an application login under row security clusters only the rows it can see and still exits 0); every statement is bounded at 15 minutes. The label step runs `scripts/label_themes_llm.py --relabel-all`, which calls the `claude` CLI, so the unit's user needs that CLI installed and signed in; when labelling fails the run prints `"status": "label_failed"` and exits 1 with the clustering already committed, and `theme_pipeline.py label` retries just that step. The base assignment alone has taken about 40 minutes; `--from-run-id <run>` resumes the split, projection and label phases on an existing run. Memory: budget about 3 GB. `cluster_claims.py` documents a 620 MB UMAP reducer and a 2.6 GB peak at a 100K batch (this job's default `--batch-size` is 20000), and `refine_clusters.py` fits UMAP on a capped sample; measure the peak on your corpus before you tighten a cgroup limit. Writes the fitted reducer to `data/umap_reducer.pkl` in the checkout. `--dry-run` writes nothing: with `--from-run-id <run>` it lists the clusters the split loop would act on in that run; without it, it only says a fresh run would start with base clustering (base clustering commits a run, so it is not run as a preview). `theme_pipeline.py discover` previews the latest run. |
 
-Template units for the first, second, fourth and fifth rows ship in
+Template units for the first, second, fourth, fifth and sixth rows ship in
 [`deploy/systemd/`](../deploy/systemd/): `epigraph-cascade-replay.timer.example`,
-`epigraph-jobs-drain.timer.example`, `epigraph-embed-backfill.timer.example`
-and `epigraph-prune-recall-events.timer.example`, each with its
+`epigraph-jobs-drain.timer.example`, `epigraph-embed-backfill.timer.example`,
+`epigraph-prune-recall-events.timer.example` and
+`epigraph-atom-faithfulness-audit.timer.example` (shipped as a dry run), each with its
 `.service.example`. Each service is a oneshot that runs the binary with the
 command and exit-code handling of this table, reads one environment file
 (`/etc/epigraph/maintenance.env`, a placeholder) and runs as a placeholder
@@ -528,7 +532,7 @@ rows have no template; schedule them the same way.
 `replay_deferred_cascades` and `drain_jobs` each take their own session
 advisory lock, so an overlapping or hand-started run prints
 `{"locked": true}`, exits 0 and does nothing. `embed_backfill`,
-`prune_recall_events` and the two theme jobs take no lock; do not schedule
+`prune_recall_events`, `atom_faithfulness_audit` and the two theme jobs take no lock; do not schedule
 overlapping runs of them, and do not let theme maintenance and a theme rebuild
 overlap each other (both write `claim_themes`).
 
@@ -603,6 +607,7 @@ For the others, anything else is off.
 | `EPIGRAPH_MIGRATE_ALLOW_DB_AHEAD` | off | The deliberate-rollback opt-in, for any entry point that migrates (section 4). |
 | `EPIGRAPH_REQUIRE_SIGNATURES` | off | Enforces Ed25519 payload signatures on `POST /api/v1/submit/packet` only (section 7). |
 | `EPIGRAPH_API_SIGNING_KEY_FILE` | unset | A file holding the API's own 32-byte Ed25519 signing key, as 64 hex characters. The API attests the edges its routes write and the claims `POST /api/v1/claims` and `/api/v1/claims/batch` write with it. Unset → those edges and claims are written unsigned, logged once. Set but unusable → the server refuses to start. The module doc of `crates/epigraph-api/src/edge_signer.rs` covers rotation. |
+| `EPIGRAPH_API_ALLOW_BORROWED_SIGNER` | unset | Set to exactly `1` to let the API start when `EPIGRAPH_API_SIGNING_KEY_FILE` holds a BORROWED key: one that is another agent's public key (the MCP server's, an author's), not a dedicated `epigraph-api-signer` agent's or an active `signing` row's. Unset, or any other value, refuses the boot with `is not a dedicated API signer agent`. Under the override the API signs its edges and claims as that agent and logs a WARNING naming the override. Not yet detected: a key that is ANOTHER agent's active `signing` row (for example the MCP server's separate signing key) is used as-is with no refusal and no warning, because the database does not tell the API's own provisioned signer from another server's; keep the API's key distinct from every other key. Backlog d03c7e78. |
 | `EPIGRAPH_API_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the edge verifier still admits its signing key (clamped to 1..=300). A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within the stop lead, logs an ERROR and stops the server; a revocation is seen at the next check, so a shorter interval narrows the window in which edges and claims carry a refused signature. Only read with `EPIGRAPH_API_SIGNING_KEY_FILE` set. |
 | `EPIGRAPH_WEBAUTHN_RP_ID`, `EPIGRAPH_WEBAUTHN_ORIGIN` | unset | The passkey relying party. Both unset → passkeys off, and the ceremonies answer 503. A partial or malformed configuration → exit 1. The RP id is effectively permanent: a passkey registered under one never asserts under another. |
 | `EPIGRAPH_WEBAUTHN_AAGUIDS`, `EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE` | — | The attestation allowlist (authenticator model UUIDs) and the PEM file of the roots they chain to: `packed` and `tpm` attestation by a listed model. Both or neither; required unless `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` is set. |
@@ -640,7 +645,7 @@ For the others, anything else is off.
 | `--listen` | stdio | `host:port` or `unix:/abs/path`. |
 | `--jwt-secret` / `EPIGRAPH_JWT_SECRET` | — | A TCP `--listen` needs this or `--jwt-jwks`. At least 32 bytes. The same secret as the API. Beside `--jwt-jwks` it is the HS256 accept window. |
 | `--jwt-jwks` / `EPIGRAPH_JWT_JWKS` | unset | The API's `/.well-known/jwks.json`, for an API that signs EdDSA: verify-only by public key. A set that is not all Ed25519 keys is a boot error. |
-| `--allow-unauthenticated-http`, `--allow-unauthenticated-writes` | off | Unix-socket listeners only. Without `--allow-unauthenticated-writes` the listener is read-only and public-only (a zero-membership reader agent). With it, writes are authored by the listener's own unlinked signer, whose groups its callers also read. |
+| `--allow-unauthenticated-http` | off | Unix-socket listeners only. The listener is read-only and public-only (a zero-membership reader agent); writes and group reads use `--jwt-secret`. The former `--allow-unauthenticated-writes` opt-in was removed (backlog 1646c653): passing it is a boot error. |
 | `--allowed-host` / `EPIGRAPH_MCP_ALLOWED_HOSTS` | — | Extra `Host`/`Origin` names for the HTTP listener. |
 | `--read-only` | off | Query tools only. |
 | `--operator-id` / `EPIGRAPH_OPERATOR_ID` | unset | Records `signer --OPERATED_BY--> operator` at startup. stdio only, with a declared identity. The link function is maintenance-only, so the startup fails on an application DSN; run `epigraph-operator link` from the host instead (section 9). |
@@ -724,7 +729,7 @@ at a time.
 | `EPIGRAPH_GIT_AUTHOR_KEY_FILE` | `ingest_git` (when `--author-key-file` is not given), the git-ingest reconciler (when its config has no `author_key_file`) | unset | A file holding 64 hex characters (32 bytes, e.g. `openssl rand -hex 32`, mode 0600). Every git-author agent key, and the repository node's system agent key, is derived from this secret, so the key is not computable from the public `git log`. A live `--pr-ingest` or `--agent-key per-author` run without it is refused; a dry run uses a random secret. Changing it changes every author agent. |
 | `EPIGRAPH_DEFAULT_ORCHESTRATOR_ID` | `ingest_git` | unset | The orchestrator agent's UUID when neither `--orchestrator-id` nor an `Epigraph-Orchestrator-Id` trailer (in the PR body, or in a commit message's trailer block) names one. A value that is not a UUID is refused. The git-ingest reconciler sets it from its `default_orchestrator_id`, so that key is a fallback too. |
 | `API_ENDPOINT` | `embed_bridge` | `http://localhost:8080` | The API's base URL for that CLI. |
-| `NLI_SERVICE_URL` | `NliClient::from_env` (`epigraph-cli`, `enrichment::nli_client`) | unset | The URL of an NLI classification service, which is POSTed `{premise, hypothesis}`. No binary in this tree calls `from_env` at the time of writing, so setting the variable changes nothing yet. |
+| `NLI_SERVICE_URL` | `NliClient::from_env` (`epigraph-cli`, `enrichment::nli_client`) | unset | The URL of an NLI classification service, which is POSTed `{premise, hypothesis}`. Read by `atom_faithfulness_audit`, which refuses to run without it (step 10's maintenance jobs). Point it at `services/nli` running the real model, not `NLI_STUB=1`. The client sets no request timeout, so bound the run with the unit's `TimeoutStartSec=`. |
 
 ## 4. Database migrations
 
@@ -1538,17 +1543,21 @@ transaction, and the response ids name real rows.
   item as it checks a single claim. An item that names an author the caller
   may not write as, and any item from an unbound caller, is refused in its own
   slot with 403 (`OPL01`/`OPL02`). The other items are unaffected.
-- A public item is always owned by the token agent's personal group.
-  `group_id` does not change that. It is ignored unless `privacy_tier` is
-  `fully_private`, which also needs `encrypted_content` and
-  `encryption_epoch` and a caller that is a member of the group. That is the
-  only way to choose an item's owner group. So under an armed binding, an
-  allowlisted service client's public items are refused with `OPL02`, because
-  its personal group is not a group its operator writes, and sending
-  `group_id` on a public item does not avoid it. Without an armed binding, a
-  public item sent with `group_id` lands in the caller's personal group, not
-  in the named one. Fleet agents cannot call this route over HTTP, because
-  their token mint is refused.
+- An item's owner group is chosen as on the single route, from its
+  `visibility` and `group_id` (docs/tenancy/claim-visibility-controls.md).
+  `privacy_tier: "fully_private"` is refused in the item's slot with 400 and
+  writes nothing (backlog 900c2cb0): create the claim, then seal it through
+  the privatization seal flow (`POST /api/v1/admin/privatization/plans` in
+  `seal` mode, apply, `seal-manifest`, `seal-commit`; or
+  `epigraph-privatize seal`). Unlike the retired tier, which took a
+  client-encrypted body, this flow sends the plaintext to the server: until
+  the seal commits it is stored in `claims.content` and its search index and
+  sent to the embedding provider, as for any new claim, so a client that must
+  keep the text from the server should not create it here. Under an armed
+  binding, an allowlisted service
+  client's items owned by its personal group are refused with `OPL02`,
+  because that is not a group its operator writes. Fleet agents cannot call
+  this route over HTTP, because their token mint is refused.
 - A batch embeds its items one after another, so a large public batch can
   take tens of seconds. The rate limiter counts the request, not its items.
 

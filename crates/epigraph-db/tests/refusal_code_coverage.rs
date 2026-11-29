@@ -272,8 +272,9 @@ const REDACTED: &[(&[&str], &str)] = &[
          retract/unretract and its guard (RT01-RT06); only RT07 is mapped",
     ),
     (
-        &["WFO01", "WFO02", "WFO03", "WFO04"],
-        "the workflow outcome record, workflow lock and admin deprecate",
+        &["WFO01", "WFO02", "WFO03", "WFO04", "WFO05", "WFO06"],
+        "the workflow outcome record, workflow lock, admin deprecate and plan membership \
+         retirement (`delete_step` answers WFO05's 42501 as StepNotWritable)",
     ),
     // Migration 356: the declared agent scopes record. The guard
     // (`epigraph_agent_scopes_guard`, 55000) and the two maintenance verbs

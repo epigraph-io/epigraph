@@ -76,8 +76,8 @@ request from a branch in LIGHT_BRANCHES (the backlog burndown's
 `fix/triage-*` PRs) runs neither every shard nor the affected ones: its plan
 holds only the `source-scans` shard over LIGHT_TARGETS, the cross-crate
 ratchets and registers that parallel burndown PRs break, and turns off every
-other gated job (`test-extra`, `lint-features`, and the ci.yml jobs that
-read the plan's `mode` output). The diff is not consulted, so a migration or a
+other gated job (`test-extra`, `lint-features`, the NON_LIGHT_JOBS, and the
+ci.yml jobs that read the plan's `mode` output). The diff is not consulted, so a migration or a
 `.github/` change on such a head is still light. These PRs reach `main` only
 through a staging PR (FULL_BRANCHES), whose full run is the authoritative
 one. The FULL_LABEL label still runs every shard on a light head. `check`
@@ -297,6 +297,14 @@ EXTRA_JOBS = {
     "test-extra": ("epigraph-api", "epigraph-jobs", "engine-integration-tests"),
     "lint-features": ("epigraph-api", "epigraph-cli"),
 }
+
+# Jobs other than the shards that the `test` gate needs on every plan but a
+# light one. Not package-scoped: the `python` job's suites read scripts/,
+# tests/, services/ and migrations/ and drive three binaries, so it runs on
+# every full and affected plan (as it did while advisory) and is off only
+# where a light plan turns every such job off. Promoted from advisory to a
+# gate once it had been green on main (backlog 4ea6edba).
+NON_LIGHT_JOBS = ("python",)
 
 # The runner for the shards when the SHARD_RUNS_ON variable is unset or
 # unusable, and always for a pull request from a fork.
@@ -840,11 +848,13 @@ def partial_targets(partial):
     return {p: sorted(ts) for p, ts in sorted(partial.items())}
 
 
-def run_flags(ids, whole, full):
+def run_flags(ids, whole, full, light=False):
     """{job id: whether it runs}; the `test` gate holds the plan to it."""
     flags = {"test-shard": bool(ids)}
     for job, packages in EXTRA_JOBS.items():
         flags[job] = full or any(p in whole for p in packages)
+    for job in NON_LIGHT_JOBS:
+        flags[job] = not light
     return flags
 
 
@@ -1065,7 +1075,7 @@ def decide(root, pkgs, shards, env, changed=None, reads=None):
         "whole": whole,
         "partial": partial,
         "matrix": matrix,
-        "run": run_flags(ids, whole, mode == "full"),
+        "run": run_flags(ids, whole, mode == "full", light=mode == "light"),
         "runs_on": runs_on,
         "max_parallel": cap,
         "warnings": warnings,

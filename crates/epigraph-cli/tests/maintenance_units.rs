@@ -9,7 +9,7 @@
 //!   under `crates/*/src` ships here, as `<name>.timer` (the Atlas nightly's)
 //!   or `<name>.timer.example`, and so does its `Unit=` service. A refusal
 //!   that names a unit nobody can find is the defect this closes.
-//! * `the_maintenance_units_ship_as_examples`: the four jobs' units ship only
+//! * `the_maintenance_units_ship_as_examples`: the jobs' units ship only
 //!   under the `.example` name, so none is mistaken for an installed unit.
 //! * `the_units_keep_the_binaries_contracts`: each service runs its binary
 //!   with the flags and exit-code handling the binary documents (the values
@@ -34,6 +34,10 @@ const JOBS: &[(&str, &str)] = &[
     ("epigraph-jobs-drain", "drain_jobs"),
     ("epigraph-embed-backfill", "embed_backfill"),
     ("epigraph-prune-recall-events", "prune_recall_events"),
+    (
+        "epigraph-atom-faithfulness-audit",
+        "atom_faithfulness_audit",
+    ),
 ];
 
 fn repo_root() -> PathBuf {
@@ -326,6 +330,20 @@ fn the_units_keep_the_binaries_contracts() {
             }
             "prune_recall_events" => {
                 assert!(!has_flag(&args, "--dry-run"), "{sname}");
+            }
+            "atom_faithfulness_audit" => {
+                // Shipped as a dry run: the operator calibrates on reports
+                // before adding --apply to the installed copy.
+                assert!(!has_flag(&args, "--apply"), "{sname}");
+                // A daily timer samples the last day; a shorter window would
+                // leave hours of ingest unsampled.
+                let window = flag_value(&args, "--window").unwrap_or("1d");
+                assert_eq!(window, "1d", "{sname}");
+                assert_eq!(
+                    one(&timer, &tname, "Timer", "OnCalendar"),
+                    "*-*-* 05:20:00",
+                    "{tname}: the service's --window 1d assumes a daily run"
+                );
             }
             other => panic!("no checks for {other}"),
         }

@@ -26,7 +26,7 @@ mod fixture;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
-    NewHierarchicalOutcomeReport, ScopedPool, SessionGucMode, WorkflowRepository,
+    NewHierarchicalOutcomeReport, ReporterStanding, ScopedPool, SessionGucMode, WorkflowRepository,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -297,6 +297,8 @@ async fn a_retry_replays_for_the_reporter_and_a_stranger_learns_nothing(pool: Pg
             run_label: None,
             outcome_details: "member run",
             result: &result,
+            // The member writes the plan's owner group (migration 363).
+            standing: ReporterStanding::PlanTenant,
         },
     )
     .await

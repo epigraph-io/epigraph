@@ -9,7 +9,13 @@ repository.workspace = true
 
 [features]
 default = ["db"]
-db = ["dep:epigraph-db", "dep:sqlx", "dep:epigraph-passkey", "dep:epigraph-jobs"]
+db = [
+    "dep:epigraph-db",
+    "dep:sqlx",
+    "dep:epigraph-passkey",
+    "dep:epigraph-jobs",
+    "dep:epigraph-service",
+]
 genai = ["db"]
 
 [[bin]]
@@ -198,6 +204,22 @@ required-features = ["db"]
 [[bin]]
 name = "atomicity_sweep"
 path = "src/bin/atomicity_sweep.rs"
+required-features = ["db"]
+
+# Backlog 8c0cae6f: the sampled atom-faithfulness audit. Samples atoms whose
+# paragraph edge was written within --window, asks the NLI service
+# (NLI_SERVICE_URL) whether the paragraph entails each, and labels the ones no
+# audience paragraph entails `atom-unfaithful`. Dry run unless --apply;
+# maintenance connection.
+[[bin]]
+name = "atom_faithfulness_audit"
+path = "src/bin/atom_faithfulness_audit.rs"
+required-features = ["db"]
+
+# The audit's library on a fresh database with a pair-keyed mock NLI.
+[[test]]
+name = "atom_faithfulness_audit"
+path = "tests/atom_faithfulness_audit.rs"
 required-features = ["db"]
 
 [[bin]]
@@ -595,6 +617,9 @@ epigraph-embeddings = { workspace = true }
 epigraph-interfaces = { workspace = true }
 epigraph-ds = { workspace = true }
 epigraph-mcp = { workspace = true }
+# The operations shared with the MCP server and the API (the semantic-duplicate
+# sweep so far, backlog ac09c8d7). Links epigraph-db, so only behind `db`.
+epigraph-service = { workspace = true, optional = true }
 epigraph-ingest = { workspace = true }
 # v5: the Atlas "by meaning" group ids (atlas_meaning::tree). Already enabled
 # Atlas: the v1 level documents. W6's `atlas_layout::fill` (always built) puts

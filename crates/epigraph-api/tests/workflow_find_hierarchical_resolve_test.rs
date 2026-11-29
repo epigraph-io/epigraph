@@ -275,9 +275,9 @@ async fn find_workflow_hierarchical_flags_a_retired_step_head() {
 }
 
 /// HTTP twin of the MCP `resolve_to_latest_discloses_a_deprecated_head`. The
-/// route computes `lineage_head_deprecated` itself (head truth at or below
-/// the 0.05 sentinel), so the flag's true branch needs its own HTTP case: a head
-/// deprecated to truth 0.05 under the default `min_truth` (0.3) is returned,
+/// route computes `lineage_head_deprecated` itself (the head's `retired_at`),
+/// so the flag's true branch needs its own HTTP case: a retired head under the
+/// default `min_truth` (0.3) is returned,
 /// marked the head, and every entry of its lineage says it is deprecated.
 #[tokio::test(flavor = "multi_thread")]
 async fn find_workflow_hierarchical_resolve_to_latest_flags_a_deprecated_head() {
@@ -294,9 +294,12 @@ async fn find_workflow_hierarchical_resolve_to_latest_flags_a_deprecated_head() 
     let live = Uuid::new_v4();
     let dead = Uuid::new_v4();
     for (id, generation, truth) in [(live, 0_i32, 1.0_f64), (dead, 1, 0.05)] {
+        // A row at the old 0.05 value is seeded as migration 364's backfill
+        // leaves one: retired.
         sqlx::query(
-            "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, truth_value) \
-             VALUES ($1, $2, $3, $4, '{}'::jsonb, $5)",
+            "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, truth_value, \
+                                    retired_at) \
+             VALUES ($1, $2, $3, $4, '{}'::jsonb, $5, CASE WHEN $5 <= 0.05 + 1e-6 THEN now() END)",
         )
         .bind(id)
         .bind(&canonical)
@@ -338,7 +341,7 @@ async fn find_workflow_hierarchical_resolve_to_latest_flags_a_deprecated_head() 
         assert_eq!(
             w["lineage_head_deprecated"],
             serde_json::json!(true),
-            "the head's truth (0.05) is the deprecation sentinel: {w}"
+            "the head is retired: {w}"
         );
     }
 }
@@ -349,8 +352,8 @@ async fn find_workflow_hierarchical_resolve_to_latest_flags_a_deprecated_head() 
 // true lineage head always present and ordered it first in its group; for a
 // deprecated head that put the one row a caller should not
 // pick ahead of every live generation. It is still returned and still flagged
-// `lineage_head_deprecated` (truth at or below the 0.05 sentinel, whatever
-// `min_truth` is), but it trails its group's live rows. A LIVE head
+// `lineage_head_deprecated` (`retired_at` set, whatever `min_truth` is),
+// but it trails its group's live rows. A LIVE head
 // (here `beta`'s, injected because its goal misses the query) still leads.
 
 /// Seed one `workflows` row; `embedding` is stored as its `goal_embedding`.
@@ -363,9 +366,12 @@ async fn seed_order_row(
     embedding: Option<&[f32]>,
 ) -> Uuid {
     let id = Uuid::new_v4();
+    // A row at the old 0.05 value is seeded as migration 364's backfill leaves
+    // one: retired.
     sqlx::query(
-        "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, truth_value) \
-         VALUES ($1, $2, $3, $4, '{}'::jsonb, $5)",
+        "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, truth_value, \
+                                retired_at) \
+         VALUES ($1, $2, $3, $4, '{}'::jsonb, $5, CASE WHEN $5 <= 0.05 + 1e-6 THEN now() END)",
     )
     .bind(id)
     .bind(canonical)
@@ -558,13 +564,13 @@ async fn find_workflow_hierarchical_embedding_sorts_a_deprecated_head_after_live
 /// HTTP twin of the sentinel cases in `workflow_deprecated_head_order.rs`
 /// (backlog e3a003db). The route computes `lineage_head_deprecated` itself,
 /// after either search path, with the same test the repo statement sorted on:
-/// the 0.05 sentinel, whatever `min_truth` the caller passes. A 0.2 head LEADS
-/// at the default 0.3 and at `min_truth=0` (the old `truth < min_truth` rule
-/// trailed and flagged it at 0.3); a 0.05 head TRAILS at `min_truth=0` (the
-/// old rule led with it, unflagged) and at the default. The flag agrees with
-/// the position every time.
+/// the head's `retired_at` (backlog 99f6dd92), whatever `min_truth` the caller
+/// passes and whatever the head's truth. A live 0.2 head LEADS at the default
+/// 0.3 and at `min_truth=0`; a retired head TRAILS at `min_truth=0` and at the
+/// default; a LIVE head at truth 0.05 (the old sentinel value) LEADS at both.
+/// The flag agrees with the position every time.
 #[tokio::test(flavor = "multi_thread")]
-async fn find_workflow_hierarchical_deprecation_is_the_sentinel_not_min_truth() {
+async fn find_workflow_hierarchical_deprecation_is_retired_at_not_min_truth() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -624,18 +630,39 @@ async fn find_workflow_hierarchical_deprecation_is_the_sentinel_not_min_truth() 
     let body = fetch("&min_truth=0").await;
     check(&body, vec![head, a1, a0], false, "0.2 head, min_truth 0");
 
-    sqlx::query("UPDATE workflows SET truth_value = 0.05 WHERE id = $1")
+    sqlx::query("UPDATE workflows SET retired_at = now() WHERE id = $1")
         .bind(head)
         .execute(&pool)
         .await
         .expect("deprecate the head");
     let body = fetch("&min_truth=0").await;
-    check(&body, vec![a1, a0, head], true, "0.05 head, min_truth 0");
+    check(&body, vec![a1, a0, head], true, "retired head, min_truth 0");
     let body = fetch("").await;
     check(
         &body,
         vec![a1, a0, head],
         true,
-        "0.05 head, default min_truth 0.3",
+        "retired head, default min_truth 0.3",
+    );
+
+    // Belief is not lifecycle: a LIVE head at the old sentinel value.
+    sqlx::query("UPDATE workflows SET retired_at = NULL, truth_value = 0.05 WHERE id = $1")
+        .bind(head)
+        .execute(&pool)
+        .await
+        .expect("a live head at truth 0.05");
+    let body = fetch("&min_truth=0").await;
+    check(
+        &body,
+        vec![head, a1, a0],
+        false,
+        "live 0.05 head, min_truth 0",
+    );
+    let body = fetch("").await;
+    check(
+        &body,
+        vec![head, a1, a0],
+        false,
+        "live 0.05 head, default min_truth 0.3",
     );
 }

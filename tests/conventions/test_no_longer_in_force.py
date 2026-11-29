@@ -39,12 +39,14 @@ def defines_column(sql, table, column):
     return re.search(alter, sql) is not None
 
 
-# A call that writes the workflows sentinel: `set_truth_value(<conn>, <id>, 0.05)`.
-SENTINEL_WRITE = re.compile(r"WorkflowRepository::set_truth_value\([^;]*?\b0\.05\)", re.S)
+# A lifecycle write into a belief column: the workflows sentinel writers that
+# migration 364 (backlog 99f6dd92) removed. `set_truth_value` and
+# `set_truth_value_if_changed` were the `workflows.truth_value = 0.05` writers.
+SENTINEL_WRITE = re.compile(r"WorkflowRepository::set_truth_value(?:_if_changed)?\(")
 
 
 def sentinel_writers():
-    """Every non-test source file under crates/ that writes the 0.05 sentinel.
+    """Every non-test source file under crates/ that writes the workflows sentinel.
 
     Walks the tree (no git: the suite also runs on copies that are not
     checkouts) and ignores each file's `#[cfg(test)] mod tests` tail.
@@ -58,6 +60,16 @@ def sentinel_writers():
         if SENTINEL_WRITE.search(text):
             out.add(path.relative_to(REPO).as_posix())
     return out
+
+
+def delete_step_body():
+    """The body of `pub async fn delete_step` in the ingest executor."""
+    text = (REPO / "crates" / "epigraph-ingest-executor" / "src" / "workflow_steps.rs").read_text(
+        encoding="utf-8"
+    )
+    start = text.index("pub async fn delete_step(")
+    end = text.index("\n}\n", start)
+    return text[start:end]
 
 
 def rows():
@@ -107,22 +119,21 @@ class NoLongerInForcePage(unittest.TestCase):
                 symbol = m.group(1).split("::")[-1]
                 self.assertIn(symbol, path.read_text(encoding="utf-8"), f"{name}: {symbol} is not in {m.group(2)}")
 
-    def test_workflow_row_is_marked_transitional(self):
+    def test_workflow_row_names_retired_at_not_the_sentinel(self):
         self.assertTrue(PAGE.is_file())
         row = " ".join(rows().get("`workflows`", []))
-        self.assertIn("transitional", row.lower())
+        self.assertIn("`retired_at`", row)
         self.assertIn("99f6dd92", row)
+        self.assertNotIn("transitional", row.lower())
 
-    def test_workflow_row_cites_every_sentinel_writer(self):
-        # The sentinel's replacement (99f6dd92) uses this row as its list of
-        # writers to convert; a writer missing here would keep writing 0.05.
-        self.assertTrue(PAGE.is_file())
-        row = " ".join(rows().get("`workflows`", []))
-        writers = sentinel_writers()
-        self.assertTrue(writers, "no sentinel writer found: has 99f6dd92 landed? update the row")
-        for path in sorted(writers):
-            with self.subTest(writer=path):
-                self.assertIn(f"`{path}`", row)
+    def test_no_source_writes_the_workflows_sentinel(self):
+        # Backlog 99f6dd92: lifecycle is `workflows.retired_at` and the
+        # `executes` edge's `valid_to`, never a value in the belief column.
+        self.assertEqual(sentinel_writers(), set())
+        body = delete_step_body()
+        self.assertNotIn("0.05", body)
+        self.assertNotIn("SET truth_value", body)
+        self.assertIn("retire_plan_members", body)
 
     def test_page_names_the_edge_bba_deletions(self):
         # Retiring a matcher edge deletes its edge-slot BBAs; a reader who
