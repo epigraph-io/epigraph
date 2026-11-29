@@ -152,6 +152,14 @@
 //! The `--singleton-ledger` and `--count-eligible` flags behave identically
 //! on both paths.
 //!
+//! An atom POST's `if_not_exists` can also dedup onto an EXISTING standalone
+//! claim of the parent's author. When that claim is the root of its tree and
+//! lives in a group this session does not write, the database refuses the
+//! `decomposes_to` edge onto it (migration 374, `DCR01`). The run skips that
+//! one atom, prints a `REFUSED-ATTACH <parent>: atom <atom> ...` line, wires
+//! the parent's other atoms and goes on. On the maintenance path the session
+//! is privileged and nothing is refused.
+//!
 //! # Modes
 //!
 //! * default — select, decompose through the LLM, persist.
@@ -1201,6 +1209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("FAILED {id}: {why}");
             }
             report_cycles(&totals.cycles);
+            report_root_attach_refused(&totals.root_attach_refused);
             if cli.redecompose {
                 let parents: Vec<uuid::Uuid> = ok.iter().map(|p| p.claim_id).collect();
                 report_open_challenges(
@@ -1389,6 +1398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
             report_unplanned(&totals.gaps, &totals.singletons);
             report_cycles(&totals.cycles);
+            report_root_attach_refused(&totals.root_attach_refused);
             if cli.redecompose {
                 let parents: Vec<uuid::Uuid> = claims.iter().map(|c| c.claim_id).collect();
                 report_open_challenges(
@@ -1451,6 +1461,21 @@ fn report_cycles(cycles: &[(uuid::Uuid, uuid::Uuid)]) {
             "CYCLE {parent}: atom {atom} is the parent itself or one of its decomposes_to \
              ancestors; no edge was written for this parent (re-running the same answer \
              refuses again)"
+        );
+    }
+}
+
+/// Name every atom whose `decomposes_to` edge the database refused (DCR01,
+/// migration 374): the atom is the root of a tree in a group this session
+/// does not write, usually an existing standalone claim the atom POST's
+/// `if_not_exists` deduped onto. That atom is skipped; the parent's other
+/// atoms are wired, and the run goes on.
+fn report_root_attach_refused(refused: &[(uuid::Uuid, uuid::Uuid)]) {
+    for (parent, atom) in refused {
+        eprintln!(
+            "REFUSED-ATTACH {parent}: atom {atom} is the root of a tree in a group this \
+             session does not write (DCR01); its decomposes_to edge was skipped, the \
+             parent's other atoms were wired"
         );
     }
 }
