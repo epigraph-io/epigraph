@@ -381,13 +381,24 @@ pub use epigraph_service::operator_link::{
 /// link recorded" line and the REVOKED / RETIRED warnings would vanish from a
 /// journal running on the default filter.
 ///
+/// The signer agent is resolved HERE first, through this server's error
+/// mapping, so a database fault during that lookup is answered as before the
+/// move: its detail goes to the `mcp.internal_error` log line and the startup
+/// error carries the curated text, not the raw driver error the service's
+/// `ServiceError` would render. The resolution is cached on the context, so
+/// the service's own call is answered from the cache.
+///
 /// # Errors
-/// The service's: the agent could not be resolved, or `epigraph_link_operator`
-/// refused ([`link_refusal_text`]). `main` exits on any error.
+/// The agent could not be resolved, or `epigraph_link_operator` refused
+/// ([`link_refusal_text`]). `main` exits on any error.
 pub async fn self_link(
     server: &EpiGraphMcpFull,
     operator: Uuid,
 ) -> Result<OperatorLinkOutcome, String> {
+    server
+        .server_agent_id()
+        .await
+        .map_err(|e| format!("could not resolve this process's signer agent: {e:?}"))?;
     let linked = epigraph_service::operator_link::self_link(server, operator).await?;
     let (agent, outcome) = (linked.agent, &linked.outcome);
     if linked.already_recorded {
