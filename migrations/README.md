@@ -5567,6 +5567,30 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **372**: `mass_functions_dedup_moved_slot` (backlog f592b351). Re-creates 267's
+  `mass_functions_slot_shape` under the same name with a fourth slot kind, `dedup_moved`
+  (`slot_id` = a duplicate claim's id); 267's other two clauses (kind and id together; never a
+  perspective and a slot) are unchanged. Added `NOT VALID`, then validated; the `slot_kind`
+  column comment names the new kind. No function, trigger, grant, policy, index or table change.
+  Used by the dedup repair (`ClaimRepository::repair_marked_duplicate_conn`): a duplicate's LIVE
+  row with no perspective and no slot whose key the canonical holds only with a RETRACTED row
+  moves onto the canonical re-keyed on `('dedup_moved', <duplicate>)` (`DedupRepair::rekeyed_bbas`;
+  the revert record's `MovedBba::rekeyed_from` names the original key, which the un-mark
+  restores); a live row that already carries a perspective or a slot, or an unslotted
+  `edge_factor` row, stays on the duplicate and is reported
+  (`DedupRepair::live_rows_left_on_duplicate`). Readers treat a `dedup_moved` row as the
+  unslotted row it was (`BbaSlot::from_columns` answers `None`; the Beta track and its replay
+  still read an `auto_wire` row there as a creation row). Pinned by
+  `epigraph-db/tests/mass_functions_dedup_moved_slot.rs` (the check, the undo and its refusal),
+  `bba_retract.rs::a_dedup_moves_a_live_row_whose_key_a_retracted_canonical_row_holds_onto_a_dedup_slot`,
+  `bba_retract.rs::a_dedup_leaves_a_live_perspective_row_at_a_retracted_canonical_key_and_reports_it`
+  and `epigraph-engine/tests/retracted_bba_cascade.rs::a_dedup_re_keys_a_live_row_past_a_retracted_holder_and_the_unmark_restores_its_key`.
+  Undo: `docs/runbooks/372-undo.sql`, run before `267-undo.sql` (refuses 55000 while a
+  `dedup_moved` row exists: un-mark those dedups and roll the binaries back first). **Deploy order:** migrate before deploying a
+  binary with the re-key (an older schema refuses the re-key with 23514 and the dedup repair
+  rolls back). **Measure** before applying: `SELECT count(*) FROM mass_functions` (the
+  validation scans it once). **Applied to throwaway databases only, NOT to any deployed
+  database.**
 
 ## `-- no-transaction` migrations
 
