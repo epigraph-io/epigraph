@@ -335,7 +335,15 @@ async fn submit_ds_evidence_reports_an_unknown_or_ignored_locality_tag(pool: PgP
         .unwrap();
 
     let mut intra_belief = None;
-    for tag in ["intra_self_cite", "intra", "cross", "unknown"] {
+    // `intra_methodological_overlap` (backlog 14c03c71) is known since
+    // migration 228 widened the column to hold it.
+    for tag in [
+        "intra_self_cite",
+        "intra",
+        "intra_methodological_overlap",
+        "cross",
+        "unknown",
+    ] {
         let c = insert_claim(&pool, &format!("86ee2d30 known locality {tag}")).await;
         let out = submit_with_locality(&server, &viewer, c, frame, Some("empirical"), tag).await;
         assert!(out.get("warnings").is_none(), "{tag}: {out}");

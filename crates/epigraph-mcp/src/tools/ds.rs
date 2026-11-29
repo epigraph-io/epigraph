@@ -1482,7 +1482,16 @@ mod tests {
     /// signal. Each case names what the fold does with it.
     #[test]
     fn locality_tag_warning_names_what_the_fold_does() {
-        for tag in ["cross", "intra", "intra_self_cite", "unknown"] {
+        // Backlog 14c03c71: `intra_methodological_overlap` is in the
+        // vocabulary since migration 228 widened the column; it earns no
+        // warning, and the tag list is the vocabulary exactly.
+        for tag in [
+            "cross",
+            "intra",
+            "intra_methodological_overlap",
+            "intra_self_cite",
+            "unknown",
+        ] {
             assert_eq!(locality_tag_warning(true, Some(tag)), None, "{tag}");
         }
         assert_eq!(locality_tag_warning(true, None), None);
