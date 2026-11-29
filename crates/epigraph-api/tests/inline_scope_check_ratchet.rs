@@ -33,6 +33,14 @@
 //!   statement; the other mentions are an exact register
 //!   ([`NON_CALL_SCOPE_MENTIONS`]: today a local variable that happens to be
 //!   called `has_scope`).
+//! * [`scope_helpers_are_not_mentioned_outside_routes_and_middleware`]
+//!   closes the other escape: the route registers only read `src/routes/`, so
+//!   a helper in, say, `src/services/` wrapping `auth.has_scope(..)` and called
+//!   from a handler would gate a route uncounted. Outside `src/routes/` and
+//!   `src/middleware/`, no file under `src/` may mention either name at all
+//!   (zero today). `src/middleware/` is exempt because it is the guard layer:
+//!   the extractors, `check_scopes` itself and the per-row guards live there,
+//!   so a new helper added THERE still escapes; review it as a guard.
 //! * [`the_inline_scope_scanner_is_not_vacuous`] is the calibration: the
 //!   counter sees two calls on one line, ignores a call quoted in a comment,
 //!   a declaration and a longer identifier; the mention classifier refuses an
@@ -49,6 +57,9 @@
 //! (`evidence:write` or `evidence:submit`) has no single-scope extractor. Such
 //! a call is still counted, so adding one means raising its file's entry in the
 //! same diff, where a reviewer sees it.
+//!
+//! It reads only this crate. Another crate's scope checks (the MCP server's
+//! tool gates, for one) are outside it.
 
 mod lint_text;
 
@@ -357,6 +368,56 @@ fn route_files_reference_scope_helpers_only_by_call() {
     );
 }
 
+fn src_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+/// Mentions of `name` as a whole identifier in `src` (any use: call, path,
+/// import, local).
+fn count_mentions(src: &str, name: &str) -> usize {
+    src.match_indices(name)
+        .filter(|(at, _)| {
+            !src[..*at].bytes().next_back().is_some_and(is_ident_byte)
+                && !src[*at + name.len()..]
+                    .bytes()
+                    .next()
+                    .is_some_and(is_ident_byte)
+        })
+        .count()
+}
+
+#[test]
+fn scope_helpers_are_not_mentioned_outside_routes_and_middleware() {
+    let files: Vec<(String, String)> = rust_files_under(&src_dir())
+        .into_iter()
+        .filter(|(f, _)| !f.starts_with("routes/") && !f.starts_with("middleware/"))
+        .collect();
+    assert!(
+        files.iter().any(|(f, _)| f == "lib.rs")
+            && files.iter().any(|(f, _)| f.starts_with("services/")),
+        "the src/ walk outside routes/ and middleware/ missed lib.rs or services/: \
+         it would pass vacuously"
+    );
+    let mut found = Vec::new();
+    for (file, body) in &files {
+        for name in ["check_scopes", "has_scope"] {
+            let n = count_mentions(body, name);
+            if n > 0 {
+                found.push(format!("  {file}: {n} mention(s) of `{name}`"));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "\n\nA scope check outside src/routes/ and src/middleware/:\n{}\n\nA helper \
+         there that wraps `check_scopes` or `has_scope` and is called from a handler \
+         gates a route without moving the inline-call registers. Gate the handler with \
+         a `RequireScope*` extractor, or make the check inline in the route file and \
+         raise its register entry.\n",
+        found.join("\n")
+    );
+}
+
 #[test]
 fn the_inline_scope_scanner_is_not_vacuous() {
     let src = strip_comments(
@@ -421,6 +482,18 @@ fn the_inline_scope_scanner_is_not_vacuous() {
         count_non_call_mentions("if auth.has_scope (\"y\") {}", "has_scope"),
         1,
         "a call the `name(` counter cannot see"
+    );
+
+    assert_eq!(
+        count_mentions(
+            "a.has_scope(\"x\"); use m::check_scopes as cs; has_scoped; my_has_scope",
+            "has_scope"
+        ),
+        1
+    );
+    assert_eq!(
+        count_mentions("use m::check_scopes as cs; f(check_scopes)", "check_scopes"),
+        2
     );
 
     // The walker recurses and keys nested files by their relative path.
