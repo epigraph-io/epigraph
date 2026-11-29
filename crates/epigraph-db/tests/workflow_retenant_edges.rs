@@ -29,6 +29,8 @@
 //!   reversal widen their own edges);
 //! * the opt-out a caller that re-meets its own edges arms (`reown-workflows`)
 //!   holds for the exact value only;
+//! * `docs/runbooks/368-measure.sql` counts an edge left in the OLD group by
+//!   a move made with the trigger off, and nothing after a move made with it;
 //! * the undo runbook takes the trigger and its function out, idempotently.
 //!
 //! # Verified to fail
@@ -41,7 +43,8 @@
 //! declaration_and_the_meet` on the declared edge's unchanged `(B, no
 //! co-owner)` tuple, and the undo test on its presence probe; the widening
 //! calibration passes either way. (The opt-out test was added after that run;
-//! its second half asserts the trigger's re-meet.)
+//! its second half asserts the trigger's re-meet.) The review-round tests are
+//! recorded on each test.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -53,6 +56,8 @@ use uuid::Uuid;
 
 /// The undo runbook itself, so the test cannot drift from it.
 const UNDO_368: &str = include_str!("../../../docs/runbooks/368-undo.sql");
+/// The stale-edge measure the README sends an operator to, verbatim.
+const MEASURE_368: &str = include_str!("../../../docs/runbooks/368-measure.sql");
 
 struct World {
     scoped: ScopedPool,
@@ -397,6 +402,52 @@ async fn a_privileged_caller_that_re_meets_itself_opts_out(pool: PgPool) {
             "without the exact opt-out the trigger re-meets the edges"
         );
     }
+}
+
+async fn measure(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(MEASURE_368.trim().trim_end_matches(';'))
+        .fetch_one(pool)
+        .await
+        .expect("run 368-measure.sql")
+}
+
+/// The README's measure finds an edge left in the OLD group by a group to
+/// group move made without the trigger (a re-tenant before 368), the case no
+/// backfill settles, and nothing after a move the trigger re-met.
+///
+/// Verified to fail with the measure's predicate put back to the first
+/// draft's `w.owner_group_id IN (e.owner_group_id, e.co_owner_group_id)`: it
+/// reads 0 for the stale move (the NULL co-owner turns the test NULL).
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_368_measure_counts_an_edge_left_in_the_old_group(pool: PgPool) {
+    let w = world(&pool).await;
+    let base = measure(&pool).await;
+    let (wf, _edges) = plan(&w, &pool, "group", w.a).await;
+    assert_eq!(measure(&pool).await, base, "calibration: freshly met edges");
+
+    sqlx::raw_sql("ALTER TABLE workflows DISABLE TRIGGER workflows_edges_inherit_tenancy")
+        .execute(&pool)
+        .await
+        .expect("disable");
+    retenant(&pool, wf, "group", w.b).await;
+    sqlx::raw_sql("ALTER TABLE workflows ENABLE TRIGGER workflows_edges_inherit_tenancy")
+        .execute(&pool)
+        .await
+        .expect("enable");
+    assert_eq!(
+        measure(&pool).await,
+        base + 2,
+        "both edges left in group A are counted (executes and variant_of)"
+    );
+
+    retenant(&pool, wf, "group", w.a).await;
+    let (wf2, _) = plan(&w, &pool, "group", w.a).await;
+    retenant(&pool, wf2, "group", w.b).await;
+    assert_eq!(
+        measure(&pool).await,
+        base,
+        "nothing is counted once the trigger has re-met each move"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]

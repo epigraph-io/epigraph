@@ -5592,7 +5592,7 @@ the commit that closes it. No block is open.
   policy or row. Pinned by `epigraph-db/tests/workflow_retenant_edges.rs` (as the application role:
   a move A to B hides the edges from A's member and shows them to B's; a narrowing hides them from
   a stranger and an unstamped session; a declared edge goes to its declaration intersected with
-  the meet; a widening leaves them; the opt-out, exact value only; the undo),
+  the meet; a widening leaves them; the opt-out, exact value only; `368-measure.sql`; the undo),
   `epigraph-api/tests/tenancy_trigger_boot_refusal.rs` (dropped and disabled refused, undone
   boots), the trigger counts in `tenancy_triggers.rs` and `locked_decisions.rs` (22 to 23) and
   `epigraph-cli/tests/operator_reown_workflows.rs` (unchanged; it fails without the opt-out) and
@@ -5603,11 +5603,9 @@ the commit that closes it. No block is open.
   (an older `reown-workflows --apply` on a 368 database is refused by its own census, nothing
   committed). **No one-time re-meet:** an edge left stale by an earlier re-tenant stays until its
   workflow or claim is re-tenanted again or an operator re-meets it. **Measure** before deciding,
-  on a maintenance session: edges readable by a session that cannot read their group workflow,
-  `SELECT count(*) FROM edges e JOIN workflows w ON (e.source_type = 'workflow' AND e.source_id =
-  w.id) OR (e.target_type = 'workflow' AND e.target_id = w.id) WHERE w.visibility = 'group' AND
-  NOT (e.visibility = 'group' AND w.owner_group_id IN (e.owner_group_id,
-  e.co_owner_group_id));` (0 expected; a non-zero count is an operator decision). **Applied to
+  on a maintenance session, with `docs/runbooks/368-measure.sql` (the edges incident to a group
+  workflow that a session which cannot read the workflow can read, including one left in the OLD
+  group by a move between groups; 0 expected; a non-zero count is an operator decision). **Applied to
   throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
