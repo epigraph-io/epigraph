@@ -441,3 +441,298 @@ async fn other_relationships_are_refused_before_connecting(pool: PgPool) {
     assert_eq!(r.code, 1, "{}", r.show());
     assert!(r.stderr.contains("not supported"), "{}", r.show());
 }
+
+/// An edge with its tenancy and properties named.
+async fn edge_with(
+    pool: &PgPool,
+    src: Uuid,
+    tgt: Uuid,
+    visibility: &str,
+    group: Uuid,
+    props: serde_json::Value,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, properties) \
+         VALUES ($1, 'claim', $2, 'claim', 'corroborates', $3, $4, $5) RETURNING id",
+    )
+    .bind(src)
+    .bind(tgt)
+    .bind(visibility)
+    .bind(group)
+    .bind(props)
+    .fetch_one(pool)
+    .await
+    .expect("edge with tenancy")
+}
+
+/// `(older, newer)`: the newer claim is the later one (step 2).
+async fn aged_pair(pool: &PgPool, agent: Uuid, name: &str) -> (Uuid, Uuid) {
+    let older = fixture::seed_public_claim(pool, agent, &format!("{name} older")).await;
+    let newer = fixture::seed_public_claim(pool, agent, &format!("{name} newer")).await;
+    set_created(pool, older, "2026-05-01T00:00:00Z").await;
+    set_created(pool, newer, "2026-05-02T00:00:00Z").await;
+    (older, newer)
+}
+
+/// The `evidential_support` factors over the pair, in any frame.
+async fn pair_factors(pool: &PgPool, a: Uuid, b: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM factors WHERE factor_type = 'evidential_support' \
+           AND (variable_ids = ARRAY[$1, $2]::uuid[] OR variable_ids = ARRAY[$2, $1]::uuid[])",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("pair factors")
+}
+
+fn held_line(stdout: &str, retract: Uuid, why: &str) -> bool {
+    stdout.lines().any(|l| {
+        l.starts_with("HELD pair ") && l.contains(&retract.to_string()) && l.ends_with(why)
+    })
+}
+
+/// The holds (backlog 9f9c96a2 review): an edge to retract with a SCHEDULED
+/// `valid_to` (the census counts it in force, `retract_by_id` closes only
+/// open-ended rows, so the batch used to fail on it on every rerun), a kept
+/// edge of a narrower tenancy than the edge to retract, and an edge to
+/// retract keying a live BBA. And the factor graph: the pair's one factor,
+/// keyed on the edge the run retracts, is left in place.
+#[sqlx::test(migrations = "../../migrations")]
+async fn scheduled_tenancy_and_bba_pairs_are_held_and_the_pair_factor_stays(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "reciprocal-holds").await;
+    let nil = Uuid::nil();
+    let public = || serde_json::json!({});
+
+    // Scheduled: the edge to retract closes tomorrow.
+    let (so, sn) = aged_pair(&pool, agent, "scheduled").await;
+    edge(&pool, sn, so, "corroborates").await;
+    let scheduled = edge(&pool, so, sn, "corroborates").await;
+    sqlx::query("UPDATE edges SET valid_to = now() + interval '1 day' WHERE id = $1")
+        .bind(scheduled)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let scheduled_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT valid_to FROM edges WHERE id = $1")
+            .bind(scheduled)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Tenancy: the kept edge is the group's, the edge to retract public.
+    let (to, tn) = aged_pair(&pool, agent, "tenancy").await;
+    edge_with(&pool, tn, to, "group", group, public()).await;
+    let wider = edge_with(&pool, to, tn, "public", nil, public()).await;
+
+    // BBA: the edge to retract keys a live edge BBA.
+    let (bo, bn) = aged_pair(&pool, agent, "bba").await;
+    edge(&pool, bn, bo, "corroborates").await;
+    let keyed = edge(&pool, bo, bn, "corroborates").await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let frame = {
+        let mut conn = pool.acquire().await.unwrap();
+        epigraph_engine::edge_factor::ensure_binary_frame(&mut conn, &viewer)
+            .await
+            .expect("binary_truth frame")
+    };
+    sqlx::query(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, slot_kind, slot_id, \
+                                     masses, combination_method, source_strength, evidence_type, \
+                                     locality_tag) \
+         VALUES ($1, $2, $3, 'edge', $4, '{\"0\": 0.6, \"0,1\": 0.4}'::jsonb, 'edge_factor', 0.8, \
+                 'derived_support', 'cross')",
+    )
+    .bind(bn)
+    .bind(frame)
+    .bind(agent)
+    .bind(keyed)
+    .execute(&pool)
+    .await
+    .expect("edge BBA");
+
+    // Factor: the edge to retract is written FIRST, so the pair's one
+    // factor is keyed on it.
+    let (fo, fn_) = aged_pair(&pool, agent, "factor").await;
+    let first = edge(&pool, fo, fn_, "corroborates").await;
+    let kept = edge(&pool, fn_, fo, "corroborates").await;
+    assert_eq!(pair_factors(&pool, fo, fn_).await, 1, "one factor per pair");
+
+    let dry = run_op(
+        &pool,
+        &["retract-reciprocal-edges", "--relationship", "corroborates"],
+    )
+    .await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        held_line(
+            &dry.stdout,
+            scheduled,
+            "an edge to retract has a scheduled valid_to"
+        ),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        held_line(
+            &dry.stdout,
+            wider,
+            "an edge to retract has no open-ended kept edge with the same readers (public, or \
+             the same owner and co-owner groups)"
+        ),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        held_line(&dry.stdout, keyed, "an edge to retract keys a live BBA"),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout
+            .contains("reciprocal corroborates pairs: 4 (3 held)"),
+        "{}",
+        dry.show()
+    );
+    assert_eq!(to_retract(&dry.stdout), 1, "{}", dry.show());
+    assert!(
+        dry.stdout
+            .contains("factors keyed on an edge to retract: 1 "),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout
+            .contains("pairs with more than one evidential_support factor: 0"),
+        "{}",
+        dry.show()
+    );
+
+    let manifest = scratch("holds.jsonl");
+    let apply = run_op(
+        &pool,
+        &[
+            "retract-reciprocal-edges",
+            "--relationship",
+            "corroborates",
+            "--apply",
+            "--confirm-count",
+            "1",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    assert_eq!(apply.code, 0, "{}", apply.show());
+    assert!(!in_force(&pool, first).await, "the unheld pair is repaired");
+    assert!(in_force(&pool, kept).await);
+    let still_scheduled: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT valid_to FROM edges WHERE id = $1")
+            .bind(scheduled)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        still_scheduled,
+        Some(scheduled_at),
+        "a held edge keeps its schedule"
+    );
+    assert!(in_force(&pool, wider).await, "a held edge stays");
+    assert!(in_force(&pool, keyed).await, "a held edge stays");
+    assert_eq!(
+        pair_factors(&pool, fo, fn_).await,
+        1,
+        "the pair's one factor is left in place"
+    );
+
+    let rev = run_op(
+        &pool,
+        &[
+            "reverse-reciprocal-edges",
+            "--manifest",
+            p(&manifest),
+            "--apply",
+        ],
+    )
+    .await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert!(in_force(&pool, first).await, "{}", rev.show());
+    assert_eq!(pair_factors(&pool, fo, fn_).await, 1);
+}
+
+/// Through the library: a census older than the database retracts only what
+/// still holds (the pair whose kept edge went out of force since is skipped
+/// and counted), and a reversal whose edge would come back beside a newer
+/// in-force matcher edge of the same pair (the symmetric unique index) holds
+/// it and goes on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stale_census_skips_a_changed_pair_and_a_duplicate_return_is_held(pool: PgPool) {
+    use epigraph_cli::operator::reciprocal_edges as re;
+
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "reciprocal-stale").await;
+    let nil = Uuid::nil();
+    let matcher = || serde_json::json!({"source": "cross_source_matcher", "score": 0.9});
+
+    let (xo, xn) = aged_pair(&pool, agent, "stale").await;
+    let x_keep = edge(&pool, xn, xo, "corroborates").await;
+    let x_retract = edge(&pool, xo, xn, "corroborates").await;
+
+    let (dold, dnew) = aged_pair(&pool, agent, "duplicate").await;
+    let d_keep = edge(&pool, dnew, dold, "corroborates").await;
+    let d_retract = edge_with(&pool, dold, dnew, "public", nil, matcher()).await;
+
+    let manifest = scratch("stale.jsonl");
+    let o = re::Options {
+        relationship: "corroborates".into(),
+        apply: true,
+        confirm_count: Some(2),
+        manifest_out: Some(manifest.clone()),
+        reason: "test".into(),
+        batch_size: 10,
+        lock_timeout: "5s".into(),
+        statement_timeout: "1min".into(),
+    };
+    re::validate(&o).expect("options");
+    let mut conn = pool.acquire().await.unwrap();
+    let census = re::census(&mut conn, &o).await.expect("census");
+    assert_eq!(census.to_retract, 2);
+
+    // After the census, the stale pair's kept edge goes out of force.
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(x_keep)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut out = Vec::new();
+    let report = re::apply_census(&mut conn, &o, &census, "test", &mut out)
+        .await
+        .expect("apply");
+    let shown = String::from_utf8_lossy(&out).into_owned();
+    assert_eq!(report.batch_failure, None, "{shown}");
+    assert_eq!(report.changed_since_census, 1, "{shown}");
+    assert_eq!(report.retracted, 1, "{shown}");
+    assert!(
+        in_force(&pool, x_retract).await,
+        "a pair whose kept edge is gone keeps its other edge"
+    );
+    assert!(!in_force(&pool, d_retract).await);
+    assert!(in_force(&pool, d_keep).await);
+
+    // A newer matcher edge over the duplicate pair, in force.
+    edge_with(&pool, dold, dnew, "public", nil, matcher()).await;
+
+    let mut out = Vec::new();
+    let rev = re::reverse(&mut conn, &manifest, true, "5s", "test", &mut out)
+        .await
+        .expect("reverse");
+    let shown = String::from_utf8_lossy(&out).into_owned();
+    assert_eq!(rev.recorded, 1, "{shown}");
+    assert_eq!(rev.held_duplicate, 1, "{shown}");
+    assert_eq!(rev.restored, 0, "{shown}");
+    assert!(!in_force(&pool, d_retract).await, "held, not restored");
+}

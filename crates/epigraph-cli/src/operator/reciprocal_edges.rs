@@ -40,11 +40,36 @@
 //! earlier claim to the later one is retracted and every edge the other way
 //! is kept.
 //!
-//! A pair is HELD (nothing retracted, reported) while an edge it would retract
-//! keys a live BBA (`mass_functions.slot_kind = 'edge'`): retracting it
-//! would need the BBA withdrawn too, which the reversal could not put back
-//! exactly. Prod had none when this was ruled; a held pair is the operator's
-//! to look at.
+//! A pair is HELD (nothing retracted, reported, counted by reason) while
+//! ([`hold_reason`], then the BBA check):
+//!
+//! * an edge it would retract carries a SCHEDULED `valid_to` (in force now,
+//!   closing later): [`EdgeRepository::retract_by_id`] closes only open-ended
+//!   rows, and the reversal could not put the scheduled value back;
+//! * no kept edge is open-ended: once the kept edge's scheduled `valid_to`
+//!   passes, the pair would hold no corroboration at all;
+//! * an edge it would retract has no open-ended kept edge with the SAME
+//!   readers ([`EdgeTenancy::readers`]: both `public`, or both `group` with
+//!   the same owner and co-owner groups): a reader who can see the retracted
+//!   edge but not the kept one would go from one visible corroboration to
+//!   none, not from two to one;
+//! * an edge it would retract keys a live BBA (`mass_functions.slot_kind =
+//!   'edge'`): retracting it would need the BBA withdrawn too, which the
+//!   reversal could not put back exactly.
+//!
+//! A held pair is the operator's to look at.
+//!
+//! # The BP factor graph
+//!
+//! The edge trigger mints one factor per `(factor_type, sorted pair, frame)`
+//! (`idx_factors_type_vars_frame`, `ON CONFLICT DO NOTHING`), and
+//! `corroborates` maps to the symmetric `evidential_support`, so a reciprocal
+//! pair already holds ONE factor, keyed (`properties.source_edge_id`) on the
+//! edge inserted first. This verb leaves factors alone: the factor stays the
+//! pair's one coupling even when its keying edge is the one retracted. The
+//! census prints, read-only, how many factors are keyed on an edge to retract
+//! and how many pairs hold more than one `evidential_support` factor (a pair
+//! that would still count twice in belief propagation).
 //!
 //! # Run shape
 //!
@@ -61,9 +86,8 @@
 //! `security_events` row per applied run, in its first batch. The applied
 //! run holds the session advisory lock [`LOCK_NAME`] from before its census
 //! to its end. Before retracting, each pair is checked again inside its
-//! batch: an edge out of force since the census, a pair whose kept direction
-//! is no longer in force, or an edge keying a live BBA since, is skipped and
-//! counted.
+//! batch, on the rows locked: an edge out of force since the census, or a
+//! pair any hold above now applies to, is skipped and counted.
 //!
 //! # Belief
 //!
@@ -339,6 +363,31 @@ async fn unlock(conn: &mut PgConnection) {
         .await;
 }
 
+/// An edge's tenancy columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeTenancy {
+    pub visibility: String,
+    pub owner_group_id: Uuid,
+    pub co_owner_group_id: Option<Uuid>,
+}
+
+impl EdgeTenancy {
+    /// Who may read the edge: every reader when it is `public` (its owner
+    /// group then decides who may change it, not who may read it), else the
+    /// live members of its owner group and of its co-owner group.
+    #[must_use]
+    pub fn readers(&self) -> Option<BTreeSet<Uuid>> {
+        if self.visibility == "public" {
+            return None;
+        }
+        Some(
+            std::iter::once(self.owner_group_id)
+                .chain(self.co_owner_group_id)
+                .collect(),
+        )
+    }
+}
+
 /// One in-force edge of a pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairEdge {
@@ -347,6 +396,44 @@ pub struct PairEdge {
     pub target: Uuid,
     /// As stored (a legacy row keeps its upper-case spelling).
     pub relationship: String,
+    /// `None` open-ended; `Some` a scheduled close (still in force now).
+    pub valid_to: Option<DateTime<Utc>>,
+    pub tenancy: EdgeTenancy,
+}
+
+/// Held: an edge to retract carries a scheduled `valid_to`.
+pub const HOLD_SCHEDULED_RETRACT: &str = "an edge to retract has a scheduled valid_to";
+/// Held: every kept edge carries a scheduled `valid_to`.
+pub const HOLD_KEPT_NOT_OPEN: &str = "no kept edge is open-ended (each has a scheduled valid_to)";
+/// Held: an edge to retract has no open-ended kept edge its readers read.
+pub const HOLD_TENANCY: &str =
+    "an edge to retract has no open-ended kept edge with the same readers (public, or the same \
+     owner and co-owner groups)";
+/// Held: an edge to retract keys a live BBA.
+pub const HOLD_BBA: &str = "an edge to retract keys a live BBA";
+/// Held: an endpoint has no claims row.
+pub const HOLD_NO_CLAIM: &str = "an endpoint has no claims row";
+
+/// Why the pair (`keep` the in-force edges later -> earlier, `retract` the
+/// in-force edges earlier -> later) must not be touched, before the BBA
+/// check; `None` when nothing in the edges themselves stops it (see the
+/// module doc).
+#[must_use]
+pub fn hold_reason(keep: &[PairEdge], retract: &[PairEdge]) -> Option<&'static str> {
+    if retract.iter().any(|e| e.valid_to.is_some()) {
+        return Some(HOLD_SCHEDULED_RETRACT);
+    }
+    if !keep.iter().any(|k| k.valid_to.is_none()) {
+        return Some(HOLD_KEPT_NOT_OPEN);
+    }
+    if retract.iter().any(|r| {
+        !keep
+            .iter()
+            .any(|k| k.valid_to.is_none() && k.tenancy.readers() == r.tenancy.readers())
+    }) {
+        return Some(HOLD_TENANCY);
+    }
+    None
 }
 
 /// One reciprocal pair and the census's decision on it.
@@ -371,14 +458,40 @@ pub struct Census {
     pub to_retract: u64,
     pub by_step: BTreeMap<&'static str, u64>,
     pub held: u64,
+    /// Held pairs, by reason.
+    pub held_by_reason: BTreeMap<&'static str, u64>,
+    /// Factors keyed (`properties.source_edge_id`) on an edge `--apply`
+    /// retracts: they stay, the pair's one coupling (module doc).
+    pub factors_keyed_to_retract: u64,
+    /// Pairs holding more than one `evidential_support` factor (any frame).
+    pub pairs_with_several_factors: u64,
 }
 
 const IN_FORCE: &str = "(e.valid_to IS NULL OR e.valid_to > now())";
 
+fn pair_edge(r: &sqlx::postgres::PgRow) -> PairEdge {
+    PairEdge {
+        id: r.get(0),
+        source: r.get(1),
+        target: r.get(2),
+        relationship: r.get(3),
+        valid_to: r.get(4),
+        tenancy: EdgeTenancy {
+            visibility: r.get(5),
+            owner_group_id: r.get(6),
+            co_owner_group_id: r.get(7),
+        },
+    }
+}
+
+/// The columns [`pair_edge`] reads, in its order.
+const PAIR_EDGE_COLUMNS: &str = "e.id, e.source_id, e.target_id, e.relationship::text, \
+     e.valid_to, e.visibility::text, e.owner_group_id, e.co_owner_group_id";
+
 /// Every in-force claim-to-claim edge of `rel` whose reverse is in force too.
 async fn reciprocal_edges(conn: &mut PgConnection, rel: &str) -> anyhow::Result<Vec<PairEdge>> {
     let rows = sqlx::query(&format!(
-        "SELECT e.id, e.source_id, e.target_id, e.relationship::text \
+        "SELECT {PAIR_EDGE_COLUMNS} \
            FROM public.edges e \
           WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
             AND lower(e.relationship::text) = $1 AND {IN_FORCE} \
@@ -392,15 +505,7 @@ async fn reciprocal_edges(conn: &mut PgConnection, rel: &str) -> anyhow::Result<
     .bind(rel)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| PairEdge {
-            id: r.get(0),
-            source: r.get(1),
-            target: r.get(2),
-            relationship: r.get(3),
-        })
-        .collect())
+    Ok(rows.iter().map(pair_edge).collect())
 }
 
 /// What the rule reads of each claim: `created_at`, and the publication date
@@ -496,20 +601,21 @@ async fn decide_pairs(conn: &mut PgConnection, rel: &str) -> anyhow::Result<Vec<
                 step: Step::TieLargerId,
                 keep: Vec::new(),
                 retract: Vec::new(),
-                held: Some("an endpoint has no claims row"),
+                held: Some(HOLD_NO_CLAIM),
             });
             continue;
         };
         let (later, step) = later_claim(a, b);
         let earlier = if later == lo { hi } else { lo };
         let (keep, retract): (Vec<_>, Vec<_>) = edges.into_iter().partition(|e| e.source == later);
+        let held = hold_reason(&keep, &retract);
         decisions.push(Decision {
             later,
             earlier,
             step,
             keep,
             retract,
-            held: None,
+            held,
         });
     }
     let retract_ids: Vec<Uuid> = decisions
@@ -519,10 +625,53 @@ async fn decide_pairs(conn: &mut PgConnection, rel: &str) -> anyhow::Result<Vec<
     let keyed = bba_keyed(conn, &retract_ids).await?;
     for d in &mut decisions {
         if d.held.is_none() && d.retract.iter().any(|e| keyed.contains(&e.id)) {
-            d.held = Some("an edge to retract keys a live BBA");
+            d.held = Some(HOLD_BBA);
         }
     }
     Ok(decisions)
+}
+
+/// The two read-only factor counts of the census (module doc): factors keyed
+/// on an edge the run retracts, and pairs holding more than one
+/// `evidential_support` factor.
+async fn factor_counts(conn: &mut PgConnection, pairs: &[Decision]) -> anyhow::Result<(u64, u64)> {
+    let mut keyed = 0i64;
+    let mut several = 0i64;
+    let todo: Vec<&Decision> = pairs.iter().filter(|d| d.held.is_none()).collect();
+    for chunk in todo.chunks(MAX_BATCH) {
+        // `properties->>'source_edge_id'` is text (the trigger builds it with
+        // `jsonb_build_object`), so compare against the ids' text form.
+        let ids: Vec<String> = chunk
+            .iter()
+            .flat_map(|d| d.retract.iter().map(|e| e.id.to_string()))
+            .collect();
+        keyed += sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM public.factors f \
+              WHERE f.properties->>'source_edge_id' = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_one(&mut *conn)
+        .await?;
+    }
+    for chunk in pairs.chunks(MAX_BATCH) {
+        let a: Vec<Uuid> = chunk.iter().map(|d| d.later).collect();
+        let b: Vec<Uuid> = chunk.iter().map(|d| d.earlier).collect();
+        several += sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM ( \
+               SELECT 1 FROM unnest($1::uuid[], $2::uuid[]) AS p(a, b) \
+                 JOIN public.factors f ON f.factor_type = 'evidential_support' \
+                  AND (f.variable_ids = ARRAY[p.a, p.b] OR f.variable_ids = ARRAY[p.b, p.a]) \
+                GROUP BY p.a, p.b HAVING count(*) > 1) x",
+        )
+        .bind(&a)
+        .bind(&b)
+        .fetch_one(&mut *conn)
+        .await?;
+    }
+    Ok((
+        u64::try_from(keyed).unwrap_or(0),
+        u64::try_from(several).unwrap_or(0),
+    ))
 }
 
 /// The read-only census, on one snapshot.
@@ -539,11 +688,18 @@ pub async fn census(conn: &mut PgConnection, o: &Options) -> anyhow::Result<Cens
         .execute(&mut *tx)
         .await?;
     let pairs = decide_pairs(&mut tx, &o.relationship).await?;
+    let (factors_keyed_to_retract, pairs_with_several_factors) =
+        factor_counts(&mut tx, &pairs).await?;
     tx.rollback().await?;
-    let mut c = Census::default();
+    let mut c = Census {
+        factors_keyed_to_retract,
+        pairs_with_several_factors,
+        ..Census::default()
+    };
     for d in &pairs {
-        if d.held.is_some() {
+        if let Some(why) = d.held {
             c.held += 1;
+            *c.held_by_reason.entry(why).or_default() += 1;
             continue;
         }
         *c.by_step.entry(d.step.label()).or_default() += 1;
@@ -584,6 +740,18 @@ pub fn describe(c: &Census, rel: &str) -> Vec<String> {
         "reciprocal {rel} pairs: {} ({} held)",
         c.pairs.len(),
         c.held
+    ));
+    for (why, n) in &c.held_by_reason {
+        out.push(format!("  held: {n}: {why}"));
+    }
+    out.push(format!(
+        "factors keyed on an edge to retract: {} (left in place: one factor per pair, the \
+         pair's one coupling)",
+        c.factors_keyed_to_retract
+    ));
+    out.push(format!(
+        "pairs with more than one evidential_support factor: {}",
+        c.pairs_with_several_factors
     ));
     out.push("pairs decided, by rule step:".to_string());
     for step in [Step::PaperDate, Step::CreatedAt, Step::TieLargerId] {
@@ -670,7 +838,7 @@ fn sync_dir(path: &Path) -> anyhow::Result<()> {
 /// # Errors
 /// The census fails; under `--apply`, the lock is held by another run,
 /// `--confirm-count` differs from the census, or the manifest cannot be
-/// written. A failed BATCH is not an error: it is reported in
+/// created. A failed BATCH is not an error: it is reported in
 /// [`Report::batch_failure`] and stops the run.
 pub async fn run(
     conn: &mut PgConnection,
@@ -697,10 +865,6 @@ async fn run_locked(
     for line in describe(&c, &o.relationship) {
         writeln!(out, "{line}")?;
     }
-    let mut report = Report {
-        census: c.clone(),
-        ..Report::default()
-    };
     if !o.apply {
         writeln!(
             out,
@@ -708,9 +872,51 @@ async fn run_locked(
              --manifest-out <new file> --reason <text> retracts the edges above.",
             c.to_retract
         )?;
-        return Ok(report);
+        return Ok(Report {
+            census: c,
+            ..Report::default()
+        });
     }
-    let confirm = o.confirm_count.ok_or_else(|| anyhow!("validated"))?;
+    apply_census(conn, o, &c, session_user, out).await
+}
+
+/// Retract the edges census `c` decided (`o.apply` set, `o` validated). Each
+/// pair is checked again in its batch, so a census older than the database
+/// retracts only what still holds. Takes the advisory lock [`LOCK_NAME`]
+/// itself (session advisory locks nest, so under [`run`], which holds it
+/// from before the census, this only deepens it).
+///
+/// # Errors
+/// The lock is held by another session; `--confirm-count` differs from
+/// `c.to_retract`; the manifest cannot be created. A failed batch is
+/// reported in [`Report::batch_failure`].
+pub async fn apply_census(
+    conn: &mut PgConnection,
+    o: &Options,
+    c: &Census,
+    session_user: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<Report> {
+    try_lock(conn).await?;
+    let result = apply_census_locked(conn, o, c, session_user, out).await;
+    unlock(conn).await;
+    result
+}
+
+async fn apply_census_locked(
+    conn: &mut PgConnection,
+    o: &Options,
+    c: &Census,
+    session_user: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<Report> {
+    let mut report = Report {
+        census: c.clone(),
+        ..Report::default()
+    };
+    let confirm = o
+        .confirm_count
+        .ok_or_else(|| anyhow!("--apply needs --confirm-count"))?;
     if confirm != c.to_retract {
         bail!(
             "refusing --apply: --confirm-count {confirm} is not the census's to_retract {}; \
@@ -721,7 +927,7 @@ async fn run_locked(
     let path = o
         .manifest_out
         .as_ref()
-        .ok_or_else(|| anyhow!("validated"))?;
+        .ok_or_else(|| anyhow!("--apply needs --manifest-out"))?;
     let mut manifest = ManifestWriter::create_new(
         path,
         &json!({
@@ -738,28 +944,47 @@ async fn run_locked(
     let mut audited = false;
     for (n, chunk) in todo.chunks(o.batch_size).enumerate() {
         let batch = n + 1;
-        match apply_batch(conn, o, batch, chunk, !audited, session_user).await {
-            Ok(b) => {
-                let PendingBatch {
-                    tx,
-                    lines,
-                    skipped,
-                    touched,
-                } = b;
-                // The batch's edge lines are durable BEFORE its commit.
-                manifest.append(&lines)?;
-                tx.commit().await?;
-                manifest.append(&[json!({ "committed_batch": batch })])?;
-                audited = true;
-                report.batches_committed += 1;
-                report.retracted += lines.len() as u64;
-                report.changed_since_census += skipped;
-                report.touched_claims.extend(touched);
-            }
+        let PendingBatch {
+            tx,
+            lines,
+            skipped,
+            touched,
+        } = match apply_batch(conn, o, batch, chunk, !audited, session_user).await {
+            Ok(b) => b,
             Err(e) => {
-                report.batch_failure = Some(format!("batch {batch}: {e:#}"));
+                report.batch_failure = Some(format!("batch {batch} (rolled back): {e:#}"));
                 break;
             }
+        };
+        // The batch's edge lines are durable BEFORE its commit. A failure
+        // here drops `tx`, which rolls the batch back.
+        if let Err(e) = manifest.append(&lines) {
+            report.batch_failure = Some(format!(
+                "batch {batch} (rolled back): writing its manifest lines: {e:#}"
+            ));
+            break;
+        }
+        // From the commit on, the batch may stand: its claims are touched
+        // whatever the commit's answer, so the recompute list never misses
+        // one (an extra id only costs a recompute).
+        report.touched_claims.extend(touched);
+        if let Err(e) = tx.commit().await {
+            report.batch_failure = Some(format!(
+                "batch {batch}: the commit failed, so whether it stands is unknown (its \
+                 manifest lines are written; a reversal restores only an edge still carrying \
+                 the recorded stamp): {e:#}"
+            ));
+            break;
+        }
+        audited = true;
+        report.batches_committed += 1;
+        report.retracted += lines.len() as u64;
+        report.changed_since_census += skipped;
+        if let Err(e) = manifest.append(&[json!({ "committed_batch": batch })]) {
+            report.batch_failure = Some(format!(
+                "after batch {batch} committed: writing its committed_batch line: {e:#}"
+            ));
+            break;
         }
     }
     let claims_file = claims_path(path);
@@ -783,7 +1008,7 @@ async fn run_locked(
     if let Some(f) = &report.batch_failure {
         writeln!(
             out,
-            "STOPPED on a failed batch (rolled back; earlier batches stand): {f}"
+            "STOPPED on a failed batch (earlier batches stand): {f}"
         )?;
     }
     Ok(report)
@@ -842,19 +1067,37 @@ async fn apply_batch<'c>(
     let mut skipped = 0u64;
     let mut touched = Vec::new();
     for d in pairs {
-        // Checked again inside the batch, with the rows locked: the census
-        // snapshot is older than this transaction.
+        // Checked again inside the batch, on the rows locked: the census
+        // snapshot is older than this transaction. An edge counts only while
+        // it is in force and still runs between the census's endpoints with
+        // the census's relationship; the holds are re-read on the fresh rows.
         let all: Vec<Uuid> = d.keep.iter().chain(&d.retract).map(|e| e.id).collect();
-        let in_force: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "SELECT e.id FROM public.edges e WHERE e.id = ANY($1) AND {IN_FORCE} FOR UPDATE"
+        let fresh: HashMap<Uuid, PairEdge> = sqlx::query(&format!(
+            "SELECT {PAIR_EDGE_COLUMNS} FROM public.edges e \
+              WHERE e.id = ANY($1) AND {IN_FORCE} FOR UPDATE"
         ))
         .bind(&all)
         .fetch_all(&mut *tx)
-        .await?;
-        let in_force: HashSet<Uuid> = in_force.into_iter().collect();
+        .await?
+        .iter()
+        .map(|r| {
+            let e = pair_edge(r);
+            (e.id, e)
+        })
+        .collect();
+        let still = |e: &PairEdge| -> Option<PairEdge> {
+            fresh
+                .get(&e.id)
+                .filter(|f| {
+                    f.source == e.source && f.target == e.target && f.relationship == e.relationship
+                })
+                .cloned()
+        };
+        let fresh_retract: Vec<PairEdge> = d.retract.iter().filter_map(still).collect();
+        let fresh_keep: Vec<PairEdge> = d.keep.iter().filter_map(still).collect();
         let retract_ids: Vec<Uuid> = d.retract.iter().map(|e| e.id).collect();
-        let unchanged = d.retract.iter().all(|e| in_force.contains(&e.id))
-            && d.keep.iter().any(|e| in_force.contains(&e.id))
+        let unchanged = fresh_retract.len() == d.retract.len()
+            && hold_reason(&fresh_keep, &fresh_retract).is_none()
             && bba_keyed(&mut tx, &retract_ids).await?.is_empty();
         if !unchanged {
             skipped += 1;
@@ -1179,6 +1422,85 @@ mod tests {
                 .map(|p| p.year),
             Some(2001),
             "an unparseable key falls through to the next"
+        );
+    }
+
+    fn edge(id: u128, valid_to: Option<i64>, visibility: &str, group: u128) -> PairEdge {
+        PairEdge {
+            id: Uuid::from_u128(id),
+            source: Uuid::from_u128(1000),
+            target: Uuid::from_u128(1001),
+            relationship: "corroborates".into(),
+            valid_to: valid_to.map(|s| Utc.timestamp_opt(s, 0).unwrap()),
+            tenancy: EdgeTenancy {
+                visibility: visibility.into(),
+                owner_group_id: Uuid::from_u128(group),
+                co_owner_group_id: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_pair_is_held_for_a_scheduled_close_or_a_tenancy_the_kept_edge_lacks() {
+        let open_pub = edge(1, None, "public", 0);
+        assert_eq!(
+            hold_reason(
+                std::slice::from_ref(&open_pub),
+                &[edge(2, None, "public", 0)]
+            ),
+            None
+        );
+        assert_eq!(
+            hold_reason(
+                std::slice::from_ref(&open_pub),
+                &[edge(2, Some(4_000_000_000), "public", 0)]
+            ),
+            Some(HOLD_SCHEDULED_RETRACT)
+        );
+        assert_eq!(
+            hold_reason(
+                &[edge(1, Some(4_000_000_000), "public", 0)],
+                &[edge(2, None, "public", 0)]
+            ),
+            Some(HOLD_KEPT_NOT_OPEN)
+        );
+        // The kept edge is private to a group, the retracted one public.
+        assert_eq!(
+            hold_reason(&[edge(1, None, "group", 7)], &[edge(2, None, "public", 0)]),
+            Some(HOLD_TENANCY)
+        );
+        // Two public edges of different owner groups have the same readers.
+        assert_eq!(
+            hold_reason(&[edge(1, None, "public", 5)], &[edge(2, None, "public", 6)]),
+            None
+        );
+        // A co-owner on one side only is a different readership.
+        let mut co = edge(2, None, "group", 7);
+        co.tenancy.co_owner_group_id = Some(Uuid::from_u128(9));
+        assert_eq!(
+            hold_reason(&[edge(1, None, "group", 7)], &[co.clone()]),
+            Some(HOLD_TENANCY)
+        );
+        let mut co_kept = edge(1, None, "group", 9);
+        co_kept.tenancy.co_owner_group_id = Some(Uuid::from_u128(7));
+        assert_eq!(hold_reason(&[co_kept], &[co]), None, "the same two groups");
+        // A matching kept edge that closes later does not count.
+        assert_eq!(
+            hold_reason(
+                &[
+                    edge(1, None, "group", 7),
+                    edge(3, Some(4_000_000_000), "public", 0)
+                ],
+                &[edge(2, None, "public", 0)]
+            ),
+            Some(HOLD_TENANCY)
+        );
+        assert_eq!(
+            hold_reason(
+                &[edge(1, None, "group", 7), open_pub],
+                &[edge(2, None, "public", 0), edge(4, None, "group", 7)]
+            ),
+            None
         );
     }
 
