@@ -406,6 +406,21 @@ async fn the_sample_is_capped_and_reproduced_by_its_seed(pool: PgPool) {
         w.hidden_edge,
     ];
     assert!(ids(&first).iter().all(|id| population.contains(id)));
+
+    // The seed drives the draw: over 8 atoms, 3 at a time, ten seeds do not
+    // all draw the same ordered three (a draw that ignored the seed would be
+    // the same `ORDER BY id` prefix every day). The ids are random per run,
+    // so a correct draw repeats one 3-of-8 sequence ten times with
+    // probability about 336^-9.
+    let mut draws = std::collections::BTreeSet::new();
+    for seed in 0..10 {
+        let c = AuditConfig {
+            seed: format!("seed-{seed}"),
+            ..capped.clone()
+        };
+        draws.insert(ids(&audit(&pool, &viewer, &nli, &c).await.unwrap()));
+    }
+    assert!(draws.len() > 1, "ten seeds drew one sample: {draws:?}");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
