@@ -5568,6 +5568,36 @@ the commit that closes it. No block is open.
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
 
+- **365**: `paragraph_claim_licence_guard` (backlog 8f7182ed). A level-2 paragraph claim keeps
+  the paragraph verbatim (the Tier-1 model is unchanged) and stays team-scoped: the database
+  refuses every write that would make it public while the paper whose ingest CREATED it (an
+  in-force `paper -ingested_claim-> claim` record with `created_claim = true`) has no readable row
+  whose licence `epigraph_passage_retention_permitted` (349) admits; an unset licence does not.
+  Two SECURITY INVOKER trigger functions on `pg_catalog, pg_temp`, no table change:
+  `epigraph_paragraph_claim_licence_guard()` on `claims` (BEFORE INSERT of a public level-2
+  claim; BEFORE UPDATE OF visibility that makes a claim public while its new or old level is 2,
+  so the publicize act is judged and a write to an already-public claim is not) and
+  `epigraph_ingest_record_licence_guard()` on `edges` (BEFORE INSERT of an in-force creating
+  record onto a claim already public and level 2: the walk writes the record after the claim,
+  so a public-visibility ingest of such a paper is refused whole). Both raise `LIC05: ` as 42501,
+  registered in `epigraph_db::refusal_codes` as `Answer::Guard(Authority)`: HTTP 403 with the
+  message, MCP the message (`INVALID_REQUEST` on the visibility tools). Fails closed on a paper row
+  the session cannot read. Level 0/1/3 claims, claims no paper created and claims a paper's
+  ingest only converged on are not judged. `LIC08` (migration time) refuses to apply unless the
+  three triggers are enabled and `epigraph_app` may EXECUTE 349's predicate. Pinned by
+  `epigraph-mcp/tests/paragraph_claim_licence_guard.rs` (publicize refused for unset, NC and
+  reserved licences, all or nothing; CC-BY publicizes; a public ingest of an unlicensed paper is
+  refused and writes nothing; the other levels, a non-paper level-2 claim and a converged
+  paragraph publicize; a team admin outside the home group is refused too) and
+  `epigraph-api/tests/paragraph_claim_licence_http.rs` (403 with LIC05; the guest read stays
+  404). Paragraph claims made public before 365 stay public (the migration header holds the
+  read-only count). **Operator note:** a `visibility: public` ingest of a paper with no
+  permitting licence now fails (LIC05) where it used to succeed: a synchronous walk (the CLI,
+  `ingest_document_spine`) returns the refusal, while the detached `ingest_document` /
+  `ingest_document_inline` tools still answer `queued` and their background walk writes nothing
+  (logged). Ingest to a team, or set the licence first (`epigraph_set_paper_licence`, 255). Undo: `docs/runbooks/365-undo.sql`. No
+  deploy order.
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
