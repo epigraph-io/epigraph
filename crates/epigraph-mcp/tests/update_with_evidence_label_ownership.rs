@@ -86,8 +86,8 @@ async fn app_role_pools(pool: &PgPool) -> (PgPool, ScopedPool) {
     (plain, scoped)
 }
 
-/// A human's OAuth token: its graph agent is `agent`, its login principal
-/// (`owner_id`) is not, so the legacy token-owner arm cannot admit it.
+/// A human's OAuth token: its graph agent is `agent`; its `sub` and
+/// `owner_id` are other (`oauth_clients`) ids, as `/oauth/token` mints them.
 fn human(agent: Uuid, scopes: &[&str]) -> AuthContext {
     AuthContext {
         client_id: Uuid::new_v4(),
@@ -537,6 +537,65 @@ async fn a_probe_shaped_token_labels_its_own_claim_through_the_author_arm(pool: 
     assert!(labels.contains(&"topic-x".to_string()), "{labels:?}");
     assert!(labels.contains(&"backlog".to_string()), "{labels:?}");
     assert_eq!(evidence_rows(&pool, c).await, 1);
+}
+
+/// FAILS before 8d878778. The group writer `w` presents a token whose
+/// `owner_id` (an `oauth_clients.id` on every token `/oauth/token` issues)
+/// happens to equal the AUTHOR's `agents.id`. The removed arm compared
+/// `owner_id.unwrap_or(client_id)` with the claim's author, so it admitted `w`
+/// as the author and the label landed on a colleague's claim. Ownership is
+/// `auth.agent_id`'s alone now.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_token_whose_owner_id_names_the_author_does_not_make_a_writer_its_owner(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let TeamFixture { h, w, c } = team(&pool).await;
+
+    let token = AuthContext {
+        owner_id: Some(h),
+        ..human(w, &["claims:write"])
+    };
+    let err = epigraph_mcp::tools::claims::update_with_evidence(
+        &server,
+        &viewer(&pool, w).await,
+        params(c, "labelling through the token's owner_id", &["topic-x"]),
+        Some(&token),
+    )
+    .await
+    .expect_err("a token's owner_id is not an ownership arm");
+    assert!(
+        err.message.contains("ownership"),
+        "the refusal must be the ownership rule's: {}",
+        err.message
+    );
+    assert_nothing_written(&pool, c, "topic-x").await;
+}
+
+/// FAILS before 8d878778: the same, through the `client_id` (`sub`) the
+/// removed arm fell back to when the token carried no `owner_id`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_token_whose_sub_names_the_author_does_not_make_a_writer_its_owner(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let TeamFixture { h, w, c } = team(&pool).await;
+
+    let token = AuthContext {
+        client_id: h,
+        owner_id: None,
+        ..human(w, &["claims:write"])
+    };
+    let err = epigraph_mcp::tools::claims::update_with_evidence(
+        &server,
+        &viewer(&pool, w).await,
+        params(c, "labelling through the token's sub", &["topic-x"]),
+        Some(&token),
+    )
+    .await
+    .expect_err("a token's sub is not an ownership arm");
+    assert!(
+        err.message.contains("ownership"),
+        "the refusal must be the ownership rule's: {}",
+        err.message
+    );
+    assert_nothing_written(&pool, c, "topic-x").await;
 }
 
 // ── the contract an agent reads ─────────────────────────────────────────────
