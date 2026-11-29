@@ -24,9 +24,11 @@
 //! * a narrowing hides the edges from a stranger and an unstamped session;
 //! * a DECLARED edge (260) is narrowed to the intersection of its
 //!   declaration and the meet (284's rule), never handed to the meet's group;
-//! * calibration: a WIDENING leaves the edges where they are (the claim
-//!   rule never widens; the privatization restore and `reown-workflows`'
-//!   reversal widen their own edges);
+//! * calibration: a WIDENING never makes an edge public (the claim rule
+//!   writes only a `group` meet; the privatization restore and
+//!   `reown-workflows`' reversal widen their own edges), but an edge between
+//!   the workflow and another group's claim moves to that group, the meet
+//!   arm (d) gives it;
 //! * the opt-out a caller that re-meets its own edges arms (`reown-workflows`)
 //!   holds for the transaction whose id it names only (not for a constant,
 //!   nor for a session-level setting a later transaction inherits), and never
@@ -342,11 +344,57 @@ async fn widening_a_workflow_leaves_its_edges_where_they_are(pool: PgPool) {
         assert_eq!(
             edge_tenancy(&pool, *e).await,
             ("group".to_string(), w.a, None),
-            "the claim rule never widens an edge: the act that widens a workflow (the \
+            "the claim rule never makes an edge public: the act that widens a workflow (the \
              privatization restore, reown-workflows' reversal) widens its edges itself"
         );
     }
     assert!(edges_as(&w, &w.stranger, &edges).await.is_empty());
+}
+
+/// Widening is not a no-op when the OTHER endpoint is in another group: arm
+/// (d)'s meet hands the edge to that group, as it does for a claim widened
+/// outside publicize. Never public, and B's members read both endpoints by
+/// then.
+///
+/// Verified to fail with the trigger's WHEN narrowed to `NEW.visibility =
+/// 'group'` (it no longer fires on a widening): the edge keeps its `(A, co
+/// B)` tuple.
+#[sqlx::test(migrations = "../../migrations")]
+async fn widening_a_workflow_moves_an_edge_into_another_group_to_that_group(pool: PgPool) {
+    let w = world(&pool).await;
+    let wf = workflow_row(&pool, "wre-widen-cross", "group", w.a).await;
+    let claim = fixture::seed_public_claim(&pool, w.author, "wre B's step").await;
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(w.b)
+        .execute(&pool)
+        .await
+        .expect("make the step B's");
+    let e = edge(&pool, (wf, "workflow"), (claim, "claim"), "executes").await;
+    assert_eq!(
+        edge_tenancy(&pool, e).await,
+        ("group".to_string(), w.a, Some(w.b)),
+        "calibration: an edge between A's workflow and B's claim is met (A, co B)"
+    );
+    assert!(
+        edges_as(&w, &w.b_member, &[e]).await.is_empty(),
+        "calibration: a member of B alone does not read it"
+    );
+
+    retenant(&pool, wf, "public", w.a).await;
+
+    assert_eq!(
+        edge_tenancy(&pool, e).await,
+        ("group".to_string(), w.b, None),
+        "a public workflow's edge into B's claim is met with B, never made public"
+    );
+    assert_eq!(edges_as(&w, &w.b_member, &[e]).await, vec![e], "B reads it");
+    assert!(
+        edges_as(&w, &w.a_member, &[e]).await.is_empty(),
+        "a member of A alone, who cannot read B's claim, does not"
+    );
+    assert!(edges_as(&w, &w.stranger, &[e]).await.is_empty());
+    assert!(edges_unstamped(&w, &[e]).await.is_empty());
 }
 
 /// The opt-out's value: this transaction's id, computed on the server, as

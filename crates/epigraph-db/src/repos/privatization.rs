@@ -2962,12 +2962,14 @@ impl PrivatizationRepository {
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
         // Migration 219: a workflow endpoint contributes its row's tenancy to
-        // an edge's meet, and no trigger re-meets an edge when only its
-        // workflow row changes. So the moved rows' own edges (`variant_of`,
-        // `AUTHORED`, `executes` onto a claim the plan leaves public) are
-        // re-met here, on this transaction. (A DECLARED edge is narrowed to its
-        // declaration and its meet, migration 260; the batch's own re-meet
-        // over these rows reports it for the plan's audit trail.)
+        // an edge's meet. Since migration 368 the `workflows` trigger
+        // `workflows_edges_inherit_tenancy` re-meets the moved rows' own edges
+        // (`variant_of`, `AUTHORED`, `executes` onto a claim the plan leaves
+        // public) as the UPDATE above runs; they are re-met here as well, on
+        // this transaction, so the batch does not depend on the trigger being
+        // armed. (A DECLARED edge is narrowed to its declaration and its meet,
+        // migration 260; the batch's own re-meet over these rows reports it
+        // for the plan's audit trail.)
         let moved: Vec<Uuid> = moves.iter().map(|m| m.workflow_id).collect();
         Self::recompute_boundary_meet_conn(conn, &moved).await?;
         Ok(moves)

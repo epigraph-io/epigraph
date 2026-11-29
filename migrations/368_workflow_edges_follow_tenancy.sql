@@ -44,10 +44,16 @@
 --      intersected with the meet), a derived one the meet itself; and an edge
 --      is written only when the meet is `group` and its (owner, visibility,
 --      co-owner) triple differs. So it narrows and moves between groups, and
---      NEVER widens: a workflow widened back to public keeps its edges where
---      they are, as a claim widened outside publicize does. The acts that
---      widen a plan widen its edges themselves (the privatization restore's
---      `recompute_boundary_meet_conn`, `reown-workflows`' reversal).
+--      NEVER makes an edge public: a workflow widened back to public keeps an
+--      edge whose other end is public where it is, as a claim widened outside
+--      publicize does. The acts that widen a plan widen its edges themselves
+--      (the privatization restore's `recompute_boundary_meet_conn`,
+--      `reown-workflows`' reversal). It can still hand an edge to a wider
+--      reader set within the group rule, exactly as arm (d) does: an edge
+--      from a workflow in group A to a claim in group B is met `(A, co B)`,
+--      readable by a member of both; widen the workflow to public and the
+--      meet is `(B, no co-owner)`, readable by every member of B, who reads
+--      both endpoints by then.
 --      Like arm (d) it refuses to run RLS-filtered (42501): under an owner
 --      that is not `epigraph_maintenance` (or a superuser) its UPDATE would
 --      see only the edges the re-tenanting session's stamp reads.
@@ -225,7 +231,7 @@ END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_workflow_edges_follow() FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_workflow_edges_follow() IS
     'Migration 368: re-meets the edges of a workflows row whose (owner_group_id, visibility) '
-    'changed, by epigraph_propagate_tenancy''s edge rule (narrows or moves, never widens; a '
+    'changed, by epigraph_propagate_tenancy''s edge rule (narrows or moves, never makes an edge public; a '
     'declared edge takes epigraph_edge_declared_meet). Trigger body of '
     'workflows_edges_inherit_tenancy; maintenance-owned.';
 
