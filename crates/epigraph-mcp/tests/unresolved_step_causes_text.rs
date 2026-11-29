@@ -132,9 +132,32 @@ fn both_transports_log_the_shared_constant_not_an_inline_copy() {
             !src.contains("pub const UNRESOLVED_STEPS_LOG"),
             "{rel}: a transport must not define its own UNRESOLVED_STEPS_LOG"
         );
+        // The constant must be what a `tracing::warn!` LOGS, not merely a name
+        // the file mentions: the MCP tool file re-exports it (`pub use`), so a
+        // bare `contains` would still pass after the warn's argument was
+        // replaced by a reworded inline string.
+        let logging_spans = warn_spans(&src)
+            .into_iter()
+            .filter(|span| span.contains("UNRESOLVED_STEPS_LOG"))
+            .count();
         assert!(
-            src.contains("UNRESOLVED_STEPS_LOG"),
-            "{rel}: the unresolved-step tracing::warn! must log UNRESOLVED_STEPS_LOG"
+            logging_spans >= 1,
+            "{rel}: no tracing::warn!(...) call logs UNRESOLVED_STEPS_LOG; the unresolved-step \
+             warning must log the shared constant"
         );
     }
+}
+
+/// The text of every `tracing::warn!(` call in `src`, from the macro name to
+/// the first `);` after it. A macro argument list holds expressions, not
+/// statements, so the first `);` closes the call.
+fn warn_spans(src: &str) -> Vec<&str> {
+    const OPEN: &str = "tracing::warn!(";
+    src.match_indices(OPEN)
+        .map(|(start, _)| {
+            let rest = &src[start..];
+            let end = rest.find(");").unwrap_or(rest.len());
+            &rest[..end]
+        })
+        .collect()
 }
