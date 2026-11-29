@@ -16,9 +16,11 @@
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
+mod source_files;
 
 use epigraph_core::{AgentId, Claim, ClaimId, TenancyDecl, TraceId, TruthValue};
 use epigraph_crypto::{AgentSigner, ContentHasher, SignedEntity};
+use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimListFilter, ClaimRepository, CreatedWindow, LabelQuery};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -46,30 +48,40 @@ async fn stored(pool: &PgPool, id: Uuid) -> Stored {
     .expect("read the stored row")
 }
 
+/// Every field on which the returned `Claim` differs from the stored row, one
+/// line each, so a reader test can report all its arms at once.
+fn mismatches(what: &str, claim: &Claim, row: &Stored) -> Vec<String> {
+    let mut out = Vec::new();
+    if claim.content_hash.as_slice() != row.content_hash.as_slice() {
+        out.push(format!(
+            "{what}: content_hash is not the stored column, not blake3(content)"
+        ));
+    }
+    if claim.signature.map(|s| s.to_vec()) != row.signature {
+        out.push(format!("{what}: signature is not the stored column"));
+    }
+    let want_key = row.signer_key.clone().unwrap_or_else(|| vec![0u8; 32]);
+    if claim.public_key.to_vec() != want_key {
+        out.push(format!(
+            "{what}: public_key is not the signer's agents.public_key"
+        ));
+    }
+    if claim.is_current != row.is_current {
+        out.push(format!(
+            "{what}: is_current {} but the row holds {}",
+            claim.is_current, row.is_current
+        ));
+    }
+    if claim.supersedes.map(|s| s.as_uuid()) != row.supersedes {
+        out.push(format!("{what}: supersedes is not the stored column"));
+    }
+    out
+}
+
 /// The returned `Claim` carries exactly the row's stored values.
 fn assert_is_the_row(what: &str, claim: &Claim, row: &Stored) {
-    assert_eq!(
-        claim.content_hash.as_slice(),
-        row.content_hash.as_slice(),
-        "{what}: content_hash is the stored column, not blake3(content)"
-    );
-    assert_eq!(
-        claim.signature.map(|s| s.to_vec()),
-        row.signature,
-        "{what}: signature is the stored column"
-    );
-    let want_key = row.signer_key.clone().unwrap_or_else(|| vec![0u8; 32]);
-    assert_eq!(
-        claim.public_key.to_vec(),
-        want_key,
-        "{what}: public_key is the signer's agents.public_key"
-    );
-    assert_eq!(claim.is_current, row.is_current, "{what}: is_current");
-    assert_eq!(
-        claim.supersedes.map(|s| s.as_uuid()),
-        row.supersedes,
-        "{what}: supersedes"
-    );
+    let bad = mismatches(what, claim, row);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// An agent whose registered key is `signer`'s, with its personal group.
@@ -210,6 +222,44 @@ async fn batch_create_returns_the_stored_rows(pool: PgPool) {
     }
 }
 
+/// Overwrite `id`'s crypto columns with values no placeholder can equal: a
+/// digest that is not `blake3(content)` (derived from `salt`, so two rows
+/// differ), a 64-byte signature with `signer` as its signer, and `supersedes`.
+/// Returns the digest.
+async fn diverge(
+    pool: &PgPool,
+    id: Uuid,
+    signer: Uuid,
+    supersedes: Option<Uuid>,
+    salt: u8,
+) -> Vec<u8> {
+    let hash: Vec<u8> = (0u8..32).map(|i| i.wrapping_mul(7) ^ salt).collect();
+    let sig: Vec<u8> = (0u8..64).map(|i| i ^ salt.rotate_left(3)).collect();
+    sqlx::query(
+        "UPDATE claims SET content_hash = $2, signature = $3, signer_id = $4, \
+                           supersedes = $5, labels = ARRAY['row-projection'] \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&hash)
+    .bind(&sig)
+    .bind(signer)
+    .bind(supersedes)
+    .execute(pool)
+    .await
+    .expect("diverge the row from the placeholders");
+
+    let row = stored(pool, id).await;
+    assert_ne!(
+        row.content_hash,
+        ContentHasher::hash(row.content.as_bytes()).to_vec(),
+        "calibration: the stored digest is not the recomputed one"
+    );
+    assert!(row.signature.is_some() && row.signer_key.is_some());
+    assert_eq!(row.supersedes, supersedes);
+    hash
+}
+
 /// One public row whose stored crypto and retirement state differ from every
 /// placeholder: a digest that is not `blake3(content)`, a 64-byte signature with
 /// a signer, a `supersedes` link to a retired predecessor, and a label.
@@ -222,31 +272,7 @@ async fn seed_divergent_row(pool: &PgPool) -> (Uuid, Uuid, Vec<u8>) {
         .execute(pool)
         .await
         .expect("retire the predecessor");
-
-    let hash: Vec<u8> = (0u8..32).map(|i| i.wrapping_mul(7) ^ 0xa5).collect();
-    let sig: Vec<u8> = (0u8..64).map(|i| i ^ 0x3c).collect();
-    sqlx::query(
-        "UPDATE claims SET content_hash = $2, signature = $3, signer_id = $4, \
-                           supersedes = $5, labels = ARRAY['row-projection'] \
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(&hash)
-    .bind(&sig)
-    .bind(agent)
-    .bind(old)
-    .execute(pool)
-    .await
-    .expect("diverge the row from the placeholders");
-
-    let row = stored(pool, id).await;
-    assert_ne!(
-        row.content_hash,
-        ContentHasher::hash(row.content.as_bytes()).to_vec(),
-        "calibration: the stored digest is not the recomputed one"
-    );
-    assert!(row.signature.is_some() && row.signer_key.is_some());
-    assert_eq!(row.supersedes, Some(old));
+    let hash = diverge(pool, id, agent, Some(old), 0xa5).await;
     (agent, id, hash)
 }
 
@@ -264,16 +290,71 @@ async fn every_reader_returns_the_stored_columns(pool: PgPool) {
     let (agent, id, hash) = seed_divergent_row(&pool).await;
     let row = stored(&pool, id).await;
     let label = vec!["row-projection".to_string()];
+    // Every arm runs before anything is asserted, so a red run names every
+    // reader that returns a field it did not read, not only the first.
+    let mut bad: Vec<String> = Vec::new();
 
     let got = ClaimRepository::get_by_agent(&pool, &viewer, AgentId::from_uuid(agent))
         .await
         .expect("get_by_agent");
-    assert_is_the_row("get_by_agent", &find("get_by_agent", &got, id), &row);
+    bad.extend(mismatches(
+        "get_by_agent",
+        &find("get_by_agent", &got, id),
+        &row,
+    ));
 
     let got = ClaimRepository::list(&pool, &viewer, 1000, 0, None)
         .await
         .expect("list");
-    assert_is_the_row("list", &find("list", &got, id), &row);
+    bad.extend(mismatches("list", &find("list", &got, id), &row));
+
+    // `list`'s ILIKE shape: the pattern takes $3, so the group bind moves to
+    // $4. The public viewer has no group bind; the member viewer below does.
+    let got = ClaimRepository::list(&pool, &viewer, 1000, 0, Some("projection reader target"))
+        .await
+        .expect("list (search)");
+    bad.extend(mismatches(
+        "list (search, public viewer)",
+        &find("list (search, public viewer)", &got, id),
+        &row,
+    ));
+
+    // A group-private row, read by a member through the search shape: the
+    // row is only visible if the group array lands on $4, and a slip onto $3
+    // binds a uuid[] where the pattern belongs.
+    let (member, group) = fixture::seed_agent_with_group(&pool, "row-projection-member").await;
+    let gid =
+        fixture::seed_group_claim(&pool, member, group, "the projection group search claim").await;
+    diverge(&pool, gid, member, None, 0x5e).await;
+    let group_row = stored(&pool, gid).await;
+    let outsider = ClaimRepository::list(&pool, &viewer, 1000, 0, Some("projection group search"))
+        .await
+        .expect("list (search, outsider)");
+    assert!(
+        outsider.iter().all(|c| c.id.as_uuid() != gid),
+        "calibration: the group row is invisible to the public viewer"
+    );
+    let member_viewer = Viewer::resolve(&pool, member)
+        .await
+        .expect("resolve the member");
+    assert!(
+        member_viewer.group_bind().is_some(),
+        "calibration: the member viewer binds a group array"
+    );
+    let got = ClaimRepository::list(
+        &pool,
+        &member_viewer,
+        1000,
+        0,
+        Some("projection group search"),
+    )
+    .await
+    .expect("list (search, member)");
+    bad.extend(mismatches(
+        "list (search, member viewer)",
+        &find("list (search, member viewer)", &got, gid),
+        &group_row,
+    ));
 
     let ids = [id];
     let filter = ClaimListFilter {
@@ -283,7 +364,11 @@ async fn every_reader_returns_the_stored_columns(pool: PgPool) {
     let got = ClaimRepository::list_filtered(&pool, &viewer, &filter, 10, 0)
         .await
         .expect("list_filtered");
-    assert_is_the_row("list_filtered", &find("list_filtered", &got, id), &row);
+    bad.extend(mismatches(
+        "list_filtered",
+        &find("list_filtered", &got, id),
+        &row,
+    ));
 
     let got = ClaimRepository::list_by_belief_range(
         &pool,
@@ -299,11 +384,11 @@ async fn every_reader_returns_the_stored_columns(pool: PgPool) {
     .await
     .expect("list_by_belief_range");
     let got: Vec<Claim> = got.into_iter().map(|(c, _)| c).collect();
-    assert_is_the_row(
+    bad.extend(mismatches(
         "list_by_belief_range",
         &find("list_by_belief_range", &got, id),
         &row,
-    );
+    ));
 
     let got = ClaimRepository::list_by_labels(
         &pool,
@@ -316,25 +401,29 @@ async fn every_reader_returns_the_stored_columns(pool: PgPool) {
     .await
     .expect("list_by_labels");
     let got: Vec<Claim> = got.into_iter().map(|(c, _)| c).collect();
-    assert_is_the_row("list_by_labels", &find("list_by_labels", &got, id), &row);
+    bad.extend(mismatches(
+        "list_by_labels",
+        &find("list_by_labels", &got, id),
+        &row,
+    ));
 
     let got = ClaimRepository::list_undecomposed(&pool, &viewer, 1000, 0)
         .await
         .expect("list_undecomposed");
-    assert_is_the_row(
+    bad.extend(mismatches(
         "list_undecomposed",
         &find("list_undecomposed", &got, id),
         &row,
-    );
+    ));
 
     let got = ClaimRepository::search_by_label_and_text(&pool, &viewer, &label, "reader", 0.0, 10)
         .await
         .expect("search_by_label_and_text");
-    assert_is_the_row(
+    bad.extend(mismatches(
         "search_by_label_and_text",
         &find("search_by_label_and_text", &got, id),
         &row,
-    );
+    ));
 
     let mut conn = pool.acquire().await.expect("acquire");
     let got = ClaimRepository::find_by_content_hash_and_agent(&mut conn, &viewer, &hash, agent)
@@ -342,7 +431,13 @@ async fn every_reader_returns_the_stored_columns(pool: PgPool) {
         .expect("find_by_content_hash_and_agent")
         .expect("calibration: the stored digest finds the row");
     drop(conn);
-    assert_is_the_row("find_by_content_hash_and_agent", &got, &row);
+    bad.extend(mismatches("find_by_content_hash_and_agent", &got, &row));
+
+    assert!(
+        bad.is_empty(),
+        "readers returned fields they did not read:\n{}",
+        bad.join("\n")
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -364,4 +459,264 @@ async fn the_update_returns_carry_the_stored_columns(pool: PgPool) {
             .await
             .expect("update_trace_id");
     assert_is_the_row("update_trace_id", &updated, &stored(&pool, id).await);
+}
+
+// ---------------------------------------------------------------------------
+// The projection is the only way a statement may feed a `ClaimRow`.
+// ---------------------------------------------------------------------------
+
+/// The claim repository, by its registered path (a split into `repos/claim/`
+/// is followed by `source_files`).
+const CLAIM_MODULE: &str = "crates/epigraph-db/src/repos/claim.rs";
+
+/// The macro every `ClaimRow`-decoding statement must project through.
+const PROJECTION: &str = "claim_row_columns!(";
+
+/// The seven-column spellings `claim_from_row`'s callers used, after
+/// [`normalise`]. Found next to a `ClaimRow` decode, they are a statement that
+/// bypasses the projection even when a macro call sits nearby.
+const OLD_SPELLINGS: &[&str] = &[
+    "SELECT id, content, truth_value",
+    "RETURNING id, content, truth_value",
+];
+
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// `src` with every `//` comment line blanked (newline kept, so line numbers
+/// survive): a decode spelled in a doc comment is not a site.
+fn strip_comment_lines(src: &str) -> String {
+    src.lines()
+        .map(|l| {
+            if l.trim_start().starts_with("//") {
+                ""
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whitespace collapsed and the `c.` / `claims.` qualifiers dropped, so the
+/// old spellings match however a statement was wrapped or aliased.
+fn normalise(sql: &str) -> String {
+    sql.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("claims.", "")
+        .replace("c.", "")
+}
+
+/// Byte offsets where a `fn` item starts.
+fn fn_starts(code: &str) -> Vec<usize> {
+    code.match_indices("fn ")
+        .map(|(i, _)| i)
+        .filter(|&i| i == 0 || !is_ident(code.as_bytes()[i - 1]))
+        .collect()
+}
+
+/// The `(`…`)` argument list that opens at `open`, parentheses balanced.
+fn call_args(code: &str, open: usize) -> (usize, usize) {
+    let mut depth = 0usize;
+    for (off, ch) in code[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (open, open + off + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    (open, code.len())
+}
+
+/// Every `query_as::<_, T>` in `src` whose `T` decodes a `ClaimRow`, and the
+/// ones among them whose statement does not project through
+/// [`PROJECTION`], as `(sites found, "line N: why" findings)`.
+///
+/// `T` is `ClaimRow`, `ClaimRowWithLabels`, or a struct that
+/// `#[sqlx(flatten)]`s a `ClaimRow` field; such a local wrapper (`struct Row`)
+/// counts only inside the `fn` that defines it, so an unrelated `Row`
+/// elsewhere is not a site. A site's statement is its own argument list (the
+/// `concat!(…)` shape) or the text between the later of its `fn`'s start and
+/// the previous site's call, and the site (the `let sql = …; query_as(&sql)`
+/// shape). Both are searched for the macro and for an [`OLD_SPELLINGS`] list.
+fn unprojected_claim_row_sites(src: &str) -> (usize, Vec<String>) {
+    let code = strip_comment_lines(src);
+    let starts = fn_starts(&code);
+    let fn_of = |pos: usize| -> (usize, usize) {
+        let s = starts
+            .iter()
+            .rev()
+            .find(|&&i| i <= pos)
+            .copied()
+            .unwrap_or(0);
+        let e = starts
+            .iter()
+            .find(|&&i| i > pos)
+            .copied()
+            .unwrap_or(code.len());
+        (s, e)
+    };
+
+    let mut sites: Vec<(usize, usize)> = Vec::new(); // (token start, `(` offset)
+    let push_all = |needle: &str, lo: usize, hi: usize, sites: &mut Vec<(usize, usize)>| {
+        for (i, _) in code[lo..hi].match_indices(needle) {
+            sites.push((lo + i, lo + i + needle.len()));
+        }
+    };
+    for t in ["ClaimRow", "ClaimRowWithLabels"] {
+        push_all(&format!("query_as::<_, {t}>"), 0, code.len(), &mut sites);
+    }
+    for (at, _) in code.match_indices("#[sqlx(flatten)]") {
+        let Some(st) = code[..at].rfind("struct ") else {
+            continue;
+        };
+        let name: String = code[st + "struct ".len()..]
+            .bytes()
+            .take_while(|&b| is_ident(b))
+            .map(char::from)
+            .collect();
+        let field_end = code[at..].find([',', '}']).map_or(code.len(), |e| at + e);
+        let flattens_claim_row = code[at..field_end].trim_end().ends_with(": ClaimRow");
+        if !flattens_claim_row || name == "ClaimRowWithLabels" {
+            continue;
+        }
+        let (lo, hi) = fn_of(st);
+        push_all(&format!("query_as::<_, {name}>"), lo, hi, &mut sites);
+    }
+    sites.sort_unstable();
+    sites.dedup();
+
+    let mut findings = Vec::new();
+    let mut prev_end = 0usize;
+    for &(tok, after) in &sites {
+        let line = code[..tok].matches('\n').count() + 1;
+        let own = if code[after..].starts_with('(') {
+            call_args(&code, after)
+        } else {
+            (after, after)
+        };
+        let lead_from = prev_end.max(fn_of(tok).0);
+        let statement = [&code[lead_from..tok], &code[own.0..own.1]].concat();
+        prev_end = own.1;
+        if !statement.contains(PROJECTION) {
+            findings.push(format!(
+                "line {line}: decodes a ClaimRow from a statement that does not \
+                 project `{PROJECTION}…)`"
+            ));
+        }
+        let flat = normalise(&statement);
+        for old in OLD_SPELLINGS {
+            if flat.contains(old) {
+                findings.push(format!(
+                    "line {line}: decodes a ClaimRow from a hand-written `{old}…` list"
+                ));
+            }
+        }
+    }
+    (sites.len(), findings)
+}
+
+/// Every statement that hands a `ClaimRow` its columns projects them through
+/// `claim_row_columns!` (review of backlog `cb9f050b`).
+///
+/// `FromRow` resolves columns by name at RUNTIME, so a new reader that
+/// selects the old seven body columns into a `ClaimRow` compiles and passes
+/// clippy, then fails every call with a missing-column error (an HTTP 500 or
+/// an MCP internal error). The behavioural tests above cover the readers that
+/// exist; this pins the ones that do not yet.
+#[test]
+fn every_claim_row_statement_projects_through_the_macro() {
+    let mut sites = 0;
+    let mut findings = Vec::new();
+    for (path, text) in source_files::module_files(CLAIM_MODULE) {
+        let (n, f) = unprojected_claim_row_sites(&text);
+        sites += n;
+        findings.extend(f.into_iter().map(|f| format!("{path} {f}")));
+    }
+    assert!(
+        findings.is_empty(),
+        "every `query_as` into a ClaimRow must project `claim_row_columns!`:\n{}",
+        findings.join("\n")
+    );
+    // 16 direct `ClaimRow` / `ClaimRowWithLabels` decodes plus the flattening
+    // wrapper in `list_by_belief_range` when this was written. A lower count
+    // means the scanner went blind (a renamed type or a changed call shape),
+    // not that the code got safer; lower the floor only with a reason.
+    assert!(
+        sites >= 17,
+        "the scanner found {sites} ClaimRow decode sites, fewer than the 17 it \
+         was written against"
+    );
+}
+
+/// The scanner reports the reviewer's failure shape and passes the shapes the
+/// repository uses: the mutation proof for the lint above.
+#[test]
+fn the_projection_scanner_catches_a_bypassing_statement() {
+    let hand_written = r#"
+    pub async fn later_reader(e: E) {
+        let sql = "SELECT id, content, truth_value, agent_id, trace_id, created_at, updated_at FROM claims";
+        sqlx::query_as::<_, ClaimRow>(&sql).fetch_all(e).await
+    }
+"#;
+    let (n, f) = unprojected_claim_row_sites(hand_written);
+    assert_eq!((n, f.len()), (1, 2), "hand-written list: {f:?}");
+
+    let inline = r#"
+    pub async fn reader(e: E) {
+        sqlx::query_as::<_, ClaimRow>(concat!(
+            "SELECT ", claim_row_columns!("claims"), " FROM claims WHERE id = $1"
+        ))
+        .fetch_one(e)
+        .await
+    }
+    pub async fn spliced(e: E) {
+        let sql = viewer.splice(concat!("SELECT ", claim_row_columns!("c"), " FROM claims c"), 2);
+        sqlx::query_as::<_, ClaimRowWithLabels>(&sql).fetch_all(e).await
+    }
+"#;
+    assert_eq!(unprojected_claim_row_sites(inline), (2, vec![]));
+
+    let second_bypasses = r#"
+    pub async fn two(e: E) {
+        let a = concat!("SELECT ", claim_row_columns!("c"), " FROM claims c");
+        let x = sqlx::query_as::<_, ClaimRow>(&a).fetch_one(e).await;
+        let b = "UPDATE claims SET x = 1 RETURNING claims.id, claims.content, claims.truth_value";
+        sqlx::query_as::<_, ClaimRow>(&b).fetch_one(e).await
+    }
+"#;
+    let (n, f) = unprojected_claim_row_sites(second_bypasses);
+    assert_eq!(n, 2);
+    assert_eq!(f.len(), 2, "only the second statement bypasses: {f:?}");
+    assert!(f.iter().all(|f| f.starts_with("line 6:")), "{f:?}");
+
+    let wrapper = r#"
+    pub async fn ranked(e: E) {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            row: ClaimRow,
+            score: f64,
+        }
+        let sql = "SELECT id, content, truth_value FROM claims";
+        sqlx::query_as::<_, Row>(&sql).fetch_all(e).await
+    }
+    pub async fn unrelated(e: E) {
+        struct Row { x: i32 }
+        sqlx::query_as::<_, Row>("SELECT 1 AS x").fetch_all(e).await
+    }
+"#;
+    let (n, f) = unprojected_claim_row_sites(wrapper);
+    assert_eq!(n, 1, "only the flattening wrapper's decode is a site");
+    assert_eq!(f.len(), 2, "{f:?}");
+
+    let doc_only = "/// sqlx::query_as::<_, ClaimRow>(\"SELECT id\")\nfn f() {}\n";
+    assert_eq!(unprojected_claim_row_sites(doc_only), (0, vec![]));
 }
