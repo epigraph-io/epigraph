@@ -1411,7 +1411,7 @@ pub struct ReportHierarchicalOutcomeParams {
     pub step_executions: Vec<HierarchicalStepExecution>,
 
     #[schemars(
-        description = "Summary of what happened (e.g. 'Completed in 45s, all checks passed'). Stored on the report's row (at most 65536 bytes), readable by whoever reads the workflow."
+        description = "Summary of what happened (e.g. 'Completed in 45s, all checks passed'). Stored on the report's row (at most 65536 bytes): readable by whoever reads the workflow when you have authority over it (its submitter, the submitter's operator, an agent acting for either, a writer of its owner group, or an admin), otherwise only by your own group."
     )]
     pub outcome_details: String,
 

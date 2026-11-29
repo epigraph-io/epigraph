@@ -182,7 +182,9 @@ pub struct ReportOutcomeRequest {
     /// `outcome_details` / `step_executions` instead.
     pub success: bool,
     /// Stored on the report's row by the hierarchical route (at most 65536
-    /// bytes).
+    /// bytes). Readable by every reader of the workflow when the caller has
+    /// authority over it, else only by the caller's own group (migration
+    /// 363).
     pub outcome_details: String,
     pub quality: Option<f64>,
     pub step_executions: Option<Vec<StepExecution>>,
