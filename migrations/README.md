@@ -5567,6 +5567,42 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **369**: `edges_dedup_identity_guard` (backlog 69c78f9a, the database half; the staged promote's
+  refusal landed first). The dedup identity key, `edges.properties.dedup`, marks the `same_as` edge
+  a dedup act writes (`mark_duplicate`), which the un-mark, the index view and the revert-record
+  lookup key on. The application surfaces refused a body carrying it, the database did not. One
+  SECURITY INVOKER `BEFORE INSERT OR UPDATE` row trigger on `edges`,
+  `edges_dedup_identity_guard` (`epigraph_edges_dedup_identity_guard()`, `pg_catalog, pg_temp`,
+  EXECUTE revoked from PUBLIC), on 198's model and sharing no function with it: an INSERT carrying
+  the key (any value, JSON null included, any relationship), or an UPDATE that adds the key or
+  changes its value, is refused `DIE01` (42501) unless the transaction-local setting
+  `epigraph.dedup_identity_edge` (`epigraph_db::DEDUP_IDENTITY_SETTING`) is `on`. Only the act's
+  identity-edge writer (`mark_duplicate_act`, signed or not) and the legacy-mark backfill
+  (`ClaimRepository::backfill_legacy_dedup_identity_edges_conn`) declare it, each around its own
+  INSERT inside a savepoint that clears it. An UPDATE that keeps the key (the claims tenancy
+  propagation and the re-point re-meets, the un-mark's retraction, a merge of other properties) or
+  drops it passes. No privileged arm; a database login can still set the setting itself, so the
+  guarantee is against every writer that does not declare itself the act, not a deliberate forger
+  holding a login. `DIE01` is listed REDACTED in `refusal_code_coverage.rs` (the application layer
+  answers the key first). Existing rows are untouched. Pinned by
+  `epigraph-db/tests/dedup_identity_edges_guard.rs` (undeclared INSERT refused on the app role and
+  the harness, `EdgeRepository::create` too; an UPDATE adding or changing the key refused, keeping
+  or dropping it admitted; the act unsigned and signed, the un-mark and a re-mark, the legacy
+  backfill and a tenancy re-meet still write; the declaration ends with the act's INSERT; the
+  undo). Undo: `docs/runbooks/369-undo.sql`. **Deploy window:** migrate, then roll the binaries of
+  this change. Between the two, every identity-edge write of an OLDER binary is refused `DIE01`
+  (42501, nothing written): the dedup act over HTTP (`POST /api/v1/claims/:id/dedup`) and MCP
+  (`mark_duplicate`, the label-dedup and sweep applies) and the CLI's
+  `backfill_dedup_identity_edges` and `sweep_semantic_duplicates`. Pause those writers (`scripts/fuzzy_dedup_claims.py --execute`
+  included) for the window, and run the backfill only from a build of this change. A binary of
+  this change runs on a database below 369 unchanged (its declaration is an unread setting).
+  **Measure** (rows a writer forged before the
+  guard, left in place): `SELECT e.id, e.relationship FROM edges e LEFT JOIN claims c ON c.id =
+  e.source_id WHERE e.properties ? 'dedup' AND (e.relationship <> 'same_as' OR e.source_type <>
+  'claim' OR e.target_type <> 'claim' OR c.id IS NULL OR c.supersedes IS DISTINCT FROM
+  e.target_id);` (an un-marked or re-marked pair's retracted record also shows; check `valid_to`);
+  retract (`valid_to = now()`) or drop the key from each forged row. **Applied to throwaway
+  databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -918,7 +918,9 @@ async fn false_bound_duplicate(
     dup
 }
 
-/// An edge into `dup` written on the harness.
+/// An edge into `dup` written on the harness. One carrying the dedup identity
+/// key stands in for an earlier mark's identity edge, so it is written as the
+/// act writes it, declared (migration 369 refuses it otherwise).
 async fn edge_into(
     pool: &PgPool,
     (source, source_type): (Uuid, &str),
@@ -926,7 +928,18 @@ async fn edge_into(
     relationship: &str,
     properties: serde_json::Value,
 ) -> Uuid {
-    sqlx::query_scalar(
+    let mut tx = pool.begin().await.expect("begin");
+    if properties
+        .get(epigraph_db::DUPLICATE_IDENTITY_PROPERTY)
+        .is_some()
+    {
+        sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+            .bind(epigraph_db::DEDUP_IDENTITY_SETTING)
+            .execute(&mut *tx)
+            .await
+            .expect("declare the dedup act");
+    }
+    let id = sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
                             properties) \
          VALUES ($1, $2, $3, 'claim', $4, $5) RETURNING id",
@@ -936,9 +949,11 @@ async fn edge_into(
     .bind(dup)
     .bind(relationship)
     .bind(properties)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
-    .unwrap_or_else(|e| panic!("seed {relationship} edge: {e}"))
+    .unwrap_or_else(|e| panic!("seed {relationship} edge: {e}"));
+    tx.commit().await.expect("commit");
+    id
 }
 
 /// `w`'s dedup act of `dup` onto `canonical`, on its stamped application
