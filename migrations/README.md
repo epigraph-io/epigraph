@@ -5568,9 +5568,9 @@ the commit that closes it. No block is open.
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
 - **367**: `foreign_belief_cache_open_world_mass` (backlog 9ad84331). `claims.open_world_mass` gets a
-  writer. The column (001) is read by edge restriction (`edge_factor::restrict_edge_source`), the
-  sheaf reads and the factor backfill as the source's open-world share of its interval, but no
-  cache writer set it, so every claim read 0. The value is `epigraph_ds::measures::open_world_mass`
+  writer. The column (001) is read by the sheaf diagnostics and, through
+  `edge_factor::restrict_edge_source`, by edge restriction, the factor backfill and the
+  cache-owner audit, but no cache writer set it, so every claim read 0. The value is `epigraph_ds::measures::open_world_mass`
   of the fold: the mass on EVERY complement focal element, conflict divided out as Bel/Pl divide
   it. It is not `mass_on_missing`, which is `m(Ω, ~)` alone and leaves out `(∅, ~)` and the
   complement of a proper subset such as `~{FALSE}`. The owner's write
@@ -5583,20 +5583,29 @@ the commit that closes it. No block is open.
   action `belief_cache_open_world`, if the value changed. SECURITY DEFINER, owned by
   `epigraph_maintenance`, on `pg_catalog, pg_temp`. EXECUTE is revoked from PUBLIC and granted to
   `epigraph_app` and `epigraph_maintenance`. The seven-argument definer stays callable, so an older
-  binary keeps writing (without the column) until it is replaced. A non-owner's clear
+  binary keeps writing (without the column) until it is replaced, leaving the previous fold's
+  value beside the new belief. **Edge restriction does not consume it yet:**
+  `edge_factor::EDGE_RESTRICTION_READS_OPEN_WORLD` is `false`, so a stored value is read as 0
+  (closed-world), exactly the edge factor every source built before. Taking it as stored would make
+  edges from a source with complement mass more assertive, not more ignorant: CDST Pl leaves
+  complement mass out, so it already reads as FALSE, and an edge BBA's `m(Ω, ~)` is normalised away
+  as conflict against the target. How an edge BBA should carry open-world mass is left open
+  (pinned by `epigraph-engine/tests/edge_restriction_open_world_gate.rs`). A non-owner's clear
   (`epigraph_foreign_belief_clear`) leaves the column; every reader takes it only beside a non-NULL
   cached value (belief and plausibility, or `pignistic_prob` for the sheaf reads), which a clear
   sets NULL. The belief-cache wave restore (`epigraph-cli` `belief_cache.rs`) records and restores
   seven columns, not this one, so rolling a recompute wave back restores belief and leaves the
-  open-world mass the wave wrote; a full rollback of the column is `UPDATE claims SET
-  open_world_mass = 0` on the restored claims, then the restore's downstream re-wire. Pinned by `epigraph-db/tests/open_world_mass_writer.rs` (owner and non-owner writes, the
+  open-world mass the wave wrote. While edge restriction reads the column closed-world that leftover
+  changes no served belief (only the sheaf diagnostics read it); restore coverage of the column is a
+  precondition for ever turning the edge reader on. Pinned by
+  `epigraph-db/tests/open_world_mass_writer.rs` (owner and non-owner writes, the
   audit, the declined write, the FA09 refusals, the seven-argument call, the catalog shape, the
   undo), `epigraph-engine/tests/open_world_mass_cache.rs` (the combine recompute) and
   `epigraph-engine/tests/atom_fold.rs` (the AEF write). Undo: `docs/runbooks/367-undo.sql` (drops
   the eight-argument definer; roll the binaries back FIRST). **Deploy order:** migrate, then deploy
   every cache-writing binary (API, MCP server and the agent images that hold it, the CLI
-  recompute bins), then run a belief recompute. Served beliefs move: edge restriction starts
-  reading a source's open-world mass, so the edge BBAs a recompute rewires change.
+  recompute bins), then run a belief recompute to fill the column. Served beliefs do not move
+  through edges (the edge reader is closed-world); the sheaf diagnostics' open-world components do.
   **Measure** before the recompute how many claims' BBAs carry complement mass (`masses` keys
   starting `~`) and, after it, how many claims' `open_world_mass` became non-zero. **Applied to
   throwaway databases only, NOT to any deployed database.**

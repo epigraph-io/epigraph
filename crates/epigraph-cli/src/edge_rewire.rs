@@ -754,9 +754,15 @@ pub struct PredictedEdge {
     /// measure. 0 (within rounding) for a row of class `r173`.
     #[serde(default)]
     pub d_row_other: Option<f64>,
-    /// The source's stored `open_world_mass` exceeds the width of the
-    /// interval `P1` was built from (by more than 1e-12), so the wire clamps
-    /// it to that width (E-c, a stale open-world value).
+    /// The open-world mass the wire takes for the source
+    /// (`epigraph_engine::edge_factor::edge_source_open_world`) exceeds the
+    /// width of the interval `P1` was built from (by more than 1e-12), so the
+    /// wire clamps it to that width (E-c). While edge restriction reads the
+    /// stored `open_world_mass` closed-world
+    /// (`edge_factor::EDGE_RESTRICTION_READS_OPEN_WORLD` is `false`) the wire
+    /// takes 0 for it and this is never set: a CDST source's stored value
+    /// exceeds `Pl − Bel` routinely (CDST Pl leaves complement mass out), so
+    /// the raw column is no sign of a stale row.
     #[serde(default)]
     pub ow_clamped: bool,
     /// A row the diffs above read is not a JSON object of numeric masses
@@ -1217,9 +1223,14 @@ pub async fn predict_targeted_rewire(
             .map_err(anyhow::Error::msg)?;
             out.stored_masses = d.stored.as_ref().map(|r| r.masses.clone());
             out.p0_masses = d.p0.as_ref().map(|b| b.masses_json.clone());
-            out.ow_clamped = d
-                .source
-                .is_some_and(|(b, p, ow)| ow.is_some_and(|ow| ow > (p - b).max(0.0) + 1e-12));
+            out.ow_clamped = d.source.is_some_and(|(b, p, ow)| {
+                epigraph_engine::edge_factor::edge_source_open_world(
+                    b,
+                    p,
+                    ow,
+                    epigraph_engine::belief_profile::BeliefProfile::served(),
+                ) > (p - b).max(0.0) + 1e-12
+            });
             if let Some(p0) = &d.p0 {
                 if let Some(p1) = &d.p1 {
                     out.d_row_cal = max_abs_mass_diff(&p1.masses_json, &p0.masses_json);

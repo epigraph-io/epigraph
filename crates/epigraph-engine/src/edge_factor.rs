@@ -258,6 +258,48 @@ pub fn build_edge_bba(
     }
 }
 
+/// Whether edge restriction reads a source's STORED `claims.open_world_mass`.
+///
+/// `false`: a stored value (`Some`) is read as 0, closed-world, exactly what
+/// every edge factor was built from while nothing wrote the column (every row
+/// held its 0.0 default). The column now carries the fold's open-world mass
+/// (backlog 9ad84331), but this reader cannot take it as ignorance yet:
+///
+/// * CDST plausibility counts positive focal elements only, so a source's
+///   complement mass already lies in `1 − Pl`, which
+///   [`EpistemicInterval::to_mass_function`] emits as mass on FALSE, while the
+///   interval clamps the stored value into `Pl − Bel` and relabels that much
+///   closed-world ignorance as open-world;
+/// * the edge BBA carries the relabelled part as `m(Ω, ~)`, which the
+///   Dempster fold counts as conflict against every positive element of the
+///   target and normalises away (`epigraph-ds`
+///   `conflict_ratchet_regression::reserved_open_world_mass_survives_only_as_missing_intersect_missing`).
+///
+/// Together they make an edge from a source with complement mass MORE
+/// assertive than the closed-world reading, not more ignorant. How an edge
+/// BBA should carry a source's open-world mass is a separate decision; until
+/// it is made this stays `false`, and wire, predict, backfill and audit all
+/// read through [`restrict_edge_source`], so they agree.
+pub const EDGE_RESTRICTION_READS_OPEN_WORLD: bool = false;
+
+/// The open-world mass edge restriction takes for a source with cached
+/// `(bel, pl)` and stored `open_world_mass` `ow_opt`: no stored value is
+/// `profile`'s default fraction of `Pl − Bel`; a stored one is that value
+/// when [`EDGE_RESTRICTION_READS_OPEN_WORLD`] holds and 0 otherwise.
+#[must_use]
+pub fn edge_source_open_world(
+    bel: f64,
+    pl: f64,
+    ow_opt: Option<f64>,
+    profile: &BeliefProfile,
+) -> f64 {
+    match ow_opt {
+        None => (pl - bel).max(0.0) * profile.edge_factor.open_world_fraction_default,
+        Some(ow) if EDGE_RESTRICTION_READS_OPEN_WORLD => ow,
+        Some(_) => 0.0,
+    }
+}
+
 /// The first half of [`build_edge_bba`]: restrict the source interval
 /// through the relationship's transmission factor and apply the vacuous test.
 #[must_use]
@@ -269,11 +311,8 @@ pub fn restrict_edge_source(
     let restriction =
         restriction_kind_with_profile(relationship, &RestrictionProfile::scientific());
     let (bel, pl, ow_opt) = source;
-    let source_interval = EpistemicInterval::new(
-        bel,
-        pl,
-        ow_opt.unwrap_or((pl - bel).max(0.0) * profile.edge_factor.open_world_fraction_default),
-    );
+    let source_interval =
+        EpistemicInterval::new(bel, pl, edge_source_open_world(bel, pl, ow_opt, profile));
 
     // Extract the restriction transmission factor `f`. This is the baseline
     // per-BBA reliability before locality composition. (`f` is ALSO folded

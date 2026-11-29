@@ -2,11 +2,10 @@
 //!
 //! # The defect
 //!
-//! The column (001, `DEFAULT 0.0 NOT NULL`) is read by edge restriction, the
-//! sheaf reads and the factor backfill as the source's open-world share of its
-//! interval, but no cache writer set it: every claim read 0, so a source's
-//! open-world (CDST complement) mass reached each edge BBA as closed-world
-//! ignorance.
+//! The column (001, `DEFAULT 0.0 NOT NULL`) is read by the sheaf reads and
+//! (through `edge_factor::restrict_edge_source`, which reads a stored value
+//! closed-world for now) by edge restriction and the factor backfill, but no
+//! cache writer set it: every claim read 0.
 //!
 //! # What is pinned
 //!

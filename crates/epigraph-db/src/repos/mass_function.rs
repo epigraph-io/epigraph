@@ -724,7 +724,8 @@ pub struct CachedBelief {
     /// The fold's open-world mass, `epigraph_ds::measures::open_world_mass`:
     /// every complement focal element, not only `mass_on_missing`'s `m(Ω, ~)`
     /// (backlog 9ad84331). `0.0` for a closed-world fold. Edge restriction
-    /// reads it back as the source's open-world share of its interval.
+    /// does not consume it yet (`epigraph-engine`
+    /// `edge_factor::EDGE_RESTRICTION_READS_OPEN_WORLD`); the sheaf reads do.
     pub open_world_mass: f64,
     pub belief_frame_id: Option<Uuid>,
 }

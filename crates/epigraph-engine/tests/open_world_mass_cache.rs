@@ -1,9 +1,9 @@
 //! The combine recompute writes the fold's open-world mass to
 //! `claims.open_world_mass` (backlog 9ad84331).
 //!
-//! The column was never written, so every source read 0 there and edge
-//! restriction treated its open-world (CDST complement) mass as closed-world
-//! ignorance. The value is `epigraph_ds::measures::open_world_mass` of the
+//! The column was never written, so every source read 0 there. (Edge
+//! restriction still reads it closed-world: see
+//! `edge_restriction_open_world_gate.rs`.) The value is `epigraph_ds::measures::open_world_mass` of the
 //! fold: every complement element, so a `~{FALSE}` input counts, which the
 //! `mass_on_missing` column (`m(Ω, ~)` alone) leaves out.
 

@@ -7,11 +7,10 @@
 -- ===================================================================
 --
 -- `claims.open_world_mass` (001, `double precision DEFAULT 0.0 NOT NULL`) is
--- read as the source's open-world share of its interval by edge restriction
--- (`epigraph-engine` `edge_factor::restrict_edge_source`), the sheaf reads and
--- the factor backfill, but nothing wrote it: every claim reads 0, so open-world
--- (CDST complement) evidence reached every edge BBA as closed-world ignorance.
--- From this change every DS cache writer stores it beside `mass_on_missing`:
+-- read by the sheaf diagnostics and, through `epigraph-engine`
+-- `edge_factor::restrict_edge_source`, by edge restriction, the factor
+-- backfill and the cache-owner audit, but nothing wrote it: every claim reads
+-- 0. From this change every DS cache writer stores it beside `mass_on_missing`:
 -- `MassFunctionRepository::update_claim_belief` sets it on the owner's UPDATE,
 -- and a non-owner's write of a public claim goes through the definer below.
 --
@@ -53,8 +52,13 @@
 -- ===================================================================
 --
 --   * Every existing claim's `open_world_mass` (0). A belief recompute after
---     the binaries are deployed fills it; until then edge restriction reads 0
---     as before.
+--     the binaries are deployed fills it.
+--   * Edge restriction: it reads a stored value as 0, closed-world, as before
+--     (`edge_factor::EDGE_RESTRICTION_READS_OPEN_WORLD` is false). CDST Pl
+--     leaves complement mass out, so it already reads as FALSE, and an edge
+--     BBA's `m(Ω, ~)` is normalised away as conflict against the target, so
+--     taking the stored value would make such edges more assertive, not more
+--     ignorant. Writing the column moves no served belief through an edge.
 --   * `epigraph_foreign_belief_clear(uuid)`: a non-owner's clear leaves the
 --     column. Every reader takes it only beside a non-NULL cached value
 --     (belief and plausibility for edge restriction, the factor backfill and
@@ -63,7 +67,8 @@
 --   * The belief-cache snapshot / wave-restore tool (`epigraph-cli`
 --     `belief_cache.rs`) records and restores seven cache columns, not this
 --     one: restoring a recompute wave puts belief back and leaves the
---     open-world mass the wave wrote (README entry 367).
+--     open-world mass the wave wrote (README entry 367); with the edge reader
+--     closed-world only the sheaf diagnostics see that leftover.
 --
 -- ===================================================================
 -- UNDO: `docs/runbooks/367-undo.sql`.
