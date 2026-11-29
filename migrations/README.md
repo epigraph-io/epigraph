@@ -5582,8 +5582,10 @@ the commit that closes it. No block is open.
   record onto a claim already public and level 2: the walk writes the record after the claim,
   so a public-visibility ingest of such a paper is refused whole). Both raise `LIC05: ` as 42501,
   registered in `epigraph_db::refusal_codes` as `Answer::Guard(Authority)`: HTTP 403 with the
-  message, MCP the message (`INVALID_REQUEST` on the visibility tools). Fails closed on a paper row
-  the session cannot read. Level 0/1/3 claims, claims no paper created and claims a paper's
+  message, MCP the message (`INVALID_REQUEST` on the visibility tools). INVOKER: fails closed on a
+  paper row the session cannot read, but open on a creating record it cannot read; every statement
+  that makes a claim public today reads every row (the publicize definer 242 gives to
+  `epigraph_maintenance`, under the definer bypass; the restore tools on the maintenance DSN). Level 0/1/3 claims, claims no paper created and claims a paper's
   ingest only converged on are not judged. `LIC08` (migration time) refuses to apply unless the
   three triggers are enabled and `epigraph_app` may EXECUTE 349's predicate. Pinned by
   `epigraph-mcp/tests/paragraph_claim_licence_guard.rs` (publicize refused for unset, NC and
@@ -5597,8 +5599,12 @@ the commit that closes it. No block is open.
   permitting licence now fails (LIC05) where it used to succeed: a synchronous walk (the CLI,
   `ingest_document_spine`) returns the refusal, while the detached `ingest_document` /
   `ingest_document_inline` tools still answer `queued` and their background walk writes nothing
-  (logged). Ingest to a team, or set the licence first (`epigraph_set_paper_licence`, 255). Undo: `docs/runbooks/365-undo.sql`. No
-  deploy order.
+  (logged). Ingest to a team, or set the licence first (`epigraph_set_paper_licence`, 255). The
+  licence is read per paper ROW (one per scope since 246): a group's private copy of a paper that is
+  CC-BY on its public row needs the licence recorded on that row too. Operator restore tools (the
+  restrict and reown reverts, the privatization undo) fire the trigger too: a batch that puts a
+  closed-licence paragraph claim back to public is refused LIC05 whole. Undo:
+  `docs/runbooks/365-undo.sql`. No deploy order.
 
 ## `-- no-transaction` migrations
 

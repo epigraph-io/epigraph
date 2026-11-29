@@ -64,13 +64,26 @@
 --      are present and enabled afterwards and `epigraph_app` may EXECUTE
 --      `epigraph_passage_retention_permitted` (349's grant).
 --
--- FAIL CLOSED. The licence is read on a paper row the session can READ: a
--- creating record whose paper this session cannot see refuses the flip, as a
--- paper with no permitting licence does. INVOKER on purpose, as 349: the
--- functions read nothing the session could not read itself, so the refusal
--- tells the caller only that a record it reads (or the claim it is writing)
--- came from such a paper. The publicize and share definers run their UPDATE
--- as their owner, and the trigger then reads as that owner.
+-- WHAT THE GUARD READS. INVOKER on purpose, as 349: the functions read
+-- nothing the session could not read itself, so the refusal tells the caller
+-- only that a record it reads (or the claim it is writing) came from such a
+-- paper. That makes the guard fail closed on ONE side only:
+--   * a creating record whose PAPER ROW this session cannot read refuses the
+--     flip, as a paper with no permitting licence does (fails closed);
+--   * a creating RECORD this session cannot read is not seen at all, and the
+--     flip is allowed (fails open).
+-- Today the second case does not arise: every UPDATE that makes an existing
+-- claim public runs as a session that reads every row (the public INSERT of
+-- an ingest is judged by the edges trigger, on rows the walk itself wrote). The application's one path,
+-- the `epigraph_publicize_claims` definer, is owned by `epigraph_maintenance`
+-- (242, section D), so its UPDATE fires the trigger as that owner with
+-- `epigraph_definer_bypass()` true; the restore tools (section 3's operator
+-- note: the CLI restrict and reown reverts, the privatization revert job) run
+-- on the maintenance DSN.
+-- An application-role statement that set `claims.visibility = 'public'`
+-- directly would be judged only on the records its session reads; a new
+-- writer of that kind must run inside such a definer, or this guard must
+-- change.
 --
 -- Not a paragraph claim of a paper, so never refused here: a level-0/1/3
 -- claim (thesis, section summary, atom), a claim with no creating record (a
@@ -88,10 +101,14 @@
 --     data item.
 --   * Text the database cannot tie to a paper. Anyone who can read a
 --     paragraph claim can file its text as a new claim of their own and
---     publish that; a writer of the claim can rewrite its `properties.level`
---     before publishing it. The guard is provenance- and shape-based, like
---     349's: it stops the ingest and publicize flows (and bugs in them)
---     republishing a paragraph, not a determined writer.
+--     publish that. The guard is provenance- and shape-based, like 349's:
+--     it stops the ingest and publicize flows (and bugs in them)
+--     republishing a paragraph, not a writer set on copying the text.
+--   * A rewritten level. `patch_claim` merges `properties`, so a writer of
+--     the paragraph claim can change its `level` before a team admin
+--     publicizes it: two ordinary calls. Open residual; closing it means
+--     refusing a `level` change on a claim with a creating record (a further
+--     item, not this migration).
 --   * An UPDATE of an existing record edge's `created_claim`. The application
 --     layer refuses that key on every edge write (`RESERVED_EDGE_PROPERTIES`;
 --     the regression test pins it for `patch_edge`); the edges trigger judges
@@ -118,7 +135,26 @@
 -- tools still answer `queued`, and their background walk then fails and
 -- writes nothing (logged). There is no HTTP document-ingest route. Ingest
 -- such a paper to a team, or set its licence first through
--- `epigraph_set_paper_licence` (255) on the maintenance DSN. Measure before
+-- `epigraph_set_paper_licence` (255) on the maintenance DSN.
+--
+-- OPERATOR NOTE, licence per paper ROW: the guard reads the licence on the
+-- paper row whose ingest created the claim, not on the document. Since 246 a
+-- document can have one paper row per scope, so a group's private copy of a
+-- paper whose PUBLIC row is CC-BY has its own (usually unset) licence, and
+-- its paragraph claims are refused at publicize until the operator records
+-- the licence on that row too.
+--
+-- OPERATOR NOTE, restore and revert tools: the trigger fires on the
+-- maintenance DSN as on every other session. An operator tool that puts a
+-- claim BACK to public (the `epigraph-cli operator` restrict revert and the
+-- reown revert, which write the recorded visibility back, and the
+-- privatization undo in `epigraph_db::repos::privatization`) is refused LIC05
+-- for its WHOLE batch when the batch holds a closed-licence paragraph claim
+-- that was public before 365. That is the rule applied, not a fault: such a
+-- claim stays non-public once taken out of public. Revert the batch without
+-- that claim, or record a permitting licence on its paper row first.
+--
+-- Measure before
 -- applying (prod, read-only, as a superuser so every row is read): the public
 -- ingests a scheduled job or workflow still makes, and the paragraph claims
 -- already public that this rule would refuse today:

@@ -429,7 +429,9 @@ async fn a_converged_paragraph_and_the_other_levels_publicize(pool: PgPool) {
 
 /// The paragraph claim shared into a team keeps the rule: the team's admin,
 /// who is not a member of the home group whose paper row created it, is
-/// refused too (the guard fails closed on a paper it cannot judge).
+/// refused too. The publicize definer's UPDATE fires the guard as the
+/// definer's owner (242), so the guard reads the home group's record and
+/// paper row although the admin's own session could read neither.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_shared_paragraph_is_refused_to_the_teams_admin(pool: PgPool) {
     let server = app_role_server(&pool).await;
