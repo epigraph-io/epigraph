@@ -26,6 +26,11 @@
 //! command above, and `main` treats it as FATAL — a declared operator the
 //! process cannot record is never silently dropped.
 //!
+//! The link itself and its refusal texts live in the service crate
+//! ([`epigraph_service::operator_link`], backlog ac09c8d7), so the operator
+//! CLI names them without depending on this crate; [`self_link`] here runs it
+//! on this server's context and logs the outcome.
+//!
 //! # Never on a shared HTTP listener
 //!
 //! An HTTP listener used to author EVERY caller's claims as its one signer
@@ -361,106 +366,31 @@ async fn refuse_human_http_signer(
     }
 }
 
-/// The startup refusal text for a failed [`self_link`], naming the cause an
-/// operator can act on.
+/// The link refusal texts and the outcome classification, moved to the
+/// service crate with [`self_link`]'s body (backlog ac09c8d7).
+pub use epigraph_service::operator_link::{
+    link_refusal_text, link_refusal_text_for, LinkStatus, SelfLink,
+};
+
+/// Record `operator` as the operator of this server's own signer agent
+/// ([`epigraph_service::operator_link::self_link`]) and log the outcome.
 ///
-/// `epigraph_link_operator` resolves the operator's personal group through
-/// migration 105's `epigraph_ensure_personal_group` (107 section 3), so two of
-/// its refusals are that definer's: `RVK01` (the OPERATOR's own membership of
-/// its own group is only revoked) and `RVK02` (the group under the operator's
-/// personal did_key is not the operator's own). Both are deliberate refusals,
-/// not faults, and each gets its own text. So does migration 149's link guard
-/// (the signer is the agent of an allowlisted HTTP OAuth client, which a link
-/// would make stdio-only). Everything else keeps the EXECUTE-grant hint,
-/// because on a stdio host the usual cause is an `epigraph_app` DSN (`42501`).
-pub fn link_refusal_text(agent: Uuid, operator: Uuid, e: &epigraph_db::DbError) -> String {
-    link_refusal_text_for(agent, operator, None, e)
-}
-
-/// The stable fragment of migration 149's link-guard message
-/// (`epigraph_operator_links_refuse_allowlisted_agent`); the guard's SQLSTATE
-/// (55000) is shared with other link refusals, so the text decides.
-const ALLOWLIST_LINK_REFUSAL: &str = "on the author-binding allowlist";
-
-/// [`link_refusal_text`] for a process that knows its LLM identity
-/// (`--agent-model` + prompt hash): the printed fix then names that identity
-/// (`epigraph-operator link --agent-model <m> --agent-system-prompt-hash <h>`),
-/// which also records the agent's LLM provenance properties, where the
-/// `--agent <id>` form would link a row an app DSN could not annotate (review
-/// C5).
-pub fn link_refusal_text_for(
-    agent: Uuid,
-    operator: Uuid,
-    llm: Option<(&str, &str)>,
-    e: &epigraph_db::DbError,
-) -> String {
-    let fix = match llm {
-        Some((model, hash)) => format!(
-            "`epigraph-operator link --agent-model {model} --agent-system-prompt-hash {hash} \
-             --operator {operator} --apply`"
-        ),
-        None => format!("`epigraph-operator link --agent {agent} --operator {operator} --apply`"),
-    };
-    match e {
-        epigraph_db::DbError::MembershipRevoked { message } => format!(
-            "refused to record agent {agent} as operated by {operator}: the operator's OWN \
-             membership of its personal group is REVOKED (migration 105, RVK01), and agents are \
-             not linked into a group its owner was revoked from. Restoring that membership is an \
-             operator action. Database: {message}"
-        ),
-        epigraph_db::DbError::PersonalGroupNotOwned { message } => format!(
-            "refused to record agent {agent} as operated by {operator}: the group carrying the \
-             operator's personal did_key is not the operator's own (migration 105, RVK02: a \
-             squatted key). An operator must inspect and remove the squatting group. \
-             Database: {message}"
-        ),
-        allowlisted if allowlisted.to_string().contains(ALLOWLIST_LINK_REFUSAL) => format!(
-            "refused to record agent {agent} as operated by {operator}: this signer agent is \
-             also the agent of an OAuth client on the author-binding allowlist (migration 149), \
-             and a link would make it stdio-only, ending that client's HTTP access. Revoke the \
-             allowance first (`epigraph-operator revoke-author-binding-client --client <id> \
-             --reason <text> --apply`), or run this stdio process under a different key. \
-             Database: {allowlisted}"
-        ),
-        other => format!(
-            "could not record agent {agent} as operated by {operator} \
-             (epigraph_link_operator is EXECUTE-able by epigraph_maintenance only; on an \
-             epigraph_app DSN the host records the link on a maintenance connection BEFORE \
-             starting this process: {fix} with EPIGRAPH_OPERATOR_MAINTENANCE_DSN set): {other}"
-        ),
-    }
-}
-
-/// Record `operator` as the operator of this server's own signer agent and log
-/// the outcome. Resolves (and on first boot creates) the signer agent first.
-///
-/// A revoked link is REPORTED, not repaired: the membership stays revoked, the
-/// process authors into its own personal group, and this logs a warning.
+/// The log lines stay here, under this crate's target, because the binary's
+/// default filter (`log_filter::DEFAULT_DIRECTIVES`) keeps this crate's INFO
+/// and drops the service crate's: moved with the body, the startup's "operator
+/// link recorded" line and the REVOKED / RETIRED warnings would vanish from a
+/// journal running on the default filter.
 ///
 /// # Errors
-/// The agent could not be resolved, or `epigraph_link_operator` refused — most
-/// importantly `42501 permission denied` on an `epigraph_app` DSN, and 105's
-/// `RVK01` / `RVK02` on the operator's own personal group
-/// ([`link_refusal_text`]). `main` exits on any error: a declared operator that
-/// cannot be recorded must be loud.
+/// The service's: the agent could not be resolved, or `epigraph_link_operator`
+/// refused ([`link_refusal_text`]). `main` exits on any error.
 pub async fn self_link(
     server: &EpiGraphMcpFull,
     operator: Uuid,
 ) -> Result<OperatorLinkOutcome, String> {
-    let agent = server
-        .server_agent_id()
-        .await
-        .map_err(|e| format!("could not resolve this process's signer agent: {e:?}"))?;
-    let mut conn =
-        server.pool.acquire().await.map_err(|e| {
-            format!("could not acquire a connection to record the operator link: {e}")
-        })?;
-    // A live link the host already recorded on a maintenance connection (D9:
-    // this process may hold only an app DSN, where the link function is 42501).
-    // Read through the SAME actor read the authoring path uses; a link to a
-    // DIFFERENT operator is not accepted here and falls through to the link
-    // call, which refuses it by name.
-    if let Some(outcome) = recorded_live_link(&mut conn, agent, operator).await? {
+    let linked = epigraph_service::operator_link::self_link(server, operator).await?;
+    let (agent, outcome) = (linked.agent, &linked.outcome);
+    if linked.already_recorded {
         tracing::info!(
             agent = %agent,
             operator = %operator,
@@ -468,18 +398,9 @@ pub async fn self_link(
             "operator link recorded: this agent authors into the operator's personal group \
              (live link recorded out of band on a maintenance connection; not re-linked)"
         );
-        return Ok(outcome);
+        return Ok(linked.outcome);
     }
-    let outcome = AgentRepository::link_operator(&mut conn, agent, operator)
-        .await
-        .map_err(|e| {
-            let llm = server
-                .llm_identity
-                .as_ref()
-                .map(|(m, h)| (m.as_str(), h.as_str()));
-            link_refusal_text_for(agent, operator, llm, &e)
-        })?;
-    match LinkStatus::of(&outcome) {
+    match linked.status() {
         LinkStatus::Live => tracing::info!(
             agent = %agent,
             operator = %operator,
@@ -513,117 +434,13 @@ pub async fn self_link(
              into its own personal group and holds no operator ownership"
         ),
     }
-    Ok(outcome)
-}
-
-/// The outcome of an ACTING link to `operator` that is already recorded for
-/// `agent`, or `None`. Read with `epigraph_operator_actor`, which an
-/// `epigraph_app` session may call, so it answers on the DSN a D9 process holds.
-/// An acting link is, by that read's definition, not retired, with a live
-/// writer/admin membership in the operator's own group, so the synthesised
-/// outcome reports exactly that and claims nothing was created.
-///
-/// # Errors
-/// The read fails (fail closed: a process that cannot ask does not start).
-async fn recorded_live_link(
-    conn: &mut sqlx::PgConnection,
-    agent: Uuid,
-    operator: Uuid,
-) -> Result<Option<OperatorLinkOutcome>, String> {
-    let actor = AgentRepository::operator_actor(conn, agent)
-        .await
-        .map_err(|e| {
-            format!(
-                "could not read whether agent {agent} already acts for operator {operator} \
-                 (is migration 107 applied?): {e}"
-            )
-        })?;
-    Ok(actor
-        .filter(|link| link.operator_id == operator)
-        .map(|link| OperatorLinkOutcome {
-            operator_group_id: link.operator_group_id,
-            group_created: false,
-            membership_created: false,
-            membership_live: true,
-            edge_created: false,
-            link_live: true,
-            link_retired: false,
-        }))
-}
-
-/// What a [`self_link`] outcome means for this process, as the startup log
-/// states it.
-///
-/// Keyed on [`OperatorLinkOutcome::link_live`] — the answer of the same
-/// `epigraph_operator_actor` read the authoring and ownership paths use — and NOT
-/// on `membership_live`. A live membership is necessary, not sufficient: with
-/// its role changed to `reader` the membership is live and the link is not,
-/// and logging "authors into the operator's group" then would be false.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkStatus {
-    /// The link is live: this agent authors into the operator's group.
-    Live,
-    /// The agent's link record is RETIRED (migration 107 section 7) and is never
-    /// promoted to an acting link.
-    Retired,
-    /// The agent's membership was revoked and deliberately not restored.
-    Revoked,
-    /// The membership is live but the link is not (its role is no longer
-    /// `writer`/`admin`).
-    NotLive,
-}
-
-impl LinkStatus {
-    /// Classify one outcome. Pure, so every arm is unit-testable.
-    #[must_use]
-    pub fn of(outcome: &OperatorLinkOutcome) -> Self {
-        if outcome.link_live {
-            Self::Live
-        } else if outcome.link_retired {
-            Self::Retired
-        } else if !outcome.membership_live {
-            Self::Revoked
-        } else {
-            Self::NotLive
-        }
-    }
+    Ok(linked.outcome)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{check_operator_transport, LinkStatus};
-    use epigraph_db::OperatorLinkOutcome;
+    use super::check_operator_transport;
     use uuid::Uuid;
-
-    fn outcome(membership_live: bool, link_live: bool) -> OperatorLinkOutcome {
-        OperatorLinkOutcome {
-            operator_group_id: Uuid::nil(),
-            group_created: false,
-            membership_created: false,
-            membership_live,
-            edge_created: false,
-            link_live,
-            link_retired: false,
-        }
-    }
-
-    #[test]
-    fn a_retired_link_is_reported_as_retired_not_revoked() {
-        let retired = OperatorLinkOutcome {
-            link_retired: true,
-            ..outcome(false, false)
-        };
-        assert_eq!(LinkStatus::of(&retired), LinkStatus::Retired);
-    }
-
-    #[test]
-    fn a_live_membership_that_is_not_a_live_link_is_not_reported_as_live() {
-        // The review's probe: role set to 'reader', then re-link. The
-        // membership is live, the link is not, and the log must say so.
-        assert_eq!(LinkStatus::of(&outcome(true, false)), LinkStatus::NotLive);
-        assert_eq!(LinkStatus::of(&outcome(true, true)), LinkStatus::Live);
-        assert_eq!(LinkStatus::of(&outcome(false, false)), LinkStatus::Revoked);
-    }
 
     #[test]
     fn no_operator_is_always_accepted() {
@@ -650,78 +467,5 @@ mod tests {
     #[test]
     fn an_operator_on_stdio_with_a_declared_identity_is_accepted() {
         assert!(check_operator_transport(None, Some(Uuid::new_v4()), true).is_ok());
-    }
-
-    #[test]
-    fn the_personal_group_refusals_name_their_cause_not_the_grant() {
-        let (a, o) = (Uuid::new_v4(), Uuid::new_v4());
-        let revoked = super::link_refusal_text(
-            a,
-            o,
-            &epigraph_db::DbError::MembershipRevoked {
-                message: "m".into(),
-            },
-        );
-        assert!(
-            revoked.contains("RVK01") && !revoked.contains("EXECUTE-able"),
-            "{revoked}"
-        );
-        let squat = super::link_refusal_text(
-            a,
-            o,
-            &epigraph_db::DbError::PersonalGroupNotOwned {
-                message: "m".into(),
-            },
-        );
-        assert!(
-            squat.contains("RVK02") && !squat.contains("EXECUTE-able"),
-            "{squat}"
-        );
-        let other = super::link_refusal_text(
-            a,
-            o,
-            &epigraph_db::DbError::QueryFailed {
-                source: sqlx::Error::RowNotFound,
-            },
-        );
-        assert!(other.contains("EXECUTE-able"), "{other}");
-        assert!(other.contains(&format!("--agent {a}")), "{other}");
-        // Review C5: an LLM identity is told the form that records its
-        // provenance, not the bare `--agent <id>` one.
-        let llm = super::link_refusal_text_for(
-            a,
-            o,
-            Some(("model-m", "abcd")),
-            &epigraph_db::DbError::QueryFailed {
-                source: sqlx::Error::RowNotFound,
-            },
-        );
-        assert!(
-            llm.contains("--agent-model model-m --agent-system-prompt-hash abcd")
-                && !llm.contains(&format!("--agent {a}")),
-            "{llm}"
-        );
-    }
-
-    /// Migration 149's link guard refuses to link the agent of an allowlisted
-    /// OAuth client (a link would make it stdio-only). A stdio process on such
-    /// a signer is told THAT, and the remedy, not the EXECUTE-grant hint.
-    #[test]
-    fn an_allowlisted_signers_link_refusal_names_the_allowlist_not_the_grant() {
-        let (a, o) = (Uuid::new_v4(), Uuid::new_v4());
-        let text = super::link_refusal_text(
-            a,
-            o,
-            &epigraph_db::DbError::QueryFailed {
-                source: sqlx::Error::Protocol(format!(
-                    "agent {a} is the agent of OAuth client c, which is on the author-binding \
-                     allowlist; a linked agent is stdio-only"
-                )),
-            },
-        );
-        assert!(
-            text.contains("revoke-author-binding-client") && !text.contains("EXECUTE-able"),
-            "{text}"
-        );
     }
 }

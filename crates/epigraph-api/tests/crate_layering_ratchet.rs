@@ -117,8 +117,6 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     ("crates/epigraph-cli/src/cache_owner_audit.rs", 1),
     ("crates/epigraph-cli/src/evidence_type_backfill.rs", 1),
     ("crates/epigraph-cli/src/lib.rs", 1),
-    ("crates/epigraph-cli/src/operator/bind.rs", 1),
-    ("crates/epigraph-cli/src/operator/link.rs", 1),
     ("crates/epigraph-cli/src/operator/privatization.rs", 1),
     ("crates/epigraph-mcp/src/server.rs", 2),
     ("crates/epigraph-mcp/src/tools/claims.rs", 1),

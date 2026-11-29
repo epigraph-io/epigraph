@@ -296,8 +296,10 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         1,
         PRE_VIEWER,
     ),
+    // `self_link`, moved from `epigraph-mcp/src/operator.rs` (backlog
+    // ac09c8d7); the MCP crate's `self_link` delegates to it.
     (
-        "epigraph-mcp/src/operator.rs",
+        "epigraph-service/src/operator_link.rs",
         "self_link",
         1,
         REGISTERED_WRITE,
