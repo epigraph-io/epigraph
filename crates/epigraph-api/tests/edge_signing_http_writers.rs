@@ -806,12 +806,17 @@ fn key_file(dir: &std::path::Path, name: &str, key: &AgentSigner) -> String {
 /// fresh key registers a signer agent and WARNS that it did (an unplanned
 /// rotation would mint a second signer); the same key again resolves to that
 /// dedicated agent with no warning; a key that is ANOTHER agent's public key
-/// (the shape of the MCP server's key reused) starts, signs as that agent, and
-/// WARNS that it is not a dedicated signer (R-50: a SEPARATE signer agent).
+/// (the shape of the MCP server's key reused) is REFUSED as not a dedicated
+/// signer (R-50: a SEPARATE signer agent; backlog d03c7e78), and starts, signing
+/// as that agent, only under `EPIGRAPH_API_ALLOW_BORROWED_SIGNER=1`, with a
+/// warning that names the override.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_boot_decision_says_what_it_logs() {
+    use edge_signer::BorrowedSigner::{Allow, Refuse};
     let (_url, pool) = pool().await;
-    let unset = edge_signer::decide(&pool, None).await.expect("unset");
+    let unset = edge_signer::decide(&pool, None, Refuse)
+        .await
+        .expect("unset");
     assert!(unset.signer.is_none());
     assert_eq!(
         unset.warnings,
@@ -822,14 +827,14 @@ async fn the_boot_decision_says_what_it_logs() {
     std::fs::create_dir_all(&dir).unwrap();
     let bad = dir.join("bad.key");
     std::fs::write(&bad, "11".repeat(31)).unwrap();
-    let err = edge_signer::decide(&pool, Some(bad.to_str().unwrap()))
+    let err = edge_signer::decide(&pool, Some(bad.to_str().unwrap()), Allow)
         .await
-        .expect_err("a malformed key file refuses to start");
+        .expect_err("a malformed key file refuses to start, override or not");
     assert!(err.contains("31 bytes"), "{err}");
 
     let fresh = AgentSigner::generate();
     let path = key_file(&dir, "fresh.key", &fresh);
-    let first = edge_signer::decide(&pool, Some(&path))
+    let first = edge_signer::decide(&pool, Some(&path), Refuse)
         .await
         .expect("fresh");
     let signer_id = first.signer.as_ref().expect("configured").signer_id();
@@ -840,11 +845,17 @@ async fn the_boot_decision_says_what_it_logs() {
         "{:?}",
         first.warnings
     );
-    let again = edge_signer::decide(&pool, Some(&path))
+    let again = edge_signer::decide(&pool, Some(&path), Refuse)
         .await
-        .expect("again");
+        .expect("a dedicated signer starts with no override");
     assert_eq!(again.signer.expect("configured").signer_id(), signer_id);
     assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+    // The override changes nothing for a dedicated signer.
+    let allowed = edge_signer::decide(&pool, Some(&path), Allow)
+        .await
+        .expect("again, under the override");
+    assert_eq!(allowed.signer.expect("configured").signer_id(), signer_id);
+    assert!(allowed.warnings.is_empty(), "{:?}", allowed.warnings);
 
     // Another agent's key: its agents.public_key, under another name.
     let reused = AgentSigner::generate();
@@ -857,14 +868,31 @@ async fn the_boot_decision_says_what_it_logs() {
     .id
     .as_uuid();
     let path = key_file(&dir, "reused.key", &reused);
-    let d = edge_signer::decide(&pool, Some(&path))
+    let refused = edge_signer::decide(&pool, Some(&path), Refuse)
         .await
-        .expect("starts");
+        .expect_err("a borrowed key refuses to start without the override");
+    assert!(
+        refused.contains(edge_signer::NOT_A_DEDICATED_SIGNER)
+            && refused.contains(&other.to_string())
+            && refused.contains(edge_signer::ENV_ALLOW_BORROWED_SIGNER),
+        "{refused}"
+    );
+    // The refusal registered no signer agent of its own.
+    let signers: i64 = sqlx::query_scalar("SELECT count(*) FROM agents WHERE public_key = $1")
+        .bind(reused.public_key().as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(signers, 1, "the refusal minted an agent");
+    let d = edge_signer::decide(&pool, Some(&path), Allow)
+        .await
+        .expect("a borrowed key starts under the override");
     assert_eq!(d.signer.expect("configured").signer_id(), other);
     assert_eq!(d.warnings.len(), 1, "{:?}", d.warnings);
     assert!(
         d.warnings[0].contains(edge_signer::NOT_A_DEDICATED_SIGNER)
-            && d.warnings[0].contains(&other.to_string()),
+            && d.warnings[0].contains(&other.to_string())
+            && d.warnings[0].contains(edge_signer::BORROWED_SIGNER_ALLOWED),
         "{:?}",
         d.warnings
     );

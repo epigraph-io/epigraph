@@ -420,7 +420,7 @@ async fn boot_refuses_a_key_the_watch_would_stop_at_once() {
     std::fs::write(&file, hex::encode(key.secret_key())).expect("key file");
     let path = file.to_str().unwrap().to_string();
 
-    let booted = edge_signer::decide(&pool, Some(&path))
+    let booted = edge_signer::decide(&pool, Some(&path), edge_signer::BorrowedSigner::Refuse)
         .await
         .expect("CALIBRATION: an hour left boots");
     assert_eq!(booted.signer.map(|s| s.signer_id()), Some(owner));
@@ -433,7 +433,8 @@ async fn boot_refuses_a_key_the_watch_would_stop_at_once() {
     .execute(&pool)
     .await
     .unwrap();
-    let refused = edge_signer::decide(&pool, Some(&path)).await;
+    let refused =
+        edge_signer::decide(&pool, Some(&path), edge_signer::BorrowedSigner::Refuse).await;
     std::fs::remove_file(&file).ok();
     let err = refused.expect_err("a key ending within the stop lead is refused at boot");
     assert!(err.contains(edge_signer::KEY_ADMISSION_ENDING), "{err}");
