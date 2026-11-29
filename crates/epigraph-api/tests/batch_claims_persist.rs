@@ -270,10 +270,24 @@ async fn agentless_token_is_401_and_writes_nothing() {
     assert_eq!(count_content(&f.pool, &a).await, 0);
 }
 
+/// The batch slot's error for a refused `fully_private` item names the
+/// retirement and the seal flow (backlog 900c2cb0).
+fn names_the_seal_flow(error: &serde_json::Value) -> bool {
+    let e = error.as_str().unwrap_or_default();
+    e.contains("fully_private create tier is retired") && e.contains("seal-commit")
+}
+
+/// Backlog 900c2cb0: the `fully_private` create tier is retired, per item.
+///
+/// The item is one the old tier accepted and persisted (with no embedding):
+/// the caller created the group (a live admin of it), the epoch is the group's
+/// current one (0) and the ciphertext is valid base64. It is now refused in
+/// its own slot with 400 and the seal-flow hint, and it writes nothing: no
+/// `claim_encryption` row for the group, no claim with its content, no
+/// `[private]` placeholder row. The public item beside it is still created and
+/// embedded (a live mock embedder, so the control is meaningful).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_private_item_persists_without_an_embedding_while_a_public_one_is_embedded() {
-    // A live (mock) embedder, so "no embedding" on the private item is a
-    // decision and not an absent embedder: the public item is the control.
+async fn a_fully_private_item_is_refused_in_its_slot_while_a_public_one_is_embedded() {
     let db = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -284,9 +298,7 @@ async fn a_private_item_persists_without_an_embedding_while_a_public_one_is_embe
     // Provision the agent's personal group before any request, as the token
     // mint does in production (PR-02). The public item is owned by that group
     // and its embedding is stored on the caller's viewer, resolved when the
-    // request arrives; a group first minted inside the claim's transaction is
-    // not in that viewer's writable set (and on the application role the
-    // INSERT itself would be refused by row security).
+    // request arrives.
     epigraph_db::ClaimRepository::personal_group_of_pool(&pool, agent)
         .await
         .expect("provision the agent's personal group");
@@ -311,18 +323,27 @@ async fn a_private_item_persists_without_an_embedding_while_a_public_one_is_embe
         .json()
         .await
         .unwrap();
-    let group_id = group["group_id"]
+    let group_id: Uuid = group["group_id"]
         .as_str()
         .expect("group created (epoch 0 active)")
-        .to_string();
+        .parse()
+        .unwrap();
 
     let public_content = uniq("public");
+    let private_content = uniq("private");
+    let placeholders_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM claims WHERE agent_id = $1 AND content = '[private]'",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let body: serde_json::Value = client
         .post(format!("http://{addr}/api/v1/claims/batch"))
         .bearer_auth(&token)
         .json(&serde_json::json!({"claims": [
             {"content": public_content},
-            {"content": uniq("private"), "privacy_tier": "fully_private", "group_id": group_id,
+            {"content": private_content, "privacy_tier": "fully_private", "group_id": group_id,
              "encrypted_content": "Y2lwaGVydGV4dA==", "encryption_epoch": 0}
         ]}))
         .send()
@@ -331,146 +352,59 @@ async fn a_private_item_persists_without_an_embedding_while_a_public_one_is_embe
         .json()
         .await
         .unwrap();
-    assert_eq!(body["created"], 2, "{body}");
-    for (i, want_embedded) in [(0usize, true), (1, false)] {
-        let id: Uuid = id_at(&body, i).expect("id").parse().unwrap();
-        let (has_embedding, has_3072): (bool, bool) = sqlx::query_as(
-            "SELECT embedding IS NOT NULL, embedding_3072 IS NOT NULL FROM claims WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(has_embedding, want_embedded, "slot {i}: {body}");
-        assert!(
-            !has_3072,
-            "slot {i}: create_claim never writes embedding_3072"
-        );
-    }
-}
-
-/// Backlog 55c12085: one author's SECOND `fully_private` claim.
-///
-/// `create_claim_core` stores the constant `[private]` as a `fully_private`
-/// claim's content, so every such claim by one author carries the same
-/// `(content_hash, agent_id)`. The strict-create duplicate check keyed on that
-/// pair therefore answered 409 to every private claim after an author's first,
-/// and `if_not_exists` is refused for the tier. Two items in one batch and a
-/// third in a later request must all persist, each with its own ciphertext row.
-#[tokio::test(flavor = "multi_thread")]
-async fn one_author_can_write_more_than_one_fully_private_claim() {
-    let db = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db)
-        .await
-        .unwrap();
-    let agent = common::seed_system_agent(&pool).await;
-    epigraph_db::ClaimRepository::personal_group_of_pool(&pool, agent)
-        .await
-        .expect("provision the agent's personal group");
-    let (addr, _shutdown) = common::spawn_app(&db).await;
-    let (token, _) = common::test_bearer_token_with_seeded_client_for_agent(
-        &pool,
-        &["claims:write", "groups:write"],
-        agent,
-    )
-    .await;
-    let client = reqwest::Client::new();
-    let group: serde_json::Value = client
-        .post(format!("http://{addr}/api/v1/groups"))
-        .bearer_auth(&token)
-        .json(&serde_json::json!({
-            "name": uniq("grp"),
-            "group_public_key": hex::encode(blake3::hash(uniq("key").as_bytes()).as_bytes())
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let group_id = group["group_id"]
-        .as_str()
-        .expect("group created (epoch 0 active)")
-        .to_string();
-    let private_item = |ciphertext: &str| {
-        serde_json::json!({
-            "content": uniq("private"), "privacy_tier": "fully_private", "group_id": group_id,
-            "encrypted_content": ciphertext, "encryption_epoch": 0
-        })
-    };
-
-    let first: serde_json::Value = client
-        .post(format!("http://{addr}/api/v1/claims/batch"))
-        .bearer_auth(&token)
-        .json(&serde_json::json!({"claims": [
-            private_item("Zmlyc3Q="),
-            private_item("c2Vjb25k"),
-        ]}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        first["created"], 2,
-        "both private items must persist; a 409 on the second is the placeholder \
-         hash collision: {first}"
+    assert_eq!(body["created"], 1, "{body}");
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["results"][1]["status"], 400, "{body}");
+    assert!(
+        names_the_seal_flow(&body["results"][1]["error"]),
+        "the refusal names the retirement and the seal flow: {body}"
     );
+    assert!(body["results"][1]["claim_id"].is_null(), "{body}");
 
-    let later: serde_json::Value = client
-        .post(format!("http://{addr}/api/v1/claims/batch"))
-        .bearer_auth(&token)
-        .json(&serde_json::json!({"claims": [private_item("dGhpcmQ=")]}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let sealed_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM claim_encryption WHERE group_id = $1")
+            .bind(group_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(
-        later["created"], 1,
-        "a private claim in a LATER request, after the author's earlier ones \
-         committed, must persist too: {later}"
+        sealed_rows, 0,
+        "a refused item wrote a claim_encryption row"
     );
-
-    let mut ids: Vec<Uuid> = vec![
-        id_at(&first, 0).expect("id").parse().unwrap(),
-        id_at(&first, 1).expect("id").parse().unwrap(),
-        id_at(&later, 0).expect("id").parse().unwrap(),
-    ];
-    ids.sort();
-    ids.dedup();
-    assert_eq!(ids.len(), 3, "three distinct claims: {first} {later}");
-    let sealed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM claim_encryption WHERE claim_id = ANY($1) \
-            AND privacy_tier = 'fully_private'",
+    assert_eq!(count_content(&pool, &private_content).await, 0);
+    let placeholders_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM claims WHERE agent_id = $1 AND content = '[private]'",
     )
-    .bind(&ids)
+    .bind(agent)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(sealed, 3, "each private claim has its own ciphertext row");
+    assert_eq!(
+        placeholders_after, placeholders_before,
+        "a refused item wrote a [private] placeholder claim"
+    );
+
+    let id: Uuid = id_at(&body, 0).expect("id").parse().unwrap();
+    let (has_embedding, has_3072): (bool, bool) = sqlx::query_as(
+        "SELECT embedding IS NOT NULL, embedding_3072 IS NOT NULL FROM claims WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(has_embedding, "the public item is embedded: {body}");
+    assert!(!has_3072, "create_claim never writes embedding_3072");
 }
 
-/// Final review, Important item 2 (deferred #6): the encrypted path's
-/// group-membership refusal. `create_claim_core` checks
-/// `GroupMembershipRepository::is_member` against the AUTHENTICATED identity
-/// before it writes a sealed claim into `group_id`; batch reaches that check
-/// once per item. Here agent B creates group G (so B is its only member) and
-/// agent A, a non-member with a valid `claims:write` token, sends a
-/// `fully_private` item naming G between two public controls.
-///
-/// The slot must be 403 and must name the membership refusal: a status-only
-/// assertion would let a mutation that deletes the `!is_member` arm survive
-/// if some later check also refused the write. No `claim_encryption` row may
-/// exist for G afterwards (the claim's content is overridden to `[private]`,
-/// so it cannot be found by content). The public items around it persist,
-/// so the refusal is per item.
+/// Backlog 900c2cb0: a `fully_private` item naming a group the caller is NOT
+/// in is refused by the tier check, before any membership read: the same 400
+/// and seal-flow hint as a member's, so the slot says nothing about the
+/// group. Agent B creates group G; agent A, a non-member with `claims:write`,
+/// sends the item between two public controls. No `claim_encryption` row
+/// exists for G afterwards, and the public items persist, so the refusal is
+/// per item.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_private_item_naming_a_group_the_caller_is_not_in_is_403_and_writes_nothing() {
+async fn a_private_item_naming_a_group_the_caller_is_not_in_is_refused_and_writes_nothing() {
     let db = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -531,14 +465,8 @@ async fn a_private_item_naming_a_group_the_caller_is_not_in_is_403_and_writes_no
     let body: serde_json::Value = r.json().await.unwrap();
     assert_eq!(body["created"], 2, "{body}");
     assert_eq!(body["failed"], 1, "{body}");
-    assert_eq!(body["results"][1]["status"], 403, "{body}");
-    assert!(
-        body["results"][1]["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("not a member"),
-        "the membership check is what refuses the slot: {body}"
-    );
+    assert_eq!(body["results"][1]["status"], 400, "{body}");
+    assert!(names_the_seal_flow(&body["results"][1]["error"]), "{body}");
     assert!(body["results"][1]["claim_id"].is_null(), "{body}");
 
     let sealed_rows: i64 =

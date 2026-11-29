@@ -1539,17 +1539,16 @@ transaction, and the response ids name real rows.
   item as it checks a single claim. An item that names an author the caller
   may not write as, and any item from an unbound caller, is refused in its own
   slot with 403 (`OPL01`/`OPL02`). The other items are unaffected.
-- A public item is always owned by the token agent's personal group.
-  `group_id` does not change that. It is ignored unless `privacy_tier` is
-  `fully_private`, which also needs `encrypted_content` and
-  `encryption_epoch` and a caller that is a member of the group. That is the
-  only way to choose an item's owner group. So under an armed binding, an
-  allowlisted service client's public items are refused with `OPL02`, because
-  its personal group is not a group its operator writes, and sending
-  `group_id` on a public item does not avoid it. Without an armed binding, a
-  public item sent with `group_id` lands in the caller's personal group, not
-  in the named one. Fleet agents cannot call this route over HTTP, because
-  their token mint is refused.
+- An item's owner group is chosen as on the single route, from its
+  `visibility` and `group_id` (docs/tenancy/claim-visibility-controls.md).
+  `privacy_tier: "fully_private"` is refused in the item's slot with 400 and
+  writes nothing (backlog 900c2cb0): create the claim, then seal it through
+  the privatization seal flow (`POST /api/v1/admin/privatization/plans` in
+  `seal` mode, apply, `seal-manifest`, `seal-commit`; or
+  `epigraph-privatize seal`). Under an armed binding, an allowlisted service
+  client's items owned by its personal group are refused with `OPL02`,
+  because that is not a group its operator writes. Fleet agents cannot call
+  this route over HTTP, because their token mint is refused.
 - A batch embeds its items one after another, so a large public batch can
   take tens of seconds. The rate limiter counts the request, not its items.
 
