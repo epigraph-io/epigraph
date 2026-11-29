@@ -58,13 +58,15 @@ const REGISTER: &[(&str, usize)] = &[
     ("cluster_graph/neighborhood.rs", 9),
     ("cluster_graph/runner.rs", 15),
     ("coordination.rs", 2),
-    ("postgres_queue.rs", 19),
 ];
 
 /// Total of [`REGISTER`]. Never raise this.
 ///
-/// Measured when this file was written (backlog c6a964f8).
-const HIGH_WATER: usize = 45;
+/// Measured when this file was written (backlog c6a964f8): 45. Lowered to 26
+/// when `postgres_queue.rs`'s statements moved into
+/// `epigraph_db::repos::job::JobRepository` (`postgres_queue.rs` 19 -> 0, row
+/// removed).
+const HIGH_WATER: usize = 26;
 
 /// The token that marks an inline query. Same needle as
 /// `epigraph-api/tests/no_inline_sql_in_routes.rs::QUERY_TOKEN`.

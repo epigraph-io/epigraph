@@ -75,6 +75,7 @@ pub mod group_key_epoch;
 pub mod group_membership;
 pub mod ingest_written;
 pub mod instance_admin;
+pub mod job;
 pub mod learning_event;
 pub mod lineage;
 pub mod maintenance_lock;
@@ -326,6 +327,7 @@ pub use group::{GroupRepository, GroupRow};
 pub use group_key_epoch::{GroupKeyEpochRepository, KeyEpochRow, RotateOutcome};
 pub use group_membership::{GroupMembershipRepository, MembershipRow, RevokeOutcome};
 pub use instance_admin::{InstanceAdminRepository, InstanceAdminRow};
+pub use job::{JobRepository, JobRow, JobTxError, ReapedRow, StrandedPlanRow};
 pub use oauth_client::{OAuthClientRepository, OAuthClientRow};
 pub use passkey::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use passkey_ceremony::{
