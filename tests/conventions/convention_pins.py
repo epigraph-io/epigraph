@@ -336,6 +336,34 @@ PINS: tuple[Pin, ...] = (
         needle="gets a `content_pins` entry in that repository's registry",
         incident="4caaec8e",
     ),
+    # --- CLAUDE.md, "Code comments": contract in comments, history elsewhere -
+    Pin(
+        id="comments-state-contract-invariants-errors",
+        file="CLAUDE.md",
+        section_start="## Code comments",
+        section_end=None,
+        needle=(
+            "states what the code guarantees now: its contract, the invariants "
+            "it keeps or relies on, and the errors it returns and when"
+        ),
+        incident="d3a0d078",
+    ),
+    Pin(
+        id="comment-history-goes-to-commits-and-docs",
+        file="CLAUDE.md",
+        section_start="## Code comments",
+        section_end=None,
+        needle="History belongs in the commit message, or in `docs/`",
+        incident="d3a0d078",
+    ),
+    Pin(
+        id="comment-policy-applies-on-touch",
+        file="CLAUDE.md",
+        section_start="## Code comments",
+        section_end=None,
+        needle="The rule applies on touch",
+        incident="d3a0d078",
+    ),
     # --- The conjunct screen's one gated refusal (atomicity.rs, CLAUDE.md) ---
     Pin(
         id="atomicity-module-doc-names-the-gated-refusal",
