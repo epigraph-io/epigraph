@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Self-test for scratch-db.sh. No database, no network, no docker: psql, curl
-# and the three EpiGraph binaries are stubs that record what they were given,
+# Self-test for scratch-db.sh. No database, no network, no docker: psql, curl,
+# docker and the three EpiGraph binaries are stubs that record what they were given,
 # and the stub psql keeps a fake catalogue (databases, roles, their comments)
 # in files.
 #
@@ -30,6 +30,10 @@
 #   9. a 5432 port with leading zeros is refused, in a DSN and in a state file.
 #  10. teardown does not signal a process running the same server binary for
 #      ANOTHER run (another nonce in its environment).
+#  11. teardown refuses a role without the run's marker.
+#  12. the --docker path (a stub docker): up creates a labelled container and
+#      a database in it, teardown removes it, and refuses one whose label is
+#      not this run's.
 # `up`'s stdout goes to a file, not a pipe: a server left holding the caller's
 # stdout would hang a `$(...)` caller (an ssh session, a CI step) forever, so
 # the test asserts directly that the server holds no descriptor on it. Each
@@ -142,6 +146,47 @@ case "\$*" in
     echo '{"access_token":"tok123","token_type":"bearer","expires_in":900}' ;;
   *"/api/v1/claims"*) grep -qx 'Authorization: Bearer tok123' <<<"\$in" && printf 200 || printf 401 ;;
   *) exit 7 ;;
+esac
+EOF
+# A stub docker: containers are files in $T/docker (their label inside);
+# `exec ... psql` runs the stub psql, forwarding stdin ONLY with -i, as docker
+# does, so a missing -i shows up as SQL that never ran.
+mkdir -p "$T/docker"
+cat >"$T/bin/docker" <<EOF
+#!/usr/bin/env bash
+printf 'docker %s\n' "\$*" >>"$T/argv.log"
+D="$T/docker"
+sub=\$1; shift
+case "\$sub" in
+  run)
+    name=; label=; pass_env=
+    while [[ \$# -gt 0 ]]; do
+      case "\$1" in
+        -d|--rm|-i) shift ;;
+        --name) name=\$2; shift 2 ;;
+        --label) label=\${2#epigraph.membench.nonce=}; shift 2 ;;
+        -e) [[ \$2 == POSTGRES_PASSWORD ]] && pass_env=\${POSTGRES_PASSWORD:-}; shift 2 ;;
+        -p|--shm-size|--network) shift 2 ;;
+        --shm-size=*) shift ;;
+        *) break ;;
+      esac
+    done
+    [[ -n \$name && ! -e \$D/\$name ]] || { echo "stub docker: bad run" >&2; exit 1; }
+    [[ -n \$pass_env ]] || { echo "stub docker: no POSTGRES_PASSWORD in the environment" >&2; exit 1; }
+    printf '%s' "\$label" >"\$D/\$name"; echo "cid-\$name" ;;
+  exec)
+    fwd=; [[ \$1 == -i ]] && { fwd=1; shift; }
+    name=\$1; shift
+    [[ -e \$D/\$name ]] || { echo "stub docker: no container \$name" >&2; exit 1; }
+    case "\$1" in
+      pg_isready) exit 0 ;;
+      psql) shift; if [[ -n \$fwd ]]; then psql "\$@"; else psql "\$@" </dev/null; fi ;;
+      *) exit 1 ;;
+    esac ;;
+  port) [[ -e \$D/\$1 ]] && echo "127.0.0.1:55433" ;;
+  inspect) name=\${*: -1}; [[ -e \$D/\$name ]] || exit 1; cat "\$D/\$name"; echo ;;
+  rm) name=\${*: -1}; rm -f "\$D/\$name"; echo "\$name" >>"$T/docker-rm.log" ;;
+  *) exit 1 ;;
 esac
 EOF
 chmod +x "$T/bin/"*
@@ -295,6 +340,14 @@ check "... and still completes" test "$rc" = 0
 kill "$other" 2>/dev/null || true
 
 fresh_up
+printf 'epigraph memory-bench scratch %s' 00000000000000000000000000000000 >"$T/cat/rolec-${db}_app"
+rc=0; timeout 60 "$SCRIPT" teardown "$state" 2>"$T/td.err" || rc=$?
+check "teardown refuses a role without this run's marker (exit 2)" test "$rc" = 2
+check "... and drops no role" bash -c '! grep -q "DROP ROLE" "$1"' _ "$T/sql.log"
+check "... and keeps the state directory" test -e "$state/state.env"
+rm -f "$T/cat/role-${db}_app" "$T/cat/rolec-${db}_app"
+
+fresh_up
 pid=$(sed -n 's/^MB_SERVER_PID=//p' "$state/state.env")
 sed -i "s/^MB_PG_PORT=.*/MB_PG_PORT=05432/" "$state/state.env"
 rc=0; timeout 60 "$SCRIPT" teardown "$state" 2>"$T/td.err" || rc=$?
@@ -311,6 +364,37 @@ created=$(sed -nE 's/^postgres\tCREATE DATABASE (epigraph_membench_[0-9a-f]{12})
 check "... after creating a database" test -n "$created"
 check "... which it then drops" grep -q "DROP DATABASE $created WITH (FORCE)" "$T/sql.log"
 check "... leaving no state directory" test ! -e "$T/state/epigraph-membench-${created##*_}"
+
+# --- 12. the --docker path ---------------------------------------------------------------------
+run_up_docker() {
+  env DATABASE_URL="$POISON" MIGRATION_DATABASE_URL="$POISON" PGHOST=prod.invalid PGPORT=5432 \
+    timeout 60 "$SCRIPT" up --docker --bin-dir "$T/bin"
+}
+: >"$T/sql.log"; : >"$T/argv.log"
+rc=0; run_up_docker >"$T/up.out" 2>"$T/up.err" || rc=$?
+check "up --docker succeeds against the stubs" test "$rc" = 0
+[[ $rc == 0 ]] || sed 's/^/       | /' "$T/up.err"
+state=$(sed -n 's/^MEMBENCH_STATE_DIR=//p' "$T/up.out"); id=${state##*-}; db="epigraph_membench_$id"
+ctr="epigraph-membench-$id"
+nonce=$(sed -n 's/^MB_NONCE=//p' "$state/state.env")
+dsupw=$(sed -n 's/^MB_SU_PASS=//p' "$state/state.env")
+check "... started a container labelled with the run's nonce" bash -c '[[ -n $2 && $(cat "$1") == "$2" ]]' _ "$T/docker/$ctr" "$nonce"
+check "... created the database inside it (SQL reached psql on stdin)" test -e "$T/cat/db-$db"
+check "... migrated it on the container's published port as epigraph" grep -Eqx "MIGRATION_DATABASE_URL=postgres://epigraph:[0-9a-f]{32}@127.0.0.1:55433/$db" "$T/env.migrate"
+check "... with the superuser password on no command line" bash -c '[[ ${#1} == 32 ]] && ! grep -qF -- "$1" "$2"' _ "$dsupw" "$T/argv.log"
+rc=0; timeout 60 "$SCRIPT" teardown "$state" 2>"$T/td.err" || rc=$?
+check "teardown --docker succeeds" test "$rc" = 0
+check "... and removes the container" test ! -e "$T/docker/$ctr"
+check "... and the state directory" test ! -e "$state"
+
+rc=0; run_up_docker >"$T/up.out" 2>"$T/up.err" || rc=$?
+state=$(sed -n 's/^MEMBENCH_STATE_DIR=//p' "$T/up.out"); id=${state##*-}; ctr="epigraph-membench-$id"
+printf '%s' 00000000000000000000000000000000 >"$T/docker/$ctr"
+: >"$T/docker-rm.log"
+rc=0; timeout 60 "$SCRIPT" teardown "$state" 2>"$T/td.err" || rc=$?
+check "teardown refuses a container without this run's label (exit 2)" test "$rc" = 2
+check "... and removes no container" bash -c '[[ -e $1 && ! -s $2 ]]' _ "$T/docker/$ctr" "$T/docker-rm.log"
+check "... and keeps the state directory" test -e "$state/state.env"
 
 echo
 if ((failures)); then echo "$failures check(s) FAILED"; exit 1; fi

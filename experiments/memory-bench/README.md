@@ -74,10 +74,14 @@ first one expires. If any step fails, `up` removes what it had created.
   2) any value that does not have the shape `up` writes. It drops a database
   or role only when that object carries the run's nonce in its
   `COMMENT ON DATABASE` / `COMMENT ON ROLE`. It removes a container only when
-  the container carries the run's nonce as a label.
+  the container carries the run's nonce as a label. In `--cluster` mode it
+  leaves the cluster-wide roles the migrations create (`epigraph_app`,
+  `epigraph_maintenance`, `epigraph_seed`), which other databases on that
+  cluster share.
 
 `test-scratch-db.sh` checks these rules offline, with stub binaries (the
-stubs emulate dotenv's upward search), and CI runs it. It cannot show that the real binaries start; for that, run `up` and
+stubs emulate dotenv's upward search, and a stub `docker` covers the
+`--docker` path), and CI runs it. It cannot show that the real binaries start; for that, run `up` and
 `teardown` against a real cluster.
 
 Environment (optional):
