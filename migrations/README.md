@@ -5582,11 +5582,12 @@ the commit that closes it. No block is open.
   computes the human and snapshot itself; refuses 42501 an agent other than the session principal
   unless the session bypasses, and a paper or workflow the session may not read) and
   `epigraph_paper_ingest_records(paper, agents[], open)` (the listing; nothing to a session that
-  may not read the paper; the snapshot behind 161's gate, copied as 199 copies it, unless
-  `open`). No tenancy columns: a record is read only through a reader that answers only readers
+  may not read the paper; the workflow id only to a session that may also read that workflow,
+  183's `workflows_read` arms, else NULL; the snapshot behind 161's gate, copied as 199 copies
+  it, unless `open`). No tenancy columns: a record is read only through a reader that answers only readers
   of its paper, and since 246 the paper row carries its ingest's tenancy; no `claim_id` and no
-  claims FK, so 069's protected set does not contain it. The listing names a recorded workflow
-  only to a caller who may read it, and uses a record only when it is not younger than the
+  claims FK, so 069's protected set does not contain it. The listing also filters the workflow
+  through `WorkflowRepository::readable_ids`, and uses a record only when it is not younger than the
   principal's oldest readable write (a re-ingest's record of a paper first ingested before 366
   stays derived). Registered in `tenancy_backfill` (deferred definers, the grant register) and
   `elevation_arms_census` (excluded). Pinned by `epigraph-db/tests/paper_ingest_records.rs` and

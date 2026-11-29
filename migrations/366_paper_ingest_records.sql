@@ -52,7 +52,12 @@
 --   * `epigraph_paper_ingest_records(p_paper, p_agents, p_open)`, the reader:
 --     the records of `p_paper` by the agents in `p_agents`, to a session that
 --     may read the paper (the same `papers_read` arms; otherwise no row). The
---     agent, human, workflow id and instant go to every such reader; the
+--     agent, human and instant go to every such reader; the workflow id only
+--     to a session that may also read that workflow (183's `workflows_read`
+--     arms, spelled here as in the recorder; otherwise NULL, which is also the
+--     record of an ingest that named no workflow), so a group's private
+--     workflow recorded on a public paper is not named to the public by the
+--     reader itself, whichever caller asks; the
 --     snapshot (id, model, prompt hash, start) only behind 161's
 --     prompt-history gate, copied as 199 copies it (the admin assignment token
 --     for token, `epigraph-db/tests/paper_ingest_records.rs` compares the
@@ -205,6 +210,8 @@ SET search_path = pg_catalog, pg_temp AS $$
 #variable_conflict use_column
 DECLARE
     v_principal uuid := public.epigraph_principal_id();
+    v_bypass    boolean := public.epigraph_bypass();
+    v_groups    uuid[] := public.epigraph_session_groups();
     v_admin     boolean;
     v_admitted  boolean;
     r           record;
@@ -231,9 +238,13 @@ BEGIN
     FOR r IN
         SELECT x.ingested_by AS agent, x.human_id AS human, x.workflow_id AS workflow,
                x.ingested_at AS at, x.prompt_snapshot_id AS snap, s.model AS snap_model,
-               s.prompt_hash AS snap_hash, x.snapshot_started_at AS snap_start
+               s.prompt_hash AS snap_hash, x.snapshot_started_at AS snap_start,
+               (w.id IS NOT NULL
+                AND (v_bypass OR w.visibility = 'public'
+                     OR w.owner_group_id = ANY (v_groups))) AS workflow_readable
           FROM public.paper_ingest_records x
           LEFT JOIN public.agent_prompt_snapshots s ON s.id = x.prompt_snapshot_id
+          LEFT JOIN public.workflows w ON w.id = x.workflow_id
          WHERE x.paper_id = p_paper
            AND x.ingested_by = ANY (p_agents)
          ORDER BY x.ingested_at, x.ingested_by
@@ -244,7 +255,7 @@ BEGIN
                           AND public.epigraph_human_of(r.agent, false) IS NOT DISTINCT FROM v_principal);
         ingested_by := r.agent;
         human_id := r.human;
-        workflow_id := r.workflow;
+        workflow_id := CASE WHEN r.workflow_readable THEN r.workflow END;
         ingested_at := r.at;
         IF v_admitted AND r.snap IS NOT NULL AND r.snap_model IS NOT NULL THEN
             snapshot_id := r.snap;

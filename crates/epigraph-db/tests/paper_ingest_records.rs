@@ -557,3 +557,65 @@ async fn the_reader_gates_the_paper_and_the_snapshot(pool: PgPool) {
         "CONTROL: a member of the paper's group reads its record"
     );
 }
+
+/// The reader names a recorded workflow only to a session that may read it
+/// (183's `workflows_read` arms, inside the definer): a group's private
+/// workflow recorded on a PUBLIC paper is NULL to every other reader of the
+/// paper, even with `p_open`, whichever caller of the reader asks. The rest of
+/// the record is unchanged.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reader_names_a_workflow_only_to_its_readers(pool: PgPool) {
+    let stranger = human_operator(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "flow-member").await;
+    let public_doc = paper(&pool, "10.5555/read-flow-public", "public", world()).await;
+    let team_flow = workflow(&pool, "team-flow", "group", group).await;
+    assert_eq!(
+        record_as(
+            &pool,
+            Some(member),
+            vec![group],
+            public_doc,
+            member,
+            Some(team_flow)
+        )
+        .await,
+        Ok(true)
+    );
+
+    let seen = read_as(
+        &pool,
+        Some(member),
+        vec![group],
+        public_doc,
+        vec![member],
+        true,
+    )
+    .await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        seen[0].2,
+        Some(team_flow),
+        "CONTROL: a member of the workflow's group is named it"
+    );
+    for open in [false, true] {
+        let theirs = read_as(
+            &pool,
+            Some(stranger),
+            vec![],
+            public_doc,
+            vec![member],
+            open,
+        )
+        .await;
+        assert_eq!(
+            theirs.len(),
+            1,
+            "the stranger still reads the record: {theirs:?}"
+        );
+        assert_eq!(theirs[0].0, member, "{theirs:?}");
+        assert_eq!(
+            theirs[0].2, None,
+            "a stranger is not named a group's private workflow (p_open = {open})"
+        );
+    }
+}
