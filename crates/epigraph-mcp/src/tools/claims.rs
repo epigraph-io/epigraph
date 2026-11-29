@@ -2114,6 +2114,47 @@ pub async fn update_with_evidence(
                 .to_string(),
         );
     }
+    // The refuting counterpart (backlog b191f198). A refute is not clamped
+    // (that would write a value no fold of the BBAs gives), so its result can
+    // land ABOVE the prior: the fold re-reads every stored two-hypothesis BBA,
+    // and a prior below their fold (a stale cache, or one carried from a
+    // frame this fold does not read) is replaced by it. Without this note a
+    // refute read as raising belief, with no word on why.
+    if !params.supports && ds.pignistic_prob > pre_belief {
+        // With no cache the prior was `truth_value`, seeded as a BBA bounded
+        // to the profile's seed range, so the cause named differs.
+        let cause = if pre_pignistic.is_some() {
+            "the pre-call cached value was below the fold of the BBAs already stored (a \
+             stale cache, or one carried from another frame)"
+        } else {
+            "the claim had no cached belief, so the prior was its truth_value, which the \
+             fold reads as a seed BBA bounded to the belief profile's truth_seed_min / \
+             truth_seed_max, together with any BBAs already stored: the bound or those \
+             BBAs put the fold above it"
+        };
+        warnings.push(format!(
+            "Refuting evidence left belief above the claim's pre-call belief: pignistic_prob \
+             is {} after this call, above {pre_belief} before it (pignistic_before, or \
+             truth_before when the claim had no cached belief). This call re-folded every \
+             stored two-hypothesis BBA of the claim, and {cause}. The refute's own BBA is \
+             mass_function_id.",
+            ds.pignistic_prob
+        ));
+    }
+    // The same symptom on the claim ROW (backlog b191f198 review): a claim's
+    // `truth_value` can lag its cache (a non-owner attach refolds the cache and
+    // never writes `truth_value`, migration 114). An owner's refute that lowers
+    // BetP below the cache still writes `truth_value` UP to that BetP, which
+    // the check above cannot see. With no cache the prior IS `truth_value`, so
+    // the check above already covers it; a non-owner never writes it.
+    if !params.supports && pre_pignistic.is_some() && after_truth.value() > before {
+        warnings.push(format!(
+            "Refuting evidence raised truth_value from {before} to {}: the claim's \
+             truth_value lagged its cached belief (pignistic_before), and an update writes \
+             truth_value from the refolded pignistic_prob, not from truth_before.",
+            after_truth.value()
+        ));
+    }
     // Migration 114: a non-owner refreshes a claim's cached belief only on the
     // frame the cache already carries, and seeds one only on `binary_truth`
     // when the claim has no cache at all. When that refused the write, the
@@ -2181,6 +2222,7 @@ pub async fn update_with_evidence(
     success_json(&UpdateResponse {
         claim_id: claim_id.to_string(),
         truth_before: before,
+        pignistic_before: pre_pignistic,
         truth_after: after_truth.value(),
         truth_written: !foreign_claim,
         evidence_owner: if foreign_claim {
@@ -2189,6 +2231,7 @@ pub async fn update_with_evidence(
             "claim_owner"
         },
         evidence_id: evidence.id.as_uuid().to_string(),
+        mass_function_id: ds.mass_function_id.to_string(),
         belief_wired: true,
         bba_stored: true,
         cache_written: ds.cache_written,
@@ -2596,7 +2639,8 @@ pub(crate) async fn delegate_arm_allows(
 /// (full lifecycle: idempotent create + Evidence + ReasoningTrace +
 /// DERIVED_FROM/HAS_TRACE/AUTHORED edges + DS auto-wire + embedding +
 /// label patch), then PATCHes the original claim's labels with
-/// `add=["resolved"]`. The original keeps `is_current=true` and
+/// `add=["resolved", "scan-pending"]` ([`SCAN_PENDING_LABEL`]). The original
+/// keeps `is_current=true` and
 /// `supersedes=None` — retirement is label-side, not lineage-side.
 ///
 /// # All-or-nothing, on ONE author-stamped transaction
@@ -2901,6 +2945,13 @@ pub async fn resolve_backlog_item(
     //    group, and only the original's label crosses the group boundary, through
     //    the definer that records the admin as principal and writes the audit
     //    row. Same transaction, so the whole retirement is still one fact.
+    //
+    //    `scan-pending` rides with `resolved` on both arms (backlog fdee7d79):
+    //    an item retired through THIS tool enters the observation lifecycle
+    //    in the same write that retires it. A `resolved` label added any other
+    //    way (`update_labels`, the HTTP labels route) gets no `scan-pending`,
+    //    so `resolved` alone does not prove an item was queued for a check.
+    let retire_labels = [RETIREMENT_LABEL.to_string(), SCAN_PENDING_LABEL.to_string()];
     let owner_group =
         crate::tools::admin_write::owner_group_of(&mut tx, viewer, original_id).await?;
     let after_labels =
@@ -2910,7 +2961,7 @@ pub async fn resolve_backlog_item(
                 auth,
                 original_id,
                 epigraph_db::AdminClaimAction::ResolveBacklogItem,
-                &["resolved".to_string()],
+                &retire_labels,
                 &[],
                 None,
                 None,
@@ -2918,23 +2969,18 @@ pub async fn resolve_backlog_item(
             .await?
             .labels
         } else {
-            ClaimRepository::update_labels_conn(
-                &mut tx,
-                original_id,
-                &["resolved".to_string()],
-                &[],
-            )
-            .await
-            .map_err(|e| {
-                crate::errors::internal_error_logged(
-                    format!(
+            ClaimRepository::update_labels_conn(&mut tx, original_id, &retire_labels, &[])
+                .await
+                .map_err(|e| {
+                    crate::errors::internal_error_logged(
+                        format!(
                         "resolve_backlog_item: could not label {original_id} resolved. Nothing \
                          was written: the resolution claim and its basis edges were rolled back \
                          with it."
                     ),
-                    e,
-                )
-            })?
+                        e,
+                    )
+                })?
         };
 
     tx.commit().await.map_err(internal_error)?;
@@ -2966,6 +3012,18 @@ pub use epigraph_auth::relationships::JUSTIFIES_RELATIONSHIP;
 /// because it does not retire anything either — `exclude_labels` would not
 /// match it, so the claim stays visible in every backlog query.
 pub(crate) const RETIREMENT_LABEL: &str = "resolved";
+
+/// The label `resolve_backlog_item` adds to the original beside
+/// [`RETIREMENT_LABEL`] (backlog fdee7d79): the resolution has not yet been
+/// checked against the system it claims to have fixed.
+///
+/// The lifecycle is `resolved -> scan-pending -> observed:yes|partial|no`. A
+/// later check, outside this server, replaces this label with one of the
+/// `observed:*` outcomes through `update_labels`; `observed:no` also files a
+/// new backlog item. `resolved` stays on the item in every state, so the
+/// open-backlog query is unchanged. Only the backlog item carries it, never
+/// the resolution claim.
+pub const SCAN_PENDING_LABEL: &str = "scan-pending";
 
 /// Apply `resolve_backlog_item`'s ownership gate to a free-form label mutation,
 /// but ONLY when it touches [`RETIREMENT_LABEL`] (issue #374). On EVERY

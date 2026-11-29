@@ -2413,12 +2413,13 @@ async fn reverse_batch(
     audit: Option<(&Value, Uuid)>,
 ) -> Result<RevOutcome, BatchError> {
     let (specs, res) = (rc.specs, rc.res);
+    let target = res.one_target()?;
     let ctx = Ctx {
         specs,
         unkeyed: rc.unkeyed,
         nodes: rc.nodes,
         source: rc.source,
-        target: res.target,
+        target,
         lock_timeout: rc.lock_timeout,
         sample: 0,
     };
@@ -2802,7 +2803,7 @@ async fn reverse_batch(
             AND m.o = $3",
     )
     .bind(Value::Array(payload))
-    .bind(res.target)
+    .bind(target)
     .bind(rc.source)
     .execute(&mut *conn)
     .await
@@ -2964,10 +2965,8 @@ async fn reverse_batch(
         &counter_delta(&counters_before, &counters_after),
         &expect_counts,
     ));
-    let claims_before: BTreeMap<Uuid, Tenancy> = claim_ids
-        .iter()
-        .map(|c| (*c, tenancy(res.target)))
-        .collect();
+    let claims_before: BTreeMap<Uuid, Tenancy> =
+        claim_ids.iter().map(|c| (*c, tenancy(target))).collect();
     let claims_after: BTreeMap<Uuid, Tenancy> = after
         .iter()
         .map(|c| {
@@ -3060,7 +3059,7 @@ pub async fn reverse_manifest(
         "operator_person": operator,
         "operator": operator_details(conn).await?,
         "source_group_id": source,
-        "target_group_id": res.target,
+        "target_group_id": res.one_target()?,
         "manifest_path": path.display().to_string(),
         "manifest_sha256": sha256_file(path)?,
         "manifest_header_sha256": sha256_hex(serde_json::to_string(&m.header)?.as_bytes()),
@@ -3073,7 +3072,7 @@ pub async fn reverse_manifest(
         out,
         "REGROUP-MANIFEST\t{}\tsource_group={source}\ttarget_group={}\tclaims={}\tmoved={}\trows={}",
         path.display(),
-        res.target,
+        res.one_target()?,
         res.claims.len(),
         res.claim_posts.len(),
         res.rows.len()

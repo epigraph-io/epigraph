@@ -34,6 +34,12 @@
 //!   lineages that are already group-private to another group, private (see
 //!   [`reown_workflows`]). `reown-reverse` reverses its manifest exactly, or
 //!   refuses it whole when the plan changed or grew since.
+//! * `reown-seed claims` / `reown-seed workflows` — re-home what migration
+//!   074's seed arm stamped onto the memberless seed group before 216: every
+//!   seed-owned claim (and the rows that follow it) to its AUTHOR's own
+//!   personal group, and every lineage with a seed-owned generation to a group
+//!   the operator names, visibility kept, reporting what stays (see
+//!   [`reown_seed`]). `reown-reverse` reverses either manifest exactly.
 //!
 //! And the operator-binding commands (migration 122; see [`bind`]):
 //!
@@ -138,6 +144,16 @@
 //!   audit row, in one transaction. Access tokens already minted stay valid
 //!   until they expire (at most 1 h), which each run prints.
 //!
+//! And the write-scope re-provision (migration 362, backlog c841b15f; see
+//! [`write_scopes`]):
+//!
+//! * `reprovision-write-scopes --reason TEXT [--apply --confirm-count N
+//!   --manifest-out F]` — add `edges:write` and `evidence:write` to every
+//!   ACTIVE client holding `claims:write` (both scope arrays) and to each of
+//!   its live `claims:write` refresh tokens, one
+//!   `oauth.write_scopes_reprovisioned` audit row per client;
+//!   `--reverse --manifest F` restores the exact prior arrays.
+//!
 //! And role-attached agents (migration 264; see [`role_restore`]):
 //!
 //! * `restore-role-successor --role R --root <agent> --successor <agent>` —
@@ -216,6 +232,7 @@ pub mod privatization;
 pub mod regroup;
 pub mod reown;
 pub mod reown_linked;
+pub mod reown_seed;
 pub mod reown_workflows;
 pub mod restrict;
 pub mod retire_link;
@@ -226,6 +243,7 @@ pub mod system_agent;
 pub mod tables;
 pub mod team_group;
 pub mod workflow_submitter;
+pub mod write_scopes;
 
 use anyhow::{anyhow, bail, Context};
 use sqlx::PgConnection;
