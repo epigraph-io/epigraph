@@ -25,7 +25,10 @@
 //!
 //! `m(~{0}) = 0.6, m(Θ) = 0.4` on `{0, 1}`. Only Θ is positive, so Pl({0}) and
 //! Pl({1}) are both 0.4, Bel({1}) is 0, and `BetP` sums to 0.4, not 1: the 0.6
-//! on `~{0}` lowers neither plausibility and raises neither belief.
+//! on `~{0}` counts toward neither hypothesis. `~{0}` does not contradict
+//! {1}, yet Pl({1}) is 0.4, not the 1.0 "mass not contradicting {1}" would
+//! give. The closed-world reading ([`plausibility_classical`], which reads
+//! `~{0}` as {1}) gives Bel({1}) = 0.6 and Pl({1}) = 1.0 instead.
 //!
 //! ```
 //! use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +50,10 @@
 //! let betp = measures::pignistic_probability(&m, 0) + measures::pignistic_probability(&m, 1);
 //! assert!((betp - 0.4).abs() < 1e-12);
 //! assert!((m.open_world_fraction() - 0.6).abs() < 1e-12);
+//!
+//! // The closed-world reading moves the 0.6 onto {1}.
+//! assert!((measures::belief_classical(&m, &h1) - 0.6).abs() < 1e-12);
+//! assert!((measures::plausibility_classical(&m, &h1) - 1.0).abs() < 1e-12);
 //! ```
 
 use crate::mass::{FocalElement, MassFunction};
