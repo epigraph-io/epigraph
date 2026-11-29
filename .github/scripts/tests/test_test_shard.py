@@ -846,16 +846,25 @@ class Workflow(unittest.TestCase):
             if advisory:
                 self.assertNotIn(name, gate_needs, name)
 
+    def deny_workflow(self):
+        import yaml
+
+        with open(os.path.join(os.path.dirname(WORKFLOW), "deny.yml")) as fh:
+            return yaml.safe_load(fh)
+
     def test_cargo_deny_is_an_advisory_licence_duplicate_and_source_check(self):
         # Ruling on backlog 4ea6edba: cargo-deny is added as ADVISORY; cargo
         # audit stays the advisory check (so cargo-deny does not run its
         # `advisories` check, which would be a second copy of that signal).
         import re
 
-        deny = self.jobs["deny"]
+        wf = self.deny_workflow()
+        [deny] = wf["jobs"].values()
         self.assertIs(deny["continue-on-error"], True)
-        self.assertNotIn("deny", self.jobs["test"]["needs"])
+        # The staging selector reads a check as advisory by its name.
+        self.assertIn("(advisory)", deny["name"])
         self.assertIsInstance(deny.get("timeout-minutes"), int)
+        self.assertEqual(wf["permissions"], {"contents": "read"})
         runs = [s.get("run", "") for s in deny["steps"]]
         install = [r for r in runs if "cargo install cargo-deny" in r]
         self.assertEqual(len(install), 1, runs)
@@ -867,6 +876,30 @@ class Workflow(unittest.TestCase):
         checks = set(check.split("check", 1)[1].split())
         self.assertEqual(checks, {"licenses", "bans", "sources"}, check)
         self.assertIn("--locked", check)
+
+    def test_cargo_deny_runs_on_every_change_to_what_it_checks(self):
+        # Path-filtered like msrv.yml: a pull request or a push to main that
+        # changes a manifest, the lockfile or the policy must start it, and
+        # both events must watch the same paths.
+        wf = self.deny_workflow()
+        on = wf.get("on", wf.get(True))  # PyYAML reads a bare `on` key as True
+        self.assertEqual(on["push"]["branches"], ["main"])
+        paths = set(on["pull_request"]["paths"])
+        self.assertEqual(set(on["push"]["paths"]), paths)
+        self.assertLessEqual({"Cargo.lock", "**/Cargo.toml", "deny.toml", ".github/workflows/deny.yml"}, paths)
+        # Off on the burndown's light heads unless labelled, as msrv.yml is.
+        [deny] = wf["jobs"].values()
+        self.assertIn("!startsWith(github.head_ref, 'fix/triage-')", deny["if"])
+        self.assertIn("'ci:full'", deny["if"])
+
+    def test_ci_yml_does_not_run_cargo_deny(self):
+        # cargo-deny lives in deny.yml, not here: the local CI runner reads
+        # ci.yml step by step and stops (exit 4) on any step it has not
+        # classified, so a cargo-deny job in this file would stop the local
+        # and staging gates on every tree that carries it.
+        for name, job in self.jobs.items():
+            for step in job.get("steps", []):
+                self.assertNotRegex(step.get("run", ""), r"\bcargo[ -]deny\b", name)
 
     def test_deny_toml_states_the_licence_and_duplicate_policy(self):
         import tomllib

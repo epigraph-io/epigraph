@@ -1,6 +1,6 @@
 # cargo-deny policy for the workspace (backlog 4ea6edba).
 #
-# Checked by the advisory `deny` job in .github/workflows/ci.yml, which runs
+# Checked by the advisory `deny` job in .github/workflows/deny.yml, which runs
 #   cargo deny --locked check licenses bans sources
 # with the cargo-deny version pinned there. Run the same command locally to
 # see what the job sees.
