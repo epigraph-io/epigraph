@@ -5587,11 +5587,14 @@ the commit that closes it. No block is open.
   and counts those edges itself (without it the trigger's writes break the tool's
   compare-and-swap and census on every narrowing batch). The privatization batch needs none: its
   own re-meet runs after and finds the same answer. The trigger is in the `%_inherit_tenancy`
-  family, so the enabled checks cover it. No shared body is re-stated, no table,
+  family, so the enabled checks cover it, and `AppState::assert_tenancy_triggers_armed` requires
+  it once its function exists (`TENANCY_TRIGGERS_368`). No shared body is re-stated, no table,
   policy or row. Pinned by `epigraph-db/tests/workflow_retenant_edges.rs` (as the application role:
   a move A to B hides the edges from A's member and shows them to B's; a narrowing hides them from
   a stranger and an unstamped session; a declared edge goes to its declaration intersected with
-  the meet; a widening leaves them; the opt-out, exact value only; the undo), the trigger counts in `tenancy_triggers.rs` and `locked_decisions.rs` (22 to 23) and
+  the meet; a widening leaves them; the opt-out, exact value only; the undo),
+  `epigraph-api/tests/tenancy_trigger_boot_refusal.rs` (dropped and disabled refused, undone
+  boots), the trigger counts in `tenancy_triggers.rs` and `locked_decisions.rs` (22 to 23) and
   `epigraph-cli/tests/operator_reown_workflows.rs` (unchanged; it fails without the opt-out).
   Undo: `docs/runbooks/368-undo.sql` (drops the trigger and the function; re-met edges stay
   re-met). **Deploy order:** the operator binary with this change before or with the migration

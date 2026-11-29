@@ -1311,6 +1311,22 @@ const MIGRATION_240_MARKERS: &[&str] = &[
     "epigraph_claim_behavioral_executions_follow",
 ];
 
+/// The tenancy trigger **migration 368** (backlog 67befd57) adds, as
+/// `(relation, trigger)`: the re-meet of a `workflows` row's own edges when
+/// the row changes its pair. A dropped one is the silent case: a plan moved
+/// to another group, or narrowed from public, keeps edges that name it
+/// readable to its old readers, and nothing errors.
+///
+/// Required **only when [`MIGRATION_368_MARKERS`] exists**, for the reasons
+/// [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_368: &[(&str, &str)] = &[("workflows", "workflows_edges_inherit_tenancy")];
+
+/// The marker that migration 368 has run: its trigger's function. Its
+/// documented undo (`docs/runbooks/368-undo.sql`) drops it with the trigger.
+#[cfg(feature = "db")]
+const MIGRATION_368_MARKERS: &[&str] = &["epigraph_workflow_edges_follow"];
+
 impl AppState {
     /// Create new application state with the given configuration (no database)
     #[cfg(not(feature = "db"))]
@@ -2180,6 +2196,8 @@ impl AppState {
     ///   * [`TENANCY_TRIGGERS_240`] is required only once any of
     ///     [`MIGRATION_240_MARKERS`] — 240's stamp and follow functions — is
     ///     present.
+    ///   * [`TENANCY_TRIGGERS_368`] is required only once
+    ///     [`MIGRATION_368_MARKERS`] — 368's edge re-meet function — is present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2229,6 +2247,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_074.iter())
                 .chain(TENANCY_TRIGGERS_210.iter())
                 .chain(TENANCY_TRIGGERS_240.iter())
+                .chain(TENANCY_TRIGGERS_368.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
         )
@@ -2243,7 +2262,7 @@ impl AppState {
         // can never fire. `pg_proc`, not `_sqlx_migrations`: the catalog is what
         // the trigger actually lives in, and a hand-edited migrations table
         // would otherwise decide a safety check.
-        // One read for every marker-gated tier (210's and 240's), so the boot
+        // One read for every marker-gated tier (210's, 240's and 368's), so the boot
         // check keeps a single catalog probe.
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.proname::text FROM pg_proc p \
@@ -2255,6 +2274,7 @@ impl AppState {
                 .iter()
                 .copied()
                 .chain(MIGRATION_240_MARKERS.iter().copied())
+                .chain(MIGRATION_368_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         )
@@ -2266,6 +2286,9 @@ impl AppState {
         let migration_240_applied = markers
             .iter()
             .any(|m| MIGRATION_240_MARKERS.contains(&m.as_str()));
+        let migration_368_applied = markers
+            .iter()
+            .any(|m| MIGRATION_368_MARKERS.contains(&m.as_str()));
 
         // 074 ran iff `claims_block_widening` is installed. It is created in
         // section 4, ahead of section 5's `DROP DEFAULT`, so this marker cannot
@@ -2281,6 +2304,9 @@ impl AppState {
         }
         if migration_240_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_240);
+        }
+        if migration_368_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_368);
         }
 
         let mut missing: Vec<String> = Vec::new();
