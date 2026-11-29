@@ -121,6 +121,14 @@ pub const AK03: &str = "AK03";
 /// routes answer it as the not-found every other miss gets.
 pub const PROMPT_HISTORY_REFUSED: &str = "AID06";
 
+/// `DCR01: ` (migration 374, raised as `42501`): a `decomposes_to` edge would
+/// attach above a claim that is the ROOT of its tree (no in-force
+/// `decomposes_to` in-edge from a current claim the session can see), and the
+/// session does not write that claim's group. Answered for every caller as
+/// an authority refusal (`From<sqlx::Error>`; HTTP 403), with the database's
+/// words (the ids are in DETAIL).
+pub const DECOMPOSES_TO_ROOT_ATTACH_REFUSED: &str = "DCR01";
+
 /// How a refusal carries its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
@@ -292,6 +300,10 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the registry knows every code a caller answers (the ratchet ties the
     // two: tests/refusal_code_matches_ratchet.rs).
     in_42501("CX03", Answer::Route),
+    // Migration 374: a decomposes_to edge onto another group's root claim.
+    // Converted for every caller by `From<sqlx::Error>` (the one code of
+    // this table it answers by name), since any edge writer reaches it.
+    prefix(DECOMPOSES_TO_ROOT_ATTACH_REFUSED, AUTHORITY),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and

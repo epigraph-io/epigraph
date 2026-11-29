@@ -5567,6 +5567,29 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **374**: `edges_decomposes_to_root_attach_guard` (backlog bf139ec8). One SECURITY INVOKER
+  `BEFORE INSERT` row trigger on `edges` (`epigraph_edges_decomposes_to_root_attach_guard()`,
+  `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC). It refuses `DCR01` (42501) a
+  `decomposes_to` edge (any spelling) from a claim to a claim, written by a session that is not
+  privileged (`epigraph_bypass()`), when the target is the ROOT of its tree (no in-force canonical
+  `decomposes_to` in-edge from a current claim, read under the caller's row security: the role
+  rule's root test) and the session does not write the target's group (115's
+  `epigraph_session_writes_node`). It closes the residual `claim_role.rs`'s `is_procedural!`
+  documented: a stamped workflow root attached above another group's ordinary root made that whole
+  tree procedural for every reader. Decomposing your own claim into atoms you wrote, attaching
+  under a node that has a parent, and attaching above a root of a group you write stay open.
+  Not guarded: an UPDATE that re-points an existing edge onto a root (117's owner re-point; the
+  supersede and dedup in-edge migrations use it), an un-retract, existing rows. `DCR01` is
+  registered in `epigraph_db::refusal_codes` (`DECOMPOSES_TO_ROOT_ATTACH_REFUSED`) and answered by
+  `From<sqlx::Error>` for every caller as the authority refusal (HTTP 403); `decompose_claims`
+  skips and reports the refused atom (`REFUSED-ATTACH`) and wires the rest. Pinned by
+  `epigraph-db/tests/claim_role.rs` (the five `decomposes_to` attach cases on the app role) and
+  `epigraph-cli/tests/decompose_claims_as_agent.rs` (the per-atom report). Undo:
+  `docs/runbooks/374-undo.sql`. **Deploy: HOLD** until the pre-deploy breakdown and the expected
+  refusal rate of backlog bf139ec8 are recorded (non-privileged `decomposes_to` INSERTs onto a root
+  of a group the writer does not write: the decompose runner's `if_not_exists` dedup onto an
+  existing standalone claim, a document or workflow ingest reusing an existing root claim).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

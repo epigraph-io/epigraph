@@ -184,8 +184,15 @@ macro_rules! procedural_root_stamp {
 /// DAG and the stamp is a caller-set property: were one stamped root enough,
 /// a single edge from a stamped claim onto a node of an ordinary tree would
 /// make that node and its subtree procedural for every reader. What this
-/// cannot tell apart is a stamped claim attached above an ordinary ROOT: that
-/// root then has an in-edge, and the stamped claim is the only root left.
+/// cannot tell apart by itself is a stamped claim attached above an ordinary
+/// ROOT: that root then has an in-edge, and the stamped claim is the only
+/// root left. The database closes that write (migration 374,
+/// `edges_decomposes_to_root_attach_guard`): a `decomposes_to` INSERT onto a
+/// claim that is a root by this same test is refused `DCR01` unless the
+/// session writes the root's group or is privileged, so only a writer of a
+/// tree's own group can put a claim above its root. Still open: an UPDATE
+/// that re-points an existing edge onto a root (the edge owner's re-point,
+/// migration 117), and edges written before 374.
 macro_rules! is_procedural {
     () => {
         concat!(

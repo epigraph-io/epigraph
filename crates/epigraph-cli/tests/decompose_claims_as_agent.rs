@@ -197,6 +197,24 @@ async fn seed_decomposes_to(pool: &PgPool, parent: Uuid, atom: Uuid) {
     .expect("seed decomposes_to edge");
 }
 
+/// A PUBLIC claim authored by `author` and owned by `group`: what the claim
+/// create gives a fresh public claim (owned by the AUTHENTICATED principal's
+/// group, whatever the body's `agent_id`), and what an existing claim the
+/// atom POST's `if_not_exists` dedups onto can be.
+async fn seed_public_claim_owned(pool: &PgPool, author: Uuid, group: Uuid, content: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, sha256($1::bytea), 0.5, $2, true, 'public', $3) RETURNING id",
+    )
+    .bind(content)
+    .bind(author)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("seed a group-owned public claim")
+}
+
 /// The selection a fleet login makes is NOT refused, reads what RLS shows it,
 /// and the coverage difference against the maintenance view is exactly the
 /// two classes the design names:
@@ -708,6 +726,9 @@ async fn a_write_run_refuses_an_agent_whose_edges_would_have_no_writer_group(poo
 ///
 /// Atoms go through the API, which is mocked here: it answers each atom POST
 /// with the id of a pre-seeded public atom and requires the bearer token.
+/// The atoms are owned by the acting agent's group, as the API owns a fresh
+/// atom it creates for that token (an edge onto a root claim in a group the
+/// agent does not write is refused, migration 374).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_fleet_run_writes_decomposes_to_edges_as_the_acting_agent(pool: PgPool) {
     let (app_role, app_url) = create_login(&pool, "epigraph_app").await;
@@ -720,8 +741,10 @@ async fn a_fleet_run_writes_decomposes_to_edges_as_the_acting_agent(pool: PgPool
     let atom1_text = "Writer parent W turns freely.";
     let atom2_text = "Writer parent W has a friction coefficient of 4e-22.";
     let w = viewer_fixture::seed_public_claim(&pool, author, parent_text).await;
-    let a1 = viewer_fixture::seed_public_claim(&pool, author, atom1_text).await;
-    let a2 = viewer_fixture::seed_public_claim(&pool, author, atom2_text).await;
+    // Owned by the acting agent's group, as the API owns the fresh atoms it
+    // creates for the acting agent's token.
+    let a1 = seed_public_claim_owned(&pool, author, acting_group, atom1_text).await;
+    let a2 = seed_public_claim_owned(&pool, author, acting_group, atom2_text).await;
 
     let api = MockServer::start().await;
     mount_whoami(&api, acting).await;
@@ -943,8 +966,10 @@ async fn the_scheduled_command_runs_on_the_fleet_login(pool: PgPool) {
     let atom2_text = "Scheduled parent W has a friction coefficient of 4e-22.";
     let j = viewer_fixture::seed_public_claim(&pool, author, j_text).await;
     let w = viewer_fixture::seed_public_claim(&pool, author, parent_text).await;
-    let a1 = viewer_fixture::seed_public_claim(&pool, author, atom1_text).await;
-    let a2 = viewer_fixture::seed_public_claim(&pool, author, atom2_text).await;
+    // Owned by the acting agent's group, as the API owns the fresh atoms it
+    // creates for the acting agent's token.
+    let a1 = seed_public_claim_owned(&pool, author, acting_group, atom1_text).await;
+    let a2 = seed_public_claim_owned(&pool, author, acting_group, atom2_text).await;
 
     let ledger = temp_path("ledger", "jsonl");
     let j_line = serde_json::json!({
