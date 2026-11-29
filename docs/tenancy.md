@@ -1100,12 +1100,18 @@ whoever holds that secret (a leaked host file, say) can mint a run token for
 ANY identity that is live-linked to the delegator's operator `P`, whose
 delegation is live, and whose attested model `EPIGRAPH_RUN_TOKEN_MODELS`
 lists. The models list narrows which identities qualify; it is not
-authority. Through such a token the holder reaches what ruling R-183 gives
-an agent acting for `P`:
+authority. Through such a token the holder reads what the identity reads and
+reaches what ruling R-183 gives an agent acting for `P`:
 
+* **it can read** every claim, edge and agent row the operated agent's own
+  viewer sees (`claims:read edges:read agents:read` lie inside the ceiling).
+  Linking gives that agent a writer row in `P`'s personal group, so this is
+  every private claim and edge in `P`'s personal group, and in every team
+  group the identity belongs to;
 * **it can** edit, as the submitter, every workflow that `P` submitted or
   that an agent operated by `P` submitted (the delegate arm of the workflow
-  authority check);
+  authority check), and every workflow owned by a group the operated agent
+  writes, `P`'s personal group included (the owner-group writer arm);
 * **it can** retire, supersede or relabel a claim authored by `P` or by any
   agent linked to `P` (the actor arm above), and write new claims, but only
   in groups `P` writes (`OPL02`);

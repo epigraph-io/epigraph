@@ -89,6 +89,8 @@ fn the_delegator_credential_reach_is_recorded_beside_the_run_token_grant() {
         "docs/tenancy.md, \"Delegated run tokens\"",
         &[
             "**Delegator credential reach (accepted, R-183; backlog 1dcb2b7d).**",
+            "**it can read**",
+            "(the owner-group writer arm)",
             "backlog f8cde19f",
             "backlog 9cd4592b",
             "`EPIGRAPH_RUN_TOKENS` is armed for any other human",

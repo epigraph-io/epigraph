@@ -27,7 +27,8 @@
 //!
 //! The delegator's secret is the grant's only credential, so a leaked one
 //! reaches, through a run token for any identity live-linked to the
-//! operator, that operator's delegate authority under ruling R-183 (never
+//! operator, everything that identity reads (the operator's personal group
+//! included) and that operator's delegate authority under ruling R-183 (never
 //! webhooks or group membership). That is accepted while run tokens are armed
 //! for the operator alone (backlog 1dcb2b7d); arming them for another human
 //! first needs the per-agent scope model of backlog f8cde19f.
