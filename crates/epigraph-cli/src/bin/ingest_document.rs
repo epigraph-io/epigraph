@@ -89,8 +89,11 @@ async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "epigraph_cli=info,epigraph_mcp=info".parse().unwrap()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "epigraph_cli=info,epigraph_mcp=info,epigraph_service=info"
+                    .parse()
+                    .unwrap()
+            }),
         )
         .with_writer(std::io::stderr)
         .init();
