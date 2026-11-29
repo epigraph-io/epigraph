@@ -422,7 +422,7 @@ impl WorkflowRepository {
     /// `workflows` row behind when the claim walk rolls back.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the database query fails for reasons other
+    /// Returns `DbError` if the database query fails for reasons other
     /// than a duplicate-key conflict on the UNIQUE constraint.
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_root<'e, E: sqlx::PgExecutor<'e>>(
@@ -434,7 +434,7 @@ impl WorkflowRepository {
         parent_id: Option<Uuid>,
         metadata: serde_json::Value,
         decl: epigraph_core::TenancyDecl,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let inserted: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO workflows \
                     (id, canonical_name, generation, goal, parent_id, metadata, \
@@ -473,11 +473,11 @@ impl WorkflowRepository {
     /// transaction its authority check is made on.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn submitter_of<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<Option<Uuid>, sqlx::Error> {
+    ) -> Result<Option<Uuid>, DbError> {
         let row: Option<(Option<String>,)> = sqlx::query_as(
             "SELECT CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata->>$2 END \
                    FROM workflows WHERE id = $1",
@@ -496,12 +496,12 @@ impl WorkflowRepository {
     /// take a workflow over). Returns whether it wrote.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the statement fails.
+    /// Returns `DbError` if the statement fails.
     pub async fn record_submitter<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
         agent: Uuid,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let done = sqlx::query(
             // `metadata` may hold a JSON `null` (an extraction with no
             // metadata serializes that way), which `jsonb_set` refuses as a
@@ -525,11 +525,11 @@ impl WorkflowRepository {
     /// The latest-generation workflow row for `canonical_name`.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn head_by_canonical<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         canonical_name: &str,
-    ) -> Result<Option<Uuid>, sqlx::Error> {
+    ) -> Result<Option<Uuid>, DbError> {
         let row: Option<(Uuid,)> = sqlx::query_as(
             "SELECT id FROM workflows WHERE canonical_name = $1 ORDER BY generation DESC LIMIT 1",
         )
@@ -555,15 +555,16 @@ impl WorkflowRepository {
     /// would take nothing and two such appends could take the same index.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn lock_for_plan_edit<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         workflow_id: Uuid,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         sqlx::query_scalar("SELECT public.epigraph_workflow_lock_readable($1)")
             .bind(workflow_id)
             .fetch_one(executor)
             .await
+            .map_err(DbError::from)
     }
 
     /// Every LIVE (`valid_to IS NULL`) `executes` edge of `workflow_id` this
@@ -575,11 +576,11 @@ impl WorkflowRepository {
     /// takes no part in where a new item goes.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn executes_plan_indices<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         workflow_id: Uuid,
-    ) -> Result<Vec<(Uuid, Option<i64>, bool)>, sqlx::Error> {
+    ) -> Result<Vec<(Uuid, Option<i64>, bool)>, DbError> {
         let sql = format!(
             "SELECT target_id, {PLAN_INDEX_INT}, COALESCE(visibility::text = 'public', false) FROM edges \
               WHERE source_id = $1 AND source_type = 'workflow' \
@@ -589,6 +590,7 @@ impl WorkflowRepository {
             .bind(workflow_id)
             .fetch_all(executor)
             .await
+            .map_err(DbError::from)
     }
 
     /// The existing rows an ingest of `(canonical_name, generation)` with
@@ -610,13 +612,13 @@ impl WorkflowRepository {
     ///   different generation of the parent's name.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if a query fails.
+    /// Returns `DbError` if a query fails.
     pub async fn ingest_anchors(
         conn: &mut sqlx::PgConnection,
         canonical_name: &str,
         generation: i32,
         parent_canonical_name: Option<&str>,
-    ) -> Result<IngestAnchors, sqlx::Error> {
+    ) -> Result<IngestAnchors, DbError> {
         let existing = Self::find_root_by_canonical(&mut *conn, canonical_name, generation).await?;
         let lineage_head = Self::head_by_canonical(&mut *conn, canonical_name).await?;
         let linked_parent = Self::resolve_ingest_parent(
@@ -665,13 +667,13 @@ impl WorkflowRepository {
     /// transaction, so it reads what that stamp reads.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if a query fails.
+    /// Returns `DbError` if a query fails.
     pub async fn resolve_ingest_parent(
         conn: &mut sqlx::PgConnection,
         canonical_name: &str,
         generation: i32,
         parent_canonical_name: Option<&str>,
-    ) -> Result<Option<Uuid>, sqlx::Error> {
+    ) -> Result<Option<Uuid>, DbError> {
         if let Some(pcn) = parent_canonical_name {
             let named =
                 Self::find_root_by_canonical(&mut *conn, pcn, generation.saturating_sub(1)).await?;
@@ -777,11 +779,11 @@ impl WorkflowRepository {
     /// check every workflow in it that this read did not return.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn workflows_executing_step_lineage(
         conn: &mut sqlx::PgConnection,
         claim_id: Uuid,
-    ) -> Result<Vec<Uuid>, sqlx::Error> {
+    ) -> Result<Vec<Uuid>, DbError> {
         // The workflow ids come from the edges alone, not from a join to
         // `workflows`: since migration 183 that table has row security keyed
         // on each plan's tenancy, and a join would drop a workflow whose row
@@ -803,6 +805,7 @@ impl WorkflowRepository {
         .bind(claim_id)
         .fetch_all(&mut *conn)
         .await
+        .map_err(DbError::from)
     }
 
     /// Whether `claim_id` is shaped as a workflow STEP, as `viewer` reads it:
@@ -867,15 +870,16 @@ impl WorkflowRepository {
     /// to the caller.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn step_lineage_executors(
         conn: &mut sqlx::PgConnection,
         claim_id: Uuid,
-    ) -> Result<Vec<Uuid>, sqlx::Error> {
+    ) -> Result<Vec<Uuid>, DbError> {
         sqlx::query_scalar("SELECT w FROM public.epigraph_step_lineage_executors($1) AS w")
             .bind(claim_id)
             .fetch_all(&mut *conn)
             .await
+            .map_err(DbError::from)
     }
 
     /// Serialize an `evolve_step` against every concurrent `executes` edge
@@ -915,11 +919,11 @@ impl WorkflowRepository {
     /// inserts.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if a query fails.
+    /// Returns `DbError` if a query fails.
     pub async fn lock_step_lineage_for_evolve(
         conn: &mut sqlx::PgConnection,
         parent: Uuid,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let key: Option<Uuid> = sqlx::query_scalar(
             "-- VISIBILITY-EXEMPT: WRITE path. The evolve's own lock of the parent it is about to \
              evolve, on the caller-stamped write transaction; returns the lineage key only.\n\
@@ -1023,7 +1027,7 @@ impl WorkflowRepository {
         executor: E,
         canonical_name: &str,
         generation: i32,
-    ) -> Result<Option<Uuid>, sqlx::Error> {
+    ) -> Result<Option<Uuid>, DbError> {
         let row: Option<(Uuid,)> = sqlx::query_as(
             "SELECT id FROM workflows WHERE canonical_name = $1 AND generation = $2",
         )
@@ -1039,11 +1043,11 @@ impl WorkflowRepository {
     /// pick the next generation for a variant.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the underlying query fails.
+    /// Returns `DbError` if the underlying query fails.
     pub async fn max_generation_by_canonical<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         canonical_name: &str,
-    ) -> Result<Option<i32>, sqlx::Error> {
+    ) -> Result<Option<i32>, DbError> {
         // `SELECT MAX(...)` always returns exactly one row in PostgreSQL —
         // `NULL` when no source rows match. `fetch_one` matches that contract;
         // the inner `Option<i32>` carries the "no matching rows" signal.
@@ -1062,7 +1066,7 @@ impl WorkflowRepository {
         query_embedding: &[f32],
         min_truth: f64,
         limit: i64,
-    ) -> Result<Vec<WorkflowRecallResult>, sqlx::Error> {
+    ) -> Result<Vec<WorkflowRecallResult>, DbError> {
         let vec_str = crate::pgvector_literal(query_embedding);
 
         // `find_workflow`'s semantic path lands here. Workflow steps ARE
@@ -1128,7 +1132,7 @@ impl WorkflowRepository {
         query: &str,
         min_truth: f64,
         limit: i64,
-    ) -> Result<Vec<WorkflowRecallResult>, sqlx::Error> {
+    ) -> Result<Vec<WorkflowRecallResult>, DbError> {
         let pattern = format!("%{query}%");
 
         let sql = viewer.splice(
@@ -1196,7 +1200,7 @@ impl WorkflowRepository {
         min_truth: f64,
         category: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<WorkflowListRow>, sqlx::Error> {
+    ) -> Result<Vec<WorkflowListRow>, DbError> {
         if let Some(cat) = category {
             let sql = viewer.splice(
                 "SELECT c.id, c.content, c.truth_value, c.labels, c.properties \
@@ -1217,7 +1221,7 @@ impl WorkflowRepository {
             if let Some(g) = viewer.group_bind() {
                 q = q.bind(g);
             }
-            q.fetch_all(executor).await
+            q.fetch_all(executor).await.map_err(DbError::from)
         } else {
             let sql = viewer.splice(
                 "SELECT c.id, c.content, c.truth_value, c.labels, c.properties \
@@ -1236,7 +1240,7 @@ impl WorkflowRepository {
             if let Some(g) = viewer.group_bind() {
                 q = q.bind(g);
             }
-            q.fetch_all(executor).await
+            q.fetch_all(executor).await.map_err(DbError::from)
         }
     }
 
@@ -1246,7 +1250,7 @@ impl WorkflowRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         workflow_id: Uuid,
-    ) -> Result<Vec<Uuid>, sqlx::Error> {
+    ) -> Result<Vec<Uuid>, DbError> {
         // RECURSIVE: anchor AND recursive term both filtered.
         let sql = viewer.splice(
             "WITH RECURSIVE descendants AS ( \
@@ -1279,7 +1283,7 @@ impl WorkflowRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         workflow_id: Uuid,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, DbError> {
         // Only the RECURSIVE term is marked. The `NOT EXISTS` is an EXCLUSION
         // test: filtering it would let an invisible parent edge stop excluding
         // its child, so a non-root would be reported as the root.
@@ -1327,7 +1331,7 @@ impl WorkflowRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         workflow_id: Uuid,
-    ) -> Result<Option<Uuid>, sqlx::Error> {
+    ) -> Result<Option<Uuid>, DbError> {
         let sql = viewer.splice(
             r#"
             SELECT e.target_id
@@ -2177,7 +2181,7 @@ impl WorkflowRepository {
     /// `find_workflow_hierarchical` tool.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the database query fails.
+    /// Returns `DbError` if the database query fails.
     ///
     /// Generic over the executor so `find_workflow_hierarchical` can run it on
     /// the stamped connection it acquires. It takes NO `&Viewer`; the reason is
@@ -2188,7 +2192,7 @@ impl WorkflowRepository {
         limit: i64,
         min_truth: f64,
         resolve_to_latest: bool,
-    ) -> Result<Vec<HierarchicalWorkflowRow>, sqlx::Error> {
+    ) -> Result<Vec<HierarchicalWorkflowRow>, DbError> {
         // Normalize hyphens to spaces on BOTH sides so `deploy-canary`
         // (slug form) and `deploy canary` (goal-text form) match each
         // other. Without this, callers that send a goal-shaped query
@@ -2243,7 +2247,7 @@ impl WorkflowRepository {
             // $4: only the `resolve_to_latest` statement sorts on deprecation.
             q = q.bind(Self::DEPRECATED_TRUTH_CEILING);
         }
-        q.fetch_all(executor).await
+        q.fetch_all(executor).await.map_err(DbError::from)
     }
 
     /// One page of the hierarchical workflow LINEAGES the connection may read:
@@ -2285,14 +2289,14 @@ impl WorkflowRepository {
     /// read.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the database query fails.
+    /// Returns `DbError` if the database query fails.
     pub async fn list_hierarchical_lineage_heads<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         after: Option<&str>,
         live_min_truth: f64,
         include_without_live: bool,
         limit: i64,
-    ) -> Result<Vec<HierarchicalLineageHeadRow>, sqlx::Error> {
+    ) -> Result<Vec<HierarchicalLineageHeadRow>, DbError> {
         sqlx::query_as::<_, HierarchicalLineageHeadRow>(
             "WITH heads AS ( \
                  SELECT DISTINCT ON (canonical_name) \
@@ -2325,6 +2329,7 @@ impl WorkflowRepository {
         .bind(limit)
         .fetch_all(executor)
         .await
+        .map_err(DbError::from)
     }
 
     /// One page of the FLAT workflow store: `workflow`-labelled claims the
@@ -2337,14 +2342,14 @@ impl WorkflowRepository {
     /// orders by truth and has no cursor, so it cannot enumerate past one page.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the database query fails.
+    /// Returns `DbError` if the database query fails.
     pub async fn list_flat_page<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
         after: Option<Uuid>,
         include_retired: bool,
         limit: i64,
-    ) -> Result<Vec<FlatWorkflowPageRow>, sqlx::Error> {
+    ) -> Result<Vec<FlatWorkflowPageRow>, DbError> {
         let sql = viewer.splice(
             "SELECT c.id, c.content, c.truth_value, c.labels, \
                     COALESCE(c.is_current, true) AS is_current \
@@ -2364,7 +2369,7 @@ impl WorkflowRepository {
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        q.fetch_all(executor).await
+        q.fetch_all(executor).await.map_err(DbError::from)
     }
 
     /// Cosine-similarity search over `workflows.goal_embedding`.
@@ -2405,7 +2410,7 @@ impl WorkflowRepository {
     /// rare-scope member's full page.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the database query fails.
+    /// Returns `DbError` if the database query fails.
     ///
     /// Generic over the executor for the same reason as
     /// [`Self::search_hierarchical_by_text`], and viewer-less for the same
@@ -2417,7 +2422,7 @@ impl WorkflowRepository {
         min_truth: f64,
         limit: i64,
         resolve_to_latest: bool,
-    ) -> Result<Vec<HierarchicalWorkflowRow>, sqlx::Error> {
+    ) -> Result<Vec<HierarchicalWorkflowRow>, DbError> {
         let vec_str = crate::pgvector_literal(query_embedding);
         // For embedding-based search, semantic distance is the primary signal —
         // sorting by canonical_name first (as the ILIKE path does for heads-walk
@@ -2476,7 +2481,8 @@ impl WorkflowRepository {
                 .bind(limit)
                 .bind(Self::DEPRECATED_TRUTH_CEILING)
                 .fetch_all(executor)
-                .await;
+                .await
+                .map_err(DbError::from);
         }
         let order_clause = "ORDER BY distance ASC, created_at DESC, id ASC";
         let sql = format!(
@@ -2503,6 +2509,7 @@ impl WorkflowRepository {
             .bind(limit)
             .fetch_all(executor)
             .await
+            .map_err(DbError::from)
     }
 
     /// ANN search over `workflows.goal_embedding` shaped for `recall()`'s
@@ -2740,12 +2747,12 @@ impl WorkflowRepository {
     /// group plan's own steps would be missing for the group's members.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the database query fails.
+    /// Returns `DbError` if the database query fails.
     pub async fn step_texts_for_hierarchical(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         workflow_ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, Vec<String>>, sqlx::Error> {
+    ) -> Result<HashMap<Uuid, Vec<String>>, DbError> {
         if workflow_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -2825,12 +2832,12 @@ impl WorkflowRepository {
     /// `invokes` into a public workflow is invisible to a non-member.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn references_of_conn(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         workflow_ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, Vec<WorkflowReferenceRow>>, sqlx::Error> {
+    ) -> Result<HashMap<Uuid, Vec<WorkflowReferenceRow>>, DbError> {
         if workflow_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -2919,12 +2926,12 @@ impl WorkflowRepository {
     /// is already set unless explicitly re-embedding.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the database query fails.
+    /// Returns `DbError` if the database query fails.
     pub async fn set_goal_embedding<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         workflow_id: Uuid,
         embedding: &[f32],
-    ) -> Result<u64, sqlx::Error> {
+    ) -> Result<u64, DbError> {
         let vec_str = crate::pgvector_literal(embedding);
         let r = sqlx::query("UPDATE workflows SET goal_embedding = $1::vector WHERE id = $2")
             .bind(&vec_str)
@@ -2953,11 +2960,11 @@ impl WorkflowRepository {
     /// application-role session would list public rows only.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the database query fails.
+    /// Returns `DbError` if the database query fails.
     pub async fn find_needing_goal_embedding(
         pool: &PgPool,
         limit: i64,
-    ) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    ) -> Result<Vec<(Uuid, String)>, DbError> {
         sqlx::query_as::<_, (Uuid, String)>(
             "SELECT id, goal FROM workflows \
              WHERE goal_embedding IS NULL AND btrim(goal) <> '' \
@@ -2967,6 +2974,7 @@ impl WorkflowRepository {
         .bind(limit)
         .fetch_all(pool)
         .await
+        .map_err(DbError::from)
     }
 
     /// Set `workflows.truth_value` for the given workflow id. Used by
@@ -2978,7 +2986,7 @@ impl WorkflowRepository {
     /// flat-only workflow with no `workflows` row).
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the database query fails.
+    /// Returns `DbError` if the database query fails.
     /// # The executor is generic for COHESION, not because `workflows` is protected
     ///
     /// Since migration 183 `workflows` has row security keyed on the plan's
@@ -2994,7 +3002,7 @@ impl WorkflowRepository {
         executor: E,
         workflow_id: Uuid,
         truth_value: f64,
-    ) -> Result<u64, sqlx::Error> {
+    ) -> Result<u64, DbError> {
         let result = sqlx::query("UPDATE workflows SET truth_value = $1 WHERE id = $2")
             .bind(truth_value)
             .bind(workflow_id)
@@ -3010,12 +3018,12 @@ impl WorkflowRepository {
     /// exactly, so `IS DISTINCT FROM` compares the same value it wrote.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the statement fails.
+    /// Returns `DbError` if the statement fails.
     pub async fn set_truth_value_if_changed<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         workflow_id: Uuid,
         truth_value: f64,
-    ) -> Result<u64, sqlx::Error> {
+    ) -> Result<u64, DbError> {
         let result = sqlx::query(
             "UPDATE workflows SET truth_value = $1 \
               WHERE id = $2 AND truth_value IS DISTINCT FROM $1",
@@ -3037,15 +3045,16 @@ impl WorkflowRepository {
     /// by another arm can match no row without any error.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn truth_value_of<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<Option<f64>, sqlx::Error> {
+    ) -> Result<Option<f64>, DbError> {
         sqlx::query_scalar("SELECT truth_value FROM workflows WHERE id = $1")
             .bind(id)
             .fetch_optional(executor)
             .await
+            .map_err(DbError::from)
     }
 
     /// The truth value a deprecation leaves on a `workflows` row.
@@ -3087,7 +3096,8 @@ impl WorkflowRepository {
     /// transaction. It writes `truth_value` only, and only that one value.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` carrying the definer's refusal: `42501` (`ADM01`
+    /// Returns `DbError::QueryFailed` carrying the definer's refusal as its
+    /// `sqlx::Error::Database` source: `42501` (`ADM01`
     /// no principal, `ADM02` no live grant, `WFO01` an elevated session) or
     /// `P0002` (`ADM04`, no such row); nothing is written then.
     pub async fn admin_deprecate_row(
@@ -3096,7 +3106,7 @@ impl WorkflowRepository {
         token_jti: Uuid,
         id: Uuid,
         details: &serde_json::Value,
-    ) -> Result<u64, sqlx::Error> {
+    ) -> Result<u64, DbError> {
         let changed: i64 = sqlx::query_scalar(
             "SELECT public.epigraph_admin_deprecate_workflow_row($1, $2, $3, $4)",
         )
@@ -3116,15 +3126,16 @@ impl WorkflowRepository {
     /// id; an unstamped application session sees public rows only.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn exists<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workflows WHERE id = $1)")
             .bind(id)
             .fetch_one(executor)
             .await
+            .map_err(DbError::from)
     }
 
     /// The `workflows` row `id` as `viewer` reads it (ruling R-74, migration
@@ -3242,15 +3253,16 @@ impl WorkflowRepository {
     /// reader's view goes through [`Self::tenancy_as_viewer`].
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn tenancy_of<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<Option<(String, Uuid)>, sqlx::Error> {
+    ) -> Result<Option<(String, Uuid)>, DbError> {
         sqlx::query_as("SELECT visibility::text, owner_group_id FROM workflows WHERE id = $1")
             .bind(id)
             .fetch_optional(executor)
             .await
+            .map_err(DbError::from)
     }
 
     /// The tenancy `(visibility, owner_group_id)` of the `workflows` row `id`
@@ -3297,11 +3309,11 @@ impl WorkflowRepository {
     /// `parent_id` loop terminates.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn lineage_descendants<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<Vec<Uuid>, sqlx::Error> {
+    ) -> Result<Vec<Uuid>, DbError> {
         sqlx::query_scalar(
             "WITH RECURSIVE d(id, depth) AS ( \
                  SELECT w.id, 1 FROM workflows w WHERE w.parent_id = $1 AND w.id <> $1 \
@@ -3315,6 +3327,7 @@ impl WorkflowRepository {
         .bind(id)
         .fetch_all(executor)
         .await
+        .map_err(DbError::from)
     }
 
     /// The distinct `canonical_name`s of the `workflows` rows `ids` that the
@@ -3324,11 +3337,11 @@ impl WorkflowRepository {
     /// skipped by [`Self::lineage_descendants`].
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn canonical_names_of<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         ids: &[Uuid],
-    ) -> Result<Vec<String>, sqlx::Error> {
+    ) -> Result<Vec<String>, DbError> {
         sqlx::query_scalar(
             "SELECT DISTINCT canonical_name FROM workflows WHERE id = ANY($1) \
               ORDER BY canonical_name",
@@ -3336,6 +3349,7 @@ impl WorkflowRepository {
         .bind(ids)
         .fetch_all(executor)
         .await
+        .map_err(DbError::from)
     }
 
     /// Lock, `FOR UPDATE` and in id order, every `workflows` row that shares a
@@ -3375,11 +3389,11 @@ impl WorkflowRepository {
     /// lock only their own row, and the write skew above would be back.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if a query fails.
+    /// Returns `DbError` if a query fails.
     pub async fn lock_lineages_for_deprecation(
         conn: &mut sqlx::PgConnection,
         ids: &[Uuid],
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         let rows: Vec<Uuid> = sqlx::query_scalar(
             "SELECT w.id FROM workflows w \
               WHERE w.canonical_name IN ( \
@@ -3423,12 +3437,12 @@ impl WorkflowRepository {
     /// over the `workflows` row, not read visibility.
     ///
     /// # Errors
-    /// Returns `sqlx::Error` if the query fails.
+    /// Returns `DbError` if the query fails.
     pub async fn executed_structural_claims<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         workflow_id: Uuid,
         deprecating: &[Uuid],
-    ) -> Result<Vec<ExecutedClaim>, sqlx::Error> {
+    ) -> Result<Vec<ExecutedClaim>, DbError> {
         let rows: Vec<(Uuid, bool)> = sqlx::query_as(
             "-- VISIBILITY-EXEMPT: WRITE path. The deprecation this read plans is gated by the workflow authority rule over the workflows row; the read rides the deprecation's caller-stamped transaction, which row security bounds.
              SELECT DISTINCT c.id, \
@@ -3824,7 +3838,7 @@ async fn step_follows_among<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     viewer: &crate::visibility::Viewer,
     ids: &[Uuid],
-) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+) -> Result<Vec<(Uuid, Uuid)>, DbError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -3839,7 +3853,7 @@ async fn step_follows_among<'e, E: sqlx::PgExecutor<'e>>(
     if let Some(g) = viewer.group_bind() {
         q = q.bind(g);
     }
-    q.fetch_all(executor).await
+    q.fetch_all(executor).await.map_err(DbError::from)
 }
 
 /// `rows` (one workflow's steps, in `plan_index` order) reordered by their
@@ -3850,7 +3864,7 @@ async fn in_chain_order<'e, E: sqlx::PgExecutor<'e>, T>(
     viewer: &crate::visibility::Viewer,
     rows: Vec<T>,
     id: impl Fn(&T) -> Uuid,
-) -> Result<Vec<T>, sqlx::Error> {
+) -> Result<Vec<T>, DbError> {
     let ids: Vec<Uuid> = rows.iter().map(&id).collect();
     let follows = step_follows_among(executor, viewer, &ids).await?;
     Ok(reorder_rows(rows, &ids, &follows, id))
