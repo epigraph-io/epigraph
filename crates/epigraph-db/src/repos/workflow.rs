@@ -1420,9 +1420,7 @@ impl WorkflowRepository {
             sq.fetch_all(&mut *conn).await.map_err(DbError::from)?;
         // Plan order is the `step_follows` chain (ruling R-38): `add_step`
         // leaves a middle insert unindexed, so `plan_index` alone lists it last.
-        let step_rows = in_chain_order(&mut *conn, viewer, step_rows, |r| r.0)
-            .await
-            .map_err(DbError::from)?;
+        let step_rows = in_chain_order(&mut *conn, viewer, step_rows, |r| r.0).await?;
 
         let mut heads_per_step: Vec<Vec<LineageHead>> = Vec::with_capacity(step_rows.len());
         for (_, step_lineage_id) in &step_rows {
@@ -1891,15 +1889,12 @@ impl WorkflowRepository {
         step_index: usize,
         prefer_head: bool,
     ) -> Result<Option<Uuid>, DbError> {
-        let Some(max_gen) = Self::max_generation_by_canonical(&mut *conn, canonical_name)
-            .await
-            .map_err(DbError::from)?
+        let Some(max_gen) = Self::max_generation_by_canonical(&mut *conn, canonical_name).await?
         else {
             return Ok(None);
         };
-        let Some(workflow_id) = Self::find_root_by_canonical(&mut *conn, canonical_name, max_gen)
-            .await
-            .map_err(DbError::from)?
+        let Some(workflow_id) =
+            Self::find_root_by_canonical(&mut *conn, canonical_name, max_gen).await?
         else {
             return Ok(None);
         };
@@ -2000,9 +1995,7 @@ impl WorkflowRepository {
         // workflow's chain pairs, then a per-workflow reorder (a pair whose
         // ends are in different workflows' sets is ignored by the walk).
         let all_ids: Vec<Uuid> = seed_rows.iter().map(|r| r.frozen_claim_id).collect();
-        let follows = step_follows_among(&mut *conn, viewer, &all_ids)
-            .await
-            .map_err(DbError::from)?;
+        let follows = step_follows_among(&mut *conn, viewer, &all_ids).await?;
         let mut workflow_order: Vec<Uuid> = Vec::new();
         let mut seeds_by_workflow: HashMap<Uuid, Vec<StepSeedRow>> = HashMap::new();
         for row in seed_rows {
