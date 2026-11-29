@@ -170,6 +170,14 @@
 //!   through the edge writer's retraction, with a manifest and an audit row;
 //!   `reverse-reciprocal-edges` puts exactly those edges back.
 //!
+//! And a paper repair (backlog 4ef74e83; see [`split_paper`]):
+//!
+//! * `split-paper --paper <id>` — split a placeholder-keyed paper that merged
+//!   several works into one `urn:epigraph:doc:` paper per work (thesis
+//!   subtrees grouped by a reviewed works file the dry run proposes from
+//!   ingest provenance), re-pointing each work's `asserts` edges and ingest
+//!   records with their markers kept; `reverse-split-paper` undoes it.
+//!
 //! It follows the `retire_match_candidates` precedent: production graph writes
 //! go through reviewed code, not ad-hoc SQL, and the operator runs it, never an
 //! agent.
@@ -231,6 +239,7 @@ pub mod retire_link;
 pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;
+pub mod split_paper;
 pub mod system_agent;
 pub mod tables;
 pub mod team_group;

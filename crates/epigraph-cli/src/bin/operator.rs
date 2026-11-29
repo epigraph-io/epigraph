@@ -26,6 +26,7 @@
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
+//!   `split-paper` / `reverse-split-paper`,
 //!   `link-legacy-authors`, `link-retired`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -187,7 +188,7 @@ use epigraph_cli::operator::{
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
     evidence_edges, group_role, hide, human, legacy, link, passkey, privatization,
     reciprocal_edges, regroup, reown, reown_linked, reown_workflows, restrict, retire_link,
-    reverse, role_agent, role_restore, system_agent, team_group, workflow_submitter,
+    reverse, role_agent, role_restore, split_paper, system_agent, team_group, workflow_submitter,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1542,6 +1543,55 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Split a placeholder-keyed paper that merged several works into one
+    /// paper per work (backlog 4ef74e83): each work's thesis subtrees move to
+    /// a new `urn:epigraph:doc:` paper, their `asserts` edges and
+    /// `ingested_claim` records re-pointed with their ingest markers kept.
+    /// The dry run (default, read-only) proposes the works from each
+    /// thesis's ingest provenance (`--works-out`); `--apply` takes only a
+    /// reviewed works file. Reversed by `reverse-split-paper --manifest`.
+    SplitPaper {
+        /// The merged paper's id.
+        #[arg(long)]
+        paper: Uuid,
+        /// The reviewed works file: `<thesis id> TAB <work label> [TAB
+        /// <title>]` per line. Required under `--apply`.
+        #[arg(long)]
+        works: Option<PathBuf>,
+        /// Write the proposed works file here (a new file).
+        #[arg(long)]
+        works_out: Option<PathBuf>,
+        /// Split. Without it, the plan only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_move` (same works file).
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the split's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `split-paper` run from its manifest: re-point every
+    /// recorded edge back to the merged paper (only while it is where the run
+    /// left it) and delete each work paper the run created once nothing
+    /// names it. Dry run rolls back.
+    ReverseSplitPaper {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the reversal's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
 }
 
 /// The arguments of `arm-admin-scopes` and `disarm-admin-scopes`.
@@ -1932,6 +1982,33 @@ async fn main_inner() -> anyhow::Result<i32> {
             statement_timeout: statement_timeout.clone(),
         };
         reciprocal_edges::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // split-paper's options, likewise refused before any connection.
+    let split_opts = if let Command::SplitPaper {
+        paper,
+        works,
+        works_out,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = split_paper::Options {
+            paper: *paper,
+            works: works.clone(),
+            works_out: works_out.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            lock_timeout: lock_timeout.clone(),
+        };
+        split_paper::validate(&o)?;
         Some(o)
     } else {
         None
@@ -3428,6 +3505,27 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout,
         } => {
             reciprocal_edges::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(0)
+        }
+        Command::SplitPaper { .. } => {
+            let opts = split_opts.expect("built above");
+            split_paper::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::ReverseSplitPaper {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            split_paper::reverse(
                 &mut conn,
                 &manifest,
                 apply,

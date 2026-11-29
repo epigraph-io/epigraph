@@ -2194,6 +2194,14 @@ fn no_application_path_deletes_a_non_tier_a_edge_node() {
             "#[cfg(test)] fixture cleanup",
         ),
         (
+            "epigraph-cli/src/operator/split_paper.rs",
+            "papers",
+            1,
+            "reverse-split-paper (backlog 4ef74e83), maintenance DSN: deletes a work \
+             paper its own run created, only while NO edge names it (`NOT EXISTS` in \
+             the same statement), so `papers_cascade_edges` has nothing to cascade",
+        ),
+        (
             "epigraph-db/src/repos/agent.rs",
             "agents",
             1,
