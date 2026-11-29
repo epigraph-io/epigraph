@@ -1420,4 +1420,37 @@ mod tests {
         assert!(JobState::Failed.is_terminal());
         assert!(JobState::Cancelled.is_terminal());
     }
+
+    /// The `embedding_generation` payload is EXTERNALLY tagged,
+    /// `{"EmbeddingGeneration": {"claim_id": "<uuid>"}}`, with the claim id as
+    /// a hyphenated lower-case string, under the job type `embedding_generation`.
+    ///
+    /// Migration 375's trigger function (`epigraph_enqueue_claim_embedding`)
+    /// builds this payload in SQL, `jsonb_build_object('EmbeddingGeneration',
+    /// jsonb_build_object('claim_id', <uuid>))`, so a `#[serde(tag = ..)]`, a
+    /// `rename_all`, or a renamed variant or field here would make every job it
+    /// enqueues fail to deserialize with nothing in this crate going red.
+    /// Change the migration's function in a new migration together with this.
+    #[test]
+    fn embedding_generation_payload_shape_is_pinned() {
+        let claim_id = Uuid::parse_str("0f4d3c1e-2b8a-4c6d-9e31-7a5b2c8d4f60").unwrap();
+        let payload = serde_json::to_value(EpiGraphJob::EmbeddingGeneration { claim_id }).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "EmbeddingGeneration": {"claim_id": "0f4d3c1e-2b8a-4c6d-9e31-7a5b2c8d4f60"}
+            }),
+            "the payload migration 375's trigger writes must stay the serde shape"
+        );
+        let EpiGraphJob::EmbeddingGeneration { claim_id: back } =
+            serde_json::from_value(payload).unwrap()
+        else {
+            panic!("the pinned payload must deserialize as EmbeddingGeneration");
+        };
+        assert_eq!(back, claim_id);
+        assert_eq!(
+            EpiGraphJob::EmbeddingGeneration { claim_id }.job_type(),
+            "embedding_generation"
+        );
+    }
 }
