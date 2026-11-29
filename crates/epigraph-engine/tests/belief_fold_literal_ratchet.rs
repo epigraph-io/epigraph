@@ -44,7 +44,7 @@ const FOLD_MODULES: &[&str] = &[
     "source_dependence.rs",
     "atom_items.rs",
     "belief_profile.rs",
-    "../../epigraph-mcp/src/tools/ds_auto.rs",
+    "../../epigraph-service/src/ds_auto.rs",
 ];
 
 const ALLOW_MARKER: &str = "belief-profile: allow-literal";

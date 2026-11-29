@@ -2539,7 +2539,7 @@ async fn ensure_binary_frame_row(
     // `23505` (a lost first-creation race, or a same-named frame the viewer
     // cannot see) would abort the caller's transaction, fail the fallback with
     // `25P02`, and turn the caller's COMMIT into a silent ROLLBACK. Same shape
-    // and reason as `epigraph_mcp::tools::ds_auto::ensure_axis_frame`.
+    // and reason as `epigraph_service::ds_auto::ensure_axis_frame`.
     let mut sp = conn
         .begin()
         .await
@@ -2576,7 +2576,7 @@ async fn ensure_binary_frame_row(
 /// The row is checked before it is used: its name must be
 /// [`CLAIM_VALIDITY_FRAME_NAME`] and its ordered hypotheses
 /// [`CLAIM_VALIDITY_HYPOTHESES`] (a frame denotes one ordered axis, as in
-/// `epigraph_mcp::tools::ds_auto::ensure_axis_frame`). A missing or different
+/// `epigraph_service::ds_auto::ensure_axis_frame`). A missing or different
 /// row is an error, so a caller refuses before it writes anything. A frame
 /// some caller NAMED `claim_validity` under another id is never consulted.
 ///

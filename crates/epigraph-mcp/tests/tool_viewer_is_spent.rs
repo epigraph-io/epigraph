@@ -390,10 +390,32 @@ struct ViewerFn {
     body: String,
 }
 
-/// Every `fn` under `src/tools/` whose parameter list mentions `Viewer`.
+/// Tool modules that moved to the service crate and are re-exported from
+/// `src/tools/` (`tools::ds_auto` is `pub use epigraph_service::ds_auto::*`,
+/// backlog 9a826a1a), keyed `epigraph-service/src/<name>.rs` as
+/// [`root_files`] keys them. The fn-level check reads them as it read them
+/// under `src/tools/`, so the move does not take their SQL out of this lint.
+const MOVED_TOOL_MODULES: &[&str] = &["ds_auto.rs"];
+
+fn moved_tool_files() -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src");
+    MOVED_TOOL_MODULES
+        .iter()
+        .map(|name| {
+            let path = dir.join(name);
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            (format!("epigraph-service/src/{name}"), src)
+        })
+        .collect()
+}
+
+/// Every `fn` under `src/tools/`, or in a [`MOVED_TOOL_MODULES`] file, whose
+/// parameter list mentions `Viewer`.
 fn viewer_taking_fns() -> Vec<ViewerFn> {
     tool_files()
         .into_iter()
+        .chain(moved_tool_files())
         .flat_map(|(file, src)| viewer_taking_fns_in(&file, &src))
         .collect()
 }
@@ -1057,7 +1079,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,
     // `MassFunctionRepository::update_claim_belief`; stamped: `optional_read_under_savepoint`.
     (
-        "ds_auto.rs",
+        "epigraph-service/src/ds_auto.rs",
         "auto_wire_ds_for_claim",
         &[
             "FrameRepository::assign_claim",
@@ -1072,7 +1094,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `MassFunctionRepository::update_claim_belief`; stamped:
     // `optional_read_under_savepoint`; narrows: `derivation_scope::retain_for_cache`.
     (
-        "ds_auto.rs",
+        "epigraph-service/src/ds_auto.rs",
         "auto_wire_ds_update_filed_on",
         &[
             "FrameRepository::assign_claim",
@@ -1088,13 +1110,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `FrameRepository::create`.
     (
-        "ds_auto.rs",
+        "epigraph-service/src/ds_auto.rs",
         "ensure_axis_frame",
         &["FrameRepository::create"],
     ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`.
     (
-        "ds_auto.rs",
+        "epigraph-service/src/ds_auto.rs",
         "wire_single_batch_entry",
         &[
             "FrameRepository::assign_claim",

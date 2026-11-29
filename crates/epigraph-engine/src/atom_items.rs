@@ -947,7 +947,7 @@ async fn key_and_discount_two_sided(
 }
 
 /// `combination_method` of the author's `truth_value` seed
-/// (`epigraph_mcp::tools::ds_auto::TRUTH_VALUE_SEED_METHOD`).
+/// (`epigraph_service::ds_auto::TRUTH_VALUE_SEED_METHOD`).
 const SEED_METHOD: &str = "truth_value_seed";
 /// `combination_method` of the CDST auto-assessment.
 const AUTO_CDST_METHOD: &str = "auto_cdst";

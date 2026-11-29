@@ -36,9 +36,13 @@
 //! * [`write_identity`]: [`WriteIdentity`](write_identity::WriteIdentity), the
 //!   agent a write authors and stamps as, constructible only by `Ctx`.
 //! * [`background`]: the detached tasks a `Ctx` tracks.
+//! * [`ds_auto`]: the auto-wiring of DS evidence for a claim every
+//!   claim-creating or claim-updating path runs (backlog 9a826a1a), moved
+//!   from `epigraph-mcp`'s `tools::ds_auto`, which re-exports it.
 
 pub mod background;
 pub mod ctx;
+pub mod ds_auto;
 pub mod errors;
 pub mod write_identity;
 

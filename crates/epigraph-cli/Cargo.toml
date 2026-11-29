@@ -595,6 +595,7 @@ epigraph-embeddings = { workspace = true }
 epigraph-interfaces = { workspace = true }
 epigraph-ds = { workspace = true }
 epigraph-mcp = { workspace = true }
+epigraph-service = { workspace = true }  # Shared operations (ds_auto) the binaries call without the MCP crate
 epigraph-ingest = { workspace = true }
 # v5: the Atlas "by meaning" group ids (atlas_meaning::tree). Already enabled
 # Atlas: the v1 level documents. W6's `atlas_layout::fill` (always built) puts
