@@ -32,7 +32,12 @@
 //!
 //! 1. the key is carried by an attested `agent_keys` row: it must be an ACTIVE `signing`
 //!    key, inside its window now, of exactly one agent, and that agent signs
-//!    (the separate-signing-key shape the MCP server uses);
+//!    (the separate-signing-key shape the MCP server uses). Step 1 does NOT
+//!    check that the agent is the API's own: another server's active
+//!    `signing` key (the MCP server's separate key) resolves to that server's
+//!    agent with no refusal and no warning, because an API signer provisioned
+//!    with a `signing` row looks the same in the database. Only a distinct key
+//!    keeps the attribution apart (backlog d03c7e78 stays open for it);
 //! 2. otherwise the agent whose `agents.public_key` is the key. When that is
 //!    not a signer agent step 3 registered (display name
 //!    [`SIGNER_DISPLAY_NAME`]), the key is BORROWED: another agent's (the MCP

@@ -729,9 +729,10 @@ fn key_file(dir: &std::path::Path, name: &str, key: &AgentSigner) -> String {
 /// rotation would mint a second signer); the same key again resolves to that
 /// dedicated agent with no warning; a key that is ANOTHER agent's public key
 /// (the shape of the MCP server's key reused) is REFUSED as not a dedicated
-/// signer (R-50: a SEPARATE signer agent; backlog d03c7e78), and starts, signing
-/// as that agent, only under `EPIGRAPH_API_ALLOW_BORROWED_SIGNER=1`, with a
-/// warning that names the override.
+/// signer (the API has a SEPARATE signer agent; backlog d03c7e78), and
+/// starts, signing as that agent, only under
+/// `EPIGRAPH_API_ALLOW_BORROWED_SIGNER=1`, with a warning that names the
+/// override.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_boot_decision_says_what_it_logs() {
     use edge_signer::BorrowedSigner::{Allow, Refuse};
