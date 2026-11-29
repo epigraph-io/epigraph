@@ -5574,7 +5574,9 @@ the commit that closes it. No block is open.
   (the old sentinel) gets `retired_at = now()` (the migration time; the deprecation time was never
   recorded), with its `truth_value` left as it is; and the in-force `executes` edge from each
   lineage HEAD (highest `generation`) into a current level-2 claim at the sentinel with no
-  `workflow_deprecation_retired` marker (a `delete_step`, which recorded no workflow) is retired
+  `workflow_deprecation_retired` marker (a `delete_step`, which recorded no workflow) and last
+  changed at or after the head was created (`c.updated_at >= w.created_at`: a claim already at the
+  sentinel when the head was ingested is executed on purpose) is retired
   (`valid_to = now()`); older generations' edges are left, so their frozen-plan digests do not
   move. (3) 237's `epigraph_admin_deprecate_workflow_row` re-bodied, same signature, owner, grants
   and search path (`pg_catalog, pg_temp`): it sets `retired_at` where NULL and nothing else; the

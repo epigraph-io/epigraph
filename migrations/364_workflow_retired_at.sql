@@ -48,9 +48,18 @@
 --     `generation` of its `canonical_name`, the row `delete_step` resolves)
 --     into a level-2 claim that is still current, sits at the sentinel, and
 --     carries no `workflow_deprecation_retired` marker (a hierarchical
---     deprecation's retirement, which also wrote 0.05). Older generations'
---     plans are left as they are, so their frozen-plan digests do not move.
---     The step claim's truth is not restored: its earlier value is unknown.
+--     deprecation's retirement, which also wrote 0.05), and whose row was
+--     last changed at or after the head was created (`c.updated_at >=
+--     w.created_at`; `claims_updated_at` bumps it on every UPDATE). A claim
+--     unchanged since before the head existed was already at 0.05 when the
+--     head was ingested: the head executes it on purpose (step claims are
+--     content-addressed per `canonical_name`, so a generation that keeps a
+--     step deleted on an older one executes the same row), and no
+--     `delete_step` on the head wrote it. The gate only excludes rows; a
+--     claim touched later for another reason (an embedding, a revive) still
+--     passes it, so measure before deploying. Older generations' plans are
+--     left as they are, so their frozen-plan digests do not move. The step
+--     claim's truth is not restored: its earlier value is unknown.
 --
 -- A deprecation the OLD binary makes during the deploy window writes 0.05 and
 -- no `retired_at`. Re-run section 3 after the binary swap (the statements are
@@ -160,6 +169,7 @@ UPDATE public.edges e
    AND c.truth_value <= 0.05 + 1e-6
    AND btrim(c.properties->>'level') = '2'
    AND NOT (COALESCE(c.properties, '{}'::jsonb) ? 'workflow_deprecation_retired')
+   AND c.updated_at >= w.created_at
    AND w.generation = (SELECT max(h.generation)
                          FROM public.workflows h
                         WHERE h.canonical_name = w.canonical_name);

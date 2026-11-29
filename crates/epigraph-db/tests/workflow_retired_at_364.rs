@@ -182,7 +182,8 @@ async fn edge_open(pool: &PgPool, workflow: Uuid, claim: Uuid) -> bool {
 /// not, and no `truth_value` moves; (b) the lineage HEAD's membership edge into
 /// a current step at 0.05 with no deprecation marker is retired, while the
 /// same claim's edge from an OLDER generation, a marked (deprecation-retired)
-/// step's edge, and a live step's edge stay open. Re-applying the section-3
+/// step's edge, a live step's edge, and the edge of a head created after its
+/// 0.05 claim last changed stay open. Re-applying the section-3
 /// statements changes nothing more.
 #[sqlx::test(migrations = false)]
 async fn the_364_backfill_retires_the_sentinel_rows_and_the_heads_deleted_step(pool: PgPool) {
@@ -227,6 +228,26 @@ async fn the_364_backfill_retires_the_sentinel_rows_and_the_heads_deleted_step(p
         executes(&pool, wf, deleted, 1).await;
         executes(&pool, wf, marked, 2).await;
     }
+    // A head ingested AFTER its step claim last changed: the claim was
+    // already at 0.05 (deleted on an older generation, or a belief that fell
+    // there) when this head was created to execute it, so no `delete_step`
+    // on this head wrote it.
+    let kept = step(
+        &pool,
+        a,
+        "m364 step re-ingested at a low belief",
+        0.05,
+        true,
+        serde_json::json!({}),
+    )
+    .await;
+    let reingested = workflow(&pool, "m364-reingested", 0, 1.0).await;
+    sqlx::query("UPDATE workflows SET created_at = now() + interval '1 minute' WHERE id = $1")
+        .bind(reingested)
+        .execute(&pool)
+        .await
+        .expect("a head created after the claim's last change");
+    executes(&pool, reingested, kept, 0).await;
 
     migrate(&pool, &up_to(364)).await;
 
@@ -260,6 +281,10 @@ async fn the_364_backfill_retires_the_sentinel_rows_and_the_heads_deleted_step(p
         "an older generation's plan is left as it was"
     );
     assert!(edge_open(&pool, head, live).await, "a live step stays");
+    assert!(
+        edge_open(&pool, reingested, kept).await,
+        "a head created after its step claim last changed executes it on purpose"
+    );
     assert!(
         edge_open(&pool, head, marked).await,
         "a deprecation-retired (marked) step is not a delete_step"
