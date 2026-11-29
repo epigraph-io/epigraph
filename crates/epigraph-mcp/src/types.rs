@@ -244,15 +244,24 @@ impl From<DatasetEvidenceParams> for epigraph_core::DatasetManifestInput {
 /// `5179afe6`): one parameter, one default, across `query_claims` and
 /// `query_claims_by_label`, which used to name it `is_current` (default
 /// current) and `current_only` (default both) respectively.
+///
+/// `current` is `is_current = true` only (the default), `superseded` the
+/// superseded / retired rows only, `all` both populations.
+//
+// The variants carry plain `//` comments, not doc comments, on purpose:
+// schemars renders a unit-variant enum with variant docs as a per-variant
+// `oneOf`, and the tool schema should advertise the flat
+// `{"type": "string", "enum": [...]}` the way `RecallRouteParam` does (pinned
+// by `tool_input_schema_types`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Currency {
-    /// `is_current = true` only. The default.
+    // `is_current = true` only. The default.
     #[default]
     Current,
-    /// Superseded / retired rows only.
+    // Superseded / retired rows only.
     Superseded,
-    /// Both populations.
+    // Both populations.
     All,
 }
 
