@@ -2431,15 +2431,21 @@ pub(crate) async fn require_owner_or_admin(
         // The ONLY token-derived author arm (backlog 8d878778). The token's
         // `sub` (`client_id`) and `owner_id` are `oauth_clients.id` values
         // (`oauth_clients.owner_id` references `oauth_clients(id)`), so they
-        // name no claim author; the arm that compared them here matched a real
-        // token only by collision, and admitted a token whose `owner_id` or
-        // `sub` was hand-set to another agent's id. The e2e probes' hand-minted
-        // tokens carry their agent in `agent_id` too, and pass above.
+        // name no claim author. The arm that compared them here matched an
+        // issued token only by collision, but it admitted two callers it
+        // should not have: a token whose `owner_id` or `sub` was hand-set to
+        // another agent's id, and the principal-less context
+        // (`auth::unauthenticated_context`: nil `client_id`, no `owner_id`)
+        // against a nil target, which is how `set_source_reliability` sends an
+        // OWNERLESS perspective (tests/set_source_reliability_authority.rs).
+        // The e2e probes' hand-minted tokens carry their agent in `agent_id`
+        // too, and pass above.
         if caller_agent == target_agent_id {
             return Ok(OwnershipGrant::Author);
         }
-        // Between the author check and the denial, deliberately: every
-        // ALLOW above is unchanged. One visible difference on the DENY path: a
+        // Between the author check and the denial, deliberately: the operator
+        // and delegate arms below are consulted only once the admin and
+        // author arms above have not admitted the caller. On the DENY path, a
         // failed operator lookup (e.g. a database without migration 107) now
         // returns an internal error instead of the ownership denial text — the
         // gate does not decide on an answer it did not get.
