@@ -4104,7 +4104,9 @@ pub async fn add_step(
     })))
 }
 
-/// POST /api/v1/workflows/steps/delete - soft-delete a step lineage.
+/// POST /api/v1/workflows/steps/delete - take a step lineage out of the head
+/// workflow's plan (its `executes` membership edge is retired; the step claim
+/// is not written, backlog 99f6dd92).
 #[cfg(feature = "db")]
 pub async fn delete_step(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -4130,7 +4132,7 @@ pub async fn delete_step(
             "canonical_name": req.canonical_name,
             "step_claim_id": r.step_claim_id,
             "step_lineage_id": r.step_lineage_id,
-            "truth_value_after": r.truth_value,
+            "retired_edge_ids": r.retired_edge_ids,
         });
         if grant.is_admin() {
             audit_api_admin_workflow_write(
@@ -4164,7 +4166,7 @@ pub async fn delete_step(
         "workflow_id": r.workflow_id,
         "step_claim_id": r.step_claim_id,
         "step_lineage_id": r.step_lineage_id,
-        "truth_value": r.truth_value,
+        "retired_edge_ids": r.retired_edge_ids,
     })))
 }
 

@@ -246,9 +246,11 @@ pub struct FrozenPlan {
     /// * a step `add_step` inserted is unindexed, so it is listed here at its
     ///   chain slot and is no item;
     /// * a writer can rewrite a `plan_index` or a `step_follows` edge, and the
-    ///   two orders then differ with every count still zero;
-    /// * a retracted `executes` edge's step is listed here (the plan-order
-    ///   readers do not drop it) and is no item.
+    ///   two orders then differ with every count still zero.
+    ///
+    /// A retracted `executes` edge's step (`delete_step` retires the
+    /// membership edge; backlog 99f6dd92) is neither listed here nor an item:
+    /// the plan-order readers drop it too.
     ///
     /// Where it is not a single chain: when the `step_follows` pairs fork or
     /// cycle (two generations of one `canonical_name` sharing reordered

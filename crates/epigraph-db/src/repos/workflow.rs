@@ -1410,6 +1410,7 @@ impl WorkflowRepository {
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = $1 AND e.relationship = 'executes' AND (c.properties->>'level')::int = 2 \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                            THEN (e.properties->>'plan_index')::int \
@@ -1535,7 +1536,7 @@ impl WorkflowRepository {
         // sequence a gap is detected in. The same two predicates, and the same
         // order key, as every plan-order reader.
         let sql = viewer.splice(
-            "SELECT c.id, c.properties->>'level', \
+            "SELECT c.id, CASE WHEN (e.valid_to IS NULL OR e.valid_to > now()) THEN c.properties->>'level' END, \
                     CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                          THEN (e.properties->>'plan_index')::int END \
              FROM edges e \
@@ -1646,6 +1647,7 @@ impl WorkflowRepository {
                SELECT 1 FROM edges e \
                JOIN claims c ON c.id = e.target_id \
                WHERE e.source_id = $1 AND e.relationship = 'executes' \
+                 AND (e.valid_to IS NULL OR e.valid_to > now()) \
                  AND btrim(c.properties->>'level') ~ '^[+]?0*2$' \
                  /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              )",
@@ -1986,6 +1988,7 @@ impl WorkflowRepository {
              WHERE e.source_id = ANY($1) \
                AND e.relationship = 'executes' \
                AND (c.properties->>'level')::int = 2 \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
                       CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
@@ -2787,6 +2790,7 @@ impl WorkflowRepository {
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = ANY($1) \
                AND e.relationship = 'executes' \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
                AND (c.properties->>'level')::int = 2 /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
                       CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
@@ -3071,6 +3075,37 @@ impl WorkflowRepository {
     #[must_use]
     pub fn min_truth_includes_retired(min_truth: f64) -> bool {
         min_truth <= Self::RETIRED_OPT_IN_MAX_MIN_TRUTH
+    }
+
+    /// Retire the plan memberships `edges` of workflow `workflow_id` (each an
+    /// in-force `executes` edge from it) through migration 364's definer,
+    /// `epigraph_retire_plan_members`: `valid_to = now()` on each, all or
+    /// nothing, and nothing else written. Returns the edges retired.
+    ///
+    /// For `delete_step`, on the caller's stamped transaction, with edge ids it
+    /// read on that stamp. A definer because edges are writer-owned since
+    /// migration 120: the `executes` edges of a plan the shared system agent
+    /// ingested belong to that agent's (or the world) group, so the plan
+    /// owner group's writers could not retire them on the stamp. The definer
+    /// admits a session that writes the `workflows` row's owner group, or
+    /// each edge's owner or co-owner group (117's `edges_update_owner` rule).
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` carrying the definer's refusal: `42501` (`WFO05`
+    /// the session writes neither group, `WFO01` an elevated session) or
+    /// `22023` (`WFO06`, an id that is not an in-force `executes` edge of the
+    /// workflow); nothing is written then.
+    pub async fn retire_plan_members(
+        conn: &mut sqlx::PgConnection,
+        workflow_id: Uuid,
+        edges: &[Uuid],
+    ) -> Result<u64, sqlx::Error> {
+        let changed: i64 = sqlx::query_scalar("SELECT public.epigraph_retire_plan_members($1, $2)")
+            .bind(workflow_id)
+            .bind(edges)
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(u64::try_from(changed).unwrap_or(0))
     }
 
     /// Deprecate `workflows` row `id` (`retired_at` to now, where it is NULL)
@@ -3574,9 +3609,10 @@ impl WorkflowRepository {
     /// [`Self::plan_step_claim_ids`] and [`Self::resolve_steps_to_heads`], so
     /// slot `i` here is `find_workflow`'s step `i`.
     ///
-    /// Like those readers it does not drop a retracted `executes` edge's step
-    /// and reads retracted `step_follows` pairs (a surviving retracted pair
-    /// beside a live one is a fork). It is NOT cut at the first step whose
+    /// Like those readers it drops a step whose `executes` edge is out of force
+    /// (`delete_step` retires the membership edge; backlog 99f6dd92) and reads
+    /// retracted `step_follows` pairs (a surviving retracted pair beside a
+    /// live one is a fork). It is NOT cut at the first step whose
     /// position a hidden item leaves unproven, as the outcome reports'
     /// `step_index` resolution is: a hidden step splits the chain, and its
     /// pieces are concatenated in plan order.
@@ -3590,6 +3626,7 @@ impl WorkflowRepository {
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = $1 AND e.relationship = 'executes' \
+               AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                            THEN (e.properties->>'plan_index')::int \

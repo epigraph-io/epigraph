@@ -1,0 +1,285 @@
+//! `delete_step` retires the head workflow's step MEMBERSHIP (its `executes`
+//! edge), not the step claim's belief (backlog 99f6dd92).
+//!
+//! # The defect this pins
+//!
+//! `delete_step` used to "soft-delete" a step by writing `truth_value = 0.05`
+//! on the step claim and nothing else. The claim kept its `executes` edge, so
+//! every plan-order reader (`ordered_steps`, which `add_step` places by;
+//! `step_texts_for_hierarchical` and `resolve_steps_to_heads`, which
+//! `find_workflow` and `find_workflow_hierarchical` return; the outcome
+//! reports' `step_index` mapping) still listed the deleted step at its slot,
+//! and an `add_step(position = i)` landed one slot early. The belief write also
+//! reached every generation sharing the claim.
+//!
+//! Now the head workflow's `executes` edge into the lineage is retired
+//! (`valid_to`), the readers drop it, and the claim's truth is untouched.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use epigraph_ingest::common::schema::ThesisDerivation;
+use epigraph_ingest::workflow::schema::{Phase, Step, WorkflowSource};
+use epigraph_ingest::workflow::WorkflowExtraction;
+use epigraph_ingest_executor::workflow_steps::{add_step, delete_step, ordered_steps};
+use epigraph_ingest_executor::StepOpError;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const A: &str = "alpha: gather the inputs";
+const B: &str = "bravo: run the transform";
+const C: &str = "charlie: publish the output";
+const X: &str = "xray: validate the inputs";
+
+fn extraction(canonical: &str, steps: &[&str]) -> WorkflowExtraction {
+    WorkflowExtraction {
+        source: WorkflowSource {
+            canonical_name: canonical.to_string(),
+            goal: format!("{canonical} goal"),
+            generation: 0,
+            parent_canonical_name: None,
+            authors: vec![],
+            expected_outcome: None,
+            tags: vec![],
+            metadata: serde_json::json!({}),
+        },
+        thesis: Some(format!("{canonical} thesis")),
+        thesis_derivation: ThesisDerivation::TopDown,
+        phases: vec![Phase {
+            title: "Body".to_string(),
+            summary: "Body".to_string(),
+            steps: steps
+                .iter()
+                .map(|s| Step {
+                    compound: (*s).to_string(),
+                    rationale: String::new(),
+                    operations: vec![],
+                    generality: vec![],
+                    confidence: 0.9,
+                    evidence_type: None,
+                })
+                .collect(),
+        }],
+        relationships: vec![],
+    }
+}
+
+/// Ingest generation 0 of `canonical` with `steps`; its `workflows` id.
+async fn ingest(
+    pool: &PgPool,
+    viewer: &epigraph_db::Viewer,
+    canonical: &str,
+    steps: &[&str],
+) -> Uuid {
+    let r = epigraph_mcp::tools::workflow_ingest::do_ingest_workflow_via_pool(
+        pool,
+        viewer,
+        &extraction(canonical, steps),
+    )
+    .await
+    .expect("ingest");
+    Uuid::parse_str(&r.workflow_id).expect("workflow id")
+}
+
+/// The step claim of `text` under `canonical` (any generation: ids are
+/// scoped to the name), with its `(step_lineage_id, truth_value, is_current)`.
+async fn step(pool: &PgPool, workflow_id: Uuid, text: &str) -> (Uuid, Uuid, f64, bool) {
+    sqlx::query_as(
+        "SELECT c.id, c.step_lineage_id, c.truth_value, c.is_current \
+           FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_id = $1 AND e.relationship = 'executes' AND c.content = $2 \
+          ORDER BY e.created_at LIMIT 1",
+    )
+    .bind(workflow_id)
+    .bind(text)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("step {text:?} under {workflow_id}: {e}"))
+}
+
+/// The step texts of `id` as `find_workflow` returns them, checked against
+/// the step-head resolution `find_workflow_hierarchical` returns.
+async fn read_order(pool: &PgPool, viewer: &epigraph_db::Viewer, id: Uuid) -> Vec<String> {
+    let texts: Vec<String> = epigraph_db::WorkflowRepository::step_texts_for_hierarchical(
+        &mut pool.acquire().await.expect("acquire"),
+        viewer,
+        &[id],
+    )
+    .await
+    .expect("step texts")
+    .remove(&id)
+    .unwrap_or_default();
+    let resolved: Vec<Uuid> =
+        epigraph_db::WorkflowRepository::resolve_steps_to_heads(pool, viewer, id)
+            .await
+            .expect("resolve")
+            .iter()
+            .map(|s| s.frozen_claim_id)
+            .collect();
+    let mut want = Vec::new();
+    for t in &texts {
+        want.push(step(pool, id, t).await.0);
+    }
+    assert_eq!(
+        resolved, want,
+        "resolve_steps_to_heads agrees with step_texts_for_hierarchical for {id}"
+    );
+    texts
+}
+
+async fn delete(pool: &PgPool, canonical: &str, lineage: Uuid) -> Result<Vec<Uuid>, StepOpError> {
+    let mut tx = pool.begin().await.expect("begin");
+    let r = delete_step(&mut tx, canonical, lineage).await?;
+    tx.commit().await.expect("commit");
+    Ok(r.retired_edge_ids)
+}
+
+async fn add(pool: &PgPool, caller: Uuid, canonical: &str, text: &str, at: Option<u32>) -> bool {
+    let mut tx = pool.begin().await.expect("begin");
+    let r = add_step(&mut tx, None, caller, canonical, text, at)
+        .await
+        .unwrap_or_else(|e| panic!("add_step {text:?} at {at:?}: {e}"));
+    tx.commit().await.expect("commit");
+    r.already_present
+}
+
+/// The deleted step leaves every plan-order reader, its membership edge is
+/// retired, the claim's truth and currency are untouched, and an
+/// `add_step(position = 1)` lands at slot 1 of the plan that remains.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deleted_step_leaves_every_plan_reader_and_its_claim_alone(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let (caller, _group) = fixture::seed_agent_with_group(&pool, "delete-step-caller").await;
+    let canonical = format!("delete-step-membership-{}", Uuid::new_v4());
+    let wf = ingest(&pool, &viewer, &canonical, &[A, B, C]).await;
+    assert_eq!(read_order(&pool, &viewer, wf).await, [A, B, C]);
+
+    let (a, _, _, _) = step(&pool, wf, A).await;
+    let (b, b_lineage, b_truth, _) = step(&pool, wf, B).await;
+    let (c, _, _, _) = step(&pool, wf, C).await;
+
+    let retired = delete(&pool, &canonical, b_lineage)
+        .await
+        .expect("delete_step");
+    assert_eq!(retired.len(), 1, "one membership edge retired: {retired:?}");
+
+    let (_, _, truth_after, current_after) = step(&pool, wf, B).await;
+    assert_eq!(
+        truth_after, b_truth,
+        "delete_step must not write the step claim's belief"
+    );
+    assert!(current_after, "the step claim stays current");
+    let open: bool = sqlx::query_scalar(
+        "SELECT valid_to IS NULL FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'executes'",
+    )
+    .bind(wf)
+    .bind(b)
+    .fetch_one(&pool)
+    .await
+    .expect("membership edge");
+    assert!(
+        !open,
+        "the workflow's executes edge into the step is retired"
+    );
+
+    assert_eq!(
+        read_order(&pool, &viewer, wf).await,
+        [A, C],
+        "find_workflow / find_workflow_hierarchical no longer list the deleted step"
+    );
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert_eq!(
+        ordered_steps(&mut conn, wf).await.expect("ordered_steps"),
+        [a, c],
+        "the deleted step holds no slot where add_step places"
+    );
+    assert_eq!(
+        epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut conn, &viewer, wf)
+            .await
+            .expect("plan_step_claim_ids"),
+        [a, c],
+        "the outcome reports' step_index mapping agrees with the readers, past the hole"
+    );
+    let plan = epigraph_ingest_executor::workflow_plan::frozen_plan(&mut conn, &viewer, wf)
+        .await
+        .expect("frozen plan")
+        .expect("the plan exists");
+    assert_eq!(plan.chain_order, [a, c], "the frozen plan's chain order");
+    assert_eq!(
+        plan.retracted_edges, 1,
+        "the frozen plan reports the removal"
+    );
+    assert!(!plan.retired, "the workflow itself is live");
+    drop(conn);
+
+    assert!(!add(&pool, caller, &canonical, X, Some(1)).await);
+    assert_eq!(
+        read_order(&pool, &viewer, wf).await,
+        [A, X, C],
+        "add_step(position = 1) lands at slot 1 of the remaining plan"
+    );
+}
+
+/// A deleted step is put back by an `add_step` of the same text (a new
+/// membership edge onto the same, content-addressed claim), and a second
+/// `delete_step` of a lineage the plan no longer runs is `StepNotFound`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deleted_step_comes_back_through_add_step(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let (caller, _group) = fixture::seed_agent_with_group(&pool, "delete-step-readd").await;
+    let canonical = format!("delete-step-readd-{}", Uuid::new_v4());
+    let wf = ingest(&pool, &viewer, &canonical, &[A, B, C]).await;
+    let (_, b_lineage, _, _) = step(&pool, wf, B).await;
+
+    delete(&pool, &canonical, b_lineage)
+        .await
+        .expect("delete_step");
+    assert!(
+        matches!(
+            delete(&pool, &canonical, b_lineage).await,
+            Err(StepOpError::StepNotFound { .. })
+        ),
+        "a lineage the plan no longer runs is not found"
+    );
+
+    assert!(
+        !add(&pool, caller, &canonical, B, None).await,
+        "a deleted step is not 'already present'"
+    );
+    assert_eq!(read_order(&pool, &viewer, wf).await, [A, C, B]);
+}
+
+/// The step claim is shared by every generation that keeps its text; deleting
+/// it from the head leaves an older generation's plan as it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_older_generation_sharing_the_step_keeps_it(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let canonical = format!("delete-step-generations-{}", Uuid::new_v4());
+    let gen0 = ingest(&pool, &viewer, &canonical, &[A, B, C]).await;
+    let improved = epigraph_mcp::tools::workflow_ingest::improve_workflow_hierarchy_via_pool(
+        &pool,
+        &viewer,
+        &canonical,
+        extraction(&canonical, &[A, B, C]),
+    )
+    .await
+    .expect("generation 1");
+    let gen1 = Uuid::parse_str(&improved.workflow_id).expect("uuid");
+    let (b0, b_lineage, _, _) = step(&pool, gen0, B).await;
+    assert_eq!(
+        step(&pool, gen1, B).await.0,
+        b0,
+        "PRECONDITION: the generations share the step claim"
+    );
+
+    delete(&pool, &canonical, b_lineage)
+        .await
+        .expect("delete_step");
+    assert_eq!(read_order(&pool, &viewer, gen1).await, [A, C], "the head");
+    assert_eq!(
+        read_order(&pool, &viewer, gen0).await,
+        [A, B, C],
+        "the older generation still runs the step"
+    );
+}

@@ -3,8 +3,10 @@
 //! - [`add_step`] appends or middle-inserts a step claim under an existing
 //!   workflow. Idempotent on `(canonical_name, step_text)`; a reused text a
 //!   workflow deprecation retired is revived.
-//! - [`delete_step`] soft-deletes a step lineage by setting the head claim's
-//!   `truth_value` to 0.05.
+//! - [`delete_step`] takes a step lineage out of the head workflow's plan by
+//!   retiring its `executes` membership edge (`valid_to`, the edges table's
+//!   retirement; backlog 99f6dd92). The step claim, which other generations
+//!   of the lineage may share, is not written.
 //!
 //! These are called from both the HTTP route (`epigraph-api`) and the MCP
 //! tool (`epigraph-mcp`); they live here so neither has to depend on the
@@ -17,8 +19,9 @@
 //! row-security `WITH CHECK` asks about, so the connection must be a
 //! transaction stamped from the CALLER's own viewer: on the unstamped pool
 //! migration 077's `claims_tenancy` `WITH CHECK` refuses it on a cleanly
-//! migrated schema. [`delete_step`]'s soft delete is an `UPDATE` of the step's
-//! head claim on that same stamp, so the caller must write the claim's group.
+//! migrated schema. [`delete_step`]'s retirement of the head workflow's
+//! `executes` edge runs on that same stamp through migration 364's definer, so
+//! the caller must write the plan's owner group or the edge's own group.
 //!
 //! Taking a connection is also what makes these operations ATOMIC. `add_step`
 //! writes a claim, two `executes`/`decomposes_to` edges and up to three
@@ -30,6 +33,7 @@ use std::collections::HashMap;
 
 use uuid::Uuid;
 
+use epigraph_db::repos::edge::EDGE_IN_FORCE;
 use epigraph_ingest::common::ids::{compound_claim_id, compound_content_hash, content_hash};
 use epigraph_ingest::workflow::builder::{
     CONTENT_HASH_SCOPE_CANONICAL_NAME, CONTENT_HASH_SCOPE_KEY,
@@ -70,9 +74,12 @@ pub struct AddStepResult {
 #[derive(Debug, Clone)]
 pub struct DeleteStepResult {
     pub workflow_id: Uuid,
+    /// The newest claim of the lineage the head workflow executed.
     pub step_claim_id: Uuid,
     pub step_lineage_id: Uuid,
-    pub truth_value: f64,
+    /// The head workflow's `executes` edges into the lineage this call
+    /// retired (`valid_to` set). Never empty on success.
+    pub retired_edge_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -104,11 +111,12 @@ pub enum StepOpError {
         existing: i64,
         removable: u64,
     },
-    /// `delete_step`'s soft delete changed no row: the session may not write
-    /// the step's head claim.
+    /// `delete_step`'s retirement changed fewer membership edges than the
+    /// session sees: it may not write the plan's `executes` edge. Nothing is
+    /// written.
     #[error(
         "step {step_claim_id} (lineage {lineage}) was not changed: this session cannot write \
-         its claim, so it was not soft-deleted"
+         the workflow's executes edge into it, so it was not removed from the plan"
     )]
     StepNotWritable { step_claim_id: Uuid, lineage: Uuid },
     /// `add_step` into a GROUP plan by a caller that does not itself hold a
@@ -198,6 +206,7 @@ pub async fn find_phase(
          JOIN edges e ON e.target_id = c.id AND e.source_type = 'workflow' \
                       AND e.relationship = 'executes' \
          WHERE e.source_id = $1 \
+           AND {EDGE_IN_FORCE} \
            AND (c.properties->>'level')::int = 1 \
          ORDER BY {PLAN_ORDER} LIMIT 1"
     );
@@ -215,6 +224,10 @@ pub async fn find_phase(
 /// [`add_step`] inserts, is slot `i` in `find_workflow`,
 /// `find_workflow_hierarchical` and the outcome reports' `step_index`.
 ///
+/// Only steps whose `executes` edge is in force ([`EDGE_IN_FORCE`]): a step
+/// [`delete_step`] removed holds no slot, here or in any of those readers
+/// (backlog 99f6dd92).
+///
 /// The pairs are read on this connection with no viewer predicate (the caller
 /// stamped it, so row security is the filter), retracted rows included, as
 /// the readers count them: a surviving retracted pair beside a live one is a
@@ -228,6 +241,7 @@ pub async fn ordered_steps(
          JOIN edges e ON e.target_id = c.id AND e.source_type = 'workflow' \
                       AND e.relationship = 'executes' \
          WHERE e.source_id = $1 \
+           AND {EDGE_IN_FORCE} \
            AND (c.properties->>'level')::int = 2 \
          ORDER BY {PLAN_ORDER}"
     );
@@ -727,6 +741,25 @@ pub async fn add_step(
 
 // ── delete_step ─────────────────────────────────────────────────────────────
 
+/// Take step lineage `step_lineage_id` out of the plan of `canonical_name`'s
+/// head workflow (its highest generation): retire every in-force `executes`
+/// edge from that workflow into a claim of the lineage (`valid_to = now()`,
+/// through migration 364's `epigraph_retire_plan_members`,
+/// [`epigraph_db::WorkflowRepository::retire_plan_members`]).
+///
+/// Lifecycle lives on the membership edge, not in the belief column (backlog
+/// 99f6dd92): the step claim's `truth_value` is not written, and the claim
+/// stays current, because other generations of the lineage execute the same
+/// claim row (its id is content-addressed per `canonical_name`) and keep it in
+/// their plans. Every plan-order reader drops the retired step, so it no
+/// longer holds its slot; an [`add_step`] of the same text puts it back
+/// through a new edge.
+///
+/// A repeat call finds no in-force edge and answers
+/// [`StepOpError::StepNotFound`]. A session that writes neither the plan's
+/// owner group nor the edge's (the definer's `42501`) answers
+/// [`StepOpError::StepNotWritable`], and nothing is written: the caller's
+/// transaction is the unit.
 pub async fn delete_step(
     conn: &mut sqlx::PgConnection,
     canonical_name: &str,
@@ -735,51 +768,53 @@ pub async fn delete_step(
     refuse_hidden_lineage(&mut *conn, canonical_name).await?;
     let (workflow_id, _generation) = find_workflow_head(&mut *conn, canonical_name).await?;
 
-    let claim_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT c.id FROM claims c \
+    let sql = format!(
+        "SELECT e.id, c.id FROM claims c \
          JOIN edges e ON e.target_id = c.id AND e.source_type = 'workflow' \
                       AND e.relationship = 'executes' \
          WHERE e.source_id = $1 AND c.step_lineage_id = $2 \
-         ORDER BY c.created_at DESC LIMIT 1",
-    )
-    .bind(workflow_id)
-    .bind(step_lineage_id)
-    .fetch_optional(&mut *conn)
-    .await?;
+           AND {EDGE_IN_FORCE} \
+         ORDER BY c.created_at DESC, e.id"
+    );
+    let members: Vec<(Uuid, Uuid)> = sqlx::query_as(&sql)
+        .bind(workflow_id)
+        .bind(step_lineage_id)
+        .fetch_all(&mut *conn)
+        .await?;
 
-    let claim_id = claim_id.ok_or_else(|| StepOpError::StepNotFound {
-        canonical_name: canonical_name.to_string(),
-        lineage: step_lineage_id,
-    })?;
+    let Some(&(_, claim_id)) = members.first() else {
+        return Err(StepOpError::StepNotFound {
+            canonical_name: canonical_name.to_string(),
+            lineage: step_lineage_id,
+        });
+    };
 
-    // Checked: a soft delete that changed no row must not report the new
-    // truth value. A step claim the session may read but not write is refused
-    // by `claims_tenancy`'s WITH CHECK (42501); a row its USING filtered would
-    // change nothing. Both are the same named refusal.
-    let new_truth: f64 = 0.05;
+    // Through migration 364's definer, all or nothing: edges are writer-owned
+    // (migration 120), so on a plan the shared system agent ingested the
+    // edge belongs to that agent's group, and a writer of the plan's owner
+    // group may still retire it. A session that writes neither group is
+    // refused with 42501 (`WFO05`), and nothing is written.
     let not_writable = || StepOpError::StepNotWritable {
         step_claim_id: claim_id,
         lineage: step_lineage_id,
     };
-    let changed = sqlx::query("UPDATE claims SET truth_value = $1 WHERE id = $2")
-        .bind(new_truth)
-        .bind(claim_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| match e.as_database_error().and_then(|d| d.code()) {
-            Some(code) if code == "42501" => not_writable(),
-            _ => StepOpError::Db(e),
-        })?
-        .rows_affected();
-    if changed != 1 {
-        return Err(not_writable());
-    }
+    let retired_edge_ids: Vec<Uuid> = members.iter().map(|(edge, _)| *edge).collect();
+    epigraph_db::WorkflowRepository::retire_plan_members(
+        &mut *conn,
+        workflow_id,
+        &retired_edge_ids,
+    )
+    .await
+    .map_err(|e| match e.as_database_error().and_then(|d| d.code()) {
+        Some(code) if code == "42501" => not_writable(),
+        _ => StepOpError::Db(e),
+    })?;
 
     Ok(DeleteStepResult {
         workflow_id,
         step_claim_id: claim_id,
         step_lineage_id,
-        truth_value: new_truth,
+        retired_edge_ids,
     })
 }
 

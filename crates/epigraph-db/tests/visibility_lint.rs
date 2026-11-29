@@ -2463,6 +2463,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "workflow.rs",
+        "retire_plan_members",
+        "WRITE through migration 364's SECURITY DEFINER `epigraph_retire_plan_members`, for \
+         `delete_step`: `valid_to = now()` on the `executes` edges named, each an in-force \
+         membership edge of the one workflow (WFO06 otherwise), admitted only for a session \
+         that writes the `workflows` row's owner group or each edge's owner or co-owner group \
+         (WFO05, 42501). The edge ids were read on the caller's own stamped transaction (row \
+         security bounds that read), so it names no edge the caller cannot see; it returns a \
+         count, and there is no read for a viewer to filter.",
+    ),
+    (
+        "workflow.rs",
         "plan_step_skeleton",
         "ORDER READ through migration 259's definer `epigraph_plan_step_skeleton(workflow, \
          visible)`: the plan's `executes` edges and `step_follows` pairs read UNFILTERED, with \
