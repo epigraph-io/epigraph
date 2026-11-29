@@ -1,7 +1,8 @@
 # `claims_*_bounds` write-contract clamp (Spec 1)
 
 **Date:** 2026-05-27
-**Status:** Design — awaiting review
+**Status:** implemented-with-deviations (checked against origin/main 3a3b2c2e9, 2026-11-29). #184 landed `clamp_claim_belief_measures` with its unit tests, routed `MassFunctionRepository::update_claim_belief` through it, and added the `update_with_evidence` and BP-apply regressions. The BP-apply write in `routes/computation.rs` was not routed through the helper: its values are already clamped upstream, which `bp_apply_plausibility_bounds.rs` pins, and BP apply is now refused unless an operator flag enables it. No red reproduction of #139 was achieved.
+**Original status:** Design — awaiting review
 **Author:** Jeremy Barton (with Claude)
 **Closes:** [#139](https://github.com/epigraph-io/epigraph/issues/139)
 

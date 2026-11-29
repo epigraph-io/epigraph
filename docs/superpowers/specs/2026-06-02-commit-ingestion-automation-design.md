@@ -1,7 +1,8 @@
 # Design: Automated PR-hierarchical commit ingestion across all repos
 
 - **Date:** 2026-06-02
-- **Status:** Partly superseded. §5 (per-repo CI workflows) and the range and
+- **Status:** implemented-with-deviations (checked against origin/main 3a3b2c2e9, 2026-11-29). #257 landed the PR-hierarchical ingester (`ingest_git --pr-ingest`: repo, PR and commit claims joined by `decomposes_to` with `valid_from`, the orchestrator trailer, per-author agents, the reference resolver). The PR-to-backlog link is a `RESOLVED_BY` edge from the backlog claim to the PR claim, not `resolves` from the PR. The GitHub Actions trigger (§3) and the per-repo rollout (§5) are replaced by `scripts/git_ingest_reconciler.py` (Plan 3), which runs `ingest_git --pr-ingest`.
+- **Original status:** Partly superseded. §5 (per-repo CI workflows) and the range and
   statelessness parts of §8 are replaced by the server-side reconciler, specified in
   [Plan 3](2026-06-03-plan-3-git-ingest-reconciler-design.md) and implemented in
   `scripts/git_ingest_reconciler.py` (2026-11-26, backlog 39dfef78).

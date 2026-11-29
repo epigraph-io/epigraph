@@ -1,7 +1,8 @@
 # Per-Frame Evidence-Type Weights — Phase 4 Design
 
 **Date:** 2026-05-28
-**Status:** Design — awaiting review
+**Status:** implemented (checked against origin/main 3a3b2c2e9, 2026-11-29). #207 landed `FrameRepository::get_per_frame_evidence_type_weights` and `set_evidence_type_weight`, the `per_frame_evidence_weights` parameter of `effective_source_strength`, `per_frame_evidence_type_weight_override_applied` and `frame_repository_properties.rs`.
+**Original status:** Design — awaiting review
 **Author:** Jeremy Barton (with Claude)
 **Issue:** [#197](https://github.com/epigraph-io/epigraph/issues/197)
 **Depends on:** Phase 1a (`feat/mass-functions-locality-tag`, schema + write-path tagging), Phase 1b (one-shot SQL backfill of `locality_tag`), and Phase 2 (the `effective_source_strength` helper — see companion spec).

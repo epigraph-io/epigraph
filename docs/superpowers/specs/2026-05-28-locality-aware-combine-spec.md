@@ -1,7 +1,8 @@
 # Locality-Aware Combine — Phase 2 Design
 
 **Date:** 2026-05-28
-**Status:** Design — awaiting review
+**Status:** implemented (checked against origin/main 3a3b2c2e9, 2026-11-29). #205 landed `effective_source_strength` (`epigraph-engine/src/edge_factor.rs`, public), `CalibrationConfig::evidence_type_weight_present`, `effective_source_strength_unit.rs` and the recalibration tests (`auto_wire_ds_update_recalibration_flows_through_combine` in `epigraph-mcp/tests/source_strength_tests.rs`). The combine paths now call the belief-profile wrapper `effective_source_strength_profiled`. The production rollout SQL of §7 is an operator step and was not checked here.
+**Original status:** Design — awaiting review
 **Author:** Jeremy Barton (with Claude)
 **Issue:** [#197](https://github.com/epigraph-io/epigraph/issues/197)
 **Depends on:** Phase 1a (`feat/mass-functions-locality-tag`, schema + write-path tagging) and Phase 1b (one-shot SQL backfill of `locality_tag`).

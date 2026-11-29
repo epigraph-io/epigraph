@@ -49,8 +49,10 @@ names a missing file, a status word is outside the vocabulary, or a checked spec
 
 ## Specs
 
-Checked against `origin/main` at `ad30094c5` on 2026-11-27, except the rows marked
-`unverified`.
+The first eleven and the last eleven rows were checked against `origin/main` at
+`ad30094c5` on 2026-11-27; the eleven from
+`2026-05-27-alternative-and-dependency-edges-design.md` to
+`2026-06-03-perspective-lens-reads-design.md` at `3a3b2c2e9` on 2026-11-29.
 
 | File | Status | Implementing PR / commits | Deviations / superseded by |
 |---|---|---|---|
@@ -65,17 +67,17 @@ Checked against `origin/main` at `ad30094c5` on 2026-11-27, except the rows mark
 | `2026-05-19-onboarding-docs-design.md` | implemented | `README.md`, `docs/intro/01-quickstart.md` to `05-next-steps.md` | The episcience half lives in that repository and was not checked here. |
 | `2026-05-21-cross-source-matching-design.md` | implemented | Migration 036 (`match_candidates`); MCP `find_cross_source_matches`, `list_match_candidates`, `decide_match_candidate`; `GET /api/v1/claims/:id/cross_source_matches`; `cross_source_sweep`, `calibrate_matcher` | Phase 1 only, as the spec scopes it; its Phase 2 (`match_queue`, ingest hook) is left to a follow-on spec and is not in the tree. |
 | `2026-05-27-alt-set-lifecycle-design.md` | implemented | Migration 043 (`alt_set_decisions` view); `suggest_alternative_sets` `exclude_settled` and `surface_reconsiderations` | |
-| `2026-05-27-alternative-and-dependency-edges-design.md` | unverified | | |
-| `2026-05-27-claims-belief-bounds-clamp-design.md` | unverified | | |
-| `2026-05-28-locality-aware-combine-spec.md` | unverified | | |
-| `2026-05-28-per-frame-evidence-type-weights-spec.md` | unverified | | |
-| `2026-06-02-commit-ingestion-automation-design.md` | unverified | | |
-| `2026-06-03-cross-source-bootstrap-matching-design.md` | unverified | | |
-| `2026-06-03-epigraphv2-theme-system-report-design.md` | unverified | | |
-| `2026-06-03-hybrid-recall-design.md` | unverified | | |
-| `2026-06-03-link-epistemic-mcp-design.md` | unverified | | |
-| `2026-06-03-oauth-provision-email-allowlist-design.md` | unverified | | |
-| `2026-06-03-perspective-lens-reads-design.md` | unverified | | |
+| `2026-05-27-alternative-and-dependency-edges-design.md` | implemented-with-deviations | #187 (migration 042: `alternative_of`, `edges_alternative_of_symmetric_uniq`, the `alternative_set` view; `combine_alternative_set` in `cdst_bp.rs`; `suggest_alternative_sets`); #185 (migration 041, `same_source_papers`) | The §2 locality discount landed differently: intra-source is detected through the supporter's evidence and asserting paper, one `intra_evidence_locality_factor` in `calibration.toml` replaces the two `config/calibration.toml` keys, and the factor is applied at combine time (`2026-05-28-locality-aware-combine-spec.md`). The backfill script was reverted (#191). The HTTP twin is `GET /api/v1/alternative-sets/suggestions`. |
+| `2026-05-27-claims-belief-bounds-clamp-design.md` | implemented-with-deviations | #184; `epigraph_ds::measures::clamp_claim_belief_measures`, `MassFunctionRepository::update_claim_belief`, `update_with_evidence_plausibility_one.rs`, `bp_apply_plausibility_bounds.rs` | Not every write site calls the helper: the BP-apply write in `routes/computation.rs` relies on upstream clamping (pinned by `bp_apply_plausibility_bounds.rs`) and is now refused unless an operator flag enables it. No red reproduction of #139 was achieved. |
+| `2026-05-28-locality-aware-combine-spec.md` | implemented | #205; `effective_source_strength` (`edge_factor.rs`), `CalibrationConfig::evidence_type_weight_present`, `effective_source_strength_unit.rs`, `auto_wire_ds_update_recalibration_flows_through_combine` | The combine paths now call the belief-profile wrapper `effective_source_strength_profiled`. The §7 production rollout SQL was not checked. |
+| `2026-05-28-per-frame-evidence-type-weights-spec.md` | implemented | #207; `FrameRepository::get_per_frame_evidence_type_weights`, `set_evidence_type_weight`, `per_frame_evidence_type_weight_override_applied`, `frame_repository_properties.rs` | |
+| `2026-06-02-commit-ingestion-automation-design.md` | implemented-with-deviations | #257; `ingest_git --pr-ingest` (repo, PR and commit claims, `decomposes_to` with `valid_from`, the reference resolver) | The backlog link is a `RESOLVED_BY` edge from the backlog claim to the PR claim, not `resolves`. The Actions trigger (§3) and per-repo rollout (§5) are superseded by `scripts/git_ingest_reconciler.py` (`2026-06-03-plan-3-git-ingest-reconciler-design.md`). |
+| `2026-06-03-cross-source-bootstrap-matching-design.md` | implemented | #271 (merged through #273); `scorer::score_pair` over fired features, `scorer_features.rs`, `[matcher.bands]` `mid = 0.80`, `high = 1.01` | There is no `auto_promote` key in `calibration.toml`; `high = 1.01` keeps promotion unreachable. |
+| `2026-06-03-epigraphv2-theme-system-report-design.md` | implemented | #272 (merged through #273); `scripts/project_to_themes.py`, `theme_pipeline.py`, `theme_lib.py`, `refine_clusters.py --auto`, migration 051 | Whether production runs the pipeline (`docs/ops/theme-v2-promotion-runbook.md`) was not checked. |
+| `2026-06-03-hybrid-recall-design.md` | implemented | #256; migration 050 (`content_tsv`), `ClaimRepository::search_hybrid_scoped`, `search_lexical_scoped`, `HybridHit`, `rrf_score` and `matched_via` on `recall` | Later work added `_since` and in-theme variants and a `theme` value of `matched_via`. |
+| `2026-06-03-link-epistemic-mcp-design.md` | in-progress | #260; `crates/epigraph-mcp/src/tools/link_epistemic.rs`, `("link_epistemic", "claims:write")` in `scope_map.rs` | Per-edge provenance recording (§5 step 6) is not in the tree. It also accepts the neutral `cites` and `qualifies`, dedups `contradicts` and `corroborates` on the unordered pair, and a re-hit wires an edge that has no BBA yet. |
+| `2026-06-03-oauth-provision-email-allowlist-design.md` | implemented-with-deviations | #259 (merged through #262); `email_is_allowed`, `allowed_emails` and `allowed_domains`, `oauth_provision_denied`, `oauth_refresh_denied` | `642909771` (merged through #485) reversed the empty-allowlist default: an empty allowlist provisions nobody unless `EPIGRAPH_ALLOW_ALL_IDENTITIES=true`, and in production it refuses to boot rather than warn. |
+| `2026-06-03-perspective-lens-reads-design.md` | implemented | #264; `tools/lens.rs`, `lensed_belief` on `recall`, `recall_with_context`, `get_claim`, `get_belief`; `list_perspectives` lens maps; `perspective_lens_reads.rs` | |
 | `2026-06-03-plan-2.5-server-side-ingestion-idempotency.md` | implemented | #261; `persist_packet` through `ClaimRepository::create_or_get` (`routes/submit.rs`), `AgentRepository::create_or_get_declaring` (`routes/agents.rs`) | |
 | `2026-06-03-plan-3-git-ingest-reconciler-design.md` | implemented | `scripts/git_ingest_reconciler.py` | Sections 3.5, 3.6, 4 and 5 revised 2026-11-26 (backlog 39dfef78). |
 | `2026-06-15-rdf-triple-matching-experiment-design.md` | implemented | #275; `experiments/rdf-triple-matching/` | The experiment ran and its result was negative (`CONCLUSION.md`); the triple layer stays a stub that reports whether it is populated (`0dcaa51aa`, `09bb5958f`). |
