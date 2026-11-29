@@ -56,8 +56,14 @@
 --     the binaries are deployed fills it; until then edge restriction reads 0
 --     as before.
 --   * `epigraph_foreign_belief_clear(uuid)`: a non-owner's clear leaves the
---     column. Every reader takes it only beside a non-NULL belief, which a
---     clear sets NULL, and the next cache write overwrites it.
+--     column. Every reader takes it only beside a non-NULL cached value
+--     (belief and plausibility for edge restriction, the factor backfill and
+--     the cache-owner audit; `pignistic_prob` for the sheaf reads), all of
+--     which a clear sets NULL, and the next cache write overwrites it.
+--   * The belief-cache snapshot / wave-restore tool (`epigraph-cli`
+--     `belief_cache.rs`) records and restores seven cache columns, not this
+--     one: restoring a recompute wave puts belief back and leaves the
+--     open-world mass the wave wrote (README entry 367).
 --
 -- ===================================================================
 -- UNDO: `docs/runbooks/367-undo.sql`.

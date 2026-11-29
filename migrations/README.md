@@ -5585,7 +5585,11 @@ the commit that closes it. No block is open.
   `epigraph_app` and `epigraph_maintenance`. The seven-argument definer stays callable, so an older
   binary keeps writing (without the column) until it is replaced. A non-owner's clear
   (`epigraph_foreign_belief_clear`) leaves the column; every reader takes it only beside a non-NULL
-  belief. Pinned by `epigraph-db/tests/open_world_mass_writer.rs` (owner and non-owner writes, the
+  cached value (belief and plausibility, or `pignistic_prob` for the sheaf reads), which a clear
+  sets NULL. The belief-cache wave restore (`epigraph-cli` `belief_cache.rs`) records and restores
+  seven columns, not this one, so rolling a recompute wave back restores belief and leaves the
+  open-world mass the wave wrote; a full rollback of the column is `UPDATE claims SET
+  open_world_mass = 0` on the restored claims, then the restore's downstream re-wire. Pinned by `epigraph-db/tests/open_world_mass_writer.rs` (owner and non-owner writes, the
   audit, the declined write, the FA09 refusals, the seven-argument call, the catalog shape, the
   undo), `epigraph-engine/tests/open_world_mass_cache.rs` (the combine recompute) and
   `epigraph-engine/tests/atom_fold.rs` (the AEF write). Undo: `docs/runbooks/367-undo.sql` (drops
