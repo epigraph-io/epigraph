@@ -1,10 +1,10 @@
 //! Schema contract for the group-tenancy tables created by
 //! `migrations/060_group_tenancy_tables.sql`.
 //!
-//! **Why this file exists.** Every repository that reads these eight tables —
+//! **Why this file exists.** Every repository that reads these tables —
 //! `claim_encryption`, `claim_version_encryption`, `edge_encryption`,
-//! `evidence_encryption`, `group`, `group_key_epoch`, `group_membership`,
-//! `pattern_template` — uses the *runtime* `sqlx::query` / `query_as` forms, not
+//! `evidence_encryption`, `group`, `group_key_epoch`, `group_membership` — uses
+//! the *runtime* `sqlx::query` / `query_as` forms, not
 //! the `query!` macros. Runtime queries are never checked against the offline
 //! (`.sqlx/`) prepare cache, so a column renamed or dropped in a later migration
 //! is invisible to `SQLX_OFFLINE=true cargo check` and surfaces as a 42703 at
