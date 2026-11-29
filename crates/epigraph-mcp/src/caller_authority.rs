@@ -1,15 +1,15 @@
 //! The ONE reading of "which transport is this tool call on, and what does
 //! that change about who may touch a row" (backlog c1fc8d8c).
 //!
-//! # Resolved once, in `call_tool`
+//! # Where the transport is decided, and what this type is not yet
 //!
-//! `server.rs::call_tool` decides the transport once per request: an HTTP
-//! request carries `http::request::Parts` (`is_http_call`), and only an HTTP
-//! request can hand a tool an `AuthContext` (copied out of those `Parts` into
-//! the tool's extensions). An HTTP request WITHOUT one never reaches a tool:
-//! the `is_http_call` gate's `enforce_tool_scope` refuses it before dispatch
+//! `server.rs::call_tool` decides the transport per request: an HTTP request
+//! carries `http::request::Parts` (`is_http_call`), and only an HTTP request
+//! can hand a tool an `AuthContext` (copied out of those `Parts` into the
+//! tool's extensions). An HTTP request WITHOUT one never reaches a tool: the
+//! `is_http_call` gate's `enforce_tool_scope` refuses it before dispatch
 //! (`tests/http_calls_cannot_reach_a_tool_without_an_auth_context.rs` pins
-//! that). So the `Option<&AuthContext>` a tool receives IS that resolution:
+//! that). So the `Option<&AuthContext>` a tool receives carries that decision:
 //!
 //! * `Some(auth)`: the authenticated (HTTP) transport, the caller named by its
 //!   token;
@@ -17,10 +17,18 @@
 //!   boundary, and the operator CLIs that drive the tool functions directly.
 //!
 //! [`CallerAuthority`] names that answer, so every transport-dependent rule
-//! asks one predicate ([`CallerAuthority::is_http`] /
+//! that moved onto it asks one predicate ([`CallerAuthority::is_http`] /
 //! [`CallerAuthority::is_stdio`]) or one gate ([`CallerAuthority::must_own`])
 //! instead of an ad hoc `auth.is_some()`. `tests/caller_authority_ratchet.rs`
-//! keeps those ad hoc tests from coming back in the tool modules.
+//! keeps those ad hoc tests from coming back.
+//!
+//! It is NOT yet resolved once: each site rebuilds it with
+//! [`CallerAuthority::of`] from the `Option` it was handed, and `call_tool`
+//! still builds its own, parallel `server::ToolCaller` (`Stdio` /
+//! `Http(Option<&AuthContext>)`) for the `tool.invoked` events. Resolving one
+//! value in `call_tool`, folding the two types together, and moving the
+//! remaining `let Some(..) = auth else` transport branches onto it is the open
+//! half of backlog c1fc8d8c.
 //!
 //! # The rules it carries
 //!
@@ -46,8 +54,9 @@ use crate::server::EpiGraphMcpFull;
 use crate::tools::claims::OwnershipGrant;
 use crate::write_identity::WriteIdentity;
 
-/// The transport a tool call runs on, as `call_tool` resolved it (see the
-/// module doc), with the caller's token on the authenticated one.
+/// The transport a tool call runs on, read off the `Option<&AuthContext>`
+/// `call_tool` handed the tool (see the module doc), with the caller's token
+/// on the authenticated one.
 #[derive(Debug, Clone, Copy)]
 pub enum CallerAuthority<'a> {
     /// No `AuthContext`: stdio, or an operator CLI driving a tool function.
