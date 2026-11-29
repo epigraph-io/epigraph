@@ -23,6 +23,9 @@
 //! non-zero when atoms were sampled but every one errored, so a timer whose
 //! NLI service is down fails instead of reporting an empty run.
 //!
+//! Runs daily from `epigraph-atom-faithfulness-audit.timer` (a template ships
+//! in `deploy/systemd/`, as a dry run; add `--apply` once calibrated).
+//!
 //! Usage:
 //!     atom_faithfulness_audit                        # dry run, last day, 200 atoms
 //!     atom_faithfulness_audit --window 7d --sample 500
