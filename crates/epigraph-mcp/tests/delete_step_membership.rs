@@ -129,7 +129,7 @@ async fn read_order(pool: &PgPool, viewer: &epigraph_db::Viewer, id: Uuid) -> Ve
 
 async fn delete(pool: &PgPool, canonical: &str, lineage: Uuid) -> Result<Vec<Uuid>, StepOpError> {
     let mut tx = pool.begin().await.expect("begin");
-    let r = delete_step(&mut tx, canonical, lineage).await?;
+    let r = delete_step(&mut tx, None, canonical, lineage).await?;
     tx.commit().await.expect("commit");
     Ok(r.retired_edge_ids)
 }
@@ -372,6 +372,92 @@ async fn placed_and_attributed(
         .await
         .expect("plan_step_claim_ids");
     (placed, attributed)
+}
+
+/// Deleting a step keeps the chain around it. `X` is inserted at slot 0, so
+/// its membership edge carries no `plan_index` and only the `step_follows`
+/// chain `X -> A -> B -> C` places it. Deleting `A` must leave `X, B, C`: the
+/// step is gone from the plan, not the link between its neighbours. Without
+/// one, `X` is an isolated, unindexed step and every reader sorts it last.
+#[sqlx::test(migrations = "../../migrations")]
+async fn deleting_a_step_keeps_its_neighbours_in_order(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let (caller, _group) = fixture::seed_agent_with_group(&pool, "delete-step-chain").await;
+    let canonical = format!("delete-step-chain-{}", Uuid::new_v4());
+    let wf = ingest(&pool, &viewer, &canonical, &[A, B, C]).await;
+    assert_eq!(add_index(&pool, caller, &canonical, X, Some(0)).await, 0);
+    assert_eq!(
+        read_order(&pool, &viewer, wf).await,
+        [X, A, B, C],
+        "PRECONDITION"
+    );
+
+    let (_, a_lineage, _, _) = step(&pool, wf, A).await;
+    delete(&pool, &canonical, a_lineage)
+        .await
+        .expect("delete A");
+    let (x, _, _, _) = step(&pool, wf, X).await;
+    let (b, _, _, _) = step(&pool, wf, B).await;
+    let (c, _, _, _) = step(&pool, wf, C).await;
+
+    assert_eq!(
+        read_order(&pool, &viewer, wf).await,
+        [X, B, C],
+        "find_workflow order"
+    );
+    let (placed, attributed) = placed_and_attributed(&pool, &viewer, wf).await;
+    assert_eq!(placed, [x, b, c], "ordered_steps, where add_step places");
+    assert_eq!(attributed, [x, b, c], "the outcome reports' step mapping");
+
+    assert_eq!(add_index(&pool, caller, &canonical, W, Some(1)).await, 1);
+    assert_eq!(
+        read_order(&pool, &viewer, wf).await,
+        [X, W, B, C],
+        "add_step(position = 1) lands at the slot it reports"
+    );
+}
+
+/// A deleted step re-added at a position other than the tail lands there. Its
+/// old `step_follows` edges (`A -> B`, `B -> C`) must not survive beside the
+/// new `B -> A`: together they are a cycle, every reader falls back to
+/// `plan_index` order and lists the unindexed `B` last, while `add_step`
+/// reports slot 0.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deleted_step_re_added_at_the_head_lands_there(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let (caller, _group) = fixture::seed_agent_with_group(&pool, "delete-step-readd-head").await;
+    let canonical = format!("delete-step-readd-head-{}", Uuid::new_v4());
+    let wf = ingest(&pool, &viewer, &canonical, &[A, B, C]).await;
+    let (_, b_lineage, _, _) = step(&pool, wf, B).await;
+    delete(&pool, &canonical, b_lineage)
+        .await
+        .expect("delete B");
+    assert_eq!(read_order(&pool, &viewer, wf).await, [A, C]);
+
+    assert_eq!(add_index(&pool, caller, &canonical, B, Some(0)).await, 0);
+    assert_eq!(
+        read_order(&pool, &viewer, wf).await,
+        [B, A, C],
+        "re-added at slot 0"
+    );
+    let (a, _, _, _) = step(&pool, wf, A).await;
+    let (b, _, _, _) = step(&pool, wf, B).await;
+    let (c, _, _, _) = step(&pool, wf, C).await;
+    let (placed, _) = placed_and_attributed(&pool, &viewer, wf).await;
+    assert_eq!(placed, [b, a, c], "ordered_steps agrees");
+
+    // And re-added between two steps: delete it again, put it back at slot 1.
+    let (_, b_lineage, _, _) = step(&pool, wf, B).await;
+    delete(&pool, &canonical, b_lineage)
+        .await
+        .expect("delete B again");
+    assert_eq!(read_order(&pool, &viewer, wf).await, [A, C]);
+    assert_eq!(add_index(&pool, caller, &canonical, B, Some(1)).await, 1);
+    assert_eq!(
+        read_order(&pool, &viewer, wf).await,
+        [A, B, C],
+        "re-added at slot 1"
+    );
 }
 
 /// Two retired edges on one ordinal: `C` is deleted, the appended `X` takes

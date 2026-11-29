@@ -257,11 +257,13 @@ pub async fn add_step(
 /// generations may share, is not written (backlog 99f6dd92; see
 /// `epigraph_ingest_executor::delete_step`).
 ///
-/// Same stamp as [`add_step`], the caller's own: the edges UPDATE policy's
-/// `WITH CHECK` governs the retirement, so the caller must write the group
-/// that owns the plan's `executes` edge (it takes the plan's tenancy,
-/// migration 219). A refused or filtered write is `StepNotWritable`, and
-/// nothing is written.
+/// Same stamp as [`add_step`], the caller's own. The retirement runs through
+/// migration 364's definer `epigraph_retire_plan_members`, which admits a
+/// session that writes the `workflows` row's owner group, or the owner or
+/// co-owner group of each membership edge; anyone else is `StepNotWritable`,
+/// and nothing is written. The `step_follows` edge that then links the
+/// step's neighbours is an ordinary INSERT on that stamp, signed by this
+/// server's key.
 pub async fn delete_step(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -270,6 +272,9 @@ pub async fn delete_step(
 ) -> Result<CallToolResult, McpError> {
     let lineage = parse_uuid(&params.step_lineage_id)?;
     let caller = server.write_identity(auth, viewer).await?;
+    // The bridge `step_follows` edge `delete_step` may write is attested by the
+    // server's own key, resolved before the transaction begins (as `add_step`).
+    let edge_key = server.edge_signing_key().await?;
     let mut tx =
         crate::claim_helper::begin_caller_workflow_tx(server, caller, "delete_step").await?;
     // H3 (batch H-b); see `add_step`.
@@ -283,9 +288,14 @@ pub async fn delete_step(
         "delete_step",
     )
     .await?;
-    let r = epigraph_ingest_executor::delete_step(&mut tx, &params.canonical_name, lineage)
-        .await
-        .map_err(map_step_err)?;
+    let r = epigraph_ingest_executor::delete_step(
+        &mut tx,
+        Some(edge_key),
+        &params.canonical_name,
+        lineage,
+    )
+    .await
+    .map_err(map_step_err)?;
     // The arm that admitted the caller is recorded with the write: the admin
     // arm's audit row, or the provenance row of any other arm (stdio included,
     // backlog 222289f3).

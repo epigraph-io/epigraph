@@ -1105,13 +1105,25 @@ async fn the_operators_linked_agent_writes_where_the_system_agent_did_but_as_its
         claim_row(&pool, added).await,
         (w.c, "public".into(), w.op_g)
     );
-    let lineage = step_lineage(&pool, legacy_steps[0].0).await;
+    // The MIDDLE step (`s0 -> s1 -> added`), so the delete also links its
+    // neighbours with a `step_follows` edge written on the caller's stamp.
+    let lineage = step_lineage(&pool, legacy_steps[1].0).await;
     let deleted = via
         .delete_step(LEGACY, lineage)
         .await
         .expect("soft-delete a system-authored step");
-    assert_eq!(deleted, legacy_steps[0].0);
+    assert_eq!(deleted, legacy_steps[1].0);
     assert!(soft_deleted(&pool, deleted).await);
+    let bridged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'step_follows'",
+    )
+    .bind(legacy_steps[0].0)
+    .bind(added)
+    .fetch_one(&pool)
+    .await
+    .expect("count the bridge");
+    assert_eq!(bridged, 1, "the deleted step's neighbours are linked");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

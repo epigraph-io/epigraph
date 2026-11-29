@@ -5606,6 +5606,9 @@ the commit that closes it. No block is open.
   definers, drops the new one and the column; `executes` edges a 364 `delete_step` retired stay retired, and the
   pre-364 readers do not filter on them). **Deploy order:** migrate, then deploy the binary, then
   re-run section 3 (a deprecation the old binary made in between wrote 0.05 and no `retired_at`).
+  `delete_step` now also links the deleted step's neighbours with a signed `step_follows` edge
+  (the chain does not split where it was), and an `add_step` that puts a deleted step back first
+  removes the `step_follows` edges of its old slot.
   **Measure** before applying: the count of `workflows` rows at the sentinel, and of head
   `executes` edges into current level-2 claims at the sentinel without the marker (the second is
   the population whose old "soft delete" becomes a removal from the plan). Optional afterwards:

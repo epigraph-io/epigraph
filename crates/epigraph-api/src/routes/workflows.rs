@@ -4123,10 +4123,14 @@ pub async fn delete_step(
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows/steps/delete").await?;
     let authority =
         require_api_workflow_authority(&mut tx, &auth, &viewer, &req.canonical_name).await?;
-    let r =
-        epigraph_ingest_executor::delete_step(&mut tx, &req.canonical_name, req.step_lineage_id)
-            .await
-            .map_err(map_step_err)?;
+    let r = epigraph_ingest_executor::delete_step(
+        &mut tx,
+        state.edge_signing_key(),
+        &req.canonical_name,
+        req.step_lineage_id,
+    )
+    .await
+    .map_err(map_step_err)?;
     if let (Some((head, grant)), Some(acting)) = (authority, auth.agent_id) {
         let details = serde_json::json!({
             "canonical_name": req.canonical_name,

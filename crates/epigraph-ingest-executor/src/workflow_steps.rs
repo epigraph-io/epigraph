@@ -236,6 +236,14 @@ pub async fn ordered_steps(
     conn: &mut sqlx::PgConnection,
     workflow_id: Uuid,
 ) -> Result<Vec<Uuid>, StepOpError> {
+    Ok(ordered_steps_with_follows(conn, workflow_id).await?.0)
+}
+
+/// [`ordered_steps`], with the `step_follows` pairs it walked.
+async fn ordered_steps_with_follows(
+    conn: &mut sqlx::PgConnection,
+    workflow_id: Uuid,
+) -> Result<(Vec<Uuid>, Vec<(Uuid, Uuid)>), StepOpError> {
     let sql = format!(
         "SELECT c.id FROM claims c \
          JOIN edges e ON e.target_id = c.id AND e.source_type = 'workflow' \
@@ -250,7 +258,7 @@ pub async fn ordered_steps(
         .fetch_all(&mut *conn)
         .await?;
     if all.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], vec![]));
     }
     let follows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT source_id, target_id FROM edges \
@@ -260,9 +268,96 @@ pub async fn ordered_steps(
     .bind(&all)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(epigraph_db::WorkflowRepository::order_by_step_follows(
-        &all, &follows,
-    ))
+    let order = epigraph_db::WorkflowRepository::order_by_step_follows(&all, &follows);
+    Ok((order, follows))
+}
+
+/// The `step_follows` pairs that keep `chain` linked once the steps in
+/// `removed` leave it: one `p -> n` for each surviving `p` whose edges reach
+/// exactly one surviving `n` through removed steps only (`p -> r -> n`, or a
+/// run `p -> r1 -> r2 -> n`).
+///
+/// Without it a deleted step splits its path in two: the readers ignore every
+/// pair with an end outside the plan, so `p` and `n` are unlinked, and an
+/// unindexed `n` (an `add_step` insert) or the whole tail after it sorts by
+/// `plan_index` instead of by the chain. Only real edges are bridged, so a
+/// path break (a phase boundary, a step the session cannot see) stays a
+/// break. A bridge is not written when `p -> n` already exists, when `n -> p`
+/// does (it would close a cycle), or when two survivors would both bridge
+/// into one `n` (a fork); a fork or cycle in `follows` already sends the
+/// readers back to plan order, and a bridge would not change that.
+fn bridges_around(
+    chain: &[Uuid],
+    removed: &std::collections::HashSet<Uuid>,
+    follows: &[(Uuid, Uuid)],
+) -> Vec<(Uuid, Uuid)> {
+    let in_chain: std::collections::HashSet<Uuid> = chain.iter().copied().collect();
+    let mut existing: std::collections::HashSet<(Uuid, Uuid)> = std::collections::HashSet::new();
+    let mut succ: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for &(a, b) in follows {
+        if a != b && in_chain.contains(&a) && in_chain.contains(&b) && existing.insert((a, b)) {
+            succ.entry(a).or_default().push(b);
+        }
+    }
+    let successors = |id: &Uuid| succ.get(id).map(Vec::as_slice).unwrap_or(&[]);
+    let mut found: Vec<(Uuid, Uuid)> = Vec::new();
+    for &p in chain.iter().filter(|id| !removed.contains(*id)) {
+        let mut stack: Vec<Uuid> = successors(&p)
+            .iter()
+            .copied()
+            .filter(|n| removed.contains(n))
+            .collect();
+        let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        let mut reached: Vec<Uuid> = Vec::new();
+        while let Some(r) = stack.pop() {
+            if !seen.insert(r) {
+                continue;
+            }
+            for &n in successors(&r) {
+                if removed.contains(&n) {
+                    stack.push(n);
+                } else if n != p && !reached.contains(&n) {
+                    reached.push(n);
+                }
+            }
+        }
+        if let [n] = reached.as_slice() {
+            found.push((p, *n));
+        }
+    }
+    let mut into: HashMap<Uuid, usize> = HashMap::new();
+    for (_, n) in &found {
+        *into.entry(*n).or_default() += 1;
+    }
+    found
+        .into_iter()
+        .filter(|(p, n)| {
+            into[n] == 1 && !existing.contains(&(*p, *n)) && !existing.contains(&(*n, *p))
+        })
+        .collect()
+}
+
+/// The `step_follows` pairs between `step` and a member of `chain`, either
+/// direction, retracted rows included (the readers count them).
+async fn follows_with_chain(
+    conn: &mut sqlx::PgConnection,
+    step: Uuid,
+    chain: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, StepOpError> {
+    if chain.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(sqlx::query_as(
+        "SELECT DISTINCT source_id, target_id FROM edges \
+         WHERE relationship = 'step_follows' \
+           AND ((source_id = $1 AND target_id = ANY($2::uuid[])) \
+             OR (target_id = $1 AND source_id = ANY($2::uuid[]))) \
+         ORDER BY source_id, target_id",
+    )
+    .bind(step)
+    .bind(chain)
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 // ── plan_index for an added step ────────────────────────────────────────────
@@ -530,6 +625,22 @@ pub async fn add_step(
     };
     let plan_index = plan_placement(position == chain.len(), &plan);
 
+    // A step put back after `delete_step` took it out of this plan (its claim
+    // id is content-addressed per `canonical_name`, so it is the same row)
+    // still has the `step_follows` edges of its old slot: `delete_step`
+    // retires the membership edge and bridges its neighbours, but leaves those
+    // pairs, which the readers ignore while the step is out of the plan. Back
+    // in, beside the edges of its new slot, they would fork the chain or close
+    // a cycle, and every reader would fall back to `plan_index` order. So they
+    // are removed first, with the same rule as the insert's rewire: refused
+    // when this session may not remove one, kept when another workflow row
+    // executes both ends (that row's chain).
+    for (u, v) in follows_with_chain(&mut *conn, step_claim_id, &chain).await? {
+        if !pair_executed_elsewhere(&mut *conn, workflow_id, u, v).await? {
+            remove_follows_pair(&mut *conn, u, v).await?;
+        }
+    }
+
     // A mid-chain insert first removes `prev -> next`, and REFUSES before
     // writing anything if it could not: under row security (115's owner-scoped
     // DELETE) a DELETE the session may not make matches zero rows and reports
@@ -727,6 +838,23 @@ pub async fn add_step(
         }
     }
 
+    // An existing claim can carry `step_follows` edges this call may not
+    // remove (another generation of the name executes both ends). If those
+    // put it anywhere but `position`, the slot this call would report is not
+    // the one the readers show: refuse, and the caller's transaction is
+    // rolled back.
+    if !claim_created {
+        let placed = ordered_steps(&mut *conn, workflow_id).await?;
+        if placed.get(position) != Some(&step_claim_id) {
+            return Err(StepOpError::Invalid(format!(
+                "step {step_claim_id} cannot be put back at position {position} of \
+                 {canonical_name:?}: step_follows edges another generation of this workflow \
+                 shares with it would place it elsewhere; nothing was written. Add it at \
+                 another position, or ingest a new generation"
+            )));
+        }
+    }
+
     Ok(AddStepResult {
         workflow_id,
         step_claim_id,
@@ -745,7 +873,10 @@ pub async fn add_step(
 /// head workflow (its highest generation): retire every in-force `executes`
 /// edge from that workflow into a claim of the lineage (`valid_to = now()`,
 /// through migration 364's `epigraph_retire_plan_members`,
-/// [`epigraph_db::WorkflowRepository::retire_plan_members`]).
+/// [`epigraph_db::WorkflowRepository::retire_plan_members`]), then link the
+/// steps it stood between (`bridges_around`), so the chain does not split
+/// where it was. The bridge edge is attested at INSERT by `key`, as
+/// [`add_step`]'s edges are.
 ///
 /// Lifecycle lives on the membership edge, not in the belief column (backlog
 /// 99f6dd92): the step claim's `truth_value` is not written, and the claim
@@ -762,6 +893,7 @@ pub async fn add_step(
 /// transaction is the unit.
 pub async fn delete_step(
     conn: &mut sqlx::PgConnection,
+    key: Option<epigraph_db::repos::EdgeSigningKey<'_>>,
     canonical_name: &str,
     step_lineage_id: Uuid,
 ) -> Result<DeleteStepResult, StepOpError> {
@@ -798,6 +930,8 @@ pub async fn delete_step(
         step_claim_id: claim_id,
         lineage: step_lineage_id,
     };
+    // The chain as the readers walk it, read BEFORE the step leaves it.
+    let (chain, follows) = ordered_steps_with_follows(&mut *conn, workflow_id).await?;
     let retired_edge_ids: Vec<Uuid> = members.iter().map(|(edge, _)| *edge).collect();
     epigraph_db::WorkflowRepository::retire_plan_members(
         &mut *conn,
@@ -809,6 +943,27 @@ pub async fn delete_step(
         Some(code) if code == "42501" => not_writable(),
         _ => StepOpError::Db(e),
     })?;
+
+    // Then link the neighbours the step joined, AFTER the retirement admitted
+    // the caller (a refused session gets `StepNotWritable`, not an edge
+    // refusal). The step's own pairs stay; the readers ignore them while it is
+    // out of the plan, and `add_step` removes them if it is put back.
+    let removed: std::collections::HashSet<Uuid> = members.iter().map(|(_, c)| *c).collect();
+    for (prev, next) in bridges_around(&chain, &removed, &follows) {
+        epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+            &mut *conn,
+            key,
+            prev,
+            "claim",
+            next,
+            "claim",
+            "step_follows",
+            Some(serde_json::json!({})),
+            None,
+            None,
+        )
+        .await?;
+    }
 
     Ok(DeleteStepResult {
         workflow_id,
@@ -862,5 +1017,59 @@ mod tests {
         );
         assert_eq!(plan_placement(true, &plan(Some(999_999_999), true)), None);
         assert_eq!(plan_placement(true, &plan(Some(u32::MAX), true)), None);
+    }
+
+    fn ids(n: u128) -> Vec<Uuid> {
+        (1..=n).map(Uuid::from_u128).collect()
+    }
+
+    fn set(v: &[Uuid]) -> std::collections::HashSet<Uuid> {
+        v.iter().copied().collect()
+    }
+
+    /// `a -> b -> c` with `b` deleted: `a -> c`, so the chain does not split.
+    #[test]
+    fn a_deleted_step_bridges_its_neighbours() {
+        let v = ids(3);
+        let (a, b, c) = (v[0], v[1], v[2]);
+        assert_eq!(bridges_around(&v, &set(&[b]), &[(a, b), (b, c)]), [(a, c)]);
+    }
+
+    /// A run of deleted steps is crossed in one bridge.
+    #[test]
+    fn a_run_of_deleted_steps_is_one_bridge() {
+        let v = ids(4);
+        let (a, b, c, d) = (v[0], v[1], v[2], v[3]);
+        assert_eq!(
+            bridges_around(&v, &set(&[b, c]), &[(a, b), (b, c), (c, d)]),
+            [(a, d)]
+        );
+    }
+
+    /// The head or the tail of a path has one neighbour: nothing to bridge.
+    /// Nor across a path break (no edge `b -> c`: a phase boundary).
+    #[test]
+    fn an_end_of_a_path_or_a_break_is_not_bridged() {
+        let v = ids(4);
+        let (a, b, c, d) = (v[0], v[1], v[2], v[3]);
+        let follows = [(a, b), (c, d)];
+        assert!(bridges_around(&v, &set(&[a]), &follows).is_empty());
+        assert!(bridges_around(&v, &set(&[b]), &follows).is_empty());
+        assert!(bridges_around(&v, &set(&[c]), &follows).is_empty());
+    }
+
+    /// No bridge that already exists, closes a two-cycle, or forks into one
+    /// step from two survivors.
+    #[test]
+    fn no_bridge_duplicates_reverses_or_forks() {
+        let v = ids(4);
+        let (a, b, c, d) = (v[0], v[1], v[2], v[3]);
+        let r = set(&[b]);
+        assert!(bridges_around(&v, &r, &[(a, b), (b, c), (a, c)]).is_empty());
+        assert!(bridges_around(&v, &r, &[(a, b), (b, c), (c, a)]).is_empty());
+        assert!(bridges_around(&v, &r, &[(a, b), (d, b), (b, c)]).is_empty());
+        // A pair with an end outside the chain is not followed.
+        let outside = Uuid::from_u128(99);
+        assert!(bridges_around(&v, &r, &[(a, b), (b, outside)]).is_empty());
     }
 }
