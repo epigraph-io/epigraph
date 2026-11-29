@@ -90,6 +90,10 @@
 //!         [--visibility keep|group] [--from-visibility public|group] \
 //!         --manifest-out reown-wf-1.jsonl [--apply --confirm-count N --ruling TEXT \
 //!         --reason TEXT]
+//!     epigraph-operator reown-workflows --lineage NAME --expect-target-head <workflow-uuid> \
+//!         --target-group <uuid> --operator <uuid> [--from-group <uuid>] --visibility group \
+//!         --manifest-out reown-wf-2.jsonl [--apply --confirm-count N --ruling TEXT \
+//!         --reason TEXT]
 //!     epigraph-operator reown-reverse --manifest reown-wf-1.jsonl [--apply]
 //!     epigraph-operator set-workflow-submitter (--ids-file F | --canonical-names-file F | \
 //!         --without-submitter) --submitter <agent> --operator <uuid> [--force-reassign] \
@@ -1139,8 +1143,26 @@ enum Command {
     ReownWorkflows {
         /// One `workflows.canonical_name` per line (`#` comments and blank
         /// lines ignored); only these lineages are ever touched.
-        #[arg(long)]
-        canonical_names_file: PathBuf,
+        #[arg(long, required_unless_present = "lineage", conflicts_with = "lineage")]
+        canonical_names_file: Option<PathBuf>,
+        /// Move ONE lineage into a target that already owns a generation of
+        /// it (a lineage every other act holds by design: the target may own
+        /// it natively). A catch-up MOVE (needs `--visibility group`, never
+        /// `--from-visibility group` or `--after-manifest`): the source's
+        /// public and private generations and their own rows narrow into the
+        /// target's private state beside the target's generations, which are
+        /// recorded as seen and never written. The dry run lists the source's
+        /// generations, the target's, and the target's head (its highest
+        /// generation there); a run is refused, with nothing written, unless
+        /// that head is `--expect-target-head`. A sealed row holds the
+        /// lineage. Audited and reversed exactly like every reown-workflows
+        /// act.
+        #[arg(long, requires = "expect_target_head")]
+        lineage: Option<String>,
+        /// With `--lineage`: the target's head of the lineage (a `workflows`
+        /// id) that the operator reviewed in the dry run.
+        #[arg(long, requires = "lineage")]
+        expect_target_head: Option<Uuid>,
         /// The team group the lineages move into: active, `kind = 'team'`, and
         /// `--operator` is a live admin of it. Or the source group itself, for
         /// an in-place narrowing (needs `--visibility group`).
@@ -1716,6 +1738,8 @@ async fn main_inner() -> anyhow::Result<i32> {
     // reown-workflows' options, likewise refused before any connection.
     let reown_wf_opts = if let Command::ReownWorkflows {
         canonical_names_file,
+        lineage,
+        expect_target_head,
         target_group,
         visibility,
         from_visibility,
@@ -1734,6 +1758,8 @@ async fn main_inner() -> anyhow::Result<i32> {
     {
         let o = reown_workflows::Options {
             names_file: canonical_names_file.clone(),
+            lineage: lineage.clone(),
+            expect_target_head: *expect_target_head,
             target: *target_group,
             operator: *op,
             from_group: *from_group,
@@ -1750,7 +1776,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout: lock_timeout.clone(),
         };
         reown_workflows::validate(&o)?;
-        let names = reown_workflows::read_names_file(canonical_names_file)?;
+        let names = reown_workflows::read_names(&o)?;
         Some((o, names))
     } else {
         None
