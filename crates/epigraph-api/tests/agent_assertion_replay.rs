@@ -3,8 +3,9 @@
 //!
 //! The assertion is `timestamp || nonce || Ed25519(timestamp || nonce)` and is
 //! accepted for 300 seconds after its timestamp. Before 213 nothing recorded
-//! the nonce, so one captured assertion minted an access token and a 24-hour
-//! refresh token as often as it was replayed inside that window. Driven
+//! the nonce, so one captured assertion minted an access token (and, before
+//! the grant stopped issuing them, a 24-hour refresh token) as often as it
+//! was replayed inside that window. Driven
 //! through the real `/oauth/token` route against a `#[sqlx::test]` database:
 //!
 //! * `client_credentials`: the same assertion twice -> 200, then 400
@@ -17,6 +18,8 @@
 //!   `invalid_client`, an assertion replayed after one successful refresh ->
 //!   400 `invalid_client` (RFC 6749 section 5.2, backlog 31d799b3), and each
 //!   refusal leaves the presented refresh token usable with a fresh assertion.
+//!   The chains are LEGACY ones, seeded as `client_credentials` opened them
+//!   before it stopped issuing refresh tokens (backlog f78376c5).
 //!
 //! Version 2 (backlog bada894d, 950696a1 step 2): the same 88 bytes, the
 //! signature over `epigraph_crypto::oauth_assertion_message(issuer, ts,
@@ -179,6 +182,33 @@ async fn post_token(app: &Router, body: Value) -> (StatusCode, Value) {
     )
 }
 
+/// A LEGACY chain of the agent client `client_id`, seeded as
+/// `client_credentials` wrote one before it stopped issuing refresh tokens
+/// (RFC 6749 section 4.4.3, backlog f78376c5): 32 random bytes, hex on the
+/// wire, the BLAKE3 hash stored with the client's granted scopes, no family.
+/// Such chains stay live in a deployed database until they lapse or are
+/// revoked, and the refresh grant still authenticates the agent on them.
+/// Returns the hex token.
+async fn legacy_chain(pool: &PgPool, client_id: &str) -> String {
+    let (client, scopes): (Uuid, Vec<String>) =
+        sqlx::query_as("SELECT id, granted_scopes FROM oauth_clients WHERE client_id = $1")
+            .bind(client_id)
+            .fetch_one(pool)
+            .await
+            .expect("the client row");
+    let raw: [u8; 32] = rand::random();
+    epigraph_db::repos::refresh_token::RefreshTokenRepository::create(
+        pool,
+        blake3::hash(&raw).as_bytes(),
+        client,
+        &scopes,
+        chrono::Utc::now() + chrono::Duration::hours(24),
+    )
+    .await
+    .expect("seed a legacy client_credentials chain");
+    hex::encode(raw)
+}
+
 fn refresh_token_of(body: &Value) -> String {
     body["refresh_token"]
         .as_str()
@@ -253,7 +283,7 @@ async fn a_replayed_assertion_is_refused_on_the_refresh_grant(pool: PgPool) {
     let minted_with = fresh_assertion(&key);
     let (status, body) = post_token(&app, credentials_grant(&client_id, &minted_with)).await;
     assert_eq!(status, StatusCode::OK, "client_credentials: {body}");
-    let r0 = refresh_token_of(&body);
+    let r0 = legacy_chain(&pool, &client_id).await;
 
     // The assertion spent on client_credentials cannot authenticate a refresh.
     let (status, body) = post_token(&app, refresh_grant(&r0, &client_id, &minted_with)).await;
@@ -348,7 +378,8 @@ async fn an_assertion_spent_on_one_spelling_of_a_key_is_refused_on_another(pool:
 /// signature under `client_id` and never read `agents.key_kind`.
 ///
 /// Calibration on the SAME client: while the agent row is `ed25519` the
-/// assertion mints (and yields a refresh chain), so the refusals after the
+/// assertion mints (a legacy chain of the client stands in for the refresh
+/// chain the grant no longer opens), so the refusals after the
 /// row is re-marked are a function of `key_kind`, not of the client or key.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seed_derived_agent_key_cannot_authenticate(pool: PgPool) {
@@ -364,7 +395,7 @@ async fn a_seed_derived_agent_key_cannot_authenticate(pool: PgPool) {
         StatusCode::OK,
         "calibration: as an ed25519 row the key mints: {body}"
     );
-    let refresh = refresh_token_of(&body);
+    let refresh = legacy_chain(&pool, &client_id).await;
 
     // The operator's repair: the row is marked for what its key is.
     sqlx::query("UPDATE agents SET key_kind = 'seed-derived' WHERE public_key = $1")
@@ -505,7 +536,7 @@ async fn a_v2_assertion_mints_once_and_its_replay_is_refused(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let refresh = refresh_token_of(&body);
+    let refresh = legacy_chain(&pool, &client_id).await;
     let (status, body) = post_token(
         &app,
         refresh_grant(&refresh, &client_id, &v2_assertion_for(&key, ISSUER)),
@@ -624,7 +655,7 @@ async fn a_v1_assertion_is_refused_under_refuse(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "calibration: v2 mints: {body}");
-    let refresh = refresh_token_of(&body);
+    let refresh = legacy_chain(&pool, &client_id).await;
 
     let (status, body) = post_token(
         &app,

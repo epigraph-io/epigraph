@@ -117,6 +117,27 @@ async fn service_client_with_status(pool: &PgPool, status: &str) -> (Uuid, Strin
     (id, client_id, secret)
 }
 
+/// A LEGACY chain of the client whose row id is `client`, inserted as
+/// `client_credentials` wrote one before it stopped issuing refresh tokens
+/// (RFC 6749 section 4.4.3, backlog f78376c5): the BLAKE3 hash of 32 bytes
+/// stored with the client's granted scopes, no family. Such chains stay live
+/// in a deployed database until they lapse or are revoked. Returns the hex
+/// token the refresh grant takes.
+async fn legacy_chain(pool: &PgPool, client: Uuid) -> String {
+    let raw: [u8; 32] = *blake3::hash(Uuid::new_v4().as_bytes()).as_bytes();
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, client_id, scopes, expires_at) \
+         SELECT $1, id, granted_scopes, now() + interval '1 day' \
+           FROM oauth_clients WHERE id = $2",
+    )
+    .bind(blake3::hash(&raw).as_bytes().as_slice())
+    .bind(client)
+    .execute(pool)
+    .await
+    .expect("a legacy client_credentials chain");
+    hex::encode(raw)
+}
+
 /// `POST /oauth/token` with `body`: `(status, body)`.
 async fn token(pool: &PgPool, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
     let app = epigraph_api::create_router(epigraph_api::AppState::with_db(
@@ -195,7 +216,7 @@ fn as_args(v: &[String]) -> Vec<&str> {
 }
 
 /// The containment act, end to end, on a service client holding two refresh
-/// chains.
+/// chains (legacy ones: `client_credentials` no longer opens any).
 ///
 /// Verified to fail: the dry run committing -> its "nothing changed"
 /// assertion fails; `epigraph_refresh_token_revoke_client` not called -> the
@@ -211,10 +232,12 @@ async fn suspend_then_revoke_contains_a_service_client(pool: PgPool) {
         (StatusCode::OK, StatusCode::OK),
         "CALIBRATION: {first}"
     );
-    let refresh = first["refresh_token"]
-        .as_str()
-        .unwrap_or_else(|| panic!("a refresh token: {first}"))
-        .to_string();
+    assert!(
+        first.get("refresh_token").is_none(),
+        "client_credentials issues no refresh token: {first}"
+    );
+    let refresh = legacy_chain(&pool, id).await;
+    legacy_chain(&pool, id).await;
     assert_eq!(
         state(&pool, id).await,
         ("active".to_string(), 2, 0, 0),
@@ -474,10 +497,12 @@ async fn revoking_an_active_client_kills_its_live_refresh_chains(pool: PgPool) {
         (StatusCode::OK, StatusCode::OK),
         "CALIBRATION: {first}"
     );
-    let refresh = first["refresh_token"]
-        .as_str()
-        .unwrap_or_else(|| panic!("a refresh token: {first}"))
-        .to_string();
+    assert!(
+        first.get("refresh_token").is_none(),
+        "client_credentials issues no refresh token: {first}"
+    );
+    let refresh = legacy_chain(&pool, id).await;
+    legacy_chain(&pool, id).await;
     assert_eq!(
         state(&pool, id).await,
         ("active".to_string(), 2, 0, 0),

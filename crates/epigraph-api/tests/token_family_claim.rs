@@ -548,13 +548,40 @@ fn assertion(key: &SigningKey) -> String {
     base64::engine::general_purpose::STANDARD.encode(msg)
 }
 
-/// An agent's `client_credentials` token carries no family, although the
-/// grant issues it a refresh token; and neither does the token that refresh
-/// token later buys.
+/// A LEGACY chain of the client `client_id`, seeded as `client_credentials`
+/// wrote one before it stopped issuing refresh tokens (RFC 6749 section
+/// 4.4.3, backlog f78376c5): 32 random bytes, hex on the wire, the BLAKE3 hash
+/// stored with the client's granted scopes, no family. Such chains stay live
+/// in a deployed database until they lapse or are revoked, and the refresh
+/// grant still serves them. Returns the hex token.
+async fn legacy_chain(pool: &PgPool, client_id: &str) -> String {
+    let (client, scopes): (Uuid, Vec<String>) =
+        sqlx::query_as("SELECT id, granted_scopes FROM oauth_clients WHERE client_id = $1")
+            .bind(client_id)
+            .fetch_one(pool)
+            .await
+            .expect("the client row");
+    let raw: [u8; 32] = rand::random();
+    epigraph_db::repos::refresh_token::RefreshTokenRepository::create(
+        pool,
+        blake3::hash(&raw).as_bytes(),
+        client,
+        &scopes,
+        chrono::Utc::now() + chrono::Duration::hours(24),
+    )
+    .await
+    .expect("seed a legacy client_credentials chain");
+    hex::encode(raw)
+}
+
+/// An agent's `client_credentials` token carries no family (the grant issues
+/// no refresh token, RFC 6749 section 4.4.3); and neither does the token a
+/// legacy agent chain, opened by that grant before it stopped issuing refresh
+/// tokens, later buys.
 ///
-/// Catches: binding on "a refresh token was issued" instead of "a refresh
-/// token was issued TO A HUMAN CLIENT", in either the client-credentials
-/// grant or the refresh grant (the second half fails if the refresh grant
+/// Catches: the client-credentials grant binding a family, or the refresh
+/// grant binding on "a refresh token was issued" instead of "a refresh token
+/// was issued TO A HUMAN CLIENT" (the second half fails if the refresh grant
 /// stamps every rotation).
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_agent_token_carries_no_family_from_either_grant(pool: PgPool) {
@@ -574,10 +601,11 @@ async fn an_agent_token_carries_no_family_from_either_grant(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "agent assertion grant: {body}");
-    let refresh = body["refresh_token"]
-        .as_str()
-        .expect("PREMISE: the agent grant issues a refresh token")
-        .to_string();
+    assert!(
+        body.get("refresh_token").is_none(),
+        "the agent grant issues no refresh token: {body}"
+    );
+    let refresh = legacy_chain(&pool, &client_id).await;
     let claims = claims_of(&jwt, &body);
     assert_eq!(claims.client_type, "agent");
     assert_eq!(claims.fam, None, "an agent token carries no family");
