@@ -1,8 +1,18 @@
 //! MCP tools for the cross-source matcher (T19).
 //!
-//! Three read-or-decide tools — no pipeline invocation here. The actual
-//! matching runs in the `cross_source_sweep` CLI batch job; MCP exposes the
-//! review surface:
+//! Read-or-decide tools only: no MCP route runs the matcher, on demand or
+//! otherwise. MCP exposes the review surface listed below.
+//!
+//! New claims are matched by the nightly `cross_source_sweep --apply` run
+//! (`crates/epigraph-cli/src/bin/cross_source_sweep.rs`). Each run seeds the
+//! current claims that were never scanned or were last scanned over 7 days
+//! ago, newest first, up to its `--limit`, and stamps
+//! `claims.last_match_scan_at` on every seed it took. A claim waits until a
+//! run reaches it: on a day when more claims are created than one run's limit,
+//! the older never-scanned ones are left for later runs. No fixed latency is
+//! promised. `find_cross_source_matches` reports a claim's coverage:
+//! `never_swept: true` means no run has scanned it yet, so an empty candidate
+//! list says nothing about it; `last_swept_at` is when one last did.
 //!
 //! - `find_cross_source_matches`: return existing match_candidates + CORROBORATES
 //!   edges for a claim, plus the claim's sweep coverage

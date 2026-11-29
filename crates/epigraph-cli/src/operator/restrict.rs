@@ -2124,7 +2124,7 @@ async fn reverse_batch(
             AND c.owner_group_id = $2 AND c.visibility = 'group'",
     )
     .bind(Value::Array(payload))
-    .bind(res.target)
+    .bind(res.one_target()?)
     .execute(&mut *conn)
     .await
     .context("UPDATE claims (restore)")?
@@ -2426,7 +2426,7 @@ pub async fn reverse_manifest(
         "ruling": m.header.get("ruling"),
         "operator_person": operator,
         "operator": operator_details(conn).await?,
-        "target_group_id": res.target,
+        "target_group_id": res.one_target()?,
         "manifest_path": path.display().to_string(),
         "manifest_sha256": sha256_file(path)?,
         "manifest_header_sha256": sha256_hex(serde_json::to_string(&m.header)?.as_bytes()),
@@ -2444,7 +2444,7 @@ pub async fn reverse_manifest(
         out,
         "RESTRICT-MANIFEST\t{}\ttarget_group={}\tclaims={}\tmoved={}\trows={}",
         path.display(),
-        res.target,
+        res.one_target()?,
         res.claims.len(),
         res.claim_posts.len(),
         res.rows.len()

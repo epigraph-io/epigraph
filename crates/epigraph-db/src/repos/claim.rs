@@ -1885,7 +1885,8 @@ pub enum AdminClaimAction {
     UpdateLabels,
     /// MCP `patch_claim`.
     PatchClaim,
-    /// The original's `resolved` label in MCP `resolve_backlog_item`.
+    /// The original's `resolved` and `scan-pending` labels in MCP
+    /// `resolve_backlog_item`.
     ResolveBacklogItem,
 }
 

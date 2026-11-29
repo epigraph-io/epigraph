@@ -7,7 +7,8 @@
 //!   - the returned resolution claim is a real UUID;
 //!   - the resolution claim's content is prefixed with `Resolves <id>: `;
 //!   - the resolution claim is labeled `resolved`;
-//!   - the original claim now carries BOTH `backlog` and `resolved` labels;
+//!   - the original claim now carries `backlog`, `resolved` and `scan-pending`
+//!     (backlog fdee7d79), and the resolution claim is not `scan-pending`;
 //!   - the original claim is NOT superseded (is_current stays true, supersedes
 //!     stays None) — resolution is label-side, not lineage-side.
 
@@ -75,6 +76,12 @@ async fn resolve_backlog_item_creates_resolution_and_patches_original(pool: PgPo
         labels.contains(&"resolved".to_string()),
         "original_labels must now contain 'resolved': {labels:?}"
     );
+    // Backlog fdee7d79: the original also enters the observation lifecycle
+    // (resolved -> scan-pending -> observed:yes|partial|no).
+    assert!(
+        labels.contains(&"scan-pending".to_string()),
+        "original_labels must now contain 'scan-pending': {labels:?}"
+    );
 
     // Fetch the resolution claim and assert content prefix + labels.
     let resolution = ClaimRepository::get_by_id(&pool, &viewer, ClaimId::from_uuid(resolution_id))
@@ -96,6 +103,12 @@ async fn resolve_backlog_item_creates_resolution_and_patches_original(pool: PgPo
         resolution_labels.contains(&"resolved".to_string()),
         "resolution claim must be labeled 'resolved': {resolution_labels:?}"
     );
+    // Only the backlog item is awaiting observation; the resolution record is
+    // not, so a scan of `scan-pending` never picks up resolutions.
+    assert!(
+        !resolution_labels.contains(&"scan-pending".to_string()),
+        "the resolution claim must not be labeled 'scan-pending': {resolution_labels:?}"
+    );
 
     // Re-fetch the original and confirm label PATCH stuck without touching
     // is_current / supersedes (label-side retirement, not lineage-side).
@@ -113,6 +126,10 @@ async fn resolve_backlog_item_creates_resolution_and_patches_original(pool: PgPo
     assert!(
         original_labels.contains(&"resolved".to_string()),
         "original must now carry 'resolved': {original_labels:?}"
+    );
+    assert!(
+        original_labels.contains(&"scan-pending".to_string()),
+        "original must now carry 'scan-pending' (backlog fdee7d79): {original_labels:?}"
     );
     assert!(
         original_after.is_current,
@@ -206,4 +223,31 @@ async fn seed_claim(
     .await
     .expect("seed claim");
     ClaimId::from_uuid(id)
+}
+
+/// Backlog fdee7d79: the description is the only place a caller learns that
+/// a resolution is not the end of an item's life. It must name the
+/// `scan-pending` label, the full lifecycle and the three observed outcomes,
+/// and say that `observed:no` files a new item. No DB: static router metadata.
+#[test]
+fn the_description_documents_the_observation_lifecycle() {
+    let tools = epigraph_mcp::EpiGraphMcpFull::all_tools_json();
+    let d = tools
+        .as_array()
+        .expect("all_tools_json returns an array")
+        .iter()
+        .find(|t| t["name"] == "resolve_backlog_item")
+        .and_then(|t| t["description"].as_str())
+        .expect("resolve_backlog_item is registered with a description")
+        .to_string();
+    for needle in [
+        "'scan-pending'",
+        "resolved -> scan-pending -> observed:yes|partial|no",
+        "observed:yes",
+        "observed:partial",
+        "observed:no files a new backlog item",
+        "update_labels",
+    ] {
+        assert!(d.contains(needle), "missing {needle:?}; got: {d}");
+    }
 }
