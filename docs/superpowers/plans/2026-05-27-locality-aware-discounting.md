@@ -1,6 +1,6 @@
 # Locality-Aware Source-Strength Discounting Implementation Plan
 
-**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). The forward path landed in #185. Task 7's backfill script was reverted in #191 and replaced by `2026-05-27-locality-backfill-redesign.md`.
+**Outcome:** partial (checked against origin/main 60e7f72c7, 2026-11-29). Tasks 1 to 6, the forward path, landed in #185. Task 7's backfill script was reverted in #191 and replaced by `2026-05-27-locality-backfill-redesign.md`, so it is not in the tree as this plan describes it.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

@@ -1,6 +1,6 @@
 # Backlog Resolution Plan 2026-07-09
 
-**Outcome:** partial (checked against origin/main 60e7f72c7, 2026-11-29). Many of its code tasks landed in #316 to #338 (for example #316 `query_claims` labels, #326 sqlx 0.8 and reqwest 0.12, #336 `cites` in `link_epistemic`), and its GUI task became the Explorer (#461). Its other-repository parts (2, 5, 8) and graph-maintenance part (10) are tracked as backlog claims and were not checked here.
+**Outcome:** partial (checked against origin/main 60e7f72c7, 2026-11-29). Many of its code tasks landed in #316 to #338 (for example #316 `query_claims` labels, #326 sqlx 0.8 and reqwest 0.12, #336 `cites` in `link_epistemic`), and its GUI task became the Explorer (#461). It is a backlog-wide plan, and this check traced only the tasks named here; the rest were not traced task by task. Tasks 2.1, 2.2 and Part 5 belong to another repository, Part 8 is the "incorporate" stage of workflow epics (wiring into live workflows), and Part 10 is graph operations with no commit; they are tracked as backlog claims. None of the untraced parts is known to be dropped.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

@@ -1,6 +1,6 @@
 # Workflow Evolution (GEPA) — Design & Status
 
-**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). The decide and apply layers are in the tree: `crates/epigraph-engine/src/workflow_promotion.rs`, `evaluate_workflow_promotion`, `refresh_workflow_promotion`. Its remaining steps 3 and 4 (schedule entries, dry run) are deploy-time work outside this repository and were not checked.
+**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). The decide and apply layers are in the tree: `crates/epigraph-engine/src/workflow_promotion.rs`, `evaluate_workflow_promotion`, `refresh_workflow_promotion`. Its remaining steps 3 and 4 (the schedule entries and an end-to-end dry run) are operator work that the plan itself says is not committed to this repository; whether they were done is a production fact this check cannot see.
 
 **Branch:** `feat/workflow-evolution-gepa`. Origin: the 2026-06-01 Hermes-Agent
 comparison (`~/hermes-epiclaw-lessons.md`, headlines #1/#2) — Hermes *designed*

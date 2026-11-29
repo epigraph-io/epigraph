@@ -1,6 +1,6 @@
 # Hierarchical Workflow Primitive Implementation Plan (#34)
 
-**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). Landed in #55 and #58: the `workflows` table and the `epigraph-ingest` workflow module. The deviations from the design are listed in the spec's Status section.
+**Outcome:** partial (checked against origin/main 60e7f72c7, 2026-11-29). Landed in #55 and #58: the `workflows` table and the `epigraph-ingest` workflow module. Phase 7's `migrate-flat-workflows` CLI landed in #55 and was later retired in #137 with the rest of the flat-workflow migration machinery, so it is not in the tree. The other deviations from the design are listed in the spec's Status section.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

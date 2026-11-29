@@ -8,8 +8,9 @@ index records what happened to each plan.
 - A plan still being worked on stays in `plans/` with the status `live`.
 - A finished plan (any other status) moves to `plans/archive/`, with a one-line
   `**Outcome:**` header as the first line after its title. The rest of the
-  file is unchanged, so paths and commands inside an archived plan are as they
-  were when it was written.
+  file is unchanged except that relative links are re-pointed for the deeper
+  directory, so paths and commands inside an archived plan are as they were
+  when it was written.
 - A finished plan stays in `plans/` only when another file (a migration, a
   test, a script, a spec) cites its path; it still carries the header, and its
   row names one citing file.
@@ -21,8 +22,8 @@ Design specs have their own index, `docs/superpowers/README.md`.
 | Status | Meaning |
 |---|---|
 | `live` | Not finished; the work it describes is still to do, or its state is outside the tree (an operator run). |
-| `implemented` | Its deliverable is in the tree. |
-| `partial` | Part of it is in the tree and the rest was dropped or deferred; the header says which. |
+| `implemented` | Everything it asks of this repository is in the tree. Work it asks of another repository or of an operator run is named in the header when the tree cannot show it. |
+| `partial` | Only part of what it asks of this repository is in the tree. The header names the rest and says whether it was dropped, deferred, reverted or later retired, or only not traced here; `partial` alone does not mean the rest was abandoned. |
 | `superseded` | Replaced by a later plan or spec, named in the header. |
 | `abandoned` | Dropped without a replacement. |
 
@@ -53,7 +54,7 @@ and its commits reached `main` through that staging merge.
 | `2026-05-16-backlog-retirement.md` | implemented | #152, #154, #155 | Stays here: `crates/epigraph-db/tests/list_by_labels.rs` cites this path. |
 | `2026-05-17-openstax-hierarchical-reingest.md` | live | #153 (pre-flight) | Pre-flight steps 0.1 and 0.2 landed in #153; the per-book re-ingest is an operator run whose state is not in the tree. |
 | `2026-05-18-embedding-pipeline-fix.md` | implemented | #159, #162 | Stays here: `docs/decisions/0001-null-embedding-when-claim-stops-being-current.md` cites this path. |
-| `2026-05-27-locality-aware-discounting.md` | implemented | #185 | Stays here: `docs/superpowers/specs/2026-05-28-locality-aware-combine-spec.md` cites this path. |
+| `2026-05-27-locality-aware-discounting.md` | partial | #185, #191 | Stays here: `docs/superpowers/specs/2026-05-28-locality-aware-combine-spec.md` cites this path. |
 | `2026-05-28-locality-tag-schema.md` | implemented | #198, #200, #202, #203, #205, #207 | Stays here: `migrations/045_mass_functions_locality_tag.sql` cites this path. |
 | `2026-06-02-pr-hierarchical-ingestion-core.md` | implemented | #257 | Stays here: `docs/superpowers/specs/2026-06-03-plan-2.5-server-side-ingestion-idempotency.md` cites this path. |
 | `2026-09-15-epigraph-explorer-handoff.md` | superseded |  | Stays here: `docs/superpowers/plans/2026-09-15-epigraph-explorer-impl-plan.md` cites this path. |
@@ -69,7 +70,7 @@ and its commits reached `main` through that staging merge.
 | `archive/2026-04-29-s5-db-repo-port.md` | implemented | #20 |  |
 | `archive/2026-04-30-epigraph-table-graph.md` | implemented | #70 |  |
 | `archive/2026-04-30-github-issues-batch.md` | implemented | #37 |  |
-| `archive/2026-04-30-hierarchical-workflow-primitive.md` | implemented | #55, #58 |  |
+| `archive/2026-04-30-hierarchical-workflow-primitive.md` | partial | #55, #58, #137 |  |
 | `archive/2026-04-30-issue-34-followups-train.md` | implemented | #62, #82, #85 |  |
 | `archive/2026-05-08-pr100-followups.md` | implemented | #110, #112, #113, #115, #119 |  |
 | `archive/2026-05-08-workflow-claim-mcp-api-parity.md` | implemented | #100 |  |
