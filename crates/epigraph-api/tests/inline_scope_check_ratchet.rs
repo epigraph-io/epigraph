@@ -24,10 +24,20 @@
 //!   [`INLINE_HAS_SCOPE`], exactly and in both directions. A new inline call
 //!   fails; so does a removed one until its register entry is lowered, so the
 //!   registers can only fall and always say where the inline checks are.
+//! * [`route_files_reference_scope_helpers_only_by_call`] closes the
+//!   counters' textual escape: both count `name(`, so an aliased import
+//!   (`use crate::middleware::check_scopes as cs;`) or a function value
+//!   (`.filter(AuthContext::has_scope)`, `.and_then(check_scopes)`) would add
+//!   a gate the registers never see. Under `src/routes/`, every mention of
+//!   either name must be a call or the last segment of an un-aliased `use`
+//!   statement; the other mentions are an exact register
+//!   ([`NON_CALL_SCOPE_MENTIONS`]: today a local variable that happens to be
+//!   called `has_scope`).
 //! * [`the_inline_scope_scanner_is_not_vacuous`] is the calibration: the
 //!   counter sees two calls on one line, ignores a call quoted in a comment,
-//!   a declaration and a longer identifier, and the walker reaches the whole
-//!   routes tree.
+//!   a declaration and a longer identifier; the mention classifier refuses an
+//!   alias and a function value but admits a call and a `use` item; and the
+//!   walker reaches the whole routes tree.
 //!
 //! # What it does not do
 //!
@@ -98,6 +108,16 @@ const INLINE_HAS_SCOPE: &[(&str, usize)] = &[
     ("crud.rs", 4),
     ("webhooks.rs", 1),
     ("workflows.rs", 1),
+];
+
+/// Mentions of `check_scopes` / `has_scope` under `src/routes/` that are neither
+/// a call nor the tail of an un-aliased `use` path, per `(file, name)`. These
+/// are not scope checks; the register exists so that a NEW non-call mention (an
+/// alias or a function value, which the call counters cannot see) fails.
+const NON_CALL_SCOPE_MENTIONS: &[(&str, &str, usize)] = &[
+    // `let has_scope: (bool,) = ..` and `has_scope.0`: a query result, not
+    // `AuthContext::has_scope`.
+    ("hypothesis.rs", "has_scope", 2),
 ];
 
 fn scopes_rs_raw() -> String {
@@ -198,6 +218,46 @@ fn count_calls(src: &str, name: &str) -> usize {
         .count()
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Mentions of the identifier `name` in `src` (whole identifier, not part of a
+/// longer one) that are neither a call spelled exactly as the counters see it
+/// (`name(`) nor an un-aliased item of a `use` statement (followed by `;`, `,`
+/// or `}`). An aliased import (`name as x`), a function value (`.map(name)`,
+/// `Type::name)`) and a call with a space before `(` are such mentions, and so
+/// is an unrelated local of the same name, which is why the caller compares
+/// against a register rather than zero.
+///
+/// "In a `use` statement" means the text since the last `;` or `}` starts with
+/// `use`. A nested use list (`use a::{b::{c}, name}`) or an attribute before
+/// the `use` defeats that, which fails safe: the mention is reported.
+fn count_non_call_mentions(src: &str, name: &str) -> usize {
+    src.match_indices(name)
+        .filter(|(at, _)| {
+            let before = &src[..*at];
+            let after = &src[*at + name.len()..];
+            if before.bytes().next_back().is_some_and(is_ident_byte)
+                || after.bytes().next().is_some_and(is_ident_byte)
+            {
+                return false; // part of a longer identifier
+            }
+            if after.starts_with('(') {
+                return false; // a call (or a declaration), counted elsewhere
+            }
+            let stmt = before[before.rfind([';', '}']).map_or(0, |i| i + 1)..].trim_start();
+            let in_use = ["use ", "pub use ", "pub(crate) use "]
+                .iter()
+                .any(|kw| stmt.starts_with(kw));
+            let rest = after.trim_start();
+            let use_item =
+                in_use && (rest.starts_with(';') || rest.starts_with(',') || rest.starts_with('}'));
+            !use_item
+        })
+        .count()
+}
+
 fn measure(name: &str) -> BTreeMap<String, usize> {
     route_files()
         .into_iter()
@@ -269,6 +329,35 @@ fn inline_has_scope_calls_do_not_increase() {
 }
 
 #[test]
+fn route_files_reference_scope_helpers_only_by_call() {
+    let mut actual = BTreeMap::new();
+    for (file, body) in route_files() {
+        for name in ["check_scopes", "has_scope"] {
+            let n = count_non_call_mentions(&body, name);
+            if n > 0 {
+                actual.insert(format!("{file} {name}"), n);
+            }
+        }
+    }
+    let want: BTreeMap<String, usize> = NON_CALL_SCOPE_MENTIONS
+        .iter()
+        .map(|(f, name, n)| (format!("{f} {name}"), *n))
+        .collect();
+    assert_eq!(
+        actual,
+        want,
+        "\n\nA route file mentions `check_scopes` or `has_scope` other than by calling \
+         it (register NON_CALL_SCOPE_MENTIONS):\n{}\n\nAn aliased import \
+         (`check_scopes as x`) or a function value (`.filter(AuthContext::has_scope)`) \
+         adds a scope gate that the inline-call registers cannot count. Call the helper \
+         by its own name, or better, gate the handler with a `RequireScope*` extractor. \
+         If the mention is not a scope check at all (an unrelated local), add it to the \
+         register with a comment saying what it is.\n",
+        diff_report(&actual, &want)
+    );
+}
+
+#[test]
 fn the_inline_scope_scanner_is_not_vacuous() {
     let src = strip_comments(
         "fn has_scope(&self, s: &str) -> bool { true }\n\
@@ -287,6 +376,51 @@ fn the_inline_scope_scanner_is_not_vacuous() {
         count_calls(&src, "check_scopes"),
         1,
         "one call; comment and longer ident ignored"
+    );
+
+    // The mention classifier: calls and `use` tails pass; an alias, a path-form
+    // function value and a bare-name function value are each one mention; a
+    // longer identifier is not the name.
+    let admitted = "use crate::middleware::scopes::check_scopes;\n\
+         use crate::middleware::{check_scopes, other};\n\
+         use crate::middleware::{other, check_scopes};\n\
+         fn f() { check_scopes(&auth, &[\"x\"])?; }\n\
+         if auth.has_scope(\"y\") {}\n\
+         let has_scoped = 1; recheck_scopes(&auth);\n";
+    assert_eq!(count_non_call_mentions(admitted, "check_scopes"), 0);
+    assert_eq!(count_non_call_mentions(admitted, "has_scope"), 0);
+    assert_eq!(
+        count_non_call_mentions("use crate::middleware::check_scopes as cs;", "check_scopes"),
+        1,
+        "an aliased import"
+    );
+    assert_eq!(
+        count_non_call_mentions(
+            "use crate::middleware::{check_scopes as cs};",
+            "check_scopes"
+        ),
+        1,
+        "an aliased import in a use list"
+    );
+    assert_eq!(
+        count_non_call_mentions("v.iter().filter(AuthContext::has_scope)", "has_scope"),
+        1,
+        "a path-form function value"
+    );
+    assert_eq!(
+        count_non_call_mentions("r.and_then(check_scopes)", "check_scopes"),
+        1,
+        "a bare-name function value"
+    );
+    assert_eq!(
+        count_non_call_mentions("f(a, check_scopes, b);", "check_scopes"),
+        1,
+        "a function value in an argument list, which looks like a use-list item"
+    );
+    assert_eq!(
+        count_non_call_mentions("if auth.has_scope (\"y\") {}", "has_scope"),
+        1,
+        "a call the `name(` counter cannot see"
     );
 
     // The walker recurses and keys nested files by their relative path.
