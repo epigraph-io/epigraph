@@ -973,3 +973,120 @@ fn help_names_each_verb_by_its_own_summary() {
         "{reverse}"
     );
 }
+
+/// The `BEHAVIORAL-EXECUTIONS-OF-SEED-WORKFLOWS` count of a dry run.
+fn seed_runs_line(stdout: &str) -> String {
+    stdout
+        .lines()
+        .find(|l| l.starts_with("BEHAVIORAL-EXECUTIONS-OF-SEED-WORKFLOWS\t"))
+        .and_then(|l| l.split('\t').nth(1))
+        .unwrap_or_else(|| panic!("no seed-runs line: {stdout}"))
+        .to_string()
+}
+
+/// Migration 363 (backlog 1b2a760b): a reader without authority over a seed
+/// generation that reports on it writes a REPORTER-OWNED run and report,
+/// owned by its own group, and the generation's own report is plan-tenanted.
+/// The workflows act re-homes the generation: the plan-tenanted report
+/// follows it, the reporter-owned rows stay with their reporter, the batch
+/// still succeeds as before (exit 3 for the held lineage, not 2), and the dry
+/// run does not count the reporter-owned run as following.
+#[sqlx::test(migrations = "../../migrations")]
+async fn workflows_move_a_seed_plans_report_and_leave_a_reporters_rows(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let claims = claims_run(&pool, &fx, &dir.join("c.jsonl"), Some("4")).await;
+    assert_eq!(claims.code, 3, "{}", claims.show());
+    let manifest = dir.join("seed-wf.jsonl");
+    let dry = workflows_run(&pool, fx.operator, fx.op_group, &manifest, None).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    let runs_before = seed_runs_line(&dry.stdout);
+
+    let report: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflow_outcome_reports (workflow_id, success, outcome_details, result) \
+         VALUES ($1, true, 'the plan''s report', '{}'::jsonb) RETURNING id",
+    )
+    .bind(fx.wf1)
+    .fetch_one(&pool)
+    .await
+    .expect("a plan-tenanted report");
+    let (reporter, group) = fixture::seed_agent_with_group(&pool, "seed outsider").await;
+    let viewer = epigraph_db::visibility::Viewer::resolve(&pool, reporter)
+        .await
+        .expect("resolve the reporter");
+    let csv = |ids: &[Uuid]| {
+        ids.iter()
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut conn = pool.acquire().await.expect("acquire");
+    sqlx::query(
+        "SELECT set_config('epigraph.group_ids', $1, false), \
+                set_config('epigraph.writable_group_ids', $2, false), \
+                set_config('epigraph.principal_id', $3, false)",
+    )
+    .bind(csv(viewer.group_bind().expect("scoped")))
+    .bind(csv(viewer.writable_groups()))
+    .bind(reporter.to_string())
+    .execute(&mut *conn)
+    .await
+    .expect("stamp");
+    let owned_run: Uuid = sqlx::query_scalar(
+        "INSERT INTO behavioral_executions (workflow_id, goal_text, success, reporter_owned) \
+         VALUES ($1, 'the outsider''s goal', true, true) RETURNING id",
+    )
+    .bind(fx.wf1)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("a reporter-owned run");
+    let owned_report: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflow_outcome_reports \
+             (workflow_id, success, outcome_details, result, reporter_owned) \
+         VALUES ($1, true, 'the outsider''s details', '{}'::jsonb, true) RETURNING id",
+    )
+    .bind(fx.wf1)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("a reporter-owned report");
+    sqlx::query(
+        "SELECT set_config('epigraph.group_ids', '', false), \
+                set_config('epigraph.writable_group_ids', '', false), \
+                set_config('epigraph.principal_id', '', false)",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("unstamp");
+    drop(conn);
+    let owned = (group, "group".to_string());
+    assert_eq!(
+        tenancy(&pool, "behavioral_executions", owned_run).await,
+        owned
+    );
+
+    let dry = workflows_run(&pool, fx.operator, fx.op_group, &manifest, None).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert_eq!(
+        seed_runs_line(&dry.stdout),
+        runs_before,
+        "a reporter-owned run does not follow its generation: {}",
+        dry.show()
+    );
+
+    let r = workflows_run(&pool, fx.operator, fx.op_group, &manifest, Some("4")).await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        public(fx.op_group),
+        "the plan's report follows its generation"
+    );
+    assert_eq!(
+        tenancy(&pool, "behavioral_executions", owned_run).await,
+        owned
+    );
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", owned_report).await,
+        owned
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

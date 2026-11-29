@@ -1555,6 +1555,7 @@ async fn an_outcome_report_on_a_private_plan_resolves_steps_only_for_members(poo
             run_label: Some("mcp-report".to_string()),
             goal_text: Some("workflow-plan goal".to_string()),
         },
+        None,
     )
     .await;
     let err = r.expect_err("a non-member's MCP report is refused");

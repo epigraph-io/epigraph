@@ -79,11 +79,56 @@ impl BehavioralExecutionRepository {
     /// Executor-generic so HTTP `report_outcome` can write the row inside the
     /// same stamped transaction as the counters it records; `&PgPool` callers
     /// compile unchanged.
+    ///
+    /// Declares no reporter standing: the row takes its workflow's tenancy
+    /// (migration 240) and the database decides `counts_for_promotion`
+    /// (migration 363: a flat workflow claim's run counts, a `workflows` row's
+    /// run does not). A hierarchical outcome report writes its step rows
+    /// through [`Self::create_reported`] instead.
     #[instrument(skip(executor, row, goal_embedding_pgvec))]
     pub async fn create<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         row: BehavioralExecutionRow,
         goal_embedding_pgvec: Option<&str>,
+    ) -> Result<BehavioralExecutionRow, DbError> {
+        Self::insert(executor, row, goal_embedding_pgvec, false, None).await
+    }
+
+    /// Insert one step row of a hierarchical outcome report with the
+    /// reporter's `standing` (migration 363, backlog 8a6d11e3): an
+    /// [`crate::ReporterStanding::Outsider`]'s row is `reporter_owned` (the
+    /// database stamps it with the reporter's own default write group,
+    /// `'group'`, and the workflow's follow trigger never re-stamps it); every
+    /// other standing keeps the workflow's tenancy. `counts_for_promotion` is
+    /// bound from the standing.
+    ///
+    /// # Errors
+    /// As [`Self::create`], plus 42501 for an outsider that writes no
+    /// default group and 42501 for a reporter-owned row on a workflow the
+    /// session does not read.
+    #[instrument(skip(executor, row, goal_embedding_pgvec))]
+    pub async fn create_reported<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        row: BehavioralExecutionRow,
+        goal_embedding_pgvec: Option<&str>,
+        standing: crate::ReporterStanding,
+    ) -> Result<BehavioralExecutionRow, DbError> {
+        Self::insert(
+            executor,
+            row,
+            goal_embedding_pgvec,
+            standing.reporter_owned(),
+            Some(standing.counts_for_promotion()),
+        )
+        .await
+    }
+
+    async fn insert<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        row: BehavioralExecutionRow,
+        goal_embedding_pgvec: Option<&str>,
+        reporter_owned: bool,
+        counts_for_promotion: Option<bool>,
     ) -> Result<BehavioralExecutionRow, DbError> {
         let result: BehavioralExecutionRow = if let Some(emb) = goal_embedding_pgvec {
             sqlx::query_as(
@@ -92,13 +137,13 @@ impl BehavioralExecutionRepository {
                     id, workflow_id, goal_text, goal_embedding,
                     success, step_beliefs, tool_pattern,
                     quality, deviation_count, total_steps, created_at,
-                    step_claim_id, run_label
+                    step_claim_id, run_label, reporter_owned, counts_for_promotion
                 )
                 VALUES (
                     $1, $2, $3, $4::vector,
                     $5, $6, $7,
                     $8, $9, $10, $11,
-                    $12, $13
+                    $12, $13, $14, $15
                 )
                 RETURNING id, workflow_id, goal_text,
                           success, step_beliefs, tool_pattern,
@@ -119,6 +164,8 @@ impl BehavioralExecutionRepository {
             .bind(row.created_at)
             .bind(row.step_claim_id)
             .bind(&row.run_label)
+            .bind(reporter_owned)
+            .bind(counts_for_promotion)
             .fetch_one(executor)
             .await
         } else {
@@ -128,13 +175,13 @@ impl BehavioralExecutionRepository {
                     id, workflow_id, goal_text,
                     success, step_beliefs, tool_pattern,
                     quality, deviation_count, total_steps, created_at,
-                    step_claim_id, run_label
+                    step_claim_id, run_label, reporter_owned, counts_for_promotion
                 )
                 VALUES (
                     $1, $2, $3,
                     $4, $5, $6,
                     $7, $8, $9, $10,
-                    $11, $12
+                    $11, $12, $13, $14
                 )
                 RETURNING id, workflow_id, goal_text,
                           success, step_beliefs, tool_pattern,
@@ -154,6 +201,8 @@ impl BehavioralExecutionRepository {
             .bind(row.created_at)
             .bind(row.step_claim_id)
             .bind(&row.run_label)
+            .bind(reporter_owned)
+            .bind(counts_for_promotion)
             .fetch_one(executor)
             .await
         }
@@ -363,6 +412,57 @@ impl BehavioralExecutionRepository {
                 SELECT be.success
                 FROM behavioral_executions be
                 WHERE be.workflow_id = $1
+                  AND (EXISTS (SELECT 1 FROM workflows w
+                                WHERE w.id = $1 /* {VISIBILITY:w} */)
+                       OR EXISTS (SELECT 1 FROM claims c
+                                   WHERE c.id = $1 /* {VISIBILITY:c} */))
+                ORDER BY be.created_at DESC
+                LIMIT $2
+            ) AS recent
+            "#,
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (i64, i64)>(&sql)
+            .bind(workflow_id)
+            .bind(window);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
+    /// [`Self::success_stats`] over the runs that COUNT TOWARD PROMOTION only
+    /// (migration 363, backlog cbfd49bf): a hierarchical run reported by the
+    /// workflow's submitter, its operator or an admin, a flat workflow
+    /// claim's run, and every run recorded before 363. The promotion gate
+    /// (`evaluate_workflow_promotion`, `refresh_workflow_promotion`) reads
+    /// this; the plan's counters and the run listings keep reading every run.
+    /// The window is the last `window` COUNTED runs.
+    ///
+    /// Same parent filter as [`Self::success_stats`]. Run it on `viewer`'s
+    /// STAMPED connection. A counted run always carries its workflow's
+    /// tenancy (a reporter-owned run never counts), so every reader of the
+    /// workflow counts the same runs.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn promotion_stats<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        workflow_id: Uuid,
+        window: i64,
+    ) -> Result<(i64, i64), DbError> {
+        let sql = viewer.splice(
+            r#"
+            SELECT
+                COUNT(*) FILTER (WHERE success)::bigint AS successes,
+                COUNT(*)::bigint AS total
+            FROM (
+                SELECT be.success
+                FROM behavioral_executions be
+                WHERE be.workflow_id = $1
+                  AND be.counts_for_promotion
                   AND (EXISTS (SELECT 1 FROM workflows w
                                 WHERE w.id = $1 /* {VISIBILITY:w} */)
                        OR EXISTS (SELECT 1 FROM claims c

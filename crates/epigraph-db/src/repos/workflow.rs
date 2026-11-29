@@ -362,6 +362,53 @@ pub enum HierarchicalOutcomeRecord {
     Recorded(HierarchicalOutcomeCounters),
 }
 
+/// What a hierarchical outcome reporter is to the workflow it reports on
+/// (migration 363, backlog 1b2a760b). The transports decide it on the
+/// report's own transaction from the workflow-authority rule every workflow
+/// mutation uses; the database stamps the report row and the run rows from
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReporterStanding {
+    /// The workflow's submitter, the submitter's operator, or an admin
+    /// through the audited admin path: the rows keep the plan's tenancy and
+    /// count toward promotion.
+    Promoting,
+    /// Any other caller with authority over the workflow (an agent acting
+    /// for the submitter or its operator, a live writer of the owner group,
+    /// an undeclared stdio signer): the rows keep the plan's tenancy and do
+    /// NOT count toward promotion.
+    PlanTenant,
+    /// A reader with no authority over the workflow: the rows are owned by
+    /// the reporter's own default write group, `visibility = 'group'`, and do
+    /// not count toward promotion. A reporter with no such group is refused
+    /// (42501) by the database.
+    Outsider,
+}
+
+impl ReporterStanding {
+    /// The refusal both report transports answer an [`Self::Outsider`] that
+    /// writes no default group, before any row is written. Kept here, below
+    /// both front ends, so neither names the other's crate.
+    pub const OUTSIDER_WITHOUT_GROUP: &'static str =
+        "you have no authority over this workflow (its submitter, the submitter's operator, an \
+         agent acting for either, a writer of its owner group, or an admin), so your report and \
+         its step rows are owned by your own group and readable only there; you write no such \
+         group (no live personal group). Nothing was written.";
+
+    /// The rows are the reporter's, not the plan's (`reporter_owned`).
+    #[must_use]
+    pub const fn reporter_owned(self) -> bool {
+        matches!(self, Self::Outsider)
+    }
+
+    /// The run rows count toward the promotion statistics
+    /// (`counts_for_promotion`).
+    #[must_use]
+    pub const fn counts_for_promotion(self) -> bool {
+        matches!(self, Self::Promoting)
+    }
+}
+
 /// One `workflow_outcome_reports` row to write; see
 /// [`WorkflowRepository::insert_hierarchical_outcome_report`].
 #[derive(Debug, Clone, Copy)]
@@ -373,6 +420,9 @@ pub struct NewHierarchicalOutcomeReport<'a> {
     pub run_label: Option<&'a str>,
     pub outcome_details: &'a str,
     pub result: &'a HierarchicalOutcomeResult,
+    /// Decides the row's tenancy and whether it counts toward promotion
+    /// (migration 363).
+    pub standing: ReporterStanding,
 }
 
 /// The advisory-lock namespace of a step lineage (backlog bf2e9aa6): the first
@@ -1765,6 +1815,24 @@ impl WorkflowRepository {
         Ok(HierarchicalOutcomeRecord::Recorded(counters))
     }
 
+    /// The group a reporter-owned outcome row of this session would be
+    /// stamped with (migration 363): `epigraph_writer_group()`, the session
+    /// principal's acting operator's personal group or its own personal group,
+    /// when the session writes it; `None` for a session with neither (no
+    /// principal included). A transport asks this before writing an
+    /// [`ReporterStanding::Outsider`] report so it can refuse with a reason
+    /// instead of the database's bare 42501.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` if the query fails.
+    pub async fn reporter_write_group<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+    ) -> Result<Option<Uuid>, sqlx::Error> {
+        sqlx::query_scalar("SELECT public.epigraph_writer_group()")
+            .fetch_one(executor)
+            .await
+    }
+
     /// Write the `workflow_outcome_reports` row (migration 221) of a report
     /// [`Self::record_hierarchical_outcome`] answered `Recorded`, on the SAME
     /// transaction, after its step rows: what the report said (`success`,
@@ -1772,13 +1840,23 @@ impl WorkflowRepository {
     /// [`HierarchicalOutcomeResult`]. The reporter is `viewer`'s principal, the
     /// same one the key lookup matched on. Returns the row id.
     ///
-    /// The row is admitted by migration 221's policies only while the session
-    /// reads the workflow row; the caller has just locked that row through the
-    /// same viewer.
+    /// # Tenancy (migration 363)
+    ///
+    /// The row's pair is stamped by the database, never bound here: the
+    /// plan's for [`ReporterStanding::Promoting`] and
+    /// [`ReporterStanding::PlanTenant`] (and it then follows the plan), the
+    /// reporter's own default write group, `'group'`, for
+    /// [`ReporterStanding::Outsider`]. `reporter_owned` and
+    /// `counts_for_promotion` are bound from the standing. The row's policy
+    /// admits a plan-tenanted row exactly when the session reads the workflow,
+    /// and a reporter-owned one when the session reads the workflow and writes
+    /// the group the row is stamped with; the caller has just locked the
+    /// workflow row through the same viewer.
     ///
     /// # Errors
     /// Returns `DbError` if the insert fails, including a duplicate key (which
-    /// the row lock rules out for callers that hold it).
+    /// the row lock rules out for callers that hold it) and 42501 for
+    /// an outsider that writes no default group.
     pub async fn insert_hierarchical_outcome_report(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
@@ -1788,16 +1866,16 @@ impl WorkflowRepository {
             reason: format!("hierarchical outcome result does not encode: {e}"),
         })?;
         // The insert names the workflow by id; the row's own policy (migration
-        // 221) requires the session to read it, and the in-query predicate
+        // 363) requires the session to read it, and the in-query predicate
         // states the same rule so a reader of this function need not know it.
         let sql = viewer.splice(
             "INSERT INTO workflow_outcome_reports \
                  (workflow_id, reporter_id, idempotency_key, success, quality, run_label, \
-                  outcome_details, result) \
-             SELECT w.id, $2, $3, $4, $5, $6, $7, $8 FROM workflows w \
+                  outcome_details, result, reporter_owned, counts_for_promotion) \
+             SELECT w.id, $2, $3, $4, $5, $6, $7, $8, $9, $10 FROM workflows w \
              WHERE w.id = $1 /* {VISIBILITY:w} */ \
              RETURNING id",
-            9,
+            11,
         );
         let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
             .bind(report.workflow_id)
@@ -1807,7 +1885,9 @@ impl WorkflowRepository {
             .bind(report.quality)
             .bind(report.run_label)
             .bind(report.outcome_details)
-            .bind(result);
+            .bind(result)
+            .bind(report.standing.reporter_owned())
+            .bind(report.standing.counts_for_promotion());
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

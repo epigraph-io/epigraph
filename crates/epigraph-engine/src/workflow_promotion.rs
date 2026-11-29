@@ -50,6 +50,14 @@ use serde::Serialize;
 /// b446d2a4) this value should change with it, so a consumer can tell the two
 /// bases apart.
 ///
+/// Migration 363 (backlog cbfd49bf) narrows counting for NEW hierarchical
+/// runs only: a hierarchical run counts when the workflow's submitter, its
+/// operator or an admin reported it, but a flat workflow claim's run still
+/// counts whoever reported it, and so does every run recorded before 363. A
+/// verdict's window can therefore still hold all-callers runs, so the basis
+/// is unchanged; it changes, with the stored-basis steps below, once no
+/// counted run can come from an arbitrary caller.
+///
 /// The basis is attached when a verdict is read, not stored with it. That is
 /// exact while this is the only basis that has ever existed: every verdict
 /// stored so far counted all callers' reports. Changing this value therefore

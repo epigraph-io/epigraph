@@ -1799,11 +1799,31 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "unrecorded_row_owner_group_arm",
         ],
     ),
-    // write: `BehavioralExecutionRepository::create`.
+    // audit: `audit_admin_workflow_write`, the admin arm's `workflows.admin_write`
+    // row for a report that counts toward promotion, written through migration
+    // 112's definer on the report's own transaction (it reads no tenant row).
+    // The authority read itself is `require_workflow_authority`, handed the
+    // viewer.
+    (
+        "workflow_authority.rs",
+        "standing",
+        &["audit_admin_workflow_write"],
+    ),
+    // write: `BehavioralExecutionRepository::create_reported` (the step rows,
+    // stamped by the database from the workflow or the reporter, migration
+    // 363). standing: `standing` (the `ReporterStandingProbe`, which reads the
+    // caller's authority on the same stamped transaction with its own viewer:
+    // `workflow_authority.rs::ReporterAuthority`) and
+    // `require_outsider_write_group` (reads `epigraph_writer_group()`, the
+    // session's own write group, no tenant row).
     (
         "workflow_hierarchical.rs",
         "do_report_hierarchical_outcome_as",
-        &["BehavioralExecutionRepository::create"],
+        &[
+            "BehavioralExecutionRepository::create_reported",
+            "require_outsider_write_group",
+            "standing",
+        ],
     ),
     // stamped: `WorkflowRepository::find_hierarchical_by_embedding`,
     // `WorkflowRepository::search_hierarchical_by_text`.
@@ -2091,6 +2111,7 @@ fn the_per_call_scanner_sees_the_whole_tool_viewer_surface() {
         // A viewer destructured from a struct (`let UnitContext { server,
         // viewer, .. } = *ctx;`), not a parameter.
         ("label_dedup.rs", "apply_unit"),
+        ("workflow_authority.rs", "standing"),
     ] {
         assert!(
             pop.contains(&(file.to_string(), f.to_string())),
@@ -2393,7 +2414,15 @@ fn viewer_carrier_structs_are_reviewed() {
     }
     assert_eq!(
         carriers,
-        vec![("label_dedup.rs".to_string(), "UnitContext".to_string())],
+        vec![
+            ("label_dedup.rs".to_string(), "UnitContext".to_string()),
+            // Migration 363: a hierarchical outcome report's standing probe;
+            // `ReporterStandingProbe::standing` destructures it.
+            (
+                "workflow_authority.rs".to_string(),
+                "ReporterAuthority".to_string(),
+            ),
+        ],
         "the structs that carry a viewer into a tool fn changed; check that every fn \
          receiving one is measured (destructure it, or teach the scanner its access \
          shape), then update this list"
