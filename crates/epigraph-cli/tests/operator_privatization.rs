@@ -171,6 +171,8 @@ async fn a_stranded_plan_is_aborted_and_reverted_by_the_operator_and_the_drain_e
 ) {
     let world = fx::World::seed(&pool).await;
     let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "stranded plan seed").await;
+    // The drain's exit code below is about the plan, not the outbox's job.
+    fx::retire_outbox_job(&pool, claim).await;
     let (plan, digest) = fx::create_plan(&pool, &world, &[claim]).await;
     let before = fx::tenancy(&pool, claim).await;
     assert_eq!(before.0, "public", "CALIBRATION: the seed is public");
