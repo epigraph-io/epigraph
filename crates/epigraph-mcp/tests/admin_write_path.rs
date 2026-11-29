@@ -260,7 +260,11 @@ async fn an_admin_resolves_a_foreign_backlog_item_in_one_audited_unit(pool: PgPo
         (a.agent, a.group),
         "the resolution is the ADMIN's own"
     );
-    assert!(labels(&pool, claim).await.contains(&"resolved".to_string()));
+    let after = labels(&pool, claim).await;
+    assert!(
+        after.contains(&"resolved".to_string()) && after.contains(&"scan-pending".to_string()),
+        "the audited admin arm writes 'resolved' AND 'scan-pending' (backlog fdee7d79): {after:?}"
+    );
     let rows = audit(&pool, a.agent).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["action"], "resolve_backlog_item");

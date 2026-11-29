@@ -107,7 +107,7 @@ use super::tables::{
     writer_is_linked, xact_counters, Attached, ClaimRow, Kind, RowKey, Snapshot, TableSpec,
     Tenancy,
 };
-use super::{authors_personal_group, operator_group, operator_of_author, owner_is_takeable};
+use super::{authors_personal_group, operator_group, operator_of_author, owner_is_takeable, SEED};
 use anyhow::{bail, Context};
 use serde_json::json;
 use sqlx::PgConnection;
@@ -136,6 +136,20 @@ impl DerivedMode {
     }
 }
 
+/// Which claims a run may take, and the test each must pass before it moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// `reown-claims` and `reown-linked`: the author's `operator_links` row
+    /// names this operator, and the claim is owned by the world group or by
+    /// the author's own personal group ([`owner_is_takeable`]).
+    Linked { operator: Uuid },
+    /// `reown-seed claims`: the claim is owned by migration 074's seed group
+    /// and the batch's target is its AUTHOR's own personal group (the creator
+    /// test of [`authors_personal_group`]). No operator link is read: the seed
+    /// group is memberless, so nobody holds it to ask.
+    Seed,
+}
+
 /// Everything `reown-claims` was told.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -160,6 +174,16 @@ pub enum Hold {
     },
     OwnerNotEligible {
         owner: Uuid,
+    },
+    /// [`Rule::Seed`]: the claim is not owned by the seed group.
+    NotSeedOwned {
+        owner: Uuid,
+    },
+    /// [`Rule::Seed`]: the batch's target is not the author's own personal
+    /// group (the author has none, or it is another group).
+    NotAuthorsGroup {
+        author: Uuid,
+        personal: Option<Uuid>,
     },
     ClaimNotPublic {
         visibility: String,
@@ -191,6 +215,21 @@ impl fmt::Display for Hold {
                 f,
                 "owned by group {owner}, which is neither world nor the author's own personal group"
             ),
+            Self::NotSeedOwned { owner } => {
+                write!(f, "owned by group {owner}, not the seed group")
+            }
+            Self::NotAuthorsGroup { author, personal } => match personal {
+                Some(g) => write!(
+                    f,
+                    "the target is not author {author}'s own personal group ({g})"
+                ),
+                None => write!(
+                    f,
+                    "author {author} has no personal group of its own \
+                     (did:epigraph:personal:{author}, created by the author); nothing is moved \
+                     to another owner in its place"
+                ),
+            },
             Self::ClaimNotPublic { visibility } => {
                 write!(f, "claim visibility is {visibility}, not public")
             }
@@ -288,7 +327,7 @@ pub async fn classify(
     specs: &[TableSpec],
     requested: &[Uuid],
     rows: &[ClaimRow],
-    operator: Uuid,
+    rule: Rule,
     target: Uuid,
     caches: &mut Caches,
 ) -> anyhow::Result<Classified> {
@@ -304,35 +343,8 @@ pub async fn classify(
             out.already.push(c.id);
             continue;
         }
-        let op = match caches.operator_of.get(&c.author) {
-            Some(v) => *v,
-            None => {
-                let v = operator_of_author(conn, c.author).await?;
-                caches.operator_of.insert(c.author, v);
-                v
-            }
-        };
-        if op != Some(operator) {
-            out.held.push((
-                c.id,
-                Hold::AuthorNotLinked {
-                    author: c.author,
-                    operator: op,
-                },
-            ));
-            continue;
-        }
-        let personal = match caches.personal.get(&c.author) {
-            Some(v) => *v,
-            None => {
-                let v = authors_personal_group(conn, c.author).await?;
-                caches.personal.insert(c.author, v);
-                v
-            }
-        };
-        if !owner_is_takeable(c.owner, personal) {
-            out.held
-                .push((c.id, Hold::OwnerNotEligible { owner: c.owner }));
+        if let Some(h) = rule_hold(conn, rule, c, target, caches).await? {
+            out.held.push((c.id, h));
             continue;
         }
         if c.visibility != "public" {
@@ -384,6 +396,66 @@ pub async fn classify(
     Ok(out)
 }
 
+/// The [`Rule`]'s own test of one claim not already on the target: `None`
+/// when it passes.
+async fn rule_hold(
+    conn: &mut PgConnection,
+    rule: Rule,
+    c: &ClaimRow,
+    target: Uuid,
+    caches: &mut Caches,
+) -> anyhow::Result<Option<Hold>> {
+    match rule {
+        Rule::Linked { operator } => {
+            let op = match caches.operator_of.get(&c.author) {
+                Some(v) => *v,
+                None => {
+                    let v = operator_of_author(conn, c.author).await?;
+                    caches.operator_of.insert(c.author, v);
+                    v
+                }
+            };
+            if op != Some(operator) {
+                return Ok(Some(Hold::AuthorNotLinked {
+                    author: c.author,
+                    operator: op,
+                }));
+            }
+            let p = cached_personal_group(conn, caches, c.author).await?;
+            if !owner_is_takeable(c.owner, p) {
+                return Ok(Some(Hold::OwnerNotEligible { owner: c.owner }));
+            }
+        }
+        Rule::Seed => {
+            if c.owner != SEED {
+                return Ok(Some(Hold::NotSeedOwned { owner: c.owner }));
+            }
+            let p = cached_personal_group(conn, caches, c.author).await?;
+            if p != Some(target) {
+                return Ok(Some(Hold::NotAuthorsGroup {
+                    author: c.author,
+                    personal: p,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// [`authors_personal_group`], read once per author per run.
+async fn cached_personal_group(
+    conn: &mut PgConnection,
+    caches: &mut Caches,
+    author: Uuid,
+) -> anyhow::Result<Option<Uuid>> {
+    if let Some(v) = caches.personal.get(&author) {
+        return Ok(*v);
+    }
+    let v = authors_personal_group(conn, author).await?;
+    caches.personal.insert(author, v);
+    Ok(v)
+}
+
 fn spec_of<'a>(specs: &'a [TableSpec], table: &str) -> &'a TableSpec {
     tables::spec(specs, table).expect("attached rows come only from specs")
 }
@@ -420,13 +492,15 @@ async fn kept_rows(
     conn: &mut PgConnection,
     attached: &Snapshot,
     mode: DerivedMode,
-    operator: Uuid,
+    rule: Rule,
     caches: &mut Caches,
 ) -> anyhow::Result<BTreeSet<RowKey>> {
     let mut out = BTreeSet::new();
-    if mode != DerivedMode::KeepWriter {
+    // `keep-writer` is a statement about writers linked to an operator, so it
+    // exists under the linked rule only; a seed run follows the claim.
+    let (DerivedMode::KeepWriter, Rule::Linked { operator }) = (mode, rule) else {
         return Ok(out);
-    }
+    };
     for (k, a) in attached {
         if let Some(w) = a.writer {
             if !writer_is_linked(conn, &mut caches.linked_writer, w, operator).await? {
@@ -657,7 +731,7 @@ pub struct Ctx<'a> {
     pub specs: &'a [TableSpec],
     /// Cascade tables with no immediate key to `claims`, locked per batch.
     pub unkeyed: &'a [String],
-    pub operator: Uuid,
+    pub rule: Rule,
     pub target: Uuid,
     pub mode: DerivedMode,
     pub lock_timeout: &'a str,
@@ -724,13 +798,7 @@ pub async fn run_batch(
     let locked = fetch_claims(conn, batch, true).await?;
     tables::lock_unkeyed_tables(conn, ctx.unkeyed).await?;
     let c = classify(
-        conn,
-        ctx.specs,
-        batch,
-        &locked,
-        ctx.operator,
-        ctx.target,
-        caches,
+        conn, ctx.specs, batch, &locked, ctx.rule, ctx.target, caches,
     )
     .await?;
     out.held = c.held;
@@ -784,7 +852,7 @@ pub async fn run_batch(
     // before the write that moves it.
     out.newly_recorded = sink.record(&records_for(&eligible, &s0, ctx.specs))?;
 
-    let keep = kept_rows(conn, &s0, ctx.mode, ctx.operator, caches).await?;
+    let keep = kept_rows(conn, &s0, ctx.mode, ctx.rule, caches).await?;
     let keys: BTreeSet<RowKey> = s0.keys().cloned().collect();
     let readable_before = app_readable(conn, ctx.specs, &claim_ids, &keys).await?;
     let counters_before = xact_counters(conn).await?;
@@ -999,7 +1067,7 @@ pub struct RunReport {
 
 /// Fold one batch's result into the report and print it. Returns `false` when
 /// the run must stop (a failed batch under `--apply`).
-fn tally(
+pub fn tally(
     report: &mut RunReport,
     out: &mut dyn std::io::Write,
     n: usize,
@@ -1082,7 +1150,9 @@ pub async fn run(
             &specs,
             chunk,
             &rows,
-            opts.operator,
+            Rule::Linked {
+                operator: opts.operator,
+            },
             target,
             &mut caches,
         )
@@ -1240,7 +1310,9 @@ pub async fn run(
     let ctx = Ctx {
         specs: &specs,
         unkeyed: &unkeyed,
-        operator: opts.operator,
+        rule: Rule::Linked {
+            operator: opts.operator,
+        },
         target,
         mode: opts.mode,
         lock_timeout: &opts.lock_timeout,
