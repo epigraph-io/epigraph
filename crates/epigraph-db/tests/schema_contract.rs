@@ -11,6 +11,10 @@
 //! request time. This test is the only guard against *in-tree* drift — a later
 //! public migration renaming or dropping one of these columns.
 //!
+//! `pattern_templates` has no repository any more (backlog 0a1632d5 removed
+//! `repos/pattern_template.rs`), but 060 still creates it, so its column
+//! contract stays checked below with the other seven.
+//!
 //! **What this file structurally CANNOT catch,** and where that check lives
 //! instead: `#[sqlx::test]` always provisions a fresh database, so 060 always
 //! created these tables itself and the contract only ever asserts that 060
