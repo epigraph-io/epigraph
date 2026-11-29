@@ -95,7 +95,8 @@
 //!         --reason TEXT]
 //!     epigraph-operator reown-reverse --manifest reown-wf-1.jsonl [--apply]
 //!     epigraph-operator reown-seed claims --operator <uuid> --manifest-out seed-claims-1.jsonl \
-//!         [--apply --confirm-count N --ruling TEXT --reason TEXT]
+//!         [--carry-non-public-for claims.txt] [--apply --confirm-count N --ruling TEXT \
+//!         --reason TEXT]
 //!     epigraph-operator reown-seed workflows --target-group <uuid> --operator <uuid> \
 //!         --manifest-out seed-wf-1.jsonl [--apply --confirm-count N --ruling TEXT --reason TEXT]
 //!         (claims first: the workflows act refuses while a plan claim is seed-owned)
