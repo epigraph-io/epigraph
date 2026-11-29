@@ -736,7 +736,10 @@ async fn refused_for_no_declared_signer(
 ///   server was admitted there with a WARN and the write recorded as
 ///   `arm = undeclared_signer`;
 /// * a lineage its OWN agent submitted. FAILS before the fix: admitted
-///   through the submitter arm.
+///   through the submitter arm;
+/// * a new generation of that lineage (`ingest_workflow`) and a
+///   `link_hierarchical` between two existing workflows, which take the same
+///   check. FAILS before the fix: the new generation was admitted.
 ///
 /// CALIBRATION: the declared member server then mutates the same public
 /// lineage, so each refusal is the rule and not a broken fixture.
@@ -792,6 +795,73 @@ async fn a_stdio_server_without_a_declared_signer_cannot_mutate_any_workflow(poo
     );
     refused_for_no_declared_signer(&pool, &outsider_server, &outsider_viewer, own, "own", true)
         .await;
+
+    // The other writes that take the same authority check: a NEW GENERATION
+    // of its own lineage (`ingest_workflow` with a lineage head), and a
+    // `link_hierarchical` between two existing workflows. FAILS before the
+    // fix: the submitter arm admitted the new generation.
+    let before = (snapshot(&pool, own).await, snapshot(&pool, public).await);
+    let owner_group = common::default_owner_group(&pool, outsider).await;
+    let next: IngestWorkflowParams = serde_json::from_value(json!({
+        "extraction": {
+            "source": {"canonical_name": own, "goal": format!("workflow-plan goal for {own}"),
+                       "generation": 1, "metadata": {}},
+            "thesis_derivation": "TopDown",
+            "phases": [{"title": "Body", "summary": format!("{own} next phase"),
+                        "steps": [{"compound": format!("{own} next step"), "rationale": "r",
+                                   "operations": [], "generality": [], "confidence": 0.8}]}],
+            "relationships": []
+        },
+        "tenancy": {"visibility": "public", "owner_group_id": owner_group},
+    }))
+    .expect("next-generation params");
+    let generation =
+        tools::workflow_ingest::ingest_workflow(&outsider_server, &outsider_viewer, next, None)
+            .await;
+    let (own_head, public_head) = (head(&pool, own).await, head(&pool, public).await);
+    let linked = tools::link_hierarchical::do_link_hierarchical(
+        &outsider_server,
+        &outsider_viewer,
+        LinkHierarchicalParams {
+            source_claim_id: own_head.to_string(),
+            target_claim_id: public_head.to_string(),
+            relationship: "depends_on".to_string(),
+            source_type: Some("workflow".to_string()),
+            target_type: Some("workflow".to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    for (tool, outcome) in [
+        ("ingest_workflow (generation 1)", generation),
+        ("link_hierarchical", linked),
+    ] {
+        let message = match outcome {
+            Ok(out) if out.is_error == Some(true) => format!("{out:?}"),
+            Ok(out) => panic!("{tool}: admitted a server with no declared signer: {out:?}"),
+            Err(e) => e.message.to_string(),
+        };
+        assert!(
+            message.contains(NEEDS_DECLARED_SIGNER),
+            "{tool}: the refusal must be the declared-signer rule's: {message}"
+        );
+    }
+    assert_eq!(
+        (snapshot(&pool, own).await, snapshot(&pool, public).await),
+        before,
+        "no generation and no link written"
+    );
+    let links: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'depends_on'",
+    )
+    .bind(own_head)
+    .bind(public_head)
+    .fetch_one(&pool)
+    .await
+    .expect("the depends_on edge");
+    assert_eq!(links, 0, "link_hierarchical wrote no edge");
 
     let acted: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM security_events WHERE event_type = 'workflows.caller_write' \
