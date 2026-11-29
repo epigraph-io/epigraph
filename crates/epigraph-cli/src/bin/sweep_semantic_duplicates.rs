@@ -12,7 +12,7 @@
 //!
 //! # What it does
 //!
-//! `epigraph_mcp::tools::dedup_sweep::sweep`: enumerate a page, cluster near
+//! `epigraph_service::dedup_sweep::sweep`: enumerate a page, cluster near
 //! neighbours, and (only with `--apply`) collapse each exact-restatement pair
 //! through the act (`ClaimRepository::mark_duplicate_act_conn`) and the
 //! administrative cascade (`admin_cascade::apply_after_dedup`). Every collapsed
@@ -140,16 +140,15 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let params = epigraph_mcp::types::SweepSemanticDuplicatesParams {
+    let input = epigraph_service::dedup_sweep::SweepInput {
         similarity_threshold: cli.similarity_threshold,
-        agent_scope: (!cli.agent_scope.is_empty())
-            .then(|| cli.agent_scope.iter().map(ToString::to_string).collect()),
+        agent_scope: (!cli.agent_scope.is_empty()).then(|| cli.agent_scope.clone()),
         labels_scope: (!cli.labels.is_empty()).then(|| cli.labels.clone()),
         dry_run: Some(!cli.apply),
         limit: cli.limit,
         offset: cli.offset,
     };
-    let report = epigraph_mcp::tools::dedup_sweep::sweep(&mut session, &params, cli.acting_agent)
+    let report = epigraph_service::dedup_sweep::sweep(&mut session, &input, cli.acting_agent)
         .await
         .context("the sweep's reads failed; nothing was collapsed after the failure")?;
     println!(

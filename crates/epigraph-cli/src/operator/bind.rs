@@ -10,7 +10,7 @@
 //! maintenance role only, so a stdio agent can no longer record its own link at
 //! startup (it gets 42501). The host records it here, BEFORE it starts the
 //! agent; the agent's startup then finds the live link and starts without
-//! calling the link function (`epigraph_mcp::operator::self_link`).
+//! calling the link function (`epigraph_service::operator_link::self_link`).
 //!
 //! # Naming the agent
 //!
