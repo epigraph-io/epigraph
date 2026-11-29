@@ -40,6 +40,58 @@ pub(crate) const EFFECTIVE_BELIEF_SCORE_SQL: &str =
     "(CASE WHEN belief IS NOT NULL AND plausibility IS NOT NULL \
      THEN COALESCE(pignistic_prob, belief) ELSE truth_value END)::float8";
 
+/// **The claim-row projection**: the column list a [`ClaimRow`] decodes, for
+/// a `claims` row named `$t` (the table name, or its alias), as a literal.
+///
+/// ONE spelling for every statement that hands back a [`Claim`] (backlog
+/// `cb9f050b`), so no reader can return a `Claim` field it did not read. It
+/// projects the stored crypto columns (`content_hash`, `signature`, and the
+/// signer's `agents.public_key` through `signer_id`) and the retirement state
+/// (`is_current`, `supersedes`) alongside the seven body columns.
+///
+/// The signer key is a scalar subquery rather than a join so the same list
+/// works in a `SELECT`, an `INSERT … RETURNING` and an `UPDATE … RETURNING`.
+/// It is NULL when `signer_id` is NULL (every row the unsigned `create*`
+/// methods write), which is what a `LEFT JOIN` gave. `agents` is not a tier-A
+/// table (no `owner_group_id`; migration 077 makes it readable by every
+/// session), so the subquery carries no visibility marker: it resolves a key
+/// for a row the statement's own marker has already admitted.
+///
+/// A macro, not a `const`, so call sites stay one literal (`concat!`) and
+/// their `/* {VISIBILITY:…} */` markers stay plain text for the lints.
+macro_rules! claim_row_columns {
+    ($t:literal) => {
+        concat!(
+            $t,
+            ".id, ",
+            $t,
+            ".content, ",
+            $t,
+            ".truth_value, ",
+            $t,
+            ".agent_id, ",
+            $t,
+            ".trace_id, ",
+            $t,
+            ".created_at, ",
+            $t,
+            ".updated_at, ",
+            "COALESCE(",
+            $t,
+            ".is_current, true) AS is_current, ",
+            $t,
+            ".supersedes, ",
+            $t,
+            ".content_hash, ",
+            $t,
+            ".signature, ",
+            "(SELECT s.public_key FROM agents s WHERE s.id = ",
+            $t,
+            ".signer_id) AS signer_public_key"
+        )
+    };
+}
+
 /// **The embedded population**, as one SQL predicate over `claims`: the rows
 /// CLAUDE.md's embedding invariant says should carry a vector.
 ///
@@ -1971,202 +2023,27 @@ fn v1_claim_signature_to_store(
     }
 }
 
-/// The columns [`ClaimRepository::create_signed_conn`]'s INSERT returns.
-struct CreatedClaimRow {
-    id: Uuid,
-    content: String,
-    truth_value: f64,
-    agent_id: Uuid,
-    trace_id: Option<Uuid>,
-    created_at: chrono::DateTime<chrono::Utc>,
-    updated_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// Build a Claim from database row data.
+/// One `claims` row as every [`Claim`]-returning statement projects it:
+/// [`claim_row_columns!`]'s list, decoded through `query_as` + `FromRow`.
 ///
-/// # The crypto fields are PLACEHOLDERS, not data
+/// # Why there is one row type (backlog `cb9f050b`)
 ///
-/// `content_hash` is **recomputed from `content`**, `public_key` is
-/// `[0u8; 32]`, and `signature` is `None` — regardless of what the row says.
-/// The older comment here claimed these columns "may not exist in the database
-/// yet ... until the database schema is migrated"; that was false. `claims`
-/// has carried `content_hash bytea NOT NULL`, `signature bytea` and
-/// `signer_id uuid` (FK to `agents`, with the
-/// `claims_signature_requires_signer` CHECK) since `001_initial_schema.sql`,
-/// and `agents.public_key bytea NOT NULL` alongside them. The placeholders are
-/// a projection gap, and the false comment is why it went unnoticed long
-/// enough for MCP `verify_claim` to ship as theatre (backlog `49c17386`):
-/// recomputing the digest makes `computed == stored` a tautology, so a
-/// tampered body verified clean.
+/// This replaced `claim_from_row`, a seven-argument constructor that built a
+/// `Claim` from the body columns alone and FABRICATED the rest:
+/// `content_hash` recomputed as `blake3(content)`, `public_key = [0; 32]`,
+/// `signature = None`, `is_current = true`, `supersedes = None`, whatever the
+/// row said. Correctness rested on each caller post-fixing the fields it
+/// cared about, and most did not: a create read back a digest other than the
+/// one it wrote (the ingest writer stores a seed-scoped digest on compound
+/// rows), a signed row listed as unsigned, and a dedup hit on a retired row
+/// reported it current. MCP `verify_claim` once shipped as theatre on the
+/// recomputed digest (backlog `49c17386`), because `computed == stored` was
+/// a tautology. A reader now cannot return a field it did not read.
 ///
-/// Callers that expose or verify crypto state MUST extend their `SELECT` and
-/// post-fix the returned `Claim` via [`post_fix_crypto_columns`]. Exactly two
-/// do: [`ClaimRepository::get_by_id`] and
-/// [`ClaimRepository::get_by_id_with_labels`];
-/// [`ClaimRepository::get_by_id_conn`] delegates to the first.
-///
-/// # The residual set is NOT just the bulk readers
-///
-/// Every other call site still returns fabricated crypto, and that includes
-/// single-claim paths, not only list/search:
-///
-/// * single-claim reads — `find_by_content_hash_and_agent`, `get_by_agent`
-/// * create paths that return the row they wrote — `create`, `create_with_tx`,
-///   `create_strict`, `batch_create`
-/// * single-claim updates that return the updated row — `update_truth_value`
-///   and `update_trace_id` (their `_conn` forms are wrappers over them)
-/// * the bulk list/search readers (`list`, `list_by_labels`, `search_*`, …)
-///
-/// The create paths are the sharpest case: `create` INSERTs the caller's
-/// `claim.content_hash` — which on the ingest path is a seed-scoped compound
-/// digest, deliberately not `blake3(content)` — and then hands back a `Claim`
-/// whose `content_hash` is `claim_from_row`'s recomputed `blake3(content)`, so
-/// the read-back disagrees with the row just written. No current caller reads
-/// that field off a create/update return, which is the only reason this is
-/// latent rather than a live bug; anything promoted to a crypto-reading path
-/// must move to the post-fix pattern first.
-///
-/// The bulk readers are left alone on cost grounds (a per-row `agents` join to
-/// hydrate a field no summary projection reads). The single-claim ones above are
-/// left alone only because nothing reads them — a weaker justification, recorded
-/// here rather than glossed.
-///
-/// Its signature stays fixed (~20 call sites) per `CLAUDE.md`.
-fn claim_from_row(
-    id: Uuid,
-    content: String,
-    agent_id: Uuid,
-    trace_id: Option<Uuid>,
-    truth_value: TruthValue,
-    created_at: chrono::DateTime<chrono::Utc>,
-    updated_at: chrono::DateTime<chrono::Utc>,
-) -> Claim {
-    // Compute content hash from the content
-    let content_hash_vec = ContentHasher::hash(content.as_bytes());
-    let mut content_hash = [0u8; 32];
-    content_hash.copy_from_slice(&content_hash_vec);
-
-    // Placeholder public key - will be populated when DB schema includes it
-    let public_key = [0u8; 32];
-
-    // No signature from legacy DB records
-    let signature = None;
-
-    Claim::with_id(
-        ClaimId::from_uuid(id),
-        content,
-        AgentId::from_uuid(agent_id),
-        public_key,
-        content_hash,
-        trace_id.map(TraceId::from_uuid),
-        signature,
-        truth_value,
-        created_at,
-        updated_at,
-    )
-}
-
-/// The crypto columns a single-claim reader must project to make
-/// `claim_from_row`'s placeholders real: `claims.content_hash`,
-/// `claims.signature`, and the signer's `agents.public_key` resolved through
-/// `claims.signer_id`.
-///
-/// `signer_public_key` is `Option` because the join that supplies it MUST be a
-/// `LEFT JOIN` — `signer_id` is NULL on every claim written by the `create*`
-/// methods other than [`ClaimRepository::create_strict_signed`] (batch H-b's
-/// MCP submission path), so an inner join would turn every single-claim read of
-/// an unsigned row into "not found".
-struct RowCryptoColumns {
-    content_hash: Vec<u8>,
-    signature: Option<Vec<u8>>,
-    signer_public_key: Option<Vec<u8>>,
-}
-
-/// Replace [`claim_from_row`]'s fabricated crypto fields with the row's stored
-/// values.
-///
-/// - `content_hash` is the **stored** digest, so a hash check against a
-///   freshly computed digest is falsifiable: if the body was mutated without
-///   rewriting the column, they differ. Note that "they differ" is not the same
-///   as "the body was mutated" — the ingest writer stores a seed-scoped digest
-///   on document-scoped compound rows, so a reader must classify before it
-///   accuses (see `epigraph_mcp::tools::claims::verify_claim`).
-/// - `signature` is `None` unless the column holds exactly
-///   [`SIGNATURE_SIZE`](epigraph_crypto::SIGNATURE_SIZE) bytes. A wrong-length
-///   blob is a corrupt signature, and `None` ("unsigned") is the only safe
-///   reading — decoding it as valid is impossible and panicking on a row is
-///   worse than reporting it unverifiable.
-/// - `public_key` is the **signer's** key, not the author's. It stays
-///   `[0u8; 32]` when `signer_id` is NULL: there is no signing agent, and
-///   substituting `agents.public_key` for `claims.agent_id` would re-introduce
-///   a fabricated value (and verify a signature against the wrong key if one
-///   were ever present without a signer).
-///
-/// Both length checks are DEFENSIVE ONLY and unreachable through Postgres:
-/// `001_initial_schema.sql` carries `CONSTRAINT claims_content_hash_length CHECK
-/// (octet_length(content_hash) = 32)` and `CONSTRAINT claims_signature_length
-/// CHECK (signature IS NULL OR octet_length(signature) = 64)`. They exist so the
-/// `Vec<u8>` → fixed-array conversion has a defined answer rather than a panic,
-/// not because a wrong-length row is an anticipated state.
-///
-/// # Errors
-/// [`DbError::InvalidData`] if `content_hash` is not 32 bytes. Unlike the
-/// signature there is no safe fallback: the column is `NOT NULL` and a
-/// wrong-length digest means the row cannot be integrity-checked at all.
-fn post_fix_crypto_columns(claim: &mut Claim, cols: RowCryptoColumns) -> Result<(), DbError> {
-    let len = cols.content_hash.len();
-    claim.content_hash =
-        <[u8; 32]>::try_from(cols.content_hash.as_slice()).map_err(|_| DbError::InvalidData {
-            reason: format!(
-                "claims.content_hash for {} is {len} bytes, expected 32",
-                claim.id.as_uuid()
-            ),
-        })?;
-
-    claim.signature = match cols.signature {
-        Some(sig) => match <[u8; epigraph_crypto::SIGNATURE_SIZE]>::try_from(sig.as_slice()) {
-            Ok(sig) => Some(sig),
-            Err(_) => {
-                tracing::warn!(
-                    claim_id = %claim.id.as_uuid(),
-                    len = sig.len(),
-                    "claims.signature is not 64 bytes; treating claim as unsigned"
-                );
-                None
-            }
-        },
-        None => None,
-    };
-
-    claim.public_key = match cols.signer_public_key {
-        Some(key) => match <[u8; 32]>::try_from(key.as_slice()) {
-            Ok(key) => key,
-            Err(_) => {
-                tracing::warn!(
-                    claim_id = %claim.id.as_uuid(),
-                    len = key.len(),
-                    "signer agents.public_key is not 32 bytes; leaving key unset"
-                );
-                [0u8; 32]
-            }
-        },
-        None => [0u8; 32],
-    };
-
-    Ok(())
-}
-
-/// One claim row as the single-claim readers project it: the seven
-/// `claim_from_row` columns plus the retirement state and the crypto columns
-/// both post-fixes read. Shared by [`ClaimRepository::get_by_id`] and
-/// [`ClaimRepository::get_by_id_with_labels`] (and, through delegation,
-/// [`ClaimRepository::get_by_id_conn`]) so the mapping exists once.
-///
-/// Decoded through `query_as` + `FromRow`, never `sqlx::Row::get`: `Row::get`
-/// panics on a missing column or a type mismatch, where a `FromRow` decode
-/// returns `Err` for the same row.
+/// Decoded through `FromRow`, never `sqlx::Row::get`: `Row::get` panics on a
+/// missing column or a type mismatch, where a `FromRow` decode returns `Err`.
 #[derive(sqlx::FromRow)]
-struct SingleClaimRow {
+struct ClaimRow {
     id: Uuid,
     content: String,
     truth_value: f64,
@@ -2181,46 +2058,101 @@ struct SingleClaimRow {
     signer_public_key: Option<Vec<u8>>,
 }
 
-impl SingleClaimRow {
-    /// Build the `Claim` and post-fix it with the row's real retirement state
-    /// (instead of `claim_from_row`'s `is_current = true, supersedes = None`)
-    /// and its stored crypto columns (instead of the recomputed digest and
-    /// blank signature).
+impl ClaimRow {
+    /// The `Claim` this row stores.
+    ///
+    /// - `content_hash` is the **stored** digest, so a hash check against a
+    ///   freshly computed digest is falsifiable: if the body was mutated
+    ///   without rewriting the column, they differ. "They differ" is not the
+    ///   same as "the body was mutated": the ingest writer stores a
+    ///   seed-scoped digest on document-scoped compound rows, so a reader must
+    ///   classify before it accuses (see
+    ///   `epigraph_mcp::tools::claims::verify_claim`).
+    /// - `signature` is `None` unless the column holds exactly
+    ///   [`SIGNATURE_SIZE`](epigraph_crypto::SIGNATURE_SIZE) bytes. A
+    ///   wrong-length blob is a corrupt signature, and `None` ("unsigned") is
+    ///   the only safe reading.
+    /// - `public_key` is the **signer's** key, not the author's. It stays
+    ///   `[0u8; 32]` when `signer_id` is NULL: there is no signing agent, and
+    ///   substituting the author's key would verify a signature against the
+    ///   wrong key if one were ever present without a signer.
+    ///
+    /// Both length checks are DEFENSIVE ONLY and unreachable through Postgres:
+    /// `001_initial_schema.sql` carries `claims_content_hash_length CHECK
+    /// (octet_length(content_hash) = 32)` and `claims_signature_length CHECK
+    /// (signature IS NULL OR octet_length(signature) = 64)`. They give the
+    /// `Vec<u8>` → array conversion a defined answer rather than a panic.
     ///
     /// # Errors
     /// * [`DbError::CoreError`] if `truth_value` is outside `[0, 1]`.
-    /// * [`DbError::InvalidData`] if the stored `content_hash` is not 32 bytes.
+    /// * [`DbError::InvalidData`] if `content_hash` is not 32 bytes. Unlike the
+    ///   signature there is no safe fallback: the column is `NOT NULL` and a
+    ///   wrong-length digest means the row cannot be integrity-checked at all.
     fn into_claim(self) -> Result<Claim, DbError> {
         let truth_value = TruthValue::new(self.truth_value)?;
-        let mut claim = claim_from_row(
-            self.id,
+        let len = self.content_hash.len();
+        let content_hash = <[u8; 32]>::try_from(self.content_hash.as_slice()).map_err(|_| {
+            DbError::InvalidData {
+                reason: format!(
+                    "claims.content_hash for {} is {len} bytes, expected 32",
+                    self.id
+                ),
+            }
+        })?;
+
+        let signature = match self.signature {
+            Some(sig) => match <[u8; epigraph_crypto::SIGNATURE_SIZE]>::try_from(sig.as_slice()) {
+                Ok(sig) => Some(sig),
+                Err(_) => {
+                    tracing::warn!(
+                        claim_id = %self.id,
+                        len = sig.len(),
+                        "claims.signature is not 64 bytes; treating claim as unsigned"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let public_key = match self.signer_public_key {
+            Some(key) => match <[u8; 32]>::try_from(key.as_slice()) {
+                Ok(key) => key,
+                Err(_) => {
+                    tracing::warn!(
+                        claim_id = %self.id,
+                        len = key.len(),
+                        "signer agents.public_key is not 32 bytes; leaving key unset"
+                    );
+                    [0u8; 32]
+                }
+            },
+            None => [0u8; 32],
+        };
+
+        let mut claim = Claim::with_id(
+            ClaimId::from_uuid(self.id),
             self.content,
-            self.agent_id,
-            self.trace_id,
+            AgentId::from_uuid(self.agent_id),
+            public_key,
+            content_hash,
+            self.trace_id.map(TraceId::from_uuid),
+            signature,
             truth_value,
             self.created_at,
             self.updated_at,
         );
         claim.is_current = self.is_current;
         claim.supersedes = self.supersedes.map(ClaimId::from_uuid);
-        post_fix_crypto_columns(
-            &mut claim,
-            RowCryptoColumns {
-                content_hash: self.content_hash,
-                signature: self.signature,
-                signer_public_key: self.signer_public_key,
-            },
-        )?;
         Ok(claim)
     }
 }
 
-/// [`SingleClaimRow`] plus `claims.labels`, for
-/// [`ClaimRepository::get_by_id_with_labels`].
+/// [`ClaimRow`] plus `claims.labels`.
 #[derive(sqlx::FromRow)]
-struct SingleClaimRowWithLabels {
+struct ClaimRowWithLabels {
     #[sqlx(flatten)]
-    row: SingleClaimRow,
+    row: ClaimRow,
     labels: Vec<String>,
 }
 
@@ -2723,29 +2655,17 @@ impl ClaimRepository {
         conn: &mut sqlx::PgConnection,
         content_hash: &[u8],
     ) -> Result<Option<Claim>, DbError> {
-        let existing = sqlx::query!(
-            r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
-               SELECT id, content, truth_value, agent_id, trace_id, created_at, updated_at
-               FROM claims WHERE content_hash = $1 LIMIT 1"#,
-            content_hash
-        )
+        let existing = sqlx::query_as::<_, ClaimRow>(concat!(
+            "-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.\n",
+            "SELECT ",
+            claim_row_columns!("claims"),
+            " FROM claims WHERE content_hash = $1 LIMIT 1"
+        ))
+        .bind(content_hash)
         .fetch_optional(&mut *conn)
         .await?;
 
-        existing
-            .map(|row| {
-                let tv = TruthValue::new(row.truth_value)?;
-                Ok(claim_from_row(
-                    row.id,
-                    row.content,
-                    row.agent_id,
-                    row.trace_id,
-                    tv,
-                    row.created_at,
-                    row.updated_at,
-                ))
-            })
-            .transpose()
+        existing.map(ClaimRow::into_claim).transpose()
     }
 
     /// The miss path of [`Self::create_conn`], run inside its serialization
@@ -2757,8 +2677,6 @@ impl ClaimRepository {
         decl: TenancyDecl,
         signer_id: Option<Uuid>,
     ) -> Result<(Claim, bool), DbError> {
-        use sqlx::Row;
-
         let id: Uuid = claim.id.into();
         let agent_id: Uuid = claim.agent_id.into();
         let trace_id: Option<Uuid> = claim.trace_id.map(Into::into);
@@ -2794,16 +2712,16 @@ impl ClaimRepository {
             claim.signature,
             signer_id,
         );
-        let row = sqlx::query(
+        let row = sqlx::query_as::<_, ClaimRow>(concat!(
             r#"
             INSERT INTO claims (
                 id, content, content_hash, truth_value, agent_id, trace_id,
                 created_at, updated_at, visibility, owner_group_id, signature, signer_id
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-            RETURNING id, content, truth_value, agent_id, trace_id, created_at, updated_at
-            "#,
-        )
+            RETURNING "#,
+            claim_row_columns!("claims")
+        ))
         .bind(id)
         .bind(&claim.content)
         .bind(content_hash.as_slice())
@@ -2818,15 +2736,6 @@ impl ClaimRepository {
         .bind(signer_id)
         .fetch_one(&mut *conn)
         .await?;
-        let row = CreatedClaimRow {
-            id: row.get("id"),
-            content: row.get("content"),
-            truth_value: row.get("truth_value"),
-            agent_id: row.get("agent_id"),
-            trace_id: row.get("trace_id"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        };
 
         // Fire-and-forget claim.created event (closes #61). This is the
         // central emit for ALL writers that go through ClaimRepository::create
@@ -2845,20 +2754,7 @@ impl ClaimRepository {
         )
         .await;
 
-        let truth_value = TruthValue::new(row.truth_value)?;
-
-        Ok((
-            claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                truth_value,
-                row.created_at,
-                row.updated_at,
-            ),
-            true,
-        ))
+        Ok((row.into_claim()?, true))
     }
 
     /// Set the `properties` JSONB column on an existing claim. Overwrites the
@@ -3722,8 +3618,7 @@ impl ClaimRepository {
     /// pass behind it (`hypothesis.rs` contains zero calls to it).
     ///
     /// [`Self::get_by_id`] is not reusable here: it returns a `Claim`, which
-    /// carries no `properties`, and CLAUDE.md forbids widening
-    /// `claim_from_row`'s signature to add one.
+    /// carries no `properties`, and two columns do not justify hydrating one.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -4376,22 +4271,13 @@ impl ClaimRepository {
     /// Get a claim by ID
     ///
     /// # Returns
-    /// A `Claim` post-fixed with the row's real retirement state
-    /// (`is_current`, `supersedes`) **and** its real crypto state
-    /// (`content_hash`, `signature`, signer `public_key`) — see
-    /// [`post_fix_crypto_columns`]. This is the read MCP `verify_claim` runs
-    /// on, and until backlog `49c17386` it inherited `claim_from_row`'s
-    /// placeholders: `content_hash` recomputed from `content` (so
-    /// `computed == stored` compared a value against itself and a tampered
-    /// body verified clean) and `signature = None` (so the signature check
-    /// could never pass).
-    ///
-    /// Uses a runtime `query_as` over [`SingleClaimRow`] rather than
-    /// `sqlx::query!`, mirroring [`Self::list`]: the `LEFT JOIN agents` needed
-    /// to resolve `signer_id → public_key` would otherwise require regenerating
-    /// `.sqlx`, which is a serialized, separately owned step in this repo.
-    /// [`Self::get_by_id_with_labels`] decodes the same row type, so the
-    /// mapping and both post-fixes exist once.
+    /// The row as a [`ClaimRow`]: its real retirement state (`is_current`,
+    /// `supersedes`) **and** its real crypto state (`content_hash`,
+    /// `signature`, signer `public_key`). This is the read MCP `verify_claim`
+    /// runs on, and until backlog `49c17386` it served placeholders:
+    /// `content_hash` recomputed from `content` (so `computed == stored`
+    /// compared a value against itself and a tampered body verified clean) and
+    /// `signature = None` (so the signature check could never pass).
     ///
     /// # Errors
     /// * [`DbError::QueryFailed`] if the database query fails or a column does
@@ -4413,9 +4299,9 @@ impl ClaimRepository {
     ///
     /// The marker sits on `c` and on `c` only. `agents` is not in migration
     /// 062's `tier_a` set — it has `profile_visibility`, not `owner_group_id` —
-    /// so there is nothing on `s` to filter, and the join reaches it only to
-    /// resolve a public key for a claim the viewer has already been allowed to
-    /// see.
+    /// so there is nothing on `s` to filter, and the projection's subquery
+    /// reaches it only to resolve a public key for a claim the viewer has
+    /// already been allowed to see.
     #[instrument(skip(executor, viewer))]
     pub async fn get_by_id<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
@@ -4425,26 +4311,24 @@ impl ClaimRepository {
         let uuid: Uuid = id.into();
 
         let sql = viewer.splice(
-            r#"
-            SELECT c.id, c.content, c.truth_value, c.agent_id, c.trace_id,
-                   c.created_at, c.updated_at,
-                   COALESCE(c.is_current, true) AS is_current, c.supersedes,
-                   c.content_hash, c.signature,
-                   s.public_key AS signer_public_key
+            concat!(
+                "SELECT ",
+                claim_row_columns!("c"),
+                r#"
             FROM claims c
-            LEFT JOIN agents s ON s.id = c.signer_id
             WHERE c.id = $1
               /* {VISIBILITY:c} */
-            "#,
+            "#
+            ),
             2,
         );
-        let mut q = sqlx::query_as::<_, SingleClaimRow>(&sql).bind(uuid);
+        let mut q = sqlx::query_as::<_, ClaimRow>(&sql).bind(uuid);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
         let row = q.fetch_optional(executor).await?;
 
-        row.map(SingleClaimRow::into_claim).transpose()
+        row.map(ClaimRow::into_claim).transpose()
     }
 
     /// Fetch only the labels for a single claim.
@@ -4483,9 +4367,9 @@ impl ClaimRepository {
     /// Postgres MVCC, so this is the atomic alternative for callers (e.g. MCP
     /// `get_claim`) that need both together.
     ///
-    /// Decodes through [`SingleClaimRowWithLabels`] (`query_as` + `FromRow`),
-    /// the same row type and post-fixes [`Self::get_by_id`] uses, so a
-    /// drifted column is an `Err` rather than a `sqlx::Row::get` panic.
+    /// Decodes through [`ClaimRowWithLabels`] (`query_as` + `FromRow`), the
+    /// same row type [`Self::get_by_id`] uses, so a drifted column is an `Err`
+    /// rather than a `sqlx::Row::get` panic.
     ///
     /// # Errors
     /// * [`DbError::QueryFailed`] if the database query fails or a column does
@@ -4501,34 +4385,32 @@ impl ClaimRepository {
         let uuid: Uuid = id.into();
 
         let sql = viewer.splice(
-            r#"
-            SELECT c.id, c.content, c.truth_value, c.agent_id, c.trace_id,
-                   c.created_at, c.updated_at,
-                   COALESCE(c.is_current, true) AS is_current, c.supersedes,
-                   c.labels, c.content_hash, c.signature,
-                   s.public_key AS signer_public_key
+            concat!(
+                "SELECT ",
+                claim_row_columns!("c"),
+                r#", c.labels
             FROM claims c
-            LEFT JOIN agents s ON s.id = c.signer_id
             WHERE c.id = $1
               /* {VISIBILITY:c} */
-            "#,
+            "#
+            ),
             2,
         );
-        let mut q = sqlx::query_as::<_, SingleClaimRowWithLabels>(&sql).bind(uuid);
+        let mut q = sqlx::query_as::<_, ClaimRowWithLabels>(&sql).bind(uuid);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
         let row = q.fetch_optional(executor).await?;
 
-        // The crypto post-fix matters here as much as in `get_by_id`: MCP
+        // The stored crypto matters here as much as in `get_by_id`: MCP
         // `get_claim` renders this `content_hash` to the caller as hex as the
         // claim's stable identity, and serving a digest recomputed from the
         // body there is the same fabrication `verify_claim` was caught on.
         row.map(|r| Ok((r.row.into_claim()?, r.labels))).transpose()
     }
 
-    /// Set-based twin of [`Self::get_by_id_with_labels`]: the same projection,
-    /// row type and post-fixes, for many ids in one statement. Rows the viewer
+    /// Set-based twin of [`Self::get_by_id_with_labels`]: the same projection
+    /// and row type, for many ids in one statement. Rows the viewer
     /// may not read and ids that match nothing are both simply absent. No
     /// ORDER BY: the caller orders by its own request. The caller bounds `ids`
     /// (`POST /api/v1/claims/batch-get` caps it at 100).
@@ -4557,20 +4439,18 @@ impl ClaimRepository {
         }
 
         let sql = viewer.splice(
-            r#"
-            SELECT c.id, c.content, c.truth_value, c.agent_id, c.trace_id,
-                   c.created_at, c.updated_at,
-                   COALESCE(c.is_current, true) AS is_current, c.supersedes,
-                   c.labels, c.content_hash, c.signature,
-                   s.public_key AS signer_public_key
+            concat!(
+                "SELECT ",
+                claim_row_columns!("c"),
+                r#", c.labels
             FROM claims c
-            LEFT JOIN agents s ON s.id = c.signer_id
             WHERE c.id = ANY($1)
               /* {VISIBILITY:c} */
-            "#,
+            "#
+            ),
             2,
         );
-        let mut q = sqlx::query_as::<_, SingleClaimRowWithLabels>(&sql).bind(ids);
+        let mut q = sqlx::query_as::<_, ClaimRowWithLabels>(&sql).bind(ids);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -5639,15 +5519,18 @@ impl ClaimRepository {
         let uuid: Uuid = agent_id.into();
 
         let sql = viewer.splice(
-            r#"
-            SELECT id, content, truth_value, agent_id, trace_id, created_at, updated_at
+            concat!(
+                "SELECT ",
+                claim_row_columns!("claims"),
+                r#"
             FROM claims
             WHERE agent_id = $1
               AND is_current = true
               /* {VISIBILITY:claims} */
             ORDER BY created_at DESC
             LIMIT $2
-            "#,
+            "#
+            ),
             3,
         );
         let mut q = sqlx::query_as::<_, ClaimRow>(&sql)
@@ -5658,23 +5541,7 @@ impl ClaimRepository {
         }
         let rows = q.fetch_all(executor).await?;
 
-        let mut claims = Vec::with_capacity(rows.len());
-
-        for row in rows {
-            let truth_value = TruthValue::new(row.truth_value)?;
-
-            claims.push(claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                truth_value,
-                row.created_at,
-                row.updated_at,
-            ));
-        }
-
-        Ok(claims)
+        rows.into_iter().map(ClaimRow::into_claim).collect()
     }
 
     /// Update the truth value of a claim and return the updated row.
@@ -5706,14 +5573,14 @@ impl ClaimRepository {
     ) -> Result<Claim, DbError> {
         let uuid: Uuid = id.into();
 
-        let row = sqlx::query_as::<_, ClaimRow>(
+        let row = sqlx::query_as::<_, ClaimRow>(concat!(
             r#"
             UPDATE claims
             SET truth_value = $2, updated_at = NOW()
             WHERE id = $1
-            RETURNING id, content, truth_value, agent_id, trace_id, created_at, updated_at
-            "#,
-        )
+            RETURNING "#,
+            claim_row_columns!("claims")
+        ))
         .bind(uuid)
         .bind(truth.value())
         .fetch_optional(executor)
@@ -5755,14 +5622,14 @@ impl ClaimRepository {
         let uuid: Uuid = id.into();
         let trace_uuid: Uuid = trace_id.into();
 
-        let row = sqlx::query_as::<_, ClaimRow>(
+        let row = sqlx::query_as::<_, ClaimRow>(concat!(
             r#"
             UPDATE claims
             SET trace_id = $2, updated_at = NOW()
             WHERE id = $1
-            RETURNING id, content, truth_value, agent_id, trace_id, created_at, updated_at
-            "#,
-        )
+            RETURNING "#,
+            claim_row_columns!("claims")
+        ))
         .bind(uuid)
         .bind(trace_uuid)
         .fetch_optional(executor)
@@ -5787,15 +5654,7 @@ impl ClaimRepository {
     /// `NotFound` for the id when the `UPDATE` matched nothing.
     fn updated_claim_or_not_found(row: Option<ClaimRow>, uuid: Uuid) -> Result<Claim, DbError> {
         match row {
-            Some(row) => Ok(claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                TruthValue::new(row.truth_value)?,
-                row.created_at,
-                row.updated_at,
-            )),
+            Some(row) => row.into_claim(),
             None => Err(DbError::NotFound {
                 entity: "Claim".to_string(),
                 id: uuid,
@@ -5839,7 +5698,7 @@ impl ClaimRepository {
     ///
     /// Delegates to the generic form, which accepts any executor — `&mut
     /// PgConnection` included — so the visibility predicate, the projection
-    /// and the retirement / crypto post-fix exist in exactly one SQL text and
+    /// and the retirement / crypto decode exist in exactly one SQL text and
     /// one decode. The same shape as [`Self::list_conn`] and
     /// [`Self::count_conn`].
     ///
@@ -5869,25 +5728,13 @@ impl ClaimRepository {
     /// List claims with pagination
     ///
     /// # Returns
-    /// Claims post-fixed with the row's real `is_current` and `supersedes`, so
-    /// superseded rows are distinguishable from live ones. Before backlog bug
-    /// `f1992766` this SELECT omitted both columns and every row inherited
-    /// `claim_from_row`'s defaults (`is_current = true`, `supersedes = None`) —
-    /// `GET /api/v1/claims` asserted currency it had never read, and that
-    /// endpoint's `?is_current=false` filter (an in-memory `retain` over this
-    /// result) compared against a constant and could never match.
-    ///
-    /// `supersedes` has no reader on the `ClaimSummary` path today, but it is
-    /// projected anyway: leaving a `Claim` field fabricated because nothing
-    /// currently reads it is precisely how `is_current` rotted, and the two
-    /// belong to the same retirement state. Every other retirement-aware
-    /// reader ([`Self::get_by_id`], [`Self::get_by_id_with_labels`],
-    /// [`Self::list_by_labels`]) post-fixes both.
-    ///
-    /// Uses a local `Row` rather than the shared [`ClaimRow`] because that
-    /// struct backs five other SELECTs that don't project these columns, and
-    /// `claim_from_row`'s signature stays untouched per `CLAUDE.md` — same
-    /// shape as [`Self::list_by_labels`].
+    /// Claims decoded through [`ClaimRow`], so each carries the row's real
+    /// `is_current`, `supersedes` and stored crypto columns. Before backlog bug
+    /// `f1992766` this SELECT omitted the retirement columns and every row
+    /// came back `is_current = true` — `GET /api/v1/claims` asserted currency
+    /// it had never read, and that endpoint's `?is_current=false` filter (an
+    /// in-memory `retain` over this result) compared against a constant and
+    /// could never match.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -5899,52 +5746,43 @@ impl ClaimRepository {
         offset: i64,
         search: Option<&str>,
     ) -> Result<Vec<Claim>, DbError> {
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            id: Uuid,
-            content: String,
-            truth_value: f64,
-            agent_id: Uuid,
-            trace_id: Option<Uuid>,
-            created_at: chrono::DateTime<chrono::Utc>,
-            updated_at: chrono::DateTime<chrono::Utc>,
-            is_current: bool,
-            supersedes: Option<Uuid>,
-        }
-
         let search_pattern = search.map(|s| format!("%{}%", s));
 
         // Two shapes, two bind indices: the ILIKE shape consumes $3, so the
         // group bind lands at $4 there and at $3 without it.
         let (query_str, vis_bind) = if search_pattern.is_some() {
             (
-                r#"
-            SELECT id, content, truth_value, agent_id, trace_id, created_at, updated_at,
-                   COALESCE(is_current, true) AS is_current, supersedes
+                concat!(
+                    "SELECT ",
+                    claim_row_columns!("claims"),
+                    r#"
             FROM claims
             WHERE content ILIKE $3
               /* {VISIBILITY:claims} */
             ORDER BY created_at DESC
             LIMIT $1 OFFSET $2
-            "#,
+            "#
+                ),
                 4,
             )
         } else {
             (
-                r#"
-            SELECT id, content, truth_value, agent_id, trace_id, created_at, updated_at,
-                   COALESCE(is_current, true) AS is_current, supersedes
+                concat!(
+                    "SELECT ",
+                    claim_row_columns!("claims"),
+                    r#"
             FROM claims
             WHERE true /* {VISIBILITY:claims} */
             ORDER BY created_at DESC
             LIMIT $1 OFFSET $2
-            "#,
+            "#
+                ),
                 3,
             )
         };
         let sql = viewer.splice(query_str, vis_bind);
 
-        let mut query = sqlx::query_as::<_, Row>(&sql).bind(limit).bind(offset);
+        let mut query = sqlx::query_as::<_, ClaimRow>(&sql).bind(limit).bind(offset);
 
         if let Some(s) = search_pattern {
             query = query.bind(s);
@@ -5955,28 +5793,7 @@ impl ClaimRepository {
 
         let rows = query.fetch_all(executor).await?;
 
-        let mut claims = Vec::with_capacity(rows.len());
-
-        for row in rows {
-            let truth_value = TruthValue::new(row.truth_value)?;
-
-            let mut claim = claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                truth_value,
-                row.created_at,
-                row.updated_at,
-            );
-            // Post-fix retirement state; `claim_from_row` defaults these to
-            // (true, None) regardless of what the row actually says.
-            claim.is_current = row.is_current;
-            claim.supersedes = row.supersedes.map(ClaimId::from_uuid);
-            claims.push(claim);
-        }
-
-        Ok(claims)
+        rows.into_iter().map(ClaimRow::into_claim).collect()
     }
 
     /// WHERE clause shared verbatim by [`Self::list_filtered`] and
@@ -6166,9 +5983,8 @@ impl ClaimRepository {
     /// [`Self::list_by_belief_range`] established (then for `truth_value`, now for the belief score) and this
     /// method generalises to the rest of the `GET /api/v1/claims` filter set.
     ///
-    /// The returned `Claim`s are post-fixed with the row's `is_current` and
-    /// `supersedes`; `claim_from_row`'s signature stays untouched per
-    /// `CLAUDE.md`, same shape as [`Self::list`] and [`Self::list_by_labels`].
+    /// The returned `Claim`s are decoded through [`ClaimRow`], so they carry
+    /// the row's `is_current`, `supersedes` and stored crypto columns.
     ///
     /// `ORDER BY` is built from the [`ClaimSortField`] / [`ClaimSortOrder`]
     /// enums, never from caller-supplied strings, and carries an `id`
@@ -6194,19 +6010,6 @@ impl ClaimRepository {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Claim>, DbError> {
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            id: Uuid,
-            content: String,
-            truth_value: f64,
-            agent_id: Uuid,
-            trace_id: Option<Uuid>,
-            created_at: chrono::DateTime<chrono::Utc>,
-            updated_at: chrono::DateTime<chrono::Utc>,
-            is_current: bool,
-            supersedes: Option<Uuid>,
-        }
-
         let (direction, past) = match filter.sort_order {
             ClaimSortOrder::Desc => ("DESC", "<"),
             ClaimSortOrder::Asc => ("ASC", ">"),
@@ -6238,21 +6041,21 @@ impl ClaimRepository {
         let sql = viewer.splice(
             &format!(
                 r#"
-            SELECT id, content, truth_value, agent_id, trace_id, created_at, updated_at,
-                   COALESCE(is_current, true) AS is_current, supersedes
+            SELECT {columns}
             FROM claims{where_clause}
               AND ($12::timestamptz IS NULL OR (created_at, id) {past} ($12, $13::uuid))
               /* {{VISIBILITY:claims}} */
             ORDER BY {sort_column} {direction}, id {direction}
             LIMIT $10 OFFSET $11
             "#,
+                columns = claim_row_columns!("claims"),
                 where_clause = Self::filter_where(),
             ),
             14,
         );
 
         let mut q = Self::bind_filter(
-            sqlx::query_as::<_, Row>(&sql),
+            sqlx::query_as::<_, ClaimRow>(&sql),
             Self::filter_search_pattern(filter),
             filter,
         )
@@ -6265,26 +6068,7 @@ impl ClaimRepository {
         }
         let rows = q.fetch_all(executor).await?;
 
-        let mut claims = Vec::with_capacity(rows.len());
-        for row in rows {
-            let truth_value = TruthValue::new(row.truth_value)?;
-            let mut claim = claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                truth_value,
-                row.created_at,
-                row.updated_at,
-            );
-            // Post-fix retirement state; `claim_from_row` defaults these to
-            // (true, None) regardless of what the row actually says.
-            claim.is_current = row.is_current;
-            claim.supersedes = row.supersedes.map(ClaimId::from_uuid);
-            claims.push(claim);
-        }
-
-        Ok(claims)
+        rows.into_iter().map(ClaimRow::into_claim).collect()
     }
 
     /// List claims whose **belief score** falls within `[min_belief,
@@ -6320,9 +6104,8 @@ impl ClaimRepository {
     /// `is_current` filters retirement state in SQL for the same reason:
     /// `Some(true)` = current claims only, `Some(false)` = superseded only,
     /// `None` = both. The returned `Claim`s carry the row's real `is_current`
-    /// and `supersedes` (post-fixed after `claim_from_row`, whose signature
-    /// stays untouched per `CLAUDE.md`), so a caller can no longer assert
-    /// currency it never read — the defect `ClaimRepository::list` had in
+    /// and `supersedes` (decoded through [`ClaimRow`]), so a caller can no
+    /// longer assert currency it never read — the defect `ClaimRepository::list` had in
     /// backlog `f1992766` and this query still had in `a85ee585`.
     ///
     /// # `exclude_spine`
@@ -6372,20 +6155,10 @@ impl ClaimRepository {
         exclude_spine: bool,
         window: CreatedWindow,
     ) -> Result<Vec<(Claim, f64)>, DbError> {
-        // Inline row type, NOT the shared `ClaimRow`: adding these columns to
-        // `ClaimRow` would break every other `query_as::<_, ClaimRow>` whose
-        // SELECT omits them, and at runtime rather than at compile time.
         #[derive(sqlx::FromRow)]
         struct Row {
-            id: Uuid,
-            content: String,
-            truth_value: f64,
-            agent_id: Uuid,
-            trace_id: Option<Uuid>,
-            created_at: chrono::DateTime<chrono::Utc>,
-            updated_at: chrono::DateTime<chrono::Utc>,
-            is_current: bool,
-            supersedes: Option<Uuid>,
+            #[sqlx(flatten)]
+            row: ClaimRow,
             belief_score: f64,
         }
 
@@ -6396,9 +6169,9 @@ impl ClaimRepository {
             &[
                 r#"
             SELECT * FROM (
-                SELECT id, content, truth_value, agent_id, trace_id, created_at, updated_at,
-                       COALESCE(is_current, true) AS is_current, supersedes,
-                       "#,
+                SELECT "#,
+                claim_row_columns!("claims"),
+                ",\n                       ",
                 EFFECTIVE_BELIEF_SCORE_SQL,
                 r#" AS belief_score
                 FROM claims
@@ -6430,23 +6203,9 @@ impl ClaimRepository {
         }
         let rows = q.fetch_all(executor).await?;
 
-        let mut claims = Vec::with_capacity(rows.len());
-        for row in rows {
-            let truth_value = TruthValue::new(row.truth_value)?;
-            let mut claim = claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                truth_value,
-                row.created_at,
-                row.updated_at,
-            );
-            claim.is_current = row.is_current;
-            claim.supersedes = row.supersedes.map(ClaimId::from_uuid);
-            claims.push((claim, row.belief_score));
-        }
-        Ok(claims)
+        rows.into_iter()
+            .map(|r| Ok((r.row.into_claim()?, r.belief_score)))
+            .collect()
     }
 
     /// Returns `true` iff **every** id in `ids` exists AND has
@@ -6840,14 +6599,10 @@ impl ClaimRepository {
     ///   superseded rows).
     ///
     /// # Returns
-    /// Pairs of `(Claim, labels)`. The returned `Claim` is post-fixed with the
-    /// row's `is_current` and `supersedes` values so callers can distinguish
-    /// live, resolved, and superseded claims without re-querying.
-    ///
-    /// The inline `Row` struct keeps the global [`ClaimRow`] (used by other
-    /// queries that don't need these columns) untouched, and we don't widen
-    /// `claim_from_row`'s signature — its other ~20 callers don't care about
-    /// retirement state.
+    /// Pairs of `(Claim, labels)`. The returned `Claim` carries the row's
+    /// `is_current` and `supersedes` values (decoded through [`ClaimRow`]) so
+    /// callers can distinguish live, resolved, and superseded claims without
+    /// re-querying.
     #[instrument(skip(executor, viewer))]
     pub async fn list_by_labels<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
@@ -6863,19 +6618,6 @@ impl ClaimRepository {
             offset,
             after,
         } = query;
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            id: Uuid,
-            content: String,
-            truth_value: f64,
-            agent_id: Uuid,
-            trace_id: Option<Uuid>,
-            created_at: chrono::DateTime<chrono::Utc>,
-            updated_at: chrono::DateTime<chrono::Utc>,
-            labels: Vec<String>,
-            is_current: bool,
-            supersedes: Option<Uuid>,
-        }
 
         let limit = limit.clamp(1, 1000);
         let offset = offset.max(0);
@@ -6888,8 +6630,7 @@ impl ClaimRepository {
         let sql = viewer.splice(
             &format!(
                 r#"
-            SELECT c.id, c.content, c.truth_value, c.agent_id, c.trace_id,
-                   c.created_at, c.updated_at, c.labels, c.is_current, c.supersedes
+            SELECT {columns}, c.labels
             FROM claims c
             WHERE c.labels @> $1
               AND ($2 <= 0 OR (c.truth_value >= $2 AND NOT {compound}))
@@ -6901,11 +6642,12 @@ impl ClaimRepository {
             LIMIT $5
             OFFSET $6
             "#,
+                columns = claim_row_columns!("c"),
                 compound = is_compound_sql("c"),
             ),
             9,
         );
-        let mut q = sqlx::query_as::<_, Row>(&sql)
+        let mut q = sqlx::query_as::<_, ClaimRowWithLabels>(&sql)
             .bind(labels)
             .bind(min_truth)
             .bind(exclude_labels)
@@ -6919,23 +6661,9 @@ impl ClaimRepository {
         }
         let rows = q.fetch_all(executor).await?;
 
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let truth_value = TruthValue::new(row.truth_value)?;
-            let mut claim = claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                truth_value,
-                row.created_at,
-                row.updated_at,
-            );
-            claim.is_current = row.is_current;
-            claim.supersedes = row.supersedes.map(ClaimId::from_uuid);
-            out.push((claim, row.labels));
-        }
-        Ok(out)
+        rows.into_iter()
+            .map(|r| Ok((r.row.into_claim()?, r.labels)))
+            .collect()
     }
 
     /// Every claim carrying ALL of `include` and NONE of `exclude`, in id
@@ -7179,28 +6907,16 @@ impl ClaimRepository {
     /// them, so they never leave this population and its row count is not a
     /// progress measure.
     ///
-    /// Every returned row is current by the `WHERE` clause, so `claim_from_row`'s
-    /// `is_current = true` default is already true here; `supersedes` is NOT
-    /// (a current claim that replaced another carries a non-null link), so it
-    /// is projected and post-fixed — the `claim_from_row` rule in `CLAUDE.md`.
+    /// Decoded through [`ClaimRow`]: every returned row is current by the
+    /// `WHERE` clause, but `supersedes` is not implied by that (a current claim
+    /// that replaced another carries a non-null link), so it is read, not
+    /// assumed.
     pub async fn list_undecomposed<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Claim>, DbError> {
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            id: Uuid,
-            content: String,
-            truth_value: f64,
-            agent_id: Uuid,
-            trace_id: Option<Uuid>,
-            created_at: chrono::DateTime<chrono::Utc>,
-            updated_at: chrono::DateTime<chrono::Utc>,
-            supersedes: Option<Uuid>,
-        }
-
         let limit = limit.clamp(1, 1000);
         let offset = offset.max(0);
         // The two `NOT EXISTS` probes over `edges` are deliberately NOT marked:
@@ -7209,9 +6925,10 @@ impl ClaimRepository {
         // widening the result set, not narrowing it. The `claims` alias carries
         // the predicate.
         let sql = viewer.splice(
-            r#"
-            SELECT c.id, c.content, c.truth_value, c.agent_id, c.trace_id,
-                   c.created_at, c.updated_at, c.supersedes
+            concat!(
+                "SELECT ",
+                claim_row_columns!("c"),
+                r#"
             FROM claims c
             WHERE COALESCE(c.is_current, true) = true
               AND length(c.content) > 10
@@ -7228,31 +6945,17 @@ impl ClaimRepository {
               /* {VISIBILITY:c} */
             ORDER BY c.created_at ASC
             LIMIT $1 OFFSET $2
-            "#,
+            "#
+            ),
             3,
         );
-        let mut q = sqlx::query_as::<_, Row>(&sql).bind(limit).bind(offset);
+        let mut q = sqlx::query_as::<_, ClaimRow>(&sql).bind(limit).bind(offset);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
         let rows = q.fetch_all(executor).await?;
 
-        let mut claims = Vec::with_capacity(rows.len());
-        for row in rows {
-            let truth_value = TruthValue::new(row.truth_value)?;
-            let mut claim = claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                truth_value,
-                row.created_at,
-                row.updated_at,
-            );
-            claim.supersedes = row.supersedes.map(ClaimId::from_uuid);
-            claims.push(claim);
-        }
-        Ok(claims)
+        rows.into_iter().map(ClaimRow::into_claim).collect()
     }
 
     /// Search workflow-tagged claims by content text match.
@@ -7284,9 +6987,10 @@ impl ClaimRepository {
         // a sequential scan with a leading-wildcard ILIKE. `websearch_to_tsquery`
         // accepts free-form query strings and handles quoting internally.
         let sql = viewer.splice(
-            r#"
-            SELECT c.id, c.content, c.truth_value, c.agent_id, c.trace_id,
-                   c.created_at, c.updated_at
+            concat!(
+                "SELECT ",
+                claim_row_columns!("c"),
+                r#"
             FROM claims c
             WHERE c.labels @> $1
               AND c.content_tsv @@ websearch_to_tsquery('english', $2)
@@ -7295,7 +6999,8 @@ impl ClaimRepository {
               /* {VISIBILITY:c} */
             ORDER BY c.truth_value DESC, c.created_at DESC
             LIMIT $4
-            "#,
+            "#
+            ),
             5,
         );
         let mut q = sqlx::query_as::<_, ClaimRow>(&sql)
@@ -7308,20 +7013,7 @@ impl ClaimRepository {
         }
         let rows = q.fetch_all(executor).await?;
 
-        let mut claims = Vec::with_capacity(rows.len());
-        for row in rows {
-            let truth_value = TruthValue::new(row.truth_value)?;
-            claims.push(claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                truth_value,
-                row.created_at,
-                row.updated_at,
-            ));
-        }
-        Ok(claims)
+        rows.into_iter().map(ClaimRow::into_claim).collect()
     }
 
     /// Count total number of claims
@@ -7486,9 +7178,7 @@ impl ClaimRepository {
             param_idx += PARAMS_PER_ROW;
         }
 
-        query_builder.push_str(
-            " RETURNING id, content, truth_value, agent_id, trace_id, created_at, updated_at",
-        );
+        query_builder.push_str(concat!(" RETURNING ", claim_row_columns!("claims")));
 
         // Pre-compute all content hashes to avoid lifetime issues
         // (hashes must outlive the query)
@@ -7522,22 +7212,7 @@ impl ClaimRepository {
 
         tx.commit().await?;
 
-        // Convert rows to Claims
-        let mut result = Vec::with_capacity(rows.len());
-        for row in rows {
-            let truth_value = TruthValue::new(row.truth_value)?;
-            result.push(claim_from_row(
-                row.id,
-                row.content,
-                row.agent_id,
-                row.trace_id,
-                truth_value,
-                row.created_at,
-                row.updated_at,
-            ));
-        }
-
-        Ok(result)
+        rows.into_iter().map(ClaimRow::into_claim).collect()
     }
 
     /// Batch update truth values for multiple claims in a single query
@@ -8146,37 +7821,27 @@ impl ClaimRepository {
         content_hash: &[u8],
         agent_id: Uuid,
     ) -> Result<Option<Claim>, DbError> {
-        use sqlx::Row;
-
         let sql = viewer.splice(
-            r#"SELECT id, content, truth_value, agent_id, trace_id, created_at, updated_at
+            concat!(
+                "SELECT ",
+                claim_row_columns!("claims"),
+                r#"
                FROM claims
                WHERE content_hash = $1 AND agent_id = $2
                  /* {VISIBILITY:claims} */
-               LIMIT 1"#,
+               LIMIT 1"#
+            ),
             3,
         );
-        let mut q = sqlx::query(&sql).bind(content_hash).bind(agent_id);
+        let mut q = sqlx::query_as::<_, ClaimRow>(&sql)
+            .bind(content_hash)
+            .bind(agent_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
         let row = q.fetch_optional(&mut *conn).await?;
 
-        match row {
-            Some(row) => {
-                let tv = TruthValue::new(row.get::<f64, _>("truth_value"))?;
-                Ok(Some(claim_from_row(
-                    row.get("id"),
-                    row.get("content"),
-                    row.get("agent_id"),
-                    row.get("trace_id"),
-                    tv,
-                    row.get("created_at"),
-                    row.get("updated_at"),
-                )))
-            }
-            None => Ok(None),
-        }
+        row.map(ClaimRow::into_claim).transpose()
     }
 
     /// Serialize every find-then-insert of one `(content_hash, agent_id)` for
@@ -8418,7 +8083,7 @@ impl ClaimRepository {
     /// server's key, so the two are different agents and often the author has no
     /// private key at all (an OAuth principal's `derived` agent). `verify_claim`
     /// already verifies against `claims.signer_id -> agents.public_key`, never
-    /// against the author's key (`post_fix_crypto_columns`), so recording the
+    /// against the author's key ([`ClaimRow::into_claim`]), so recording the
     /// signer is what lets a caller-authored claim verify, without weakening the
     /// check.
     ///
@@ -8445,8 +8110,6 @@ impl ClaimRepository {
         decl: TenancyDecl,
         signer_id: Option<Uuid>,
     ) -> Result<Claim, DbError> {
-        use sqlx::Row;
-
         let id: Uuid = claim.id.into();
         let agent_id: Uuid = claim.agent_id.into();
         let trace_id: Option<Uuid> = claim.trace_id.map(Into::into);
@@ -8462,11 +8125,12 @@ impl ClaimRepository {
             signer_id,
         );
 
-        let row = sqlx::query(
+        let row = sqlx::query_as::<_, ClaimRow>(concat!(
             r#"INSERT INTO claims (id, content, content_hash, truth_value, agent_id, trace_id, created_at, updated_at, visibility, owner_group_id, signature, signer_id)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-               RETURNING id, content, truth_value, agent_id, trace_id, created_at, updated_at"#,
-        )
+               RETURNING "#,
+            claim_row_columns!("claims")
+        ))
         .bind(id)
         .bind(&claim.content)
         .bind(content_hash.as_slice())
@@ -8482,9 +8146,9 @@ impl ClaimRepository {
         .fetch_one(&mut *conn)
         .await?;
 
-        let row_id: Uuid = row.get("id");
-        let row_agent_id: Uuid = row.get("agent_id");
-        let row_truth_value: f64 = row.get("truth_value");
+        let row_id = row.id;
+        let row_agent_id = row.agent_id;
+        let row_truth_value = row.truth_value;
 
         // Fire-and-forget claim.created event (closes #61). Emitted from
         // create_strict (not create_or_get) so:
@@ -8508,16 +8172,7 @@ impl ClaimRepository {
         )
         .await;
 
-        let tv = TruthValue::new(row_truth_value)?;
-        Ok(claim_from_row(
-            row_id,
-            row.get("content"),
-            row_agent_id,
-            row.get("trace_id"),
-            tv,
-            row.get("created_at"),
-            row.get("updated_at"),
-        ))
+        row.into_claim()
     }
 
     /// Find-or-insert a claim by `(content_hash, agent_id)`.
@@ -8950,18 +8605,6 @@ pub struct ClaimPairDistance {
     pub claim_a: Uuid,
     pub claim_b: Uuid,
     pub distance: f64,
-}
-
-/// Row struct for batch query results
-#[derive(sqlx::FromRow)]
-struct ClaimRow {
-    id: Uuid,
-    content: String,
-    truth_value: f64,
-    agent_id: Uuid,
-    trace_id: Option<Uuid>,
-    created_at: chrono::DateTime<chrono::Utc>,
-    updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl ClaimRepository {
@@ -12111,7 +11754,7 @@ mod tests {
         );
     }
 
-    /// `get_by_id_conn` must report retirement state, not `claim_from_row`'s
+    /// `get_by_id_conn` must report retirement state, not the old placeholder
     /// defaults.
     ///
     /// PR-23 makes the `*_conn` sibling the shape a conversion shard writes
