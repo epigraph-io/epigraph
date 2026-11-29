@@ -1595,7 +1595,7 @@ pub async fn find_workflow_hierarchical(
 /// a readable step whose plan position cannot be established from the steps
 /// the caller can read are deliberately not told apart). Shared with MCP:
 /// `WorkflowRepository::plan_step_claim_ids` and
-/// `epigraph_mcp::tools::workflow_hierarchical::unresolved_steps_warning`.
+/// `epigraph_service::workflow_outcome::unresolved_steps_warning`.
 #[cfg(feature = "db")]
 #[utoipa::path(
     post,
@@ -1828,7 +1828,7 @@ pub async fn report_hierarchical_outcome(
             principal = ?viewer.principal(),
             unresolved_step_indices = ?unresolved,
             "{}",
-            epigraph_mcp::tools::workflow_hierarchical::UNRESOLVED_STEPS_LOG
+            epigraph_service::workflow_outcome::UNRESOLVED_STEPS_LOG
         );
     }
 
@@ -1865,7 +1865,7 @@ fn hierarchical_outcome_response(
         // The rows written with a NULL step_claim_id, in request order.
         "unresolved_step_indices": result.unresolved_step_indices,
     });
-    if let Some(w) = epigraph_mcp::tools::workflow_hierarchical::unresolved_steps_warning(
+    if let Some(w) = epigraph_service::workflow_outcome::unresolved_steps_warning(
         &result.unresolved_step_indices,
     ) {
         response["warning"] = serde_json::Value::String(w);

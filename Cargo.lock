@@ -1434,6 +1434,7 @@ dependencies = [
  "epigraph-mcp",
  "epigraph-passkey",
  "epigraph-privacy",
+ "epigraph-service",
  "futures",
  "hex",
  "hmac",

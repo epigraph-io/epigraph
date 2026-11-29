@@ -85,32 +85,55 @@ fn the_logged_warning_names_the_unprovable_position_cause() {
 /// constant. Only `UNRESOLVED_STEPS_LOG`'s own definition may carry it.
 const INLINE_LOG_FRAGMENT: &str = "rows recorded with a NULL step_claim_id";
 
+/// Where `UNRESOLVED_STEPS_LOG` and `unresolved_steps_warning` are defined:
+/// the service crate, which both transports depend on (backlog c30363a8).
+const DEFINITION: &str = "../epigraph-service/src/workflow_outcome.rs";
+
+/// The two transports that log the constant: the MCP tool and the HTTP route.
+const TRANSPORTS: &[&str] = &[
+    "src/tools/workflow_hierarchical.rs",
+    "../epigraph-api/src/routes/workflows.rs",
+];
+
 fn source(rel: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 #[test]
+fn the_shared_constant_is_defined_once_in_the_service_crate() {
+    let src = source(DEFINITION);
+    assert!(
+        src.contains("pub const UNRESOLVED_STEPS_LOG"),
+        "{DEFINITION} must define UNRESOLVED_STEPS_LOG"
+    );
+    assert!(
+        src.contains("pub fn unresolved_steps_warning"),
+        "{DEFINITION} must define unresolved_steps_warning"
+    );
+    assert_eq!(
+        src.matches(INLINE_LOG_FRAGMENT).count(),
+        1,
+        "{DEFINITION}: only the constant's own definition carries the log text"
+    );
+}
+
+#[test]
 fn both_transports_log_the_shared_constant_not_an_inline_copy() {
-    // (file, how many times the old inline text may appear: the MCP tool file
-    // holds the constant's definition, the HTTP route holds none)
-    for (rel, allowed) in [
-        ("src/tools/workflow_hierarchical.rs", 1),
-        ("../epigraph-api/src/routes/workflows.rs", 0),
-    ] {
+    for rel in TRANSPORTS {
         let src = source(rel);
         let inline = src.matches(INLINE_LOG_FRAGMENT).count();
         assert_eq!(
-            inline, allowed,
+            inline, 0,
             "{rel}: the unresolved-step log text must come from UNRESOLVED_STEPS_LOG, \
              not an inline string ({inline} occurrence(s) of {INLINE_LOG_FRAGMENT:?})"
         );
-        let uses = src
-            .matches("UNRESOLVED_STEPS_LOG")
-            .count()
-            .saturating_sub(usize::from(src.contains("pub const UNRESOLVED_STEPS_LOG")));
         assert!(
-            uses >= 1,
+            !src.contains("pub const UNRESOLVED_STEPS_LOG"),
+            "{rel}: a transport must not define its own UNRESOLVED_STEPS_LOG"
+        );
+        assert!(
+            src.contains("UNRESOLVED_STEPS_LOG"),
             "{rel}: the unresolved-step tracing::warn! must log UNRESOLVED_STEPS_LOG"
         );
     }

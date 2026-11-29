@@ -107,7 +107,6 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     ("crates/epigraph-api/src/routes/claims.rs", 1),
     ("crates/epigraph-api/src/routes/mcp_tools.rs", 3),
     ("crates/epigraph-api/src/routes/mcp_twins.rs", 17),
-    ("crates/epigraph-api/src/routes/workflows.rs", 3),
     ("crates/epigraph-cli/src/bin/ingest_document.rs", 5),
     ("crates/epigraph-cli/src/bin/ingest_git/tests.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_literature.rs", 1),
