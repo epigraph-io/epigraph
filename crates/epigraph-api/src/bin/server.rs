@@ -125,20 +125,15 @@ async fn main() {
         tracing::warn!("calibration: {warning}");
     }
 
+    // The environment gates (`epigraph_api::boot::check_env_gates`, whose
+    // doc gives the order), before any connection. A refusal prints its line
+    // and exits 1; the settings it parsed are logged below. In order:
+    //
     // Operator decision D9: a request-serving process never holds the
     // maintenance DSN. Checked before any other gate and before any connection,
     // so the refusal is the first and only thing a misconfigured unit reports.
     // One code path, every environment, no override flag.
-    #[cfg(feature = "db")]
-    if let Err(refusal) = epigraph_api::state::request_unit_may_start(
-        std::env::var(epigraph_db::MAINTENANCE_DATABASE_URL)
-            .ok()
-            .as_deref(),
-    ) {
-        eprintln!("ERROR: {refusal}");
-        std::process::exit(1);
-    }
-
+    //
     // Fail-closed JWT key gate (`epigraph_auth::check_kernel_jwt_keys`).
     // Prod refuses to boot with neither EPIGRAPH_JWT_SIGNING_KEY (Ed25519,
     // EdDSA tokens) nor a real EPIGRAPH_JWT_SECRET (HS256, or the accept-only
@@ -151,22 +146,7 @@ async fn main() {
     // (state::jwt_config_from_env_values), so a library embedder in production
     // cannot reach the dev fallback, while the test suite (EPIGRAPH_ENV unset
     // or `test`) keeps it.
-    let allow_insecure = epigraph_api::state::allow_insecure_secret(
-        std::env::var("EPIGRAPH_ALLOW_INSECURE_SECRET")
-            .ok()
-            .as_deref(),
-    );
-    if let Err(reason) = epigraph_auth::check_kernel_jwt_keys(
-        std::env::var(epigraph_auth::JWT_SIGNING_KEY_VAR)
-            .ok()
-            .as_deref(),
-        std::env::var("EPIGRAPH_JWT_SECRET").ok().as_deref(),
-        allow_insecure,
-    ) {
-        eprintln!("{}", epigraph_api::state::jwt_key_refusal(&reason));
-        std::process::exit(1);
-    }
-
+    //
     // Rate limiting (backlog 966164c8), read once. Until this block the
     // limiter the router layers (`middleware::rate_limit`) was never built in
     // this binary, so every request, including the anonymous `/oauth/token`,
@@ -178,13 +158,42 @@ async fn main() {
     // alternative (a different limit, or every client behind the proxy in one
     // bucket) is worse than a refusal. Built here, before any connection, so
     // the boot log says whether it is on even when the database is down.
-    let rate_limit = match epigraph_api::RateLimitSettings::from_env() {
-        Ok(settings) => settings,
-        Err(reason) => {
-            eprintln!("FATAL: rate limiting is misconfigured: {reason}");
+    //
+    // Serving settings (backlog ebd7952c), for the same reason: a malformed
+    // bind address or limit refuses to start before any connection. The
+    // request pool's size and statement timeout (backlog b4c4337f), likewise.
+    //
+    // The passkey relying party (elevation plan EL-3). Unset is "off" (the
+    // enrollment endpoints answer 503); a partial or malformed configuration
+    // refuses to start rather than silently serving 503s.
+    //
+    // The RFC 9728 resource-metadata URL, advertised in the
+    // `WWW-Authenticate` challenge on every 401. Defaults to the document
+    // this deployment already serves at `/.well-known/oauth-protected-resource`,
+    // derived from `EPIGRAPH_PUBLIC_BASE_URL`, so the URL named in the
+    // challenge and the URL that answers cannot drift; override only when the
+    // metadata document is fronted by a different host. Fail fast rather than
+    // degrade: a value that cannot be embedded in a header (control
+    // characters, non-ASCII) would make every 401 silently drop the challenge,
+    // and a newline would let an operator inject a second header. Same shape
+    // as `epigraph-mcp`'s `--resource-metadata-url` check.
+    let env = match epigraph_api::boot::check_env_gates() {
+        Ok(env) => env,
+        // Logged, not printed, as it always was.
+        Err(epigraph_api::boot::BootRefusal::ResourceMetadataUrl { url, error }) => {
+            tracing::error!(
+                url = %url,
+                error = %error,
+                "EPIGRAPH_RESOURCE_METADATA_URL is unusable; refusing to start"
+            );
+            std::process::exit(1);
+        }
+        Err(refusal) => {
+            eprintln!("{}", refusal.line());
             std::process::exit(1);
         }
     };
+    let rate_limit = env.rate_limit;
     if rate_limit.unrecognised_switch {
         tracing::warn!(
             "EPIGRAPH_RATE_LIMIT is set to a value that is neither `on` nor `off`: rate \
@@ -227,16 +236,8 @@ async fn main() {
     };
     let guest_rate_limiter = guest_rate_limit.as_ref().and_then(|s| s.build());
 
-    // Serving settings (backlog ebd7952c), read once and here for the same
-    // reason as the rate limit: a malformed bind address or limit refuses to
-    // start before any connection, and the log says what is in force.
-    let serve = match epigraph_api::serving::ServeSettings::from_env() {
-        Ok(settings) => settings,
-        Err(reason) => {
-            eprintln!("FATAL: serving is misconfigured: {reason}");
-            std::process::exit(1);
-        }
-    };
+    // Serving settings (backlog ebd7952c): the log says what is in force.
+    let serve = env.serve;
     tracing::info!(
         bind_ip = %serve.bind_ip,
         request_timeout_secs = ?serve.request_timeout.map(|t| t.as_secs()),
@@ -244,16 +245,8 @@ async fn main() {
         max_request_bytes = serve.max_request_bytes,
         "serving settings"
     );
-    // The request pool's size and statement timeout (backlog b4c4337f), read
-    // here for the same reason: a malformed value refuses before any
-    // connection.
-    let request_pool = match epigraph_api::serving::RequestPoolSettings::from_env() {
-        Ok(settings) => settings,
-        Err(reason) => {
-            eprintln!("FATAL: the request pool is misconfigured: {reason}");
-            std::process::exit(1);
-        }
-    };
+    // The request pool's size and statement timeout (backlog b4c4337f).
+    let request_pool = env.request_pool;
     tracing::info!(
         db_max_connections = request_pool.max_connections,
         db_statement_timeout_ms = ?request_pool.statement_timeout.map(|t| t.as_millis()),
@@ -310,19 +303,11 @@ async fn main() {
         );
     }
 
-    // The passkey relying party (elevation plan EL-3), read once. Unset is
-    // "off" (the enrollment endpoints answer 503); a partial or malformed
-    // configuration refuses to start rather than silently serving 503s.
+    // The passkey relying party (elevation plan EL-3), built by the gates.
     #[cfg(feature = "db")]
-    let passkey_config = match epigraph_passkey::PasskeyConfig::from_env() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("ERROR: {e}");
-            std::process::exit(1);
-        }
-    };
+    let passkey_config = env.passkey_config;
     #[cfg(feature = "db")]
-    let passkeys = match passkey_config.clone().map(epigraph_passkey::Passkeys::new) {
+    let passkeys = match env.passkeys {
         None => {
             tracing::info!(
                 target: "elevate",
@@ -331,7 +316,7 @@ async fn main() {
             );
             None
         }
-        Some(Ok(rp)) => {
+        Some(rp) => {
             tracing::info!(
                 target: "elevate",
                 rp_id = %rp.config().rp_id,
@@ -371,10 +356,6 @@ async fn main() {
             }
             Some(Arc::new(rp))
         }
-        Some(Err(e)) => {
-            eprintln!("ERROR: {e}");
-            std::process::exit(1);
-        }
     };
 
     // Configure API settings.
@@ -396,9 +377,8 @@ async fn main() {
         .unwrap_or(false);
     // Public HTTPS base URL this API is reachable at externally (no trailing
     // slash), used to build OAuth discovery documents and consent/redirect
-    // links. Defaults to localhost for local dev/CI.
-    let public_base_url = std::env::var("EPIGRAPH_PUBLIC_BASE_URL")
-        .unwrap_or_else(|_| "http://localhost:8080".to_string());
+    // links. Defaults to localhost for local dev/CI (read by the gates).
+    let public_base_url = env.public_base_url;
     // Re-open the pre-PR-02 allow-all identity posture. Default false: a
     // provider with no `allowed_emails`/`allowed_domains` provisions NOBODY,
     // and under EPIGRAPH_ENV=production that combination refuses to boot at all
@@ -426,28 +406,8 @@ async fn main() {
     };
 
     // RFC 9728 resource-metadata URL, advertised in the `WWW-Authenticate`
-    // challenge on every 401.
-    //
-    // Defaults to the document this deployment already serves at
-    // `/.well-known/oauth-protected-resource`, derived from
-    // `EPIGRAPH_PUBLIC_BASE_URL`, so the URL named in the challenge and the URL
-    // that answers cannot drift. Override only when the metadata document is
-    // fronted by a different host.
-    //
-    // Fail fast rather than degrade: a value that cannot be embedded in a
-    // header (control characters, non-ASCII) would make every 401 silently drop
-    // the challenge, and a newline would let an operator inject a second
-    // header. Same shape as `epigraph-mcp`'s `--resource-metadata-url` check.
-    let resource_metadata_url = std::env::var("EPIGRAPH_RESOURCE_METADATA_URL")
-        .unwrap_or_else(|_| config.resource_metadata_url());
-    if let Err(e) = epigraph_api::errors::validate_resource_metadata_url(&resource_metadata_url) {
-        tracing::error!(
-            url = %resource_metadata_url,
-            error = %e,
-            "EPIGRAPH_RESOURCE_METADATA_URL is unusable; refusing to start"
-        );
-        std::process::exit(1);
-    }
+    // challenge on every 401; validated by the gates.
+    let resource_metadata_url = env.resource_metadata_url;
     epigraph_api::errors::init_resource_metadata_url(Some(resource_metadata_url.clone()));
     tracing::info!(
         resource_metadata_url = %resource_metadata_url,
