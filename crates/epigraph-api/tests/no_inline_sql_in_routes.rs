@@ -114,7 +114,7 @@ const REGISTER: &[(&str, usize)] = &[
 
 /// Total of [`REGISTER`]. Never raise this; lower it with the [`REGISTER`]
 /// row in the same commit. The commit that lowers it says which statements
-/// moved where (`git log -S HIGH_WATER -- <this file>`).
+/// moved where (`git log -G 'HIGH_WATER: usize =' -- <this file>`).
 const HIGH_WATER: usize = 66;
 
 /// The token that marks an inline query. `sqlx::query`, `sqlx::query_as`,
