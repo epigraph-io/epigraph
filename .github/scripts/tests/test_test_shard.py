@@ -846,6 +846,52 @@ class Workflow(unittest.TestCase):
             if advisory:
                 self.assertNotIn(name, gate_needs, name)
 
+    def test_cargo_deny_is_an_advisory_licence_duplicate_and_source_check(self):
+        # Ruling on backlog 4ea6edba: cargo-deny is added as ADVISORY; cargo
+        # audit stays the advisory check (so cargo-deny does not run its
+        # `advisories` check, which would be a second copy of that signal).
+        import re
+
+        deny = self.jobs["deny"]
+        self.assertIs(deny["continue-on-error"], True)
+        self.assertNotIn("deny", self.jobs["test"]["needs"])
+        self.assertIsInstance(deny.get("timeout-minutes"), int)
+        runs = [s.get("run", "") for s in deny["steps"]]
+        install = [r for r in runs if "cargo install cargo-deny" in r]
+        self.assertEqual(len(install), 1, runs)
+        # From source (no extra prebuilt-binary action), locked, and pinned
+        # so a cargo-deny release cannot change the policy's meaning unseen.
+        self.assertIn("--locked", install[0])
+        self.assertRegex(install[0], r"--version\s+=?\d+\.\d+\.\d+\b")
+        [check] = [r for r in runs if re.search(r"\bcargo deny\b", r)]
+        checks = set(check.split("check", 1)[1].split())
+        self.assertEqual(checks, {"licenses", "bans", "sources"}, check)
+        self.assertIn("--locked", check)
+
+    def test_deny_toml_states_the_licence_and_duplicate_policy(self):
+        import tomllib
+
+        with open(os.path.join(HERE, "..", "..", "..", "deny.toml"), "rb") as fh:
+            deny = tomllib.load(fh)
+        self.assertNotIn("advisories", deny)  # cargo audit's (.cargo/audit.toml)
+        allow = deny["licenses"]["allow"]
+        self.assertTrue(allow)
+        self.assertEqual(len(allow), len(set(allow)))
+        # The workspace's own licence; and no strong-copyleft licence is
+        # allowed workspace-wide (a weak-copyleft one only by named exception).
+        self.assertIn("Apache-2.0", allow)
+        for licence in allow:
+            self.assertNotRegex(licence, r"^(A?GPL|LGPL|MPL|EUPL|CDDL|EPL|OSL|SSPL)", licence)
+        for exc in deny["licenses"].get("exceptions", []):
+            self.assertTrue(exc["crate"] and exc["allow"], exc)
+        # An unpublished workspace crate (publish = false) has no licence to check.
+        self.assertIs(deny["licenses"]["private"]["ignore"], True)
+        # Duplicates are made visible, not blocking: the advisory job stays
+        # green on today's tree and lists every duplicated crate.
+        self.assertEqual(deny["bans"]["multiple-versions"], "warn")
+        self.assertEqual(deny["sources"]["unknown-registry"], "deny")
+        self.assertEqual(deny["sources"]["unknown-git"], "deny")
+
     # The jobs a light plan (fix/triage-* heads) keeps. Every other job of
     # ci.yml must be turned off by the plan: a run flag, or `mode`.
     LIGHT_KEEPS = {"plan", "test-shard", "test", "lint", "secrets", "commit-message-lint"}

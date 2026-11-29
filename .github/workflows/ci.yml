@@ -88,7 +88,7 @@ jobs:
   #     migration still fails), the `test` gate, secrets and
   #     commit-message-lint;
   #   * skipped: every other shard, test-extra, lint-features, kanban,
-  #     python, audit and layout-digest-arm64 (and the MSRV workflow).
+  #     python, audit, deny and layout-digest-arm64 (and the MSRV workflow).
   # The `ci:full` label still runs everything on such a head. A skipped job
   # reports `skipped`, which no branch rule requires and the staging
   # selector reads as passing.
@@ -1141,6 +1141,53 @@ jobs:
         # than skipping a package it cannot audit.
         if: ${{ !cancelled() }}
         run: '"$RUNNER_TEMP/pip-audit/bin/pip-audit" --strict --progress-spinner off --disable-pip --require-hashes -r tests/requirements-ci.txt'
+
+  # Advisory, NOT a merge gate (backlog 4ea6edba): cargo-deny holds the
+  # dependency graph to the policy in deny.toml, so licence drift and
+  # duplicated crates are visible on every run rather than found by hand.
+  #   * licenses: every crate's licence must be on deny.toml's allow-list
+  #     (or a named per-crate exception). A new dependency under any other
+  #     licence turns the job red.
+  #   * bans: every crate present in two or more versions is listed as a
+  #     WARNING (multiple-versions = "warn"); today's tree has some, so a
+  #     deny would be red from the start. Read the log to see the list.
+  #   * sources: crates come from crates.io only; another registry or a git
+  #     dependency turns the job red.
+  # Not `advisories`: RustSec advisories are cargo audit's (the `audit` job
+  # above, triaged in .cargo/audit.toml); a second copy of that signal here
+  # would need its own ignore list kept in step.
+  #
+  # continue-on-error for the reason given for `audit`: a red result is a
+  # finding to triage, not a broken PR. Locally: `cargo deny check licenses
+  # bans sources` with the version pinned below.
+  deny:
+    name: Dependency policy, cargo-deny (advisory)
+    needs: plan
+    # Off in a light plan (fix/triage-* heads, see LIGHT PLAN above). Not
+    # `success()`: if `plan` fails, `mode` is empty and the job still runs.
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'light' }}
+    runs-on: ubuntu-24.04
+    # A cold `cargo install` of cargo-deny plus a metadata-only check (no
+    # workspace build); 30 cuts off a hang.
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+        with:
+          # Save only from main, as the `python` job does: PR runs restore
+          # main's entry without adding their own.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # From source, like cargo-audit, so the trust surface stays the three
+      # pinned actions above. The version is pinned so a cargo-deny release
+      # cannot change what deny.toml means without a reviewed bump here.
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.20.2
+      - name: Check licences, duplicate versions and sources
+        run: cargo deny --locked check licenses bans sources
 
   # Advisory: the Atlas W6 layout digests on a SECOND CPU architecture
   # (backlog c7c6e7ce). A stored layout level is reused while its input hash
