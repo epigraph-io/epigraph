@@ -5567,6 +5567,37 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **371**: `agent_identity_links` (backlog 44146638, split 1/3 of a53ac5ca; ruling: option
+  (c), an audited, reversible, admin-only side link, no edge rewrite). Adds
+  `agent_identity_links` (ingest author record, registered human, `approved_by`, non-blank
+  `reason`, `created_at`, and the revoke: `revoked_at`, `revoked_by`, `revoke_reason`), at most
+  one LIVE link per ingest record (partial unique index on `ingest_agent_id WHERE revoked_at IS
+  NULL`), append-only under an `AIL09` guard (no DELETE or TRUNCATE; an UPDATE only stamps the
+  revoke, which is final), FORCE row security admitting maintenance and its definers only, and no
+  application privilege (not even SELECT). Two verbs, `epigraph_link_agent_identity(ingest, human,
+  reason)` and `epigraph_unlink_agent_identity(link, reason)`, and a reader,
+  `epigraph_agent_identity_links_of(agents uuid[])` (live links only, each only where its human is
+  NAMED to the session by 309's rule, at most 200 ids): SECURITY DEFINER, `pg_catalog, pg_temp`,
+  owner `epigraph_maintenance`, EXECUTE revoked from PUBLIC and granted to `epigraph_app`; their
+  shared admin gate `epigraph_agent_identity_link_admin()` is granted to nobody. The caller must
+  be a live instance admin (`epigraph_is_instance_admin(principal)`, and elevated while the
+  admin-scope switch is armed). Refusals (code first in the message, standard SQLSTATE): `AIL01`
+  42501 not an admin; `AIL02` 22023 a missing argument, blank reason, the same agent twice or an
+  unknown ingest id; `AIL03` 22023 the ingest side is not a person author record from document
+  ingest (a role node, a system identity, an OAuth principal or its `derived` placeholder, a
+  host-registered identity, an LLM agent, an agent bound to a human, or no in-force,
+  ingest-written, name-attached `authored -> paper` edge; the key arms, a name- or ORCID-derived
+  key and never the legacy system constant, an `org:` key or the unkeyed LLM identity, are
+  decided by `AgentIdentityLinkRepository::link_conn` with the same code, since PostgreSQL cannot
+  compute BLAKE3); `AIL04` 22023 the human side is not a registered human; `AIL05` 22023 the
+  ingest side is itself a human principal (two humans); `AIL06` 55000 the record is already
+  live-linked; `AIL07` 22023 no such link; `AIL08` 55000 already unlinked. Each act writes one
+  `platform.custodial_act` row (act `agent.identity_link` / `agent.identity_unlink`, naming the
+  caller's custodian assignment). The link grants NO write authority and neither verb writes an
+  edge, claim or signature: only the agent card and `find_agent` read it. Pinned by
+  `epigraph-db/tests/agent_identity_links.rs`. Undo: `docs/runbooks/371-undo.sql` (roll the
+  binary back first). **Deploy order:** migrate before the binary (its card reads the reader).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

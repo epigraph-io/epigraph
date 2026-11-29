@@ -2839,6 +2839,19 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // refuses every run (loud, fail-closed).
     ("epigraph_reprovision_write_scopes", 362),
     ("epigraph_reprovision_write_scopes_reverse", 362),
+    // 371 (backlog 44146638), the agent identity links: the shared admin gate,
+    // the link and unlink verbs and the live-link reader. All four read the
+    // FORCEd `agent_identity_links` (and the gate the FORCEd
+    // `role_assignments`, the verbs the FORCEd `edges`) through
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner the
+    // gate finds no assignment and refuses AIL01, the verbs' writes meet the
+    // privileged policies and are refused, and the reader returns no link:
+    // fail CLOSED (no link is made, and every card reads as unlinked), quiet
+    // for the reader, which this entry reports.
+    ("epigraph_agent_identity_link_admin", 371),
+    ("epigraph_link_agent_identity", 371),
+    ("epigraph_unlink_agent_identity", 371),
+    ("epigraph_agent_identity_links_of", 371),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4230,6 +4243,31 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_reprovision_write_scopes_reverse",
         "public.epigraph_reprovision_write_scopes_reverse(uuid, text[], text[], text[], text[], jsonb, text, jsonb)",
+        false,
+    ),
+    // 371: the identity-link verbs and reader are called on the request DSN
+    // (the admin routes and tools, the agent card and find_agent); without the
+    // grant every link is 42501 and every card read fails. The admin gate they
+    // share is internal: an app grant would only let a session ask whether it
+    // is a custodian.
+    (
+        "epigraph_link_agent_identity",
+        "public.epigraph_link_agent_identity(uuid, uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_unlink_agent_identity",
+        "public.epigraph_unlink_agent_identity(uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_agent_identity_links_of",
+        "public.epigraph_agent_identity_links_of(uuid[])",
+        true,
+    ),
+    (
+        "epigraph_agent_identity_link_admin",
+        "public.epigraph_agent_identity_link_admin()",
         false,
     ),
 ];

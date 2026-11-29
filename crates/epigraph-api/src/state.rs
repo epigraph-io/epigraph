@@ -889,6 +889,10 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // that creates them, on the same precedent; privileged policies only. Inert
     // on a database below 356 (the count is over relations that exist).
     "agent_scopes",
+    // Agent identity links (371, backlog 44146638), FORCEd by the migration
+    // that creates them, on the same precedent; privileged policies only. Inert
+    // on a database below 371 (the count is over relations that exist).
+    "agent_identity_links",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.

@@ -382,6 +382,15 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          DELETE to nobody, and its guard refuses DELETE and TRUNCATE for every role, a \
          superuser included, short of disabling triggers.",
     ),
+    (
+        "agent_identity_links",
+        "DELETE",
+        "An agent identity link (371) is ended by its revoke stamp, never deleted: the row is \
+         the record that an admin linked an ingest author record to a person, and when it \
+         was unlinked. Under FORCE the absent DELETE policy default-denies every \
+         non-superuser role, 371 grants DELETE to nobody, and its guard refuses DELETE and \
+         TRUNCATE for every role, a superuser included, short of disabling triggers.",
+    ),
 ];
 
 /// Every relation the migrations FORCE.
@@ -464,6 +473,8 @@ const PROTECTED: &[&str] = &[
     // list when migration 354 dropped them.
     // Migration 356 (backlog d7ee64a6): 166's posture, privileged policies only.
     "agent_scopes",
+    // Migration 371 (backlog 44146638): 356's posture, privileged policies only.
+    "agent_identity_links",
 ];
 
 // ===========================================================================
@@ -2165,6 +2176,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
         "migration 263 (backlog triage T75): per-transaction admissions of one roster row for \
          the 164 groups guards; REVOKE ALL from epigraph_app, so it cannot grant itself a \
          roster row, written and read only by the 263 definers",
+    ),
+    (
+        "agent_identity_links",
+        "migration 371 (backlog 44146638): which ingest author record an admin linked to \
+         which person; REVOKE ALL from epigraph_app, written through the two admin verbs and \
+         read through epigraph_agent_identity_links_of only",
     ),
 ];
 

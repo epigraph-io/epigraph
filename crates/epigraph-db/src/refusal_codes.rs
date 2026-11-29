@@ -292,6 +292,11 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the registry knows every code a caller answers (the ratchet ties the
     // two: tests/refusal_code_matches_ratchet.rs).
     in_42501("CX03", Answer::Route),
+    // Migration 371: the agent identity link verbs and their table's guard
+    // (AIL09, reached by no application session).
+    prefix("AIL01", AUTHORITY), prefix("AIL02", INPUT), prefix("AIL03", INPUT),
+    prefix("AIL04", INPUT), prefix("AIL05", INPUT), prefix("AIL06", STATE),
+    prefix("AIL07", INPUT), prefix("AIL08", STATE), prefix("AIL09", STATE),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
@@ -310,6 +315,8 @@ pub enum Family {
     Bug,
     /// `TGPnn`, migration 263: person team groups and invitations.
     Tgp,
+    /// `AILnn`, migration 371: the agent identity links.
+    Ail,
 }
 
 impl Family {
@@ -320,6 +327,7 @@ impl Family {
             Self::Csg => "CSG",
             Self::Bug => "BUG",
             Self::Tgp => "TGP",
+            Self::Ail => "AIL",
         }
     }
 
