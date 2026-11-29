@@ -12,7 +12,10 @@
 #   * every child runs under `env -i` with an allowlist, so an inherited
 #     DATABASE_URL, MIGRATION_DATABASE_URL, MAINTENANCE_DATABASE_URL or PG*
 #     variable (each of which a child reads BEFORE the DSN it is given) can
-#     never redirect it;
+#     never redirect it; and it runs in a directory holding an EMPTY .env,
+#     because the binaries call dotenvy::dotenv(), which walks from the
+#     working directory up to / and loads the first .env it finds (so a
+#     planted /tmp/.env would otherwise fill every variable env -i cleared);
 #   * the state file is parsed, not sourced, and every value is checked
 #     against the shape `up` wrote, so a tampered file cannot name another
 #     database, role, container or process for teardown to destroy.
@@ -100,8 +103,12 @@ mb_scratch_dsn() {
 # variables and the assignments given. Nothing else the caller exported
 # reaches it: not DATABASE_URL, MIGRATION_DATABASE_URL,
 # MAINTENANCE_DATABASE_URL, PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD/
-# PGSERVICE, nor any EPIGRAPH_* setting. The cwd matters too: the API server
-# and bootstrap_clients load a .env from their working directory.
+# PGSERVICE, nor any EPIGRAPH_* setting. <cwd> must hold an EMPTY regular
+# .env (up creates it in the state directory): the API server and
+# bootstrap_clients call dotenvy::dotenv(), which searches the working
+# directory and then every parent up to / and loads the FIRST .env it finds.
+# The empty file ends that search before it reaches a planted /tmp/.env or a
+# checkout's .env. Without it, the child is refused.
 mb_child() {
   (mb_child_exec "$@")
 }
@@ -117,6 +124,10 @@ mb_child_exec() {
   for v in LANG LC_ALL TZ RUST_LOG RUST_BACKTRACE OPENAI_API_KEY; do
     if [[ -n ${!v:-} ]]; then keep+=("$v=${!v}"); fi
   done
+  if [[ ! -f $cwd/.env || -L $cwd/.env || -s $cwd/.env ]]; then
+    echo "scratch-db: refusing to run ${1:-?} in $cwd: it holds no empty .env to stop dotenv's search of the parent directories" >&2
+    exit 2
+  fi
   cd "$cwd" || exit 1
   exec env -i PATH="$PATH" HOME="${HOME:-/nonexistent}" NO_COLOR=1 \
     ${keep[@]+"${keep[@]}"} ${assigns[@]+"${assigns[@]}"} "$@"

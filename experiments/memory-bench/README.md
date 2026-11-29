@@ -51,19 +51,25 @@ first one expires. If any step fails, `up` removes what it had created.
 - The benchmark database's DSN is never taken from the caller. It is built
   from the name the script generated. `CREATE DATABASE` has no
   `IF NOT EXISTS`, so the database the script marks is always one it created.
-- Each child runs under `env -i` with an allowlist. It runs in the state
-  directory, so it loads no stray `.env`. An exported `DATABASE_URL`,
-  `MIGRATION_DATABASE_URL`, `MAINTENANCE_DATABASE_URL` or `PG*` variable
-  therefore cannot redirect it. Each binary reads one of these before the DSN
-  it is given.
+- Each child runs under `env -i` with an allowlist. An exported
+  `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `MAINTENANCE_DATABASE_URL` or
+  `PG*` variable therefore cannot redirect it. Each binary reads one of these
+  before the DSN it is given.
+- Each child runs in the state directory, which holds an empty `.env`. The
+  server and `bootstrap_clients` call `dotenvy::dotenv()`, which searches the
+  working directory and then every parent up to `/` and loads the first
+  `.env` it finds. Without the empty file, a `.env` planted in `/tmp` (the
+  default state root, writable by every local user) or a checkout's `.env`
+  would refill the variables `env -i` cleared. A child is refused in a
+  directory without that empty file.
 - `teardown` parses the state file and does not source it. It refuses (exit
   2) any value that does not have the shape `up` writes. It drops a database
   or role only when that object carries the run's nonce in its
   `COMMENT ON DATABASE` / `COMMENT ON ROLE`. It removes a container only when
   the container carries the run's nonce as a label.
 
-`test-scratch-db.sh` checks these rules offline, with stub binaries, and CI
-runs it. It cannot show that the real binaries start; for that, run `up` and
+`test-scratch-db.sh` checks these rules offline, with stub binaries (the
+stubs emulate dotenv's upward search), and CI runs it. It cannot show that the real binaries start; for that, run `up` and
 `teardown` against a real cluster.
 
 Environment (optional):

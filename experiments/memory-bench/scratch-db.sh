@@ -39,7 +39,10 @@
 # bootstrap_clients, server, psql) with an empty environment plus an allowlist
 # (scratch-lib.sh, mb_child), so an exported DATABASE_URL,
 # MIGRATION_DATABASE_URL, MAINTENANCE_DATABASE_URL or PG* variable cannot
-# point a child anywhere else.
+# point a child anywhere else. Each child runs in the state directory, which
+# holds an empty .env: dotenv searches the working directory and then its
+# parents and loads the first .env it finds, so the empty one keeps a .env
+# planted further up (in /tmp, say) from refilling that environment.
 #
 # Binaries: --bin-dir, else ${CARGO_TARGET_DIR:-<repo>/target}/debug. --build
 # first runs `cargo build --locked -p epigraph-api -p epigraph-cli --bin server
@@ -84,12 +87,13 @@ state_put() {
 # mb_sql <database> <sql>: one statement, tuples only, stop on error.
 mb_sql() {
   local db=$1 sql=$2
+  [[ -n ${STATE:-} ]] || die "mb_sql before the state directory exists"
   if [[ $MB_BACKEND == docker ]]; then
     # Inside the container, over its unix socket (trust auth for local).
     docker exec "$MB_CONTAINER" psql -X -q -tA -v ON_ERROR_STOP=1 \
       -U "$MB_SU_USER" -d "$db" -c "$sql"
   elif command -v psql >/dev/null; then
-    mb_child "${STATE:-/}" PGPASSWORD="$MB_SU_PASS" PGCONNECT_TIMEOUT=10 -- \
+    mb_child "$STATE" PGPASSWORD="$MB_SU_PASS" PGCONNECT_TIMEOUT=10 -- \
       psql -X -q -tA -v ON_ERROR_STOP=1 -h "$MB_PG_HOST" -p "$MB_PG_PORT" \
       -U "$MB_SU_USER" -d "$db" -c "$sql"
   else
@@ -179,7 +183,9 @@ cmd_up() {
   fi
   mb_state_check
   STATE="$STATE_ROOT/epigraph-membench-$MB_ID"
-  (umask 077 && mkdir "$STATE")
+  # The empty .env ends dotenv's upward search here (see mb_child); it exists
+  # before any child runs.
+  (umask 077 && mkdir "$STATE" && : >"$STATE/.env")
   # Every name is recorded BEFORE the thing it names is created, so a failure
   # at any later point leaves a state file teardown can act on.
   local k
@@ -319,6 +325,9 @@ cmd_teardown() {
   [[ $(basename "$dir") == "epigraph-membench-$MB_ID" ]] || {
     say "refusing: $dir is not the state directory of run $MB_ID"; exit 2; }
   STATE=$dir
+  # A state dir `up` made always has the empty .env; recreate it if it was
+  # deleted. A NON-empty one is refused by mb_child.
+  [[ -e $dir/.env || -L $dir/.env ]] || (umask 077 && : >"$dir/.env")
   local rc=0
   stop_server
   if [[ $MB_BACKEND == docker ]]; then

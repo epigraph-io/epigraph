@@ -21,6 +21,10 @@
 #      the run's marker, or the state file names a database the run did not
 #      create; it does not signal a recorded PID that is not the server;
 #   6. a failing `up` tears down what it had created.
+#   7. every child that loads a .env (server, bootstrap_clients, migrate; the
+#      stubs walk up from their working directory as dotenvy does) finds the
+#      EMPTY .env in the state directory, not the poisoned one planted above
+#      it, and a child is refused in a directory without that stopper.
 # `up`'s stdout goes to a file, not a pipe: a server left holding the caller's
 # stdout would hang a `$(...)` caller (an ssh session, a CI step) forever, so
 # the test asserts directly that the server holds no descriptor on it. Each
@@ -67,13 +71,37 @@ case "\$sql" in
   "DROP ROLE "*) n=\${sql#DROP ROLE }; rm -f "\$C/role-\$n" "\$C/rolec-\$n" ;;
 esac
 EOF
+# The dotenv emulation the three Rust binaries share (dotenvy 0.15
+# dotenv(): search the working directory, then each parent up to /, load the
+# FIRST .env found without overriding what is set). Records the file found.
+cat >"$T/dotenv.sh" <<'EOF'
+stub_dotenv() {
+  local d=$PWD line k
+  while :; do
+    if [[ -f $d/.env ]]; then
+      printf '%s\n' "$d/.env" >"$STUB_T/dotenv.$1"
+      while IFS= read -r line; do
+        [[ $line == *=* ]] || continue
+        k=${line%%=*}
+        [[ -n ${!k+x} ]] || export "$line"
+      done <"$d/.env"
+      return
+    fi
+    [[ $d == / ]] && break
+    d=$(dirname "$d")
+  done
+  echo none >"$STUB_T/dotenv.$1"
+}
+EOF
 cat >"$T/bin/epigraph-migrate" <<EOF
 #!/usr/bin/env bash
+STUB_T="$T"; . "$T/dotenv.sh"; stub_dotenv migrate
 env >"$T/env.migrate"
 echo "migrations: ok db_head=1 binary_head=1 applied=1"
 EOF
 cat >"$T/bin/bootstrap_clients" <<EOF
 #!/usr/bin/env bash
+STUB_T="$T"; . "$T/dotenv.sh"; stub_dotenv bootstrap
 env >"$T/env.bootstrap"
 printf '%s\n' "\$*" >"$T/args.bootstrap"
 [[ -e "$T/fail-bootstrap" ]] && { echo "stub: asked to fail" >&2; exit 1; }
@@ -82,6 +110,7 @@ echo "CREATED: name=epigraph-ro      client_id=epigraph_4567 client_secret=other
 EOF
 cat >"$T/bin/server" <<EOF
 #!/usr/bin/env bash
+STUB_T="$T"; . "$T/dotenv.sh"; stub_dotenv server
 env >"$T/env.server"
 echo "\$\$" >>"$T/pids"
 echo "INFO epigraph_api: Server listening on 127.0.0.1:45999"
@@ -102,6 +131,16 @@ EOF
 chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH"
 export MEMBENCH_STATE_ROOT="$T/state"
+# A .env ABOVE the state root, as a planted /tmp/.env would be: a child that
+# walks up from the state directory past an empty .env would load it.
+cat >"$T/.env" <<'EOF'
+DATABASE_URL=postgres://prod:prod@prod.invalid:5432/epigraph
+MIGRATION_DATABASE_URL=postgres://prod:prod@prod.invalid:5432/epigraph
+MAINTENANCE_DATABASE_URL=postgres://prod:prod@prod.invalid:5432/epigraph
+EPIGRAPH_MIGRATE_ON_BOOT=1
+EPIGRAPH_ALLOW_ALL_IDENTITIES=1
+PGHOST=prod.invalid
+EOF
 
 # --- 1. the cluster DSN guard -------------------------------------------------------
 guard() {
@@ -120,6 +159,12 @@ guard "DSN with a query string is refused"       'postgres://su:pw@127.0.0.1:543
 guard "unix-socket DSN is refused"               'postgres:///postgres?host=/run/postgresql&port=5433' 2 'not loopback'
 rc=0; err=$(bash -c '. "$1/scratch-lib.sh"; mb_scratch_dsn u p 127.0.0.1 5433 epigraph' _ "$here" 2>&1) || rc=$?
 check "a DSN is never built for a non-scratch database" test "$rc" = 2
+mkdir -p "$T/nostop"
+rc=0; err=$(bash -c '. "$1/scratch-lib.sh"; mb_child "$2" -- true' _ "$here" "$T/nostop" 2>&1) || rc=$?
+check "a child is refused in a directory with no empty .env (exit 2)" bash -c '[[ $1 == 2 && $2 == *"no empty .env"* ]]' _ "$rc" "$err"
+echo 'X=1' >"$T/nostop/.env"
+rc=0; bash -c '. "$1/scratch-lib.sh"; mb_child "$2" -- true' _ "$here" "$T/nostop" 2>/dev/null || rc=$?
+check "a child is refused in a directory whose .env is not empty (exit 2)" test "$rc" = 2
 
 # --- 2 and 3. up, under a poisoned environment ---------------------------------------------
 POISON='postgres://prod:prod@prod.invalid:5432/epigraph'
@@ -148,6 +193,11 @@ for c in migrate bootstrap server psql; do
 done
 check "migrate's MIGRATION_DATABASE_URL is the scratch database" grep -qx "MIGRATION_DATABASE_URL=postgres://su:pw@127.0.0.1:55432/$db" "$T/env.migrate"
 check "bootstrap's MAINTENANCE_DATABASE_URL is the scratch database" grep -qx "MAINTENANCE_DATABASE_URL=postgres://su:pw@127.0.0.1:55432/$db" "$T/env.bootstrap"
+for c in migrate bootstrap server; do
+  check "$c's dotenv search stops at the state directory's .env" grep -qx "$state/.env" "$T/dotenv.$c"
+  check "$c sees none of the planted .env's settings" bash -c '! grep -Eq "^EPIGRAPH_(MIGRATE_ON_BOOT|ALLOW_ALL_IDENTITIES)=" "$1"' _ "$T/env.$c"
+done
+check "the state directory's .env is empty" bash -c '[[ -f $1/.env && ! -s $1/.env ]]' _ "$state"
 check "the server connects as the scratch login to the scratch database" grep -Eqx "DATABASE_URL=postgres://${db}_app:[0-9a-f]{32}@127.0.0.1:55432/$db" "$T/env.server"
 check "the server binds loopback on a kernel-chosen port" bash -c 'grep -qx EPIGRAPH_BIND_ADDR=127.0.0.1 "$1" && grep -qx EPIGRAPH_PORT=0 "$1"' _ "$T/env.server"
 check "the server's metrics listener is not on the default port" grep -qx 'EPIGRAPH_METRICS_ADDR=127.0.0.1:0' "$T/env.server"
