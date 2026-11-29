@@ -505,6 +505,40 @@ async fn stdio_free_labels_stay_ungated_on_a_claim_the_signer_can_write(pool: Pg
     assert_eq!(evidence_rows(&pool, c).await, 1);
 }
 
+// ── the token's `sub` / `owner_id` is not an ownership arm (backlog 8d878778) ──
+
+/// A token shaped the way the `scripts/e2e` probes hand-mint one: `sub`
+/// (`client_id`), `owner_id` and `agent_id` are all the SAME `agents.id`, a
+/// `service` client. Green before and after 8d878778: such a token is admitted
+/// by the author arm, which compares `auth.agent_id` (the write identity) with
+/// the claim's author, so it never needed the `owner_id`/`client_id`
+/// comparison that arm used to keep "for the e2e probes".
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_probe_shaped_token_labels_its_own_claim_through_the_author_arm(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let TeamFixture { h, c, .. } = team(&pool).await;
+
+    let probe_token = AuthContext {
+        client_id: h,
+        agent_id: Some(h),
+        owner_id: Some(h),
+        client_type: ClientType::Service,
+        ..human(h, &["claims:write"])
+    };
+    epigraph_mcp::tools::claims::update_with_evidence(
+        &server,
+        &viewer(&pool, h).await,
+        params(c, "the probe labels its own claim", &["topic-x"]),
+        Some(&probe_token),
+    )
+    .await
+    .expect("a probe-shaped token is the claim's author through `auth.agent_id`");
+    let labels = labels_of(&pool, c).await;
+    assert!(labels.contains(&"topic-x".to_string()), "{labels:?}");
+    assert!(labels.contains(&"backlog".to_string()), "{labels:?}");
+    assert_eq!(evidence_rows(&pool, c).await, 1);
+}
+
 // ── the contract an agent reads ─────────────────────────────────────────────
 
 /// The tool description is what a calling agent plans from, and before this
