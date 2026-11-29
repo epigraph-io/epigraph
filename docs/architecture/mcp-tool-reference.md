@@ -423,6 +423,105 @@ claims themselves are authored by the acting agent too. A claim the call only
 reuses (a step already present, an operation atom shared with another
 workflow, a re-ingest) keeps its creator's edge and gets none.
 
+## delete_step
+
+Removes a workflow step from the plan of the workflow's latest generation.
+The served description carries the contract and a summary of the authority
+rules; the full rules, as the description stated them before the 2026-11-29
+staging trim (backlog 52ede4f1), follow verbatim.
+
+**Authority (batch H-b).** A workflow created since then records its
+submitter (the calling agent: your own OAuth agent over HTTP, where a caller
+with no authenticated principal cannot write; this server's own agent on
+stdio), and over HTTP only that submitter, its operator, an agent acting for
+it through a live operator link, a live writer of the workflow's owner
+group, or a claims:admin token whose client record still grants it
+claims:admin (the audited admin path: the write is recorded as a
+workflows.admin_write security event naming the admin; claims:admin in the
+token alone is refused) may change it; anyone else is refused with nothing
+written, and the refusal names the workflow and its submitter, except that a
+workflow you cannot read is answered exactly as an unknown canonical_name.
+
+**Over stdio.** Over stdio (no token) this server's own agent is checked
+against the target workflow: it must read the workflow on its own stamp (a
+workflow it cannot read is refused without being named) and, for a group
+workflow, write that group; then the recorded submitter, the submitter's
+operator, an agent acting for the submitter or for the submitter's operator
+through a live operator link, or a live writer of the workflow's owner group
+is admitted (no admin path without a token), while a workflow with no
+recorded submitter is admitted on stdio only to a live writer of its owner
+group (reading it is not enough); each admitted stdio write is recorded as a
+workflows.caller_write security event with transport stdio and no token.
+
+**Audit.** Every write admitted over HTTP through the submitter, operator or
+owner-group writer arm is recorded as a workflows.caller_write security
+event naming the arm, the acting agent, the human it acted for, the
+submitter, the tool, the workflow and the token (the rows themselves are
+authored by the acting agent).
+
+**No recorded submitter.** A workflow with no recorded submitter (created
+before then) admits over HTTP only a live writer of its owner group or the
+audited claims:admin path to change it, and anyone else is refused with
+nothing written.
+
+## deprecate_workflow
+
+Deprecates a workflow (and, with cascade, its lineage). The served
+description carries the contract and the HTTP authority rule; the stdio rule
+and the audit record, as the description stated them before the 2026-11-29
+staging trim (backlog 52ede4f1), follow verbatim.
+
+**Over stdio.** Over stdio (no token) this server's own agent is checked
+against the target workflow: it must read the workflow on its own stamp (a
+workflow it cannot read is refused without being named) and, for a group
+workflow, write that group; then the recorded submitter, the submitter's
+operator, an agent acting for the submitter or for the submitter's operator
+through a live operator link, or a live writer of the workflow's owner group
+is admitted (no admin path without a token), while a workflow with no
+recorded submitter is admitted on stdio only to a live writer of its owner
+group (reading it is not enough); each admitted stdio write is recorded as a
+workflows.caller_write security event with transport stdio and no token.
+
+**Audit.** Every write admitted over HTTP through the submitter, operator or
+owner-group writer arm is recorded as a workflows.caller_write security
+event naming the arm, the acting agent, the human it acted for, the
+submitter, the tool, the workflow and the token (the rows themselves are
+authored by the acting agent).
+
+## report_hierarchical_outcome
+
+Records an outcome for a hierarchical workflow run. The served description
+carries the contract; the detail below was moved out of it in the
+2026-11-29 staging trim (backlog 52ede4f1), verbatim where it was a sentence.
+
+**Counters.** The rolling counters in `workflows.metadata` are `use_count`,
+`success_count`, `failure_count` and `avg_variance`.
+
+**Plan order.** When the plan's `step_follows` pairs fork or cycle (two
+generations of one `canonical_name` sharing reordered steps), there is no
+single chain and readers fall back to stored `plan_index` order, where an
+unindexed step comes last.
+
+**Unresolved steps.** A step that is "not visible to you" is, for example, a
+group-private step outside your groups.
+
+**Where a report lives (backlog 1b2a760b).** Any caller that reads the plan
+may report, and the counters count every report, but where the report lives
+depends on the caller (backlog 1b2a760b): a report from the workflow's
+submitter, the submitter's operator, an agent acting for either through a
+live operator link, a live writer of the workflow's owner group, or an admin
+(a claims:admin token whose client record still grants it) is stored with
+the workflow's own visibility and follows it; a report from any other reader
+(its outcome_details and its step rows) is private to the caller's own group
+(its operator's group for an operated agent), readable only by that group's
+members, and a caller with no such group is refused with nothing written.
+Only reports from the submitter, its operator or an admin count toward
+evaluate_workflow_promotion / refresh_workflow_promotion.
+
+**Compatibility.** `report_workflow_outcome` is the compatibility entry point
+for callers that may have either `store_workflow` ids or legacy flat workflow
+claim ids.
+
 ## resolve_backlog_item
 
 Retires a backlog claim in one call.
