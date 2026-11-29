@@ -5567,6 +5567,43 @@ the commit that closes it. No block is open.
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
   token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **368**: `workflow_edges_follow_tenancy` (backlog 67befd57). Re-tenanting a `workflows` row
+  re-meets that row's own edges (`executes`, `variant_of`, `AUTHORED`, any edge with the row as a
+  `workflow` endpoint). Before it only the claim-side propagation and the write-time stamp met a
+  workflow endpoint (219's "NOT changed"), so a maintenance re-tenant outside the privatization
+  batch and `reown-workflows` left a plan moved from group A to B with edges A's members still
+  read, and a plan narrowed from public with public edges naming it. New
+  `epigraph_workflow_edges_follow()` (SECURITY DEFINER, owner `epigraph_maintenance`, `pg_catalog,
+  pg_temp`, EXECUTE revoked from PUBLIC; registered at 368 in `tenancy_backfill.rs`'s deferred
+  definers), the body of `workflows_edges_inherit_tenancy` (AFTER UPDATE OF owner_group_id,
+  visibility ON workflows, FOR EACH ROW, WHEN the pair is distinct: 240's shape). It applies
+  354's arm (d) edge statement byte for byte but for the edge set: every endpoint read from its
+  own row, 072's meet, 284's `epigraph_edge_declared_meet` for a declared edge, written only when
+  the meet is `group` and the triple differs, so it narrows or moves and never widens (the
+  privatization restore and the `reown-workflows` reversal widen their own edges). It refuses
+  42501 without `epigraph_definer_bypass()`. One opt-out: a privileged SESSION
+  (`epigraph_bypass()`) that sets the transaction-local `epigraph.workflow_edges_remeet = 'caller'`
+  around its `workflows` UPDATE; `reown-workflows` does, forward and reverse, because it writes
+  and counts those edges itself (without it the trigger's writes break the tool's
+  compare-and-swap and census on every narrowing batch). The privatization batch needs none: its
+  own re-meet runs after and finds the same answer. The trigger is in the `%_inherit_tenancy`
+  family, so the enabled checks cover it. No shared body is re-stated, no table,
+  policy or row. Pinned by `epigraph-db/tests/workflow_retenant_edges.rs` (as the application role:
+  a move A to B hides the edges from A's member and shows them to B's; a narrowing hides them from
+  a stranger and an unstamped session; a declared edge goes to its declaration intersected with
+  the meet; a widening leaves them; the opt-out, exact value only; the undo), the trigger counts in `tenancy_triggers.rs` and `locked_decisions.rs` (22 to 23) and
+  `epigraph-cli/tests/operator_reown_workflows.rs` (unchanged; it fails without the opt-out).
+  Undo: `docs/runbooks/368-undo.sql` (drops the trigger and the function; re-met edges stay
+  re-met). **Deploy order:** the operator binary with this change before or with the migration
+  (an older `reown-workflows --apply` on a 368 database is refused by its own census, nothing
+  committed). **No one-time re-meet:** an edge left stale by an earlier re-tenant stays until its
+  workflow or claim is re-tenanted again or an operator re-meets it. **Measure** before deciding,
+  on a maintenance session: edges readable by a session that cannot read their group workflow,
+  `SELECT count(*) FROM edges e JOIN workflows w ON (e.source_type = 'workflow' AND e.source_id =
+  w.id) OR (e.target_type = 'workflow' AND e.target_id = w.id) WHERE w.visibility = 'group' AND
+  NOT (e.visibility = 'group' AND w.owner_group_id IN (e.owner_group_id,
+  e.co_owner_group_id));` (0 expected; a non-zero count is an operator decision). **Applied to
+  throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -1026,11 +1026,16 @@ async fn every_tenancy_trigger_is_enabled(pool: PgPool) {
     // 22 SINCE MIGRATION 354 (backlog a6e3dba2): the harvester tables are
     // dropped, and with them arm (c)'s inheritor on the provenance table (arm
     // (c)'s set shrinks to 16 by the table's removal), 089's and 173's two.
+    //
+    // 23 SINCE MIGRATION 368 (backlog 67befd57): `workflows_edges_inherit_
+    // tenancy` re-meets a workflow row's own edges when the row changes its
+    // pair.
     assert_eq!(
-        armed, 22,
-        "expected 22 tenancy triggers (3 named + 16 claim-derived inheritors + \
-         migration 240's three workflow→run inheritors); found {armed}. A changed \
-         count means arm (c)'s table set moved, or a 240 trigger is gone."
+        armed, 23,
+        "expected 23 tenancy triggers (3 named + 16 claim-derived inheritors + \
+         migration 240's three workflow→run inheritors + migration 368's \
+         workflow→edge re-meet); found {armed}. A changed count means arm (c)'s \
+         table set moved, or a 240 or 368 trigger is gone."
     );
 }
 

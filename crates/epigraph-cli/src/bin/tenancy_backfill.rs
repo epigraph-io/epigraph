@@ -2839,6 +2839,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // refuses every run (loud, fail-closed).
     ("epigraph_reprovision_write_scopes", 362),
     ("epigraph_reprovision_write_scopes_reverse", 362),
+    // 368 (backlog 67befd57), a workflow's edges re-met when its `workflows`
+    // row changes its pair (AFTER UPDATE). Its UPDATE of the FORCEd `edges`
+    // is admitted by `epigraph_definer_bypass()` (the owner), and the body
+    // refuses to run without it: under a non-member owner every re-tenant of
+    // a `workflows` row errors 42501 and rolls back (loud, fail-CLOSED; the
+    // privatization batch and `reown-workflows` halt with it). Under the
+    // migration runner's superuser it keeps working with more authority than
+    // intended (083's case), which only this check reports.
+    ("epigraph_workflow_edges_follow", 368),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -6016,6 +6025,8 @@ mod definer_register_tests {
         "epigraph_group_role_bindings_reown_role_edges",
         // 356: the declared agent scopes audit.
         "epigraph_agent_scopes_audit",
+        // 368: a workflow row's edges re-met on its re-tenant.
+        "epigraph_workflow_edges_follow",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

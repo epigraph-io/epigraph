@@ -1952,18 +1952,22 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
     // tables, and with them arm (c)'s trigger on the provenance table (arm
     // (c)'s set shrinks to 16, by the table's removal, not by a trigger
     // going missing), 089's fragment stamp and 173's two.
+    // 23 SINCE MIGRATION 368 (backlog 67befd57), arm (c)'s set unmoved:
+    // `workflows_edges_inherit_tenancy` re-meets a workflow row's own edges
+    // when the row changes its pair, by arm (d)'s edge rule.
     assert_eq!(
         rows.len(),
-        22,
-        "expected 22 tenancy triggers — 3 named (claims_require_tenancy, \
+        23,
+        "expected 23 tenancy triggers — 3 named (claims_require_tenancy, \
          edges_tenancy, claims_propagate_tenancy) plus one \
          *_inherit_tenancy per claim-derived tier-A table (16 since migration 354 \
          dropped the harvester tables, and 089's and 173's stamps with them), plus \
          migration 240's behavioral_executions_inherit_tenancy, \
          workflows_behavioral_executions_inherit_tenancy and \
-         claims_behavioral_executions_inherit_tenancy. Found {}: \
+         claims_behavioral_executions_inherit_tenancy, plus migration 368's \
+         workflows_edges_inherit_tenancy. Found {}: \
          {rows:?}. A different count means migration 070 arm (c)'s table set \
-         moved or a 240 trigger is gone, which is a D1 change and needs a \
+         moved or a 240 or 368 trigger is gone, which is a D1 change and needs a \
          decision, not a silent edit.",
         rows.len()
     );
