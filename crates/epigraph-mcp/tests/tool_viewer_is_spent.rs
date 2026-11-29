@@ -907,7 +907,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["require_owner_or_admin"],
     ),
     // write: `ClaimRepository::patch_claim_atomic_conn`, `admin_write::admin_patch`; opener:
-    // `claim_helper::begin_author_stamped_tx`; authority: `require_owner_or_admin`.
+    // `claim_helper::begin_author_stamped_tx`; authority:
+    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
     (
         "claims.rs",
         "patch_claim",
@@ -915,7 +916,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::patch_claim_atomic_conn",
             "admin_write::admin_patch",
             "claim_helper::begin_author_stamped_tx",
-            "require_owner_or_admin",
+            "must_own",
         ],
     ),
     // authority: `claim_helper::resolve_claim_visibility`.
@@ -925,14 +926,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["claim_helper::resolve_claim_visibility"],
     ),
     // write: `ClaimRepository::update_labels_conn`, `admin_write::admin_patch`; authority:
-    // `require_owner_or_admin`.
+    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
     (
         "claims.rs",
         "relabel_claim",
         &[
             "ClaimRepository::update_labels_conn",
             "admin_write::admin_patch",
-            "require_owner_or_admin",
+            "must_own",
         ],
     ),
     // write: `ClaimRepository::update_labels_conn`,
@@ -970,7 +971,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `ClaimRepository::update_labels_conn`, `ClaimRepository::update_truth_value_conn`,
     // `EvidenceRepository::create_with_source_url`; opener:
     // `claim_helper::begin_author_stamped_tx`; authority:
-    // `foreign_attach::is_foreign_public_claim`, `require_owner_or_admin`. (The DS wiring and
+    // `foreign_attach::is_foreign_public_claim`,
+    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP). (The DS wiring and
     // its divergence record run in `wire_attached_evidence_in_tx`, entry below.)
     (
         "claims.rs",
@@ -981,7 +983,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EvidenceRepository::create_with_source_url",
             "claim_helper::begin_author_stamped_tx",
             "foreign_attach::is_foreign_public_claim",
-            "require_owner_or_admin",
+            "must_own",
         ],
     ),
     // untenanted: `AgentRepository::key_kind_of_public_key`, the `agents.key_kind` of the
@@ -1337,14 +1339,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // opener: `claim_helper::begin_author_stamped_tx`; authority:
-    // `claims::require_owner_or_admin`.
+    // `claims::require_owner_or_admin`, `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
     (
         "label_dedup.rs",
         "write_check",
         &[
             "claim_helper::begin_author_stamped_tx",
             "claims::require_owner_or_admin",
-            "claims::require_owner_or_admin",
+            "must_own",
         ],
     ),
     // write: `EdgeRepository::create_symmetric_if_absent_returning_signed_conn`; opener:
@@ -1506,14 +1508,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write: `PerspectiveRepository::set_source_reliability_conn`; opener:
-    // `claim_helper::begin_author_stamped_tx`; authority: `claims::require_owner_or_admin`.
+    // `claim_helper::begin_author_stamped_tx`; authority:
+    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
     (
         "perspectives.rs",
         "set_source_reliability",
         &[
             "PerspectiveRepository::set_source_reliability_conn",
             "claim_helper::begin_author_stamped_tx",
-            "claims::require_owner_or_admin",
+            "must_own",
         ],
     ),
     // untenanted: `EntityRepository::find_by_name_and_type`, `EntityRepository::get`.
