@@ -1,6 +1,7 @@
 -- ===================================================================
 -- 369-undo.sql: take migration 369 (`edges_dedup_identity_guard`;
--- backlog 69c78f9a) back out, on the migration (superuser) DSN.
+-- backlog 69c78f9a) back out, in ONE transaction, on the migration
+-- (superuser) DSN.
 --
 -- ORDER: run this BEFORE rolling a binary back to one older than this change.
 -- A binary of this change declares `epigraph.dedup_identity_edge` around the
@@ -19,6 +20,12 @@
 -- `_sqlx_migrations` row. Re-introducing the guard is a NEW migration, never
 -- a re-run of 369. Idempotent.
 -- ===================================================================
+-- BEGIN/COMMIT: `SET LOCAL` outside a transaction block only warns, so under
+-- `psql -f` in autocommit the DROP TRIGGER would wait unbounded for its
+-- ACCESS EXCLUSIVE lock on `edges`, queueing every edges read and write
+-- behind it.
+BEGIN;
 SET LOCAL lock_timeout = '3s';
 DROP TRIGGER IF EXISTS edges_dedup_identity_guard ON public.edges;
 DROP FUNCTION IF EXISTS public.epigraph_edges_dedup_identity_guard();
+COMMIT;
