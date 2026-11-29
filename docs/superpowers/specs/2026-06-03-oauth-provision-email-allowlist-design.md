@@ -1,7 +1,7 @@
 # OAuth external-provisioning email allowlist
 
 **Date:** 2026-06-03
-**Status:** implemented-with-deviations (checked against origin/main 3a3b2c2e9, 2026-11-29). #259 (merged to main through #262) landed `email_is_allowed`, the `allowed_emails` and `allowed_domains` provider fields, the provision gate (`oauth_provision_denied`) and the refresh re-check (`oauth_refresh_denied`). Commit `642909771` (merged through #485) reversed the empty-allowlist default: an empty allowlist now provisions nobody unless `EPIGRAPH_ALLOW_ALL_IDENTITIES=true`, and in production it refuses to boot instead of logging a warning.
+**Status:** implemented-with-deviations (checked against origin/main 3a3b2c2e9, 2026-11-29). #259 (merged to main through #262) landed `email_is_allowed`, the `allowed_emails` and `allowed_domains` provider fields, the provision gate (`oauth_provision_denied`) and the refresh re-check (`oauth_refresh_denied`). Commit `642909771` (merged through #485) reversed the empty-allowlist default: an empty allowlist now provisions nobody unless `EPIGRAPH_ALLOW_ALL_IDENTITIES=true`, and the server refuses to boot instead of logging a warning when `auto_provision` is on, both allowlists are empty, `EPIGRAPH_ALLOW_ALL_IDENTITIES` is not `true`, and `EPIGRAPH_ENV` is not a declared non-production value (an unset `EPIGRAPH_ENV` counts as production; see `provisioning_posture_is_safe`).
 **Original status:** none (the spec had no Status line)
 **Branch:** `security/oauth-provision-allowlist`
 **Type:** `security` (access-control hardening)

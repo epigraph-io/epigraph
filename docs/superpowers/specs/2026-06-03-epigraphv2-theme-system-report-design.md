@@ -1,7 +1,7 @@
 # Re-port the EpigraphV2 Theme-Clustering System — Design
 
 **Date:** 2026-06-03
-**Status:** implemented (checked against origin/main 3a3b2c2e9, 2026-11-29). #272 (merged to main through #273) added `project_to_themes.py`, `theme_pipeline.py` and `theme_lib.py`, `refine_clusters.py --auto`, the pinned haiku model in `label_themes_llm.py`, and migration 051 (`cluster_labels`). Whether production runs the pipeline is an operator step (`docs/ops/theme-v2-promotion-runbook.md`) and was not checked here.
+**Status:** implemented (checked against origin/main 3a3b2c2e9, 2026-11-29). #272 (merged to main through #273) added `project_to_themes.py`, `theme_pipeline.py` and `theme_lib.py`, `refine_clusters.py --auto`, the pinned haiku model in `label_themes_llm.py`, and migration 051 (`cluster_labels`). The Base stage named `cluster_base.py` below landed as changes to `scripts/cluster_claims.py`, which `theme_pipeline.py` imports; there is no `cluster_base.py`. Whether production runs the pipeline is an operator step (`docs/ops/theme-v2-promotion-runbook.md`) and was not checked here.
 **Original status:** Approved (design); pending spec review → implementation plan
 **Branch:** `feat/theme-v2-full-report` (off `origin/main` @ 169a85c)
 
