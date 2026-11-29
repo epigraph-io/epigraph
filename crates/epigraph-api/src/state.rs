@@ -864,8 +864,9 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     "atlas_map_runs",
     "atlas_map_levels",
     // Hierarchical outcome reports (221, backlog 9928b61f), FORCEd by the
-    // migration that creates them, on the same precedent; their policies
-    // inherit the workflow row's tenancy.
+    // migration that creates them, on the same precedent; since 363 their
+    // policies read the row's own tenancy columns (its workflow's pair, or
+    // the reporter's own group for a reporter without authority).
     "workflow_outcome_reports",
     // A workflow's recorded runs (240, backlog 88cf603b): given their
     // workflow's tenancy columns and FORCEd by that migration, on the same
