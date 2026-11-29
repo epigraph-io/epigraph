@@ -34,6 +34,8 @@ use uuid::Uuid;
 const AUTHOR: &str = "Refusal Code Registered Author";
 
 async fn make_server(pool: PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let scoped = fixture::scoped_pool(&pool).await;
     let signer = AgentSigner::generate();
     let embedder = McpEmbedder::new(pool.clone(), None).with_scoped_pool(scoped.clone());

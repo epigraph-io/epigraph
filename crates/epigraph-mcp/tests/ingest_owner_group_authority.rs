@@ -116,6 +116,8 @@ async fn doc_claims(pool: &PgPool, doi: &str) -> i64 {
 async fn control_live_personal_membership_ingests(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let (_agent, _personal) = agent_with_team_writer(&pool, &server).await;
 
     let doi = "10.9999/owner-authority-control";
@@ -137,6 +139,8 @@ async fn control_live_personal_membership_ingests(pool: PgPool) {
 async fn revoked_personal_membership_refuses_the_walk(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let (agent, personal) = agent_with_team_writer(&pool, &server).await;
     sqlx::query(
         "UPDATE group_memberships SET revoked_at = now() WHERE agent_id = $1 AND group_id = $2",
@@ -177,6 +181,8 @@ async fn revoked_personal_membership_refuses_the_walk(pool: PgPool) {
 async fn revoked_personal_membership_is_refused_by_the_preflight(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let (agent, personal) = agent_with_team_writer(&pool, &server).await;
     sqlx::query(
         "UPDATE group_memberships SET revoked_at = now() WHERE agent_id = $1 AND group_id = $2",
@@ -222,6 +228,8 @@ async fn revoked_personal_membership_is_refused_by_the_preflight(pool: PgPool) {
 async fn reader_personal_membership_refuses_the_walk(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let (agent, personal) = agent_with_team_writer(&pool, &server).await;
     sqlx::query(
         "UPDATE group_memberships SET role = 'reader' WHERE agent_id = $1 AND group_id = $2",

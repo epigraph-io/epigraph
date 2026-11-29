@@ -1208,3 +1208,23 @@ pub async fn has_unrevoked_row(pool: &PgPool, group: Uuid, agent: Uuid) -> bool 
     .await
     .expect("read the raw roster row")
 }
+
+/// Give every `papers` row this test database inserts from now on a licence
+/// that permits retention (`CC-BY-4.0`), unless the insert names one.
+///
+/// Since migration 365 a PUBLIC document ingest of a paper whose licence does
+/// not permit retention is refused (`LIC05`): its level-2 paragraph claims
+/// would republish the paragraph verbatim, and an unset licence permits
+/// nothing. A test about something else that ingests a paper publicly calls
+/// this first, standing in for the operator who records the licence
+/// (`epigraph_set_paper_licence`) before a public ingest. A column default
+/// applies to the walk's own INSERT, which may not name `licence` (255).
+/// Superuser DDL on the test's throwaway database; a deployed database has no
+/// such default. The rule itself is pinned by
+/// `epigraph-mcp/tests/paragraph_claim_licence_guard.rs`.
+pub async fn papers_default_to_an_open_licence(pool: &PgPool) {
+    sqlx::query("ALTER TABLE public.papers ALTER COLUMN licence SET DEFAULT 'CC-BY-4.0'")
+        .execute(pool)
+        .await
+        .expect("an open default licence for this test's papers");
+}

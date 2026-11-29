@@ -393,6 +393,8 @@ fn authors_extraction(
 
 /// A server that ingests as a principal of its own (a generated signer).
 async fn ingest_server(pool: &PgPool) -> epigraph_mcp::EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     common::build_scoped_test_server_generated_signer(
         pool.clone(),
         fixture::scoped_pool(pool).await,
@@ -574,6 +576,8 @@ async fn each_ingest_credits_the_authors_it_names_and_no_other(pool: PgPool) {
 async fn the_card_counts_every_attribution_the_real_ingest_writes(pool: PgPool) {
     let reader = app_server(&pool).await;
     let (outsider, _) = named(&pool, "outsider").await;
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let ingester = common::build_scoped_test_server_generated_signer(
         pool.clone(),
         fixture::scoped_pool(&pool).await,

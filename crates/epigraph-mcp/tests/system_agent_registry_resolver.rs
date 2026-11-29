@@ -116,6 +116,8 @@ async fn resolve(pool: &PgPool) -> Result<Uuid, IngestExecutorError> {
 /// An app-role stdio server whose own agent (the CALLER of every tool) is
 /// keyed by `seed`, pre-created so a test can link it before the first call.
 async fn app_role_server(pool: &PgPool, seed: u8) -> (EpiGraphMcpFull, Uuid) {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let signer = epigraph_crypto::AgentSigner::from_bytes(&[seed; 32]).expect("signer");
     let caller: Uuid = sqlx::query_scalar(
         "INSERT INTO agents (public_key, display_name) VALUES ($1, 'mcp-agent') RETURNING id",
@@ -693,6 +695,8 @@ async fn ingest_workflow_authors(pool: &PgPool, authors: &[&str]) {
 /// needs one; the stamp is inert on a superuser, and no tenancy question is
 /// asked here), as `ingest_document_smoke.rs` builds one.
 async fn superuser_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let scoped = fixture::scoped_pool(pool).await;
     let signer = epigraph_crypto::AgentSigner::generate();
     let embedder =

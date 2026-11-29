@@ -56,6 +56,8 @@ use uuid::Uuid;
 
 /// An ingesting server whose plain and scoped pools both run as `epigraph_app`.
 async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -79,6 +81,8 @@ fn privileged_server(pool: &PgPool) -> EpiGraphMcpFull {
 /// A server on the harness (superuser) pools, for workflow ingest, whose
 /// refusal under test runs before any database access.
 async fn superuser_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let scoped = fixture::scoped_pool(pool).await;
     let embedder = McpEmbedder::new(pool.clone(), None).with_scoped_pool(scoped.clone());
     EpiGraphMcpFull::new(pool.clone(), AgentSigner::generate(), embedder, false)
