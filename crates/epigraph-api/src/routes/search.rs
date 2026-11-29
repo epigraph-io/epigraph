@@ -388,12 +388,11 @@ pub struct SemanticSearchResponse {
     /// Time taken to execute the query in milliseconds
     pub query_time_ms: u64,
 
-    /// Centroid dimension actually used in diverse mode (always 1536 since
-    /// backlog c54590e7; the field and its shape are unchanged).
-    /// `None` for non-diverse / flat searches. Reflects either the
-    /// caller's explicit `centroid_dim` hint or the auto-detect
-    /// outcome, so callers can verify which embedding space was
-    /// queried.
+    /// Centroid dimension actually used in diverse mode: always 1536 since
+    /// backlog c54590e7 (the 3072-d columns are offline-only, and a
+    /// `centroid_dim` of 3072 is refused with a 400). `None` for non-diverse
+    /// / flat searches. Kept, with its shape unchanged, so callers can still
+    /// verify which embedding space was queried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub centroid_dim_used: Option<u32>,
 
@@ -790,12 +789,11 @@ fn apply_byte_budget(results: Vec<SemanticSearchResult>) -> (Vec<SemanticSearchR
 ///
 /// This creates a deterministic embedding based on the input text for testing
 /// purposes. Used as a fallback when no embedding service is configured, or
-/// when the configured service's dimension doesn't match the centroid dim
-/// the caller is querying against (e.g. diverse-mode 3072d path).
+/// when the configured service's dimension is not the 1536-d search space.
 ///
 /// # Arguments
 /// * `text` - The text to embed
-/// * `dim` - Target embedding dimension (e.g. 1536 or 3072)
+/// * `dim` - Target embedding dimension ([`EMBEDDING_DIM`] on every route)
 ///
 /// # Returns
 /// A normalized `dim`-dimensional vector
@@ -836,23 +834,13 @@ fn generate_mock_embedding_with_dim(text: &str, dim: usize) -> Vec<f32> {
 /// - If embedding service is configured and succeeds: returns real embedding
 /// - If embedding service fails: logs warning and falls back to mock
 /// - If no embedding service configured: uses mock embedding
+/// - If the configured service produces another dimension than
+///   [`EMBEDDING_DIM`]: uses the mock at 1536 (degraded similarity quality,
+///   but the query does not fail). The 3072-d diverse path that once asked
+///   for another dimension is gone (backlog c54590e7).
 #[cfg(feature = "db")]
 async fn generate_query_embedding(state: &AppState, text: &str) -> Vec<f32> {
-    generate_query_embedding_with_dim(state, text, EMBEDDING_DIM).await
-}
-
-/// Generate query embedding at a target dimension.
-///
-/// Every caller passes [`EMBEDDING_DIM`] since the diverse-search 3072d path
-/// was removed (backlog c54590e7). If the configured embedding service
-/// produces a different dimension, it falls back to a deterministic mock at
-/// the target dim: degraded similarity quality, but the query does not fail.
-#[cfg(feature = "db")]
-async fn generate_query_embedding_with_dim(
-    state: &AppState,
-    text: &str,
-    target_dim: usize,
-) -> Vec<f32> {
+    let target_dim = EMBEDDING_DIM;
     // Try to use the real embedding service if available AND its dimension matches.
     if let Some(ref embedding_service) = state.embedding_service {
         if embedding_service.dimension() == target_dim {
@@ -877,7 +865,7 @@ async fn generate_query_embedding_with_dim(
             tracing::warn!(
                 service_dim = embedding_service.dimension(),
                 target_dim = target_dim,
-                "Configured embedding service dimension differs from requested centroid_dim; using mock at target dim"
+                "Configured embedding service dimension differs from the 1536-d search space; using mock at 1536"
             );
         }
     }
@@ -2557,33 +2545,6 @@ mod db_integration_tests {
         ids
     }
 
-    /// Insert N themes with ONLY the legacy 1536d `centroid` populated. Used
-    /// to assert the rejection path when the caller asks for 3072d but the
-    /// corpus hasn't been migrated.
-    async fn seed_themes_with_only_1536_centroids(pool: &sqlx::PgPool, n: usize) -> Vec<Uuid> {
-        let mut ids = Vec::with_capacity(n);
-        for i in 0..n {
-            let theme_id = sqlx::query_scalar::<_, Uuid>(
-                "INSERT INTO claim_themes (label, description) VALUES ($1, $2) RETURNING id",
-            )
-            .bind(format!("test-1536-only-theme-{i}"))
-            .bind("1536d-only test theme")
-            .fetch_one(pool)
-            .await
-            .expect("create theme");
-
-            let pgvec = pgvec_at_dim(i as f32 * 0.1, EMBEDDING_DIM);
-            sqlx::query("UPDATE claim_themes SET centroid = $2::vector WHERE id = $1")
-                .bind(theme_id)
-                .bind(&pgvec)
-                .execute(pool)
-                .await
-                .expect("set 1536 centroid");
-            ids.push(theme_id);
-        }
-        ids
-    }
-
     /// Insert N claims with `embedding_3072` AND the 1536-d `embedding`
     /// populated, assigned to the given themes (round-robin). Returns
     /// inserted claim ids.
@@ -2637,10 +2598,7 @@ mod db_integration_tests {
     /// `read_as` HARD-REFUSES a state whose `scoped` is `None` — that refusal is
     /// the fail-closed behaviour the conversion exists to establish, not an
     /// inconvenience to work around. `AppState::with_db` sets `scoped: None`, so
-    /// all three tests below would have failed against the converted handler,
-    /// and `diverse_search_rejects_when_3072d_centroids_missing` would have
-    /// failed QUIETLY: it asserts `ValidationError` and the `frac_3072` read
-    /// that precedes that rejection would have returned `InternalError` instead.
+    /// the tests below would fail against the converted handler.
     ///
     /// These tests are about centroid-dimension selection, not tenancy, so they
     /// want the cheapest state that satisfies `read_as`.
@@ -2749,26 +2707,7 @@ mod db_integration_tests {
         }
     }
 
-    /// Test 2 — explicit 3072d hint with NO 3072d centroids populated:
-    /// must reject with ValidationError on field=centroid_dim.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn diverse_search_rejects_when_3072d_centroids_missing(pool: sqlx::PgPool) {
-        let _ids = seed_themes_with_only_1536_centroids(&pool, 5).await;
-
-        let result = call_diverse_search(pool.clone(), Some(3072)).await;
-
-        match result {
-            Err(ApiError::ValidationError { field, .. }) => {
-                assert_eq!(field, "centroid_dim", "validation must blame centroid_dim");
-            }
-            other => panic!(
-                "expected ValidationError on centroid_dim, got: {:?}",
-                other.map(|r| format!("Ok(results={})", r.results.len()))
-            ),
-        }
-    }
-
-    /// Test 3 — no 3072 auto-detect (backlog c54590e7). Every theme carries a
+    /// Test 2 — no 3072 auto-detect (backlog c54590e7). Every theme carries a
     /// 3072-d centroid (the old auto-detect switched at >= 50%) beside its
     /// 1536-d one, and every claim both vectors; an omitted `centroid_dim`
     /// still searches at 1536. Exactly `max_themes` (3) themes, so the whole

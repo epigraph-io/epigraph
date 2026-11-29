@@ -256,10 +256,9 @@ pub struct RecallWithContextParams {
     /// kept above it, so a query cannot come back as ten paraphrases of one
     /// paragraph. `0.15` is a reasonable starting value.
     ///
-    /// Measured in the SAME vector space the retrieval used — whichever of
-    /// `claims.embedding` / `claims.embedding_3072` `centroid_dim_used` names.
-    /// Comparing a 3072-retrieved page against the 1536 column would measure
-    /// vectors that were never comparable.
+    /// Measured in the SAME vector space the retrieval used, the 1536-d
+    /// `claims.embedding` that `centroid_dim_used` names (the 3072-d column is
+    /// offline-only and never retrieved here, backlog c54590e7).
     ///
     /// SHRINKS the page rather than back-filling: with `rerank=false` the
     /// candidate pool is exactly `limit`, so there is nothing below to promote.
@@ -1216,7 +1215,7 @@ async fn recall_with_context_core(
     //    when no candidates were found in the selected themes.
     //
     //  - `diverse=false` (default): flat whole-corpus ANN over
-    //    `claims.embedding[_3072]`.
+    //    `claims.embedding` (1536-d; the 3072-d column is offline-only).
     //
     // The `paper_doi_filter` does NOT apply to the diverse path —
     // candidates_in_themes_at_dim has no DOI predicate — so the combination
@@ -1840,11 +1839,10 @@ async fn recall_with_context_core(
     // `returned_claim_ids` from `results`: an audit row naming paragraphs the
     // caller never received would be a false disclosure record.
     //
-    // `centroid_dim` — NOT a hardcoded 1536. This tool auto-detects its vector
-    // space, and measuring a 3072-retrieved page against `claims.embedding`
-    // would compare vectors that were never comparable, or find no pairs at all
-    // on a corpus embedded only at 3072 and silently report a perfectly diverse
-    // page.
+    // `centroid_dim` is the space the retrieval used, passed through rather
+    // than restated, so the distance is always measured in the vector space
+    // the page was ranked in. Since backlog c54590e7 it is always 1536: the
+    // 3072-d column is offline-only and stage 1 refuses it.
     if let Some(radius) = diversity_radius {
         let ids: Vec<Uuid> = results.iter().map(|h| h.paragraph_id).collect();
         match epigraph_db::ClaimRepository::pairwise_cosine_distance_at_dim(
