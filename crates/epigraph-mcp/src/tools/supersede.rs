@@ -31,7 +31,7 @@ pub async fn supersede_claim(
     // The act's edges are attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, caller, _) = begin_claim_act(
+    let (mut tx, actor, caller, _, borrowed) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -63,7 +63,10 @@ pub async fn supersede_claim(
         epigraph_db::SupersedeActor::new(caller, epigraph_db::SupersedeTool::SupersedeClaim),
     )
     .await
-    .map_err(|e| supersede_refusal(old, e))?;
+    .map_err(|e| match borrowed {
+        Some(borrow) => borrowed_supersede_refusal(old, borrow, e),
+        None => supersede_refusal(old, e),
+    })?;
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Supersede,
@@ -149,6 +152,9 @@ pub async fn supersede_claim(
 ///    [`crate::errors::db_caller_error`], which keeps a coded refusal's code,
 ///    names OPL01 / OPL02 / ROL01 and `WriteRefused` as denials, and keeps a
 ///    fault a fault.
+///
+/// An act on the `claims:admin` borrow of this server's agent is answered by
+/// [`borrowed_supersede_refusal`] instead.
 pub fn supersede_refusal(claim: uuid::Uuid, e: epigraph_db::DbError) -> McpError {
     let kind = admin_cascade::supersede_act_refusal(&e);
     claim_act_refusal(kind, claim, e)
@@ -207,6 +213,65 @@ fn claim_act_refusal(
 pub const SUPERSEDE_GROUP_WRITE_REFUSED: &str =
     "no write authority over the group that owns this claim; nothing was written";
 
+/// The stable code of [`borrowed_supersede_refusal`]'s denial (backlog
+/// `bafff75d`): a `claims:admin` supersede that borrowed this server's
+/// agent's stamp, refused because that agent does not write the claim's owning
+/// group either. Sent as `data.error` and at the head of the message.
+pub const BORROW_SERVER_CANNOT_WRITE_GROUP: &str = "borrow_server_cannot_write_group";
+
+/// The answer `supersede_claim` gives when the database refuses an act that
+/// runs on the `claims:admin` borrow of this server's agent
+/// ([`begin_claim_act`] step 3). Row security refusing that stamp
+/// ([`ClaimActRefusal::NotWriter`], or the deferral definer's
+/// [`ClaimActRefusal::Cx03`]) means the SERVER AGENT does not write the
+/// claim's owning group: the borrow cannot write there, whoever holds
+/// `claims:admin`. That is the caller's denial, coded
+/// [`BORROW_SERVER_CANNOT_WRITE_GROUP`] and naming the group and the audited
+/// routes that can write it, never a fault; the act's transaction rolls back,
+/// so nothing was written. Every other kind is answered as
+/// [`supersede_refusal`] answers it.
+pub fn borrowed_supersede_refusal(
+    claim: uuid::Uuid,
+    borrow: BorrowedStamp,
+    e: epigraph_db::DbError,
+) -> McpError {
+    match admin_cascade::supersede_act_refusal(&e) {
+        ClaimActRefusal::NotWriter | ClaimActRefusal::Cx03 => {
+            tracing::warn!(
+                target: "tenancy.scoped_write",
+                tool = "supersede_claim",
+                claim = %claim,
+                owner_group = %borrow.owner_group,
+                error = %e,
+                "the database refused the supersession on the claims:admin borrow"
+            );
+            borrow_server_cannot_write_group(claim, borrow.owner_group)
+        }
+        kind => claim_act_refusal(kind, claim, e),
+    }
+}
+
+/// [`BORROW_SERVER_CANNOT_WRITE_GROUP`]'s denial for `claim`, owned by `group`.
+fn borrow_server_cannot_write_group(claim: uuid::Uuid, group: uuid::Uuid) -> McpError {
+    McpError {
+        code: rmcp::model::ErrorCode::INVALID_REQUEST,
+        message: std::borrow::Cow::from(format!(
+            "{BORROW_SERVER_CANNOT_WRITE_GROUP}: you do not write group {group}, which owns \
+             claim {claim}, so this claims:admin supersede ran as this server's own agent, \
+             and that agent does not write group {group} either; row security refused the \
+             write and nothing was written. Supersede it as an agent that writes group \
+             {group}, or through the audited custodial path (the operator's \
+             `custodial-supersede`, on the maintenance connection)."
+        )),
+        data: Some(serde_json::json!({
+            "error": BORROW_SERVER_CANNOT_WRITE_GROUP,
+            "claim_id": claim,
+            "owner_group_id": group,
+            "retryable": false,
+        })),
+    }
+}
+
 /// A denial of authority: `INVALID_REQUEST` with designed text.
 fn caller_denial(message: String) -> McpError {
     McpError {
@@ -263,11 +328,21 @@ pub(crate) async fn admin_session_or_deferral<'s>(
     .map_err(|e| claim_act_refusal(ClaimActRefusal::DeployFault, claim, e))
 }
 
+/// A claim act that runs on the `claims:admin` borrow of this server's agent's
+/// stamp ([`begin_claim_act`] step 3): the claim's owning group, which the
+/// caller does not write, so the act's write authority there is the server
+/// agent's. [`borrowed_supersede_refusal`] names it when that is refused.
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedStamp {
+    owner_group: uuid::Uuid,
+}
+
 /// The gate read, the authority decision and the stamped transaction a claim
 /// act (`supersede_claim`, `mark_duplicate`) runs on. Returns that transaction,
-/// the principal it is stamped as, and the CALLER's write identity (the agent
+/// the principal it is stamped as, the CALLER's write identity (the agent
 /// that called; it differs from the stamp only on the `claims:admin` borrow of
-/// this server's agent, step 3 below).
+/// this server's agent, step 3 below), the operator-link admission, and, on
+/// that borrow only, the [`BorrowedStamp`].
 ///
 /// # Authenticated callers (batch OA1, operator decision D1)
 ///
@@ -300,7 +375,9 @@ pub(crate) async fn admin_session_or_deferral<'s>(
 ///    granted only by `EpiGraphMcpFull::admin_borrowed_server_identity`, which
 ///    re-checks `claims:admin` on the token AND a live `claims:admin` grant on
 ///    the token's client record (migration 111's `ADM02` predicate). Either way the database decides the write: a
-///    stamp that cannot write the row is refused and nothing commits.
+///    stamp that cannot write the row is refused and nothing commits. On the
+///    borrow, `supersede_claim` answers that refusal with
+///    [`BORROW_SERVER_CANNOT_WRITE_GROUP`] ([`borrowed_supersede_refusal`]).
 ///
 /// The caller's own stamp is its WRITE IDENTITY (batch H-b, D1):
 /// `EpiGraphMcpFull::write_identity(auth, viewer)`, which also refuses a
@@ -325,6 +402,7 @@ async fn begin_claim_act<'p>(
         uuid::Uuid,
         uuid::Uuid,
         Option<LinkAdmission>,
+        Option<BorrowedStamp>,
     ),
     McpError,
 > {
@@ -353,7 +431,7 @@ async fn begin_claim_act<'p>(
             caller,
             author: claim_author,
         });
-        return Ok((tx, caller.agent_id(), caller.agent_id(), link));
+        return Ok((tx, caller.agent_id(), caller.agent_id(), link, None));
     };
 
     let mut caller_tx = crate::claim_helper::begin_author_stamped_tx(server, caller, tool).await?;
@@ -406,7 +484,7 @@ async fn begin_claim_act<'p>(
     tracing::info!(tool, claim = %claim, arm = arm.as_str(), "claim act admitted");
 
     if viewer.writable_groups().contains(&owner_group) {
-        return Ok((caller_tx, caller.agent_id(), caller.agent_id(), None));
+        return Ok((caller_tx, caller.agent_id(), caller.agent_id(), None, None));
     }
     if arm != epigraph_auth::claim_act::ClaimActArm::Admin {
         // Not reachable through `claim_act_arm` (a non-admin arm requires the
@@ -422,7 +500,13 @@ async fn begin_claim_act<'p>(
         .await?;
     drop(caller_tx);
     let tx = crate::claim_helper::begin_author_stamped_tx(server, server_agent, tool).await?;
-    Ok((tx, server_agent.agent_id(), caller.agent_id(), None))
+    Ok((
+        tx,
+        server_agent.agent_id(),
+        caller.agent_id(),
+        None,
+        Some(BorrowedStamp { owner_group }),
+    ))
 }
 
 /// A claim act admitted through an operator link (`OwnershipGrant::is_link`):
@@ -505,7 +589,7 @@ async fn mark_duplicate_preflight(
     canon: uuid::Uuid,
     tool: &'static str,
 ) -> Result<(uuid::Uuid, Option<LinkAdmission>), McpError> {
-    let (tx, actor, _, link) = begin_claim_act(
+    let (tx, actor, _, link, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -588,7 +672,7 @@ pub(crate) async fn mark_duplicates_onto(
     // 2. The one transaction. The identity edges are attested at INSERT with
     // the server's key (backlog `dae795f8`), resolved before it opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, actor, _, _, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -768,7 +852,7 @@ pub(crate) async fn mark_duplicate_pair(
     // The identity edge is attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, actor, _, _, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -941,7 +1025,7 @@ pub(crate) async fn unmark_gate(
              written"
         )));
     }
-    let (mut tx, actor, _, link) = begin_claim_act(
+    let (mut tx, actor, _, link, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -968,7 +1052,7 @@ pub(crate) async fn unmark_gate(
     // The same gate over each claim that replaced the canonical: the reversal
     // moves the duplicate's rows off it as off the canonical.
     for replacement in chain.iter().flat_map(|c| c.iter().skip(1)) {
-        let (mut tx, _, _, _) = begin_claim_act(
+        let (mut tx, _, _, _, _) = begin_claim_act(
             server,
             viewer,
             auth,
@@ -1137,7 +1221,10 @@ mod tests {
     /// (`epigraph_auth::claim_act::ClaimActRefusal`): each row is a database
     /// error as the driver raises it and the exact `McpError` the caller gets.
     mod refusal_table {
-        use super::super::{supersede_deferral_refusal, supersede_refusal};
+        use super::super::{
+            borrowed_supersede_refusal, supersede_deferral_refusal, supersede_refusal,
+            BorrowedStamp, BORROW_SERVER_CANNOT_WRITE_GROUP,
+        };
         use rmcp::model::ErrorCode;
         use std::borrow::Cow;
 
@@ -1295,6 +1382,60 @@ mod tests {
 
             let other = supersede_deferral_refusal(c, db("XX000", "internal driver detail"));
             assert_redacted_fault(&other, "internal driver detail", "deploy fault: uncoded");
+        }
+
+        /// The `claims:admin` BORROW (backlog bafff75d): a group-write refusal
+        /// of the borrowed stamp (row security's uncoded 42501, or CX03) is the
+        /// coded borrow denial naming the claim and its owning group; every
+        /// other kind reads exactly as it does off the borrow.
+        #[test]
+        fn a_borrowed_act_refused_for_the_group_is_the_coded_borrow_denial() {
+            let c = uuid::Uuid::new_v4();
+            let g = uuid::Uuid::new_v4();
+            let borrow = BorrowedStamp { owner_group: g };
+            for (row, message) in [
+                ("row security", RLS),
+                ("uncoded engine 42501", "permission denied for table claims"),
+                ("cx03", "CX03: not recorded as one this session made"),
+            ] {
+                let got = borrowed_supersede_refusal(c, borrow, db("42501", message));
+                assert_eq!(got.code, ErrorCode::INVALID_REQUEST, "{row}: {got:?}");
+                assert!(
+                    got.message
+                        .starts_with(&format!("{BORROW_SERVER_CANNOT_WRITE_GROUP}: ")),
+                    "{row}: {got:?}"
+                );
+                for needle in [
+                    c.to_string(),
+                    g.to_string(),
+                    "custodial-supersede".to_string(),
+                    "nothing was written".to_string(),
+                ] {
+                    assert!(got.message.contains(&needle), "{row}: {needle}: {got:?}");
+                }
+                assert!(!got.message.contains(message), "{row}: {got:?}");
+                assert_eq!(
+                    got.data,
+                    Some(serde_json::json!({
+                        "error": "borrow_server_cannot_write_group",
+                        "claim_id": c,
+                        "owner_group_id": g,
+                        "retryable": false,
+                    })),
+                    "{row}"
+                );
+            }
+            for (row, sqlstate, message) in [
+                ("coded denial", "42501", "SR09: a reviewed refusal"),
+                ("unlisted coded denial", "42501", "ZZ99: a probe refusal"),
+                ("uncoded fault", "XX000", "internal driver detail"),
+            ] {
+                let borrowed = borrowed_supersede_refusal(c, borrow, db(sqlstate, message));
+                let plain = supersede_refusal(c, db(sqlstate, message));
+                assert_eq!(borrowed.code, plain.code, "{row}: {borrowed:?}");
+                assert_eq!(borrowed.message, plain.message, "{row}");
+                assert_eq!(borrowed.data, plain.data, "{row}");
+            }
         }
     }
 }
