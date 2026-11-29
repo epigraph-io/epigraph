@@ -1,14 +1,53 @@
 //! Belief, plausibility, and pignistic probability (CDST-aware)
 //!
-//! These are derived measures from a mass function. For mass functions
-//! containing complement (negative) elements, the measures operate on
-//! positive focal elements only — complement elements contribute to
-//! missing-propositions mass rather than to belief/plausibility of
-//! specific hypotheses.
+//! These are derived measures from a mass function. All three are computed
+//! over the POSITIVE focal elements only: a complement (open-world) element
+//! `(S, true)`, "the truth is not in `S`, possibly not in the frame at all",
+//! contributes to no hypothesis's Bel, Pl or `BetP`; it is counted only by
+//! [`MassFunction::open_world_fraction`].
 //!
-//! - **Belief** Bel(A): total mass committed to A and its subsets
-//! - **Plausibility** Pl(A): total mass not contradicting A
-//! - **Pignistic probability** `BetP`: decision-making transform
+//! - **Belief** Bel(A): mass of the positive, non-empty focal elements that
+//!   are subsets of A.
+//! - **Plausibility** Pl(A): mass of the positive, non-empty focal elements
+//!   that intersect A. This is NOT "all mass not contradicting A": a
+//!   complement element that does not contradict A is still left out.
+//! - **Pignistic probability** `BetP`(x): each positive focal element's mass
+//!   shared equally among its hypotheses.
+//!
+//! All three divide by `1 - m(∅)` (conflict mass is renormalised away) and by
+//! nothing else: open-world mass stays out of the numerator AND the
+//! denominator, so it is never renormalised into the frame. A complement
+//! TARGET is refused with `0.0` by [`belief`] and [`plausibility`]; use
+//! [`belief_classical`] / [`plausibility_classical`] to read a CDST mass
+//! function as a closed-world one first.
+//!
+//! # Worked example: a refutation on the binary frame
+//!
+//! `m(~{0}) = 0.6, m(Θ) = 0.4` on `{0, 1}`. Only Θ is positive, so Pl({0}) and
+//! Pl({1}) are both 0.4, Bel({1}) is 0, and `BetP` sums to 0.4, not 1: the 0.6
+//! on `~{0}` lowers neither plausibility and raises neither belief.
+//!
+//! ```
+//! use std::collections::{BTreeMap, BTreeSet};
+//! use epigraph_ds::{measures, FocalElement, FrameOfDiscernment, MassFunction};
+//!
+//! let frame = FrameOfDiscernment::new("binary", vec!["h0".into(), "h1".into()]).unwrap();
+//! let not_0 = FocalElement::negative(BTreeSet::from([0]));
+//! let m = MassFunction::new(
+//!     frame.clone(),
+//!     BTreeMap::from([(not_0, 0.6), (FocalElement::theta(&frame), 0.4)]),
+//! )
+//! .unwrap();
+//! let h0 = FocalElement::positive(BTreeSet::from([0]));
+//! let h1 = FocalElement::positive(BTreeSet::from([1]));
+//!
+//! assert!((measures::plausibility(&m, &h1) - 0.4).abs() < 1e-12);
+//! assert!((measures::plausibility(&m, &h0) - 0.4).abs() < 1e-12);
+//! assert_eq!(measures::belief(&m, &h1), 0.0);
+//! let betp = measures::pignistic_probability(&m, 0) + measures::pignistic_probability(&m, 1);
+//! assert!((betp - 0.4).abs() < 1e-12);
+//! assert!((m.open_world_fraction() - 0.6).abs() < 1e-12);
+//! ```
 
 use crate::mass::{FocalElement, MassFunction};
 use epigraph_core::TruthValue;
@@ -72,11 +111,15 @@ pub fn belief(m: &MassFunction, target: &FocalElement) -> f64 {
     normalize_unit_interval(conflict_renormalized(m, raw))
 }
 
-/// Plausibility: sum of masses of all positive focal elements intersecting target
+/// Plausibility: mass of the positive focal elements intersecting target,
+/// renormalised by `1 - m(∅)`
 ///
-/// Pl(A) = sum m(B) for all B positive with B.subset intersects A.subset
+/// Pl(A) = sum m(B) / (1 - m(∅)) over B positive, non-empty, with B ∩ A ≠ ∅
 ///
-/// Complement elements are excluded.
+/// Complement (open-world) elements are excluded even when they do not
+/// contradict A, and their mass is NOT divided out of the denominator: on the
+/// binary frame `m(~{0}) = 0.6, m(Θ) = 0.4` gives Pl({1}) = 0.4, not 1.0 (see
+/// the module example). A complement target returns `0.0`.
 ///
 /// Result is normalized onto [0, 1] via `normalize_unit_interval`; without it,
 /// repeated folds accumulate floating-point drift that trips the
