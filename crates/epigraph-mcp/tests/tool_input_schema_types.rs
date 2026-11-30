@@ -165,3 +165,76 @@ fn ds_mass_values_are_plain_numbers_not_format_constrained() {
          legal certain mass and the handler accepts it; got {values}"
     );
 }
+
+/// Follow `schema` through a local `$ref` (into the input schema's `$defs`)
+/// and an `Option`'s `anyOf: [T, {"type": "null"}]` to the non-null subschema.
+fn resolve_non_null(
+    input_schema: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> serde_json::Value {
+    let mut s = schema.clone();
+    for _ in 0..8 {
+        if let Some(r) = s.get("$ref").and_then(serde_json::Value::as_str) {
+            let name = r.rsplit('/').next().unwrap_or_default();
+            s = input_schema
+                .get("$defs")
+                .or_else(|| input_schema.get("definitions"))
+                .and_then(|d| d.get(name))
+                .unwrap_or_else(|| panic!("unresolved $ref {r} in {input_schema}"))
+                .clone();
+            continue;
+        }
+        if let Some(arms) = s.get("anyOf").and_then(serde_json::Value::as_array) {
+            let non_null: Vec<&serde_json::Value> = arms
+                .iter()
+                .filter(|a| a.get("type").and_then(serde_json::Value::as_str) != Some("null"))
+                .collect();
+            if non_null.len() == 1 {
+                s = non_null[0].clone();
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+/// Backlog 5179afe6: `currency` is one parameter across the `query_claims*`
+/// family, so both tools must advertise it identically, as the flat string
+/// enum a client can build a picker from, not a per-variant `oneOf` (what
+/// schemars renders for a unit-variant enum whose variants carry doc
+/// comments).
+#[test]
+fn currency_is_a_flat_string_enum_on_every_query_claims_tool() {
+    let tools = EpiGraphMcpFull::all_tools_json();
+    for tool in ["query_claims", "query_claims_by_label"] {
+        let input_schema = tools
+            .as_array()
+            .expect("all_tools_json must return an array")
+            .iter()
+            .find(|t| t.get("name").and_then(serde_json::Value::as_str) == Some(tool))
+            .and_then(|t| t.get("inputSchema"))
+            .unwrap_or_else(|| panic!("tool `{tool}` has no inputSchema"))
+            .clone();
+        let field = property_schema(&tools, tool, "currency");
+        let resolved = resolve_non_null(&input_schema, &field);
+        assert_eq!(
+            resolved.get("type").and_then(serde_json::Value::as_str),
+            Some("string"),
+            "`{tool}.currency` must resolve to a plain string schema; got {resolved}"
+        );
+        assert_eq!(
+            resolved.get("enum"),
+            Some(&serde_json::json!(["current", "superseded", "all"])),
+            "`{tool}.currency` must advertise exactly current | superseded | all as a flat \
+             enum; got {resolved}"
+        );
+        assert!(
+            field
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|d| d.contains("\"current\"")),
+            "`{tool}.currency` must keep its description naming the default; got {field}"
+        );
+    }
+}

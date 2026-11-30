@@ -614,3 +614,78 @@ async fn coverage_probe_failure_falls_back_instead_of_erroring(pool: PgPool) {
         Err(e) => panic!("a failed coverage probe must fail open, not error: {e}"),
     }
 }
+
+/// Pure bucket 0 at 3072-d: the same direction [`cluster_pgvec`]`(0, 1.0)`
+/// takes in 1536-d, for the offline `centroid_3072` / `embedding_3072`.
+fn cluster_pgvec_3072() -> String {
+    let mut v = vec![0.0f32; 3072];
+    for slot in v.iter_mut().take(3072 / N_BUCKETS) {
+        *slot = 1.0;
+    }
+    vec_to_pgvec(&v)
+}
+
+/// Backlog c54590e7: `embedding_3072` / `centroid_3072` are offline-only (the
+/// reembed CLI is their only writer), so online diverse retrieval reads the
+/// 1536-d columns only and refuses `centroid_dim = 3072` before any read,
+/// however well the 3072-d columns are populated.
+///
+/// The fixture is fully populated in BOTH spaces, so the old pipeline served
+/// a non-empty 3072-d page here; the 1536-d control on the same rows shows the
+/// refusal is about the dimension, not an empty corpus.
+#[sqlx::test(migrations = "../../migrations")]
+async fn run_diverse_pipeline_refuses_the_offline_3072_columns_even_when_populated(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = seed_agent(&pool).await;
+    let theme = seed_theme_with_centroid(&pool, "c54590e7-theme", &cluster_pgvec(0, 1.0)).await;
+    sqlx::query("UPDATE claim_themes SET centroid_3072 = $2::vector WHERE id = $1")
+        .bind(theme)
+        .bind(cluster_pgvec_3072())
+        .execute(&pool)
+        .await
+        .expect("set centroid_3072");
+    for i in 0..3 {
+        let id = seed_claim_in_theme(
+            &pool,
+            agent,
+            theme,
+            &format!("c54590e7 member {i}"),
+            2,
+            &cluster_pgvec(0, 1.0),
+        )
+        .await;
+        sqlx::query("UPDATE claims SET embedding_3072 = $2::vector WHERE id = $1")
+            .bind(id)
+            .bind(cluster_pgvec_3072())
+            .execute(&pool)
+            .await
+            .expect("set embedding_3072");
+    }
+    let config = |centroid_dim| DiverseRetrievalConfig {
+        centroid_dim,
+        max_themes: 5,
+        candidate_pool: DEFAULT_CANDIDATE_POOL,
+        budget: 3,
+        alpha: 0.4,
+        paragraph_only: false,
+        since: None,
+    };
+
+    let control = run_diverse_pipeline(&pool, &viewer, &cluster_pgvec(0, 1.0), config(1536))
+        .await
+        .expect("the 1536-d pipeline runs");
+    assert_eq!(control.len(), 3, "control: the 1536-d page is served");
+
+    let refused = run_diverse_pipeline(&pool, &viewer, &cluster_pgvec_3072(), config(3072)).await;
+    match refused {
+        Err(e) => assert!(
+            e.to_string().contains("offline-only"),
+            "the refusal names why: {e}"
+        ),
+        Ok(page) => panic!(
+            "centroid_dim = 3072 must be refused online, not served from the offline \
+             column ({} rows)",
+            page.len()
+        ),
+    }
+}

@@ -60,9 +60,9 @@ use std::path::{Path, PathBuf};
 ///
 /// Four groups, all reviewed:
 ///
-/// * **`recall.rs` (12, all production).** `fetch_batched_context`'s ten
-///   statements plus `embedded_3072_population` and `compute_corpus_scope`.
-///   All twelve are viewer-filtered as of PR-09 — they carry the static
+/// * **`recall.rs` (11, all production).** `fetch_batched_context`'s ten
+///   statements plus `compute_corpus_scope` (`embedded_3072_population` left
+///   with the 3072 auto-detect, backlog c54590e7). All eleven are viewer-filtered as of PR-09 — they carry the static
 ///   three-bind `visibility = 'public' OR owner_group_id = ANY(...)` form,
 ///   because `sqlx::query!` needs a compile-time literal of fixed arity and so
 ///   cannot take a `Viewer::splice` result. Relocation to the repo layer is
@@ -88,7 +88,8 @@ const EXPECTED_INLINE_SQL: &[(&str, usize, usize)] = &[
     ("epigraph-service/src/ds_auto.rs", 1, 0),
     ("link_epistemic.rs", 1, 0),
     ("novelty_gate.rs", 0, 2),
-    // 13, not 12, since main's a3803f94 (backlog 922a1e54) landed the
+    // 12 since the 3072 auto-detect's `embedded_3072_population` was deleted
+    // (backlog c54590e7); it was 13, not 12, since main's a3803f94 (backlog 922a1e54) landed the
     // epistemic-edge neighbours query here. It arrived by MERGE, not by being
     // authored on this branch, so the ratchet is being updated rather than
     // overridden.
@@ -100,7 +101,7 @@ const EXPECTED_INLINE_SQL: &[(&str, usize, usize)] = &[
     // siblings in the same function carried one — the predicate is added in this
     // same commit. Moving it to the repo layer is filed as follow-up work; doing it
     // inside a merge resolution would bury a refactor in a conflict fix.
-    ("recall.rs", 13, 0),
+    ("recall.rs", 12, 0),
     // Test sites 3 -> 9 (U033, 2026-10-13): the all-or-nothing test's
     // failure-injection trigger (CREATE FUNCTION + CREATE TRIGGER), the shared
     // counters-and-rows read-back (2), and the two goal-embedding row counts.

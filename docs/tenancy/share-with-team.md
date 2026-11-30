@@ -769,8 +769,6 @@ Past the window, or after an R8 refusal, an undo is maintenance-only (section 5.
   in its own rows after an undo. They carry ids, not content, and the reads of those ids are
   filtered.
 * **In-process caches:**
-  * `crates/epigraph-mcp/src/tools/recall.rs::CentroidPopulationCache` (300 s) holds a fraction,
-    not ids, so it leaks nothing.
   * `crates/epigraph-embeddings/src/cache.rs::EmbeddingCache` is keyed on text.
   * Memberships are read live: the bearer middleware notes "No cache", and 206 calls
     `epigraph_live_memberships`.

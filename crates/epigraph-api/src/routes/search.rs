@@ -142,8 +142,8 @@ use uuid::Uuid;
 // `format!("{e}")` into `ApiError::InternalError`, so the flattening is not
 // observable here. The one variant the wrapper reshapes that this route could
 // otherwise surface is `DbError::InvalidData { unsupported centroid_dim }`, and
-// `centroid_dim` is validated against `1536 | 3072` at the request boundary
-// below before either call runs, so it is unreachable.
+// `centroid_dim` is validated at the request boundary below (only 1536 is
+// served, backlog c54590e7) before either call runs, so it is unreachable.
 //
 // NEITHER WRAPPER IS DELETED, but they are no longer symmetrical and saying
 // otherwise would be a false claim about what this diff leaves behind:
@@ -232,15 +232,13 @@ pub struct SemanticSearchRequest {
     #[serde(default)]
     pub diversity_weight: Option<f32>,
 
-    /// Centroid dimension to query against in diverse mode. `None` =
-    /// auto-detect (picks 3072 when ≥50% of `claim_themes` rows have
-    /// `centroid_3072` populated, else 1536). `Some(1536)` forces the
-    /// legacy `claim_themes.centroid` + `claims.embedding` columns;
-    /// `Some(3072)` forces `claim_themes.centroid_3072` +
-    /// `claims.embedding_3072` (operator must have run
-    /// `epigraph-cli reembed --target claims` and rebuilt themes
-    /// with `centroid_dim=3072` first, otherwise this returns 400
-    /// ValidationError). Ignored when `diverse=false`.
+    /// Centroid dimension to query against in diverse mode. Only `1536`
+    /// (also what `None` means) is served: `claim_themes.centroid` +
+    /// `claims.embedding`, the column every write path fills. `3072` is
+    /// refused with a 400 ValidationError (backlog c54590e7):
+    /// `claims.embedding_3072` is offline-only, written by
+    /// `epigraph-cli reembed` alone, so a search over it missed every claim
+    /// written since the last re-embed. Any other value is refused too.
     #[serde(default)]
     pub centroid_dim: Option<u32>,
 
@@ -390,11 +388,11 @@ pub struct SemanticSearchResponse {
     /// Time taken to execute the query in milliseconds
     pub query_time_ms: u64,
 
-    /// Centroid dimension actually used in diverse mode (1536 or 3072).
-    /// `None` for non-diverse / flat searches. Reflects either the
-    /// caller's explicit `centroid_dim` hint or the auto-detect
-    /// outcome, so callers can verify which embedding space was
-    /// queried.
+    /// Centroid dimension actually used in diverse mode: always 1536 since
+    /// backlog c54590e7 (the 3072-d columns are offline-only, and a
+    /// `centroid_dim` of 3072 is refused with a 400). `None` for non-diverse
+    /// / flat searches. Kept, with its shape unchanged, so callers can still
+    /// verify which embedding space was queried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub centroid_dim_used: Option<u32>,
 
@@ -450,10 +448,6 @@ const VALID_CLAIM_TYPES: &[&str] = &["factual", "hypothesis", "opinion"];
 /// Embedding dimension for OpenAI text-embedding-3-small (legacy default)
 #[cfg(feature = "db")]
 const EMBEDDING_DIM: usize = 1536;
-
-/// Embedding dimension for OpenAI text-embedding-3-large (Phase 5 3072d path)
-#[cfg(feature = "db")]
-const EMBEDDING_DIM_LARGE: usize = 3072;
 
 /// Maximum query string length in bytes.
 /// Prevents DoS attacks via excessively long queries that could consume
@@ -795,12 +789,11 @@ fn apply_byte_budget(results: Vec<SemanticSearchResult>) -> (Vec<SemanticSearchR
 ///
 /// This creates a deterministic embedding based on the input text for testing
 /// purposes. Used as a fallback when no embedding service is configured, or
-/// when the configured service's dimension doesn't match the centroid dim
-/// the caller is querying against (e.g. diverse-mode 3072d path).
+/// when the configured service's dimension is not the 1536-d search space.
 ///
 /// # Arguments
 /// * `text` - The text to embed
-/// * `dim` - Target embedding dimension (e.g. 1536 or 3072)
+/// * `dim` - Target embedding dimension ([`EMBEDDING_DIM`] on every route)
 ///
 /// # Returns
 /// A normalized `dim`-dimensional vector
@@ -841,28 +834,13 @@ fn generate_mock_embedding_with_dim(text: &str, dim: usize) -> Vec<f32> {
 /// - If embedding service is configured and succeeds: returns real embedding
 /// - If embedding service fails: logs warning and falls back to mock
 /// - If no embedding service configured: uses mock embedding
+/// - If the configured service produces another dimension than
+///   [`EMBEDDING_DIM`]: uses the mock at 1536 (degraded similarity quality,
+///   but the query does not fail). The 3072-d diverse path that once asked
+///   for another dimension is gone (backlog c54590e7).
 #[cfg(feature = "db")]
 async fn generate_query_embedding(state: &AppState, text: &str) -> Vec<f32> {
-    generate_query_embedding_with_dim(state, text, EMBEDDING_DIM).await
-}
-
-/// Generate query embedding at a target dimension.
-///
-/// Used by the diverse-search 3072d path: when the caller asks for
-/// `centroid_dim=3072` the centroid lookup runs against `claim_themes.centroid_3072`,
-/// so the query vector must also be 3072-dimensional. If the configured embedding
-/// service produces a different dimension (e.g. it's pinned to
-/// `text-embedding-3-small`/1536d while we need 3072d), we fall back to a
-/// deterministic mock at the target dim — the caller will get degraded
-/// similarity quality but the query won't fail. Operators running the 3072d
-/// path in production are expected to configure a service whose
-/// `dimension()` matches.
-#[cfg(feature = "db")]
-async fn generate_query_embedding_with_dim(
-    state: &AppState,
-    text: &str,
-    target_dim: usize,
-) -> Vec<f32> {
+    let target_dim = EMBEDDING_DIM;
     // Try to use the real embedding service if available AND its dimension matches.
     if let Some(ref embedding_service) = state.embedding_service {
         if embedding_service.dimension() == target_dim {
@@ -887,7 +865,7 @@ async fn generate_query_embedding_with_dim(
             tracing::warn!(
                 service_dim = embedding_service.dimension(),
                 target_dim = target_dim,
-                "Configured embedding service dimension differs from requested centroid_dim; using mock at target dim"
+                "Configured embedding service dimension differs from the 1536-d search space; using mock at 1536"
             );
         }
     }
@@ -1262,11 +1240,21 @@ pub async fn semantic_search(
         // This gate is also what makes the direct `ClaimThemeRepository` calls
         // below unable to surface `DbError::InvalidData` — see the import note
         // at the top of this file.
-        if let Some(dim) = request.centroid_dim {
-            if dim != 1536 && dim != 3072 {
+        match request.centroid_dim {
+            None | Some(1536) => {}
+            Some(3072) => {
                 return Err(ApiError::ValidationError {
                     field: "centroid_dim".to_string(),
-                    reason: format!("centroid_dim must be 1536 or 3072 (got {dim})"),
+                    reason: "centroid_dim=3072 is offline-only: claims.embedding_3072 is \
+                             written only by `epigraph-cli reembed`, so it misses every claim \
+                             written since the last re-embed; omit centroid_dim"
+                        .to_string(),
+                });
+            }
+            Some(dim) => {
+                return Err(ApiError::ValidationError {
+                    field: "centroid_dim".to_string(),
+                    reason: format!("centroid_dim must be 1536 (got {dim})"),
                 });
             }
         }
@@ -1275,7 +1263,7 @@ pub async fn semantic_search(
         //
         // PR-29, conversion shard 3 against
         // `D-PR17-request-path-never-stamps-session-gucs`. All seven of this
-        // handler's reads run on this handle: the `frac_3072` auto-detect, the
+        // handler's reads run on this handle: the theme pin, the
         // theme lookup, the theme-coverage probe, the candidate pull, the
         // full-row fetch, the graph neighbours, and the flat search. (The
         // coverage probe was added after PR-29 and follows the same rule.)
@@ -1293,13 +1281,12 @@ pub async fn semantic_search(
         // above the branch is the only shape that holds for all three request
         // shapes.
         //
-        // THE COST, STATED, AND IT DIFFERS BY REQUEST SHAPE — the earlier
-        // wording said `frac_3072` runs before the embedding call full stop,
-        // which is true only of `diverse=true`:
+        // THE COST, STATED, AND IT DIFFERS BY REQUEST SHAPE:
         //
-        // - `diverse=true`: the `frac_3072` auto-detect runs on this handle
-        //   BEFORE the outbound embedding round trip and the remaining reads
-        //   after it, so the hoist costs nothing that path would not pay anyway.
+        // - `diverse=true`: the reads run after the outbound embedding round
+        //   trip (the `frac_3072` auto-detect that once ran before it left
+        //   with the 3072 path, backlog c54590e7), so the handle is held idle
+        //   across that call, as on the flat path below.
         // - `diverse=false`, THE DEFAULT AND MORE COMMON SHAPE: no statement at
         //   all runs before `generate_query_embedding` in the flat tail, so the
         //   handle is held idle across that network call. That is an
@@ -1379,11 +1366,10 @@ pub async fn semantic_search(
         // When `diverse=true`, navigate themes first, then apply submodular selection.
         // Falls through to flat search if no themes exist yet (clustering hasn't run)
         // or if the themes do not cover the query's nearest neighbourhood.
-        // The 1536-d query vector the flat tail searches with, once some step
-        // of the diverse branch has had to compute it (at 1536 the diverse
-        // embedding IS this vector; at 3072 the coverage probe needs it).
-        // Reused by the flat tail so a diverse request that falls back does
-        // not embed the same text twice.
+        // The 1536-d query vector the flat tail searches with, once the
+        // diverse branch has computed it (the diverse embedding IS this
+        // vector). Reused by the flat tail so a diverse request that falls
+        // back does not embed the same text twice.
         let mut flat_query_vec: Option<String> = None;
 
         // `rank_by=theme_core` with `diverse=true` was refused above, so this
@@ -1402,75 +1388,21 @@ pub async fn semantic_search(
                 .map(|n| n as i32)
                 .unwrap_or(DEFAULT_CANDIDATE_POOL);
 
-            // Resolve which centroid dimension to query against. Explicit hint
-            // wins; otherwise auto-detect via the population fraction of
-            // `claim_themes.centroid_3072` (≥50% → 3072, else 1536). This lets
-            // operators flip the corpus to 3072d theme-by-theme and have the
-            // search path follow automatically once the majority is migrated.
-            let frac_3072 = sqlx::query_scalar::<_, Option<f64>>(
-                "SELECT \
-                    COUNT(*) FILTER (WHERE centroid_3072 IS NOT NULL)::float8 \
-                      / NULLIF(COUNT(*), 0)::float8 \
-                  FROM claim_themes",
-            )
-            .fetch_one(&mut *read)
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: format!("centroid_dim auto-detect failed: {e}"),
-            })?
-            .unwrap_or(0.0);
+            // Diverse mode always reads the 1536-d columns (`claim_themes.centroid`
+            // and `claims.embedding`), the ones every write path fills; 3072 was
+            // refused above (backlog c54590e7).
+            let centroid_dim_used: u32 = 1536;
 
-            let centroid_dim_used: u32 = match request.centroid_dim {
-                Some(d) => d,
-                None => {
-                    if frac_3072 >= 0.5 {
-                        3072
-                    } else {
-                        1536
-                    }
-                }
-            };
+            // Step 1: the query embedding. `generate_query_embedding` is the
+            // 1536-d vector the flat tail searches with too, so it is reused.
+            let embedding_str =
+                epigraph_db::pgvector_literal(&generate_query_embedding(&state, query).await);
+            flat_query_vec = Some(embedding_str.clone());
 
-            // Operator-misordering guard: caller asked for 3072d but no
-            // themes have a centroid_3072 populated. Match PR #84's pattern
-            // (BadRequest body) using ValidationError for the clearer
-            // `field` surface — spec calls for 412 Precondition Failed but
-            // ApiError has no PreconditionFailed variant yet.
-            if centroid_dim_used == 3072 && frac_3072 == 0.0 {
-                return Err(ApiError::ValidationError {
-                    field: "centroid_dim".to_string(),
-                    reason: "no 3072d centroids populated; run \
-                             `epigraph-cli reembed --target claims` and rebuild \
-                             themes with centroid_dim=3072 first"
-                        .to_string(),
-                });
-            }
-
-            // Step 1: generate the query embedding at the centroid's
-            // dimension so the pgvector `<=>` operator can compare them.
-            let target_dim = if centroid_dim_used == 3072 {
-                EMBEDDING_DIM_LARGE
-            } else {
-                EMBEDDING_DIM
-            };
-            let query_embedding =
-                generate_query_embedding_with_dim(&state, query, target_dim).await;
-            let embedding_str = epigraph_db::pgvector_literal(&query_embedding);
-            if target_dim == EMBEDDING_DIM {
-                // `generate_query_embedding` is exactly this call at
-                // `EMBEDDING_DIM`, so the flat tail can reuse the vector.
-                flat_query_vec = Some(embedding_str.clone());
-            }
-
-            // The claim-embedding column name (still used by the post-
-            // selection full-row + graph-neighbor queries below). Column
-            // names are not user input (only `1536` or `3072` reach this
-            // point), so `format!`-interpolating them is injection-safe.
-            let claim_embedding_col = if centroid_dim_used == 3072 {
-                "embedding_3072"
-            } else {
-                "embedding"
-            };
+            // The claim-embedding column the post-selection full-row and
+            // graph-neighbour queries read. A literal, not user input, so
+            // `format!`-interpolating it is injection-safe.
+            let claim_embedding_col = "embedding";
 
             // A PINNED request skips the shortlist and the coverage guard: the
             // caller named the one theme to draw from, so there is no
@@ -1503,27 +1435,16 @@ pub async fn semantic_search(
                 // neighbourhood — REST's candidate space: all levels, no window —
                 // is reachable through the shortlist.
                 //
-                // The neighbourhood is ordered by the 1536-d column at EVERY
-                // `centroid_dim`: that column carries the ANN index (the 3072-d one
-                // has none, so ordering by it would scan every row that has one),
-                // and it is also what the flat tail this guard falls back to
-                // searches. Reachability is still checked at `centroid_dim_used`.
+                // The neighbourhood is ordered by the 1536-d column, which carries
+                // the ANN index and is also what the flat tail this guard falls
+                // back to searches. Reachability is checked at `centroid_dim_used`.
                 // A probe failure falls back to flat rather than failing the
                 // request; see `probe_theme_coverage_isolated`.
                 let theme_ids: Vec<Uuid> = themes.iter().map(|(id, _, _)| *id).collect();
                 let covered = if themes.is_empty() {
                     false
                 } else {
-                    let probe_vec = match &flat_query_vec {
-                        Some(v) => v.clone(),
-                        None => {
-                            let v = epigraph_db::pgvector_literal(
-                                &generate_query_embedding(&state, query).await,
-                            );
-                            flat_query_vec = Some(v.clone());
-                            v
-                        }
-                    };
+                    let probe_vec = embedding_str.clone();
                     let probe = probe_theme_coverage_isolated(
                         &mut read,
                         &viewer,
@@ -2532,6 +2453,10 @@ mod tests {
 #[cfg(all(test, feature = "db"))]
 mod db_integration_tests {
     use super::*;
+
+    /// The offline `embedding_3072` / `centroid_3072` width, for seeding rows
+    /// the search must NOT read (backlog c54590e7).
+    const EMBEDDING_DIM_LARGE: usize = 3072;
     use crate::state::{ApiConfig, AppState};
 
     /// Rebuild a connection URL for the database `pool` is connected to.
@@ -2620,74 +2545,6 @@ mod db_integration_tests {
         ids
     }
 
-    /// Insert N themes with ONLY the legacy 1536d `centroid` populated. Used
-    /// to assert the rejection path when the caller asks for 3072d but the
-    /// corpus hasn't been migrated.
-    async fn seed_themes_with_only_1536_centroids(pool: &sqlx::PgPool, n: usize) -> Vec<Uuid> {
-        let mut ids = Vec::with_capacity(n);
-        for i in 0..n {
-            let theme_id = sqlx::query_scalar::<_, Uuid>(
-                "INSERT INTO claim_themes (label, description) VALUES ($1, $2) RETURNING id",
-            )
-            .bind(format!("test-1536-only-theme-{i}"))
-            .bind("1536d-only test theme")
-            .fetch_one(pool)
-            .await
-            .expect("create theme");
-
-            let pgvec = pgvec_at_dim(i as f32 * 0.1, EMBEDDING_DIM);
-            sqlx::query("UPDATE claim_themes SET centroid = $2::vector WHERE id = $1")
-                .bind(theme_id)
-                .bind(&pgvec)
-                .execute(pool)
-                .await
-                .expect("set 1536 centroid");
-            ids.push(theme_id);
-        }
-        ids
-    }
-
-    /// Insert N themes; `n_3072_populated` of them get `centroid_3072` set,
-    /// the rest get only the legacy `centroid` set. Used for the auto-detect
-    /// majority test.
-    async fn seed_themes_with_mixed_centroids(
-        pool: &sqlx::PgPool,
-        total: usize,
-        n_3072_populated: usize,
-    ) -> Vec<Uuid> {
-        let mut ids = Vec::with_capacity(total);
-        for i in 0..total {
-            let theme_id = sqlx::query_scalar::<_, Uuid>(
-                "INSERT INTO claim_themes (label, description) VALUES ($1, $2) RETURNING id",
-            )
-            .bind(format!("test-mixed-theme-{i}"))
-            .bind("mixed-dim test theme")
-            .fetch_one(pool)
-            .await
-            .expect("create theme");
-
-            if i < n_3072_populated {
-                let pgvec = pgvec_at_dim(i as f32 * 0.1, EMBEDDING_DIM_LARGE);
-                sqlx::query("UPDATE claim_themes SET centroid_3072 = $2::vector WHERE id = $1")
-                    .bind(theme_id)
-                    .bind(&pgvec)
-                    .execute(pool)
-                    .await
-                    .expect("set 3072 centroid");
-            } else {
-                let pgvec = pgvec_at_dim(i as f32 * 0.1, EMBEDDING_DIM);
-                sqlx::query("UPDATE claim_themes SET centroid = $2::vector WHERE id = $1")
-                    .bind(theme_id)
-                    .bind(&pgvec)
-                    .execute(pool)
-                    .await
-                    .expect("set 1536 centroid");
-            }
-            ids.push(theme_id);
-        }
-        ids
-    }
-
     /// Insert N claims with `embedding_3072` AND the 1536-d `embedding`
     /// populated, assigned to the given themes (round-robin). Returns
     /// inserted claim ids.
@@ -2741,10 +2598,7 @@ mod db_integration_tests {
     /// `read_as` HARD-REFUSES a state whose `scoped` is `None` — that refusal is
     /// the fail-closed behaviour the conversion exists to establish, not an
     /// inconvenience to work around. `AppState::with_db` sets `scoped: None`, so
-    /// all three tests below would have failed against the converted handler,
-    /// and `diverse_search_rejects_when_3072d_centroids_missing` would have
-    /// failed QUIETLY: it asserts `ValidationError` and the `frac_3072` read
-    /// that precedes that rejection would have returned `InternalError` instead.
+    /// the tests below would fail against the converted handler.
     ///
     /// These tests are about centroid-dimension selection, not tenancy, so they
     /// want the cheapest state that satisfies `read_as`.
@@ -2825,72 +2679,64 @@ mod db_integration_tests {
         Ok(response.0)
     }
 
-    /// Test 1 — explicit 3072d hint queries the 3072d centroids and
-    /// surfaces `centroid_dim_used: 3072`.
+    /// Test 1 — backlog c54590e7: `centroid_dim=3072` is offline-only. Even
+    /// with every theme carrying a 3072-d centroid and every claim a 3072-d
+    /// vector, the request is refused as a ValidationError on
+    /// `centroid_dim`: `embedding_3072` has no online writer, so a search
+    /// over it misses every claim written since the last re-embed.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn diverse_search_uses_3072d_centroids_when_hinted(pool: sqlx::PgPool) {
+    async fn diverse_search_refuses_3072_even_when_3072d_centroids_are_populated(
+        pool: sqlx::PgPool,
+    ) {
         let agent = seed_agent(&pool, "diverse-3072-test").await;
         let theme_ids = seed_themes_with_3072_centroids(&pool, 5).await;
         let _claims = seed_claims_with_3072_embeddings(&pool, 50, &theme_ids, agent).await;
 
-        let resp = call_diverse_search(pool.clone(), Some(3072))
-            .await
-            .expect("3072d diverse search must succeed");
-
-        assert_eq!(
-            resp.centroid_dim_used,
-            Some(3072),
-            "response must surface centroid_dim_used=3072"
-        );
-        assert!(
-            !resp.results.is_empty(),
-            "should return at least one claim from the 3072d themes"
-        );
-    }
-
-    /// Test 2 — explicit 3072d hint with NO 3072d centroids populated:
-    /// must reject with ValidationError on field=centroid_dim.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn diverse_search_rejects_when_3072d_centroids_missing(pool: sqlx::PgPool) {
-        let _ids = seed_themes_with_only_1536_centroids(&pool, 5).await;
-
-        let result = call_diverse_search(pool.clone(), Some(3072)).await;
-
-        match result {
-            Err(ApiError::ValidationError { field, .. }) => {
+        match call_diverse_search(pool.clone(), Some(3072)).await {
+            Err(ApiError::ValidationError { field, reason }) => {
                 assert_eq!(field, "centroid_dim", "validation must blame centroid_dim");
+                assert!(
+                    reason.contains("offline-only"),
+                    "the refusal names why 3072 is not served; got {reason}"
+                );
             }
             other => panic!(
                 "expected ValidationError on centroid_dim, got: {:?}",
-                other.map(|r| format!("Ok(results={})", r.results.len()))
+                other.map(|r| format!("Ok(centroid_dim_used={:?})", r.centroid_dim_used))
             ),
         }
     }
 
-    /// Test 3 — auto-detect: when ≥50% of themes have `centroid_3072`
-    /// populated and the caller does NOT hint, the search picks 3072d.
+    /// Test 2 — no 3072 auto-detect (backlog c54590e7). Every theme carries a
+    /// 3072-d centroid (the old auto-detect switched at >= 50%) beside its
+    /// 1536-d one, and every claim both vectors; an omitted `centroid_dim`
+    /// still searches at 1536. Exactly `max_themes` (3) themes, so the whole
+    /// set is the shortlist and the coverage guard admits diverse mode.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn diverse_search_auto_picks_3072d_when_majority_populated(pool: sqlx::PgPool) {
-        // 3/5 themes have centroid_3072 (60% > 50% threshold)
-        let theme_ids = seed_themes_with_mixed_centroids(&pool, 5, 3).await;
+    async fn diverse_search_omitted_centroid_dim_stays_on_1536_when_3072_is_populated(
+        pool: sqlx::PgPool,
+    ) {
+        let theme_ids = seed_themes_with_3072_centroids(&pool, 3).await;
+        for (i, theme_id) in theme_ids.iter().enumerate() {
+            sqlx::query("UPDATE claim_themes SET centroid = $2::vector WHERE id = $1")
+                .bind(theme_id)
+                .bind(pgvec_at_dim(i as f32 * 0.1, EMBEDDING_DIM))
+                .execute(&pool)
+                .await
+                .expect("set 1536 centroid");
+        }
         let agent = seed_agent(&pool, "diverse-auto-test").await;
-        // Attach claims to the 3072-populated themes only so the search has
-        // candidates after theme selection. Exactly as many 3072-d themes as
-        // the helper's `max_themes` (3), so the whole 3072-d theme set is the
-        // shortlist and the query's neighbourhood is fully reachable through
-        // it — the theme-coverage guard counts shortlist membership only, and
-        // this arm is about dimension auto-detect, not the guard.
-        let theme_ids_3072 = &theme_ids[..3];
-        let _claims = seed_claims_with_3072_embeddings(&pool, 50, theme_ids_3072, agent).await;
+        let _claims = seed_claims_with_3072_embeddings(&pool, 50, &theme_ids, agent).await;
 
         let resp = call_diverse_search(pool.clone(), None)
             .await
-            .expect("auto-detected diverse search must succeed");
+            .expect("diverse search with centroid_dim omitted must succeed");
 
         assert_eq!(
             resp.centroid_dim_used,
-            Some(3072),
-            "auto-detect should pick 3072 when ≥50% of themes have centroid_3072 set"
+            Some(1536),
+            "an omitted centroid_dim must search the 1536-d columns, not switch to the \
+             offline 3072-d ones"
         );
     }
 
@@ -3169,81 +3015,6 @@ mod db_integration_tests {
             returned.is_subset(&themed),
             "every diverse pick must come from the covering theme; got {returned:?}"
         );
-    }
-
-    /// The fallback at `centroid_dim = 3072`, reached by AUTO-DETECT, with the
-    /// ANN indexes kept and planner statistics present (the realistic plan
-    /// shape). A single stale theme carries a 3072-d centroid (so auto-detect
-    /// resolves to 3072) and three off-topic members; the query's neighbourhood
-    /// is sixty relevant unthemed claims. The guard must send the request to
-    /// the flat tail: `centroid_dim_used == None` and the flat top-5.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn diverse_search_at_3072_falls_back_when_theme_set_does_not_cover_query(
-        pool: sqlx::PgPool,
-    ) {
-        let agent = seed_agent(&pool, "coverage-3072").await;
-        let off_3072 = pgvec_at_dim(0.0, EMBEDDING_DIM_LARGE);
-
-        let theme = sqlx::query_scalar::<_, Uuid>(
-            "INSERT INTO claim_themes (label, description) VALUES ('stale-3072', 'coverage test') \
-             RETURNING id",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("create theme");
-        sqlx::query("UPDATE claim_themes SET centroid_3072 = $2::vector WHERE id = $1")
-            .bind(theme)
-            .bind(&off_3072)
-            .execute(&pool)
-            .await
-            .expect("set 3072 centroid");
-
-        let mut off = std::collections::HashSet::new();
-        for i in 0..3 {
-            let c = seed_claim_with(
-                &pool,
-                agent,
-                &format!("off-topic-3072-{i}"),
-                &off_topic(i as f32 * 0.01),
-                Some(&off_3072),
-                Some(theme),
-                None,
-            )
-            .await;
-            off.insert(c);
-        }
-        let mut relevant = Vec::new();
-        for i in 0..60 {
-            relevant.push(
-                seed_claim_1536(
-                    &pool,
-                    agent,
-                    &format!("relevant-3072-{i}"),
-                    &query_neighbour(i as f32 * 0.01),
-                    None,
-                )
-                .await,
-            );
-        }
-        analyze_claims(&pool).await;
-
-        let resp = call_diverse_search_with_query(pool.clone(), COVERAGE_QUERY, None)
-            .await
-            .expect("diverse search must succeed");
-
-        assert_eq!(
-            resp.centroid_dim_used, None,
-            "an uncovered query must be answered by the flat tail even when auto-detect \
-             resolved to 3072"
-        );
-        let returned: std::collections::HashSet<Uuid> =
-            resp.results.iter().map(|r| r.claim_id).collect();
-        assert!(
-            returned.is_disjoint(&off),
-            "the stale 3072-d theme's off-topic members must not be returned"
-        );
-        let flat_top_5: std::collections::HashSet<Uuid> = relevant[..5].iter().copied().collect();
-        assert_eq!(returned, flat_top_5, "the fallback returns the flat top-5");
     }
 
     /// A FAILING coverage probe falls back to flat instead of failing the

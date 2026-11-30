@@ -30,181 +30,6 @@ fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpErro
     )]))
 }
 
-/// Fraction of the claims `recall_with_context` can seed on — every claim
-/// carrying a vector in EITHER column — that carry a 3072-d one,
-/// viewer-scoped.
-///
-/// Drain U082: the denominator was level-2 paragraphs while the seed was
-/// level-2 paragraphs. Now that the seed is the whole corpus it must be the
-/// whole embedded corpus too, or auto-detect hides exactly the claims the
-/// ruling made candidates: the `submit_claim` / `memorize` write paths embed
-/// only the 1536-d `embedding` column (`epigraph-cli reembed` alone writes
-/// `embedding_3072`), so a corpus whose PARAGRAPHS were re-embedded at 3072
-/// would auto-select 3072 and every parentless claim would silently stop
-/// being a candidate.
-///
-/// PR-09: took a bare pool. The ratio itself is not the disclosure — the
-/// denominator is, and the auto-detect decision is surfaced through
-/// `centroid_dim_used`. Scoped, both counts are the reader's own, and the
-/// decision is made on the corpus the reader will actually search.
-///
-/// Generic over the executor so the tool passes its viewer-stamped read
-/// (`EpiGraphMcpFull::read_as`): the counts are the reader's own only if the
-/// session's row security agrees with the predicate.
-pub async fn embedded_3072_population<'e, E: sqlx::PgExecutor<'e>>(
-    executor: E,
-    viewer: &epigraph_db::visibility::Viewer,
-) -> Result<f64, sqlx::Error> {
-    let row = sqlx::query!(
-        r#"
-        SELECT
-            COUNT(*) FILTER (WHERE c.embedding_3072 IS NOT NULL)::float8
-              / NULLIF(COUNT(*), 0)::float8 AS frac_3072
-        FROM claims c
-        WHERE (c.embedding IS NOT NULL OR c.embedding_3072 IS NOT NULL)
-          AND ($1::bool OR c.visibility = 'public'
-               OR c.owner_group_id = ANY($2::uuid[]))
-        "#,
-        viewer.bypass_bind(),
-        viewer.group_bind().unwrap_or(&[])
-    )
-    .fetch_one(executor)
-    .await?;
-    Ok(row.frac_3072.unwrap_or(0.0))
-}
-
-async fn detect_centroid_dim<'e, E: sqlx::PgExecutor<'e>>(
-    cache: &CentroidPopulationCache,
-    executor: E,
-    viewer: &epigraph_db::visibility::Viewer,
-) -> Result<u32, sqlx::Error> {
-    let frac = cache.fraction(executor, viewer).await?;
-    Ok(if frac >= 0.5 { 3072 } else { 1536 })
-}
-
-/// [`embedded_3072_population`] behind a short per-scope cache (backlog
-/// be28f3d2).
-///
-/// The fraction is two full-table aggregates over `claims`, and
-/// `recall_with_context` used to run it on EVERY call that omitted
-/// `centroid_dim` (or asked for 3072): about 1.25 s per recall, logged as a slow
-/// statement. It moves only when a re-embed run moves it, so a read stands for
-/// [`Self::ttl`] and a recall pays for it once per interval per scope.
-///
-/// # The key is the query's binds, not the principal
-///
-/// The answer is a function of `(pool, bypass_bind, group_bind)` and nothing
-/// else, so that pair is the key: two viewers that bind the same values read
-/// the same corpus by construction, and a membership change produces a
-/// different key rather than a stale hit. One cache per server process (shared
-/// by every session the factory clones), never a `static`: two servers on two
-/// databases must not answer for each other.
-///
-/// Errors are not cached; the next call reads again.
-#[derive(Debug)]
-pub struct CentroidPopulationCache {
-    ttl: std::time::Duration,
-    slots: std::sync::Mutex<std::collections::HashMap<PopulationKey, (std::time::Instant, f64)>>,
-}
-
-/// `(bypass_bind, sorted group_bind)` — the two values
-/// [`embedded_3072_population`] binds.
-type PopulationKey = (bool, Vec<Uuid>);
-
-impl Default for CentroidPopulationCache {
-    fn default() -> Self {
-        Self::with_ttl(Self::DEFAULT_TTL)
-    }
-}
-
-impl CentroidPopulationCache {
-    /// How long a read stands. Auto-detect therefore follows a re-embed run
-    /// across the 0.5 threshold within five minutes.
-    pub const DEFAULT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-
-    /// Distinct scopes held at once; past this, expired entries are evicted
-    /// and, if none were, the map is cleared. Bounds memory against an
-    /// unbounded variety of group sets.
-    const MAX_SCOPES: usize = 1024;
-
-    /// A cache whose reads stand for `ttl` (`Duration::ZERO`: every call reads).
-    #[must_use]
-    pub fn with_ttl(ttl: std::time::Duration) -> Self {
-        Self {
-            ttl,
-            slots: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }
-    }
-
-    /// How long a read stands.
-    #[must_use]
-    pub const fn ttl(&self) -> std::time::Duration {
-        self.ttl
-    }
-
-    fn key(viewer: &epigraph_db::visibility::Viewer) -> PopulationKey {
-        // `group_bind` is already sorted and deduplicated (`Viewer::resolve`).
-        (
-            viewer.bypass_bind(),
-            viewer.group_bind().unwrap_or(&[]).to_vec(),
-        )
-    }
-
-    /// The standing read for `viewer`'s scope, if one is younger than the TTL.
-    #[must_use]
-    pub fn cached(&self, viewer: &epigraph_db::visibility::Viewer) -> Option<f64> {
-        let key = Self::key(viewer);
-        let slots = self.slots.lock().ok()?;
-        slots
-            .get(&key)
-            .filter(|(at, _)| at.elapsed() < self.ttl)
-            .map(|(_, frac)| *frac)
-    }
-
-    /// The fraction for `viewer`'s scope: the standing read, else a fresh one.
-    ///
-    /// # Errors
-    /// The population query failed (not cached).
-    pub async fn fraction<'e, E: sqlx::PgExecutor<'e>>(
-        &self,
-        executor: E,
-        viewer: &epigraph_db::visibility::Viewer,
-    ) -> Result<f64, sqlx::Error> {
-        if let Some(frac) = self.cached(viewer) {
-            return Ok(frac);
-        }
-        self.refresh(executor, viewer).await
-    }
-
-    /// A fresh read for `viewer`'s scope, which then stands for the TTL.
-    ///
-    /// The tool passes its viewer-stamped read, so the slot keyed by the
-    /// viewer's binds holds the fraction that viewer's session reads (on an
-    /// unstamped session row security would fill it with the public-only
-    /// fraction under a group-scoped key).
-    ///
-    /// # Errors
-    /// The population query failed (not cached).
-    pub async fn refresh<'e, E: sqlx::PgExecutor<'e>>(
-        &self,
-        executor: E,
-        viewer: &epigraph_db::visibility::Viewer,
-    ) -> Result<f64, sqlx::Error> {
-        let frac = embedded_3072_population(executor, viewer).await?;
-        if let Ok(mut slots) = self.slots.lock() {
-            if slots.len() >= Self::MAX_SCOPES {
-                let ttl = self.ttl;
-                slots.retain(|_, (at, _)| at.elapsed() < ttl);
-                if slots.len() >= Self::MAX_SCOPES {
-                    slots.clear();
-                }
-            }
-            slots.insert(Self::key(viewer), (std::time::Instant::now(), frac));
-        }
-        Ok(frac)
-    }
-}
-
 /// Corpus cardinality reported alongside every `recall_with_context` response.
 ///
 /// PR-09: the claim counts are viewer-scoped, and since migration 246 the
@@ -277,6 +102,10 @@ pub struct RecallWithContextParams {
     pub query: String,
     pub limit: Option<u32>,
     pub min_truth: Option<f64>,
+    /// Query-embedding dimension. Only `1536` (the default, the
+    /// `claims.embedding` column every write path fills) is accepted. `3072`
+    /// is refused: `claims.embedding_3072` is offline-only, written by
+    /// `epigraph-cli reembed` alone.
     pub centroid_dim: Option<u32>,
     /// Restrict hits to claims a paper with this DOI / document key `asserts`.
     /// Applies to the flat ANN path only: combined with `diverse=true` it is
@@ -400,7 +229,7 @@ pub struct RecallWithContextParams {
     /// and no window is ever applied implicitly.
     #[serde(default)]
     pub since: Option<chrono::DateTime<chrono::Utc>>,
-    /// When `true`, REPLACE the flat `results` array with an
+    /// SHAPE-CHANGING OPT-IN. When `true`, REPLACE the flat `results` array with an
     /// `epistemic_partition` object grouping the same hits into `confirmed`
     /// (`belief_score` at or above the served belief profile's
     /// `gates.confirmed_score`, default 0.75, and not contested), `open_question`
@@ -427,10 +256,9 @@ pub struct RecallWithContextParams {
     /// kept above it, so a query cannot come back as ten paraphrases of one
     /// paragraph. `0.15` is a reasonable starting value.
     ///
-    /// Measured in the SAME vector space the retrieval used — whichever of
-    /// `claims.embedding` / `claims.embedding_3072` `centroid_dim_used` names.
-    /// Comparing a 3072-retrieved page against the 1536 column would measure
-    /// vectors that were never comparable.
+    /// Measured in the SAME vector space the retrieval used, the 1536-d
+    /// `claims.embedding` that `centroid_dim_used` names (the 3072-d column is
+    /// offline-only and never retrieved here, backlog c54590e7).
     ///
     /// SHRINKS the page rather than back-filling: with `rerank=false` the
     /// candidate pool is exactly `limit`, so there is nothing below to promote.
@@ -975,59 +803,33 @@ pub async fn recall_with_context(
     let epistemic_limit = params.epistemic_limit.unwrap_or(4).max(1);
     let neighbor_paragraphs_limit = params.neighbor_paragraphs_limit.unwrap_or(16);
 
-    // Stage 1: pick centroid_dim (request hint OR auto-detect via population threshold).
-    // The population reads run on the caller's stamped read: the cache is keyed
-    // by the viewer's binds, so it must be filled by what that viewer's session
-    // reads (the plain pool's session reads public rows only). Released before
-    // the embedding round trip.
+    // Stage 1: centroid_dim. Online recall reads only `claims.embedding`
+    // (1536-d), the column every write path fills (backlog c54590e7).
+    // `embedding_3072` has one writer, the offline `epigraph-cli reembed`, so
+    // a recall over it missed every claim written since the last re-embed;
+    // it is kept for offline comparison and no longer auto-detected or
+    // accepted here. 3072 is refused rather than ignored, so a caller who
+    // asks for it is told instead of silently served 1536.
     let centroid_dim = match params.centroid_dim {
-        Some(d) if d == 1536 || d == 3072 => d,
+        None | Some(1536) => 1536,
+        Some(3072) => {
+            return Err(invalid_params(
+                "centroid_dim=3072 is offline-only: claims.embedding_3072 is written only by \
+                 `epigraph-cli reembed`, so it misses every claim written since the last \
+                 re-embed; omit centroid_dim (recall reads the 1536-d embedding)",
+            ));
+        }
         Some(d) => {
             return Err(invalid_params(format!(
-                "centroid_dim must be 1536 or 3072 (got {d})"
+                "centroid_dim must be 1536 (got {d}); omit it for the default"
             )));
-        }
-        None => {
-            let mut read = server.read_as(viewer, "recall_with_context").await?;
-            let dim = detect_centroid_dim(&server.centroid_population, &mut *read, viewer)
-                .await
-                .map_err(|e| recall_fault("could not detect the centroid dimension", e))?;
-            read.commit().await.map_err(internal_error)?;
-            dim
         }
     };
 
-    // Spec §3.4: explicit 3072 against an unpopulated column must error
-    // (otherwise the empty kNN result is indistinguishable from "no relevant paragraphs").
-    //
-    // A standing positive read is trusted; a zero is re-measured before it
-    // refuses, so a caller who has just re-embedded is never turned away on a
-    // stale cache (backlog be28f3d2).
-    if matches!(params.centroid_dim, Some(3072)) {
-        let cache = &server.centroid_population;
-        let frac = match cache.cached(viewer) {
-            Some(frac) if frac > 0.0 => frac,
-            _ => {
-                let mut read = server.read_as(viewer, "recall_with_context").await?;
-                let frac = cache.refresh(&mut *read, viewer).await.map_err(|e| {
-                    recall_fault("could not check the 3072-dim embedding population", e)
-                })?;
-                read.commit().await.map_err(internal_error)?;
-                frac
-            }
-        };
-        if frac == 0.0 {
-            return Err(invalid_params(
-                "centroid_dim=3072 requested but embedding_3072 has no populated rows among the embedded claims; re-run with centroid_dim=1536 or omit to auto-detect"
-                    .to_string(),
-            ));
-        }
-    }
-
-    // Stage 2: embed query at the right model (1536 -> -small, 3072 -> -large).
+    // Stage 2: embed the query (`generate` is the 1536-d -small model).
     let query_embedding = server
         .embedder
-        .generate_at_dim(&params.query, centroid_dim)
+        .generate(&params.query)
         .await
         .map_err(|e| recall_fault("could not embed the query", e))?;
     let pgvec = epigraph_db::pgvector_literal(&query_embedding);
@@ -1413,7 +1215,7 @@ async fn recall_with_context_core(
     //    when no candidates were found in the selected themes.
     //
     //  - `diverse=false` (default): flat whole-corpus ANN over
-    //    `claims.embedding[_3072]`.
+    //    `claims.embedding` (1536-d; the 3072-d column is offline-only).
     //
     // The `paper_doi_filter` does NOT apply to the diverse path —
     // candidates_in_themes_at_dim has no DOI predicate — so the combination
@@ -2037,11 +1839,10 @@ async fn recall_with_context_core(
     // `returned_claim_ids` from `results`: an audit row naming paragraphs the
     // caller never received would be a false disclosure record.
     //
-    // `centroid_dim` — NOT a hardcoded 1536. This tool auto-detects its vector
-    // space, and measuring a 3072-retrieved page against `claims.embedding`
-    // would compare vectors that were never comparable, or find no pairs at all
-    // on a corpus embedded only at 3072 and silently report a perfectly diverse
-    // page.
+    // `centroid_dim` is the space the retrieval used, passed through rather
+    // than restated, so the distance is always measured in the vector space
+    // the page was ranked in. Since backlog c54590e7 it is always 1536: the
+    // 3072-d column is offline-only and stage 1 refuses it.
     if let Some(radius) = diversity_radius {
         let ids: Vec<Uuid> = results.iter().map(|h| h.paragraph_id).collect();
         match epigraph_db::ClaimRepository::pairwise_cosine_distance_at_dim(
@@ -3190,9 +2991,7 @@ pub fn assemble_neighbor_paragraphs(
 
 #[doc(hidden)]
 pub mod __test_only {
-    pub use super::{
-        assemble_neighbor_paragraphs, embedded_3072_population, BatchedContext, ParagraphCore,
-    };
+    pub use super::{assemble_neighbor_paragraphs, BatchedContext, ParagraphCore};
 
     /// [`super::fetch_batched_context`] for a test holding a pool (or any
     /// [`sqlx::Acquire`]): one connection, acquired here, carries every
@@ -3227,36 +3026,12 @@ pub mod __test_only {
     };
     use rmcp::model::CallToolResult;
 
-    /// The `centroid_dim` auto-detect decision `recall_with_context` makes
-    /// when the caller omits `centroid_dim` (the private
-    /// `detect_centroid_dim`), so tests can pin the decision itself, not only
-    /// the fraction it is computed from.
-    pub async fn detect_centroid_dim(
-        pool: &sqlx::PgPool,
-        viewer: &epigraph_db::visibility::Viewer,
-    ) -> Result<u32, sqlx::Error> {
-        // A fresh cache: this pins the DECISION, not the caching.
-        let cache = super::CentroidPopulationCache::with_ttl(std::time::Duration::ZERO);
-        super::detect_centroid_dim(&cache, pool, viewer).await
-    }
-
-    /// The fraction `server`'s population cache currently holds for
-    /// `viewer`'s scope — `None` when no read stands. Lets a test observe that
-    /// `recall_with_context`'s auto-detect went through the SERVER's cache.
-    #[must_use]
-    pub fn cached_centroid_population(
-        server: &EpiGraphMcpFull,
-        viewer: &epigraph_db::visibility::Viewer,
-    ) -> Option<f64> {
-        server.centroid_population.cached(viewer)
-    }
-
     /// Integration-test entry point that skips the OpenAI embedder.
     ///
     /// Tests cannot call the real embedder (no API key in CI / sandbox),
     /// so they pre-format a known pgvector literal and dispatch directly
     /// into the post-embed pipeline. This is the same code that
-    /// `recall_with_context` runs after `embedder.generate_at_dim`.
+    /// `recall_with_context` runs after `embedder.generate`.
     pub async fn recall_with_context_with_pgvec(
         server: &EpiGraphMcpFull,
         viewer: &epigraph_db::visibility::Viewer,

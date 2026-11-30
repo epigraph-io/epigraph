@@ -3847,7 +3847,8 @@ impl PrivatizationRepository {
     ///    every plaintext-derived column. **`embedding_3072` is nulled here and
     ///    is absent from §6.5.4's table.** It is a second, live
     ///    `vector(3072)` ANN column on the same row, written by the re-embed
-    ///    path and read by recall at `centroid_dim=3072`; leaving it would keep
+    ///    path and read offline (recall and search stopped serving it,
+    ///    backlog c54590e7); leaving it would keep
     ///    a plaintext-derived vector on a sealed claim, which is the exact
     ///    defect the plan's own audit clause was written to catch one column
     ///    over. `content_tsv` needs no statement — it is `GENERATED ALWAYS` and
@@ -4082,11 +4083,11 @@ impl PrivatizationRepository {
         //     `embedding_3072` and then sets those claims' `theme_id` to the
         //     theme, and `scripts/theme_cap_split.py` re-averages members into
         //     it, so a one-member theme's `centroid_3072` IS the member's
-        //     vector, read by recall at `centroid_dim=3072`. It is recomputed
-        //     here from the remaining members' `embedding_3072` (NULL when none
-        //     remain), and only where it was set: a NULL one stays NULL,
-        //     because the search route picks the 3072 index by how many themes
-        //     have one.
+        //     vector, readable offline. It is recomputed here from the
+        //     remaining members' `embedding_3072` (NULL when none remain), and
+        //     only where it was set: a NULL one stays NULL. (The search route
+        //     once picked the 3072 index by how many themes had one; since
+        //     backlog c54590e7 it reads only the 1536-d centroid.)
         //     Residual, not closed here: only the sealed claims' CURRENT
         //     themes are recomputed. The seed script's later `theme_id`
         //     assignment overwrites an earlier one, and atoms converge across

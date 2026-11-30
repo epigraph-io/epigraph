@@ -1180,7 +1180,8 @@ async fn recall_post_embed(
             .collect();
         // `recall`'s claims legs search `claims.embedding`, the 1536d column,
         // on both the hybrid and the lexical-fallback path — there is no
-        // runtime dim choice here, unlike `recall_with_context`.
+        // runtime dim choice here (nor, since backlog c54590e7, in
+        // `recall_with_context`).
         match ClaimRepository::pairwise_cosine_distance_at_dim(
             &mut *read, viewer, &claim_ids, radius, 1536,
         )

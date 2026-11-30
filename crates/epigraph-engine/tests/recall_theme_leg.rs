@@ -566,3 +566,64 @@ async fn hierarchical_unsupported_dimension_falls_back_to_text(pool: PgPool) {
     assert_eq!(ids(&got), vec![c.ann_a.to_string()]);
     assert!(got.iter().all(|r| !r.via_theme_traversal));
 }
+
+/// Backlog c54590e7: the 3072-d columns are offline-only (the reembed CLI is
+/// their only writer), so the theme leg refuses a 3072-d query vector even
+/// when `centroid_3072` and `embedding_3072` are populated, and Hierarchical
+/// degrades to the text search exactly as for any unsupported dimension.
+///
+/// The fixture gives the theme a 3072-d centroid on the query direction and
+/// the public member a 3072-d embedding, so the old leg (which accepted 3072)
+/// served the member through theme traversal here; "near claim a" matches only
+/// `ann_a` by text, so the member's absence is the refusal, not the geometry.
+#[sqlx::test(migrations = "../../migrations")]
+async fn hierarchical_refuses_the_offline_3072_columns_even_when_populated(pool: PgPool) {
+    const WIDE: usize = 3072;
+    let c = seed(&pool).await;
+    let mut wide_query = vec![0.0f32; WIDE];
+    for slot in wide_query.iter_mut().take(WIDE / 16) {
+        *slot = 1.0;
+    }
+    let wide_pgvec = vec_to_pgvec(&wide_query);
+    sqlx::query(
+        "UPDATE claim_themes SET centroid_3072 = $1::vector WHERE label = 'a47df8ed-theme'",
+    )
+    .bind(&wide_pgvec)
+    .execute(&pool)
+    .await
+    .expect("set centroid_3072");
+    sqlx::query("UPDATE claims SET embedding_3072 = $2::vector WHERE id = $1")
+        .bind(c.member)
+        .bind(&wide_pgvec)
+        .execute(&pool)
+        .await
+        .expect("set embedding_3072");
+
+    let scoped = fixture::scoped_pool(&pool).await;
+    let viewer = epigraph_db::Viewer::resolve(&pool, c.outsider)
+        .await
+        .expect("viewer");
+    let wide = FixedEmbedder(wide_query, MockProvider::new(EmbeddingConfig::openai(WIDE)));
+    let got = recall_routed(
+        &scoped,
+        &viewer,
+        &wide,
+        "near claim a",
+        10,
+        0.0,
+        RecallRoute::Hierarchical,
+    )
+    .await
+    .expect("a refused dimension must degrade, not error");
+    assert!(
+        got.iter().all(|r| !r.via_theme_traversal),
+        "the theme leg must not read the offline 3072-d columns: {:?}",
+        ids(&got)
+    );
+    assert!(
+        !ids(&got).contains(&c.member.to_string()),
+        "the 3072-d theme member must not be served online: {:?}",
+        ids(&got)
+    );
+    assert_eq!(ids(&got), vec![c.ann_a.to_string()], "text fallback page");
+}

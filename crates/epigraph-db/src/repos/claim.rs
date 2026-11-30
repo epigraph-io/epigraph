@@ -292,8 +292,10 @@ pub struct LabelQuery<'a> {
     pub labels: &'a [String],
     /// Drop any claim whose labels intersect these (`&&` overlap). Empty = no exclusion.
     pub exclude_labels: &'a [String],
-    /// Restrict to `is_current = true`, dropping superseded rows.
-    pub current_only: bool,
+    /// Retirement-state filter: `Some(true)` keeps current claims only,
+    /// `Some(false)` superseded/retired ones only, `None` both. Same
+    /// convention as [`ClaimRepository::list_by_belief_range`]'s `is_current`.
+    pub is_current: Option<bool>,
     /// Minimum `truth_value`.
     pub min_truth: f64,
     /// Max rows returned.
@@ -313,7 +315,7 @@ impl Default for LabelQuery<'_> {
         Self {
             labels: &[],
             exclude_labels: &[],
-            current_only: false,
+            is_current: None,
             min_truth: 0.0,
             limit: 100,
             offset: 0,
@@ -6617,8 +6619,8 @@ impl ClaimRepository {
     /// - `exclude_labels`: drop any claim whose label set intersects this
     ///   collection (PostgreSQL `&&` overlap operator). Empty slice = no
     ///   exclusion.
-    /// - `current_only`: when true, restrict to `is_current = true` (drops
-    ///   superseded rows).
+    /// - `is_current`: `Some(true)` restricts to current claims (drops
+    ///   superseded rows), `Some(false)` to superseded ones, `None` keeps both.
     ///
     /// # Returns
     /// Pairs of `(Claim, labels)`. The returned `Claim` carries the row's
@@ -6634,7 +6636,7 @@ impl ClaimRepository {
         let LabelQuery {
             labels,
             exclude_labels,
-            current_only,
+            is_current,
             min_truth,
             limit,
             offset,
@@ -6657,7 +6659,7 @@ impl ClaimRepository {
             WHERE c.labels @> $1
               AND ($2 <= 0 OR (c.truth_value >= $2 AND NOT {compound}))
               AND ($3::text[] = '{{}}'::text[] OR NOT (c.labels && $3))
-              AND ($4 = false OR COALESCE(c.is_current, true) = true)
+              AND ($4::bool IS NULL OR COALESCE(c.is_current, true) = $4)
               AND ($7::timestamptz IS NULL OR (c.created_at, c.id) < ($7::timestamptz, $8::uuid))
               /* {{VISIBILITY:c}} */
             ORDER BY c.created_at DESC, c.id DESC
@@ -6673,7 +6675,7 @@ impl ClaimRepository {
             .bind(labels)
             .bind(min_truth)
             .bind(exclude_labels)
-            .bind(current_only)
+            .bind(is_current)
             .bind(limit)
             .bind(offset)
             .bind(after.map(|a| a.created_at))
@@ -9535,9 +9537,10 @@ impl ClaimRepository {
     /// compares vectors that were never comparable, and on a corpus embedded
     /// only at 3072 it silently returns NO pairs at all — which every caller
     /// that reads "no pair" as "far apart" would report as a perfectly diverse
-    /// result set. `recall_with_context` chooses its dim at runtime
-    /// (`detect_centroid_dim`), which is why this parameter exists rather than
-    /// the column being hardcoded as it was when this function had no callers.
+    /// result set. `recall_with_context` once chose its dim at runtime, which
+    /// is why this parameter exists rather than the column being hardcoded as
+    /// it was when this function had no callers; online recall is 1536-only
+    /// since backlog c54590e7, and the dim stays a parameter for offline use.
     ///
     /// # An unmeasurable pair is ABSENT from the result, never distance 0
     ///

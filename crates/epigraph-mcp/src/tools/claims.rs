@@ -1120,10 +1120,22 @@ pub async fn query_claims(
     // Retirement state defaults to current-only. This tool is used as an
     // assessment-queue proxy (`query_claims(max_truth=0.4)`), and returning
     // superseded/refuted claims made already-resolved work resurface every
-    // cycle (backlog a85ee585). `Some(false)` still yields superseded rows for
-    // callers that want them; the schema documents that omission means
-    // current-only.
-    let is_current = params.is_current.or(Some(true));
+    // cycle (backlog a85ee585). `currency` is the one parameter the
+    // query_claims* family shares (backlog 5179afe6); `is_current` is its
+    // deprecated alias, `false` meaning superseded only.
+    let is_current = Currency::resolve(
+        params.currency,
+        params.is_current.map(|c| {
+            if c {
+                Currency::Current
+            } else {
+                Currency::Superseded
+            }
+        }),
+        "is_current",
+    )
+    .map_err(invalid_params)?
+    .is_current_filter();
 
     // Filter by the BELIEF SCORE range AND retirement state in SQL (before
     // LIMIT) so matching claims outside the most-recent `limit` rows are still

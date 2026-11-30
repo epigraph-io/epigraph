@@ -240,6 +240,64 @@ impl From<DatasetEvidenceParams> for epigraph_core::DatasetManifestInput {
     }
 }
 
+/// The retirement population a `query_claims*` read returns (backlog
+/// `5179afe6`): one parameter, one default, across `query_claims` and
+/// `query_claims_by_label`, which used to name it `is_current` (default
+/// current) and `current_only` (default both) respectively.
+///
+/// `current` is `is_current = true` only (the default), `superseded` the
+/// superseded / retired rows only, `all` both populations.
+//
+// The variants carry plain `//` comments, not doc comments, on purpose:
+// schemars renders a unit-variant enum with variant docs as a per-variant
+// `oneOf`, and the tool schema should advertise the flat
+// `{"type": "string", "enum": [...]}` the way `RecallRouteParam` does (pinned
+// by `tool_input_schema_types`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Currency {
+    // `is_current = true` only. The default.
+    #[default]
+    Current,
+    // Superseded / retired rows only.
+    Superseded,
+    // Both populations.
+    All,
+}
+
+impl Currency {
+    /// The repository's `is_current` filter: `Some(true)`, `Some(false)` or
+    /// `None` (no filter).
+    #[must_use]
+    pub const fn is_current_filter(self) -> Option<bool> {
+        match self {
+            Self::Current => Some(true),
+            Self::Superseded => Some(false),
+            Self::All => None,
+        }
+    }
+
+    /// Resolve `currency` against a deprecated alias already mapped to a
+    /// [`Currency`]. Either alone decides; neither means [`Currency::Current`];
+    /// both must agree.
+    ///
+    /// # Errors
+    /// The alias contradicts `currency`. The message names `alias`.
+    pub fn resolve(
+        currency: Option<Self>,
+        alias: Option<Self>,
+        alias_name: &str,
+    ) -> Result<Self, String> {
+        match (currency, alias) {
+            (Some(c), Some(a)) if c != a => Err(format!(
+                "`{alias_name}` (deprecated) contradicts `currency`; pass `currency` alone"
+            )),
+            (Some(c), _) | (None, Some(c)) => Ok(c),
+            (None, None) => Ok(Self::Current),
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct QueryClaimsParams {
     #[schemars(
@@ -261,15 +319,20 @@ pub struct QueryClaimsParams {
     pub limit: Option<i64>,
 
     #[schemars(
-        description = "Retirement-state filter. DEFAULTS TO true: superseded/refuted claims are \
-                       excluded unless you pass false explicitly, which returns ONLY superseded \
-                       rows. Omitting this is not 'no filter' — it is 'current claims only', so a \
-                       queue built on this tool does not keep re-surfacing claims that have \
-                       already been resolved. THERE IS NO VALUE THAT RETURNS BOTH POPULATIONS: \
-                       true and false are the only two states and each excludes the other \
-                       (this tool did return both when the parameter was omitted; it no longer \
-                       does). To see both, call twice — once with true, once with false — and \
-                       merge the results."
+        description = "Which retirement population to return: \"current\" (the DEFAULT: \
+                       superseded/refuted claims are excluded, so a queue built on this tool \
+                       does not keep re-surfacing claims that were already resolved), \
+                       \"superseded\" (retired rows only) or \"all\" (both). The same \
+                       parameter, values and default as query_claims_by_label's `currency`. \
+                       Does not change the response shape."
+    )]
+    #[serde(default)]
+    pub currency: Option<Currency>,
+
+    #[schemars(
+        description = "DEPRECATED alias of `currency`: true = \"current\", false = \
+                       \"superseded\". Passing it together with a `currency` it contradicts \
+                       is refused as invalid params."
     )]
     pub is_current: Option<bool>,
 
@@ -934,7 +997,7 @@ pub struct RecallParams {
     pub offset: Option<i64>,
 
     #[schemars(
-        description = "When true, REPLACE the flat `results` array with an `epistemic_partition` \
+        description = "SHAPE-CHANGING OPT-IN. When true, REPLACE the flat `results` array with an `epistemic_partition` \
                        object grouping the same hits into `confirmed` (belief_score at or above the \
                        served belief profile's gates.confirmed_score, default 0.75, and \
                        not contested), `open_question` (is_contested — any live \
@@ -1094,10 +1157,16 @@ pub struct QueryClaimsByLabelParams {
     pub exclude_labels: Vec<String>,
 
     #[schemars(
-        description = "When true, returns only claims with is_current = true (drops superseded/retired claims). Default: false."
+        description = "Which retirement population to return: \"current\" (the DEFAULT: superseded/retired claims are dropped), \"superseded\" (retired rows only) or \"all\" (both). The same parameter, values and default as query_claims' `currency`. Does not change the response shape."
     )]
     #[serde(default)]
-    pub current_only: bool,
+    pub currency: Option<Currency>,
+
+    #[schemars(
+        description = "DEPRECATED alias of `currency`: true = \"current\", false = \"all\" (no retirement filter, this parameter's old default). Omitting it no longer returns superseded rows; pass currency=\"all\" for them. Passing it together with a `currency` it contradicts is refused as invalid params."
+    )]
+    #[serde(default)]
+    pub current_only: Option<bool>,
 
     #[schemars(description = "Minimum truth value (0.0-1.0, default 0.0)")]
     pub min_truth: Option<f64>,
@@ -1112,7 +1181,7 @@ pub struct QueryClaimsByLabelParams {
     pub offset: Option<i64>,
 
     #[schemars(
-        description = "Opaque keyset cursor. When present, the response is an object {claims: [...], next_cursor: string|null} instead of a bare array: pass \"\" for the first page, then each response's next_cursor unchanged; next_cursor is null once the set is exhausted. Omit it for the legacy bare-array response. Cannot be combined with a non-zero `offset`."
+        description = "SHAPE-CHANGING OPT-IN. Opaque keyset cursor. When present (even \"\"), the response is an object {claims: [...], next_cursor: string|null} instead of a bare array: pass \"\" for the first page, then each response's next_cursor unchanged; next_cursor is null once the set is exhausted. Omit it for the legacy bare-array response. Cannot be combined with a non-zero `offset`."
     )]
     #[serde(default)]
     pub after: Option<String>,

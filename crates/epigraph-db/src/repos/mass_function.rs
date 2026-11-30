@@ -2323,7 +2323,7 @@ impl MassFunctionRepository {
     /// mark_duplicate flip `is_current = false` but leave the claim's
     /// `mass_functions` rows in place; without the filter the bulk path would
     /// recompute beliefs on retired claims. This mirrors the sibling
-    /// labels-target path (`list_by_labels(.., current_only = true, ..)`).
+    /// labels-target path (`list_by_labels(.., is_current = Some(true), ..)`).
     /// `recompute_beliefs`' explicit `claim_ids` target bypasses this method,
     /// so a caller can still deliberately recompute a non-current claim by id.
     #[instrument(skip(executor, viewer))]
