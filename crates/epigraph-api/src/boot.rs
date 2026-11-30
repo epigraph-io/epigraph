@@ -5,6 +5,12 @@
 //! [`create_router_with_extensions`](crate::routes::create_router_with_extensions)
 //! must call them too: the router does not run them itself.
 //!
+//! [`check_env_gates`] is the environment half, run before any connection:
+//! the maintenance-DSN refusal, the JWT key gate, and the refusals of a
+//! rate-limit, proxy, serving, request-pool, passkey or resource-metadata
+//! setting that does not parse. It returns the parsed settings
+//! ([`EnvPosture`]) so the caller reads each variable once.
+//!
 //! [`check_db_posture`] is the database half: every read-only refusal the
 //! server makes about the database its request pool reaches. It does not
 //! migrate (`EPIGRAPH_MIGRATE_ON_BOOT` is an action on a different DSN, and
@@ -18,13 +24,49 @@ use std::fmt;
 use epigraph_db::PgPool;
 
 use crate::migrate::PgvectorVersionError;
-use crate::state::AppState;
+use crate::security::rate_limit::RateLimitSettings;
+use crate::serving::{RequestPoolSettings, ServeSettings};
+use crate::state::{ApiConfig, AppState};
 
 /// Why a startup gate refused to let this process serve. Its `Display` is
-/// the line the server prints (after `ERROR: `) before it exits 1.
+/// the reason; [`BootRefusal::line`] is the whole line the server prints
+/// before it exits 1.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum BootRefusal {
+    /// `MAINTENANCE_DATABASE_URL` is set in a request-serving process
+    /// (operator decision D9, [`crate::state::request_unit_may_start`]).
+    MaintenanceDsn(&'static str),
+    /// The JWT key gate ([`epigraph_auth::check_kernel_jwt_keys`]) refused
+    /// the configured keys; the reason does not echo a key.
+    JwtKeys(String),
+    /// A rate-limit or trusted-proxy variable does not parse
+    /// ([`RateLimitSettings::from_lookup`]).
+    RateLimit(String),
+    /// A serving variable (bind address, timeouts, body limit) does not
+    /// parse ([`ServeSettings::from_lookup`]).
+    Serving(String),
+    /// A request-pool variable does not parse
+    /// ([`RequestPoolSettings::from_lookup`]).
+    RequestPool(String),
+    /// The passkey relying-party configuration is partial or malformed
+    /// ([`epigraph_passkey::PasskeyConfig::from_lookup`]).
+    PasskeyConfig(epigraph_passkey::ConfigError),
+    /// The passkey relying party cannot be built from its configuration
+    /// ([`epigraph_passkey::Passkeys::new`]).
+    PasskeyRelyingParty(epigraph_passkey::PasskeyError),
+    /// `EPIGRAPH_RESOURCE_METADATA_URL` (or the URL derived from
+    /// `EPIGRAPH_PUBLIC_BASE_URL`) cannot be advertised in a
+    /// `WWW-Authenticate` challenge
+    /// ([`crate::errors::validate_resource_metadata_url`]). The server logs
+    /// this one through `tracing` (with `url` and `error` fields) rather
+    /// than printing [`BootRefusal::line`].
+    ResourceMetadataUrl {
+        /// The rejected URL.
+        url: String,
+        /// Why it was rejected.
+        error: String,
+    },
     /// The pgvector floor ([`crate::migrate::check_pgvector_version`]):
     /// below 0.8.0 every semantic search fails on `hnsw.iterative_scan`.
     Pgvector(PgvectorVersionError),
@@ -45,6 +87,19 @@ pub enum BootRefusal {
 impl fmt::Display for BootRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MaintenanceDsn(refusal) => f.write_str(refusal),
+            Self::JwtKeys(reason) => f.write_str(reason),
+            Self::RateLimit(reason) => write!(f, "rate limiting is misconfigured: {reason}"),
+            Self::Serving(reason) => write!(f, "serving is misconfigured: {reason}"),
+            Self::RequestPool(reason) => {
+                write!(f, "the request pool is misconfigured: {reason}")
+            }
+            Self::PasskeyConfig(e) => write!(f, "{e}"),
+            Self::PasskeyRelyingParty(e) => write!(f, "{e}"),
+            Self::ResourceMetadataUrl { url, error } => write!(
+                f,
+                "EPIGRAPH_RESOURCE_METADATA_URL is unusable; refusing to start: {url:?}: {error}"
+            ),
             Self::Pgvector(e) => write!(f, "refusing to serve: {e}"),
             Self::SoftwareAttestation(refusal) | Self::OperatorBinding(refusal) => {
                 f.write_str(refusal)
@@ -60,6 +115,152 @@ impl fmt::Display for BootRefusal {
 }
 
 impl std::error::Error for BootRefusal {}
+
+impl BootRefusal {
+    /// The line `bin/server.rs` prints to stderr for this refusal before it
+    /// exits 1: the JWT key gate's [`crate::state::jwt_key_refusal`] text,
+    /// `FATAL: ` before a setting that does not parse, `ERROR: ` before
+    /// every other reason.
+    #[must_use]
+    pub fn line(&self) -> String {
+        match self {
+            Self::JwtKeys(reason) => crate::state::jwt_key_refusal(reason),
+            Self::RateLimit(_) | Self::Serving(_) | Self::RequestPool(_) => {
+                format!("FATAL: {self}")
+            }
+            _ => format!("ERROR: {self}"),
+        }
+    }
+}
+
+/// What [`check_env_gates`] parsed, for the caller to build the process from
+/// (each variable is read once, by the gate).
+#[non_exhaustive]
+pub struct EnvPosture {
+    /// The rate-limit and trusted-proxy settings.
+    pub rate_limit: RateLimitSettings,
+    /// The bind address, request timeout, shutdown grace and body limit.
+    pub serve: ServeSettings,
+    /// The request pool's size and statement timeout.
+    pub request_pool: RequestPoolSettings,
+    /// The passkey relying-party configuration; `None` when passkeys are not
+    /// configured.
+    pub passkey_config: Option<epigraph_passkey::PasskeyConfig>,
+    /// The relying party built from [`Self::passkey_config`]; `None` exactly
+    /// when that is.
+    pub passkeys: Option<epigraph_passkey::Passkeys>,
+    /// `EPIGRAPH_PUBLIC_BASE_URL`, or `http://localhost:8080` when unset.
+    pub public_base_url: String,
+    /// The RFC 9728 resource-metadata URL to advertise on every 401:
+    /// `EPIGRAPH_RESOURCE_METADATA_URL`, or the document
+    /// [`ApiConfig::resource_metadata_url`] derives from
+    /// [`Self::public_base_url`]. Validated; not yet installed
+    /// ([`crate::errors::init_resource_metadata_url`] is the caller's).
+    pub resource_metadata_url: String,
+}
+
+impl fmt::Debug for EnvPosture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvPosture")
+            .field("rate_limit", &self.rate_limit)
+            .field("serve", &self.serve)
+            .field("request_pool", &self.request_pool)
+            .field("passkey_config", &self.passkey_config)
+            .field("passkeys", &self.passkeys.as_ref().map(|_| "Passkeys"))
+            .field("public_base_url", &self.public_base_url)
+            .field("resource_metadata_url", &self.resource_metadata_url)
+            .finish()
+    }
+}
+
+/// Refuse to start on an unsafe or unparseable environment, in the server's
+/// order, before any connection:
+///
+/// 1. `MAINTENANCE_DATABASE_URL` set (operator decision D9): first, so on a
+///    misconfigured unit it is the only thing reported;
+/// 2. the JWT key gate: neither `EPIGRAPH_JWT_SIGNING_KEY` nor a real
+///    `EPIGRAPH_JWT_SECRET`, or a dev secret as the only key, unless
+///    `EPIGRAPH_ALLOW_INSECURE_SECRET` is set; a malformed signing key is
+///    refused even then;
+/// 3. a rate-limit or trusted-proxy value that does not parse;
+/// 4. a serving value (bind address, timeouts, body limit) that does not
+///    parse;
+/// 5. a request-pool value that does not parse;
+/// 6. a partial or malformed passkey relying-party configuration, then one
+///    the relying party cannot be built from;
+/// 7. a resource-metadata URL that cannot be embedded in a header.
+///
+/// It logs nothing: what is in force is the caller's to log, from the
+/// returned [`EnvPosture`].
+///
+/// # Errors
+/// The first [`BootRefusal`] met, in the order above.
+pub fn check_env_gates() -> Result<EnvPosture, BootRefusal> {
+    check_env_gates_from(|name| std::env::var(name).ok(), |path| std::fs::read(path))
+}
+
+/// [`check_env_gates`] reading each variable through `get` (its value, `None`
+/// when unset) and each passkey file through `read_file`, instead of the
+/// process environment and file system.
+///
+/// # Errors
+/// As [`check_env_gates`].
+pub fn check_env_gates_from(
+    get: impl Fn(&str) -> Option<String>,
+    read_file: impl Fn(&str) -> std::io::Result<Vec<u8>>,
+) -> Result<EnvPosture, BootRefusal> {
+    crate::state::request_unit_may_start(get(epigraph_db::MAINTENANCE_DATABASE_URL).as_deref())
+        .map_err(BootRefusal::MaintenanceDsn)?;
+
+    let allow_insecure =
+        crate::state::allow_insecure_secret(get("EPIGRAPH_ALLOW_INSECURE_SECRET").as_deref());
+    epigraph_auth::check_kernel_jwt_keys(
+        get(epigraph_auth::JWT_SIGNING_KEY_VAR).as_deref(),
+        get("EPIGRAPH_JWT_SECRET").as_deref(),
+        allow_insecure,
+    )
+    .map_err(BootRefusal::JwtKeys)?;
+
+    let rate_limit = RateLimitSettings::from_lookup(&get).map_err(BootRefusal::RateLimit)?;
+    let serve = ServeSettings::from_lookup(&get).map_err(BootRefusal::Serving)?;
+    let request_pool = RequestPoolSettings::from_lookup(&get).map_err(BootRefusal::RequestPool)?;
+
+    let passkey_config = epigraph_passkey::PasskeyConfig::from_lookup(&get, &read_file)
+        .map_err(BootRefusal::PasskeyConfig)?;
+    let passkeys = passkey_config
+        .clone()
+        .map(epigraph_passkey::Passkeys::new)
+        .transpose()
+        .map_err(BootRefusal::PasskeyRelyingParty)?;
+
+    let public_base_url =
+        get("EPIGRAPH_PUBLIC_BASE_URL").unwrap_or_else(|| "http://localhost:8080".to_string());
+    // Not blank-as-unset: a set but empty value is the operator's, and is
+    // refused below rather than replaced by the derived URL.
+    let resource_metadata_url = get("EPIGRAPH_RESOURCE_METADATA_URL").unwrap_or_else(|| {
+        ApiConfig {
+            public_base_url: public_base_url.clone(),
+            ..ApiConfig::default()
+        }
+        .resource_metadata_url()
+    });
+    if let Err(error) = crate::errors::validate_resource_metadata_url(&resource_metadata_url) {
+        return Err(BootRefusal::ResourceMetadataUrl {
+            url: resource_metadata_url,
+            error,
+        });
+    }
+
+    Ok(EnvPosture {
+        rate_limit,
+        serve,
+        request_pool,
+        passkey_config,
+        passkeys,
+        public_base_url,
+        resource_metadata_url,
+    })
+}
 
 /// The inputs [`check_db_posture`] cannot read from the pool.
 #[derive(Debug, Clone, Copy)]
@@ -131,4 +332,266 @@ pub async fn check_db_posture(
         .await
         .map_err(BootRefusal::RlsPosture)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod env_gate_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const D9_LINE: &str = "ERROR: MAINTENANCE_DATABASE_URL is set; a request-serving process \
+        never holds the maintenance DSN (operator decision D9). Remove it from this unit's \
+        EnvironmentFile; cascades are applied by epigraph-cascade-replay.timer.";
+    const MALFORMED_KEY: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    const JUNK_PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    /// The gates over exactly `vars` (nothing else is set) and one readable
+    /// file, `/ca.pem`, holding a PEM block that is not a certificate.
+    fn gates(vars: &[(&str, &str)]) -> Result<EnvPosture, BootRefusal> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        check_env_gates_from(
+            |name| vars.get(name).cloned(),
+            |path| match path {
+                "/ca.pem" => Ok(JUNK_PEM.as_bytes().to_vec()),
+                _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            },
+        )
+    }
+
+    fn refusal(vars: &[(&str, &str)]) -> BootRefusal {
+        gates(vars).expect_err("the gates must refuse")
+    }
+
+    /// Past the JWT key gate with no key: the dev/CI opt-out.
+    const INSECURE: (&str, &str) = ("EPIGRAPH_ALLOW_INSECURE_SECRET", "1");
+
+    #[test]
+    fn a_maintenance_dsn_is_refused_before_every_other_gate() {
+        let r = refusal(&[
+            ("MAINTENANCE_DATABASE_URL", "postgres://maint@db/epigraph"),
+            ("EPIGRAPH_JWT_SIGNING_KEY", MALFORMED_KEY),
+            ("EPIGRAPH_RATE_LIMIT_RPM", "abc"),
+        ]);
+        assert!(matches!(r, BootRefusal::MaintenanceDsn(_)), "{r:?}");
+        assert_eq!(r.line(), D9_LINE);
+        assert!(!r.line().contains("secret"), "{}", r.line());
+    }
+
+    #[test]
+    fn a_blank_maintenance_dsn_is_not_refused() {
+        let posture = gates(&[("MAINTENANCE_DATABASE_URL", "  "), INSECURE]);
+        assert!(posture.is_ok(), "{posture:?}");
+    }
+
+    #[test]
+    fn a_malformed_signing_key_is_refused_even_with_the_opt_out() {
+        let r = refusal(&[
+            ("EPIGRAPH_JWT_SIGNING_KEY", MALFORMED_KEY),
+            INSECURE,
+            ("EPIGRAPH_RATE_LIMIT_RPM", "abc"),
+        ]);
+        assert!(matches!(r, BootRefusal::JwtKeys(_)), "{r:?}");
+        assert_eq!(
+            r.line(),
+            "FATAL: EPIGRAPH_JWT_SIGNING_KEY is not hex. Set EPIGRAPH_JWT_SIGNING_KEY (64 hex \
+             characters, an Ed25519 seed) or a real EPIGRAPH_JWT_SECRET (>= 32 bytes, not the \
+             dev literal), or set EPIGRAPH_ALLOW_INSECURE_SECRET=1 for local dev/CI."
+        );
+        assert!(
+            !r.line().contains(MALFORMED_KEY),
+            "the refusal echoes the key"
+        );
+    }
+
+    #[test]
+    fn no_jwt_key_without_the_opt_out_is_refused() {
+        let r = refusal(&[("EPIGRAPH_RATE_LIMIT_RPM", "abc")]);
+        assert!(matches!(r, BootRefusal::JwtKeys(_)), "{r:?}");
+        assert!(r.line().starts_with("FATAL: "), "{}", r.line());
+        assert!(r.line().contains("EPIGRAPH_JWT_SECRET"), "{}", r.line());
+    }
+
+    #[test]
+    fn a_bad_rate_limit_is_refused_before_a_bad_bind_address() {
+        let r = refusal(&[
+            INSECURE,
+            ("EPIGRAPH_RATE_LIMIT_RPM", "abc"),
+            ("EPIGRAPH_BIND_ADDR", "not-an-ip"),
+        ]);
+        assert!(matches!(r, BootRefusal::RateLimit(_)), "{r:?}");
+        assert_eq!(
+            r.line(),
+            "FATAL: rate limiting is misconfigured: EPIGRAPH_RATE_LIMIT_RPM=\"abc\" is not a \
+             positive whole number"
+        );
+    }
+
+    #[test]
+    fn a_bad_trusted_proxy_list_is_refused() {
+        let r = refusal(&[INSECURE, ("EPIGRAPH_TRUSTED_PROXIES", "192.0.2.1,,")]);
+        assert!(matches!(r, BootRefusal::RateLimit(_)), "{r:?}");
+        assert!(
+            r.line()
+                .starts_with("FATAL: rate limiting is misconfigured: EPIGRAPH_TRUSTED_PROXIES: "),
+            "{}",
+            r.line()
+        );
+    }
+
+    #[test]
+    fn a_bad_bind_address_is_refused_before_a_bad_pool_size() {
+        let r = refusal(&[
+            INSECURE,
+            ("EPIGRAPH_BIND_ADDR", "not-an-ip"),
+            ("EPIGRAPH_DB_MAX_CONNECTIONS", "0"),
+        ]);
+        assert!(matches!(r, BootRefusal::Serving(_)), "{r:?}");
+        assert!(
+            r.line()
+                .starts_with("FATAL: serving is misconfigured: EPIGRAPH_BIND_ADDR=\"not-an-ip\" "),
+            "{}",
+            r.line()
+        );
+    }
+
+    #[test]
+    fn a_bad_pool_size_is_refused_before_a_partial_passkey_config() {
+        let r = refusal(&[
+            INSECURE,
+            ("EPIGRAPH_DB_MAX_CONNECTIONS", "0"),
+            ("EPIGRAPH_WEBAUTHN_RP_ID", "example.com"),
+        ]);
+        assert!(matches!(r, BootRefusal::RequestPool(_)), "{r:?}");
+        assert_eq!(
+            r.line(),
+            "FATAL: the request pool is misconfigured: EPIGRAPH_DB_MAX_CONNECTIONS=\"0\" is not a \
+             positive whole number"
+        );
+    }
+
+    #[test]
+    fn a_partial_passkey_config_is_refused_before_a_bad_resource_metadata_url() {
+        let r = refusal(&[
+            INSECURE,
+            ("EPIGRAPH_WEBAUTHN_RP_ID", "example.com"),
+            ("EPIGRAPH_RESOURCE_METADATA_URL", ""),
+        ]);
+        let BootRefusal::PasskeyConfig(e) = &r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(r.line(), format!("ERROR: {e}"));
+    }
+
+    #[test]
+    fn a_relying_party_that_cannot_be_built_is_refused_before_a_bad_resource_metadata_url() {
+        let r = refusal(&[
+            INSECURE,
+            ("EPIGRAPH_WEBAUTHN_RP_ID", "example.com"),
+            ("EPIGRAPH_WEBAUTHN_ORIGIN", "https://example.com"),
+            (
+                "EPIGRAPH_WEBAUTHN_AAGUIDS",
+                "ee882879-721c-4913-9775-3dfcce97072a",
+            ),
+            ("EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE", "/ca.pem"),
+            ("EPIGRAPH_RESOURCE_METADATA_URL", ""),
+        ]);
+        let BootRefusal::PasskeyRelyingParty(e) = &r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(r.line(), format!("ERROR: {e}"));
+    }
+
+    #[test]
+    fn a_set_but_empty_resource_metadata_url_is_refused_not_derived() {
+        let r = refusal(&[INSECURE, ("EPIGRAPH_RESOURCE_METADATA_URL", "")]);
+        let BootRefusal::ResourceMetadataUrl { url, error } = &r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(url, "");
+        assert!(error.contains("set but empty"), "{error}");
+    }
+
+    #[test]
+    fn a_derived_resource_metadata_url_is_validated_too() {
+        let r = refusal(&[
+            INSECURE,
+            ("EPIGRAPH_PUBLIC_BASE_URL", "https://api.exämple"),
+        ]);
+        let BootRefusal::ResourceMetadataUrl { url, .. } = &r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(
+            url,
+            "https://api.exämple/.well-known/oauth-protected-resource"
+        );
+    }
+
+    #[test]
+    fn a_clean_environment_returns_what_it_parsed() {
+        let posture = gates(&[
+            INSECURE,
+            ("EPIGRAPH_RATE_LIMIT_RPM", "42"),
+            ("EPIGRAPH_TRUSTED_PROXIES", "192.0.2.10"),
+            ("EPIGRAPH_BIND_ADDR", "127.0.0.1"),
+            ("EPIGRAPH_DB_MAX_CONNECTIONS", "7"),
+            ("EPIGRAPH_PUBLIC_BASE_URL", "https://api.example.org/"),
+            ("EPIGRAPH_WEBAUTHN_RP_ID", "example.org"),
+            ("EPIGRAPH_WEBAUTHN_ORIGIN", "https://example.org"),
+            ("EPIGRAPH_WEBAUTHN_ALLOW_SOFTWARE_ATTESTATION", "1"),
+        ])
+        .expect("a clean environment passes");
+        assert!(posture.rate_limit.enabled);
+        assert_eq!(posture.rate_limit.per_key_rpm, 42);
+        assert_eq!(
+            posture.rate_limit.trusted_proxies.to_string(),
+            "192.0.2.10/32"
+        );
+        assert_eq!(posture.serve.bind_ip.to_string(), "127.0.0.1");
+        assert_eq!(posture.request_pool.max_connections, 7);
+        assert_eq!(posture.public_base_url, "https://api.example.org/");
+        assert_eq!(
+            posture.resource_metadata_url,
+            "https://api.example.org/.well-known/oauth-protected-resource"
+        );
+        let config = posture
+            .passkey_config
+            .as_ref()
+            .expect("passkeys configured");
+        assert!(config.allows_software_attestation());
+        assert!(posture.passkeys.is_some());
+    }
+
+    #[test]
+    fn an_empty_environment_with_the_opt_out_takes_every_default() {
+        let posture = gates(&[INSECURE]).expect("defaults pass");
+        assert!(!posture.rate_limit.enabled);
+        assert_eq!(posture.serve, ServeSettings::default());
+        assert_eq!(posture.request_pool, RequestPoolSettings::default());
+        assert!(posture.passkey_config.is_none() && posture.passkeys.is_none());
+        assert_eq!(posture.public_base_url, "http://localhost:8080");
+        assert_eq!(
+            posture.resource_metadata_url,
+            "http://localhost:8080/.well-known/oauth-protected-resource"
+        );
+    }
+
+    #[test]
+    fn an_explicit_resource_metadata_url_overrides_the_derived_one() {
+        let posture = gates(&[
+            INSECURE,
+            ("EPIGRAPH_PUBLIC_BASE_URL", "https://api.example.org"),
+            (
+                "EPIGRAPH_RESOURCE_METADATA_URL",
+                "https://meta.example.org/.well-known/oauth-protected-resource",
+            ),
+        ])
+        .expect("passes");
+        assert_eq!(
+            posture.resource_metadata_url,
+            "https://meta.example.org/.well-known/oauth-protected-resource"
+        );
+    }
 }

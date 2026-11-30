@@ -143,12 +143,17 @@ impl ServeSettings {
 
     /// Read and parse the variables from the process environment.
     pub fn from_env() -> Result<Self, String> {
-        let var = |name: &str| std::env::var(name).ok();
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Read and parse the variables through `get` (a variable's value, `None`
+    /// when unset): [`Self::from_env`] without the process environment.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         Self::parse(
-            var(BIND_ADDR_ENV).as_deref(),
-            var(REQUEST_TIMEOUT_ENV).as_deref(),
-            var(SHUTDOWN_GRACE_ENV).as_deref(),
-            var(MAX_REQUEST_BYTES_ENV).as_deref(),
+            get(BIND_ADDR_ENV).as_deref(),
+            get(REQUEST_TIMEOUT_ENV).as_deref(),
+            get(SHUTDOWN_GRACE_ENV).as_deref(),
+            get(MAX_REQUEST_BYTES_ENV).as_deref(),
         )
     }
 }
@@ -226,10 +231,15 @@ impl RequestPoolSettings {
 
     /// Read and parse the variables from the process environment.
     pub fn from_env() -> Result<Self, String> {
-        let var = |name: &str| std::env::var(name).ok();
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Read and parse the variables through `get` (a variable's value, `None`
+    /// when unset): [`Self::from_env`] without the process environment.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         Self::parse(
-            var(DB_MAX_CONNECTIONS_ENV).as_deref(),
-            var(DB_STATEMENT_TIMEOUT_ENV).as_deref(),
+            get(DB_MAX_CONNECTIONS_ENV).as_deref(),
+            get(DB_STATEMENT_TIMEOUT_ENV).as_deref(),
         )
     }
 

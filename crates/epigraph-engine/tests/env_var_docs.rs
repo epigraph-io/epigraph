@@ -99,6 +99,15 @@ struct DynamicReader {
 /// Files that read the environment through a name computed at run time.
 const DYNAMIC_READERS: &[DynamicReader] = &[
     DynamicReader {
+        file: "crates/epigraph-api/src/boot.rs",
+        lookups: &["get"],
+        computed: 1,
+        why: "`check_env_gates`'s `std::env::var` closure passed to `check_env_gates_from`, \
+              whose `get` calls pass literals and the `epigraph_db::MAINTENANCE_DATABASE_URL` \
+              and `epigraph_auth::JWT_SIGNING_KEY_VAR` constants (the settings types it hands \
+              `get` to are listed under their own files)",
+    },
+    DynamicReader {
         file: "crates/epigraph-api/src/oauth/providers/cloudflare_access.rs",
         lookups: &["resolve_env"],
         computed: 2,
@@ -118,16 +127,17 @@ const DYNAMIC_READERS: &[DynamicReader] = &[
     },
     DynamicReader {
         file: "crates/epigraph-api/src/security/rate_limit.rs",
-        lookups: &["var"],
+        lookups: &["get"],
         computed: 1,
-        why: "the `var` closure itself; its calls pass the file's `*_ENV` constants",
+        why: "`from_env`'s closure passed to `from_lookup`, whose `get` calls pass the file's \
+              `*_ENV` constants",
     },
     DynamicReader {
         file: "crates/epigraph-api/src/serving.rs",
-        lookups: &["var"],
+        lookups: &["get"],
         computed: 2,
-        why: "the two `from_env` `var` closures themselves (serving settings and the request \
-              pool's); their calls pass the file's `*_ENV` constants",
+        why: "the two `from_env` closures (serving settings and the request pool's) passed to \
+              their `from_lookup`, whose `get` calls pass the file's `*_ENV` constants",
     },
     DynamicReader {
         file: "crates/epigraph-api/src/state.rs",
