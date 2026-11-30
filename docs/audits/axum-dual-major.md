@@ -133,11 +133,24 @@ change.** The work is mechanical and bounded by the counts above:
 - delete the unused `axum-test` 14 dev-dependency (section 2.4);
 - point `[workspace.dependencies] axum` at 0.8 and delete the `axum08` dev
   rename.
-Two behaviour changes need a review rather than a rewrite: 0.8's
-`Option<T>` extractor now goes through `OptionalFromRequestParts` (a
-rejection is an error, not `None`), and a leftover `/:param` route panics
-when the router is built, so any test that builds the full router fails on
-a missed one.
+Three behaviour changes need a review rather than a rewrite:
+- 0.8's `Option<T>` extractor now goes through `OptionalFromRequestParts`
+  (a rejection is an error, not `None`).
+- A leftover `/:param` route panics when the router is built, so any test
+  that builds the full router fails on a missed one.
+- Code that reads a route template as a string changes output, and nothing
+  fails on it. `middleware/elevated_access.rs::record_elevated_access`
+  records `MatchedPath` as the elevated-access `surface` (`"POST
+  /api/v1/claims/:id/assess"`), so after the move new records read `{id}`
+  and no longer match older ones or a query written against them; the
+  migration must decide whether to rewrite old surfaces or accept both
+  spellings. `elevated_write_refusal` compares `MatchedPath` to
+  `ELEVATED_NON_GET_ALLOWLIST` by exact string; no entry has a parameter
+  today, but one added later must use the 0.8 spelling or it is refused
+  (fail-closed). `serving.rs::loggable_path` writes its own `/:id` and
+  `:ticket` redaction labels, which should follow the new spelling for
+  consistency. The `/:id` literals in the `elevated_access.rs` unit tests
+  and the `mutating_route_scope_lint.rs` fixtures move with the rewrite.
 
 **Accept two majors.** The measured cost is about 4.9 s of summed debug-build
 unit time (1.5 %), less in wall clock, and the two majors never share a
@@ -155,7 +168,9 @@ router, so there is no correctness hazard between them.
 > two), and removing the `axum08` dev rename and the second extractor model
 > from the test suite.
 >
-> **Scope:** the four bullets in section 3. Not per route file (section 3).
+> **Scope:** the four bullets in section 3, and the three behaviour
+> changes listed under them (the recorded elevated-access `surface` is the
+> one that needs a decision). Not per route file (section 3).
 > Two parts are independent and can land first on their own: the tower-http
 > 0.5 to 0.6 move, and deleting the unused `axum-test` dev-dependency.
 >
