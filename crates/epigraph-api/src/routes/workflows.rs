@@ -2596,7 +2596,11 @@ pub async fn record_behavioral_execution(
 ///   write G either way. Absent: a new workflow is private to the caller's
 ///   owner group (its one team group, else its default group), and a new
 ///   generation keeps its lineage's visibility.
-/// * `embed`: `false` embeds nothing (default `true`).
+/// * `embed`: `false` embeds nothing (default `true`). It is stored on the
+///   workflow row (`embed_opt_out`, migration 382): a new generation inherits
+///   it, and `add_step` / `evolve_step` on the workflow embed nothing either.
+///   When it cannot be recorded on the row the ingest is refused (403) with
+///   nothing written.
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
 pub struct IngestWorkflowRequest {
