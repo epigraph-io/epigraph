@@ -1262,6 +1262,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "declare_dedup_identity",
+        "NO ROW READ. A module-private helper that sets or clears the transaction-local \
+         `DEDUP_IDENTITY_SETTING` (`set_config(.., true)`) that migration 369's guard reads \
+         (backlog 69c78f9a): only the dedup act's identity-edge writer (around its one INSERT, \
+         in a savepoint of its own) and the legacy identity-edge backfill call it, each \
+         clearing it again after its writes. It reads and writes no table, so there is no \
+         row for a viewer to filter.",
+    ),
+    (
+        "claim.rs",
         "lock_content_hash_agent",
         "NO ROW READ. Takes a transaction-scoped advisory lock keyed on (content_hash, agent_id) \
          (backlog 00f1a517, migration 150) and returns nothing: it reads no table, so there is \
