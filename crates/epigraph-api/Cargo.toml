@@ -10,7 +10,7 @@ rust-version.workspace = true
 default = ["db"]
 db = ["dep:epigraph-db", "dep:sqlx", "dep:epigraph-ingest-executor", "dep:epigraph-mcp", "dep:epigraph-passkey", "dep:epigraph-atlas-contract"]
 jina = ["epigraph-embeddings/jina"]
-genai = ["db", "dep:epigraph-cli"]  # LLM-dependent workflows; requires ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN)
+genai = ["db", "dep:epigraph-service", "epigraph-service/llm"]  # LLM-dependent workflows; requires ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN)
 integration = []
 tls = ["axum-server", "dep:rustls"]  # TLS/HTTPS via axum-server + rustls (Caddy terminates TLS in production)
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
@@ -73,7 +73,7 @@ epigraph-mcp = { workspace = true, optional = true }
 epigraph-passkey = { workspace = true, optional = true }
 epigraph-ds = { workspace = true }  # Dempster-Shafer math for belief endpoints
 epigraph-events = { workspace = true }  # Event bus for pub/sub messaging
-epigraph-cli = { workspace = true, optional = true }  # LlmClient trait + AnthropicClient (genai feature)
+epigraph-service = { workspace = true, optional = true }  # `epigraph_service::llm`: the LLM client factory (genai feature, backlog 365f85a4)
 hmac = "0.12"  # HMAC signing for webhook payloads
 sha2 = { workspace = true }  # SHA-256 for webhook HMAC signatures
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }  # HTTP client for webhook delivery; literal, not workspace: rustls only (the workspace entry keeps native-tls on)

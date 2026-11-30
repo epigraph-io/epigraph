@@ -24,17 +24,34 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+# The `llm` feature (backlog 365f85a4): the LLM client factory and the built-in
+# providers (`src/llm.rs`). All four are optional so a build without `llm`
+# (every build of the MCP server, which depends on this crate unconditionally)
+# keeps the feature graph it had.
+epigraph-interfaces = { workspace = true, optional = true }  # LlmProvider, LlmError, the provider registry
+async-trait = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+# Literal, not `workspace = true`: rustls only. The workspace entry turns
+# reqwest's default features (native-tls) on, and a member cannot turn them off.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 
 [dev-dependencies]
 # This crate's own `test-support` (`Ctx::seed_agent_id_for_tests`) for its
 # integration tests; dev-only.
-epigraph-service = { path = ".", features = ["test-support"] }
+# `llm` too, so `cargo test -p epigraph-service` runs the moved factory tests.
+epigraph-service = { path = ".", features = ["test-support", "llm"] }
+# `llm::tests::messages_api`: a local mock of the Anthropic Messages API (the
+# version epigraph-api and epigraph-cli already use).
+wiremock = "0.6"
 
 [features]
 # `Ctx::seed_agent_id_for_tests`: lets a test fill the resolved-agent cell
 # without a database. Enabled only by dev-dependencies, so no release build
 # contains it.
 test-support = []
+# The LLM client factory (`epigraph_service::llm`): pulls in reqwest. Enabled by
+# epigraph-api's `genai` feature and by epigraph-cli.
+llm = ["dep:reqwest", "dep:async-trait", "dep:serde_json", "dep:epigraph-interfaces"]
 
 [lints]
 workspace = true

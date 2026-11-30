@@ -42,11 +42,16 @@
 //! * [`operator_link`]: the stdio startup's operator link
 //!   ([`self_link`](operator_link::self_link)) and its refusal texts, which
 //!   the operator CLI's `link` command mirrors (backlog ac09c8d7).
+//! * [`llm`] (feature `llm`): the LLM client factory (`create_llm_client`)
+//!   and the built-in providers, which the API's `genai` route and the
+//!   operator CLI share (backlog 365f85a4).
 
 pub mod background;
 pub mod ctx;
 pub mod dedup_sweep;
 pub mod errors;
+#[cfg(feature = "llm")]
+pub mod llm;
 pub mod operator_link;
 pub mod write_identity;
 

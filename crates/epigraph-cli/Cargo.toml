@@ -14,7 +14,6 @@ db = [
     "dep:sqlx",
     "dep:epigraph-passkey",
     "dep:epigraph-jobs",
-    "dep:epigraph-service",
 ]
 genai = ["db"]
 
@@ -618,8 +617,12 @@ epigraph-interfaces = { workspace = true }
 epigraph-ds = { workspace = true }
 epigraph-mcp = { workspace = true }
 # The operations shared with the MCP server and the API (the semantic-duplicate
-# sweep so far, backlog ac09c8d7). Links epigraph-db, so only behind `db`.
-epigraph-service = { workspace = true, optional = true }
+# sweep, backlog ac09c8d7) and, with `llm`, the LLM client factory that
+# `enrichment::llm_client` re-exports (backlog 365f85a4). Not optional: the
+# ungated `enrichment` module and the ungated `ingest_git` bin need the factory
+# in the no-`db` build too, and that build already links this crate (and
+# epigraph-db) through epigraph-mcp, so making it unconditional adds no crate.
+epigraph-service = { workspace = true, features = ["llm"] }
 epigraph-ingest = { workspace = true }
 # v5: the Atlas "by meaning" group ids (atlas_meaning::tree). Already enabled
 # Atlas: the v1 level documents. W6's `atlas_layout::fill` (always built) puts

@@ -107,7 +107,6 @@ epigraph-db = { path = "crates/epigraph-db" }
 epigraph-engine = { path = "crates/epigraph-engine" }
 epigraph-service = { path = "crates/epigraph-service" }  # Shared operations for the api/mcp/cli front ends (never depends on one)
 epigraph-api = { path = "crates/epigraph-api" }
-epigraph-cli = { path = "crates/epigraph-cli" }
 epigraph-embeddings = { path = "crates/epigraph-embeddings", features = ["openai"] }
 epigraph-jobs = { path = "crates/epigraph-jobs" }
 epigraph-events = { path = "crates/epigraph-events" }

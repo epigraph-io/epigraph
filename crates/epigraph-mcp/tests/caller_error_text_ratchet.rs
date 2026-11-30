@@ -414,6 +414,16 @@ const SERVICE_CONSTRUCTORS: &[&str] = &[
     "message: ",
 ];
 
+/// Service-crate files where the bare `message: ` spelling is NOT a
+/// `ServiceError::InternalLogged` field, so only the `ServiceError::` spellings
+/// are scanned there, with the reason.
+const SERVICE_MESSAGE_FIELD_EXEMPT: &[(&str, &str)] = &[(
+    "llm.rs",
+    "`message:` there is a field of `epigraph_interfaces::LlmError` (backlog 365f85a4 moved \
+     the LLM client factory here), which no `ServiceError` carries and this server never \
+     sends; the API's analyze route logs it and answers a fixed 503 (`llm_unavailable`)",
+)];
+
 /// The same scan over `crates/epigraph-service/src`, whose `ServiceError`
 /// messages this server forwards to its callers as written
 /// (`crate::errors::from_service`).
@@ -432,7 +442,19 @@ fn no_caller_facing_service_error_carries_an_error() {
             .to_string_lossy()
             .replace('\\', "/");
         let text = strip(&std::fs::read_to_string(path).expect("read source"));
-        let found = sites(&text, SERVICE_CONSTRUCTORS);
+        let found = if SERVICE_MESSAGE_FIELD_EXEMPT
+            .iter()
+            .any(|(file, _)| *file == rel)
+        {
+            let typed: Vec<&str> = SERVICE_CONSTRUCTORS
+                .iter()
+                .copied()
+                .filter(|c| c.starts_with("ServiceError::"))
+                .collect();
+            sites(&text, &typed)
+        } else {
+            sites(&text, SERVICE_CONSTRUCTORS)
+        };
         if rel == "ctx.rs" {
             in_ctx = found.len();
         }

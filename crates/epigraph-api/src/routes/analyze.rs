@@ -4,10 +4,10 @@
 //! factual claims produced by an LLM — no graph constraints. This output is
 //! paired with graph-constrained analysis for gap detection.
 //!
-//! The handler routes through the `LlmClient` trait
-//! (`epigraph_cli::enrichment::llm_client::create_llm_client`), which currently
-//! supports `"anthropic"` (HTTP, OAuth or API key) and `"mock"`. Downstream
-//! distributions can extend the factory with additional providers.
+//! The handler routes through the `LlmProvider` factory
+//! (`epigraph_service::llm::create_llm_client`, backlog 365f85a4), which
+//! currently supports `"anthropic"` (HTTP, OAuth or API key) and `"mock"`.
+//! Downstream distributions can extend the factory with additional providers.
 //!
 //! This route is feature-gated behind `genai`. With the feature off the handler
 //! returns 501.
@@ -88,7 +88,7 @@ pub async fn unconstrained_analysis(
     State(state): State<AppState>,
     Json(request): Json<UnconstrainedAnalysisRequest>,
 ) -> Result<(StatusCode, Json<UnconstrainedAnalysisResponse>), ApiError> {
-    use epigraph_cli::enrichment::llm_client::{create_llm_client, LlmError};
+    use epigraph_service::llm::{create_llm_client, LlmError};
 
     let question = request.question.trim().to_string();
     if question.is_empty() {

@@ -8,7 +8,7 @@
 //! `bin/server.rs` sets from [`LlmProviderSetting::from_env`] at startup (the
 //! settings pattern of `serving.rs`; see `tests/no_library_env_reads.rs`).
 //!
-//! The value is a selector for `epigraph_cli`'s `create_llm_client`:
+//! The value is a selector for `epigraph_service::llm::create_llm_client`:
 //! `anthropic`, `epigraph` (the first active registered provider), `mock`, or a
 //! registered extension's name. It is not validated here: which names exist
 //! depends on what the build registers, and an unknown name is the handler's
