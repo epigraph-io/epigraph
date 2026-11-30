@@ -21,7 +21,8 @@
 //!   group's) gets NULL, as does an id that names no claim;
 //! * the repo probes (`EdgeRepository::decomposition_exists`,
 //!   `decomposed_parents_by_definer`) return exactly those answers;
-//! * the undo runbook drops the function and is idempotent.
+//! * the undo runbook drops the function and is idempotent, and a re-apply
+//!   restores the whole catalog contract (owner, definer, grants).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -135,6 +136,14 @@ async fn answers(
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_definer_is_maintenance_owned_pinned_and_executable_by_the_app_role(pool: PgPool) {
+    assert_catalog_shape(&pool, "after migrate").await;
+}
+
+/// 379's catalog contract: SECURITY DEFINER, maintenance-owned, STABLE,
+/// path pinned, EXECUTE for the application role and not PUBLIC, one
+/// boolean out. `when` names the state checked (after migrate, after a
+/// re-apply following the undo).
+async fn assert_catalog_shape(pool: &PgPool, when: &str) {
     let (secdef, owner, volatile, config): (bool, String, String, Option<Vec<String>>) =
         sqlx::query_as(
             "SELECT p.prosecdef, pg_get_userbyid(p.proowner)::text, p.provolatile::text, \
@@ -142,38 +151,38 @@ async fn the_definer_is_maintenance_owned_pinned_and_executable_by_the_app_role(
                FROM pg_proc p WHERE p.oid = $1::regprocedure",
         )
         .bind(DEFINER)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .expect("the definer exists");
-    assert!(secdef, "{DEFINER} must be SECURITY DEFINER");
-    assert_eq!(owner, "epigraph_maintenance", "{DEFINER} owner");
-    assert_eq!(volatile, "s", "{DEFINER} is STABLE");
+    assert!(secdef, "{when}: {DEFINER} must be SECURITY DEFINER");
+    assert_eq!(owner, "epigraph_maintenance", "{when}: {DEFINER} owner");
+    assert_eq!(volatile, "s", "{when}: {DEFINER} is STABLE");
     assert_eq!(
         config.unwrap_or_default(),
         vec!["search_path=pg_catalog, pg_temp".to_string()],
-        "{DEFINER} pins 172's path"
+        "{when}: {DEFINER} pins 172's path"
     );
     for (role, expected) in [("public", false), ("epigraph_app", true)] {
         let can: bool =
             sqlx::query_scalar("SELECT has_function_privilege($1, $2::regprocedure, 'EXECUTE')")
                 .bind(role)
                 .bind(DEFINER)
-                .fetch_one(&pool)
+                .fetch_one(pool)
                 .await
                 .expect("has_function_privilege");
-        assert_eq!(can, expected, "EXECUTE on {DEFINER} for {role}");
+        assert_eq!(can, expected, "{when}: EXECUTE on {DEFINER} for {role}");
     }
     let result: String = sqlx::query_scalar(
         "SELECT pg_get_function_result($1::regprocedure) || ' / ' \
                 || pg_get_function_arguments($1::regprocedure)",
     )
     .bind(DEFINER)
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await
     .expect("signature");
     assert_eq!(
         result, "boolean / p_parent uuid, p_child uuid DEFAULT NULL::uuid",
-        "one boolean out; the child is optional"
+        "{when}: one boolean out; the child is optional"
     );
 }
 
@@ -329,4 +338,8 @@ async fn the_undo_drops_the_definer_and_is_idempotent(pool: PgPool) {
     .await
     .expect("379 re-applies after the undo");
     assert!(exists().await, "379 re-applied");
+    // A re-apply that lost the maintenance owner (fail-open, see
+    // DEFERRED_DEFINER_FUNCTIONS) or the app grant (42501 on every run)
+    // would still pass the existence check above.
+    assert_catalog_shape(&pool, "after undo and re-apply").await;
 }
