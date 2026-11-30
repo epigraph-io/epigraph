@@ -4,6 +4,7 @@
 //! Five challenge types: insufficient_evidence, outdated_evidence,
 //! flawed_methodology, contradicting_evidence, factual_error.
 
+use crate::errors::DbError;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -114,7 +115,7 @@ impl ChallengeRepository {
         challenger_id: Option<Uuid>,
         challenge_type: &str,
         explanation: &str,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, DbError> {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO challenges (id, claim_id, challenger_id, challenge_type, explanation, state) \
@@ -145,7 +146,7 @@ impl ChallengeRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
-    ) -> Result<Option<ChallengeAdmission>, sqlx::Error> {
+    ) -> Result<Option<ChallengeAdmission>, DbError> {
         let sql = viewer.splice(
             "SELECT c.owner_group_id = ANY (public.epigraph_writable_groups()), \
                     c.visibility::text, public.epigraph_writer_group() \
@@ -183,7 +184,7 @@ impl ChallengeRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         id: Uuid,
-    ) -> Result<Option<ChallengeRow>, sqlx::Error> {
+    ) -> Result<Option<ChallengeRow>, DbError> {
         let sql = viewer.splice(
             "SELECT id, claim_id, challenger_id, challenge_type, explanation, state, \
                     resolved_by, resolution_details, resolved_at, created_at \
@@ -196,7 +197,7 @@ impl ChallengeRepository {
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        q.fetch_optional(executor).await
+        q.fetch_optional(executor).await.map_err(DbError::from)
     }
 
     /// List all challenges for a given claim.
@@ -207,7 +208,7 @@ impl ChallengeRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
-    ) -> Result<Vec<ChallengeRow>, sqlx::Error> {
+    ) -> Result<Vec<ChallengeRow>, DbError> {
         let sql = viewer.splice(
             "SELECT id, claim_id, challenger_id, challenge_type, explanation, state, \
                     resolved_by, resolution_details, resolved_at, created_at \
@@ -222,7 +223,7 @@ impl ChallengeRepository {
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        q.fetch_all(executor).await
+        q.fetch_all(executor).await.map_err(DbError::from)
     }
 
     /// The OPEN challenges (`pending`, `under_review`) on the in-force
@@ -244,7 +245,7 @@ impl ChallengeRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
-    ) -> Result<Vec<(ChallengeRow, Uuid)>, sqlx::Error> {
+    ) -> Result<Vec<(ChallengeRow, Uuid)>, DbError> {
         let template = format!(
             "SELECT id, claim_id, challenger_id, challenge_type, explanation, state, \
                     resolved_by, resolution_details, resolved_at, created_at \
@@ -293,7 +294,7 @@ impl ChallengeRepository {
         state: &str,
         resolved_by: Option<Uuid>,
         resolution_details: Option<&serde_json::Value>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         sqlx::query(
             "UPDATE challenges SET state = $1, resolved_by = $2, resolution_details = $3, \
              resolved_at = CASE WHEN $1 IN ('accepted', 'rejected') THEN NOW() ELSE resolved_at END \
@@ -326,7 +327,8 @@ impl ChallengeRepository {
     ///
     /// # Errors
     ///
-    /// The definer's refusals, as `sqlx::Error::Database`:
+    /// The definer's refusals, as `DbError::QueryFailed` whose source is the
+    /// `sqlx::Error::Database`:
     /// * `42501` no session principal (CR01), an elevated session (CR05), or a
     ///   session that cannot write the claim's owning group (CR03);
     /// * `P0002` "challenge not found" when the challenge does not exist OR
@@ -339,7 +341,7 @@ impl ChallengeRepository {
         challenge_id: Uuid,
         state: &str,
         resolution_details: Option<&serde_json::Value>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         sqlx::query("SELECT public.epigraph_resolve_challenge($1, $2, $3)")
             .bind(challenge_id)
             .bind(state)
@@ -358,7 +360,7 @@ impl ChallengeRepository {
         unconstrained_claim: &str,
         nearest_graph_claim: Option<&str>,
         agent_id: Option<Uuid>,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, DbError> {
         let id = Uuid::new_v4();
         let challenge_type = format!("epistemic_gap_{gap_type}");
         let explanation = format!(
@@ -392,7 +394,7 @@ impl ChallengeRepository {
         gap_type: Option<&str>,
         state: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<GapChallengeRow>, sqlx::Error> {
+    ) -> Result<Vec<GapChallengeRow>, DbError> {
         let type_filter = gap_type
             .map(|t| format!("epistemic_gap_{t}"))
             .unwrap_or_else(|| "epistemic_gap_%".into());
@@ -415,7 +417,7 @@ impl ChallengeRepository {
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        q.fetch_all(executor).await
+        q.fetch_all(executor).await.map_err(DbError::from)
     }
 }
 

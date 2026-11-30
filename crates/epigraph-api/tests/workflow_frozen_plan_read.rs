@@ -898,8 +898,10 @@ async fn add_step_waits_for_the_workflow_row_lock(pool: PgPool) {
     )
     .await;
     let code = match &r {
-        Err(epigraph_ingest_executor::workflow_steps::StepOpError::Db(e)) => e
-            .as_database_error()
+        // The lock is `WorkflowRepository::lock_for_plan_edit`, a repository
+        // call, so its driver error arrives classified (backlog 9122935f).
+        Err(epigraph_ingest_executor::workflow_steps::StepOpError::Repo(e)) => e
+            .unclassified_database_error()
             .and_then(|d| d.code())
             .map(|c| c.into_owned()),
         _ => None,

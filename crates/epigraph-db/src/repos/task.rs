@@ -97,6 +97,7 @@ impl TaskRepository {
                 if db_err.is_unique_violation() {
                     return DbError::DuplicateKey {
                         entity: "Task".to_string(),
+                        constraint: db_err.constraint().map(str::to_owned),
                     };
                 }
             }

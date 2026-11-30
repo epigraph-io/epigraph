@@ -257,7 +257,10 @@ mod tests {
             HttpClass::Internal
         );
         assert_eq!(
-            class(DbError::DuplicateKey { entity: "x".into() }),
+            class(DbError::DuplicateKey {
+                entity: "x".into(),
+                constraint: Some("x_key".into()),
+            }),
             HttpClass::Internal
         );
     }

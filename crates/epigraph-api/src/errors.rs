@@ -847,9 +847,20 @@ impl From<DbError> for ApiError {
                 entity,
                 id: id.to_string(),
             },
-            DbError::DuplicateKey { entity } => ApiError::BadRequest {
-                message: format!("{} already exists", entity),
-            },
+            // 23505. The constraint name (backlog 9122935f) is LOGGED, not
+            // put in the body: the body stays what it was before the name was
+            // carried, so a caller sees no schema identifier it did not see
+            // already, and the log can still say which key collided.
+            DbError::DuplicateKey { entity, constraint } => {
+                tracing::warn!(
+                    entity = %entity,
+                    constraint = constraint.as_deref().unwrap_or("<unnamed>"),
+                    "duplicate key"
+                );
+                ApiError::BadRequest {
+                    message: format!("{} already exists", entity),
+                }
+            }
             DbError::Conflict { reason } => ApiError::Conflict { reason },
             // Row security let the caller read the row but not change it
             // (migrations 115/117): a denial, not a fault and not a 404.
@@ -1127,6 +1138,34 @@ mod tests {
             other => panic!("23514 must not be a DatabaseError: {other:?}"),
         }
         assert_eq!(api.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A duplicate key (backlog 9122935f) is the 400 it always was, with the
+    /// same body: the unique constraint's name `DuplicateKey` now carries is
+    /// in the server log, never in the body.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_duplicate_key_logs_its_constraint_and_keeps_it_out_of_the_body() {
+        const CONSTRAINT: &str = "workflows_content_hash_owner_key";
+        let (status, body) = rendered(ApiError::from(DbError::DuplicateKey {
+            entity: "Workflow".to_string(),
+            constraint: Some(CONSTRAINT.to_string()),
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Workflow already exists"), "{body}");
+        assert!(
+            !body.contains(CONSTRAINT),
+            "the constraint name stays in the log: {body}"
+        );
+        logs_assert(|lines: &[&str]| {
+            lines
+                .iter()
+                .any(|l| l.contains("duplicate key") && l.contains(CONSTRAINT))
+                .then_some(())
+                .ok_or_else(|| "no warn line names the duplicate's constraint".to_string())
+        });
     }
 
     /// A repo-authored refusal (`DbError::Refused`, backlog e0f0cb68) is

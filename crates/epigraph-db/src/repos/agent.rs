@@ -684,6 +684,7 @@ impl AgentRepository {
                 if db_err.is_unique_violation() {
                     return DbError::DuplicateKey {
                         entity: "Agent".to_string(),
+                        constraint: db_err.constraint().map(str::to_owned),
                     };
                 }
             }
@@ -750,6 +751,7 @@ impl AgentRepository {
                 if db_err.is_unique_violation() {
                     return DbError::DuplicateKey {
                         entity: "Agent".to_string(),
+                        constraint: db_err.constraint().map(str::to_owned),
                     };
                 }
             }
@@ -832,6 +834,7 @@ impl AgentRepository {
                 if db_err.is_unique_violation() {
                     return DbError::DuplicateKey {
                         entity: "Agent".to_string(),
+                        constraint: db_err.constraint().map(str::to_owned),
                     };
                 }
             }
@@ -2075,6 +2078,7 @@ impl AgentRepository {
                     "agents.public_key derived for oauth_clients {client_row_id} is held by a \
                      non-derived agent; refusing to adopt it as an OAuth principal"
                 ),
+                constraint: None,
             })?
         };
 

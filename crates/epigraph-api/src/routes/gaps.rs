@@ -165,7 +165,7 @@ pub async fn surface_gaps(
         )
         .await
         .map_err(|e| {
-            if crate::errors::is_insufficient_privilege(&e) {
+            if crate::errors::db_is_insufficient_privilege(&e) {
                 tracing::warn!(
                     target: "tenancy.scoped_write",
                     handler = "surface_gaps",

@@ -535,7 +535,7 @@ async fn test_duplicate_public_key_rejected(pool: PgPool) {
     // Assert
     assert!(result.is_err());
     match result.unwrap_err() {
-        DbError::DuplicateKey { entity } => {
+        DbError::DuplicateKey { entity, .. } => {
             assert_eq!(entity, "Agent");
         }
         other => panic!("Expected DuplicateKey error, got: {:?}", other),

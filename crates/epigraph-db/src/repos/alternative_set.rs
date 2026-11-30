@@ -43,6 +43,7 @@
 //! set is shaped by a row the caller cannot see, but only ever *narrowed* by
 //! it, which is the fail-closed direction and discloses nothing.
 
+use crate::errors::DbError;
 use uuid::Uuid;
 
 use crate::visibility::Viewer;
@@ -75,7 +76,7 @@ impl AlternativeSetRepository {
     ///
     /// # Errors
     ///
-    /// Returns the underlying [`sqlx::Error`] if the query fails.
+    /// Returns a [`DbError`] if the query fails.
     pub async fn scan_candidates<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &Viewer,
@@ -83,7 +84,7 @@ impl AlternativeSetRepository {
         min_strength: f64,
         exclude_settled: bool,
         surface_reconsiderations: bool,
-    ) -> Result<Vec<AlternativePairRow>, sqlx::Error> {
+    ) -> Result<Vec<AlternativePairRow>, DbError> {
         // $1..$4 are the caller's binds; $5 is the viewer group array.
         //
         // The three markers sit in the CTE's WHERE, not in the outer query:

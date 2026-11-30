@@ -438,7 +438,7 @@ pub async fn add_method(
     let mut tx = state.write_as(&viewer, "add_method").await?;
     let method_id = epigraph_db::MethodRepository::insert(&mut *tx, &method)
         .await
-        .map_err(|e| method_write_failed("Failed to insert method", e.into()))?;
+        .map_err(|e| method_write_failed("Failed to insert method", e))?;
 
     // Link capabilities. A failed link aborts the transaction, so it is an
     // error for the whole write rather than a link skipped and still counted.
@@ -447,7 +447,7 @@ pub async fn add_method(
         for cap in capabilities {
             epigraph_db::MethodRepository::link_capability(&mut *tx, method_id, cap, 1, 0)
                 .await
-                .map_err(|e| method_write_failed("Failed to link capability", e.into()))?;
+                .map_err(|e| method_write_failed("Failed to link capability", e))?;
             caps_linked += 1;
         }
     }

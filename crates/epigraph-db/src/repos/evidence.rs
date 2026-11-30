@@ -765,6 +765,7 @@ impl EvidenceRepository {
     fn duplicate() -> DbError {
         DbError::DuplicateKey {
             entity: "entity".to_string(),
+            constraint: None,
         }
     }
 
