@@ -987,6 +987,9 @@ async fn workflow_row(pool: &PgPool, visibility: &str, owner: Uuid) -> Uuid {
 /// not read is refused and writes nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_fresh_ingest_is_listed_as_recorded_and_an_old_one_as_derived(pool: PgPool) {
+    // Migration 365 (#1224): a public ingest needs a licence that permits
+    // retention; the fixture stands in for the operator who records it.
+    viewer_fixture::papers_default_to_an_open_licence(&pool).await;
     let state = app_role_state(&pool).await;
     let server = app_role_mcp_server(&state);
     let operator = human(&pool, "Operator Fixture").await;
