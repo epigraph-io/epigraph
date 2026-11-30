@@ -1717,7 +1717,27 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "sqlx::query(?).execute",
             "sqlx::query(UPDATE).execute",
             "sqlx::query(UPDATE).execute",
+            // The idempotency key's lock, the record found under it, and the
+            // response stored before COMMIT with the record re-read on a
+            // conflict (migration 380, backlog 7849aac6): on the same stamped
+            // claim-write transaction, whose row security admits only the
+            // caller's own records (`principal_id = epigraph_principal_id()`),
+            // keyed on the viewer's own principal.
+            "SubmitIdempotencyRepository::find",
+            "SubmitIdempotencyRepository::find",
+            "SubmitIdempotencyRepository::lock",
+            "SubmitIdempotencyRepository::record",
         ],
+    ),
+    // stamped: submit.rs::stored_submission reads the caller's own
+    // idempotency record (migration 380, backlog 7849aac6) on a claim-write
+    // transaction stamped with this viewer, and rolls it back; 380's row
+    // security admits only rows whose `principal_id` is the session
+    // principal, and the key it asks for is the viewer's own principal's.
+    (
+        "submit.rs",
+        "stored_submission",
+        &["SubmitIdempotencyRepository::find"],
     ),
     // write: workflows.rs's ingest helpers run on the caller-stamped
     // transaction; the lineage anchors are workflows rows, read under row
