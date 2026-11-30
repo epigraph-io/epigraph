@@ -2428,6 +2428,10 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // that creates them; no tenancy columns, so reached through
     // AGENT_IDENTITY_TABLES below.
     "agent_identity_links",
+    // Packet-submit idempotency records (380, backlog 7849aac6): FORCEd by the
+    // migration that creates them; no tenancy columns, so reached through
+    // SUBMIT_IDEMPOTENCY_TABLES below.
+    "submit_idempotency_records",
 ];
 
 /// The ten non-`tier_a` members 079 FORCEs, named so the arithmetic below is
@@ -2550,6 +2554,10 @@ const AGENT_SCOPE_TABLES: &[&str] = &["agent_scopes"];
 /// them, none of the earlier kinds, and carrying no `visibility` /
 /// `owner_group_id` columns, so they do not join `tier_a`.
 const PAPER_INGEST_RECORD_TABLES: &[&str] = &["paper_ingest_records"];
+/// The packet-submit idempotency records (380), FORCEd by the migration that
+/// creates them, none of the earlier kinds, and carrying no `visibility` /
+/// `owner_group_id` columns, so they do not join `tier_a`.
+const SUBMIT_IDEMPOTENCY_TABLES: &[&str] = &["submit_idempotency_records"];
 
 /// **D4, locked.** The FORCEd set is exactly 062's `tier_a` ∪ the control
 /// tables ∪ the privatization tables, and it is exactly what the catalog
@@ -2631,6 +2639,7 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
         .chain(GROUP_INVITATION_TABLES.iter().map(|s| (*s).to_string()))
         .chain(AGENT_SCOPE_TABLES.iter().map(|s| (*s).to_string()))
         .chain(PAPER_INGEST_RECORD_TABLES.iter().map(|s| (*s).to_string()))
+        .chain(SUBMIT_IDEMPOTENCY_TABLES.iter().map(|s| (*s).to_string()))
         .collect();
     let declared: BTreeSet<String> = FORCE_PROTECTED_SET
         .iter()

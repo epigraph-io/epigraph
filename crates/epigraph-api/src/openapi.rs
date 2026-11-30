@@ -22,8 +22,8 @@ use utoipa::openapi::{self};
 use utoipa::{Modify, OpenApi};
 
 use crate::routes::admin::{
-    CacheStats, ChallengeStats, ConfigSummary, EventBusStats, PropagationStats, SecurityStats,
-    SystemStats, WebhookStats,
+    ChallengeStats, ConfigSummary, EventBusStats, PropagationStats, SecurityStats, SystemStats,
+    WebhookStats,
 };
 use crate::routes::challenge::{ChallengeResponse, SubmitChallengeRequest};
 use crate::routes::claims::{
@@ -140,7 +140,6 @@ use workflow_schema_stubs::{
             SystemStats,
             EventBusStats,
             PropagationStats,
-            CacheStats,
             ChallengeStats,
             SecurityStats,
             WebhookStats,

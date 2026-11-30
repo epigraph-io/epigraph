@@ -165,7 +165,10 @@ DECLARE t text;
           'paper_ingest_records',
           -- ---- agent identity links (371) --------------------------------
           -- FORCEd by 371 at creation, same precedent and reason.
-          'agent_identity_links'];
+          'agent_identity_links',
+          -- ---- packet-submit idempotency records (380) ------------------
+          -- FORCEd by 380 at creation, same precedent and reason.
+          'submit_idempotency_records'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

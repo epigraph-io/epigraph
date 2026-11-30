@@ -402,6 +402,23 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          non-superuser role, 371 grants DELETE to nobody, and its guard refuses DELETE and \
          TRUNCATE for every role, a superuser included, short of disabling triggers.",
     ),
+    // ---- Migration 380: packet-submit idempotency records. ----------------
+    (
+        "submit_idempotency_records",
+        "UPDATE",
+        "A submit's idempotency record (380) is written once, on the submit's own \
+         transaction, and answers every repeat of its key; nothing edits it. Under FORCE \
+         the absent UPDATE policy default-denies every non-superuser role, and 380 grants \
+         the application SELECT and INSERT only.",
+    ),
+    (
+        "submit_idempotency_records",
+        "DELETE",
+        "A submit's idempotency record (380) is never deleted by the application; no \
+         retention runs yet (380's header). Under FORCE the absent DELETE policy \
+         default-denies every non-superuser role, and 380 grants the application SELECT \
+         and INSERT only.",
+    ),
 ];
 
 /// Every relation the migrations FORCE.
@@ -488,6 +505,8 @@ const PROTECTED: &[&str] = &[
     "paper_ingest_records",
     // Migration 371 (backlog 44146638): 356's posture, privileged policies only.
     "agent_identity_links",
+    // Migration 380 (backlog 7849aac6): each principal's own rows only.
+    "submit_idempotency_records",
 ];
 
 // ===========================================================================
