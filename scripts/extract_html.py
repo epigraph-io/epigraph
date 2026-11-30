@@ -15,14 +15,21 @@ SCOPE — structure recovery only:
   * HTML collapses each section's prose into a single text blob (no reliable
     paragraph boundaries in arbitrary HTML), so each Section maps to exactly
     ONE Paragraph. (CNXML, by contrast, preserves real <para> boundaries.)
-  * <math>/MathML is SKIPPED by the parser (SKIP_TAGS); equations are not
-    extracted. Flagged limitation, acceptable for structure recovery.
+  * <math>/MathML: by default (--equations=off) it is SKIPPED (SKIP_TAGS)
+    and equations are not extracted, so the default output is byte-identical
+    to the parser's historical output. --equations=tex keeps each equation
+    inline as $<tex>$ (alttext, a TeX annotation, or linearised presentation
+    MathML; '[equation]' when it cannot be linearised; see lib/mathml.py) and
+    records equation_mode: tex in the metadata. Paragraph boundaries are the
+    same in both modes.
 
 Usage:
     python3 scripts/extract_html.py https://arxiv.org/html/2603.04139v1 \
         --output extractions/
     python3 scripts/extract_html.py path/to/page.html --from-file \
         --uri https://arxiv.org/html/2603.04139v1 --output extractions/
+    python3 scripts/extract_html.py https://arxiv.org/html/2603.04139v1 \
+        --equations=tex --output extractions/
 
 --output (the directory the JSON is written to) is required; there is no
 default location.
@@ -37,6 +44,7 @@ import json
 import re
 import sys
 import urllib.request
+import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -48,6 +56,7 @@ from lib.document_extraction import (  # noqa: E402
     ParagraphOut,
     SectionOut,
 )
+from lib.mathml import EQUATION_MODES, EQUATIONS_HELP, check_equation_mode, render_math  # noqa: E402
 
 
 class _ParsedSection:
@@ -62,16 +71,23 @@ class _ParsedSection:
 class HTMLTextExtractor(HTMLParser):
     """Minimal HTML-to-text parser preserving section structure.
 
-    Verbatim port of V2 HTMLTextExtractor: <math> is in SKIP_TAGS so equations
-    are dropped; h1=title, h2-h4=section boundaries; abstract + author blocks
-    detected by class/id substring.
+    Port of V2 HTMLTextExtractor: h1=title, h2-h4=section boundaries; abstract
+    + author blocks detected by class/id substring. <math> stays in SKIP_TAGS,
+    so with equations="off" (the default) equations are dropped exactly as in
+    V2. With equations="tex" a <math> outside any skipped region is rebuilt as
+    an element tree and its render_math text is added where the element stood;
+    a <math> inside a skipped region (nav, footer, ...) is still skipped.
     """
 
     SKIP_TAGS = {"script", "style", "nav", "footer", "header", "noscript", "svg", "math"}
     HEADING_TAGS = {"h1", "h2", "h3", "h4"}
 
-    def __init__(self):
+    def __init__(self, equations: str = "off"):
         super().__init__()
+        self._equations = check_equation_mode(equations)
+        # Open elements of the <math> being captured (equations="tex"); [0] is
+        # the <math> itself. Empty when not inside a captured equation.
+        self._math_stack: list[ET.Element] = []
         self.title = ""
         self.authors = ""
         self.abstract = ""
@@ -90,6 +106,13 @@ class HTMLTextExtractor(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
+        if self._math_stack:
+            el = ET.SubElement(self._math_stack[-1], tag, {k: v or "" for k, v in attrs})
+            self._math_stack.append(el)
+            return
+        if tag == "math" and self._equations == "tex" and self._skip_depth == 0:
+            self._math_stack.append(ET.Element(tag, {k: v or "" for k, v in attrs}))
+            return
         if tag in self.SKIP_TAGS:
             self._skip_depth += 1
             return
@@ -111,6 +134,9 @@ class HTMLTextExtractor(HTMLParser):
             self._heading_buf = []
 
     def handle_endtag(self, tag):
+        if self._math_stack:
+            self._close_math_element(tag)
+            return
         if tag in self.SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
@@ -135,9 +161,36 @@ class HTMLTextExtractor(HTMLParser):
             if authors_text and not self.authors:
                 self.authors = authors_text
 
+    def _close_math_element(self, tag):
+        # Pop to the nearest open element of this name, which also closes any
+        # unclosed children (HTML need not be well formed). A stray end tag
+        # matches nothing and is ignored.
+        for i in range(len(self._math_stack) - 1, -1, -1):
+            if self._math_stack[i].tag == tag:
+                break
+        else:
+            return
+        root = self._math_stack[0]
+        del self._math_stack[i:]
+        if not self._math_stack:
+            self._add_text(render_math(root))
+
+    def _math_data(self, data):
+        cur = self._math_stack[-1]
+        if len(cur):
+            cur[-1].tail = (cur[-1].tail or "") + data
+        else:
+            cur.text = (cur.text or "") + data
+
     def handle_data(self, data):
+        if self._math_stack:
+            self._math_data(data)
+            return
         if self._skip_depth > 0:
             return
+        self._add_text(data)
+
+    def _add_text(self, data):
         text = data.strip()
         if not text:
             return
@@ -196,14 +249,16 @@ def _split_authors(joined: str) -> list[Author]:
     return [Author(name=n, roles=["author"]) for n in names] or [Author(name=joined, roles=["author"])]
 
 
-def html_to_document_extraction(html: str, url: str = "") -> DocumentExtractionOut:
+def html_to_document_extraction(html: str, url: str = "", equations: str = "off") -> DocumentExtractionOut:
     """Parse HTML and map to the live DocumentExtraction shape.
 
     arXiv: source_type=Paper, uri=url, doi=10.48550/arXiv.<id>; abstract becomes
     the (top-down) thesis; each recovered section -> one Section with one
     Paragraph (HTML has no reliable intra-section paragraph boundaries).
+    equations="tex" keeps <math> as $<tex>$ and adds equation_mode: tex to the
+    metadata; the default "off" output is unchanged.
     """
-    parser = HTMLTextExtractor()
+    parser = HTMLTextExtractor(equations=equations)
     parser.feed(html)
     parser.finalize()
 
@@ -239,6 +294,14 @@ def html_to_document_extraction(html: str, url: str = "") -> DocumentExtractionO
             )
         )
 
+    metadata = {
+        "extractor": "extract_html.py",
+        "extraction_stage": "structure_recovery_only",
+        "arxiv_id": arxiv_id or None,
+    }
+    if equations == "tex":
+        metadata["equation_mode"] = "tex"
+
     return DocumentExtractionOut(
         title=parser.title or (f"arXiv:{arxiv_id}" if arxiv_id else "Untitled"),
         source_type="Paper",
@@ -248,11 +311,7 @@ def html_to_document_extraction(html: str, url: str = "") -> DocumentExtractionO
         thesis=(parser.abstract or None),
         thesis_derivation="TopDown",
         sections=sections_out,
-        metadata={
-            "extractor": "extract_html.py",
-            "extraction_stage": "structure_recovery_only",
-            "arxiv_id": arxiv_id or None,
-        },
+        metadata=metadata,
     )
 
 
@@ -272,6 +331,7 @@ def main():
         "--output", "-o", required=True,
         help="Directory to write <name>_extraction.json to (required; no default)",
     )
+    ap.add_argument("--equations", choices=EQUATION_MODES, default="off", help=EQUATIONS_HELP)
     args = ap.parse_args()
 
     if args.from_file:
@@ -281,7 +341,7 @@ def main():
         url = args.input.strip()
         html = fetch_html(url)
 
-    doc = html_to_document_extraction(html, url).to_dict()
+    doc = html_to_document_extraction(html, url, equations=args.equations).to_dict()
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{_basename_for(url, doc['source']['title'])}_extraction.json"
