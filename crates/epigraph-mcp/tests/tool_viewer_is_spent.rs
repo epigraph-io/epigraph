@@ -1290,10 +1290,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // under the global plan's ids or hashes (scoped in its SQL), for a pre-246 ingest; then
     // `PaperRepository::public_twin_recorded_claims_conn`, what the document key's public row
     // recorded, gated and filtered to the group's own and public rows in its SQL.
+    //
+    // Staging 2026-11-30 (2): stamped: `WorkflowRepository::exists` (#1235, backlog b7354adc:
+    // the named ingest workflow must be readable on the walk's own stamped transaction, so
+    // `workflows` row security is the filter); audit: `AuthoredByRepository::record_paper_ingest`
+    // (#1235, migration 366's recorder definer on the same transaction, which resolves the human
+    // and snapshot itself and writes only the session principal's record); write:
+    // `record_source_digest` (#1241: migration 377's set-once
+    // `papers.source_digest` on the row this transaction got or created, row security admitting
+    // only a row the session reads; it returns a digest, never claim content).
     (
         "ingestion.rs",
         "walk_document",
         &[
+            "AuthoredByRepository::record_paper_ingest",
             "ClaimIngestRepository::record_signed_conn",
             "ClaimIngestRepository::record_signed_conn",
             "ClaimRepository::lock_new_content_hash_agents",
@@ -1306,6 +1316,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "PaperRepository::get_or_create_stored",
             "PaperRepository::licence",
             "ReasoningTraceRepository::create",
+            "WorkflowRepository::exists",
             "begin_ingest_tx",
             "begin_ingest_tx",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
@@ -1315,6 +1326,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ingest_plan_for_scope",
             "label_resolved_claim",
             "persist_planned_claim",
+            "record_source_digest",
             "resolve_ingest_visibility",
             "spawn_ingest_embeds",
         ],
@@ -1394,6 +1406,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; audit: `workflow_authority::record_workflow_write`
     // (a rival-workflow pair, backlog 41d7b27a; its gate `rival_workflows_gate` reads both
     // workflows through the viewer).
+    // authority: `GroupMembershipRepository::session_can_write_group_conn` (#1255, backlog
+    // 0239f852: for a non-public rival workflow, whether the stamped session writes its owner
+    // group, read from the session's own writable set; one boolean, no row). The workflows
+    // themselves are read through the viewer.
+    (
+        "link_alternative.rs",
+        "rival_workflows_gate",
+        &["GroupMembershipRepository::session_can_write_group_conn"],
+    ),
     (
         "link_alternative.rs",
         "do_link_alternative",
@@ -1435,6 +1456,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `EntityTypeRepository::get_by_name_conn`; audit:
     // `workflow_authority::record_workflow_write`.
     // `workflow_authority::require_workflow_authority` now takes the viewer (its own entry).
+    // authority: `GroupMembershipRepository::session_can_write_group_conn` (#1255, backlog
+    // 0239f852: whether the stamped session writes a non-public workflow endpoint's owner group,
+    // read from the session's own writable set; one boolean, no row).
     (
         "link_hierarchical.rs",
         "do_link_hierarchical",
@@ -1445,6 +1469,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::owned_by_session",
             "EdgeRepository::reaches_in_force_conn",
             "EntityTypeRepository::get_by_name_conn",
+            "GroupMembershipRepository::session_can_write_group_conn",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::head_by_canonical",
@@ -1537,6 +1562,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::emit_verb_edge_best_effort",
             "foreign_attach::is_foreign_public_claim",
         ],
+    ),
+    // stamped: `PaperRepository::source_digest` (#1241: migration 377's digest
+    // of the one paper row the same stamped read already found through the viewer; `papers` has
+    // row security, and the answer is one BLAKE3 hex string, never claim content).
+    (
+        "paper_queries.rs",
+        "query_paper",
+        &["PaperRepository::source_digest"],
     ),
     // write: `EdgeRepository::create_signed`, `PerspectiveRepository::create`. Raw pool: both
     // writes run on `server.pool` (registered in `raw_pool_register.rs`).
