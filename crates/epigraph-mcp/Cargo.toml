@@ -110,7 +110,7 @@ epigraph-db = { workspace = true, features = ["test-support"] }
 epigraph-ingest = { workspace = true }
 reqwest = { workspace = true }
 blake3 = { workspace = true }
-tower = "0.5"
+tower = { workspace = true }
 # `tokio::time::pause` for the session keep-alive tests
 # (`tests/mcp_session_keep_alive.rs`), which wait out minutes of virtual time.
 tokio = { workspace = true, features = ["test-util"] }
