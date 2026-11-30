@@ -995,6 +995,19 @@ pub struct RecallParams {
     )]
     #[serde(default)]
     pub route: Option<RecallRouteParam>,
+
+    #[schemars(
+        description = "When true, also return `historical`: up to 10 RETIRED claims \
+                       (superseded, merged or withdrawn) you may read, each {claim_id, content, \
+                       retired: true, successor_id (when a readable claim replaced it), leg: \
+                       \"lineage\" (a predecessor of a claim on this page) or \"lexical\" (its \
+                       own text matches the query, within tags/agent_id/since/theme scope), \
+                       score}. Every historical score is below the lowest score in `results`, \
+                       which still holds current claims only. Not gated by min_truth. Default \
+                       false: no `historical` key, byte-identical to recall without it."
+    )]
+    #[serde(default)]
+    pub include_superseded: Option<bool>,
 }
 
 /// The spelling of `recall`'s `route` parameter (backlog a47df8ed); see

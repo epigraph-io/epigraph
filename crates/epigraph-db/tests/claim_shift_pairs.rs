@@ -1,12 +1,13 @@
-//! `ClaimRepository::shifted_pairs_among` (backlog 3e52ecff): the
-//! viewer-scoped read behind `recall`'s temporal-succession re-rank.
+//! `ClaimRepository::shifted_pairs_among` (backlog 3e52ecff) and
+//! `ClaimRepository::search_retired_lexical_scoped` (backlog 3ea542cf): the
+//! two viewer-scoped reads `recall` adds.
 //!
 //! These run on the `#[sqlx::test]` superuser connection, where no row
 //! security filters anything, so every "absent" below is the in-query viewer
-//! predicate's work alone. The MCP tests run the same read on the
+//! predicate's work alone. The MCP tests run the same reads on the
 //! application role.
 
-use epigraph_db::repos::ShiftedPair;
+use epigraph_db::repos::{RetiredLexicalScope, ShiftedPair};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::ClaimRepository;
 use sqlx::PgPool;
@@ -99,5 +100,91 @@ async fn shifted_pairs_among_answers_readable_in_force_pairs_on_the_page_only(po
     assert!(
         pairs(&pool, &member_v, &[a]).await.is_empty(),
         "one id, no pair"
+    );
+}
+
+async fn retired_ids(pool: &PgPool, viewer: &Viewer, scope: RetiredLexicalScope<'_>) -> Vec<Uuid> {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let mut ids: Vec<Uuid> =
+        ClaimRepository::search_retired_lexical_scoped(&mut conn, viewer, "brindlewort", scope, 50)
+            .await
+            .expect("search")
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+    ids.sort();
+    ids
+}
+
+/// Each scope field narrows the retired lexical search on its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn search_retired_lexical_scoped_applies_each_scope_field(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "retired-scope").await;
+    let (other, _) = fixture::seed_agent_with_group(&pool, "retired-scope-other").await;
+    let tagged = fixture::seed_public_claim(&pool, agent, "brindlewort retired tagged").await;
+    let by_other = fixture::seed_public_claim(&pool, other, "brindlewort retired other").await;
+    let old = fixture::seed_public_claim(&pool, agent, "brindlewort retired old").await;
+    sqlx::query("UPDATE claims SET labels = ARRAY['scope-tag'] WHERE id = $1")
+        .bind(tagged)
+        .execute(&pool)
+        .await
+        .expect("tag");
+    sqlx::query("UPDATE claims SET created_at = now() - interval '30 days' WHERE id = $1")
+        .bind(old)
+        .execute(&pool)
+        .await
+        .expect("age");
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = ANY($1)")
+        .bind(vec![tagged, by_other, old])
+        .execute(&pool)
+        .await
+        .expect("retire");
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+
+    let found = |scope: RetiredLexicalScope<'static>| retired_ids(&pool, &viewer, scope);
+    let sorted = |mut v: Vec<Uuid>| {
+        v.sort();
+        v
+    };
+
+    assert_eq!(
+        found(RetiredLexicalScope::default()).await,
+        sorted(vec![tagged, by_other, old]),
+        "CALIBRATION: unscoped finds all three"
+    );
+    static TAGS: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| vec!["scope-tag".to_string()]);
+    assert_eq!(
+        found(RetiredLexicalScope {
+            tags: Some(TAGS.as_slice()),
+            ..Default::default()
+        })
+        .await,
+        vec![tagged]
+    );
+    assert_eq!(
+        found(RetiredLexicalScope {
+            agent_id: Some(other),
+            ..Default::default()
+        })
+        .await,
+        vec![by_other]
+    );
+    assert_eq!(
+        found(RetiredLexicalScope {
+            since: Some(chrono::Utc::now() - chrono::Duration::days(1)),
+            ..Default::default()
+        })
+        .await,
+        sorted(vec![tagged, by_other])
+    );
+    assert_eq!(
+        found(RetiredLexicalScope {
+            theme_id: Some(Uuid::new_v4()),
+            ..Default::default()
+        })
+        .await,
+        Vec::<Uuid>::new(),
+        "an unknown theme matches nothing"
     );
 }

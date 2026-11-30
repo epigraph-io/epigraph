@@ -678,6 +678,7 @@ async fn plain_recall_lens_attaches_diverging_belief(pool: PgPool) {
                 epistemic_partition: false,
                 diversity_radius: None,
                 route: None,
+                include_superseded: None,
             },
         )
     };
@@ -816,6 +817,7 @@ async fn plain_recall_lens_degrades_one_bad_claim_without_failing_page(pool: PgP
             epistemic_partition: false,
             diversity_radius: None,
             route: None,
+            include_superseded: None,
         },
     )
     .await

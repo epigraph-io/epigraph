@@ -197,7 +197,7 @@ pub use claim_context::{
     ContextPaperRow, CONTEXT_EPISTEMIC_RELATIONSHIPS,
 };
 pub use claim_history::{
-    PredecessorHit, RetiredLexicalHit, MAX_HISTORY_ROWS, MAX_PREDECESSOR_DEPTH,
+    PredecessorHit, RetiredLexicalHit, RetiredLexicalScope, MAX_HISTORY_ROWS, MAX_PREDECESSOR_DEPTH,
 };
 pub use claim_id_prefix::{
     id_prefix_bounds, ClaimIdPrefixMatch, ClaimIdPrefixRepository, ID_PREFIX_CONTENT_CHARS,
