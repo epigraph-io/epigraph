@@ -36,9 +36,19 @@
 --   * no agent (NULL: an unstamped session) or a PRIVILEGED session
 --     (`epigraph_bypass()`, the maintenance role or a superuser: the admin
 --     path): returns. The door's other checks decide, as before;
---   * a HUMAN (a registered human operator, or `agent_type` 'human' / 'role',
---     356's guard's definition, so a human is never given a scope and never
---     needs one): returns. Humans keep membership semantics;
+--   * a HUMAN or a ROLE NODE: returns. A human is a REGISTERED human
+--     operator (`epigraph_is_human_operator`, `human_operators`, which only
+--     maintenance writes) and a role node is one the role catalog names
+--     (`platform_roles.role_node_id`). NEVER `agents.agent_type`: 001
+--     defaults it to 'human' and `AgentRepository::create` never sets it, so
+--     every agent created that way would be exempt (309's header keys
+--     human-ness off it for the same reason), and the application role can
+--     INSERT an agent of any type. Nor a human `oauth_clients` row (the
+--     application role can INSERT one: keyed on it, the exemption fails
+--     open). 356's grant guard is restated on the same key (section 3a), so
+--     the two agree: whoever is charged here can be given a scope, and
+--     whoever cannot be given one is exempt here. Humans keep membership
+--     semantics;
 --   * under any isolation level but READ COMMITTED: refused AGS01. The
 --     declared row is read through the transaction's snapshot, and under
 --     REPEATABLE READ or SERIALIZABLE that is the transaction's first, so a
@@ -152,6 +162,14 @@
 -- (`epigraph_maintenance`), ACL, volatility and pinned search path; the
 -- ownership block re-states the owner anyway.
 --
+-- 3a. 356's grant guard (`epigraph_agent_scopes_guard`, AGS02) is restated
+-- from 356's body with its one human test re-keyed the way section 2 keys
+-- the exemption: it refuses a scope for a registered human operator or a
+-- catalogued role node, and no longer for an `agents` row merely typed
+-- 'human' or 'role'. Otherwise an agent created without a type would be
+-- charged by the doors and could never be given a row. This is a change to
+-- what a MAINTENANCE grant admits, armed or not; it changes no write door.
+--
 -- ===================================================================
 -- 4. DISARMED IS TODAY'S BEHAVIOUR, BYTE FOR BYTE
 -- ===================================================================
@@ -172,6 +190,9 @@
 -- reads). A WHEN needs a function every writing role may EXECUTE (each
 -- definer owner included), so it is left for a later change; measure a bulk
 -- maintenance edge rewrite before relying on it.
+-- The one change disarmed is section 3a's: a maintenance grant to an
+-- agent typed 'human' or 'role' that is not a registered human or a
+-- catalogued role node is admitted where 356 refused it AGS02.
 --
 -- ===================================================================
 -- 5. ARMING (an operator step; NOT done here)
@@ -198,6 +219,13 @@
 --     they need rows like any other;
 --   * claim_write is enforced with this switch alone (section 3's claim
 --     row doors), whether or not the operator binding is armed;
+--   * every agent identity that writes and is NOT a registered human
+--     operator or a catalogued role node is charged, whatever its
+--     `agent_type` (section 2): count first the writing agents with no
+--     `human_operators` row whose `agent_type` is 'human' or 'role', or that
+--     hold a human `oauth_clients` row. Each is newly charged (before 370 the
+--     356 guard would not even grant it a scope); a person among them is
+--     registered as a human operator, every other one is granted its rows.
 --
 -- Record today's effective grants as declared rows first (backlog 4331effc's
 -- `seed --from-memberships`), measure the refusals on a staging copy, then arm.
@@ -212,7 +240,7 @@
 -- 6. PRECONDITION, DEPLOY ORDER AND UNDO
 -- ===================================================================
 --
--- PRECONDITION: the three bodies in place must be the ones this file
+-- PRECONDITION: the four bodies in place must be the ones this file
 -- restates (md5 of `prosrc` above); over any other body this file raises
 -- 55000 and changes nothing, so it never silently discards another
 -- migration's restatement.
@@ -221,8 +249,8 @@
 -- A binary that answers AGS01 as 403 is only needed before ARMING.
 --
 -- UNDO: `docs/runbooks/370-undo.sql` drops the five triggers and the three
--- new functions and restates 361's writer scope and 354's two acts byte for
--- byte; run it BEFORE `361-undo.sql`, `356-undo.sql` and `354-undo.sql`.
+-- new functions and restates 361's writer scope, 354's two acts and 356's
+-- grant guard byte for byte; run it BEFORE `361-undo.sql`, `356-undo.sql` and `354-undo.sql`.
 -- **Applied to throwaway databases only, NOT to any deployed database.**
 SET LOCAL lock_timeout = '3s';
 
@@ -231,6 +259,7 @@ DECLARE
     v_ws text;
     v_pub text;
     v_share text;
+    v_guard text;
 BEGIN
     SELECT pg_catalog.md5(p.prosrc) INTO v_ws FROM pg_catalog.pg_proc p
      WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_require_writer_scope(uuid, uuid)');
@@ -239,15 +268,18 @@ BEGIN
     SELECT pg_catalog.md5(p.prosrc) INTO v_share FROM pg_catalog.pg_proc p
      WHERE p.oid = pg_catalog.to_regprocedure(
                'public.epigraph_share_claims_with_team(uuid[], uuid, text)');
-    IF (v_ws, v_pub, v_share) IS DISTINCT FROM
+    SELECT pg_catalog.md5(p.prosrc) INTO v_guard FROM pg_catalog.pg_proc p
+     WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_agent_scopes_guard()');
+    IF (v_ws, v_pub, v_share, v_guard) IS DISTINCT FROM
        ('11dae73d40e89ed63d540f18c7b1e46d', '6be48ddb5a73273f97868cac91d1dfc1',
-        '442935f9779c1ab905d1e5618384fabc') THEN
+        '442935f9779c1ab905d1e5618384fabc', '9834cc47a014c44e17e3f8acd4903ee4') THEN
         RAISE EXCEPTION '370: epigraph_require_writer_scope (prosrc md5 %), '
-                        'epigraph_publicize_claims (%) or epigraph_share_claims_with_team (%) '
-                        'is not the body 370 re-states (361''s, 354''s, 354''s). Another '
-                        'migration re-bodied it; nothing was changed',
+                        'epigraph_publicize_claims (%), epigraph_share_claims_with_team (%) '
+                        'or epigraph_agent_scopes_guard (%) is not the body 370 re-states '
+                        '(361''s, 354''s, 354''s, 356''s). Another migration re-bodied it; '
+                        'nothing was changed',
                         COALESCE(v_ws, '(absent)'), COALESCE(v_pub, '(absent)'),
-                        COALESCE(v_share, '(absent)')
+                        COALESCE(v_share, '(absent)'), COALESCE(v_guard, '(absent)')
             USING ERRCODE = '55000',
                   HINT = 'Re-state the MERGED body in a later migration instead.';
     END IF;
@@ -275,9 +307,12 @@ BEGIN
     IF p_agent IS NULL OR public.epigraph_bypass() THEN
         RETURN;
     END IF;
+    -- A human is a REGISTERED operator, and a role node is a catalogued one;
+    -- never `agents.agent_type`, which 001 defaults to 'human' for every row
+    -- (309's rule): keyed on it, every agent created without a type would
+    -- be exempt.
     IF public.epigraph_is_human_operator(p_agent)
-       OR EXISTS (SELECT 1 FROM public.agents a
-                   WHERE a.id = p_agent AND a.agent_type IN ('human', 'role')) THEN
+       OR EXISTS (SELECT 1 FROM public.platform_roles r WHERE r.role_node_id = p_agent) THEN
         RETURN;
     END IF;
     IF current_setting('transaction_isolation') <> 'read committed' THEN
@@ -322,6 +357,81 @@ BEGIN
                                                 p_class);
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_require_session_agent_scope(uuid, text) FROM PUBLIC;
+
+-- ===================================================================
+-- 356's grant guard, on the check's human key (section 3a)
+-- ===================================================================
+CREATE OR REPLACE FUNCTION public.epigraph_agent_scopes_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'DELETE' OR TG_OP = 'TRUNCATE' THEN
+        RAISE EXCEPTION 'AGS02: agent_scopes rows are append-only (migration 356); % refused. '
+                        'End a scope with epigraph_agent_scope_revoke', TG_OP
+            USING ERRCODE = '55000';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.revoked_at IS NOT NULL OR NEW.revoked_by IS NOT NULL
+           OR NEW.revoke_reason IS NOT NULL THEN
+            RAISE EXCEPTION 'AGS02: a scope is recorded live; end it with '
+                            'epigraph_agent_scope_revoke'
+                USING ERRCODE = '55000';
+        END IF;
+        IF NEW.granted_by IS DISTINCT FROM session_user::text
+           OR NEW.created_at IS DISTINCT FROM now() THEN
+            RAISE EXCEPTION 'AGS02: granted_by and created_at are recorded by the database (the '
+                            'writing login, now()); a grant does not supply them'
+                USING ERRCODE = '55000';
+        END IF;
+        IF NEW.valid_from < now() - interval '1 minute' THEN
+            RAISE EXCEPTION 'AGS02: a scope is never back-dated (valid_from % is before now)',
+                            NEW.valid_from
+                USING ERRCODE = '55000';
+        END IF;
+        -- 370: a human is a registered operator, a role node a catalogued
+        -- one, never `agent_type` (001 defaults it to 'human'), the key 370's
+        -- check exempts on.
+        IF public.epigraph_is_human_operator(NEW.agent_id)
+           OR EXISTS (SELECT 1 FROM public.platform_roles r
+                       WHERE r.role_node_id = NEW.agent_id) THEN
+            RAISE EXCEPTION 'AGS02: % is a human or a role node; only an agent identity is '
+                            'given declared scopes', NEW.agent_id
+                USING ERRCODE = '55000';
+        END IF;
+        IF NEW.role_attachment_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM public.role_agents r
+                            WHERE r.id = NEW.role_attachment_id
+                              AND r.agent_id = NEW.agent_id
+                              AND r.detached_at IS NULL) THEN
+            RAISE EXCEPTION 'AGS02: role attachment % is not a live attachment of agent %',
+                            NEW.role_attachment_id, NEW.agent_id
+                USING ERRCODE = '55000';
+        END IF;
+        RETURN NEW;
+    END IF;
+    -- UPDATE: the one revoke, nothing else; a revoked row is final.
+    IF OLD.revoked_at IS NOT NULL THEN
+        RAISE EXCEPTION 'AGS02: scope % is revoked, and a revoke is final', OLD.id
+            USING ERRCODE = '55000';
+    END IF;
+    IF NEW.revoked_at IS NULL OR NEW.revoked_at <> now()
+       OR NEW.revoked_by IS DISTINCT FROM session_user::text
+       OR NEW.revoke_reason IS NULL OR length(btrim(NEW.revoke_reason)) = 0
+       OR (NEW.id, NEW.agent_id, NEW.group_id, NEW.action_class, NEW.valid_from, NEW.valid_to,
+           NEW.granted_by, NEW.reason, NEW.role_attachment_id, NEW.created_at)
+          IS DISTINCT FROM
+          (OLD.id, OLD.agent_id, OLD.group_id, OLD.action_class, OLD.valid_from, OLD.valid_to,
+           OLD.granted_by, OLD.reason, OLD.role_attachment_id, OLD.created_at) THEN
+        RAISE EXCEPTION 'AGS02: a scope is only ever revoked (revoked_at = now(), revoked_by = '
+                        'the revoking login, and a revoke_reason), nothing else; nothing was '
+                        'changed'
+            USING ERRCODE = '55000',
+                  HINT = 'Revoke it with epigraph_agent_scope_revoke and grant a new one.';
+    END IF;
+    RETURN NEW;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_agent_scopes_guard() FROM PUBLIC;
 
 -- The row doors' trigger body (section 3). INVOKER on purpose: it must see
 -- the role the statement runs as.

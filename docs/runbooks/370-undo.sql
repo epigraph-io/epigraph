@@ -17,8 +17,10 @@
 --     `epigraph_require_agent_scope(uuid, uuid, text)`);
 --   * re-states 361's body of `epigraph_require_writer_scope(uuid, uuid)` and
 --     354's bodies of `epigraph_publicize_claims(uuid[], text)` and
---     `epigraph_share_claims_with_team(uuid[], uuid, text)` byte for byte
---     (`CREATE OR REPLACE` keeps owner and grants).
+--     `epigraph_share_claims_with_team(uuid[], uuid, text)`, and 356's body
+--     of the grant guard `epigraph_agent_scopes_guard()`, byte for byte
+--     (`CREATE OR REPLACE` keeps owner and grants). From then on the guard
+--     again refuses a grant to any agent typed 'human' or 'role'.
 -- From then on no door reads `agent_scopes` or `agent_scope_arming`, armed
 -- or not (356's state). The declared rows and the switch stay (356's).
 --
@@ -38,6 +40,7 @@ DECLARE
     v_ws text;
     v_pub text;
     v_share text;
+    v_guard text;
 BEGIN
     SELECT pg_catalog.md5(p.prosrc) INTO v_ws FROM pg_catalog.pg_proc p
      WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_require_writer_scope(uuid, uuid)');
@@ -46,6 +49,8 @@ BEGIN
     SELECT pg_catalog.md5(p.prosrc) INTO v_share FROM pg_catalog.pg_proc p
      WHERE p.oid = pg_catalog.to_regprocedure(
                'public.epigraph_share_claims_with_team(uuid[], uuid, text)');
+    SELECT pg_catalog.md5(p.prosrc) INTO v_guard FROM pg_catalog.pg_proc p
+     WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_agent_scopes_guard()');
     IF v_ws IS NULL OR v_ws NOT IN ('bb4f779a0dcee9b1b8e0a4873a54c664',
                                     '11dae73d40e89ed63d540f18c7b1e46d') THEN
         RAISE EXCEPTION '370-undo: public.epigraph_require_writer_scope(uuid, uuid) is neither '
@@ -65,6 +70,13 @@ BEGIN
         RAISE EXCEPTION '370-undo: public.epigraph_share_claims_with_team(uuid[], uuid, text) is '
                         'neither 370''s body nor 354''s; found md5 %. Nothing was changed',
                         COALESCE(v_share, '(absent)')
+            USING ERRCODE = '55000';
+    END IF;
+    IF v_guard IS NULL OR v_guard NOT IN ('c626215a939cfcaba652f6093d041687',
+                                          '9834cc47a014c44e17e3f8acd4903ee4') THEN
+        RAISE EXCEPTION '370-undo: public.epigraph_agent_scopes_guard() is neither 370''s body '
+                        'nor 356''s; found md5 %. Nothing was changed',
+                        COALESCE(v_guard, '(absent)')
             USING ERRCODE = '55000';
     END IF;
 END $$;
@@ -592,5 +604,75 @@ BEGIN
 
     RETURN QUERY SELECT u.id, 'shared'::text FROM unnest(v_cls_ids) AS u(id) ORDER BY u.id;
 END $$;
+
+-- 356's grant guard, byte for byte.
+CREATE OR REPLACE FUNCTION public.epigraph_agent_scopes_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'DELETE' OR TG_OP = 'TRUNCATE' THEN
+        RAISE EXCEPTION 'AGS02: agent_scopes rows are append-only (migration 356); % refused. '
+                        'End a scope with epigraph_agent_scope_revoke', TG_OP
+            USING ERRCODE = '55000';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.revoked_at IS NOT NULL OR NEW.revoked_by IS NOT NULL
+           OR NEW.revoke_reason IS NOT NULL THEN
+            RAISE EXCEPTION 'AGS02: a scope is recorded live; end it with '
+                            'epigraph_agent_scope_revoke'
+                USING ERRCODE = '55000';
+        END IF;
+        IF NEW.granted_by IS DISTINCT FROM session_user::text
+           OR NEW.created_at IS DISTINCT FROM now() THEN
+            RAISE EXCEPTION 'AGS02: granted_by and created_at are recorded by the database (the '
+                            'writing login, now()); a grant does not supply them'
+                USING ERRCODE = '55000';
+        END IF;
+        IF NEW.valid_from < now() - interval '1 minute' THEN
+            RAISE EXCEPTION 'AGS02: a scope is never back-dated (valid_from % is before now)',
+                            NEW.valid_from
+                USING ERRCODE = '55000';
+        END IF;
+        IF public.epigraph_is_human_operator(NEW.agent_id)
+           OR EXISTS (SELECT 1 FROM public.agents a
+                       WHERE a.id = NEW.agent_id AND a.agent_type IN ('human', 'role')) THEN
+            RAISE EXCEPTION 'AGS02: % is a human or a role node; only an agent identity is '
+                            'given declared scopes', NEW.agent_id
+                USING ERRCODE = '55000';
+        END IF;
+        IF NEW.role_attachment_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM public.role_agents r
+                            WHERE r.id = NEW.role_attachment_id
+                              AND r.agent_id = NEW.agent_id
+                              AND r.detached_at IS NULL) THEN
+            RAISE EXCEPTION 'AGS02: role attachment % is not a live attachment of agent %',
+                            NEW.role_attachment_id, NEW.agent_id
+                USING ERRCODE = '55000';
+        END IF;
+        RETURN NEW;
+    END IF;
+    -- UPDATE: the one revoke, nothing else; a revoked row is final.
+    IF OLD.revoked_at IS NOT NULL THEN
+        RAISE EXCEPTION 'AGS02: scope % is revoked, and a revoke is final', OLD.id
+            USING ERRCODE = '55000';
+    END IF;
+    IF NEW.revoked_at IS NULL OR NEW.revoked_at <> now()
+       OR NEW.revoked_by IS DISTINCT FROM session_user::text
+       OR NEW.revoke_reason IS NULL OR length(btrim(NEW.revoke_reason)) = 0
+       OR (NEW.id, NEW.agent_id, NEW.group_id, NEW.action_class, NEW.valid_from, NEW.valid_to,
+           NEW.granted_by, NEW.reason, NEW.role_attachment_id, NEW.created_at)
+          IS DISTINCT FROM
+          (OLD.id, OLD.agent_id, OLD.group_id, OLD.action_class, OLD.valid_from, OLD.valid_to,
+           OLD.granted_by, OLD.reason, OLD.role_attachment_id, OLD.created_at) THEN
+        RAISE EXCEPTION 'AGS02: a scope is only ever revoked (revoked_at = now(), revoked_by = '
+                        'the revoking login, and a revoke_reason), nothing else; nothing was '
+                        'changed'
+            USING ERRCODE = '55000',
+                  HINT = 'Revoke it with epigraph_agent_scope_revoke and grant a new one.';
+    END IF;
+    RETURN NEW;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_agent_scopes_guard() FROM PUBLIC;
 
 COMMIT;

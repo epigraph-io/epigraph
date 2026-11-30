@@ -27,6 +27,10 @@
 //!   writes, first with the operator binding disarmed, then armed. The
 //!   `claim_write` agent is operated: its operator writes the group, so the
 //!   writer scope's own check admits it.
+//! * `armed_an_agent_of_the_default_type_is_charged_and_can_be_granted`: an
+//!   agent created with 001's default `agent_type` ('human') that is not a
+//!   registered human operator is refused with no row, is granted one, and
+//!   then writes; a catalogued role node is still refused a grant.
 //! * `armed_a_world_edge_is_charged_to_the_writers_group`: an edge written
 //!   `('public', world)` needs `edge_write` in the writer's own group.
 //! * `armed_a_cascade_delete_is_not_charged`: deleting an evidence row also
@@ -38,7 +42,8 @@
 //! * `disarmed_every_door_writes_as_before`: disarmed, the same agents with
 //!   no row at all write through every door.
 //! * `disarmed_the_restated_bodies_are_their_predecessors`: each restated
-//!   body minus its one inserted statement is its predecessor's text (md5).
+//!   body minus its one inserted statement (the guard: with its one re-keyed
+//!   test put back) is its predecessor's text (md5).
 //! * `armed_a_human_and_an_admin_session_are_unaffected`: armed, a human
 //!   operator with no row writes through every door, and a maintenance
 //!   session writes for an agent with no row.
@@ -46,9 +51,9 @@
 //!   itself is not executable by the application role, and the refusal
 //!   names no operator.
 //! * `the_370_undo_restores_the_bodies_and_drops_the_doors`: the undo
-//!   restores 361's and 354's bodies byte for byte (owner and ACL kept),
-//!   drops the five triggers and three functions, and a second run changes
-//!   nothing.
+//!   restores 361's, 354's and 356's bodies byte for byte (owner and ACL
+//!   kept), drops the five triggers and three functions, and a second run
+//!   changes nothing.
 //!
 //! # Verified to fail
 //!
@@ -61,6 +66,10 @@
 //!   `armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with`
 //!   writes where it must be refused (the claim row doors: in the
 //!   binding-disarmed pass).
+//! * The check's human test keyed on `agent_type` again: the default-typed
+//!   agent writes with no row in
+//!   `armed_an_agent_of_the_default_type_is_charged_and_can_be_granted`;
+//!   the guard keyed on it again: its grant is refused AGS02 there.
 //! * The UPDATE event, or the DELETE event, dropped from the evidence or the
 //!   edge trigger: the matching `EdgeUpdate` / `EvidenceDelete` /
 //!   `EdgeDelete` arm of the same test writes where it must be refused.
@@ -90,22 +99,36 @@ const FRAGMENT_WRITER_SCOPE: &str = "    -- 370: once armed, an agent writes a c
 const FRAGMENT_PUBLICIZE: &str = "    -- 370: once armed, an agent widens only a group it holds a live declared\n    -- share_publicize scope in (a no-op disarmed).\n    PERFORM public.epigraph_require_agent_scope(v_principal, o.g, 'share_publicize')\n       FROM unnest(v_owners) AS o(g) ORDER BY o.g;\n\n";
 const FRAGMENT_SHARE: &str = "    -- 370: once armed, an agent shares only out of a group it holds a live\n    -- declared share_publicize scope in (a no-op disarmed).\n    PERFORM public.epigraph_require_agent_scope(v_principal, v_home, 'share_publicize');\n\n";
 
-/// (signature, predecessor's md5 of `prosrc`, 370's inserted fragment).
-const RESTATED: [(&str, &str, &str); 3] = [
+/// 356's grant guard: the one human test 370 re-keys, before and after.
+const GUARD_356_HUMAN: &str = "        IF public.epigraph_is_human_operator(NEW.agent_id)\n           OR EXISTS (SELECT 1 FROM public.agents a\n                       WHERE a.id = NEW.agent_id AND a.agent_type IN ('human', 'role')) THEN\n";
+const GUARD_370_HUMAN: &str = "        -- 370: a human is a registered operator, a role node a catalogued\n        -- one, never `agent_type` (001 defaults it to 'human'), the key 370's\n        -- check exempts on.\n        IF public.epigraph_is_human_operator(NEW.agent_id)\n           OR EXISTS (SELECT 1 FROM public.platform_roles r\n                       WHERE r.role_node_id = NEW.agent_id) THEN\n";
+
+/// (signature, predecessor's md5 of `prosrc`, 370's text, the predecessor's
+/// text it replaces: empty for an inserted statement).
+const RESTATED: [(&str, &str, &str, &str); 4] = [
     (
         "public.epigraph_require_writer_scope(uuid, uuid)",
         "11dae73d40e89ed63d540f18c7b1e46d",
         FRAGMENT_WRITER_SCOPE,
+        "",
     ),
     (
         "public.epigraph_publicize_claims(uuid[], text)",
         "6be48ddb5a73273f97868cac91d1dfc1",
         FRAGMENT_PUBLICIZE,
+        "",
     ),
     (
         "public.epigraph_share_claims_with_team(uuid[], uuid, text)",
         "442935f9779c1ab905d1e5618384fabc",
         FRAGMENT_SHARE,
+        "",
+    ),
+    (
+        "public.epigraph_agent_scopes_guard()",
+        "9834cc47a014c44e17e3f8acd4903ee4",
+        GUARD_370_HUMAN,
+        GUARD_356_HUMAN,
     ),
 ];
 
@@ -636,6 +659,96 @@ async fn armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with(po
     }
 }
 
+/// An agent created WITHOUT an `agent_type` (001's default, 'human': what
+/// `AgentRepository::create` writes) that is not a registered human
+/// operator is an agent: armed, it is refused AGS01 with no row, it can be
+/// granted a scope (356's guard on 370's key), and with the row it writes.
+/// Before the re-keying it wrote with no row, and the grant was refused
+/// AGS02. A catalogued role node is still refused a grant.
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_an_agent_of_the_default_type_is_charged_and_can_be_granted(pool: PgPool) {
+    let w = world(&pool).await;
+    let legacy = Uuid::new_v4();
+    let pk: Vec<u8> = legacy.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query("INSERT INTO agents (id, public_key) VALUES ($1, $2)")
+        .bind(legacy)
+        .bind(&pk)
+        .execute(&pool)
+        .await
+        .expect("seed an agent with the default type");
+    let (agent_type, human): (String, bool) = sqlx::query_as(
+        "SELECT a.agent_type::text, public.epigraph_is_human_operator(a.id) \
+           FROM agents a WHERE a.id = $1",
+    )
+    .bind(legacy)
+    .fetch_one(&pool)
+    .await
+    .expect("read the seeded agent");
+    assert_eq!(
+        (agent_type.as_str(), human),
+        ("human", false),
+        "PREMISE: typed 'human' by default, and not a registered human operator"
+    );
+    sqlx::query(
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) VALUES ($1, $2, $3)",
+    )
+    .bind(legacy)
+    .bind(w.human)
+    .bind(w.g)
+    .execute(&pool)
+    .await
+    .expect("link the default-typed agent to the human");
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(w.g)
+    .bind(legacy)
+    .execute(&pool)
+    .await
+    .expect("the default-typed agent's writer row in its operator's group");
+    set_armed(&pool, true).await;
+    for binding in ["disarmed", "armed"] {
+        if binding == "armed" {
+            arm_binding(&pool).await;
+        }
+        for door in [Door::Claim, Door::Evidence] {
+            let r = write(&pool, &w, "epigraph_app", legacy, &[w.g], RC, door).await;
+            assert_ags01(
+                &r,
+                door.class(),
+                &format!("binding {binding}, default-typed agent, {door:?}, no row"),
+            );
+        }
+    }
+    let scopes = [
+        grant(&pool, legacy, w.g, "claim_write").await,
+        grant(&pool, legacy, w.g, "evidence_write").await,
+    ];
+    for door in [Door::Claim, Door::Evidence] {
+        let r = write(&pool, &w, "epigraph_app", legacy, &[w.g], RC, door).await;
+        assert_written(&r, &format!("default-typed agent, {door:?}, with its row"));
+    }
+    for scope in scopes {
+        revoke(&pool, scope).await;
+    }
+    // A catalogued role node (123's seeded `role:auditor`) is still refused
+    // a scope by the guard.
+    let mut c = session(&pool, "epigraph_maintenance").await;
+    let r = sqlx::query_scalar::<_, Uuid>(
+        "SELECT public.epigraph_agent_scope_grant(r.role_node_id, $1, 'claim_write', 'r', \
+                NULL, NULL, NULL) FROM platform_roles r WHERE r.key = 'role:auditor'",
+    )
+    .bind(w.g)
+    .fetch_one(&mut *c)
+    .await;
+    release(c).await;
+    assert!(
+        message_of(&r).starts_with("AGS02: ") && message_of(&r).contains("a role node"),
+        "a catalogued role node is refused a scope: {r:?}"
+    );
+}
+
 /// A `('public', world)` edge (an agent endpoint, 120's administrative arm)
 /// names no group; it is charged to the writer's own write group, which for
 /// an operated agent is its operator's personal group.
@@ -931,14 +1044,15 @@ async fn disarmed_every_door_writes_as_before(pool: PgPool) {
 /// predecessor did.
 #[sqlx::test(migrations = "../../migrations")]
 async fn disarmed_the_restated_bodies_are_their_predecessors(pool: PgPool) {
-    for (signature, predecessor, fragment) in RESTATED {
+    for (signature, predecessor, fragment, replaced) in RESTATED {
         let (count, stripped): (i32, String) = sqlx::query_as(
             "SELECT (length(p.prosrc) - length(replace(p.prosrc, $2, ''))) / length($2), \
-                    md5(replace(p.prosrc, $2, '')) \
+                    md5(replace(p.prosrc, $2, $3)) \
                FROM pg_proc p WHERE p.oid = to_regprocedure($1)",
         )
         .bind(signature)
         .bind(fragment)
+        .bind(replaced)
         .fetch_one(&pool)
         .await
         .unwrap_or_else(|e| panic!("{signature}: {e}"));
@@ -1055,15 +1169,15 @@ async fn trigger_exists(pool: &PgPool, table: &str, name: &str) -> bool {
     .expect("trigger lookup")
 }
 
-/// `docs/runbooks/370-undo.sql` restores 361's writer scope and 354's two
-/// acts byte for byte (owner and ACL kept), drops the five triggers and the
-/// three functions, and a second run changes nothing. Afterwards an armed
+/// `docs/runbooks/370-undo.sql` restores 361's writer scope, 354's two acts
+/// and 356's grant guard byte for byte (owner and ACL kept), drops the five
+/// triggers and the three functions, and a second run changes nothing. Afterwards an armed
 /// switch is read by no door.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_370_undo_restores_the_bodies_and_drops_the_doors(pool: PgPool) {
     let w = world(&pool).await;
     let mut before = Vec::new();
-    for (signature, predecessor, _) in RESTATED {
+    for (signature, predecessor, _, _) in RESTATED {
         let at_370 = catalog(&pool, signature).await.expect("present at 370");
         assert_ne!(
             at_370.0, predecessor,
@@ -1083,7 +1197,7 @@ async fn the_370_undo_restores_the_bodies_and_drops_the_doors(pool: PgPool) {
             .execute(&pool)
             .await
             .unwrap_or_else(|e| panic!("370-undo ({run} run): {e}"));
-        for ((signature, predecessor, _), at_370) in RESTATED.iter().zip(&before) {
+        for ((signature, predecessor, _, _), at_370) in RESTATED.iter().zip(&before) {
             let now = catalog(&pool, signature).await.expect("still present");
             assert_eq!(
                 &now.0, predecessor,
