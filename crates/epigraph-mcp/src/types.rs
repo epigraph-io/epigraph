@@ -3310,9 +3310,10 @@ pub struct PaperResponse {
     pub ingests_truncated: bool,
     /// The paper's recorded source digest (migration 377): the digest
     /// commits to the exact UTF-8 `source_text` of the Tier-1 ingest that
-    /// set it, the FIRST Tier-1 ingest of the document (it is set once; a
-    /// later ingest of other text was answered `source_digest_mismatch`
-    /// and changed nothing). Lowercase hex of `source_digest_alg`. `null`
+    /// set it, the FIRST Tier-1 ingest of this paper row (it is set once per
+    /// row, so per scope: a group's private copy of a public paper records
+    /// its own; a later ingest of other text into the same row was answered
+    /// `source_digest_mismatch` and changed nothing). Lowercase hex of `source_digest_alg`. `null`
     /// when no Tier-1 ingest has recorded one (a Tier-2 paper, a chunked
     /// ingest, a paper ingested before 377) and for an unknown document.
     pub source_digest: Option<String>,
