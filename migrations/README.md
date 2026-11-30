@@ -5655,6 +5655,26 @@ the commit that closes it. No block is open.
   the population whose old "soft delete" becomes a removal from the plan). Optional afterwards:
   the belief reset the undo runbook names. **Applied to throwaway databases only, NOT to any
   deployed database.**
+- **379**: `decomposition_exists_definer` (backlog 7200fafd, split 1/2 of d3c48874). One
+  SECURITY DEFINER, `public.epigraph_decomposition_exists(p_parent uuid, p_child uuid DEFAULT
+  NULL) RETURNS boolean` (STABLE, `pg_catalog, pg_temp`, owned by `epigraph_maintenance`, EXECUTE
+  revoked from PUBLIC and granted to `epigraph_app`). NULL unless the session writes the parent
+  (115's `epigraph_session_writes_node(p_parent, 'claim')`); otherwise whether an in-force
+  `decomposes_to` edge from claim `p_parent` to claim `p_child` (to any claim when `p_child` is
+  NULL) exists, whatever the edge's visibility. One bit, never an id, a count or an owner.
+  `decompose_claims --as-agent` asks it (`EdgeRepository::decomposition_exists` /
+  `decomposed_parents_by_definer`) where it decides "already decomposed" (selection,
+  `--apply-plan`'s plan check, `--redecompose`'s already-split check) and before each
+  `decomposes_to` edge write, so a public parent it writes whose decomposition is hidden from it
+  is not decomposed twice and gets no second edge onto the same atom; on NULL the row-security
+  probe decides, as before (the read-only-parent residual is in `docs/tenancy.md`). Registered in
+  `tenancy_backfill`'s `DEFERRED_DEFINER_FUNCTIONS` and `OPERATOR_FUNCTION_GRANTS`. Pinned by
+  `epigraph-db/tests/decomposition_exists_definer.rs` (catalog shape, the three answers on the app
+  role, the undo) and `epigraph-cli/tests/decompose_claims_as_agent.rs` (the run on the
+  application login). Undo: `docs/runbooks/379-undo.sql` (roll `decompose_claims` back FIRST).
+  **Deploy order:** migrate, then deploy `decompose_claims`; a 379 binary's `--as-agent` run
+  errors (42883) on a database without it. **Applied to throwaway databases only, NOT to any
+  deployed database.**
 
 ## `-- no-transaction` migrations
 

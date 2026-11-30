@@ -2865,6 +2865,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // narrowed plan's reports keep the old pair) or CLOSED (42501, the
     // re-tenant refused), as for 240's follow.
     ("epigraph_workflow_outcome_reports_follow", 363),
+    // 379 (backlog 7200fafd), the existence-only decomposition probe
+    // `decompose_claims --as-agent` asks for a parent its session writes. Its
+    // read of the FORCEd `edges` is admitted whatever the edge's visibility
+    // by `epigraph_definer_bypass()` (the owner). Under a non-member owner it
+    // is filtered to the edges the session sees, so it answers what the
+    // row-security probe already answered and a hidden decomposition is
+    // missed again: fail OPEN (quiet, the parent is decomposed twice).
+    ("epigraph_decomposition_exists", 379),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4264,6 +4272,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_reprovision_write_scopes_reverse",
         "public.epigraph_reprovision_write_scopes_reverse(uuid, text[], text[], text[], text[], jsonb, text, jsonb)",
         false,
+    ),
+    // 379: `decompose_claims --as-agent` asks it on the application login.
+    // Without the grant every such run errors (42501) on its first selection.
+    // It answers only a writer of the parent, one bit.
+    (
+        "epigraph_decomposition_exists",
+        "public.epigraph_decomposition_exists(uuid, uuid)",
+        true,
     ),
 ];
 
