@@ -90,7 +90,8 @@ impl MatchFeatureRepository {
         }
 
         // Embedding cosine + scalar features.
-        let row1 = run!(r#"
+        let row1 = run!(
+            r#"
             WITH a AS (SELECT c.embedding, c.properties, c.created_at FROM claims c
                        WHERE c.id = $1 /* {VISIBILITY:c} */),
                  b AS (SELECT c.embedding, c.properties, c.created_at FROM claims c
@@ -113,7 +114,8 @@ impl MatchFeatureRepository {
                     )))::int,
                     0
                 ) AS temporal_dist_days
-        "#)?;
+        "#
+        )?;
 
         // Jaccard features.
         let row2 = run!(
@@ -201,7 +203,8 @@ impl MatchFeatureRepository {
 
         // Adamic-Adar on claim<->claim edges (any relationship). Common
         // neighbours of (a, b) weighted by 1/ln(degree), tanh-normalised.
-        let row3 = run!(r#"
+        let row3 = run!(
+            r#"
             -- Every leg filters retracted edges. Without this the matcher has a
             -- feedback loop: retiring a promoted match retracts its edge, but the
             -- retracted edge still counts as a shared neighbour, so `graph_overlap`
@@ -241,12 +244,14 @@ impl MatchFeatureRepository {
             SELECT
                 TANH(SUM(1.0 / GREATEST(LN(d::float8), 0.5)))::real AS graph_overlap
             FROM deg
-        "#)?;
+        "#
+        )?;
 
         // belief_alignment's inputs: BetP of the binary frame's supported
         // hypothesis, m({0}) + 0.5 * m({0,1}), from the newest unretracted
         // mass function per claim.
-        let row4 = run!(r#"
+        let row4 = run!(
+            r#"
             WITH
                 ma AS (
                     SELECT mf.masses FROM mass_functions mf
@@ -267,10 +272,12 @@ impl MatchFeatureRepository {
                 (SELECT COALESCE((masses->>'0')::float8, 0.0)
                       + 0.5 * COALESCE((masses->>'0,1')::float8, 0.0)
                  FROM mb) AS betp_b
-        "#)?;
+        "#
+        )?;
 
         // theme_proximity via claims.theme_id + claim_themes.centroid.
-        let row5 = run!(r#"
+        let row5 = run!(
+            r#"
             WITH a AS (SELECT c.theme_id FROM claims c WHERE c.id = $1 /* {VISIBILITY:c} */),
                  b AS (SELECT c.theme_id FROM claims c WHERE c.id = $2 /* {VISIBILITY:c} */)
             SELECT
@@ -292,7 +299,8 @@ impl MatchFeatureRepository {
                             0.5::real
                         )
                 END AS theme_proximity
-        "#)?;
+        "#
+        )?;
 
         Ok(PairFeatureRow {
             embed_cosine: row1.try_get("embed_cosine")?,
