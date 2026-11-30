@@ -277,7 +277,11 @@ WALKERS = {
     "crates/epigraph-mcp/tests/write_identity_ratchet.rs": ("crates/*/src/*", "tests/*/src/*"),
     # `Ctx` is defined once; the `test-support` feature is enabled by
     # dev-dependencies only: every member's src and every manifest (#1163).
+    # One home each for the claim write helpers (#1248) and the LLM client
+    # factory (#1251): every crate's src.
+    "crates/epigraph-service/tests/claims_write_helpers.rs": ("crates/*/src/*",),
     "crates/epigraph-service/tests/ctx_is_the_only_definition.rs": ("crates/*/src/*", "*Cargo.toml"),
+    "crates/epigraph-service/tests/llm_is_the_only_definition.rs": ("crates/*/src/*",),
 }
 
 # Tests that read files a change can only break by deleting or renaming them,
