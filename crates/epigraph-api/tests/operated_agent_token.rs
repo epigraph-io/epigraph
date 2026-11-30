@@ -261,7 +261,34 @@ fn service_credential(client_id: &str, secret: &str) -> Value {
     json!({ "client_id": client_id, "client_secret": secret })
 }
 
-/// Mint by assertion and return the refresh token.
+/// A LEGACY chain of the client whose row id is `client`, seeded as
+/// `client_credentials` wrote one before it stopped issuing refresh tokens
+/// (RFC 6749 section 4.4.3, backlog f78376c5): 32 random bytes, hex on the
+/// wire, the BLAKE3 hash stored with the client's granted scopes, no family.
+/// Such chains stay live in a deployed database until they lapse or are
+/// revoked, and the refresh grant still serves them. Returns the hex token.
+async fn legacy_chain(pool: &PgPool, client: Uuid) -> String {
+    let scopes: Vec<String> =
+        sqlx::query_scalar("SELECT granted_scopes FROM oauth_clients WHERE id = $1")
+            .bind(client)
+            .fetch_one(pool)
+            .await
+            .expect("the client's grant");
+    let raw: [u8; 32] = rand::random();
+    epigraph_db::repos::refresh_token::RefreshTokenRepository::create(
+        pool,
+        blake3::hash(&raw).as_bytes(),
+        client,
+        &scopes,
+        chrono::Utc::now() + chrono::Duration::hours(24),
+    )
+    .await
+    .expect("seed a legacy client_credentials chain");
+    hex::encode(raw)
+}
+
+/// Mint by assertion (the PREMISE that the client mints), then return a
+/// legacy chain of the same client: the grant itself issues no refresh token.
 async fn minted_refresh_token(pool: &PgPool, client_id: &str, key: &SigningKey) -> String {
     let (status, body) = assertion_grant(pool, client_id, key).await;
     assert_eq!(
@@ -269,10 +296,11 @@ async fn minted_refresh_token(pool: &PgPool, client_id: &str, key: &SigningKey) 
         StatusCode::OK,
         "PREMISE: the assertion grant mints: {body}"
     );
-    body.get("refresh_token")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| panic!("PREMISE: the assertion grant issues a refresh token: {body}"))
-        .to_string()
+    assert!(
+        body.get("refresh_token").is_none(),
+        "client_credentials issues no refresh token: {body}"
+    );
+    legacy_chain(pool, client_row(pool, client_id).await).await
 }
 
 /// The REFRESH arm refuses an agent linked after it minted (A3 in every grant
@@ -853,11 +881,8 @@ async fn an_allowlisted_client_still_mints_and_keeps_its_viewer(pool: PgPool) {
     let access = access_of("(b) client_secret", status, &body);
     assert_viewer("(b) client_secret", evidence_read(&pool, &access).await);
 
-    // (c) the refresh grant, from (b)'s refresh token.
-    let refresh = body["refresh_token"]
-        .as_str()
-        .unwrap_or_else(|| panic!("PREMISE: the service mint issues a refresh token: {body}"))
-        .to_string();
+    // (c) the refresh grant, on a legacy chain of (b)'s client.
+    let refresh = legacy_chain(&pool, row).await;
     let (status, body) =
         refresh_grant(&pool, &refresh, service_credential(&service_id, &secret)).await;
     let access = access_of("(c) refresh", status, &body);
@@ -925,15 +950,13 @@ async fn an_operated_agent_on_the_allowlist_still_cannot_mint(pool: PgPool) {
             "(a) {what}: {body}"
         );
 
-        // (b) service client and (c) its refresh token, minted before the link.
+        // (b) service client and (c) a legacy chain of it, opened before the
+        // link.
         let (row, service_id, secret) =
             service_client(&pool, &format!("operated-allowlisted-{what}")).await;
         let (status, body) = secret_grant(&pool, &service_id, &secret).await;
         access_of("PREMISE: the first service mint", status, &body);
-        let refresh = body["refresh_token"]
-            .as_str()
-            .unwrap_or_else(|| panic!("PREMISE: a refresh token: {body}"))
-            .to_string();
+        let refresh = legacy_chain(&pool, row).await;
         let service_agent = agent_of_client(&pool, row).await;
         allow(&pool, row, operator).await;
         plant_link(&pool, service_agent, link_to, link_group, retired).await;

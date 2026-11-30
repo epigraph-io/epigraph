@@ -400,6 +400,31 @@ fn service_grant(client_id: &str, secret: &str) -> Value {
     })
 }
 
+/// A LEGACY chain of the confidential client `client_id`, seeded as
+/// `client_credentials` wrote one before it stopped issuing refresh tokens
+/// (RFC 6749 section 4.4.3, backlog f78376c5): 32 random bytes, hex on the
+/// wire, the BLAKE3 hash stored with the consented `scopes`, no family and no
+/// issuing app. Such chains stay live in a deployed database until they lapse
+/// or are revoked, and the refresh grant still serves them, so its
+/// confidential-client checks are pinned on them. Returns the hex token.
+async fn legacy_chain(pool: &PgPool, client_id: &str, scopes: &[String]) -> String {
+    let client = OAuthClientRepository::get_by_client_id(pool, client_id)
+        .await
+        .expect("read the client")
+        .expect("the client exists");
+    let raw: [u8; 32] = rand::random();
+    epigraph_db::repos::refresh_token::RefreshTokenRepository::create(
+        pool,
+        blake3::hash(&raw).as_bytes(),
+        client.id,
+        scopes,
+        Utc::now() + Duration::hours(24),
+    )
+    .await
+    .expect("seed a legacy client_credentials chain");
+    hex::encode(raw)
+}
+
 fn service_refresh(token: &str, client_id: &str, secret: &str) -> Value {
     json!({
         "grant_type": "refresh_token",
@@ -441,9 +466,11 @@ async fn a_code_chain_minted_armed_regains_the_admin_scope_after_a_disarm(pool: 
     );
 }
 
-/// The same for a service's `client_credentials` chain.
+/// The same for a service's legacy `client_credentials` chain (which stored
+/// the consent; the grant opens none any more), refreshed while armed and
+/// then after a disarm.
 ///
-/// Catches: `handle_client_credentials` storing `grantable`'s output.
+/// Catches: a confidential client's rotation storing `grantable`'s output.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_client_credentials_chain_minted_armed_regains_the_admin_scope_after_a_disarm(
     pool: PgPool,
@@ -459,6 +486,15 @@ async fn a_client_credentials_chain_minted_armed_regains_the_admin_scope_after_a
         token_scopes(&jwt, &body),
         v(&["claims:read"]),
         "PREMISE: armed, the grant strips claims:admin"
+    );
+    assert!(body.get("refresh_token").is_none(), "{body}");
+    let legacy = legacy_chain(&pool, &client_id, &v(HELD)).await;
+    let (status, body) = post_token(&app, service_refresh(&legacy, &client_id, &secret)).await;
+    assert_eq!(status, StatusCode::OK, "armed refresh: {body}");
+    assert_eq!(
+        token_scopes(&jwt, &body),
+        v(&["claims:read"]),
+        "PREMISE: armed, the refresh strips claims:admin"
     );
     let r0 = refresh_token_of(&body);
 
@@ -643,7 +679,7 @@ async fn a_service_refresh_requires_the_services_own_secret(pool: PgPool) {
     let app = create_router(state(&pool).await);
     let (status, body) = post_token(&app, service_grant(&client_id, &secret)).await;
     assert_eq!(status, StatusCode::OK, "client_credentials: {body}");
-    let r0 = refresh_token_of(&body);
+    let r0 = legacy_chain(&pool, &client_id, &v(&["claims:read"])).await;
 
     let wrong: [u8; 32] = rand::random();
     for (what, req, expected) in [
@@ -698,7 +734,7 @@ async fn an_agent_refresh_requires_an_assertion_under_the_agents_key(pool: PgPoo
     let app = create_router(state(&pool).await);
     let (status, body) = post_token(&app, agent_grant(&client_id, &key)).await;
     assert_eq!(status, StatusCode::OK, "client_credentials: {body}");
-    let r0 = refresh_token_of(&body);
+    let r0 = legacy_chain(&pool, &client_id, &v(&["claims:read"])).await;
 
     for (what, req, expected) in [
         ("no assertion", refresh_grant(&r0), StatusCode::BAD_REQUEST),
@@ -787,10 +823,10 @@ async fn client_authentication_failures_are_rfc_invalid_client(pool: PgPool) {
 
     let (status, body) = post_token(&app, service_grant(&svc_id, &secret)).await;
     assert_eq!(status, StatusCode::OK, "service client_credentials: {body}");
-    let svc_chain = refresh_token_of(&body);
+    let svc_chain = legacy_chain(&pool, &svc_id, &v(&["claims:read"])).await;
     let (status, body) = post_token(&app, agent_grant(&agent_id, &key)).await;
     assert_eq!(status, StatusCode::OK, "agent client_credentials: {body}");
-    let agent_chain = refresh_token_of(&body);
+    let agent_chain = legacy_chain(&pool, &agent_id, &v(&["claims:read"])).await;
 
     let wrong: [u8; 32] = rand::random();
     let wrong = hex::encode(wrong);

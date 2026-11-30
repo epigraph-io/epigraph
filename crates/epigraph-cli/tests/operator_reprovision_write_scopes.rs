@@ -147,6 +147,27 @@ async fn live_token(pool: &PgPool, client: Uuid, scopes: &[&str]) -> Uuid {
     .expect("a live refresh token")
 }
 
+/// A LEGACY chain of the client whose row id is `client`, inserted as
+/// `client_credentials` wrote one before it stopped issuing refresh tokens
+/// (RFC 6749 section 4.4.3, backlog f78376c5): the BLAKE3 hash of 32 bytes
+/// stored with the client's granted scopes, no family. Such chains stay live
+/// in a deployed database until they lapse or are revoked. Returns the hex
+/// token the refresh grant takes.
+async fn legacy_chain(pool: &PgPool, client: Uuid) -> String {
+    let raw: [u8; 32] = *blake3::hash(Uuid::new_v4().as_bytes()).as_bytes();
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, client_id, scopes, expires_at) \
+         SELECT $1, id, granted_scopes, now() + interval '1 day' \
+           FROM oauth_clients WHERE id = $2",
+    )
+    .bind(blake3::hash(&raw).as_bytes().as_slice())
+    .bind(client)
+    .execute(pool)
+    .await
+    .expect("a legacy client_credentials chain");
+    hex::encode(raw)
+}
+
 /// `POST /oauth/token` with `body`: `(status, body)`.
 async fn token(pool: &PgPool, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
     let app = epigraph_api::create_router(epigraph_api::AppState::with_db(
@@ -317,7 +338,9 @@ async fn reprovision_widens_live_chains_of_active_writers_and_reverses_exactly(p
     let a_read_only = live_token(&pool, a, &["claims:read"]).await;
     let h_token = live_token(&pool, h, &["claims:write", "claims:admin"]).await;
 
-    // A's pre-existing chain, minted by the real endpoint, then rotated once.
+    // A's pre-existing chain: a legacy one, as the real endpoint's
+    // client_credentials grant opened it before it stopped issuing refresh
+    // tokens (that grant still authenticates A), then rotated once.
     let (st, first) = token(
         &pool,
         serde_json::json!({ "grant_type": "client_credentials", "client_id": a_cid,
@@ -325,10 +348,8 @@ async fn reprovision_widens_live_chains_of_active_writers_and_reverses_exactly(p
     )
     .await;
     assert_eq!(st, StatusCode::OK, "CALIBRATION: {first}");
-    let r0 = first["refresh_token"]
-        .as_str()
-        .expect("refresh")
-        .to_string();
+    assert!(first.get("refresh_token").is_none(), "{first}");
+    let r0 = legacy_chain(&pool, a).await;
     let (st, pre_scopes, r1, body) = refresh(&pool, &a_cid, &a_secret, &r0).await;
     assert_eq!(st, StatusCode::OK, "CALIBRATION refresh: {body}");
     assert!(

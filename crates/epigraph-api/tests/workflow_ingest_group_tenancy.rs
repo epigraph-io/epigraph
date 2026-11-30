@@ -46,7 +46,10 @@
 //! tests pin rather than hide: linking an agent to `H` gives it a writer row in
 //! `H`'s operator group, so under the fallback every agent linked to `H` passes
 //! the own-membership check. Only a separate team group separates a curator
-//! from the rest of `H`'s agents.
+//! from the rest of `H`'s agents. That is accepted by operator ruling
+//! be6ab08c (backlog 9d734ac3): a plan that needs a curator boundary is owned
+//! by a team group (`docs/tenancy.md`, "A personal group carries no curator
+//! boundary for workflow plans").
 //!
 //! # Why the HTTP refusal of an operated agent is not new here
 //!

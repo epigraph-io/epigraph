@@ -302,7 +302,8 @@ The endpoint accepts JSON or form-encoded bodies.
 curl -s -X POST http://127.0.0.1:8080/oauth/token \
   -H 'Content-Type: application/json' \
   -d '{"grant_type":"client_credentials","client_id":"<epigraph-ro client_id>","client_secret":"<its secret>"}'
-#   {"access_token":"...","token_type":"...","expires_in":...,"refresh_token":"...","scope":"..."}
+#   {"access_token":"...","token_type":"...","expires_in":...,"scope":"..."}
+#   (no refresh_token: a client_credentials client mints a new token instead)
 export TOKEN=<the access_token value>
 ```
 
