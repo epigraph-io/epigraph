@@ -1044,10 +1044,19 @@ async fn card_as(pool: &PgPool, who: Uuid, id: Uuid) -> epigraph_db::AgentCard {
 }
 
 async fn find_as(pool: &PgPool, who: Uuid, name: &str) -> Vec<epigraph_db::AgentCard> {
+    find_kind_as(pool, who, name, None).await
+}
+
+async fn find_kind_as(
+    pool: &PgPool,
+    who: Uuid,
+    name: &str,
+    kind: Option<&str>,
+) -> Vec<epigraph_db::AgentCard> {
     let scoped = app_pool(pool).await;
     let v = viewer(pool, who).await;
     let mut read = scoped.read_as(&v).await.expect("read_as");
-    let q = epigraph_db::FindAgentQuery::new(name, None, None, None).expect("query");
+    let q = epigraph_db::FindAgentQuery::new(name, kind, None, None).expect("query");
     epigraph_db::AgentLookupRepository::find(&mut read, &v, &q)
         .await
         .expect("find")
@@ -1130,6 +1139,24 @@ async fn a_linked_records_rows_count_on_the_human_card_and_find_folds_it(pool: P
     );
     assert_eq!(found[0].linked_identities[0].agent_id, record);
     assert_eq!(found[0].counts.asserted_claims, 2);
+    // A `kind` filter decides on the card it would answer: a record folds
+    // only into a human the filter keeps, so `kind = ingest_author` still
+    // answers the record itself, and `kind = human` the folded person (asked
+    // by the person, to whom its own kind is disclosed; an outsider reads it
+    // `unknown`).
+    assert_eq!(
+        ids_of(&find_kind_as(&pool, outsider, "Wren Halloway", Some("ingest_author")).await),
+        vec![record],
+        "kind = ingest_author still finds the linked record"
+    );
+    assert_eq!(
+        ids_of(&find_kind_as(&pool, person, "Wren Halloway", Some("ingest_author")).await),
+        vec![record],
+        "the person's own kind = ingest_author search finds the record, not itself"
+    );
+    let humans = find_kind_as(&pool, person, "Wren Halloway", Some("human")).await;
+    assert_eq!(ids_of(&humans), vec![person], "{humans:?}");
+    assert_eq!(humans[0].linked_identities[0].agent_id, record);
 
     // The record by id is still its own card, naming its human.
     let rec = card_as(&pool, outsider, record).await;

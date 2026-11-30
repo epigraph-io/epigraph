@@ -1221,18 +1221,22 @@ impl AgentLookupRepository {
         // A live-linked author record (migration 371) the session may see the
         // link of is FOLDED into its human: one card, the human's, at the
         // record's rank, listing the record in `linked_identities`. The record
-        // is still its own card by id (`card`).
-        let cards = Self::fold_linked(conn, viewer, cards).await?;
-        let limit = usize::try_from(query.limit).unwrap_or(1);
-        let mut results: Vec<AgentSearchHit> = cards
-            .into_iter()
-            .filter(|(c, _)| query.kind.is_none_or(|k| c.kind == k))
-            .filter(|(c, _)| {
-                query
+        // is still its own card by id (`card`). A record folds only into a
+        // human card the `kind` / `role` filters keep; otherwise its own card
+        // stays and is filtered as itself (so `kind = ingest_author` still
+        // answers the record).
+        let passes = |c: &AgentCard| {
+            query.kind.is_none_or(|k| c.kind == k)
+                && query
                     .role
                     .as_deref()
                     .is_none_or(|r| c.roles.iter().any(|cr| cr.role == r))
-            })
+        };
+        let cards = Self::fold_linked(conn, viewer, cards, &passes).await?;
+        let limit = usize::try_from(query.limit).unwrap_or(1);
+        let mut results: Vec<AgentSearchHit> = cards
+            .into_iter()
+            .filter(|(c, _)| passes(c))
             .take(limit)
             .filter_map(|(card, matched)| {
                 by_id.get(&matched).map(|m| AgentSearchHit {
@@ -1260,12 +1264,14 @@ impl AgentLookupRepository {
     /// `find`'s fold: each card paired with the matched id it ranks by. A card
     /// of a live-linked author record whose link the session may see
     /// (`linked_to`) is replaced by its human's card (read here when the human
-    /// did not match itself), keeping the record's rank; a human already
+    /// did not match itself), keeping the record's rank, when `keep` keeps
+    /// the human's card (else the record's own card stays); a card already
     /// listed is listed once, at its best rank.
     async fn fold_linked(
         conn: &mut PgConnection,
         viewer: &Viewer,
         cards: Vec<AgentCard>,
+        keep: &(dyn Fn(&AgentCard) -> bool + Sync),
     ) -> Result<Vec<(AgentCard, Uuid)>, DbError> {
         let present: std::collections::HashSet<Uuid> = cards.iter().map(|c| c.id).collect();
         let mut missing: Vec<Uuid> = Vec::new();
@@ -1282,23 +1288,22 @@ impl AgentLookupRepository {
                 humans.insert(c.id, c);
             }
         }
-        let mut by_id: HashMap<Uuid, AgentCard> = cards.iter().map(|c| (c.id, c.clone())).collect();
+        let by_id: HashMap<Uuid, AgentCard> = cards.iter().map(|c| (c.id, c.clone())).collect();
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::with_capacity(cards.len());
         for c in cards {
             let matched = c.id;
-            let target = c.linked_to.as_ref().map_or(c.id, |h| h.agent_id);
-            if !seen.insert(target) {
+            let target = c.linked_to.as_ref().map(|h| h.agent_id);
+            // The human's card, when it was read and the filters keep it;
+            // otherwise (unread, or filtered out) the record's own card.
+            let folded =
+                target.filter(|t| by_id.get(t).or_else(|| humans.get(t)).is_some_and(keep));
+            let card = folded
+                .and_then(|t| by_id.get(&t).or_else(|| humans.get(&t)).cloned())
+                .unwrap_or(c);
+            if !seen.insert(card.id) {
                 continue;
             }
-            let card = if target == c.id {
-                c
-            } else if let Some(h) = by_id.remove(&target).or_else(|| humans.remove(&target)) {
-                h
-            } else {
-                // The human's card could not be read: keep the record's own.
-                c
-            };
             out.push((card, matched));
         }
         Ok(out)
