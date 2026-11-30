@@ -902,7 +902,8 @@ async fn write_submission(
         tool_name,
         Some(edge_key),
     )
-    .await?;
+    .await
+    .map_err(crate::errors::from_service)?;
     crate::claim_helper::emit_verb_edge_best_effort(
         &mut *conn,
         claim_uuid,
@@ -914,7 +915,8 @@ async fn write_submission(
         tool_name,
         Some(edge_key),
     )
-    .await?;
+    .await
+    .map_err(crate::errors::from_service)?;
 
     // A resubmit whose canonical claim has NO `trace_id` is a PRE-EXISTING
     // ORPHAN — the residue of a submission that committed the claim and then

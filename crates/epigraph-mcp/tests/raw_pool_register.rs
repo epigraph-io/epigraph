@@ -250,7 +250,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         DELEGATES_THE_STAMP,
     ),
     (
-        "epigraph-mcp/src/claim_helper.rs",
+        "epigraph-service/src/claims.rs",
         "embed_claim_author_stamped_for",
         1,
         DELEGATES_THE_STAMP,

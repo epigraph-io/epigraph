@@ -36,6 +36,9 @@
 //! * [`write_identity`]: [`WriteIdentity`](write_identity::WriteIdentity), the
 //!   agent a write authors and stamps as, constructible only by `Ctx`.
 //! * [`background`]: the detached tasks a `Ctx` tracks.
+//! * [`claims`]: the claim write path's best-effort verb-edge emit and its
+//!   post-commit, author-stamped embedding store (backlog 371bd58a). The
+//!   claim INSERT and `submit_claim`'s write core are still in `epigraph-mcp`.
 //! * [`dedup_sweep`]: the semantic-duplicate sweep the MCP tool and the
 //!   operator CLI of the same name run on a maintenance session (backlog
 //!   ac09c8d7).
@@ -44,6 +47,7 @@
 //!   the operator CLI's `link` command mirrors (backlog ac09c8d7).
 
 pub mod background;
+pub mod claims;
 pub mod ctx;
 pub mod dedup_sweep;
 pub mod errors;

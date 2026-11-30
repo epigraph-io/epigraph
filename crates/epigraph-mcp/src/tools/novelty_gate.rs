@@ -656,7 +656,8 @@ pub async fn corroborate(
         ev.tool,
         Some(edge_key),
     )
-    .await?;
+    .await
+    .map_err(crate::errors::from_service)?;
     tx.commit().await.map_err(internal_error)?;
     Ok(CorroborationOutcome::Attached {
         evidence_id: Some(evidence_id),
