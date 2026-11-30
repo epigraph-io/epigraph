@@ -5655,6 +5655,85 @@ the commit that closes it. No block is open.
   the population whose old "soft delete" becomes a removal from the plan). Optional afterwards:
   the belief reset the undo runbook names. **Applied to throwaway databases only, NOT to any
   deployed database.**
+- **365**: `paragraph_claim_licence_guard` (backlog 8f7182ed). A level-2 paragraph claim keeps
+  the paragraph verbatim (the Tier-1 model is unchanged) and stays team-scoped: the database
+  refuses every write that would make it public while the paper whose ingest CREATED it (a
+  `paper -ingested_claim-> claim` record with `created_claim = true`, in force or retracted, so
+  retracting the record does not unblock the claim) has no readable row
+  whose licence `epigraph_passage_retention_permitted` (349) admits; an unset licence does not.
+  Two SECURITY INVOKER trigger functions on `pg_catalog, pg_temp`, no table change:
+  `epigraph_paragraph_claim_licence_guard()` on `claims` (BEFORE INSERT of a public level-2
+  claim; BEFORE UPDATE OF visibility that makes a claim public while its new or old level is 2,
+  so the publicize act is judged and a write to an already-public claim is not) and
+  `epigraph_ingest_record_licence_guard()` on `edges` (BEFORE INSERT of an in-force creating
+  record onto a claim already public and level 2: the walk writes the record after the claim,
+  so a public-visibility ingest of such a paper is refused whole). Both raise `LIC05: ` as 42501,
+  registered in `epigraph_db::refusal_codes` as `Answer::Guard(Authority)`: HTTP 403 with the
+  message, MCP the message (`INVALID_REQUEST` on the visibility tools). INVOKER: fails closed on a
+  paper row the session cannot read, but open on a creating record it cannot read; every statement
+  that makes a claim public today reads every row (the publicize definer 242 gives to
+  `epigraph_maintenance`, under the definer bypass; the restore tools on the maintenance DSN). Level 0/1/3 claims, claims no paper created and claims a paper's
+  ingest only converged on are not judged. `LIC08` (migration time) refuses to apply unless the
+  three triggers are enabled and `epigraph_app` may EXECUTE 349's predicate. Pinned by
+  `epigraph-mcp/tests/paragraph_claim_licence_guard.rs` (publicize refused for unset, NC and
+  reserved licences, all or nothing; CC-BY publicizes; a public ingest of an unlicensed paper is
+  refused and writes nothing; the other levels, a non-paper level-2 claim and a converged
+  paragraph publicize; a team admin outside the home group is refused too; retracting the record
+  through `delete_edge` or `patch_edge` does not unblock it) and
+  `epigraph-api/tests/paragraph_claim_licence_http.rs` (403 with LIC05; the guest read stays
+  404). Paragraph claims made public before 365 stay public (the migration header holds the
+  read-only count). **Operator note:** a `visibility: public` ingest of a paper with no
+  permitting licence now fails (LIC05) where it used to succeed: a synchronous walk (the CLI,
+  `ingest_document_spine`) returns the refusal, while the detached `ingest_document` /
+  `ingest_document_inline` tools still answer `queued` and their background walk writes nothing
+  (logged). Ingest to a team, or set the licence first (`epigraph_set_paper_licence`, 255). The
+  licence is read per paper ROW (one per scope since 246): a group's private copy of a paper that is
+  CC-BY on its public row needs the licence recorded on that row too. Operator restore tools (the
+  restrict and reown reverts, the privatization undo) fire the trigger too: a batch that puts a
+  closed-licence paragraph claim back to public is refused LIC05 whole. Undo:
+  `docs/runbooks/365-undo.sql`. No deploy order.
+- **367**: `foreign_belief_cache_open_world_mass` (backlog 9ad84331). `claims.open_world_mass` gets a
+  writer. The column (001) is read by the sheaf diagnostics and, through
+  `edge_factor::restrict_edge_source`, by edge restriction, the factor backfill and the
+  cache-owner audit, but no cache writer set it, so every claim read 0. The value is `epigraph_ds::measures::open_world_mass`
+  of the fold: the mass on EVERY complement focal element, conflict divided out as Bel/Pl divide
+  it. It is not `mass_on_missing`, which is `m(Ω, ~)` alone and leaves out `(∅, ~)` and the
+  complement of a proper subset such as `~{FALSE}`. The owner's write
+  (`MassFunctionRepository::update_claim_belief`) sets it in the same UPDATE, and
+  `clear_claim_belief` resets it to 0. The migration ADDS an eight-argument
+  `epigraph_foreign_belief_cache(uuid, double precision x5, uuid, double precision)` for a
+  non-owner's write of a public claim. It refuses (22023, FA09) a value that is NULL, NaN or outside
+  [0, 1], then delegates to the seven-argument definer (267's body, unchanged). When (and only when)
+  that one wrote the cache, it sets the column and records a `claims.foreign_aggregate_write` row,
+  action `belief_cache_open_world`, if the value changed. SECURITY DEFINER, owned by
+  `epigraph_maintenance`, on `pg_catalog, pg_temp`. EXECUTE is revoked from PUBLIC and granted to
+  `epigraph_app` and `epigraph_maintenance`. The seven-argument definer stays callable, so an older
+  binary keeps writing (without the column) until it is replaced, leaving the previous fold's
+  value beside the new belief. **Edge restriction does not consume it yet:**
+  `edge_factor::EDGE_RESTRICTION_READS_OPEN_WORLD` is `false`, so a stored value is read as 0
+  (closed-world), exactly the edge factor every source built before. Taking it as stored would make
+  edges from a source with complement mass more assertive, not more ignorant: CDST Pl leaves
+  complement mass out, so it already reads as FALSE, and an edge BBA's `m(Ω, ~)` is normalised away
+  as conflict against the target. How an edge BBA should carry open-world mass is left open
+  (pinned by `epigraph-engine/tests/edge_restriction_open_world_gate.rs`). A non-owner's clear
+  (`epigraph_foreign_belief_clear`) leaves the column; every reader takes it only beside a non-NULL
+  cached value (belief and plausibility, or `pignistic_prob` for the sheaf reads), which a clear
+  sets NULL. The belief-cache wave restore (`epigraph-cli` `belief_cache.rs`) records and restores
+  seven columns, not this one, so rolling a recompute wave back restores belief and leaves the
+  open-world mass the wave wrote. While edge restriction reads the column closed-world that leftover
+  changes no served belief (only the sheaf diagnostics read it); restore coverage of the column is a
+  precondition for ever turning the edge reader on. Pinned by
+  `epigraph-db/tests/open_world_mass_writer.rs` (owner and non-owner writes, the
+  audit, the declined write, the FA09 refusals, the seven-argument call, the catalog shape, the
+  undo), `epigraph-engine/tests/open_world_mass_cache.rs` (the combine recompute) and
+  `epigraph-engine/tests/atom_fold.rs` (the AEF write). Undo: `docs/runbooks/367-undo.sql` (drops
+  the eight-argument definer; roll the binaries back FIRST). **Deploy order:** migrate, then deploy
+  every cache-writing binary (API, MCP server and the agent images that hold it, the CLI
+  recompute bins), then run a belief recompute to fill the column. Served beliefs do not move
+  through edges (the edge reader is closed-world); the sheaf diagnostics' open-world components do.
+  **Measure** before the recompute how many claims' BBAs carry complement mass (`masses` keys
+  starting `~`) and, after it, how many claims' `open_world_mass` became non-zero. **Applied to
+  throwaway databases only, NOT to any deployed database.**
 - **368**: `workflow_edges_follow_tenancy` (backlog 67befd57). Re-tenanting a `workflows` row
   re-meets that row's own edges (`executes`, `variant_of`, `AUTHORED`, any edge with the row as a
   `workflow` endpoint). Before it only the claim-side propagation and the write-time stamp met a
@@ -5746,44 +5825,6 @@ the commit that closes it. No block is open.
   e.target_id);` (an un-marked or re-marked pair's retracted record also shows; check `valid_to`);
   retract (`valid_to = now()`) or drop the key from each forged row. **Applied to throwaway
   databases only, NOT to any deployed database.**
-
-- **365**: `paragraph_claim_licence_guard` (backlog 8f7182ed). A level-2 paragraph claim keeps
-  the paragraph verbatim (the Tier-1 model is unchanged) and stays team-scoped: the database
-  refuses every write that would make it public while the paper whose ingest CREATED it (a
-  `paper -ingested_claim-> claim` record with `created_claim = true`, in force or retracted, so
-  retracting the record does not unblock the claim) has no readable row
-  whose licence `epigraph_passage_retention_permitted` (349) admits; an unset licence does not.
-  Two SECURITY INVOKER trigger functions on `pg_catalog, pg_temp`, no table change:
-  `epigraph_paragraph_claim_licence_guard()` on `claims` (BEFORE INSERT of a public level-2
-  claim; BEFORE UPDATE OF visibility that makes a claim public while its new or old level is 2,
-  so the publicize act is judged and a write to an already-public claim is not) and
-  `epigraph_ingest_record_licence_guard()` on `edges` (BEFORE INSERT of an in-force creating
-  record onto a claim already public and level 2: the walk writes the record after the claim,
-  so a public-visibility ingest of such a paper is refused whole). Both raise `LIC05: ` as 42501,
-  registered in `epigraph_db::refusal_codes` as `Answer::Guard(Authority)`: HTTP 403 with the
-  message, MCP the message (`INVALID_REQUEST` on the visibility tools). INVOKER: fails closed on a
-  paper row the session cannot read, but open on a creating record it cannot read; every statement
-  that makes a claim public today reads every row (the publicize definer 242 gives to
-  `epigraph_maintenance`, under the definer bypass; the restore tools on the maintenance DSN). Level 0/1/3 claims, claims no paper created and claims a paper's
-  ingest only converged on are not judged. `LIC08` (migration time) refuses to apply unless the
-  three triggers are enabled and `epigraph_app` may EXECUTE 349's predicate. Pinned by
-  `epigraph-mcp/tests/paragraph_claim_licence_guard.rs` (publicize refused for unset, NC and
-  reserved licences, all or nothing; CC-BY publicizes; a public ingest of an unlicensed paper is
-  refused and writes nothing; the other levels, a non-paper level-2 claim and a converged
-  paragraph publicize; a team admin outside the home group is refused too; retracting the record
-  through `delete_edge` or `patch_edge` does not unblock it) and
-  `epigraph-api/tests/paragraph_claim_licence_http.rs` (403 with LIC05; the guest read stays
-  404). Paragraph claims made public before 365 stay public (the migration header holds the
-  read-only count). **Operator note:** a `visibility: public` ingest of a paper with no
-  permitting licence now fails (LIC05) where it used to succeed: a synchronous walk (the CLI,
-  `ingest_document_spine`) returns the refusal, while the detached `ingest_document` /
-  `ingest_document_inline` tools still answer `queued` and their background walk writes nothing
-  (logged). Ingest to a team, or set the licence first (`epigraph_set_paper_licence`, 255). The
-  licence is read per paper ROW (one per scope since 246): a group's private copy of a paper that is
-  CC-BY on its public row needs the licence recorded on that row too. Operator restore tools (the
-  restrict and reown reverts, the privatization undo) fire the trigger too: a batch that puts a
-  closed-licence paragraph claim back to public is refused LIC05 whole. Undo:
-  `docs/runbooks/365-undo.sql`. No deploy order.
 
 ## `-- no-transaction` migrations
 

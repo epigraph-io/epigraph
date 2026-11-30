@@ -160,6 +160,7 @@ fn offered(frame: Uuid) -> CachedBelief {
         mass_on_empty: 0.0,
         pignistic_prob: Some(0.7),
         mass_on_missing: 0.0,
+        open_world_mass: 0.0,
         belief_frame_id: Some(frame),
     }
 }

@@ -706,11 +706,11 @@ pub struct MassFunctionRepository;
 
 /// The cached Dempster-Shafer summary denormalized onto `claims`.
 ///
-/// These six values are one logical unit — a single frame's combined belief — and
-/// are always written together, so they travel as one value rather than six
-/// positional floats.
+/// These seven values are one logical unit — a single frame's combined belief —
+/// and are always written together, so they travel as one value rather than
+/// seven positional floats.
 ///
-/// `belief_frame_id` names the frame the other five summarize (backlog 696d3a1c,
+/// `belief_frame_id` names the frame the other six summarize (backlog 696d3a1c,
 /// migration 092). `claim_frames` is keyed `PRIMARY KEY (claim_id, frame_id)`, so a
 /// claim legitimately holds different beliefs in different contexts; without this
 /// field the cached number is an anonymous one-of-N that reads as authoritative.
@@ -721,6 +721,12 @@ pub struct CachedBelief {
     pub mass_on_empty: f64,
     pub pignistic_prob: Option<f64>,
     pub mass_on_missing: f64,
+    /// The fold's open-world mass, `epigraph_ds::measures::open_world_mass`:
+    /// every complement focal element, not only `mass_on_missing`'s `m(Ω, ~)`
+    /// (backlog 9ad84331). `0.0` for a closed-world fold. Edge restriction
+    /// does not consume it yet (`epigraph-engine`
+    /// `edge_factor::EDGE_RESTRICTION_READS_OPEN_WORLD`); the sheaf reads do.
+    pub open_world_mass: f64,
     pub belief_frame_id: Option<Uuid>,
 }
 
@@ -1739,7 +1745,7 @@ impl MassFunctionRepository {
             own AS (
                 UPDATE claims
                 SET belief = NULL, plausibility = NULL, mass_on_empty = NULL,
-                    pignistic_prob = NULL, mass_on_missing = NULL,
+                    pignistic_prob = NULL, mass_on_missing = NULL, open_world_mass = 0.0,
                     classification = NULL, updated_at = NOW()
                 WHERE id = $1
                   AND NOT (SELECT foreign_public FROM acc)
@@ -1813,7 +1819,11 @@ impl MassFunctionRepository {
                 cached.mass_on_empty,
                 cached.mass_on_missing,
             );
+        let open_world_mass = epigraph_ds::measures::clamp_open_world_mass(cached.open_world_mass);
 
+        // A non-owner's write goes through migration 367's eight-argument
+        // definer, which delegates to the seven-argument one and writes
+        // `open_world_mass` (audited) only when that one took the write.
         let sql = format!(
             r#"
             WITH acc AS (SELECT {foreign} AS foreign_public),
@@ -1821,13 +1831,13 @@ impl MassFunctionRepository {
                 UPDATE claims
                 SET belief = $1, plausibility = $2, mass_on_empty = $3,
                     pignistic_prob = $4, mass_on_missing = $5, belief_frame_id = $7,
-                    updated_at = NOW()
+                    open_world_mass = $8, updated_at = NOW()
                 WHERE id = $6
                   AND NOT (SELECT foreign_public FROM acc)
                 RETURNING 1
             )
             SELECT CASE WHEN acc.foreign_public
-                        THEN public.epigraph_foreign_belief_cache($6, $1, $2, $3, $4, $5, $7) > 0
+                        THEN public.epigraph_foreign_belief_cache($6, $1, $2, $3, $4, $5, $7, $8) > 0
                         ELSE (SELECT count(*) FROM own) > 0
                    END
               FROM acc
@@ -1842,6 +1852,7 @@ impl MassFunctionRepository {
             .bind(mass_on_missing)
             .bind(claim_id)
             .bind(cached.belief_frame_id)
+            .bind(open_world_mass)
             .fetch_one(executor)
             .await?;
 
@@ -2999,20 +3010,24 @@ mod tests {
             Some(0.6),
             mass_on_missing: // pignistic_prob
             0.05,
+            open_world_mass: // mass_on_missing
+            0.15,
             belief_frame_id: None,
         },
         )
         .await
         .expect("update_claim_belief must succeed for in-range / drifted inputs");
 
-        let (belief, plausibility, mass_on_empty, pignistic_prob, mass_on_missing): (
+        let (belief, plausibility, mass_on_empty, pignistic_prob, mass_on_missing, open_world_mass): (
             f64,
             f64,
             f64,
             Option<f64>,
             f64,
+            f64,
         ) = sqlx::query_as(
-            "SELECT belief, plausibility, mass_on_empty, pignistic_prob, mass_on_missing
+            "SELECT belief, plausibility, mass_on_empty, pignistic_prob, mass_on_missing,
+                    open_world_mass
              FROM claims WHERE id = $1",
         )
         .bind(claim_id)
@@ -3041,6 +3056,10 @@ mod tests {
         assert_eq!(
             mass_on_missing, 0.05,
             "mass_on_missing column must receive arg 5"
+        );
+        assert_eq!(
+            open_world_mass, 0.15,
+            "open_world_mass column must receive the cache's open_world_mass (backlog 9ad84331)"
         );
     }
 
