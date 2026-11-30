@@ -41,9 +41,12 @@
 --      text) RETURNS uuid` (the audit row): refuses, changing nothing,
 --        PKC01 no paper id;
 --        PKC02 a NULL reason, or one of white space only;
---        PKC03 a NULL, blank or padded key, or one spelled with a DOI
+--        PKC03 a NULL, blank or padded key, one spelled with a DOI
 --              resolver prefix (`https://doi.org/`, `doi:`, ...): the
---              application stores the canonical key, which has none;
+--              application stores the canonical key, which has none; or a
+--              placeholder (`unknown`, `n/a`, ... with any trailing `/`),
+--              which both transports' writers refuse as no identity
+--              (`is_placeholder_document_key`, backlog cc71759f);
 --        PKC04 an unknown paper;
 --        PKC05 the key the paper already has (a no-op);
 --        PKC06 a paper with a licence: 255's rule is that a licensed row is
@@ -202,6 +205,11 @@ SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     -- `DOI_KEY_PREFIXES` (epigraph-db repos/paper.rs), matched ignoring case.
     c_prefix constant text := '^((https?://)?((dx|www)\.)?doi\.org/|doi:)';
+    -- `DOI_PLACEHOLDERS` (epigraph-core domain/evidence.rs), plus the empty
+    -- key a run of `/` leaves; compared lower-cased with trailing white
+    -- space and `/` removed (`is_placeholder_document_key`).
+    c_placeholders constant text[] :=
+        ARRAY['', 'unknown', 'n/a', 'na', 'none', 'null', 'nil', '-', 'tbd'];
     v_doi     text;
     v_licence text;
     v_scope   uuid;
@@ -218,9 +226,12 @@ BEGIN
                         'key was read); nothing was changed' USING ERRCODE = '22023';
     END IF;
     IF p_new_doi IS NULL OR p_new_doi = '' OR p_new_doi ~ '^[[:space:]]|[[:space:]]$'
-       OR p_new_doi ~* c_prefix THEN
-        RAISE EXCEPTION 'PKC03: % is not a canonical document key (blank, padded, or '
-                        'spelled with a DOI resolver prefix); nothing was changed',
+       OR p_new_doi ~* c_prefix
+       OR pg_catalog.lower(pg_catalog.regexp_replace(p_new_doi, '[[:space:]/]+$', ''))
+          = ANY (c_placeholders) THEN
+        RAISE EXCEPTION 'PKC03: % is not a canonical document key (blank, padded, a '
+                        'placeholder, or spelled with a DOI resolver prefix); nothing was '
+                        'changed',
                         pg_catalog.quote_nullable(p_new_doi)
             USING ERRCODE = '22023',
                   HINT = 'Pass the bare DOI (10.xxxx/...), as ingest stores it.';

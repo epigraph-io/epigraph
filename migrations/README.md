@@ -5663,7 +5663,8 @@ the commit that closes it. No block is open.
   naming its audit row; cascades with the paper). Two SECURITY DEFINER verbs on `pg_catalog,
   pg_temp`, owned by `epigraph_maintenance`, EXECUTE for it only:
   `epigraph_correct_paper_doi(paper, new_doi, reason)` refuses a NULL paper (PKC01), a blank
-  reason (PKC02), a blank, padded or resolver-prefixed key (PKC03), an unknown paper (PKC04), the
+  reason (PKC02), a blank, padded, placeholder (`unknown`, `n/a`, ...) or resolver-prefixed key
+  (PKC03), an unknown paper (PKC04), the
   key it already has (PKC05), a licensed paper (PKC06: clear the licence with
   `epigraph_set_paper_licence` first, 255's rule that a licensed row never moves key), and a key
   another row of the SAME scope holds, matched folded and with a stored resolver prefix removed

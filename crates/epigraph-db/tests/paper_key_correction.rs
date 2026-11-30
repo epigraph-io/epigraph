@@ -42,6 +42,8 @@
 //!   `correcting_a_key_clears_its_unresolved_mark`.
 //! * the already-marked refusal (PKC09) removed: fails
 //!   `marking_a_key_unresolved_flags_and_audits_it`.
+//! * the placeholder arm of PKC03 removed: fails
+//!   `a_placeholder_key_is_refused`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -586,4 +588,47 @@ async fn the_key_definers_are_maintenance_owned_definers(pool: PgPool) {
         assert!(!app_exec, "{sig}: epigraph_app may not EXECUTE");
         assert!(maint_exec, "{sig}: epigraph_maintenance may EXECUTE");
     }
+}
+
+/// Every placeholder spelling both transports' writers refuse as "no
+/// identifier" (`is_placeholder_document_key`: `DOI_PLACEHOLDERS`, any case,
+/// any trailing `/`) is refused PKC03, so no paper is keyed on one; a real
+/// key that merely contains a placeholder word is accepted (positive control).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_placeholder_key_is_refused(pool: PgPool) {
+    use epigraph_core::domain::evidence::DOI_PLACEHOLDERS;
+    let paper = seed_paper(&pool, "10.9999/pkc-placeholder-subject", None).await;
+    let maint = maintenance_pool(&pool).await;
+
+    let mut keys: Vec<String> = Vec::new();
+    for p in DOI_PLACEHOLDERS {
+        keys.push(p.to_string());
+        keys.push(p.to_ascii_uppercase());
+        keys.push(format!("{p}/"));
+        keys.push(format!("{p}//"));
+    }
+    keys.push("/".to_string());
+    keys.push("///".to_string());
+    for key in &keys {
+        assert!(
+            epigraph_db::repos::paper::is_placeholder_document_key(key),
+            "{key:?}: the writers' rule calls it a placeholder"
+        );
+        let (state, msg) = refusal(correct(&maint, Some(paper), Some(key), Some("r")).await);
+        assert!(
+            msg.starts_with("PKC03: "),
+            "{key:?}: expected PKC03, got {state} {msg}"
+        );
+        assert_eq!(
+            doi_of(&pool, paper).await,
+            "10.9999/pkc-placeholder-subject",
+            "{key:?}"
+        );
+        assert_eq!(audit_rows(&pool).await, vec![], "{key:?}: no audit row");
+    }
+
+    correct(&maint, Some(paper), Some("10.9999/unknown"), Some("r"))
+        .await
+        .expect("a real key holding a placeholder word is not a placeholder");
+    assert_eq!(doi_of(&pool, paper).await, "10.9999/unknown");
 }
