@@ -917,12 +917,17 @@ async fn recall_post_embed(
     // below that successor, and is marked `deranked_by_shift`. One batched read
     // over the list's own ids, on the same viewer-stamped connection; a hit
     // whose successor is not on the list stays where it is. Degrade-not-fail:
-    // a failed read serves the RRF order.
+    // a failed read serves the RRF order, and it runs under its own savepoint
+    // (`shifted_pairs_degrading`), so on the transaction-mode read a failure
+    // does not abort the transaction every later read of this page runs on.
     //
     // Unlike the dispute pass below, which only annotates, this re-orders:
     // succession means the source end is STALE, not contested, so the caller
     // asking for the current value wants the successor first. The moved hit
-    // keeps its own scores and is never dropped here.
+    // keeps its own scores. It runs before the `limit` cut, so a source moved
+    // below a successor in the page's last slot falls off the page, as any
+    // hit ranked below the cut does (only possible when workflow hits make
+    // the list longer than `limit`).
     let deranked_by_shift: std::collections::HashSet<uuid::Uuid> = {
         let claim_ids: Vec<uuid::Uuid> = merged
             .iter()
@@ -931,7 +936,7 @@ async fn recall_post_embed(
                 MergedHit::Workflow(_) => None,
             })
             .collect();
-        match ClaimRepository::shifted_pairs_among(&mut read, viewer, &claim_ids).await {
+        match shifted_pairs_degrading(&mut read, viewer, &claim_ids).await {
             Ok(pairs) => {
                 let pairs: Vec<(uuid::Uuid, uuid::Uuid)> = pairs
                     .into_iter()
@@ -1510,6 +1515,37 @@ async fn recall_post_embed(
 /// `claims.embedding`, the 1536-d column, so the theme leg reads the 1536-d
 /// centroids and member vectors to rank on the same geometry.
 const RECALL_QUERY_DIM: usize = 1536;
+
+/// [`ClaimRepository::shifted_pairs_among`] under its own savepoint, for the
+/// recall re-rank's degrade-not-fail read. `conn` is the page's one stamped
+/// read; in `SessionGucMode::Transaction` that is a transaction, and a failed
+/// statement inside it would abort it, so every later read of the page (the
+/// belief batch, the per-hit claim fetches) would fail too and the page would
+/// come back empty with no error. The savepoint confines the failure to this
+/// read. In session mode it is a short transaction around one `SELECT`.
+async fn shifted_pairs_degrading(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    ids: &[uuid::Uuid],
+) -> Result<Vec<epigraph_db::repos::ShiftedPair>, epigraph_db::DbError> {
+    use sqlx::Acquire;
+    if ids.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut sp = conn.begin().await?;
+    match ClaimRepository::shifted_pairs_among(&mut sp, viewer, ids).await {
+        Ok(pairs) => {
+            sp.commit().await?;
+            Ok(pairs)
+        }
+        Err(e) => {
+            // Dropping `sp` would roll back too; roll back explicitly so the
+            // page's read is usable before this returns.
+            let _ = sp.rollback().await;
+            Err(e)
+        }
+    }
+}
 
 /// Move each item that is the SOURCE of a pair in `pairs` (`(source,
 /// successor)`) to just below the lowest-placed of its successors on `items`,

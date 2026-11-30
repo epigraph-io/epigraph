@@ -33,6 +33,12 @@ use uuid::Uuid;
 /// inner pool as the plain pool. Refuses to run vacuously on a role that can
 /// bypass row security.
 async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    app_role_server_in(pool, SessionGucMode::Session).await
+}
+
+/// [`app_role_server`] in either GUC mode: `Transaction` is the pooler
+/// fallback, where the recall page's one stamped read is a transaction.
+async fn app_role_server_in(pool: &PgPool, mode: SessionGucMode) -> EpiGraphMcpFull {
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)
@@ -40,10 +46,9 @@ async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
             .expect("read epigraph_app");
     assert!(!bypassrls, "epigraph_app holds BYPASSRLS");
     let url = fixture::database_url_for(pool).await;
-    let scoped =
-        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
-            .await
-            .expect("app-role ScopedPool");
+    let scoped = ScopedPool::connect_downgraded_for_tests(&url, mode, "epigraph_app")
+        .await
+        .expect("app-role ScopedPool");
     let plain = scoped.inner().clone();
     build_scoped_test_server(plain, scoped)
 }
@@ -199,9 +204,22 @@ async fn link_epistemic_accepts_shifted_to(pool: PgPool) {
 /// base ranking puts `prior` first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn recall_deranks_the_shifted_from_source(pool: PgPool) {
+    deranks_the_shifted_from_source(&pool, SessionGucMode::Session).await;
+}
+
+/// The same in the pooler-fallback GUC mode, where the page's one stamped
+/// read is a transaction and the succession read runs under its own
+/// savepoint: the re-rank still lands and the rest of the page still reads.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_deranks_the_shifted_from_source_in_transaction_mode(pool: PgPool) {
+    deranks_the_shifted_from_source(&pool, SessionGucMode::Transaction).await;
+}
+
+async fn deranks_the_shifted_from_source(pool: &PgPool, mode: SessionGucMode) {
+    let pool = pool.clone();
     let (agent, _) = fixture::seed_agent_with_group(&pool, "shift-derank").await;
     let (prior, successor) = seed_pair(&pool, agent).await;
-    let server = app_role_server(&pool).await;
+    let server = app_role_server_in(&pool, mode).await;
     let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
 
     let before = envelope(
