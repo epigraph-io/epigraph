@@ -138,3 +138,27 @@ async fn the_382_column_defaults_false_and_its_undo_returns_the_catalog_below_38
         "382 re-applies after its undo"
     );
 }
+
+/// `WorkflowRepository::embed_opt_out_any` FAILS CLOSED: an id that names no
+/// row this connection reads (the same `count(w.id) < asked` arm a row hidden
+/// by 183's `workflows_read` takes) answers "opted out", alone and next to
+/// nothing else; an empty set answers "not opted out". The readable-row
+/// answers (`false` for a default ingest, `true` for an opted-out one) are
+/// pinned end to end by `epigraph-api`'s `workflow_embed_opt_out` tests.
+#[sqlx::test(migrations = "../../migrations")]
+async fn embed_opt_out_any_fails_closed_on_a_row_it_cannot_read(pool: PgPool) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert!(
+        !epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *conn, &[])
+            .await
+            .expect("empty"),
+        "no workflow asked: not opted out"
+    );
+    let unseen = uuid::Uuid::new_v4();
+    assert!(
+        epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *conn, &[unseen, unseen])
+            .await
+            .expect("unseen"),
+        "a workflow this connection cannot read counts as opted out"
+    );
+}
