@@ -102,14 +102,19 @@ fn tenancy(visibility: &str, group: Uuid) -> epigraph_ingest::workflow::Workflow
 }
 
 /// A workflow stored by `side` through `store_workflow` on the application
-/// role, with the given tenancy.
+/// role, with the given tenancy in its own group.
 async fn store(side: &Side, visibility: &str, steps: &[&str]) -> Uuid {
+    store_in(side, visibility, side.group, steps).await
+}
+
+/// [`store`] into `group`.
+async fn store_in(side: &Side, visibility: &str, group: Uuid, steps: &[&str]) -> Uuid {
     let viewer = side.viewer().await;
     let stored = epigraph_mcp::tools::workflows::store_workflow(
         &side.server,
         &viewer,
         StoreWorkflowParams {
-            tenancy: Some(tenancy(visibility, side.group)),
+            tenancy: Some(tenancy(visibility, group)),
             goal: format!("writer-owned workflow reference probe {}", Uuid::new_v4()),
             steps: steps.iter().map(|s| (*s).to_string()).collect(),
             prerequisites: None,
@@ -342,8 +347,8 @@ async fn a_private_reference_within_the_writers_group_is_admitted_and_hidden(poo
 }
 
 /// A keyed team group (a keyless one counts only operated agents as live
-/// members) with `reader` as a READER, and a group-private workflow in it.
-async fn read_only_team_workflow(pool: &PgPool, reader: Uuid) -> (Uuid, Uuid) {
+/// members) with `member` in `role`.
+async fn team(pool: &PgPool, member: Uuid, role: &str) -> Uuid {
     let team = Uuid::new_v4();
     let key: Vec<u8> = team.as_bytes().iter().copied().cycle().take(32).collect();
     sqlx::query(
@@ -358,13 +363,30 @@ async fn read_only_team_workflow(pool: &PgPool, reader: Uuid) -> (Uuid, Uuid) {
     .expect("seed a team group");
     sqlx::query(
         "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
-         VALUES ($1, $2, ''::bytea, 0, 'reader')",
+         VALUES ($1, $2, ''::bytea, 0, $3)",
     )
     .bind(team)
-    .bind(reader)
+    .bind(member)
+    .bind(role)
     .execute(pool)
     .await
-    .expect("seed the reader membership");
+    .expect("seed the membership");
+    team
+}
+
+async fn set_role(pool: &PgPool, team: Uuid, agent: Uuid, role: &str) {
+    sqlx::query("UPDATE group_memberships SET role = $3 WHERE group_id = $1 AND agent_id = $2")
+        .bind(team)
+        .bind(agent)
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("change the membership role");
+}
+
+/// A team `reader` only reads, and a group-private workflow in it.
+async fn read_only_team_workflow(pool: &PgPool, reader: Uuid) -> (Uuid, Uuid) {
+    let team = team(pool, reader, "reader").await;
     let workflow = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id) \
@@ -424,14 +446,7 @@ async fn a_reference_into_a_group_the_writer_only_reads_is_refused(pool: PgPool)
         }
     }
 
-    sqlx::query(
-        "UPDATE group_memberships SET role = 'writer' WHERE group_id = $1 AND agent_id = $2",
-    )
-    .bind(team)
-    .bind(a.agent)
-    .execute(&pool)
-    .await
-    .expect("promote A to writer");
+    set_role(&pool, team, a.agent, "writer").await;
     let linked = write(&a, public, theirs, "depends_on")
         .await
         .unwrap_or_else(|e| panic!("a writer of the team may reference its workflow: {e}"));
@@ -445,6 +460,66 @@ async fn a_reference_into_a_group_the_writer_only_reads_is_refused(pool: PgPool)
         .unwrap_or_else(|e| panic!("a writer of both groups may co-own the reference: {e}"));
     assert_eq!(
         state(&pool, linked.edge).await,
+        (a.group, "group".to_string(), Some(team), true),
+        "the co-owned meet"
+    );
+}
+
+fn executes(plan: Uuid, step: Uuid) -> LinkHierarchicalParams {
+    let mut params = link(plan, step, "executes");
+    params.target_type = Some("claim".to_string());
+    params
+}
+
+/// (3, the claim end) An `executes` from A's own private plan onto a step
+/// private to a group A only READS is the same co-owned meet row security
+/// admits: refused by name with nothing written. The step is A's own and
+/// step-shaped (A stored it into the team while a writer there), so only the
+/// write scope stands between it and the edge; promoted back, A's same call
+/// is admitted, co-owned.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_executes_onto_a_step_of_a_group_the_writer_only_reads_is_refused(pool: PgPool) {
+    let (a, _z) = sides(&pool).await;
+    let team = team(&pool, a.agent, "writer").await;
+    let teams = store_in(&a, "group", team, &["a team step"]).await;
+    let step: Uuid = sqlx::query_scalar(
+        "SELECT e.target_id FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_id = $1 AND e.relationship = 'executes' AND c.content = 'a team step' \
+            AND e.valid_to IS NULL",
+    )
+    .bind(teams)
+    .fetch_one(&pool)
+    .await
+    .expect("the team plan's step");
+    let (vis, owner): (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM claims WHERE id = $1")
+            .bind(step)
+            .fetch_one(&pool)
+            .await
+            .expect("the step's tenancy");
+    assert_eq!((vis.as_str(), owner), ("group", team), "CALIBRATION");
+    let plan = store(&a, "group", &["own private step"]).await;
+    set_role(&pool, team, a.agent, "reader").await;
+
+    let viewer = a.viewer().await;
+    let e = do_link_hierarchical(&a.server, &viewer, executes(plan, step), None)
+        .await
+        .expect_err("an executes onto a read-only group's step is refused");
+    assert!(
+        e.message.contains("cannot write") && e.message.contains(&step.to_string()),
+        "refused by name: {}",
+        e.message
+    );
+    assert_eq!(edges_between(&pool, plan, step).await, 0, "nothing written");
+
+    set_role(&pool, team, a.agent, "writer").await;
+    let viewer = a.viewer().await;
+    let linked = do_link_hierarchical(&a.server, &viewer, executes(plan, step), None)
+        .await
+        .unwrap_or_else(|e| panic!("a writer of both groups may: {}", e.message));
+    let edge = parse_uuid_field(&first_text(&linked), "edge_id");
+    assert_eq!(
+        state(&pool, edge).await,
         (a.group, "group".to_string(), Some(team), true),
         "the co-owned meet"
     );

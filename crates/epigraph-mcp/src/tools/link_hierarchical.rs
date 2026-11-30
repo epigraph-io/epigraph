@@ -31,11 +31,12 @@
 //! - the edge takes the MEET of its endpoints' tenancies, a workflow end met
 //!   with its own row (migration 219): a reference touching a group-private
 //!   workflow is that group's, readable only where the workflow is. So every
-//!   group-private workflow end must be a group the write identity can write
-//!   (`GroupMembershipRepository::session_can_write_group_conn`, the question
-//!   `edges_tenancy`'s WITH CHECK asks), refused by name otherwise with
-//!   nothing written; this also refuses the co-owned meet row security would
-//!   admit (an own-group source onto a workflow of a group the caller only
+//!   group-private end of a workflow reference (a workflow, or the step claim
+//!   of an `executes` or an `invokes`) must be a group the write identity can
+//!   write (`GroupMembershipRepository::session_can_write_group_conn`, the
+//!   question `edges_tenancy`'s WITH CHECK asks), refused by name otherwise
+//!   with nothing written; this also refuses the co-owned meet row security
+//!   would admit (an own-group end with an end of a group the caller only
 //!   reads). An edge between two PUBLIC ends is the writer's (migration 381:
 //!   `epigraph_edge_writer_scope` admits a workflow end), so
 //!   `owned_by_caller` is true and its writer may patch or retract it,
@@ -346,32 +347,47 @@ pub async fn do_link_hierarchical(
     }
 
     // The edge takes the MEET of its endpoints' tenancies (migration 219 meets
-    // a workflow end with its own row), so a reference touching a group
-    // workflow is owned by that workflow's group, or co-owned with it. Every
-    // group-private workflow end must therefore be one the write identity's
-    // stamp can write: the co-owned meet (an own-group source onto a workflow
-    // of a group the caller only reads) is admitted by row security, and is
-    // refused here so a reference never lands in a group without a writer's
-    // say. A public end needs nothing (a both-public edge is the writer's,
-    // migration 381). Both endpoints were read through the caller's viewer
-    // above, so this names nothing it cannot read.
-    for (side, id, ty) in [
-        ("source", source_id, source_type),
-        ("target", target_id, target_type),
-    ] {
-        if ty != "workflow" {
-            continue;
-        }
-        let tenancy = epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut tx, viewer, id)
-            .await
-            .map_err(internal_error)?;
-        if let Some((_, owner)) = tenancy.filter(|(v, _)| v != "public") {
+    // a workflow end with its own row), so a workflow reference touching a
+    // group-private end (a workflow, or the step claim of an `executes` or an
+    // `invokes`) is owned by that end's group, or co-owned with it. Every
+    // group-private end must therefore be one the write identity's stamp can
+    // write: the co-owned meet (an own-group end with an end of a group the
+    // caller only reads) is admitted by row security, and is refused here so
+    // a reference never lands in a group without a writer's say. A public end
+    // needs nothing (a both-public edge is the writer's, migration 381). Both
+    // endpoints were read through the caller's viewer above, so this names
+    // nothing it cannot read. The claim-to-claim structural relationships
+    // keep row security's rule alone.
+    if WORKFLOW_REFERENCE_RELATIONSHIPS.contains(&params.relationship.as_str()) {
+        for (side, id, ty) in [
+            ("source", source_id, source_type),
+            ("target", target_id, target_type),
+        ] {
+            let private_owner = match ty {
+                "workflow" => {
+                    epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut tx, viewer, id)
+                        .await
+                        .map_err(internal_error)?
+                        .filter(|(v, _)| v != "public")
+                        .map(|(_, owner)| owner)
+                }
+                "claim" => ClaimRepository::tenancy_of_conn(&mut tx, viewer, &[id])
+                    .await
+                    .map_err(internal_error)?
+                    .into_iter()
+                    .find(|(_, v, _)| v != "public")
+                    .map(|(_, _, owner)| owner),
+                _ => None,
+            };
+            let Some(owner) = private_owner else {
+                continue;
+            };
             if !epigraph_db::GroupMembershipRepository::session_can_write_group_conn(&mut tx, owner)
                 .await
                 .map_err(internal_error)?
             {
                 return Err(invalid_params(format!(
-                    "refused: the {side} workflow {id} is private to a group this caller cannot \
+                    "refused: the {side} {ty} {id} is private to a group this caller cannot \
                      write. A '{}' edge takes that group's tenancy, so only a writer of it may \
                      add one. Nothing was written.",
                     params.relationship
