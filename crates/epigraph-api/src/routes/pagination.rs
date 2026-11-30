@@ -54,13 +54,14 @@ pub struct PageParams {
 }
 
 impl PageParams {
-    /// The page size to serve: `default` when the request names none, else
-    /// the requested size clamped into `[1, max]`. A clamp is not an error.
-    /// A `max` below 1 is treated as 1, so this never panics.
+    /// The page size to serve: the requested size, or `default` when the
+    /// request names none, clamped into `[1, max]`. A clamp is not an error.
+    /// `default` is clamped too, so an endpoint's misconfigured default can
+    /// neither exceed `max` nor serve an empty page. A `max` below 1 is
+    /// treated as 1, so this never panics.
     #[must_use]
     pub fn limit(&self, default: i64, max: i64) -> i64 {
-        let max = max.max(1);
-        self.limit.map_or(default, |n| n.clamp(1, max))
+        self.limit.unwrap_or(default).clamp(1, max.max(1))
     }
 
     /// The keyset position `after` names, `None` for the first page.
@@ -147,6 +148,10 @@ mod tests {
         assert_eq!(asking(Some(150)).limit(50, 200), 150);
         // A degenerate max never panics.
         assert_eq!(asking(Some(5)).limit(1, 0), 1);
+        // The default obeys the same bounds as a requested size.
+        assert_eq!(asking(None).limit(200, 100), 100);
+        assert_eq!(asking(None).limit(0, 100), 1);
+        assert_eq!(asking(None).limit(-3, 100), 1);
     }
 
     #[test]
