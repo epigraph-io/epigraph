@@ -1463,3 +1463,126 @@ async fn a_hidden_edge_onto_the_same_public_atom_is_not_written_twice(pool: PgPo
     }
     drop_login(&pool, &app_role).await;
 }
+
+/// `--redecompose` without `--include-decomposed` refuses a claim that
+/// already has children: on the application login that includes children
+/// hidden from the agent, for a parent it writes (backlog 7200fafd). Both
+/// arms: the selection (`--dry-run --ids-file`, a SKIP line with the reason)
+/// and the plan check (`--apply-plan` of a `--redecompose` line, REFUSED).
+#[sqlx::test(migrations = "../../migrations")]
+async fn redecompose_does_not_split_a_writable_parent_with_hidden_children_again(pool: PgPool) {
+    let (app_role, app_url) = create_login(&pool, "epigraph_app").await;
+    let (acting, acting_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-7200-redo").await;
+    let (author, author_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-7200-redo-a").await;
+
+    let p_text = "Split parent S hums at low pitch. Split parent S also leaks a little heat.";
+    let p = seed_owned_public_claim(&pool, acting, acting_group, p_text).await;
+    let child =
+        viewer_fixture::seed_group_claim(&pool, author, author_group, "S private atom.").await;
+    seed_hidden_decomposes_to(&pool, p, child, author_group).await;
+    let view = app_session_view(&pool, acting, &[p]).await;
+    assert_eq!(
+        (view[0].1, view[0].2),
+        (0, true),
+        "CALIBRATION: the agent writes S and cannot see S's child edge"
+    );
+
+    let acting_s = acting.to_string();
+    let ids = temp_path("ids-7200-redo", "txt");
+    std::fs::write(&ids, format!("{p}\n")).unwrap();
+    let sel = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--redecompose",
+            "--include-short",
+            "--dry-run",
+            "--ids-file",
+            s(&ids),
+        ],
+        &[],
+    )
+    .ok();
+    assert!(
+        !sel.listed().contains(&p),
+        "S has a (hidden) child and must not be re-split:\n{}",
+        sel.stderr
+    );
+    assert!(
+        sel.stderr.contains(&format!(
+            "SKIP {p} (named in --ids-file): already has an in-force"
+        )),
+        "S must be skipped with its reason:\n{}",
+        sel.stderr
+    );
+
+    let api = MockServer::start().await;
+    mount_whoami(&api, acting).await;
+    let plan = temp_path("plan-7200-redo", "jsonl");
+    std::fs::write(
+        &plan,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "kind": "decomposition",
+                "claim_id": p,
+                "agent_id": acting,
+                "content": p_text,
+                "atoms": ["Split parent S hums at low pitch.",
+                          "Split parent S also leaks a little heat."],
+                "generality": [0, 0],
+                "model": "fixture",
+            })
+        ),
+    )
+    .unwrap();
+    let api_uri = api.uri();
+    let a = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--redecompose",
+            "--apply-plan",
+            s(&plan),
+        ],
+        &[
+            ("EPIGRAPH_API", api_uri.as_str()),
+            ("EPIGRAPH_TOKEN", "decomp-test-token"),
+        ],
+    )
+    .ok();
+    assert!(
+        a.stderr
+            .contains(&format!("REFUSED {p}: NoLongerUndecomposed")),
+        "the --redecompose plan line for S must be refused:\n{}",
+        a.stderr
+    );
+    let posted = api
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .count();
+    assert_eq!(posted, 0, "no atom of S may be POSTed");
+    let s_edges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'decomposes_to'",
+    )
+    .bind(p)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        s_edges, 1,
+        "S keeps its one hidden child edge and gains none"
+    );
+
+    for f in [&ids, &plan] {
+        std::fs::remove_file(f).ok();
+    }
+    drop_login(&pool, &app_role).await;
+}
