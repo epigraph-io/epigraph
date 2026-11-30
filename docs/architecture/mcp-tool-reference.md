@@ -106,8 +106,9 @@ than silently falling back to binary (returned as an error; with
 
 **Source digest.** A Tier-1 ingest (the extraction carries `source_text`)
 records the BLAKE3 (unkeyed, lowercase hex) of that exact UTF-8 text on the
-paper row, inside the walk's transaction, if the row has none yet. It is
-set once: the first Tier-1 ingest of a document fixes it. A
+paper row, inside the walk's transaction, if the row has none yet;
+`query_paper` returns it as `source_digest`, with `source_digest_alg:
+"blake3"` (both `null` when none is recorded). It is set once: the first Tier-1 ingest of a document fixes it. A
 later Tier-1 ingest of different text still completes, the row keeps the
 first digest, and the result carries `source_digest_mismatch {stored,
 computed}` (with `wait: false` only the server log shows it). A Tier-2 ingest

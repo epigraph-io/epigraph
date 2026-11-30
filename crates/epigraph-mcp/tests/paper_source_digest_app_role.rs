@@ -327,3 +327,67 @@ async fn a_chunked_tier1_ingest_records_no_digest(pool: PgPool) {
     );
     assert_eq!(stored(&pool, &ch2).await, None);
 }
+
+async fn queried(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    agent: Uuid,
+    doi: &str,
+) -> serde_json::Value {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    json_of(
+        &epigraph_mcp::tools::paper_queries::query_paper(
+            server,
+            &viewer,
+            epigraph_mcp::types::QueryPaperParams {
+                doi: doi.to_string(),
+                limit: None,
+                offset: None,
+                ingested_by: None,
+            },
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+        .expect("query_paper"),
+    )
+}
+
+/// `query_paper` serves the recorded digest (backlog b5a1bada, split 3/3 of
+/// 7c909c49): the digest and `source_digest_alg: "blake3"` for a Tier-1
+/// paper, both `null` (present, not omitted) for a Tier-2 paper and for an
+/// unknown document. Fails before b5a1bada: neither field is in the answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn query_paper_serves_the_digest_of_a_tier1_paper_and_null_for_a_tier2_one(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "digest-query").await;
+    let one = "10.9999/digest-query-tier1";
+    let two = "10.9999/digest-query-tier2";
+    ingest(
+        &pool,
+        &server,
+        agent,
+        &tier1(one, TEXT_A, serde_json::json!({})),
+    )
+    .await;
+    ingest(&pool, &server, agent, &tier2(two)).await;
+
+    let q = queried(&pool, &server, agent, one).await;
+    assert_eq!(q["title"], "Digest Paper", "CALIBRATION: the paper is read");
+    assert_eq!(
+        q["source_digest"],
+        serde_json::json!(digest_of(TEXT_A)),
+        "{q}"
+    );
+    assert_eq!(q["source_digest_alg"], "blake3", "{q}");
+
+    for doi in [two, "10.9999/digest-query-unknown"] {
+        let q = queried(&pool, &server, agent, doi).await;
+        for key in ["source_digest", "source_digest_alg"] {
+            assert_eq!(
+                q.get(key),
+                Some(&serde_json::Value::Null),
+                "{doi}: {key} is null, not omitted: {q}"
+            );
+        }
+    }
+}
