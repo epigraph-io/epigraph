@@ -14,6 +14,11 @@ their clients already parse (see [Legacy](#legacy)). The code side is
 - `limit`: optional. It defaults to **20** and is clamped into **`[1, 100]`**,
   unless the endpoint documents its own bounds. A clamp is not an error.
 
+A new endpoint reads both with `routes/pagination.rs::PageParams`:
+`limit(DEFAULT_LIMIT, MAX_LIMIT)` applies the default and the clamp, and
+`position()` decodes `after`, answering a 400 `ValidationError` on field
+`after` for a token it cannot decode.
+
 An endpoint may also take filters, for example a time window or a claim id.
 A filter can only narrow the set a page is cut from, never widen it.
 
