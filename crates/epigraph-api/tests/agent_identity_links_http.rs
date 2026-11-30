@@ -325,6 +325,12 @@ async fn the_admin_routes_gate_round_trip_and_refuse_by_kind(pool: PgPool) {
     let (status, body) = delete_link(&state, adm, &[ADMIN], person, &link).await;
     assert_eq!(status, StatusCode::CONFLICT, "already unlinked: {body}");
     assert!(body.to_string().contains("AIL08"), "{body}");
+    // An unknown link: the definer's 400 AIL07 (decided before the path's
+    // human is compared).
+    let (status, body) =
+        delete_link(&state, adm, &[ADMIN], person, &Uuid::new_v4().to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown link: {body}");
+    assert!(body.to_string().contains("AIL07"), "{body}");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

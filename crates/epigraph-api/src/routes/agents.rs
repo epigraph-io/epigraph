@@ -1512,9 +1512,11 @@ pub async fn link_agent_identity(
 /// DELETE /api/v1/admin/agents/:id/identity-links/:link_id?reason=...
 ///
 /// `claims:admin` and a live instance admin, as [`link_agent_identity`]. A
-/// link of another human is answered 404, exactly as an unknown one (and
-/// nothing is changed). 200 with the ended link. Refusals: 400 (AIL02,
-/// AIL07), 403 (AIL01), 409 (AIL08, already unlinked).
+/// live link of another human is answered 404 and nothing is changed (the
+/// definer's unlink is dropped uncommitted). 200 with the ended link.
+/// Refusals, decided by the definer before the `:id` check: 400 (AIL02, and
+/// AIL07 for an unknown link), 403 (AIL01), 409 (AIL08, already unlinked,
+/// whichever human it named).
 #[cfg(feature = "db")]
 pub async fn unlink_agent_identity(
     State(state): State<AppState>,
