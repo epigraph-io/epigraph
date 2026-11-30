@@ -117,6 +117,7 @@ async fn ingest_wait(server: &EpiGraphMcpFull, pool: &PgPool, extraction: Docume
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -371,6 +372,7 @@ async fn spine_wait(server: &EpiGraphMcpFull, pool: &PgPool, extraction: Documen
             extraction,
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

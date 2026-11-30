@@ -149,6 +149,13 @@ const EXCLUDED: &[(&str, &str)] = &[
          read only by maintenance and its definers; a scope only narrows a door, never widens it",
     ),
     (
+        "paper_ingest_records",
+        "recorded paper ingest entries (366): no application privilege on the table; written \
+         only by the walk's recorder definer (the walk refuses an elevated request) and read \
+         only through the listing's reader definer, which applies its own paper and snapshot \
+         gates",
+    ),
+    (
         "group_invitations",
         "team-group invitations (263): written only by the person-facing team-group \
          definers and read only through epigraph_my_group_invitations; the application role \

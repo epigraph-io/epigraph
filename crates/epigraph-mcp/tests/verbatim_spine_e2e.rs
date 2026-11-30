@@ -86,6 +86,7 @@ async fn structure_then_ingest_yields_verbatim_spine(pool: PgPool) {
             wait: Some(false),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

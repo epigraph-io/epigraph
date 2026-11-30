@@ -2865,6 +2865,18 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // narrowed plan's reports keep the old pair) or CLOSED (42501, the
     // re-tenant refused), as for 240's follow.
     ("epigraph_workflow_outcome_reports_follow", 363),
+    // 366 (backlog b7354adc), a paper's recorded ingest entry: the walk's
+    // recorder and the paper listing's reader. Both read and write the FORCEd
+    // `paper_ingest_records` (definer-only policies) and read `papers` and
+    // `workflows` through `epigraph_definer_bypass()`, and the reader reads
+    // the FORCEd `agent_prompt_snapshots`. Under a non-member owner the
+    // recorder's paper read sees only what the owner's tenancy admits and its
+    // INSERT is refused by the table's policy (every document ingest fails:
+    // loud, fail-closed), and the reader sees no record (every ingest is
+    // listed as derived: quiet, the stake that makes the owner a control
+    // here).
+    ("epigraph_record_paper_ingest", 366),
+    ("epigraph_paper_ingest_records", 366),
     // 368 (backlog 67befd57), a workflow's edges re-met when its `workflows`
     // row changes its pair (AFTER UPDATE). Its UPDATE of the FORCEd `edges`
     // is admitted by `epigraph_definer_bypass()` (the owner), and the body
@@ -3935,6 +3947,21 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_operator_bound_at",
         "public.epigraph_operator_bound_at(uuid, timestamptz)",
+        true,
+    ),
+    // 366: every document ingest records its entry through it on the
+    // request DSN, inside the walk; without the grant every ingest is 42501.
+    (
+        "epigraph_record_paper_ingest",
+        "public.epigraph_record_paper_ingest(uuid, uuid, uuid, text)",
+        true,
+    ),
+    // 366: GET /api/v1/papers reads each listed ingest's record through it
+    // on the request DSN; without the grant every paper listing with an
+    // ingest is 42501.
+    (
+        "epigraph_paper_ingest_records",
+        "public.epigraph_paper_ingest_records(uuid, uuid[], boolean)",
         true,
     ),
     // 208: MCP `countersign_authorship` calls it on the request DSN as

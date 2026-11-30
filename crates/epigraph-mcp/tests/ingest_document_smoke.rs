@@ -963,6 +963,7 @@ async fn inline_param_ingests_full_hierarchy(pool: PgPool) {
         wait: Some(false),
         visibility: Some("public".to_string()),
         group_id: None,
+        workflow_id: None,
     };
 
     let result = ingest_document_inline(&server, &viewer, params, None)
@@ -1140,6 +1141,7 @@ async fn inline_wait_mode_returns_the_walk_error_and_writes_no_claims(pool: PgPo
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -1172,6 +1174,7 @@ async fn file_path_wait_mode_returns_the_walk_error_and_writes_no_claims(pool: P
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -1224,6 +1227,7 @@ async fn inline_wait_mode_guard_refusal_leaves_no_paper_row(pool: PgPool) {
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -1268,6 +1272,7 @@ async fn inline_wait_mode_returns_the_walk_result(pool: PgPool) {
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -1340,6 +1345,7 @@ async fn file_path_omitted_wait_returns_the_walk_result(pool: PgPool) {
             wait: None,
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -1400,6 +1406,7 @@ async fn inline_omitted_wait_returns_the_walk_error_and_leaves_no_paper_row(pool
             wait: None,
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -2022,6 +2029,7 @@ fn inline_params(wait: Option<bool>) -> IngestDocumentInlineParams {
         wait,
         visibility: Some("public".to_string()),
         group_id: None,
+        workflow_id: None,
     }
 }
 
@@ -2201,6 +2209,7 @@ async fn spine_response_reports_the_stored_title_and_a_null_title_is_filled(pool
             wait: Some(false),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

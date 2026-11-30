@@ -3293,6 +3293,34 @@ impl WorkflowRepository {
         Ok(q.fetch_optional(&mut *conn).await?)
     }
 
+    /// The ids among `ids` of the `workflows` rows `viewer` reads (migration
+    /// 183): public, or declared into a group `viewer` reads. An id of any
+    /// other row, or of no row, is absent from the answer. Run it on
+    /// `viewer`'s STAMPED connection, so the in-query predicate and the row
+    /// security agree. A paper ingest names its recorded workflow only to a
+    /// caller in this set (backlog b7354adc).
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn readable_ids(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let sql = viewer.splice(
+            "SELECT w.id FROM workflows w WHERE w.id = ANY($1) /* {VISIBILITY:w} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?.into_iter().collect())
+    }
+
     /// The LEGACY flat workflow `id` — a `claims` row labelled `workflow` — as
     /// `viewer` reads it; `None` for a claim `viewer` may not read, exactly as
     /// for an unknown id or a claim without the label. Run it on `viewer`'s

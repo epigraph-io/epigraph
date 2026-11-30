@@ -159,7 +159,10 @@ DECLARE t text;
           'harvester_enriched_concepts',
           -- ---- declared agent scopes (356) -------------------------------
           -- FORCEd by 356 at creation, same precedent and reason.
-          'agent_scopes'];
+          'agent_scopes',
+          -- ---- recorded paper ingests (366) ------------------------------
+          -- FORCEd by 366 at creation, same precedent and reason.
+          'paper_ingest_records'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

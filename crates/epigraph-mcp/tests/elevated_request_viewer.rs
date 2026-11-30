@@ -501,6 +501,7 @@ fn inline_doc(doi: &str) -> epigraph_mcp::types::IngestDocumentInlineParams {
         .expect("extraction"),
         visibility: Some("public".to_string()),
         group_id: None,
+        workflow_id: None,
     }
 }
 

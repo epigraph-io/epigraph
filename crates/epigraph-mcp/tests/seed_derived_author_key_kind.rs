@@ -94,6 +94,7 @@ async fn an_ingested_author_node_is_seed_derived_and_never_a_verifier(pool: PgPo
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

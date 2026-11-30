@@ -799,6 +799,11 @@ async fn the_papers_route_names_each_ingests_agent_human_and_model_by_audience(p
         "ingested_at is the first write: {mine}"
     );
     assert_eq!(mine["derived"], json!(true), "{mine}");
+    assert_eq!(
+        mine["workflow_id"],
+        Value::Null,
+        "a derived entry names no workflow: {mine}"
+    );
     let mut keys: Vec<&str> = mine
         .as_object()
         .map(|o| o.keys().map(String::as_str).collect())
@@ -813,7 +818,8 @@ async fn the_papers_route_names_each_ingests_agent_human_and_model_by_audience(p
             "human",
             "ingested_at",
             "ingested_by",
-            "prompt_snapshot"
+            "prompt_snapshot",
+            "workflow_id"
         ],
         "{mine}"
     );
@@ -903,6 +909,338 @@ async fn the_papers_route_names_each_ingests_agent_human_and_model_by_audience(p
         "{seen}"
     );
     assert_eq!(seen["prompt_snapshot"], Value::Null, "{seen}");
+}
+
+/// An MCP server over the state's application-role pools, as the request
+/// path builds one, with an embedder that needs no network.
+fn app_role_mcp_server(state: &AppState) -> epigraph_mcp::EpiGraphMcpFull {
+    let scoped = state
+        .scoped
+        .clone()
+        .expect("the state's app-role ScopedPool");
+    let signer = epigraph_crypto::AgentSigner::from_bytes(&[0x4D; 32]).expect("signer");
+    let embedder = epigraph_mcp::embed::McpEmbedder::new(state.db_pool.clone(), None)
+        .with_scoped_pool(scoped.clone())
+        .with_generator(std::sync::Arc::new(|_text: &str| Ok(vec![0.01_f32; 1536])));
+    epigraph_mcp::EpiGraphMcpFull::new(state.db_pool.clone(), signer, embedder, false)
+        .with_scoped_pool(scoped)
+}
+
+/// An HTTP caller token naming `agent`, as `oauth/token.rs` mints one.
+fn ingest_token(agent: Uuid) -> epigraph_auth::AuthContext {
+    epigraph_auth::AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: epigraph_auth::ClientType::Agent,
+        scopes: vec!["claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+fn ingest_extraction(doi: &str) -> epigraph_ingest::document::schema::DocumentExtraction {
+    serde_json::from_value(json!({
+        "source": {"title": format!("Recorded {doi}"), "doi": doi, "source_type": "Paper",
+                   "authors": []},
+        "thesis": format!("Recorded ingest thesis {doi}"),
+        "thesis_derivation": "TopDown",
+        "sections": [{"title": "S", "paragraphs": [{
+            "text": format!("Recorded ingest paragraph {doi}"),
+            "atoms": [format!("Recorded ingest atom {doi}")],
+            "generality": [3], "confidence": 0.8
+        }]}],
+        "relationships": []
+    }))
+    .expect("extraction")
+}
+
+/// A `workflows` row in `(visibility, owner)`.
+async fn workflow_row(pool: &PgPool, visibility: &str, owner: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id) \
+         VALUES ($1, $2, 'ingest papers', $3, $4)",
+    )
+    .bind(id)
+    .bind(format!("ingest-flow-{id}"))
+    .bind(visibility)
+    .bind(owner)
+    .execute(pool)
+    .await
+    .expect("seed workflow");
+    id
+}
+
+/// Backlog b7354adc, the recorded half. A document ingest run through the
+/// real walk on the application role records its entry, so the paper's
+/// listing says `derived: false` and names the agent, the human it was bound
+/// to, the snapshot it ran (under the snapshot audience) and the ingest
+/// workflow it followed (to a caller who may read that workflow), whichever
+/// entry point ran it: the MCP tool with `workflow_id`, or the walk. A paper
+/// whose ingest wrote no record (ingested before ingests were recorded) is
+/// still listed, as derived, with no workflow. A `workflow_id` the agent may
+/// not read is refused and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_fresh_ingest_is_listed_as_recorded_and_an_old_one_as_derived(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let server = app_role_mcp_server(&state);
+    let operator = human(&pool, "Operator Fixture").await;
+    let (stranger, stranger_group) = viewer_fixture::seed_agent_with_group(&pool, "stranger").await;
+    let (agent, snapshot) = registered_agent(&pool, operator).await;
+    let world = viewer_fixture::world_group(&pool).await;
+    let open_flow = workflow_row(&pool, "public", world).await;
+    let team = viewer_fixture::verb_team_group(&pool, "ingest-team", operator).await;
+    viewer_fixture::verb_team_group_add(&pool, team, agent, "writer").await;
+    let team_flow = workflow_row(&pool, "group", team).await;
+    let strangers_flow = workflow_row(&pool, "group", stranger_group).await;
+    let viewer = epigraph_db::visibility::Viewer::resolve(&pool, agent)
+        .await
+        .expect("the agent's viewer");
+    let token = ingest_token(agent);
+
+    // 1. Through the MCP tool, naming a public workflow.
+    let tool = epigraph_mcp::tools::ingestion::ingest_document_inline(
+        &server,
+        &viewer,
+        epigraph_mcp::types::IngestDocumentInlineParams {
+            extraction: ingest_extraction("10.0000/recorded.tool"),
+            wait: Some(true),
+            visibility: Some("public".to_string()),
+            group_id: None,
+            workflow_id: Some(open_flow.to_string()),
+        },
+        Some(&token),
+    )
+    .await
+    .map_err(|e| e.message.to_string());
+    assert!(tool.is_ok(), "the tool ingest lands: {tool:?}");
+    // 2. Through the walk, naming the team's workflow.
+    let walk = epigraph_mcp::tools::ingestion::do_ingest_document_in_workflow(
+        &server,
+        &viewer,
+        &ingest_extraction("10.0000/recorded.walk"),
+        Some(&token),
+        epigraph_core::VisibilityChoice::Public,
+        team_flow,
+    )
+    .await
+    .map_err(|e| e.message.to_string());
+    assert!(walk.is_ok(), "the walk lands: {walk:?}");
+    // 3. A workflow the agent may not read: refused, nothing written.
+    let refused = epigraph_mcp::tools::ingestion::ingest_document_inline(
+        &server,
+        &viewer,
+        epigraph_mcp::types::IngestDocumentInlineParams {
+            extraction: ingest_extraction("10.0000/recorded.refused"),
+            wait: Some(true),
+            visibility: Some("public".to_string()),
+            group_id: None,
+            workflow_id: Some(strangers_flow.to_string()),
+        },
+        Some(&token),
+    )
+    .await
+    .map_err(|e| e.message.to_string());
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|m| m.contains("names no workflow you can read")),
+        "{refused:?}"
+    );
+    let papers: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM papers WHERE doi = '10.0000/recorded.refused'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(papers, 0, "a refused workflow writes no paper");
+    // 4. The same, queued (`wait: false`): refused in the request by the
+    // tool's own preflight, not queued with the refusal left to the server
+    // log of a detached walk.
+    let queued = epigraph_mcp::tools::ingestion::ingest_document_inline(
+        &server,
+        &viewer,
+        epigraph_mcp::types::IngestDocumentInlineParams {
+            extraction: ingest_extraction("10.0000/recorded.queued"),
+            wait: Some(false),
+            visibility: Some("public".to_string()),
+            group_id: None,
+            workflow_id: Some(strangers_flow.to_string()),
+        },
+        Some(&token),
+    )
+    .await
+    .map_err(|e| (e.code, e.message.to_string()));
+    assert!(
+        queued.as_ref().is_err_and(|(code, m)| {
+            *code == rmcp::model::ErrorCode::INVALID_PARAMS
+                && m.contains("names no workflow you can read")
+        }),
+        "a queued ingest naming an unreadable workflow is refused in the request: {queued:?}"
+    );
+    let papers: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM papers WHERE doi = '10.0000/recorded.queued'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(papers, 0, "a refused queued ingest writes no paper");
+
+    // The agent's human: the recorded entry, snapshot included.
+    let (status, body) = get_papers(&state, operator, "doi=10.0000/recorded.tool").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mine = ingest_of(&body, agent);
+    assert_eq!(
+        mine["derived"],
+        json!(false),
+        "recorded at the ingest: {mine}"
+    );
+    assert_eq!(
+        mine["agent"],
+        json!({"id": agent, "display_name": "fixture-agent-7"}),
+        "{mine}"
+    );
+    assert_eq!(
+        mine["human"],
+        json!({"id": operator, "display_name": "Operator Fixture"}),
+        "{mine}"
+    );
+    assert_eq!(
+        mine["prompt_snapshot"]["snapshot_id"],
+        json!(snapshot),
+        "{mine}"
+    );
+    assert_eq!(
+        mine["prompt_snapshot"]["model"],
+        json!("test-model-7"),
+        "{mine}"
+    );
+    assert!(mine["prompt_snapshot"]["started_at"].is_string(), "{mine}");
+    assert_eq!(mine["workflow_id"], json!(open_flow), "{mine}");
+    let instant = |v: &Value| {
+        serde_json::from_value::<chrono::DateTime<chrono::Utc>>(v.clone()).expect("an instant")
+    };
+    assert!(
+        instant(&mine["ingested_at"]) <= instant(&mine["first_written_at"]),
+        "recorded in the transaction of the first edges: {mine}"
+    );
+
+    // A stranger: the same recorded entry; the snapshot only when the
+    // audience is every reader.
+    let (_, their_body) = get_papers(&state, stranger, "doi=10.0000/recorded.tool").await;
+    let theirs = ingest_of(&their_body, agent);
+    assert_eq!(theirs["derived"], json!(false), "{theirs}");
+    assert_eq!(theirs["human"], mine["human"], "{theirs}");
+    assert_eq!(theirs["workflow_id"], json!(open_flow), "{theirs}");
+    assert_eq!(theirs["ingested_at"], mine["ingested_at"], "{theirs}");
+    match PROMPT_SNAPSHOT_AUDIENCE {
+        PromptSnapshotAudience::OperatorAndAdmins => assert_eq!(
+            theirs["prompt_snapshot"],
+            Value::Null,
+            "gated: a stranger does not see the recorded snapshot: {theirs}"
+        ),
+        PromptSnapshotAudience::ClaimReaders => {
+            assert_eq!(theirs["prompt_snapshot"], mine["prompt_snapshot"]);
+        }
+    }
+
+    // The team's workflow: named to a team member, null to a stranger.
+    let (_, team_body) = get_papers(&state, operator, "doi=10.0000/recorded.walk").await;
+    let member_view = ingest_of(&team_body, agent);
+    assert_eq!(member_view["derived"], json!(false), "{member_view}");
+    assert_eq!(
+        member_view["workflow_id"],
+        json!(team_flow),
+        "{member_view}"
+    );
+    let (_, stranger_team) = get_papers(&state, stranger, "doi=10.0000/recorded.walk").await;
+    let hidden = ingest_of(&stranger_team, agent);
+    assert_eq!(hidden["derived"], json!(false), "{hidden}");
+    assert_eq!(
+        hidden["workflow_id"],
+        Value::Null,
+        "a workflow the caller may not read is not named: {hidden}"
+    );
+    assert!(
+        hidden
+            .as_object()
+            .is_some_and(|o| o.contains_key("workflow_id")),
+        "null, not a missing key: {hidden}"
+    );
+    assert!(
+        !stranger_team.to_string().contains(&team_flow.to_string()),
+        "nothing names the team's workflow to a stranger: {stranger_team}"
+    );
+
+    // An old paper: its ingest wrote edges but no record.
+    let old: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, title) VALUES ('10.0000/recorded.old', 'Old Paper') \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("paper");
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "an old ingest's claim").await;
+    ingest_record(&pool, old, claim, agent, true, &[]).await;
+    let (_, old_body) = get_papers(&state, operator, "doi=10.0000/recorded.old").await;
+    let derived = ingest_of(&old_body, agent);
+    assert_eq!(
+        derived["derived"],
+        json!(true),
+        "no record: derived: {derived}"
+    );
+    assert_eq!(derived["workflow_id"], Value::Null, "{derived}");
+    assert_eq!(
+        derived["human"],
+        json!({"id": operator, "display_name": "Operator Fixture"}),
+        "the derived human, from the binding at the first write: {derived}"
+    );
+    assert_eq!(
+        derived["ingested_at"], derived["first_written_at"],
+        "{derived}"
+    );
+
+    // The same agent re-ingests the old paper now: the walk records an
+    // entry, but it is younger than the agent's first write on the paper, so
+    // it is not about that first ingest and the listing keeps the derived one.
+    let again = epigraph_mcp::tools::ingestion::do_ingest_document_in_workflow(
+        &server,
+        &viewer,
+        &ingest_extraction("10.0000/recorded.old"),
+        Some(&token),
+        epigraph_core::VisibilityChoice::Public,
+        open_flow,
+    )
+    .await
+    .map_err(|e| e.message.to_string());
+    assert!(again.is_ok(), "the re-ingest lands: {again:?}");
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM paper_ingest_records WHERE paper_id = $1 AND ingested_by = $2",
+    )
+    .bind(old)
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(
+        recorded, 1,
+        "CALIBRATION: the re-ingest wrote a record onto the old paper"
+    );
+    let (_, again_body) = get_papers(&state, operator, "doi=10.0000/recorded.old").await;
+    let kept = ingest_of(&again_body, agent);
+    assert_eq!(
+        kept["derived"],
+        json!(true),
+        "a re-ingest's record does not replace the first ingest's entry: {kept}"
+    );
+    assert_eq!(kept["workflow_id"], Value::Null, "{kept}");
+    assert_eq!(
+        kept["first_written_at"], derived["first_written_at"],
+        "{kept}"
+    );
 }
 
 /// The ingest's `asserts` edge and its record (with the authors it resolved),

@@ -3441,6 +3441,28 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `for_claim` and `for_paper_ingests` take the viewer and pass only agents of rows the \
          viewer already read.",
     ),
+    // Backlog b7354adc, migration 366: the recorded paper ingest entry.
+    (
+        "authored_by.rs",
+        "record_paper_ingest",
+        "WRITE through migration 366's `epigraph_record_paper_ingest` SECURITY DEFINER function, \
+         called by the document walk on its own stamped transaction. The definer computes the \
+         human and snapshot itself, refuses an agent other than the session principal, and \
+         refuses a paper or workflow the session may not read (the `papers_read` / \
+         `workflows_read` arms, spelled in the definer); `paper_ingest_records` has no \
+         application privilege, so there is no row the caller could name to read.",
+    ),
+    (
+        "authored_by.rs",
+        "recorded_ingests",
+        "READ through migration 366's PRINCIPAL-BOUND `epigraph_paper_ingest_records` SECURITY \
+         DEFINER function: it answers only a session that may read the paper (the \
+         `papers_read` arms, from the stamped session's groups) and nulls the snapshot for a \
+         caller 161's prompt-history gate refuses. `paper_ingest_records` has no \
+         `visibility` / `owner_group_id` (its tenancy is its paper's). Private; its caller \
+         `for_paper_ingests` takes the viewer and passes only principals \
+         `PaperRepository::ingest_principals` listed for it.",
+    ),
     (
         "authored_by.rs",
         "snapshot_at",
@@ -5641,6 +5663,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "AgentDisclosureRepository::names",
             "Self::bound_at",
+            "Self::recorded_ingests",
             "Self::snapshot_at",
         ],
     ),

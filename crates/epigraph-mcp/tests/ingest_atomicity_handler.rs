@@ -97,6 +97,7 @@ async fn inline(
             extraction: extraction(doi, atom),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -180,6 +181,7 @@ async fn both_ingest_handlers_return_the_atomicity_warning(pool: PgPool) {
                 file_path: file.0.display().to_string(),
                 visibility: Some("public".to_string()),
                 group_id: None,
+                workflow_id: None,
             },
             None,
         )
