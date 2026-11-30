@@ -871,7 +871,7 @@ async fn a_page_of_unchanged_rows_is_not_the_last_page(pool: PgPool) {
     assert_eq!((p2.eligible, p2.rewired), (1, 1), "{p2:?}");
     assert_close(
         mass(&edge_rows(&pool, second).await[0].1, "~0,1"),
-        0.48,
+        REWIRED_MISSING,
         "the stale edge behind the unchanged page is rewired",
     );
 
