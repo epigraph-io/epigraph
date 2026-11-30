@@ -2794,6 +2794,21 @@ pub struct IngestDocumentSpineResponse {
     pub converged_claims_caller_labels_withheld: usize,
     /// `true` when every paragraph in the extraction already existed; nothing new was written.
     pub already_ingested: bool,
+    /// See `IngestDocumentResponse::source_digest_mismatch`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_digest_mismatch: Option<SourceDigestMismatch>,
+}
+
+/// A Tier-1 ingest whose `source_text` digests differently from the digest
+/// the paper row already records (migration 377's set-once
+/// `papers.source_digest`). The ingest completed; the row keeps `stored`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceDigestMismatch {
+    /// The digest the paper records: the BLAKE3 (unkeyed, lowercase hex) of
+    /// the exact UTF-8 `source_text` of the first Tier-1 ingest that set it.
+    pub stored: String,
+    /// The BLAKE3 of THIS ingest's `source_text`.
+    pub computed: String,
 }
 
 /// Parameters for the `structure_source` MCP tool. Deterministically slices raw
@@ -3194,6 +3209,16 @@ pub struct IngestDocumentResponse {
     /// `tenancy.scoped_write`).
     pub converged_claims_caller_labels_withheld: usize,
     pub already_ingested: bool,
+    /// Present only for a Tier-1 ingest (the extraction carries
+    /// `source_text`) of a paper whose recorded `source_digest` differs from
+    /// the BLAKE3 of this ingest's text: the paper keeps the first digest
+    /// (set once) and the ingest completed as usual. Absent for a Tier-2
+    /// ingest, for a paper this ingest gave its first digest, for one that
+    /// already recorded the same digest, and for a chunked ingest
+    /// (`source.metadata.chapter_index`), whose text is one chunk of the
+    /// document and is not recorded. A `wait: false` walk logs it instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_digest_mismatch: Option<SourceDigestMismatch>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

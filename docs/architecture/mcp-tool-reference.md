@@ -104,6 +104,16 @@ than silently falling back to binary (returned as an error; with
 
 **Authors.** See [Document authors](#document-authors).
 
+**Source digest.** A Tier-1 ingest (the extraction carries `source_text`)
+records the BLAKE3 (unkeyed, lowercase hex) of that exact UTF-8 text on the
+paper row, inside the walk's transaction, if the row has none yet. It is
+set once: the first Tier-1 ingest of a document fixes it. A
+later Tier-1 ingest of different text still completes, the row keeps the
+first digest, and the result carries `source_digest_mismatch {stored,
+computed}` (with `wait: false` only the server log shows it). A Tier-2 ingest
+(no `source_text`) records nothing, and so does a chunked ingest
+(`source.metadata.chapter_index`): a chunk's text is not the whole document.
+
 **Atomicity warning.** The response (the walk's result, or the `wait: false`
 acknowledgement) carries `atomicity {atoms_screened, compound_atoms,
 examples, note}` when some atoms appear to assert several independent things
@@ -144,6 +154,9 @@ thesis, sections and paragraphs and ignores atom fields.
   write.
 - Every claim the walk writes or converges on gets a
   `paper -ingested_claim-> claim` record, as in `ingest_document_inline`.
+- With `source_text` it records the paper's source digest, and answers
+  `source_digest_mismatch`, as in
+  [ingest_document_inline](#ingest_document_inline).
 - Authors: see [Document authors](#document-authors). Give the same
   `agent_id` on the spine call and on the `ingest_document_inline` call: a
   spine call without it attaches the name-derived author, which this server
