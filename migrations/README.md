@@ -5676,7 +5676,8 @@ the commit that closes it. No block is open.
   Pinned by `epigraph-db/tests/submit_idempotency_records.rs` (posture, principal isolation on the
   application role, the repository, the undo twice) and
   `epigraph-api/tests/submit_idempotency_durable.rs` (concurrent same-key submits, a retry on a
-  new `AppState`, another principal's key). Undo: `docs/runbooks/380-undo.sql` (roll the binary
+  new `AppState`, another principal's key, and the check under the key's lock and the record
+  INSERT's conflict fallback each on its own). Undo: `docs/runbooks/380-undo.sql` (roll the binary
   back FIRST; drops the table and every record). **Deploy order:** migrate, then deploy the binary
   (it reads and writes the table on every keyed submit; there is no fallback).
 

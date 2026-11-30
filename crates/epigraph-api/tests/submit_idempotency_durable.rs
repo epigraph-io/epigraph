@@ -17,6 +17,13 @@
 //! * `the_same_key_from_another_principal_is_another_submission`: principal B
 //!   reusing principal A's key gets its own claim, and is never answered with
 //!   A's response.
+//! * `a_record_committed_while_the_submit_waits_on_its_key_answers_it_unwritten`
+//!   and `a_record_committed_after_the_key_check_rolls_the_submit_back` pin
+//!   the route's two answers to a record of the key on their own (test 1
+//!   passes with either removed, as the other gives the same result): the
+//!   check under the key's lock answers before any write, and a record that
+//!   commits after that check makes the submit's own record INSERT conflict,
+//!   rolls its writes back and answers with the record.
 //!
 //! Red on the code before 380 (the per-process in-memory map): in the first
 //! two tests the second answer is a claim de-duplication with an EMPTY
@@ -344,4 +351,195 @@ async fn the_same_key_from_another_principal_is_another_submission(pool: PgPool)
         rows, expected,
         "one record per principal, each its own claim"
     );
+}
+
+/// A response stored for `(principal, key)` behind the route's back, as a
+/// submit on another process would have committed it: a sentinel claim, trace
+/// and evidence id no write of this test makes. On the superuser pool.
+async fn store_record_directly(pool: &PgPool, principal: Uuid, key: &str) -> SubmitPacketResponse {
+    let stored = SubmitPacketResponse {
+        claim_id: Uuid::new_v4(),
+        truth_value: 0.42,
+        trace_id: Some(Uuid::new_v4()),
+        evidence_ids: vec![Uuid::new_v4()],
+        was_duplicate: false,
+        visibility: Some("private".to_string()),
+        owner_group_id: Some(Uuid::new_v4()),
+        visibility_note: None,
+    };
+    sqlx::query(
+        "INSERT INTO submit_idempotency_records (principal_id, idempotency_key, response) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(principal)
+    .bind(key)
+    .bind(serde_json::to_value(&stored).expect("serialize the sentinel"))
+    .execute(pool)
+    .await
+    .expect("store the record directly");
+    stored
+}
+
+/// The answer is `stored`, replayed: its ids and truth value, marked a
+/// duplicate, placement dropped.
+fn assert_replays(got: &SubmitPacketResponse, stored: &SubmitPacketResponse) {
+    assert_eq!(got.claim_id, stored.claim_id, "the stored claim answers");
+    assert_eq!(got.trace_id, stored.trace_id, "the stored trace answers");
+    assert_eq!(
+        got.evidence_ids, stored.evidence_ids,
+        "the stored evidence answers"
+    );
+    assert!(
+        (got.truth_value - stored.truth_value).abs() < f64::EPSILON,
+        "the stored truth value"
+    );
+    assert!(got.was_duplicate, "a replay is marked a duplicate");
+    assert!(
+        got.visibility.is_none() && got.owner_group_id.is_none(),
+        "a replay drops the placement fields"
+    );
+}
+
+/// Take (`take = true`) or release, on `holder`, the claim's (content_hash,
+/// agent) de-duplication lock `ClaimRepository::create_or_get` takes.
+async fn dedup_lock(holder: &mut sqlx::PgConnection, take: bool, hash: &[u8], agent: Uuid) {
+    let sql = if take {
+        "SELECT pg_advisory_lock(hashtext('epigraph.claim_dedup'), \
+                hashtext(encode($1, 'hex') || $2::text))"
+    } else {
+        "SELECT pg_advisory_unlock(hashtext('epigraph.claim_dedup'), \
+                hashtext(encode($1, 'hex') || $2::text))"
+    };
+    sqlx::query(sql)
+        .bind(hash)
+        .bind(agent)
+        .execute(&mut *holder)
+        .await
+        .expect("the claim de-duplication lock");
+}
+
+/// Wait until `n` backends other than `holder_pid` wait on a lock.
+async fn await_waiters(pool: &PgPool, holder_pid: i32, n: i64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while lock_waiters(pool, holder_pid).await < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "CALIBRATION: the request never waited on a lock; the interleaving was not \
+             forced and this test would prove nothing"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Step 2a of `persist_packet`, pinned on its own: a submit that waits on its
+/// key's lock, while another transaction commits a record of the key, is
+/// answered with that record BEFORE it reaches any write. The claim's
+/// de-duplication lock stays held throughout, so a submit that went on to
+/// write (no key lock, or no find under it) blocks there and the timeout
+/// fails the test.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_committed_while_the_submit_waits_on_its_key_answers_it_unwritten(pool: PgPool) {
+    let (a, _) = seed_human_operator(&pool, "idem-key-lock").await;
+    let state = app_role_state(&pool).await;
+    let content = format!("keyed submit behind its key's lock {}", Uuid::new_v4());
+    let key = format!("key-lock-{}", Uuid::new_v4());
+    let hash = epigraph_crypto::ContentHasher::hash(content.as_bytes());
+
+    let mut holder = pool.acquire().await.expect("holder");
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .expect("pid");
+    // The key's lock, as `SubmitIdempotencyRepository::lock` takes it (session
+    // and transaction advisory locks share one key space).
+    sqlx::query(
+        "SELECT pg_advisory_lock(hashtext('epigraph.submit_idempotency'), \
+                hashtext($1::text || ':' || $2))",
+    )
+    .bind(a)
+    .bind(&key)
+    .execute(&mut *holder)
+    .await
+    .expect("hold the key's lock");
+    dedup_lock(&mut holder, true, hash.as_slice(), a).await;
+
+    let request = tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        submit(&state, &pool, a, packet(a, &content, &key)),
+    );
+    let other_process = async {
+        await_waiters(&pool, holder_pid, 1).await;
+        let stored = store_record_directly(&pool, a, &key).await;
+        sqlx::query(
+            "SELECT pg_advisory_unlock(hashtext('epigraph.submit_idempotency'), \
+                    hashtext($1::text || ':' || $2))",
+        )
+        .bind(a)
+        .bind(&key)
+        .execute(&mut *holder)
+        .await
+        .expect("release the key's lock");
+        stored
+    };
+    let (answer, stored) = tokio::join!(request, other_process);
+    let answer = answer.expect(
+        "the submit did not answer from the record found under its key's lock: it went on \
+         towards its writes and blocked on the held claim de-duplication lock",
+    );
+    dedup_lock(&mut holder, false, hash.as_slice(), a).await;
+
+    assert_replays(&answer, &stored);
+    assert_eq!(
+        written(&pool, &content).await,
+        (0, 0, 0),
+        "a submit answered under its key's lock writes nothing"
+    );
+}
+
+/// Step 6a's conflict fallback: a record of the key that commits AFTER the
+/// submit's check under the lock (written by a path that did not take the
+/// key's lock) makes the submit's own record INSERT conflict; the submit is
+/// answered with that record and its claim, trace and evidence roll back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_committed_after_the_key_check_rolls_the_submit_back(pool: PgPool) {
+    let (a, _) = seed_human_operator(&pool, "idem-conflict").await;
+    let state = app_role_state(&pool).await;
+    let content = format!("keyed submit overtaken by a record {}", Uuid::new_v4());
+    let key = format!("conflict-{}", Uuid::new_v4());
+    let hash = epigraph_crypto::ContentHasher::hash(content.as_bytes());
+
+    // Hold the claim's de-duplication lock: the request passes step 2a (no
+    // record yet) and then waits here, inside its transaction.
+    let mut holder = pool.acquire().await.expect("holder");
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .expect("pid");
+    dedup_lock(&mut holder, true, hash.as_slice(), a).await;
+
+    let request = submit(&state, &pool, a, packet(a, &content, &key));
+    let other_process = async {
+        await_waiters(&pool, holder_pid, 1).await;
+        let stored = store_record_directly(&pool, a, &key).await;
+        dedup_lock(&mut holder, false, hash.as_slice(), a).await;
+        stored
+    };
+    let (answer, stored) = tokio::join!(request, other_process);
+
+    assert_replays(&answer, &stored);
+    assert_eq!(
+        written(&pool, &content).await,
+        (0, 0, 0),
+        "the overtaken submit's claim, trace and evidence are rolled back"
+    );
+    let records: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM submit_idempotency_records \
+          WHERE principal_id = $1 AND idempotency_key = $2",
+    )
+    .bind(a)
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("count the records");
+    assert_eq!(records, 1, "one record: the one that overtook the submit");
 }
