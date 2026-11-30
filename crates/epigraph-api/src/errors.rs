@@ -986,6 +986,20 @@ impl From<DbError> for ApiError {
                     ),
                 }
             }
+            // Migration 370 (AGS01): once the declared agent scopes are armed,
+            // an agent wrote where it holds no live declared scope of the
+            // door's class. A denial. The text names the caller's own agent,
+            // the class and the group (never an operator), and the remedy is
+            // a declared scope, so the body carries it.
+            DbError::QueryFailed {
+                source: sqlx::Error::Database(db),
+            } if epigraph_db::refusal_codes::lookup(&*db).map(|c| c.code)
+                == Some(epigraph_db::refusal_codes::AGENT_SCOPE_REFUSED) =>
+            {
+                let message = db.message().to_string();
+                tracing::warn!(detail = %message, "agent outside its declared write scopes");
+                ApiError::Forbidden { reason: message }
+            }
             // Migration 176 (backlog e2c22c7c): a designed refusal whose
             // message opens with a code 176 introduced
             // (`epigraph_db::CALLER_REFUSAL_CODES`) or a later slot's reviewed
@@ -1311,6 +1325,60 @@ mod tests {
             other => panic!("ROL01 must be Forbidden: {other:?}"),
         }
         assert_eq!(api.into_response().status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Migration 370's AGS01 (an armed agent outside its declared write
+    /// scopes), raised as 42501 from a trigger on any write path, is a 403
+    /// carrying the database's coded text; a plain 42501 (a privilege
+    /// refusal) is not taken by that arm. Mutation caught: the arm removed
+    /// (AGS01 falls to the redacted 500).
+    #[cfg(feature = "db")]
+    #[test]
+    fn an_agent_outside_its_declared_scopes_is_forbidden_with_the_code() {
+        #[derive(Debug)]
+        struct FakeDbError(&'static str);
+        impl std::fmt::Display for FakeDbError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for FakeDbError {}
+        impl sqlx::error::DatabaseError for FakeDbError {
+            fn message(&self) -> &str {
+                self.0
+            }
+            fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+                Some(std::borrow::Cow::Borrowed("42501"))
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::Other
+            }
+        }
+        let refused = |m: &'static str| DbError::QueryFailed {
+            source: sqlx::Error::Database(Box::new(FakeDbError(m))),
+        };
+        let text = "AGS01: agent a holds no live declared evidence_write scope in group g; \
+                    an agent writes only where its declared scopes admit it; nothing was written";
+        let api = ApiError::from(refused(text));
+        match &api {
+            ApiError::Forbidden { reason } => assert_eq!(reason, text),
+            other => panic!("AGS01 must be Forbidden: {other:?}"),
+        }
+        assert_eq!(api.into_response().status(), StatusCode::FORBIDDEN);
+        let plain = ApiError::from(refused("permission denied for function f"));
+        assert!(
+            !matches!(&plain, ApiError::Forbidden { reason } if reason.contains("permission")),
+            "a plain privilege refusal keeps its redacted answer: {plain:?}"
+        );
     }
 
     /// An elevated request asking to write is a 403 denial naming the remedy,

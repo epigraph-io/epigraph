@@ -512,8 +512,9 @@ async fn writer_scope_catalog(
     .expect("catalog row")
 }
 
-/// After `docs/runbooks/361-undo.sql` puts 256's body back (361 re-states
-/// the function over 256's),
+/// After `docs/runbooks/370-undo.sql` and `docs/runbooks/361-undo.sql` put
+/// 256's body back (361 re-states the function over 256's, and 370 over
+/// 361's),
 /// `docs/runbooks/256-undo.sql` restores 166's body byte for byte (owner,
 /// volatility, grants and search path kept), and a second run changes
 /// nothing. On the restored body the defect is back: a REPEATABLE READ or
@@ -524,10 +525,14 @@ async fn writer_scope_catalog(
 async fn the_256_undo_restores_166s_writer_scope(pool: PgPool) {
     let undo = repo_text("docs/runbooks/256-undo.sql");
     let migration = repo_text("migrations/256_derived_writer_scope_read_committed.sql");
+    sqlx::raw_sql(&repo_text("docs/runbooks/370-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("370's undo applies first");
     sqlx::raw_sql(&repo_text("docs/runbooks/361-undo.sql"))
         .execute(&pool)
         .await
-        .expect("361's undo applies first");
+        .expect("361's undo applies next");
     let at_256 = writer_scope_md5(&pool).await;
     assert_ne!(
         at_256, BODY_166,

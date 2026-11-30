@@ -137,6 +137,14 @@ pub const PARAGRAPH_LICENCE_REFUSED: &str = "LIC05";
 /// words (the ids are in DETAIL).
 pub const DECOMPOSES_TO_ROOT_ATTACH_REFUSED: &str = "DCR01";
 
+/// `AGS01: ` as `42501` (migration 370): once `agent_scope_arming` is armed,
+/// an agent wrote through a door (claims, evidence, edges, labels, share or
+/// publicize) for a group where it holds no live declared scope of that
+/// action class (356's `agent_scopes`), or under another isolation level than
+/// READ COMMITTED. Raised from triggers on every write path, so the REST and
+/// MCP error mappings answer it (403, and a coded caller error), not a route.
+pub const AGENT_SCOPE_REFUSED: &str = "AGS01";
+
 /// How a refusal carries its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
@@ -326,6 +334,10 @@ pub const REGISTRY: &[RefusalCode] = &[
     // `PaperRepository::set_source_digest_if_null`, whose guarded UPDATE
     // never meets it unless another writer moves the column.
     sqlstate("PSD01", STATE),
+    // Migration 370: the declared agent scope arm of the write doors, as
+    // 42501, answered by the REST and MCP error mappings (any write path can
+    // reach it).
+    in_42501(AGENT_SCOPE_REFUSED, Answer::Route),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and

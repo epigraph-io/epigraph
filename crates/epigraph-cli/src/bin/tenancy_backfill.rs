@@ -2886,6 +2886,13 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // migration runner's superuser it keeps working with more authority than
     // intended (083's case), which only this check reports.
     ("epigraph_workflow_edges_follow", 368),
+    // 370 (backlogs 30ef13a8, f363aea6), the declared agent scope check and
+    // its principal-bound wrapper. The check reads the FORCEd `agent_scopes`
+    // through `epigraph_definer_bypass()` (the owner): under a non-member
+    // owner it sees no row, so once armed every agent write is refused AGS01
+    // (fail CLOSED, loud). Disarmed it reads only the switch and returns.
+    ("epigraph_require_agent_scope", 370),
+    ("epigraph_require_session_agent_scope", 370),
     // 375 (backlog ccb47d69), the claims embedding outbox: a deferred trigger
     // function that, at a claim's COMMIT, re-reads the FORCEd `claims` row and
     // inserts one `embedding_generation` row into `jobs`, both through
@@ -4322,6 +4329,21 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_reprovision_write_scopes_reverse",
         "public.epigraph_reprovision_write_scopes_reverse(uuid, text[], text[], text[], text[], jsonb, text, jsonb)",
         false,
+    ),
+    // 370: the declared agent scope check is EXECUTE for its owner only (an
+    // app grant would let a request DSN ask about any agent's scopes); the
+    // row doors call the principal-bound wrapper on the application role's
+    // statements, so a missing grant there is 42501 on every armed agent
+    // evidence, edge and label write.
+    (
+        "epigraph_require_agent_scope",
+        "public.epigraph_require_agent_scope(uuid, uuid, text)",
+        false,
+    ),
+    (
+        "epigraph_require_session_agent_scope",
+        "public.epigraph_require_session_agent_scope(uuid, text)",
+        true,
     ),
     // 375: the claims embedding outbox's trigger function. Fired by its
     // trigger on every role's claim insert (a trigger's firing checks no

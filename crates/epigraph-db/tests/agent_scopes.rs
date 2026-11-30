@@ -670,21 +670,14 @@ async fn each_guard_arm_refuses_on_its_own(pool: PgPool) {
         .await
         .expect("CALIBRATION: a plain direct maintenance INSERT is admitted");
 
-    // INSERT: a role node (agent_type 'role', not a registered human).
-    let role_node = Uuid::new_v4();
-    let pk: Vec<u8> = role_node
-        .as_bytes()
-        .iter()
-        .copied()
-        .cycle()
-        .take(32)
-        .collect();
-    sqlx::query("INSERT INTO agents (id, public_key, agent_type) VALUES ($1, $2, 'role')")
-        .bind(role_node)
-        .bind(&pk)
-        .execute(&pool)
-        .await
-        .expect("seed a role node");
+    // INSERT: a role node (not a registered human). 370 keys the guard on
+    // the role catalog, not on `agent_type` (001 defaults it to 'human'), so
+    // the node is 123's seeded `role:auditor`.
+    let role_node: Uuid =
+        sqlx::query_scalar("SELECT role_node_id FROM platform_roles WHERE key = 'role:auditor'")
+            .fetch_one(&pool)
+            .await
+            .expect("123's seeded role node");
     assert_guard_arm(
         sqlstate(
             scalar_as::<Uuid>(

@@ -5854,6 +5854,40 @@ the commit that closes it. No block is open.
   e.target_id);` (an un-marked or re-marked pair's retracted record also shows; check `valid_to`);
   retract (`valid_to = now()`) or drop the key from each forged row. **Applied to throwaway
   databases only, NOT to any deployed database.**
+- **370**: `agent_scope_write_doors` (backlogs 30ef13a8, f363aea6; splits 2/5 and 3/5 of the
+  f8cde19f scope model). Enforces 356's declared agent scopes at the write doors once
+  `agent_scope_arming.armed` is true; installed state (disarmed) changes nothing. The check
+  `epigraph_require_agent_scope(agent, group, class)` (SECURITY DEFINER, maintenance-owned,
+  `pg_catalog, pg_temp`, EXECUTE for its owner only) returns when disarmed, for no agent, for a
+  privileged session (`epigraph_bypass()`) and for a human or role node (a registered human
+  operator, or a `platform_roles.role_node_id`; never `agents.agent_type`, which defaults to
+  'human'); otherwise it admits only a live `agent_scopes` row (agent, group,
+  class) at `clock_timestamp()` under READ COMMITTED, and refuses `AGS01` (42501) naming the
+  agent, the class and the group. 356's grant guard `epigraph_agent_scopes_guard` is restated on
+  the same human key (an agent typed 'human' / 'role' that is neither is now grantable). Doors:
+  `claim_write` in `epigraph_require_writer_scope` (361's body plus one first statement; reached
+  only while the operator binding is armed) and, so the scope switch alone enforces it, as the
+  row doors `claims_agent_scope_claim_door` (AFTER INSERT) and `claims_agent_scope_reopen_door`
+  (AFTER UPDATE OF is_current, on a re-open);
+  `evidence_write`, `edge_write` and `label_write` as AFTER ROW triggers
+  (`evidence_agent_scope_door` and `edges_agent_scope_door` INSERT/UPDATE/DELETE,
+  `claims_agent_scope_label_door` UPDATE OF labels when changed) on the INVOKER body
+  `epigraph_agent_scope_row_door(class)`, which checks only statements run as the application
+  role and asks the principal-bound wrapper `epigraph_require_session_agent_scope(group, class)`
+  (EXECUTE for `epigraph_app`) about `epigraph_principal_id()`; the group is the row's
+  `owner_group_id`, or the writer's own group for a `('public', world)` row; `share_publicize` in
+  `epigraph_publicize_claims` (each owner group widened) and `epigraph_share_claims_with_team` (the
+  home group), 354's bodies plus one statement each. 123's membership door
+  (`epigraph_require_operator_scope`) is unchanged: it takes no class. Each restated body minus its
+  statement is its predecessor's md5 (precondition 55000 otherwise). `AGS01` is registered in
+  `refusal_codes.rs` and answered 403 (REST) and as a coded caller error (MCP). Pinned by
+  `epigraph-db/tests/agent_scope_write_doors.rs`. Undo: `docs/runbooks/370-undo.sql` (run BEFORE
+  361's, 356's and 354's). **Arming** (operator, not done here): superuser `UPDATE
+  agent_scope_arming SET armed = true, ...` after every writing agent holds its rows; evidence
+  writes also write an edge (edge_write); count first the writing agents that are not registered
+  humans but are typed 'human' / 'role' or hold a human `oauth_clients` row (newly charged).
+  **Deploy order:** either; the binary's 403 mapping is needed only before arming. **Applied to
+  throwaway databases only, NOT to any deployed database.**
 - **374**: `edges_decomposes_to_root_attach_guard` (backlog bf139ec8). One SECURITY INVOKER
   `BEFORE INSERT OR UPDATE OF source_id, source_type, target_id, target_type, relationship,
   valid_to` row trigger on `edges` (`epigraph_edges_decomposes_to_root_attach_guard()`,

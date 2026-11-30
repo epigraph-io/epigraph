@@ -437,6 +437,20 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
             message: Cow::from(db.message().to_string()),
             data: None,
         },
+        // Migration 370's AGS01 (an armed agent outside its declared write
+        // scopes): the database's coded text names the caller's own agent,
+        // the class and the group, never an operator; a caller error.
+        epigraph_db::DbError::QueryFailed {
+            source: sqlx::Error::Database(db),
+        } if epigraph_db::refusal_codes::lookup(&*db).map(|c| c.code)
+            == Some(epigraph_db::refusal_codes::AGENT_SCOPE_REFUSED) =>
+        {
+            McpError {
+                code: ErrorCode::INVALID_REQUEST,
+                message: Cow::from(db.message().to_string()),
+                data: None,
+            }
+        }
         other => internal_error(other),
     }
 }
@@ -705,6 +719,56 @@ mod tests {
             elevated.message.contains("ELEVATED READ-ONLY"),
             "{}",
             elevated.message
+        );
+    }
+
+    /// Migration 370's AGS01 (raised as 42501 from a trigger on any write
+    /// path) is a caller error carrying the database's coded text; a plain
+    /// 42501 privilege refusal is not taken by that arm. Mutation caught: the
+    /// arm removed (AGS01 falls to `internal_error`'s -32603).
+    #[test]
+    fn an_agent_outside_its_declared_scopes_is_a_coded_caller_error() {
+        #[derive(Debug)]
+        struct FakeDbError(&'static str);
+        impl std::fmt::Display for FakeDbError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for FakeDbError {}
+        impl sqlx::error::DatabaseError for FakeDbError {
+            fn message(&self) -> &str {
+                self.0
+            }
+            fn code(&self) -> Option<Cow<'_, str>> {
+                Some(Cow::Borrowed("42501"))
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::Other
+            }
+        }
+        let refused = |m: &'static str| epigraph_db::DbError::QueryFailed {
+            source: sqlx::Error::Database(Box::new(FakeDbError(m))),
+        };
+        let text = "AGS01: agent a holds no live declared edge_write scope in group g; an \
+                    agent writes only where its declared scopes admit it; nothing was written";
+        let e = db_caller_error(refused(text));
+        assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "a denial, not a fault");
+        assert_eq!(e.message, text);
+        let plain = db_caller_error(refused("permission denied for function f"));
+        assert_ne!(
+            plain.code,
+            ErrorCode::INVALID_REQUEST,
+            "a plain privilege refusal is not this arm's"
         );
     }
 
