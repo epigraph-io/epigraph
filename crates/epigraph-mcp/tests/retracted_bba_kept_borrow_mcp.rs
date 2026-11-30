@@ -17,9 +17,15 @@
 //!
 //! The act runs on the harness pool, as `supersede_claim_test.rs`'s borrow
 //! tests do. On `epigraph_app` pools the borrowed act itself is refused before
-//! any cascade, an `internal_error` from the act's own write (measured while
-//! building this file). That refusal touches no `mass_functions` row and is
-//! coded-denial work for SPEC §11 K5, not H10's. The CASCADE is H10's surface:
+//! any cascade when this server's agent does not write the claim's group: row
+//! security refuses the borrowed stamp's own write. That refusal touches no
+//! `mass_functions` row and is SPEC §11 K5's, not H10's: it is the coded
+//! caller denial `borrow_server_cannot_write_group`
+//! (`tools::supersede::BORROW_SERVER_CANNOT_WRITE_GROUP`, backlog bafff75d),
+//! naming the group and the audited alternatives, with nothing written; the
+//! last test below pins it on an `epigraph_app` pool for the server agent's own
+//! `claims:admin` token, and `supersede_coded_denials.rs` pins it for a
+//! distinct `claims:admin` caller, with its control. The CASCADE is H10's surface:
 //! the inline cascade and the deferred replay run on a NOSUPERUSER
 //! `epigraph_maintenance` login, the privileged deleter SPEC §10.1 orders the
 //! 194 deploy behind. The retracted row is made by migration 184's definer on
@@ -36,7 +42,7 @@ use common::*;
 
 use epigraph_db::{MassFunctionRepository, ScopedPool, SessionGucMode};
 use epigraph_mcp::server::EpiGraphMcpFull;
-use epigraph_mcp::tools::supersede::supersede_claim;
+use epigraph_mcp::tools::supersede::{supersede_claim, BORROW_SERVER_CANNOT_WRITE_GROUP};
 use epigraph_mcp::types::SupersedeClaimParams;
 use retracted::{retract_through_definer, row_state};
 use sqlx::PgPool;
@@ -310,5 +316,113 @@ async fn supersede_claim_under_the_claims_admin_borrow_deferred_replay_keeps_a_r
         failures(&pool).await,
         (0, 0),
         "no cascade.admin_failed row, and no SR09 / RT07 anywhere in security_events"
+    );
+}
+
+/// The application-role `ScopedPool` (no maintenance pool): the stamped act
+/// runs under row security, as in production.
+async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(!bypassrls, "epigraph_app holds BYPASSRLS: vacuous");
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    build_scoped_test_server(fixture::downgraded_pool(pool, "epigraph_app").await, scoped)
+}
+
+/// What a refused act must leave as it was: the claim rows, the `supersedes`
+/// edges and the security events (the cascade deferral and every audit row
+/// the act would write live there).
+async fn act_footprint(pool: &PgPool) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM claims), \
+                (SELECT count(*) FROM edges WHERE relationship = 'supersedes'), \
+                (SELECT count(*) FROM security_events)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the act's footprint")
+}
+
+/// On an `epigraph_app` pool, a `claims:admin` supersede of a claim in a
+/// group neither the caller nor this server's agent writes borrows the server
+/// agent's stamp, and row security refuses that stamp's write. The answer is
+/// the coded borrow denial (backlog bafff75d): a caller error naming the
+/// group and the audited alternatives, not a fault, and nothing is written.
+///
+/// The caller here is the server agent's own `claims:admin` token (the
+/// file's `granted_server_admin`), so the borrow is onto its own stamp; this
+/// test pins the full footprint (claims, `supersedes` edges, security events).
+/// A DISTINCT `claims:admin` caller, with the control that the same borrow
+/// lands on the server agent's own group, is
+/// `supersede_coded_denials.rs::a_borrow_onto_a_group_the_server_does_not_write_is_a_named_denial`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn supersede_claim_borrow_the_server_agent_cannot_write_is_a_coded_denial_on_the_app_role(
+    pool: PgPool,
+) {
+    let server = app_role_server(&pool).await;
+    let (author, group) = fixture::seed_agent_with_group(&pool, "borrow-app-author").await;
+    let old = claim_of(&pool, author, group, "borrow app-role target").await;
+    let (auth, admin_viewer) = granted_server_admin(&server, &pool).await;
+    assert!(
+        !admin_viewer.writable_groups().contains(&group),
+        "fixture: the server agent does not write group {group}, so the admin act borrows"
+    );
+    let before = act_footprint(&pool).await;
+
+    let err = supersede_claim(&server, &admin_viewer, params(old), Some(&auth))
+        .await
+        .expect_err("row security refuses the borrowed stamp's write");
+    assert_ne!(
+        err.code,
+        rmcp::model::ErrorCode::INTERNAL_ERROR,
+        "a refused borrow is the caller's denial, not a fault: {}",
+        err.message
+    );
+    assert_eq!(
+        err.code,
+        rmcp::model::ErrorCode::INVALID_REQUEST,
+        "{}",
+        err.message
+    );
+    let data = err
+        .data
+        .clone()
+        .expect("the denial carries structured data");
+    assert_eq!(data["error"], BORROW_SERVER_CANNOT_WRITE_GROUP, "{data}");
+    assert_eq!(
+        BORROW_SERVER_CANNOT_WRITE_GROUP, "borrow_server_cannot_write_group",
+        "the code is stable"
+    );
+    assert_eq!(data["claim_id"], old.to_string(), "{data}");
+    assert_eq!(data["owner_group_id"], group.to_string(), "{data}");
+    assert_eq!(data["retryable"], false, "{data}");
+    for needle in [
+        BORROW_SERVER_CANNOT_WRITE_GROUP,
+        group.to_string().as_str(),
+        "custodial-supersede",
+        "nothing was written",
+    ] {
+        assert!(
+            err.message.contains(needle),
+            "the denial names `{needle}`: {}",
+            err.message
+        );
+    }
+
+    assert!(
+        is_current(&pool, old).await,
+        "the refused act retired nothing"
+    );
+    assert_eq!(
+        act_footprint(&pool).await,
+        before,
+        "no successor, no supersedes edge and no audit or deferral row was written"
     );
 }

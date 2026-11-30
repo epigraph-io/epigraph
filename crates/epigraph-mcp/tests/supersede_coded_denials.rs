@@ -37,6 +37,7 @@ use epigraph_engine::admin_cascade::{CascadeCause, CascadeTrigger};
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools::supersede::{
     supersede_claim, supersede_refusal, supersede_session_or_deferral,
+    BORROW_SERVER_CANNOT_WRITE_GROUP,
 };
 use epigraph_mcp::types::SupersedeClaimParams;
 use rmcp::model::ErrorCode;
@@ -368,6 +369,12 @@ async fn an_opl02_supersede_is_a_coded_invalid_request(pool: PgPool) {
 /// CX03, is never reached): `INVALID_REQUEST` with the group-write denial,
 /// nothing written, no deferral. Red before K5: the redacted `-32603`.
 ///
+/// Since backlog bafff75d that denial is coded
+/// `borrow_server_cannot_write_group` (`data.error`, with the claim and its
+/// owner group, not retryable), names the owner group and the audited
+/// alternatives, and keeps the group-write words. Red before bafff75d: no
+/// `data`, no group named.
+///
 /// CONTROL: the same token on a claim in the server agent's own group lands
 /// on the borrowed stamp, so the refusal is the owner group's.
 #[sqlx::test(migrations = "../../migrations")]
@@ -397,6 +404,24 @@ async fn a_borrow_onto_a_group_the_server_does_not_write_is_a_named_denial(pool:
     assert!(
         !err.message.contains("CX03"),
         "row security refuses the act before the deferral runs: {err:?}"
+    );
+    assert!(
+        err.message
+            .starts_with(&format!("{BORROW_SERVER_CANNOT_WRITE_GROUP}: ")),
+        "the borrow denial leads with its code: {err:?}"
+    );
+    for needle in [xg.to_string(), c.to_string(), "custodial-supersede".into()] {
+        assert!(err.message.contains(&needle), "names {needle}: {err:?}");
+    }
+    assert_eq!(
+        err.data,
+        Some(serde_json::json!({
+            "error": "borrow_server_cannot_write_group",
+            "claim_id": c,
+            "owner_group_id": xg,
+            "retryable": false,
+        })),
+        "the coded borrow denial's data: {err:?}"
     );
     assert_nothing_written(&pool, c, "borrow").await;
 

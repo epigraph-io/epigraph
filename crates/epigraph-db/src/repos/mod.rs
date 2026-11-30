@@ -85,7 +85,6 @@ pub mod oauth_client;
 pub mod paper;
 pub mod passkey;
 pub mod passkey_ceremony;
-pub mod pattern_template;
 pub mod person_team_group;
 pub mod perspective;
 pub mod policy;
@@ -331,7 +330,6 @@ pub use passkey::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, Pa
 pub use passkey_ceremony::{
     CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, VerifiedPasskey,
 };
-pub use pattern_template::{PatternTemplateRepository, PatternTemplateRow};
 pub use provenance::{ProvenanceLogRow, ProvenanceRepository, AUTO_POLICY_AUTHORIZER_ID};
 pub use refresh_token::{
     RefreshCheck, RefreshRevokeReason, RefreshRotateOutcome, RefreshTokenRepository,
