@@ -74,6 +74,7 @@ rand = "0.8"
 subtle = "2"
 bs58 = "0.5"
 hex = "0.4"
+base64 = "0.22"
 # zstd: the agent prompt-history blobs (migration 161) are stored zstd-compressed;
 # epigraph-db compresses them on registration and decompresses them on read.
 # Floor 0.14.3 (zstd-safe 8.2): RUSTSEC-2026-0391/0398/0403 have no 0.13 fix;
@@ -106,7 +107,6 @@ epigraph-db = { path = "crates/epigraph-db" }
 epigraph-engine = { path = "crates/epigraph-engine" }
 epigraph-service = { path = "crates/epigraph-service" }  # Shared operations for the api/mcp/cli front ends (never depends on one)
 epigraph-api = { path = "crates/epigraph-api" }
-epigraph-cli = { path = "crates/epigraph-cli" }
 epigraph-embeddings = { path = "crates/epigraph-embeddings", features = ["openai"] }
 epigraph-jobs = { path = "crates/epigraph-jobs" }
 epigraph-events = { path = "crates/epigraph-events" }
@@ -122,6 +122,11 @@ ascent = "0.8"
 
 # Web framework
 axum = { version = "0.7", features = ["macros"] }
+# Bare versions with default features on: each member adds the features it
+# uses (`{ workspace = true, features = [...] }`), so moving a pin here
+# changes no crate's feature set (backlog 013f9bd6).
+tower = "0.5"
+tower-http = "0.5"
 
 # Database
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "tls-rustls", "macros", "migrate"] }
@@ -138,10 +143,15 @@ utoipa = { version = "5", features = ["chrono", "uuid"] }
 
 # CLI & Utilities
 clap = "4"
+# Default features on (native-tls). Members that need rustls without native-tls
+# (api, embeddings, jobs) keep a literal default-features = false pin: a
+# `workspace = true` member cannot turn off the defaults this entry turns on.
 reqwest = { version = "0.12", features = ["json"] }
 rmcp = { version = "3.9", features = ["server", "macros", "transport-io", "transport-streamable-http-server", "client", "transport-streamable-http-client-reqwest"] }
 schemars = "1"
 futures = "0.3"
+dotenvy = "0.15"
+url = "2"
 
 # Clustering
 linfa = "0.7"

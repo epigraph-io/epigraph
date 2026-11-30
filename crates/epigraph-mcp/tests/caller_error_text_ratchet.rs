@@ -414,6 +414,19 @@ const SERVICE_CONSTRUCTORS: &[&str] = &[
     "message: ",
 ];
 
+/// Service-crate files where the bare `message: ` spelling is NOT a
+/// `ServiceError::InternalLogged` field, so only the `ServiceError::` spellings
+/// are scanned there, with the reason. The exemption holds only while such a
+/// file names no `ServiceError` at all (asserted below): an `InternalLogged`
+/// built there would otherwise escape the `message: ` scan.
+const SERVICE_MESSAGE_FIELD_EXEMPT: &[(&str, &str)] = &[(
+    "llm.rs",
+    "`message:` there is a field of `epigraph_interfaces::LlmError` (backlog 365f85a4 moved \
+     the LLM client factory here unchanged), not a `ServiceError`. This server never \
+     forwards it (recall's groundedness gate drops the `Err`), and the API's analyze route \
+     logs it and answers a fixed 503 (`llm_unavailable`)",
+)];
+
 /// The same scan over `crates/epigraph-service/src`, whose `ServiceError`
 /// messages this server forwards to its callers as written
 /// (`crate::errors::from_service`).
@@ -432,7 +445,25 @@ fn no_caller_facing_service_error_carries_an_error() {
             .to_string_lossy()
             .replace('\\', "/");
         let text = strip(&std::fs::read_to_string(path).expect("read source"));
-        let found = sites(&text, SERVICE_CONSTRUCTORS);
+        let found = if SERVICE_MESSAGE_FIELD_EXEMPT
+            .iter()
+            .any(|(file, _)| *file == rel)
+        {
+            assert!(
+                !text.contains("ServiceError"),
+                "epigraph-service/src/{rel} is exempt from the `message: ` scan only while it \
+                 builds no ServiceError; it now names one, so drop it from \
+                 SERVICE_MESSAGE_FIELD_EXEMPT"
+            );
+            let typed: Vec<&str> = SERVICE_CONSTRUCTORS
+                .iter()
+                .copied()
+                .filter(|c| c.starts_with("ServiceError::"))
+                .collect();
+            sites(&text, &typed)
+        } else {
+            sites(&text, SERVICE_CONSTRUCTORS)
+        };
         if rel == "ctx.rs" {
             in_ctx = found.len();
         }

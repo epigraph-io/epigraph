@@ -34,8 +34,8 @@ serde_json = { workspace = true }
 # the parser the library reads it with.
 serde_cbor_2 = "0.13"
 uuid = { workspace = true }
-url = "2"
-base64 = "0.22"
+url = { workspace = true }
+base64 = { workspace = true }
 # The admin-act confirmation challenge (`act_challenge`).
 sha2 = { workspace = true }
 thiserror = { workspace = true }

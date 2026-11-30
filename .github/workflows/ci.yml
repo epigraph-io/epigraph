@@ -805,9 +805,10 @@ jobs:
         # /api/v1/analyze/unconstrained handler (whose provider errors must go
         # through llm_unavailable) was pinned only by a source-scan test, and
         # epigraph-cli's genai-gated bins and tests were never built (backlog
-        # e0f0cb68). One invocation per package, NOT `-p a -p b`: api's `genai`
-        # does not enable epigraph-cli's, so a combined run would unify
-        # features and could hide a break that only api-alone shows.
+        # e0f0cb68). One invocation per package, NOT `-p a -p b`: the cli turns
+        # on `epigraph-service/llm` unconditionally (365f85a4), so a combined
+        # run would unify it into the api build and hide a `genai` that forgot
+        # to enable it, a break that only api-alone shows.
         run: |
           cargo clippy -p epigraph-api --features genai --all-targets --locked -- -D warnings
           cargo clippy -p epigraph-cli --features genai --all-targets --locked -- -D warnings

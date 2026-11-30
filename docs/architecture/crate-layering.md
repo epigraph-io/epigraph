@@ -46,9 +46,12 @@ on `epigraph-service`.
 Today's front-end edges, all due to be removed by the wave:
 
 - `epigraph-api` -> `epigraph-mcp` (optional, the `db` feature);
-- `epigraph-api` -> `epigraph-cli` (optional, the `genai` feature);
 - `epigraph-cli` -> `epigraph-mcp`;
 - `epigraph-cli` -> `epigraph-api` (dev-dependency only).
+
+Removed so far: `epigraph-api` -> `epigraph-cli` (the `genai` feature's LLM
+client factory, now `epigraph_service::llm` behind the service crate's `llm`
+feature; backlog 365f85a4).
 
 ## 3. Composition targets
 

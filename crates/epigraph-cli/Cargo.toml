@@ -14,7 +14,6 @@ db = [
     "dep:sqlx",
     "dep:epigraph-passkey",
     "dep:epigraph-jobs",
-    "dep:epigraph-service",
 ]
 genai = ["db"]
 
@@ -619,8 +618,12 @@ epigraph-ds = { workspace = true }
 epigraph-mcp = { workspace = true }
 # The operations shared with the MCP server and the API (the semantic-duplicate
 # sweep, backlog ac09c8d7; ds_auto, backlog 9a826a1a, which the db-only
-# binaries call without the MCP crate). Links epigraph-db, so only behind `db`.
-epigraph-service = { workspace = true, optional = true }
+# binaries call without the MCP crate) and, with `llm`, the LLM client factory
+# that `enrichment::llm_client` re-exports (backlog 365f85a4). Not optional: the
+# ungated `enrichment` module and the ungated `ingest_git` bin need the factory
+# in the no-`db` build too, and that build already links this crate (and
+# epigraph-db) through epigraph-mcp, so making it unconditional adds no crate.
+epigraph-service = { workspace = true, features = ["llm"] }
 epigraph-ingest = { workspace = true }
 # v5: the Atlas "by meaning" group ids (atlas_meaning::tree). Already enabled
 # Atlas: the v1 level documents. W6's `atlas_layout::fill` (always built) puts
@@ -655,9 +658,9 @@ reqwest = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
-hex = "0.4"
-dotenvy = "0.15"
-base64 = "0.22"
+hex = { workspace = true }
+dotenvy = { workspace = true }
+base64 = { workspace = true }
 blake3 = { workspace = true }
 sha2 = { workspace = true }
 # Atlas naming (`atlas_naming::backend`): the effective uid its private
@@ -679,7 +682,7 @@ sqlx = { workspace = true }
 # oneshot the real epigraph-api handlers the CLI hits against epigraph_db_repo_test.
 epigraph-api = { workspace = true }
 axum = { workspace = true }
-tower = { version = "0.5", features = ["util"] }
+tower = { workspace = true, features = ["util"] }
 http-body-util = "0.1"
 # decompose_claims's mint_service_token unit tests (src/bin/decompose_claims.rs):
 # same pin epigraph-api/Cargo.toml already uses for its OAuth provider tests,
@@ -698,7 +701,7 @@ epigraph-auth = { workspace = true }
 epigraph-db = { workspace = true, features = ["test-support"] }
 openssl = "0.10"
 ciborium = "0.2"
-url = "2"
+url = { workspace = true }
 # The `table_graph` example (and its two `tests/table_graph_*` targets, which
 # `#[path]`-include its source): migration DDL scans and the dossier walk.
 # It moved here from the retired `epigraph-tools` crate; a dev-dependency, so

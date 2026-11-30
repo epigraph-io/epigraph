@@ -55,6 +55,9 @@
 //!   ([`SCOPE_MAP`](catalog::SCOPE_MAP), [`required_scope`](catalog::required_scope))
 //!   and the listing rule a caller's tool catalog is filtered by
 //!   ([`catalog_for`](catalog::catalog_for)), over a tool list the caller supplies.
+//! * [`llm`] (feature `llm`): the LLM client factory (`create_llm_client`)
+//!   and the built-in providers, which the API's `genai` route and the
+//!   operator CLI share (backlog 365f85a4).
 
 pub mod background;
 pub mod catalog;
@@ -63,6 +66,8 @@ pub mod ctx;
 pub mod dedup_sweep;
 pub mod ds_auto;
 pub mod errors;
+#[cfg(feature = "llm")]
+pub mod llm;
 pub mod operator_link;
 pub mod workflow_outcome;
 pub mod write_identity;

@@ -4,8 +4,9 @@
 //! (`epigraph-service`) and must not grow new dependencies on each other.
 //!
 //! Today they are not peers yet. The API's `db` feature pulls in the MCP
-//! crate and its `genai` feature the CLI crate, and the CLI depends on the MCP
-//! crate (and, for its tests, on the API). The 93e01896 wave moves the shared
+//! crate, and the CLI depends on the MCP crate (and, for its tests, on the
+//! API). (The API's `genai` feature pulled in the CLI crate for the LLM client
+//! factory until 365f85a4 moved that factory to `epigraph_service::llm`.) The 93e01896 wave moves the shared
 //! operations into `epigraph-service` one module at a time; each step lowers
 //! the lists below, and its last step (2c0d2ea9) takes them to zero apart from
 //! a named test-only exception. Until then this test holds the line: it fails
@@ -87,9 +88,6 @@ const ALLOWED_EDGES: &[(&str, &str, &str, bool)] = &[
     // The `db` feature (`dep:epigraph-mcp`): the MCP twins and the tool
     // catalog route. Removed by 2c0d2ea9.
     ("epigraph-api", "epigraph-mcp", "dependencies", true),
-    // The `genai` feature (`dep:epigraph-cli`): the LLM client factory.
-    // Removed by 365f85a4.
-    ("epigraph-api", "epigraph-cli", "dependencies", true),
     // The operator binaries drive MCP tool functions directly. Removed by
     // ac09c8d7.
     ("epigraph-cli", "epigraph-mcp", "dependencies", false),
@@ -103,7 +101,6 @@ const ALLOWED_EDGES: &[(&str, &str, &str, bool)] = &[
 /// and delete it at zero.
 const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     ("crates/epigraph-api/src/errors.rs", 1),
-    ("crates/epigraph-api/src/routes/analyze.rs", 2),
     ("crates/epigraph-api/src/routes/claims.rs", 1),
     // 3 -> 1: the scope table and the listing rule moved to
     // `epigraph_service::catalog` (backlog 7299e380); the one left is the
@@ -465,6 +462,9 @@ fn an_extra_mcp_to_api_edge_fails() {
         ("epigraph-mcp", "[build-dependencies]\nhttp-front = { workspace = true }\n"),
         // An allowed edge, made unconditional.
         ("epigraph-api", "[dependencies]\nepigraph-mcp = { workspace = true }\n"),
+        // A removed edge, re-added (365f85a4 moved the LLM factory to the
+        // service crate, so the API's `genai` no longer needs the CLI).
+        ("epigraph-api", "[dependencies]\nepigraph-cli = { workspace = true, optional = true }\n"),
         ("epigraph-service", "[dependencies]\nepigraph-cli = { workspace = true, optional = true }\n"),
     ];
     for (from, manifest) in cases {
@@ -478,7 +478,6 @@ fn an_extra_mcp_to_api_edge_fails() {
 
     // The allowed edges themselves pass, and a kernel dependency is no edge.
     let allowed = "[dependencies]\nepigraph-mcp = { workspace = true, optional = true }\n\
-                   epigraph-cli = { workspace = true, optional = true }\n\
                    epigraph-db = { workspace = true }\n";
     assert!(edge_violations(
         &[("epigraph-api", allowed.to_string())],

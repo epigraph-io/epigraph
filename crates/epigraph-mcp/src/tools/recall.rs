@@ -1446,10 +1446,10 @@ async fn recall_with_context_core(
                                 }
                             } else {
                                 // KNOWN LIMITATION: the deployed epigraph-mcp binary
-                                // registers no LlmProvider (epigraph-cli's AnthropicClient
-                                // cannot be reused — cli depends on mcp), so the gate is
-                                // inert here and annotates nothing. Follow-up: register a
-                                // provider directly in mcp `main`.
+                                // registers no LlmProvider, so the gate is inert here and
+                                // annotates nothing. Follow-up: register a provider in mcp
+                                // `main` (the built-ins are `epigraph_service::llm`, behind
+                                // that crate's `llm` feature, since backlog 365f85a4).
                                 tracing::warn!(
                                     "groundedness_gate requested but no active LlmProvider; annotating only"
                                 );
