@@ -174,14 +174,14 @@ fn single_claim_readers_decode_fallibly() {
         (
             "pub async fn get_by_id<'e, E: sqlx::PgExecutor<'e>>(",
             &[
-                "sqlx::query_as::<_, SingleClaimRow>(&sql)",
-                "row.map(SingleClaimRow::into_claim)",
+                "sqlx::query_as::<_, ClaimRow>(&sql)",
+                "row.map(ClaimRow::into_claim)",
             ][..],
         ),
         (
             "pub async fn get_by_id_with_labels<'e, E: sqlx::PgExecutor<'e>>(",
             &[
-                "sqlx::query_as::<_, SingleClaimRowWithLabels>(&sql)",
+                "sqlx::query_as::<_, ClaimRowWithLabels>(&sql)",
                 "r.row.into_claim()?",
             ][..],
         ),

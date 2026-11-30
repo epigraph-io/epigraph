@@ -19,8 +19,10 @@ Who signs: the MCP server signs the claims its submission tools write with
 its own key, and the HTTP API signs the claims `POST /api/v1/claims` (and
 `/api/v1/claims/batch`) writes with the API's own key once
 `EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). The
-signer is recorded apart from the author. A `fully_private` claim is never
-attested, because its row holds only a placeholder for the sealed content.
+signer is recorded apart from the author. These routes no longer create
+sealed claims: `privacy_tier: "fully_private"` is refused, and a claim is
+sealed after it exists, through the privatization seal flow (the server
+holds the plaintext until the seal commits).
 Some other writers (signed-packet submit, hypotheses, conventions) still
 store unsigned claims. `system_stats` (`detailed: true`) and
 `GET /api/v1/stats` report `claims_signed` and `claims_unsigned`: whether a
@@ -42,9 +44,18 @@ row carries a signature, not whether it verifies. See
 
 - Version: 0.3.0 (`[workspace.package]` in `Cargo.toml`)
 - License: Apache-2.0
-- Maturity: alpha. The kernel schema and core primitives are stable. The
-  layers built on top (workflows, hierarchical extraction, perspectives) are
-  still changing.
+- Maturity: alpha. No schema or API contract is frozen yet. The migration
+  head moves several times a week, and migrations change the core tables
+  (`claims`, `edges`, `mass_functions`) as well as the layers built on top
+  (workflows, hierarchical extraction, perspectives).
+- What does hold: an applied migration is never edited. The migrator refuses
+  to start when an applied file's checksum has changed, so a database changes
+  only by applying files it has not applied yet. Those are usually above the
+  head, but a file can also fill a reserved gap below it.
+- Schema version: the current head is the highest-numbered file in
+  `migrations/`, and [`migrations/README.md`](migrations/README.md) describes
+  the migrations and the rules for adding one. There are no tagged releases
+  yet, so identify a build by its commit and the migration head it carries.
 
 ## What you get
 

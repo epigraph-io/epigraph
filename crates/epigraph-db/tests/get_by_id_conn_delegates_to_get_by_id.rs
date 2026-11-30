@@ -146,8 +146,8 @@ async fn get_by_id_conn_returns_exactly_what_get_by_id_returns(pool: PgPool) {
     .expect("seed reasoning trace");
 
     // A SIGNED public claim whose stored digest is deliberately NOT
-    // blake3(content): `claim_from_row` recomputes blake3, so only a reader
-    // that post-fixes the stored columns returns this sha256.
+    // blake3(content): the old `claim_from_row` recomputed blake3, so only a
+    // reader that returns the stored column returns this sha256.
     let signed_text = format!("getbyidconn signed {}", Uuid::new_v4());
     let signed_sig: Vec<u8> = (0u8..64).collect();
     let signed: Uuid = sqlx::query_scalar(

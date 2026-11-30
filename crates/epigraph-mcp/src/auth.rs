@@ -299,64 +299,40 @@ pub fn unauthorized(resource_metadata_url: Option<&str>, error: &str) -> Respons
     resp
 }
 
-/// Whether a principal-less caller on the `--allow-unauthenticated-http`
-/// listener may WRITE (batch HTTP-id).
-///
-/// # The decision: refused by default
-///
-/// That listener validates no credential, so no request on it names a human.
-/// Every write it made was authored by the listener's own signer agent (the
-/// injected context's `agent_id`), which belongs to no human, so a write there
-/// can never satisfy "every HTTP write is authored by an agent that belongs to
-/// the calling human". And whatever such writes create accumulates under one
-/// shared identity that no human owns and none can retire over HTTP; linking
-/// that identity to a human afterwards is what migration 107 section 9
-/// refuses. So the default is [`Self::Refused`]: the injected context carries
-/// only the `:read` scopes, the per-tool scope gate refuses every write tool
-/// before dispatch (the maintenance tools included), and, for the
-/// AUTHOR-STAMPED writes only, `EpiGraphMcpFull::write_identity` refuses a
-/// principal-less context without a write scope as a second layer. Write and
-/// admin tools that never resolve an author (`create_frame`,
-/// `report_hierarchical_outcome`, and the `claims:admin`
-/// maintenance tools) have the scope gate as their ONLY refusal, so a
-/// `SCOPE_MAP` entry that put one of them on a `:read` scope would open it
-/// here. Reads are unchanged. A caller
-/// that needs to write uses an authenticated (`--jwt-secret`) listener, where
-/// its writes are authored by its own agent.
-///
-/// [`Self::AsListenerSigner`] (`--allow-unauthenticated-writes`) keeps the
-/// pre-HTTP-id behaviour for a trusted local socket such as the e2e harness:
-/// writes are authored by the listener's signer, which the start-up and
-/// per-call gates (`operator::refuse_operated_http_signer`,
-/// `operator::refuse_linked_http_signer`) keep UNLINKED, so it never carries
-/// any human's authority.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum UnauthenticatedWrites {
-    /// Reads only; every write is refused (the default).
-    #[default]
-    Refused,
-    /// Writes allowed, authored by the listener's own unlinked signer.
-    AsListenerSigner,
-}
-
 /// Build the [`AuthContext`] injected on the `--allow-unauthenticated-http`
-/// listener: the listener's own signer as the principal, a NIL `client_id` and
-/// `jti` (no token was presented; see [`is_principal_less`]), and the scopes
-/// `writes` allows, derived from [`crate::scope_map::SCOPE_MAP`] so new scopes
-/// are covered automatically.
+/// listener: `principal` (the zero-membership reader agent) as the principal,
+/// a NIL `client_id` and `jti` (no token was presented; see
+/// [`is_principal_less`]), and the `:read` scopes of
+/// [`crate::scope_map::SCOPE_MAP`], derived from the map so new scopes are
+/// covered automatically.
 ///
 /// Used ONLY on that path. There no real token is validated and no
 /// `AuthContext` would otherwise be attached, which makes the per-tool scope
 /// gate (`server::enforce_tool_scope`, applied to every HTTP call) reject
 /// *everything* with "no auth context" (backlog bug `be2a3391`). Injecting this
-/// context lets through the calls the operator allowed.
+/// context lets the read calls through.
 ///
-/// # Scopes (batch HTTP-id)
+/// # Scopes: reads only, always (batch HTTP-id, backlog 1646c653)
 ///
-/// With [`UnauthenticatedWrites::Refused`] (the default) only the scopes that
-/// end in `:read` are carried, so the scope gate refuses every `claims:write`
-/// and `claims:admin` tool. Before batch HTTP-id this context carried every
-/// scope, `claims:admin` included, with no human behind any of it.
+/// That listener validates no credential, so no request on it names a human,
+/// and an HTTP write is authored by an agent that belongs to the calling
+/// human. So only the scopes that end in `:read` are carried: the per-tool
+/// scope gate refuses every `claims:write` and `claims:admin` tool before
+/// dispatch (the maintenance tools included), and, for the AUTHOR-STAMPED
+/// writes, `EpiGraphMcpFull::write_identity` refuses ANY principal-less
+/// context as a second layer, whatever scopes it carries. Write and admin
+/// tools that never resolve an author (`create_frame`,
+/// `report_hierarchical_outcome`, and the `claims:admin` maintenance tools)
+/// have the scope gate as their ONLY refusal, so a `SCOPE_MAP` entry that put
+/// one of them on a `:read` scope would open it here. A caller that needs to
+/// write uses an authenticated (`--jwt-secret` / `--jwt-jwks`) listener, where
+/// its writes are authored by its own agent.
+///
+/// Before batch HTTP-id this context carried every scope, `claims:admin`
+/// included, with no human behind any of it. Batch HTTP-id kept that behind a
+/// write opt-in flag, whose callers wrote as the listener's signer and read
+/// with its groups; backlog 1646c653 removed the flag, and `main` refuses to
+/// start when it is passed.
 ///
 /// # Tenancy (PR-09, narrowed by backlog fe514fc3)
 ///
@@ -364,25 +340,17 @@ pub enum UnauthenticatedWrites {
 /// `tools::viewer::request_viewer` refuses an `AuthContext` with no agent
 /// principal, so with `None` every content tool on this listener would refuse.
 ///
-/// Which principal is the caller's choice ([`crate::unauthenticated_reader::listener_principal`]):
-/// on the READ-ONLY listener (the default) it is the dedicated zero-membership
-/// reader agent, so reads are PUBLIC-ONLY; on the
-/// [`UnauthenticatedWrites::AsListenerSigner`] opt-in it is the listener's own
-/// signer, whose group set those callers then read with. PR-09 used the
-/// server agent for both, which handed every holder of the listener's shared
-/// credential the server agent's groups. `request_viewer` refuses a read-only
-/// principal-less context whose viewer carries any group, so that cannot come
+/// The principal is [`crate::unauthenticated_reader::listener_principal`]'s:
+/// the dedicated zero-membership reader agent, so reads are PUBLIC-ONLY. PR-09
+/// used the server agent, which handed every holder of the listener's shared
+/// credential the server agent's groups. `request_viewer` refuses any
+/// principal-less context whose viewer carries a group, so that cannot come
 /// back through wiring.
-pub fn unauthenticated_context(
-    principal: Option<uuid::Uuid>,
-    writes: UnauthenticatedWrites,
-) -> AuthContext {
+pub fn unauthenticated_context(principal: Option<uuid::Uuid>) -> AuthContext {
     let mut scopes: Vec<String> = crate::scope_map::SCOPE_MAP
         .iter()
         .map(|(_, scope)| (*scope).to_string())
-        .filter(|scope| {
-            writes == UnauthenticatedWrites::AsListenerSigner || scope.ends_with(":read")
-        })
+        .filter(|scope| scope.ends_with(":read"))
         .collect();
     scopes.sort();
     scopes.dedup();
@@ -412,14 +380,13 @@ pub use epigraph_service::write_identity::is_principal_less;
 /// Something that can resolve the unauthenticated listener's principal (an
 /// `agents.id`), retrying on failure.
 ///
-/// Implemented by `server::EpiGraphMcpFull` (the server's own agent, the
-/// principal of a `--allow-unauthenticated-writes` listener), whose
-/// `agent_id()` caches only on success (`agent_db_id: Arc<Mutex<Option<Uuid>>>`
-/// is written in the `Ok` arm and left untouched on `Err`), and by
-/// `unauthenticated_reader::UnauthenticatedReader` (the zero-membership reader
-/// of a read-only listener), which caches the same way. Both are therefore
-/// resolve-once-then-cheap without any further caching here. The method keeps
-/// its historical name.
+/// Implemented by `unauthenticated_reader::UnauthenticatedReader` (the
+/// zero-membership reader, the principal `main` injects), and by
+/// `server::EpiGraphMcpFull` (the server's own agent), whose `agent_id()`
+/// caches only on success (`agent_db_id: Arc<Mutex<Option<Uuid>>>` is written
+/// in the `Ok` arm and left untouched on `Err`); the reader caches the same
+/// way. Both are therefore resolve-once-then-cheap without any further caching
+/// here. The method keeps its historical name.
 ///
 /// A trait rather than the concrete type so this module does not depend on the
 /// server, and so the retry behaviour can be driven deterministically in a test
@@ -499,9 +466,6 @@ pub struct UnauthenticatedPrincipal {
     /// the clone axum makes per request, which is the whole point: a per-request
     /// copy would bound nothing.
     last_attempt: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    /// What the injected context allows (batch HTTP-id). The derived default is
-    /// [`UnauthenticatedWrites::Refused`], so defaulting still cannot widen.
-    writes: UnauthenticatedWrites,
 }
 
 /// How long an unresolved principal waits before consulting the source again.
@@ -516,7 +480,6 @@ impl std::fmt::Debug for UnauthenticatedPrincipal {
         f.debug_struct("UnauthenticatedPrincipal")
             .field("warm", &self.warm)
             .field("has_source", &self.source.is_some())
-            .field("writes", &self.writes)
             .finish()
     }
 }
@@ -538,7 +501,6 @@ impl UnauthenticatedPrincipal {
             source: Some(source),
             cooldown: DEFAULT_RESOLUTION_COOLDOWN,
             last_attempt: std::sync::Arc::default(),
-            writes: UnauthenticatedWrites::Refused,
         }
     }
 
@@ -556,19 +518,6 @@ impl UnauthenticatedPrincipal {
     pub fn warmed_with(mut self, id: uuid::Uuid) -> Self {
         self.warm = Some(id);
         self
-    }
-
-    /// Set whether the injected context may write; see [`UnauthenticatedWrites`].
-    #[must_use]
-    pub fn with_writes(mut self, writes: UnauthenticatedWrites) -> Self {
-        self.writes = writes;
-        self
-    }
-
-    /// What the injected context allows.
-    #[must_use]
-    pub fn writes(&self) -> UnauthenticatedWrites {
-        self.writes
     }
 
     /// May the source be consulted right now? Stamps the attempt if so.
@@ -646,9 +595,9 @@ impl UnauthenticatedPrincipal {
 
 /// Axum middleware for the `--allow-unauthenticated-http` listener: inject
 /// [`unauthenticated_context`] into every request so the downstream scope gate
-/// admits what the principal allows (reads only, unless it was built
-/// [`UnauthenticatedPrincipal::with_writes`] `AsListenerSigner`). Mirrors how [`bearer_auth_middleware`] inserts a
-/// *validated* `AuthContext`, minus the validation. Attach this ONLY when the
+/// admits the read tools and refuses every other. Mirrors how
+/// [`bearer_auth_middleware`] inserts a *validated* `AuthContext`, minus the
+/// validation. Attach this ONLY when the
 /// operator passed `--allow-unauthenticated-http` (enforced in `main.rs`).
 ///
 /// The state is an [`UnauthenticatedPrincipal`] rather than an `Option<Uuid>` so
@@ -663,7 +612,7 @@ pub async fn inject_unauthenticated_context(
 ) -> Response {
     let agent_id = principal.agent_id().await;
     req.extensions_mut()
-        .insert(unauthenticated_context(agent_id, principal.writes));
+        .insert(unauthenticated_context(agent_id));
     next.run(req).await
 }
 
@@ -1085,7 +1034,7 @@ mod tests {
         assert!(reason.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
     }
 
-    // ── batch HTTP-id: the principal-less context is read-only by default ──
+    // ── batch HTTP-id: the principal-less context is read-only (1646c653) ──
 
     /// Every scope the kernel's tool map uses, split by whether it reads.
     fn map_scopes() -> (Vec<String>, Vec<String>) {
@@ -1098,15 +1047,15 @@ mod tests {
         all.into_iter().partition(|s| s.ends_with(":read"))
     }
 
-    /// The default carries the read scopes and NO write or admin scope, so the
-    /// scope gate refuses every write tool on the principal-less listener. The
-    /// map must actually contain write scopes, or this would pass over nothing.
+    /// The injected context carries the read scopes and NO write or admin
+    /// scope, armed or not, so the scope gate refuses every write tool on the
+    /// principal-less listener. The map must actually contain write scopes, or
+    /// this would pass over nothing.
     #[test]
-    fn the_default_principal_less_context_carries_read_scopes_only() {
+    fn the_principal_less_context_carries_read_scopes_only() {
         let (reads, writes) = map_scopes();
         assert!(!reads.is_empty() && !writes.is_empty());
-        let ctx =
-            unauthenticated_context(Some(uuid::Uuid::new_v4()), UnauthenticatedWrites::default());
+        let mut ctx = unauthenticated_context(Some(uuid::Uuid::new_v4()));
         let mut got = ctx.scopes.clone();
         got.sort();
         assert_eq!(got, reads, "only the :read scopes");
@@ -1116,30 +1065,11 @@ mod tests {
                 "a principal-less context must not carry {w}"
             );
         }
-    }
-
-    /// The opt-in (`--allow-unauthenticated-writes`) keeps the pre-HTTP-id
-    /// scope set, every scope in the map, while the admin-scope switch is
-    /// unarmed. The injected context starts ARMED (fail closed, elevation plan
-    /// EL-10) until `call_tool` reads the switch: armed, its admin-only scopes
-    /// count for nothing (it is never elevated), every other scope still does.
-    #[test]
-    fn the_opt_in_principal_less_context_carries_every_scope() {
-        let (reads, writes) = map_scopes();
-        let mut ctx = unauthenticated_context(None, UnauthenticatedWrites::AsListenerSigner);
-        assert_eq!(ctx.admin_scopes, epigraph_auth::AdminScopePosture::Armed);
-        for s in reads.iter().chain(writes.iter()) {
-            assert_eq!(
-                ctx.has_scope(s),
-                !epigraph_auth::is_admin_only_scope(s),
-                "armed, the opt-in context holds {s} only if it is not admin-only"
-            );
-        }
         ctx.admin_scopes = epigraph_auth::AdminScopePosture::Unarmed;
-        for s in reads.iter().chain(writes.iter()) {
+        for w in &writes {
             assert!(
-                ctx.has_scope(s),
-                "unarmed, the opt-in context must carry {s}"
+                !ctx.has_scope(w),
+                "unarmed, a principal-less context still must not carry {w}"
             );
         }
     }
@@ -1148,15 +1078,9 @@ mod tests {
     /// principal-less; a context validated from a real token never is.
     #[test]
     fn only_the_injected_context_is_principal_less() {
-        for writes in [
-            UnauthenticatedWrites::Refused,
-            UnauthenticatedWrites::AsListenerSigner,
-        ] {
-            assert!(is_principal_less(&unauthenticated_context(
-                Some(uuid::Uuid::new_v4()),
-                writes
-            )));
-        }
+        assert!(is_principal_less(&unauthenticated_context(Some(
+            uuid::Uuid::new_v4()
+        ))));
         let cfg = JwtConfig::from_secret(b"a-test-secret-that-is-long-enough-000");
         let (token, _) = cfg
             .issue_access_token(
@@ -1173,43 +1097,41 @@ mod tests {
         assert!(!is_principal_less(&validated));
     }
 
-    /// The middleware injects what the principal allows: nothing to write by
-    /// default, everything with the opt-in.
+    /// The middleware injects a principal-less context, and it cannot write.
+    /// Echoes both halves, so a middleware that injected nothing (which also
+    /// "cannot write") does not pass.
     #[tokio::test]
-    async fn the_middleware_injects_the_principals_write_setting() {
-        async fn echo_can_write(req: Request) -> Response {
-            let can = req
-                .extensions()
-                .get::<AuthContext>()
-                .is_some_and(|c| c.has_scope("claims:write"));
-            can.to_string().into_response()
+    async fn the_middleware_injects_a_context_that_cannot_write() {
+        use tower::ServiceExt;
+        async fn echo(req: Request) -> Response {
+            let ctx = req.extensions().get::<AuthContext>();
+            format!(
+                "injected={} principal_less={} can_write={}",
+                ctx.is_some(),
+                ctx.is_some_and(is_principal_less),
+                ctx.is_some_and(|c| c.has_scope("claims:write")),
+            )
+            .into_response()
         }
-        for (principal, want) in [
-            (UnauthenticatedPrincipal::unresolvable(), "false"),
-            (
-                UnauthenticatedPrincipal::unresolvable()
-                    .with_writes(UnauthenticatedWrites::AsListenerSigner),
-                "true",
-            ),
-        ] {
-            use tower::ServiceExt;
-            let router = axum::Router::new()
-                .route("/probe", axum::routing::get(echo_can_write))
-                .layer(axum::middleware::from_fn_with_state(
-                    principal,
-                    inject_unauthenticated_context,
-                ));
-            let resp = router
-                .oneshot(
-                    axum::http::Request::builder()
-                        .uri("/probe")
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let bytes = axum::body::to_bytes(resp.into_body(), 64).await.unwrap();
-            assert_eq!(String::from_utf8(bytes.to_vec()).unwrap(), want);
-        }
+        let router = axum::Router::new()
+            .route("/probe", axum::routing::get(echo))
+            .layer(axum::middleware::from_fn_with_state(
+                UnauthenticatedPrincipal::unresolvable(),
+                inject_unauthenticated_context,
+            ));
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/probe")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 128).await.unwrap();
+        assert_eq!(
+            String::from_utf8(bytes.to_vec()).unwrap(),
+            "injected=true principal_less=true can_write=false"
+        );
     }
 }

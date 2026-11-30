@@ -789,69 +789,95 @@ pub async fn layout_epoch_bump_due(conn: &mut PgConnection) -> anyhow::Result<bo
     .await?)
 }
 
-/// `(run id, run owner, run visibility, parent owner, parent visibility)`; the
-/// parent half is `None` for a run whose workflow no longer exists.
-type RunAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
+/// `(row id, row owner, row visibility, parent owner, parent visibility)`;
+/// the parent half is `None` for a row whose workflow no longer exists.
+type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 
-/// The recorded workflow runs (`behavioral_executions`) a batch's tenancy
-/// changes re-stamp (migration 240, backlog 88cf603b), accounted exactly.
+/// The recorded workflow runs (`behavioral_executions`, migration 240,
+/// backlog 88cf603b) and outcome reports (`workflow_outcome_reports`,
+/// migration 363) a batch's tenancy changes re-stamp, accounted exactly.
 ///
 /// A run carries its workflow's `(owner_group_id, visibility)`: the
 /// `workflows` row when one has the run's `workflow_id`, else the flat
 /// workflow claim. 240's follow triggers re-stamp a parent's runs when the
 /// parent's pair changes, so a batch that narrows, moves or restores a claim
-/// or a workflow row also updates every run of it whose pair differs. Those
-/// updates are rows the batch's census must account for.
+/// or a workflow row also updates every run of it whose pair differs. Since
+/// 363 an outcome report carries its `workflows` row's pair the same way, and
+/// 363's follow trigger re-stamps it. Those updates are rows the batch's
+/// census must account for.
+///
+/// Since 363 a run or report written by a reporter WITHOUT authority over the
+/// workflow is `reporter_owned`: it belongs to the reporter's own group and
+/// no follow trigger moves it. Such rows are neither snapshotted nor checked
+/// here; the batch never changes them, and they never carry their parent's
+/// pair.
 ///
 /// A batch takes [`RunsFollow::before`] with its `counters_before` (before its
 /// first write), naming every parent it may re-tenant (a superset is fine: the
 /// count is a before/after difference, not a prediction), and adds
 /// [`RunsFollow::expect_into`] to its expected counts. That also CHECKS the
-/// follow: each of those runs must now carry its parent's pair, so a run left
-/// behind (a follow trigger lost or disabled) fails the batch rather than
-/// staying readable to its parent's old readers. A no-op on a database before
-/// 240, where the table carries no tenancy.
+/// follow: each of those runs and reports must now carry its parent's pair,
+/// so a row left behind (a follow trigger lost or disabled) fails the batch
+/// rather than staying readable to its parent's old readers. A no-op on a
+/// database before 240, where runs carry no tenancy; the report half is a
+/// no-op before 363.
 #[derive(Debug, Default)]
 pub struct RunsFollow {
     /// Run id -> `(owner_group_id, visibility)` before the batch's first write.
     before: BTreeMap<Uuid, (Uuid, String)>,
+    /// Plan-tenanted report id -> `(owner_group_id, visibility)` before the
+    /// batch's first write; empty before migration 363.
+    reports_before: BTreeMap<Uuid, (Uuid, String)>,
 }
 
 impl RunsFollow {
-    /// The current pair of every run of `parents` (claim or workflow ids).
-    /// `None` before migration 240.
+    /// The current pair of every run of `parents` (claim or workflow ids)
+    /// and, since migration 363, of every plan-tenanted outcome report of
+    /// them. `None` before migration 240.
     ///
     /// # Errors
     /// A query fails.
     pub async fn before(conn: &mut PgConnection, parents: &[Uuid]) -> anyhow::Result<Option<Self>> {
-        let tenanted: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
-                             WHERE table_schema = 'public' \
-                               AND table_name = 'behavioral_executions' \
-                               AND column_name = 'owner_group_id')",
-        )
-        .fetch_one(&mut *conn)
-        .await
-        .context("probing behavioral_executions for migration 240")?;
-        if !tenanted {
+        if !has_column(conn, "behavioral_executions", "owner_group_id").await? {
             return Ok(None);
         }
-        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        // 363: a reporter-owned run is the reporter's, and nothing follows it.
+        let runs_sql = if has_column(conn, "behavioral_executions", "reporter_owned").await? {
             "SELECT id, owner_group_id, visibility::text FROM behavioral_executions \
-              WHERE workflow_id = ANY($1)",
-        )
-        .bind(parents)
-        .fetch_all(&mut *conn)
-        .await
-        .context("reading the runs of the batch's parents")?;
+              WHERE workflow_id = ANY($1) AND NOT reporter_owned"
+        } else {
+            "SELECT id, owner_group_id, visibility::text FROM behavioral_executions \
+              WHERE workflow_id = ANY($1)"
+        };
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(runs_sql)
+            .bind(parents)
+            .fetch_all(&mut *conn)
+            .await
+            .context("reading the runs of the batch's parents")?;
+        let reports: Vec<(Uuid, Uuid, String)> =
+            if has_column(conn, "workflow_outcome_reports", "owner_group_id").await? {
+                sqlx::query_as(
+                    "SELECT id, owner_group_id, visibility::text FROM workflow_outcome_reports \
+                      WHERE workflow_id = ANY($1) AND NOT reporter_owned",
+                )
+                .bind(parents)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the outcome reports of the batch's parents")?
+            } else {
+                Vec::new()
+            };
         Ok(Some(Self {
             before: rows.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
+            reports_before: reports.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
         }))
     }
 
-    /// Add the runs whose pair changed to `expected["behavioral_executions"]`
-    /// (one UPDATE each), and return one violation per run that does not now
-    /// carry its parent's pair.
+    /// Add the runs and reports whose pair changed to
+    /// `expected["behavioral_executions"]` and
+    /// `expected["workflow_outcome_reports"]` (one UPDATE each), and return
+    /// one violation per run or report that does not now carry its parent's
+    /// pair.
     ///
     /// # Errors
     /// A query fails.
@@ -860,46 +886,87 @@ impl RunsFollow {
         conn: &mut PgConnection,
         expected: &mut BTreeMap<String, (i64, i64, i64)>,
     ) -> anyhow::Result<Vec<String>> {
-        if self.before.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<Uuid> = self.before.keys().copied().collect();
-        let rows: Vec<RunAndParentPair> = sqlx::query_as(
-            "SELECT be.id, be.owner_group_id, be.visibility::text, \
-                    COALESCE(w.owner_group_id, c.owner_group_id), \
-                    COALESCE(w.visibility::text, c.visibility::text) \
-               FROM behavioral_executions be \
-               LEFT JOIN workflows w ON w.id = be.workflow_id \
-               LEFT JOIN claims c ON c.id = be.workflow_id \
-              WHERE be.id = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *conn)
-        .await
-        .context("re-reading the runs of the batch's parents")?;
-        let mut changed = 0_i64;
         let mut v = Vec::new();
-        for (id, g, vis, pg, pv) in rows {
-            if self.before.get(&id) != Some(&(g, vis.clone())) {
-                changed += 1;
-            }
-            if let (Some(pg), Some(pv)) = (pg, pv) {
-                if (pg, pv.as_str()) != (g, vis.as_str()) {
-                    v.push(format!(
-                        "behavioral_executions {id}: the run carries ({vis}, {g}) but its \
-                         workflow is ({pv}, {pg}); migration 240's follow trigger did not \
-                         re-stamp it"
-                    ));
-                }
-            }
+        if !self.before.is_empty() {
+            let ids: Vec<Uuid> = self.before.keys().copied().collect();
+            let rows: Vec<RowAndParentPair> = sqlx::query_as(
+                "SELECT be.id, be.owner_group_id, be.visibility::text, \
+                        COALESCE(w.owner_group_id, c.owner_group_id), \
+                        COALESCE(w.visibility::text, c.visibility::text) \
+                   FROM behavioral_executions be \
+                   LEFT JOIN workflows w ON w.id = be.workflow_id \
+                   LEFT JOIN claims c ON c.id = be.workflow_id \
+                  WHERE be.id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the runs of the batch's parents")?;
+            tally(
+                &self.before,
+                rows,
+                "behavioral_executions",
+                "the run",
+                "240",
+                expected,
+                &mut v,
+            );
         }
-        if changed > 0 {
-            expected
-                .entry("behavioral_executions".to_string())
-                .or_default()
-                .1 += changed;
+        if !self.reports_before.is_empty() {
+            let ids: Vec<Uuid> = self.reports_before.keys().copied().collect();
+            let rows: Vec<RowAndParentPair> = sqlx::query_as(
+                "SELECT r.id, r.owner_group_id, r.visibility::text, \
+                        w.owner_group_id, w.visibility::text \
+                   FROM workflow_outcome_reports r \
+                   LEFT JOIN workflows w ON w.id = r.workflow_id \
+                  WHERE r.id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the outcome reports of the batch's parents")?;
+            tally(
+                &self.reports_before,
+                rows,
+                "workflow_outcome_reports",
+                "the report",
+                "363",
+                expected,
+                &mut v,
+            );
         }
         Ok(v)
+    }
+}
+
+/// One half of [`RunsFollow::expect_into`]: count the rows of `table` whose
+/// pair moved since `before` into `expected[table]`'s updates, and push a
+/// violation for each that does not carry its parent's pair now.
+fn tally(
+    before: &BTreeMap<Uuid, (Uuid, String)>,
+    rows: Vec<RowAndParentPair>,
+    table: &str,
+    what: &str,
+    migration: &str,
+    expected: &mut BTreeMap<String, (i64, i64, i64)>,
+    v: &mut Vec<String>,
+) {
+    let mut changed = 0_i64;
+    for (id, g, vis, pg, pv) in rows {
+        if before.get(&id) != Some(&(g, vis.clone())) {
+            changed += 1;
+        }
+        if let (Some(pg), Some(pv)) = (pg, pv) {
+            if (pg, pv.as_str()) != (g, vis.as_str()) {
+                v.push(format!(
+                    "{table} {id}: {what} carries ({vis}, {g}) but its workflow is ({pv}, \
+                     {pg}); migration {migration}'s follow trigger did not re-stamp it"
+                ));
+            }
+        }
+    }
+    if changed > 0 {
+        expected.entry(table.to_string()).or_default().1 += changed;
     }
 }
 

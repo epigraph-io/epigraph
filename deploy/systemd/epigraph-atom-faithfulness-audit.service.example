@@ -1,0 +1,59 @@
+# EpiGraph sampled atom-faithfulness audit (atom_faithfulness_audit,
+# epigraph-cli).
+#
+# A TEMPLATE: nothing in this repository installs it. Copy it, replace the
+# placeholders (the binary path, the service user, the environment file) and
+# install it by hand, without the `.example` suffix, as
+# /etc/systemd/system/epigraph-atom-faithfulness-audit.service
+# (docs/deploy.md, step 10).
+#
+# Samples the atoms whose paragraph edge was written in the last day, asks
+# the NLI service whether each paragraph entails its atom, and prints one
+# `atom_faithfulness_audit:` summary line with the failure rate (journald
+# keeps it; the same numbers go out as a tracing event on the
+# `epigraph::telemetry` target).
+#
+# The environment file (0600, owned by root) holds MAINTENANCE_DATABASE_URL,
+# DATABASE_URL (the same database) and NLI_SERVICE_URL, the `POST /nli`
+# endpoint of services/nli running the real model (never an NLI_STUB=1
+# service: its verdicts mean nothing here). Without NLI_SERVICE_URL the run
+# refuses and exits 1.
+#
+# As shipped this is a DRY RUN: it reports and writes nothing. Calibrate
+# first: run it for some days, compare the contradicted and unsupported
+# counts (add `--json <path>` for every atom's verdict) and spot-check the
+# atoms it would label. Only then add `--apply` to the installed copy's
+# ExecStart, which writes the `atom-unfaithful` label.
+#
+# Exit 1 also when atoms were sampled and every one errored (the NLI service
+# is down): the unit shows failed rather than an empty run.
+
+[Unit]
+Description=EpiGraph sampled atom-faithfulness audit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=epigraph-maintenance
+Group=epigraph-maintenance
+EnvironmentFile=/etc/epigraph/maintenance.env
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/atom_faithfulness_audit --window 1d --sample 200
+# The NLI client sets no request timeout, so a hung NLI service would hold
+# the run forever; this bounds it. Size it from a measured run: 200 atoms is
+# one NLI call per atom-paragraph pair. The binary takes no lock: do not
+# start a second copy beside the timer's.
+TimeoutStartSec=1h
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077

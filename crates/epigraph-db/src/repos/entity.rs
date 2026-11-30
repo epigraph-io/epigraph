@@ -22,13 +22,21 @@ pub struct EntityRow {
 pub struct EntityRepository;
 
 impl EntityRepository {
-    /// Upsert an entity by (canonical_name, type_top).
+    /// Insert an entity by (canonical_name, type_top), or return the canonical
+    /// entity already there.
     ///
     /// Uses the unique partial index `idx_entities_canonical_pair` (on
     /// `lower(canonical_name), type_top WHERE is_canonical = true`) to
-    /// resolve conflicts idempotently.  On conflict the canonical_name is
-    /// refreshed (case-normalisation) and properties are merged via
-    /// `jsonb_strip_nulls(properties || EXCLUDED.properties)`.
+    /// resolve conflicts idempotently. INSERT-ONLY on conflict (backlog
+    /// 093289b5): the existing canonical row is returned UNTOUCHED. Its
+    /// `canonical_name` (with its case), `type_sub`, `properties` and
+    /// `embedding` are never rewritten by a later writer. `entities` is an
+    /// instance-wide dictionary with no owner, and any `claims:write` caller
+    /// reaches this upsert, so letting the conflict arm rewrite the row would
+    /// let one tenant rename or repoint another tenant's entity. The arm is
+    /// `DO UPDATE SET canonical_name = entities.canonical_name`, a no-op that
+    /// still RETURNs the row (and serializes with a concurrent insert), which
+    /// `DO NOTHING` would not.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -56,10 +64,7 @@ impl EntityRepository {
                 INSERT INTO entities (canonical_name, type_top, type_sub, embedding, properties)
                 VALUES ($1, $2, $3, $4::vector, $5)
                 ON CONFLICT (lower(canonical_name), type_top) WHERE is_canonical = true
-                DO UPDATE SET
-                    canonical_name = EXCLUDED.canonical_name,
-                    properties     = jsonb_strip_nulls(entities.properties || EXCLUDED.properties),
-                    embedding      = EXCLUDED.embedding
+                DO UPDATE SET canonical_name = entities.canonical_name
                 RETURNING id, canonical_name, type_top, type_sub, properties, is_canonical,
                           merged_into, created_at
                 "#,
@@ -87,9 +92,7 @@ impl EntityRepository {
                 INSERT INTO entities (canonical_name, type_top, type_sub, properties)
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (lower(canonical_name), type_top) WHERE is_canonical = true
-                DO UPDATE SET
-                    canonical_name = EXCLUDED.canonical_name,
-                    properties     = jsonb_strip_nulls(entities.properties || EXCLUDED.properties)
+                DO UPDATE SET canonical_name = entities.canonical_name
                 RETURNING id, canonical_name, type_top, type_sub, properties, is_canonical,
                           merged_into, created_at
                 "#,

@@ -2310,9 +2310,8 @@ pub async fn update_with_evidence(
 ///   --allow-unauthenticated-http` listener got `auth::unauthenticated_context()`
 ///   with every scope in `SCOPE_MAP`, `claims:admin` included, so refusing
 ///   stdio while allowing that socket inverted the two postures. Since batch
-///   HTTP-id that context is read-only unless `--allow-unauthenticated-writes`
-///   is given, and even then its `claims:admin` reaches a foreign claim only
-///   through the audited admin path, which refuses it (no client record).
+///   HTTP-id that context is read-only (backlog 1646c653 removed its write
+///   opt-in), and the author resolver refuses any principal-less context.
 /// - No remotely reachable path arrives here with `auth = None`:
 ///   `main::check_listen_auth_mode` refuses a TCP listener that has
 ///   neither `--jwt-secret` nor (unix-only) `--allow-unauthenticated-http`.

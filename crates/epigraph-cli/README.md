@@ -33,6 +33,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `cross_source_sweep` | standing | Batch driver for the cross-source matcher over recently touched, unscanned claims; `--recent [--window 1d]` drains only never-scanned, embedded, non-status claims written within the window that pass the matcher's eligibility gate. |
 | `sweep_semantic_duplicates` | standing | Sweeps one page of the corpus for semantic near-duplicates; collapses exact restatements with `--apply`. |
 | `atomicity_sweep` | standing | Labels current atoms that still assert several things `compound-atom`, and unlabels claims that no longer qualify. |
+| `atom_faithfulness_audit` | standing | Samples atoms whose paragraph edge was written within the window (default one day), checks each against its paragraph with the NLI service, reports the failure rate, and labels the ones no visible paragraph entails `atom-unfaithful` with `--apply`. |
 | `decompose_claims` | standing | Splits standalone compound claims into atoms with `decomposes_to` edges (the decomposition schedule's primitive). |
 | `epigraph-operator` | admin | The audited operator verbs: role grants, passkeys, groups and roles, client approval, identity links, reownership, restriction. |
 | `epigraph-instance-admin` | admin | Checks and lists the privatization authority (writes nothing since migration 123). |

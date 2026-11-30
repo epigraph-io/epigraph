@@ -607,14 +607,6 @@ const WRITE_BODIES_WITHOUT_AUTH: &[(&str, &str)] = &[
          item 4 (still on the unstamped pool)",
     ),
     (
-        "report_hierarchical_outcome",
-        "read-modify-write of workflows.metadata counters (no row security) plus \
-         behavioral_executions rows, which carry no author column (they take the workflow's \
-         tenancy, migration 240). It needs the caller's \
-         VIEWER, not its write identity: the step lookup runs on a transaction stamped with \
-         that viewer, and the tool is gated by claims:write (scope_map.rs)",
-    ),
-    (
         "sweep_semantic_duplicates",
         "maintenance session over the maintenance connection, gated by claims:admin",
     ),

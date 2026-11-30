@@ -1,5 +1,7 @@
 # PR-hierarchical commit ingestion (core) — Implementation Plan
 
+**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). Landed in #257: `ingest_git --pr-ingest`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add a PR-hierarchical ingestion mode to `ingest_git` that, given one merged PR's metadata + commits, writes a `repo → PR → commit` claim hierarchy with datestamped edges, attributes the PR to the orchestrator agent and commits to their (stable) git authors, and links the PR to the backlog/resolution claims it resolves.

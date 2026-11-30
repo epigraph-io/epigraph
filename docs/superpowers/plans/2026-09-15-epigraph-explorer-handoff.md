@@ -1,5 +1,7 @@
 # Handoff — EpiGraph Explorer (web UI + Notion integration)
 
+**Outcome:** superseded (checked against origin/main 60e7f72c7, 2026-11-29). Superseded by `2026-09-15-epigraph-explorer-impl-plan.md`, which cites it by path.
+
 **Date:** 2026-09-15
 **Status:** spec written, nothing implemented
 **Spec:** `docs/superpowers/specs/2026-09-15-epigraph-explorer-ui-design.md`
@@ -216,8 +218,10 @@ From `CLAUDE.md`, the ones this work will touch:
   that 33/64 route files already break this.
 - After touching a `sqlx::query!` macro, run
   `cargo sqlx prepare --workspace -- --tests` and commit `.sqlx/`.
-- **Do not widen `claim_from_row`'s signature** (~20 callers). Extend the caller's
-  `SELECT` and post-fix the returned `Claim`.
+- **A `Claim`-returning statement projects `claim_row_columns!`** and decodes
+  through `ClaimRow` (`crates/epigraph-db/src/repos/claim.rs`). The old
+  `claim_from_row` rule (do not widen it, post-fix the result) is retired with
+  `claim_from_row` itself.
 - **Test against `epigraph_db_repo_test`**, never the live `epigraph` DB —
   integration tests there fan out for 30+ minutes and pollute production claim
   state.

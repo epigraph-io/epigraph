@@ -4,7 +4,7 @@
 //! token. The reads were anonymous until PR-03's router inversion.
 //!
 //! ## Write endpoints
-//! - `POST /api/v1/entities` — Upsert a named entity
+//! - `POST /api/v1/entities` — Create a named entity (an existing canonical one is returned untouched)
 //! - `POST /api/v1/entity-mentions/batch` — Batch insert entity mentions
 //! - `POST /api/v1/triples/batch` — Batch insert RDF-style triples
 //!
@@ -208,10 +208,16 @@ pub struct BatchIdsResponse {
 // Write handlers
 // =============================================================================
 
-/// POST /api/v1/entities — upsert an entity
+/// POST /api/v1/entities — create an entity, or return the existing one
 ///
 /// `claims:write`, on a transaction stamped with the caller's viewer. See the
 /// module doc for why there is no per-claim check here.
+///
+/// Insert-only (backlog 093289b5): when a canonical entity with the same
+/// name (case-insensitive) and `type_top` exists, it is returned as it is
+/// stored, and this request's `canonical_name` spelling, `type_sub` and
+/// `properties` are ignored. A later writer never rewrites an existing
+/// canonical entry ([`EntityRepository::upsert`]).
 #[cfg(feature = "db")]
 pub async fn create_entity(
     State(state): State<AppState>,

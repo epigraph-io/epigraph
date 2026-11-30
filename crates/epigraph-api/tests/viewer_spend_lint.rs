@@ -874,17 +874,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ExperimentResultRepository::get",
         ],
     ),
-    // gated (the result must belong to the named experiment, and that
-    // experiment's hypothesis is read through the viewer and required
-    // writable, `require_experiment_hypothesis` with the result, so a hidden
-    // hypothesis is the same `result` 404 as a missing result, before
-    // anything is written; until
-    // backlog 4815dcf7 and ruling R-51 neither held) then untenanted reads
-    // (experiment_results, frames by name) and writes against it, all on ONE
-    // stamped transaction (backlog 30c84267), so the edges and the BBA, which
-    // take the hypothesis's tenancy, are checked against the caller's
-    // writable set. The hypothesis id is the gate's answer, not a second
-    // `experiments` read.
+    // gated (`require_experiment_hypothesis` with the result: the result must
+    // belong to the named experiment, and that experiment's hypothesis is read
+    // through the viewer and required writable, so a hidden hypothesis is the
+    // same `result` 404 as a missing result, before anything is written) then
+    // an untenanted read (experiment_results) and writes against it, all on ONE
+    // stamped transaction, so the edges and the BBA, which take the
+    // hypothesis's tenancy, are checked against the caller's writable set. The
+    // hypothesis id is the gate's answer, not a second `experiments` read.
     (
         "experiment_loop.rs",
         "analyze_result",
@@ -897,7 +894,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ExperimentResultRepository::update_status",
             "MassFunctionRepository::store",
             "sqlx::query_as(INSERT).fetch_one",
-            "sqlx::query_as(SELECT).fetch_one",
         ],
     ),
     // gated (R-51: `require_hypothesis` reads the body's hypothesis through
@@ -1470,9 +1466,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "unmark_duplicate",
         &["ClaimRepository::session_may_unmark_conn"],
     ),
-    // gated (`get_by_id_with_labels`) then write. `truth_value_of` reads the
+    // gated (`get_by_id_with_labels`) then write. `retired_at_of` reads the
     // hierarchical row back on the same caller-stamped transaction when the
-    // `set_truth_value` mirror changed 0 rows (migration 237's owner-scoped
+    // `retire_if_live` mirror changed 0 rows (migration 237's owner-scoped
     // UPDATE policy filters a non-writer's write silently), so a filtered
     // write refuses the request instead of committing the claim's half alone;
     // `workflows` row security (183) bounds that read like the write.
@@ -1482,8 +1478,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::deprecate_claim",
             "EventRepository::insert",
-            "WorkflowRepository::set_truth_value",
-            "WorkflowRepository::truth_value_of",
+            "WorkflowRepository::retire_if_live",
+            "WorkflowRepository::retired_at_of",
         ],
     ),
     // the existence check is the caller's viewed read (backlog 08061583);
@@ -1530,11 +1526,28 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // The `workflows` row lock, the plan check and the counter UPDATE are
     // one viewed call, `WorkflowRepository::record_hierarchical_outcome`
     // (backlog c34a0643; it used to be two inline statements here).
-    // untenanted: behavioral_executions. write.
+    // write: `BehavioralExecutionRepository::create_reported`, the step rows on
+    // the stamped transaction, their pair stamped by the database from the
+    // workflow or (a reporter without authority) the session's own write
+    // group (migration 363). session: `WorkflowRepository::reporter_write_group`
+    // reads `epigraph_writer_group()`, the session's own default write group,
+    // no tenant row.
     (
         "workflows.rs",
         "report_hierarchical_outcome",
-        &["BehavioralExecutionRepository::create"],
+        &[
+            "BehavioralExecutionRepository::create_reported",
+            "WorkflowRepository::reporter_write_group",
+        ],
+    ),
+    // audit: the admin arm's `workflows.admin_write` row for a report that
+    // counts toward promotion (migration 112's definer, on the report's own
+    // transaction); the authority read itself is `workflow_authority`,
+    // handed the viewer.
+    (
+        "workflows.rs",
+        "api_reporter_standing",
+        &["audit_api_admin_workflow_write"],
     ),
     // gated (`get_by_id_with_labels`) then write on the stamped transaction.
     // The counter read on that transaction left this list when it became
@@ -1593,21 +1606,21 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // that read fails. The structural edges now run on ONE loop
     // site each way: `create_signed` on the raw pool for a public claim (as
     // before), `create_signed_conn` on a `begin_claim_write` transaction
-    // stamped with this viewer for a group-visible one.
+    // stamped with this viewer for a group-visible one. Backlog 900c2cb0
+    // retired the `fully_private` create tier, and with it the sealed
+    // submit's membership read, its epoch read and its `claim_encryption`
+    // insert.
     (
         "claims.rs",
         "create_claim_core",
         &[
             "AgentRepository::get_by_id",
-            "ClaimEncryptionRepository::insert_conn",
             "ClaimRepository::create_strict_signed",
             "ClaimRepository::lock_content_hash_agent",
             "ClaimRepository::resolve_write_decl",
             "ClaimRepository::write_tenancy_report",
             "EdgeRepository::create_signed",
             "EdgeRepository::create_signed_conn",
-            "GroupKeyEpochRepository::get_current_epoch",
-            "GroupMembershipRepository::get_member_role_conn",
             "Viewer::resolve",
             "db_pool.acquire",
             "provenance::record_provenance",

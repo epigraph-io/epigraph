@@ -5,8 +5,9 @@
 //! workflow claims handled in `workflows.rs`.
 //!
 //! - `find_workflow_hierarchical` — ILIKE search over goal and a
-//!   hyphen-normalized canonical_name; filters by `min_truth` so deprecated
-//!   rows (truth=0.05) drop out by default. Each row lists its workflow
+//!   hyphen-normalized canonical_name; filters belief by `min_truth`, and
+//!   rows `deprecate_workflow` retired (`retired_at`) drop out unless
+//!   `min_truth` is at or below 0.05. Each row lists its workflow
 //!   references (`invokes`, `depends_on`, `related_to`, `alternative_of`;
 //!   backlog 41d7b27a), omitted when that lookup fails.
 //! - `list_workflows` — keyset-paginated enumeration of every hierarchical
@@ -63,9 +64,10 @@ pub async fn find_workflow_hierarchical(
 ) -> Result<CallToolResult, McpError> {
     let limit = params.limit.unwrap_or(10).clamp(1, 50);
     let resolve_to_latest = params.resolve_to_latest.unwrap_or(false);
-    // Default 0.3 hides deprecated rows (truth=0.05) while leaving room
-    // for future probabilistic discounting; callers can pass 0.0 to see
-    // the deprecated cemetery.
+    // Default 0.3 is a belief floor. Retired rows (`retired_at`, set by
+    // deprecate_workflow) are hidden unless min_truth is at or below 0.05
+    // (`WorkflowRepository::min_truth_includes_retired`): callers can pass 0.0
+    // to see the deprecated cemetery.
     let min_truth = params.min_truth.unwrap_or(0.3);
     // Cosine-similarity floor for embedding hits. 0.5 mirrors the
     // behavioral_affinity_lineage default used by flat find_workflow.
@@ -174,21 +176,21 @@ pub async fn find_workflow_hierarchical(
             "metadata": r.metadata,
             "created_at": r.created_at,
             "truth_value": r.truth_value,
+            "retired_at": r.retired_at,
         });
         if let Some(references) = references.as_mut() {
             let refs = references.remove(&r.id).unwrap_or_default();
             entry["references"] = serde_json::to_value(refs).map_err(internal_error)?;
         }
 
-        if let Some((head_id, head_generation, head_truth)) = lineage {
+        if let Some((head_id, head_generation, head_retired)) = lineage {
             entry["is_lineage_head"] = serde_json::json!(head_id == r.id);
             entry["lineage_head_generation"] = serde_json::json!(head_generation);
             // A deprecated head is still the head; it is disclosed, not hidden.
-            // Deprecated is the sentinel, not `min_truth` (backlog e3a003db):
-            // the same test the repo statement sorted on, and the REST route's.
-            entry["lineage_head_deprecated"] = serde_json::json!(
-                epigraph_db::WorkflowRepository::is_deprecated_truth(head_truth)
-            );
+            // Deprecated is `retired_at`, not `min_truth` or belief (backlogs
+            // e3a003db, 99f6dd92): the same test the repo statement sorted
+            // on, and the REST route's.
+            entry["lineage_head_deprecated"] = serde_json::json!(head_retired);
         }
 
         if resolve_to_latest {
@@ -214,19 +216,6 @@ pub async fn find_workflow_hierarchical(
 }
 
 // ── list_workflows ─────────────────────────────────────────────────────────
-
-/// The truth below which `list_workflows` counts a hierarchical generation as
-/// not live (its `head_deprecated`, and the live-generation lookup). It is
-/// `find_workflow_hierarchical`'s default `min_truth`.
-///
-/// This is NOT the rule `find_workflow_hierarchical` uses for its
-/// `lineage_head_deprecated` flag and its sort: that one is the deprecation
-/// sentinel, `WorkflowRepository::is_deprecated_truth` (the 0.05 that
-/// `deprecate_workflow` writes). The two agree for every truth value the
-/// server writes today (1.0 and 0.05) and differ for a generation whose
-/// truth lies in (0.05, 0.3), which this listing calls deprecated and
-/// `find_workflow_hierarchical` does not.
-const LIVE_MIN_TRUTH: f64 = 0.3;
 
 /// Where a `list_workflows` page starts. The enumeration walks the
 /// hierarchical lineages (keyed on `canonical_name`) and then the flat
@@ -314,10 +303,11 @@ pub async fn list_workflows(
                 ListWorkflowsCursor::Hierarchical(name) => Some(name.as_str()),
                 _ => None,
             };
+            // Live is `retired_at IS NULL` (backlog 99f6dd92), the same rule
+            // `find_workflow_hierarchical`'s `lineage_head_deprecated` uses.
             let mut rows = epigraph_db::WorkflowRepository::list_hierarchical_lineage_heads(
                 &mut *read,
                 after,
-                LIVE_MIN_TRUTH,
                 include_deprecated,
                 limit + 1,
             )
@@ -342,7 +332,8 @@ pub async fn list_workflows(
                     "parent_id": r.parent_id,
                     "created_at": r.created_at,
                     "truth_value": r.truth_value,
-                    "head_deprecated": r.truth_value < LIVE_MIN_TRUTH,
+                    "retired_at": r.retired_at,
+                    "head_deprecated": r.retired_at.is_some(),
                     "live_workflow_id": r.live_id,
                     "live_generation": r.live_generation,
                     "deprecated": r.live_id.is_none(),
@@ -401,6 +392,7 @@ pub async fn report_hierarchical_outcome(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: ReportHierarchicalOutcomeParams,
+    auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     let workflow_id =
         Uuid::parse_str(&params.workflow_id).map_err(|_| invalid_uuid("workflow_id"))?;
@@ -409,6 +401,11 @@ pub async fn report_hierarchical_outcome(
         server.scoped.as_ref(),
         viewer,
         server.embedder.as_ref(),
+        &crate::tools::workflow_authority::ReporterAuthority {
+            server,
+            auth,
+            viewer,
+        },
         workflow_id,
         params.success,
         &params.step_executions,
@@ -484,6 +481,67 @@ fn outcome_response(
     response
 }
 
+/// How a hierarchical outcome report learns what its reporter is to the
+/// workflow (migration 363, backlog 1b2a760b): asked on the report's OWN
+/// stamped transaction, after the counters moved and before any row is
+/// written, so the standing and the rows it decides commit together.
+///
+/// The transports answer with the workflow-authority rule every workflow
+/// mutation uses (`workflow_authority::ReporterAuthority` here, the HTTP
+/// route's own twin); a fixed [`epigraph_db::ReporterStanding`] answers
+/// itself.
+#[async_trait::async_trait]
+pub trait ReporterStandingProbe: Send + Sync {
+    /// The reporter's standing over `workflow_id`, read on `conn`.
+    ///
+    /// # Errors
+    /// An internal error when the authority read fails; never a refusal (a
+    /// reporter without authority is [`epigraph_db::ReporterStanding::Outsider`]).
+    async fn standing(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        workflow_id: Uuid,
+    ) -> Result<epigraph_db::ReporterStanding, McpError>;
+}
+
+#[async_trait::async_trait]
+impl ReporterStandingProbe for epigraph_db::ReporterStanding {
+    async fn standing(
+        &self,
+        _conn: &mut sqlx::PgConnection,
+        _workflow_id: Uuid,
+    ) -> Result<epigraph_db::ReporterStanding, McpError> {
+        Ok(*self)
+    }
+}
+
+/// Refuse an [`epigraph_db::ReporterStanding::Outsider`] that writes no
+/// default group, before any row is written: its report and runs would be
+/// owned by that group, and the database would refuse them with a bare
+/// 42501. Shared with the HTTP route, which words its own answer.
+///
+/// # Errors
+/// The refusal, or an internal error if the read fails.
+pub async fn require_outsider_write_group(
+    conn: &mut sqlx::PgConnection,
+    standing: epigraph_db::ReporterStanding,
+) -> Result<(), McpError> {
+    if !standing.reporter_owned() {
+        return Ok(());
+    }
+    match epigraph_db::WorkflowRepository::reporter_write_group(&mut *conn)
+        .await
+        .map_err(internal_error)?
+    {
+        Some(_) => Ok(()),
+        None => Err(crate::errors::invalid_params(OUTSIDER_WITHOUT_GROUP)),
+    }
+}
+
+/// The refusal [`require_outsider_write_group`] answers; the HTTP route
+/// answers the same text from [`epigraph_db::ReporterStanding`].
+pub const OUTSIDER_WITHOUT_GROUP: &str = epigraph_db::ReporterStanding::OUTSIDER_WITHOUT_GROUP;
+
 /// The `goal_text` the step rows fall back to when a report names no goal.
 const GOAL_PLACEHOLDER: &str = "hierarchical";
 
@@ -508,6 +566,7 @@ pub async fn do_report_hierarchical_outcome_with_embedder(
     scoped: Option<&epigraph_db::ScopedPool>,
     viewer: &epigraph_db::visibility::Viewer,
     embedder: &dyn epigraph_embeddings::EmbeddingService,
+    standing: &dyn ReporterStandingProbe,
     workflow_id: Uuid,
     success: bool,
     step_executions: &[HierarchicalStepExecution],
@@ -532,6 +591,7 @@ pub async fn do_report_hierarchical_outcome_with_embedder(
     do_report_hierarchical_outcome_as(
         scoped,
         viewer,
+        standing,
         workflow_id,
         success,
         step_executions,
@@ -647,6 +707,7 @@ pub const UNRESOLVED_STEPS_LOG: &str =
 pub async fn do_report_hierarchical_outcome_as(
     scoped: Option<&epigraph_db::ScopedPool>,
     viewer: &epigraph_db::visibility::Viewer,
+    standing: &dyn ReporterStandingProbe,
     workflow_id: Uuid,
     success: bool,
     step_executions: &[HierarchicalStepExecution],
@@ -706,6 +767,13 @@ pub async fn do_report_hierarchical_outcome_as(
         }
         epigraph_db::HierarchicalOutcomeRecord::Recorded(counters) => counters,
     };
+    // 3b. What the reporter is to the workflow (migration 363), on this
+    //     transaction: a reporter without authority over it writes rows owned
+    //     by its own group that do not count toward promotion; the counters
+    //     above aggregate every report. A replay (above) answers the stored
+    //     result whatever the standing is now.
+    let standing = standing.standing(&mut tx, workflow_id).await?;
+    require_outsider_write_group(&mut tx, standing).await?;
     let quality = quality.unwrap_or(if success { 1.0 } else { 0.0 });
 
     // 4. Resolve step_index → step_claim_id via this workflow's `executes`
@@ -749,10 +817,11 @@ pub async fn do_report_hierarchical_outcome_as(
             step_claim_id,
             run_label: run_label.map(str::to_string),
         };
-        epigraph_db::BehavioralExecutionRepository::create(
+        epigraph_db::BehavioralExecutionRepository::create_reported(
             &mut *tx,
             row,
             goal_embedding_pgvec.as_deref(),
+            standing,
         )
         .await
         .map_err(internal_error)?;
@@ -778,6 +847,7 @@ pub async fn do_report_hierarchical_outcome_as(
             run_label,
             outcome_details: meta.outcome_details,
             result: &result,
+            standing,
         },
     )
     .await
@@ -865,6 +935,7 @@ mod tests {
         do_report_hierarchical_outcome_as(
             Some(&scoped),
             &test_viewer(pool).await,
+            &epigraph_db::ReporterStanding::PlanTenant,
             workflow_id,
             success,
             step_executions,
@@ -893,6 +964,7 @@ mod tests {
             Some(&scoped),
             &test_viewer(pool).await,
             embedder,
+            &epigraph_db::ReporterStanding::PlanTenant,
             workflow_id,
             success,
             step_executions,
@@ -1418,6 +1490,7 @@ mod tests {
         let err = do_report_hierarchical_outcome_as(
             None,
             &test_viewer(&pool).await,
+            &epigraph_db::ReporterStanding::PlanTenant,
             workflow_id,
             true,
             &two_steps(),
@@ -1468,6 +1541,7 @@ mod tests {
         let r = do_report_hierarchical_outcome_as(
             Some(&scoped),
             &test_viewer(pool).await,
+            &epigraph_db::ReporterStanding::PlanTenant,
             workflow_id,
             success,
             &two_steps(),

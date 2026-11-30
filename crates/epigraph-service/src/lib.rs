@@ -36,10 +36,18 @@
 //! * [`write_identity`]: [`WriteIdentity`](write_identity::WriteIdentity), the
 //!   agent a write authors and stamps as, constructible only by `Ctx`.
 //! * [`background`]: the detached tasks a `Ctx` tracks.
+//! * [`dedup_sweep`]: the semantic-duplicate sweep the MCP tool and the
+//!   operator CLI of the same name run on a maintenance session (backlog
+//!   ac09c8d7).
+//! * [`operator_link`]: the stdio startup's operator link
+//!   ([`self_link`](operator_link::self_link)) and its refusal texts, which
+//!   the operator CLI's `link` command mirrors (backlog ac09c8d7).
 
 pub mod background;
 pub mod ctx;
+pub mod dedup_sweep;
 pub mod errors;
+pub mod operator_link;
 pub mod write_identity;
 
 pub use ctx::{Ctx, ServiceHost};
