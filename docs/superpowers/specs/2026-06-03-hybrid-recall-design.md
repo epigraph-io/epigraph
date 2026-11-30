@@ -1,7 +1,8 @@
 # Hybrid (semantic + BM25) `recall` — Design
 
 **Date:** 2026-06-03
-**Status:** Approved (design) — pending spec review
+**Status:** implemented (checked against origin/main 3a3b2c2e9, 2026-11-29). #256 landed migration 050 (`content_tsv`), `ClaimRepository::search_hybrid_scoped` and `search_lexical_scoped`, `HybridHit`, `McpEmbedder::search_hybrid_scoped` and the `rrf_score` and `matched_via` fields on `recall`. Later work added `_since` and in-theme variants and a `theme` value of `matched_via`.
+**Original status:** Approved (design) — pending spec review
 **Scope:** The plain `recall` MCP tool only. `recall_with_context`, true-BM25, and tuning knobs are explicitly out of scope (see §9).
 **Branch:** `feat/hybrid-recall` (off `origin/main` @ `2a31f8d`)
 

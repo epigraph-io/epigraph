@@ -1,7 +1,8 @@
 # Alternative & Dependency Edges (Spec 2)
 
 **Date:** 2026-05-27
-**Status:** Design — awaiting review
+**Status:** implemented-with-deviations (checked against origin/main 3a3b2c2e9, 2026-11-29). #187 landed `alternative_of`, its symmetric index and the `alternative_set` view (migration 042), `combine_alternative_set` in CDST BP and `suggest_alternative_sets`; #185 landed `same_source_papers` (migration 041). The locality discount of §2 differs: intra-source is detected through the supporter's evidence and asserting paper, one `intra_evidence_locality_factor` in `calibration.toml` replaces the two `config/calibration.toml` keys, the factor is applied at combine time from `mass_functions.locality_tag` (`2026-05-28-locality-aware-combine-spec.md`), and the backfill script was reverted (#191). The HTTP twin is `GET /api/v1/alternative-sets/suggestions`.
+**Original status:** Design — awaiting review
 **Author:** Jeremy Barton (with Claude)
 **Closes:** [#140](https://github.com/epigraph-io/epigraph/issues/140), [#141](https://github.com/epigraph-io/epigraph/issues/141), [#142](https://github.com/epigraph-io/epigraph/issues/142)
 

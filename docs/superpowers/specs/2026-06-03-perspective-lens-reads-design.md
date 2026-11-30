@@ -1,7 +1,8 @@
 # Perspective-lens reads — design
 
 - **Date:** 2026-06-03
-- **Status:** Approved (design); ready for implementation plan
+- **Status:** implemented (checked against origin/main 3a3b2c2e9, 2026-11-29). #264 landed the optional `frame_id`/`perspective_id` lens on `recall`, `recall_with_context`, `get_claim` and `get_belief` (`tools/lens.rs`, additive `lensed_belief`), the enriched `list_perspectives`, and `perspective_lens_reads.rs`.
+- **Original status:** Approved (design); ready for implementation plan
 - **Scope:** thread an optional `(frame, perspective)` lens into four MCP read tools; compute-on-read; no storage/combine change
 - **Owner:** Jeremy Barton
 - **Backlog:** read-side realization of `23472d04` (the default-cache-scoping headline stays a separate, deferred concern — see §10)

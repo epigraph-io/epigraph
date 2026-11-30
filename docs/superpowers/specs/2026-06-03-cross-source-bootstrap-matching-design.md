@@ -1,7 +1,8 @@
 # Cross-source matcher: renormalize the score by fired features
 
 **Date:** 2026-06-03
-**Status:** Design — approved, pending implementation plan
+**Status:** implemented (checked against origin/main 3a3b2c2e9, 2026-11-29). #271 (merged to main through #273) made `scorer::score_pair` a weighted average over the features that fired, with `scorer_features.rs`, and set `[matcher.bands]` to `mid = 0.80`, `high = 1.01`. There is no `auto_promote` key in `calibration.toml`; `high = 1.01` keeps promotion unreachable.
+**Original status:** Design — approved, pending implementation plan
 **Branch:** `feat/matcher-renormalize-fired-features`
 **Backlog:** resolves `9b50c331` (score dilution); partially addresses `27bc9754` (provisional bands; final sweep → #239)
 
