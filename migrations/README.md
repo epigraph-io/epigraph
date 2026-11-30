@@ -6151,6 +6151,40 @@ the commit that closes it. No block is open.
   INSERT's conflict fallback each on its own). Undo: `docs/runbooks/380-undo.sql` (roll the binary
   back FIRST; drops the table and every record). **Deploy order:** migrate, then deploy the binary
   (it reads and writes the table on every keyed submit; there is no fallback).
+- **381**: `workflow_edges_writer_owned` (backlog 0239f852). 120's
+  `epigraph_edge_writer_scope(src_type, tgt_type)` re-stated (CREATE OR REPLACE; same signature,
+  LANGUAGE sql, IMMUTABLE, SECURITY INVOKER, 271's search path `pg_catalog, pg_temp`, owner and
+  ACL; 120's REVOKE and maintenance re-own and GRANT repeated): `workflow` joins both sides, so a
+  both-public edge with a workflow end written by a stamped session is owned by its writer's group
+  (`writer_group_id`), as a both-public claim edge is, instead of `('public', world)`. The type
+  pairs now in scope cover `executes`, `invokes`, `depends_on`, `related_to`, `alternative_of`,
+  `variant_of` and `supersedes`; `agent` ends (`AUTHORED`) stay out. Every reader follows: the
+  write-time stamp (284's `epigraph_edges_tenancy`), 354's `epigraph_publicize_claims`, the
+  privatization revert and 253's legacy re-own (operator-run; workflow-end legacy edges become
+  candidates under its server-signer exclusions). No row is rewritten; no index names the function.
+  Refuses (55000, nothing changed) unless the body is still 120's by `md5(prosrc)`. With it the MCP
+  `link_hierarchical` and `link_alternative` no longer refuse a reference touching a non-public
+  workflow (219's meet gives that edge the workflow's group); they refuse a group-private workflow
+  end in a group the caller's stamp cannot write, the co-owned meet row security would admit
+  included (the HTTP edges route has no such check, a gap since 219 that this file does not
+  widen). Stated, not changed: existing world-owned workflow-end edges stay world-owned (re-owning
+  them with a before-image is a separate maintenance step); and such an edge written by a stamped
+  session after 120 carries a `writer_group_id`, so a publicize or privatization revert that re-meets
+  it to both-public now gives it to that writer rather than back to world (never a widening).
+  **Measure** before deploy: public world-owned edges with a workflow end in the widened type pairs,
+  by relationship and `writer_group_id IS NULL` (the query is in the migration header). Pinned by
+  `epigraph-db/tests/workflow_edge_writer_scope.rs` (a stamped writer's both-public workflow edges
+  on the application role, a principal-less one world, an agent end still world; attributes kept;
+  the refusal over a foreign body; the undo twice and its refusal),
+  `writer_owned_edges.rs::the_scope_is_two_epistemic_or_workflow_endpoints_or_a_synthesis_source`
+  and `epigraph-mcp/tests/workflow_reference_writer_owned.rs` (application role: public references
+  and `store_workflow`'s `executes` edges are the writer's, patched and retracted by it, refused
+  `not_owner` to a bystander; a private-to-private reference admitted and invisible to a
+  non-member; a reference into a group the caller only reads refused with nothing written, then
+  admitted once it writes; the generic `patch_edge` / `delete_edge` stay relationship-blind, so a
+  public plan's writer rewrites and retracts its own `executes` edges). Undo: `docs/runbooks/381-undo.sql` (roll the binary back first;
+  re-states 120's body; writer-owned edges written in between stay their writers'). **Deploy
+  order:** either. **Applied to throwaway databases only, NOT to any deployed database.**
 - **382**: `workflow_embed_opt_out` (backlog 58b5433e). A workflow remembers that its ingest opted
   out of embedding. (1) `workflows.embed_opt_out boolean NOT NULL DEFAULT false` (a constant
   default: catalog-only, no rewrite; every existing row reads `false`). (2) An `ingest_workflow`
