@@ -360,6 +360,63 @@ async fn historical_is_capped_at_ten(pool: PgPool) {
     );
 }
 
+/// The lineage leg ranks by the page: with 25 page hits each superseding one
+/// retired predecessor (whose own text does not match, so only the lineage
+/// leg reaches it), `historical` is the direct predecessors of the top ten
+/// hits, in page order. A lineage read cut in SQL before that ranking (it
+/// orders by depth and id) keeps an arbitrary subset of the 25 and drops some
+/// of the top hits' predecessors.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_lineage_leg_follows_page_order_past_twenty_predecessors(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "hist-order").await;
+    let mut predecessor_of = std::collections::HashMap::new();
+    for i in 0..25 {
+        let old = public_claim(&pool, agent, &format!("obsolete figure number {i}"), &[]).await;
+        let current =
+            public_claim(&pool, agent, &format!("plinthavox gauge reading {i}"), &[]).await;
+        link_supersedes(&pool, current, old).await;
+        retire(&pool, old).await;
+        predecessor_of.insert(current.to_string(), old.to_string());
+    }
+    let server = app_role_server(&pool).await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+
+    let on = envelope(
+        &recall(
+            &server,
+            &viewer,
+            params(json!({
+                "query": "plinthavox gauge reading",
+                "min_truth": 0.0,
+                "limit": 25,
+                "include_superseded": true,
+            })),
+        )
+        .await
+        .expect("recall"),
+    );
+    let page = ids(&on["results"]);
+    assert_eq!(
+        page.len(),
+        25,
+        "precondition: every current hit is on the page: {on}"
+    );
+    let want: Vec<String> = page[..10]
+        .iter()
+        .map(|c| predecessor_of[c].clone())
+        .collect();
+    let got = ids(&on["historical"]);
+    assert_eq!(
+        got, want,
+        "historical must be the top ten hits' predecessors, in page order"
+    );
+    assert!(on["historical"]
+        .as_array()
+        .expect("historical")
+        .iter()
+        .all(|h| h["leg"] == "lineage"));
+}
+
 /// The lexical leg keeps the page's scope: with `tags`, a retired claim
 /// without them is not served, whereas one carrying them is.
 #[sqlx::test(migrations = "../../migrations")]

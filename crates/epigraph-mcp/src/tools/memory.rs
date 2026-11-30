@@ -1294,7 +1294,7 @@ async fn recall_post_embed(
             viewer,
             &page_ids,
             epigraph_db::repos::MAX_PREDECESSOR_DEPTH,
-            HISTORICAL_LEG_FETCH,
+            HISTORICAL_LINEAGE_FETCH,
         )
         .await
         .map_err(internal_error)?;
@@ -1833,9 +1833,20 @@ struct RecallEnvelope {
 /// The most rows `historical` carries.
 const HISTORICAL_CAP: usize = 10;
 
-/// Rows each historical leg fetches before the two are merged and cut to
-/// [`HISTORICAL_CAP`], so a claim both legs reach does not cost a slot.
+/// Rows the lexical historical leg fetches before the two legs are merged and
+/// cut to [`HISTORICAL_CAP`], so a claim both legs reach does not cost a slot.
+/// Its SQL orders by `ts_rank_cd`, the order it is served in, so the cut keeps
+/// the best rows.
 const HISTORICAL_LEG_FETCH: i64 = 2 * HISTORICAL_CAP as i64;
+
+/// Rows the lineage leg fetches: the read's own ceiling, not
+/// [`HISTORICAL_LEG_FETCH`]. `predecessors_of` orders by `(depth, id)`, while
+/// `assemble_historical` ranks by the page position of each row's seed, so a
+/// small cut in SQL kept depth-1 rows by UUID and could drop the top hit's
+/// direct predecessor while serving a lower hit's. At this ceiling a page's
+/// rows are cut only when its predecessors run past 200, and then the deepest
+/// go first (a full page is at most 50 seeds).
+const HISTORICAL_LINEAGE_FETCH: i64 = epigraph_db::repos::MAX_HISTORY_ROWS;
 
 /// The best historical score as a fraction of the lowest current score on the
 /// page: every historical row then scores strictly below every current hit.
