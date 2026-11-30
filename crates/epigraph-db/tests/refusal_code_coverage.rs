@@ -218,6 +218,11 @@ const REDACTED: &[(&[&str], &str)] = &[
         "the cascade deferral record; only CX03 is mapped",
     ),
     (
+        &["DIE01"],
+        "the dedup identity edges guard (369); the application surfaces refuse the key \
+         first (RESERVED_EDGE_PROPERTIES), so only a writer that skipped that check reaches it",
+    ),
+    (
         &["ELV09", "ELV10"],
         "the custodial act, admin act consume and role assignment elevation checks",
     ),

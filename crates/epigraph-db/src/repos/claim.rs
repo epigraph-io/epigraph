@@ -1206,6 +1206,19 @@ pub const DUPLICATE_IDENTITY_RELATIONSHIP: &str = "same_as";
 /// assertion and no dedup reads or retracts it.
 pub const DUPLICATE_IDENTITY_PROPERTY: &str = "dedup";
 
+/// The transaction-local setting a writer of a dedup identity edge declares
+/// (`on`) around its own INSERT. Migration 369's `edges_dedup_identity_guard`
+/// refuses (`DIE01`) any INSERT carrying [`DUPLICATE_IDENTITY_PROPERTY`], any
+/// UPDATE that adds the key or changes its value, and any UPDATE that moves
+/// (endpoints or relationship) or revives (`valid_to` back to NULL or into the
+/// future) a keyed `same_as` row, on a transaction that has not declared it;
+/// there is no privileged arm. Only the dedup act's
+/// writer (`mark_duplicate_act`) and the legacy backfill
+/// ([`ClaimRepository::backfill_legacy_dedup_identity_edges_conn`]) declare
+/// it, each inside a savepoint of its own that clears it again, so no other
+/// write of the caller's transaction can carry the key.
+pub const DEDUP_IDENTITY_SETTING: &str = "epigraph.dedup_identity_edge";
+
 /// Whether an application edge write's `properties` carry
 /// [`DUPLICATE_IDENTITY_PROPERTY`]. That key marks a dedup act's identity edge,
 /// which the un-mark and the revert-record lookup key on, so only the act
@@ -10434,6 +10447,10 @@ impl ClaimRepository {
                 reason: format!("legacy identity backfill: provenance does not serialize: {e}"),
             })?;
         let duplicate_ids: Vec<Uuid> = selected.iter().map(|(d, _)| *d).collect();
+        // Migration 369: this INSERT is the one write of `tx` that carries the
+        // dedup identity key, declared for it alone (`tx` rolls the setting
+        // back with everything else on an error).
+        declare_dedup_identity(&mut tx, true).await?;
         let written: Vec<(Uuid, Uuid)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
              INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties)
@@ -10455,6 +10472,7 @@ impl ClaimRepository {
         .bind(&provenance_json)
         .fetch_all(&mut *tx)
         .await?;
+        declare_dedup_identity(&mut tx, false).await?;
         tx.commit().await?;
         for d in &mut out.duplicates {
             d.identity_edge = written
@@ -14138,6 +14156,7 @@ async fn mark_duplicate_act(
     canon_uuid: Uuid,
     provenance: &DuplicateProvenance,
 ) -> Result<Uuid, DbError> {
+    use sqlx::Acquire;
     if dup_uuid == canon_uuid {
         // Input: a claim cannot be its own duplicate.
         return Err(DbError::Refused {
@@ -14243,8 +14262,14 @@ async fn mark_duplicate_act(
     .bind(&provenance_json)
     .fetch_one(&mut *conn)
     .await?;
-    crate::repos::edge::EdgeRepository::create_signed_conn(
-        &mut *conn,
+    // Migration 369 refuses the key on any write whose transaction has not
+    // declared itself the act: declared here for this INSERT alone, inside a
+    // savepoint of its own, so an error rolls the declaration back with the
+    // INSERT and no later write of the caller's transaction can carry it.
+    let mut sp = conn.begin().await?;
+    declare_dedup_identity(&mut sp, true).await?;
+    let edge = crate::repos::edge::EdgeRepository::create_signed_conn(
+        &mut sp,
         key,
         dup_uuid,
         "claim",
@@ -14255,7 +14280,23 @@ async fn mark_duplicate_act(
         None,
         None,
     )
-    .await
+    .await?;
+    declare_dedup_identity(&mut sp, false).await?;
+    sp.commit().await?;
+    Ok(edge)
+}
+
+/// Declare [`DEDUP_IDENTITY_SETTING`] on `conn`'s transaction (`on`) or clear
+/// it (`off`). Only the dedup act's identity-edge writer
+/// ([`mark_duplicate_act`]) and the legacy backfill call it, each around its
+/// own single INSERT.
+async fn declare_dedup_identity(conn: &mut sqlx::PgConnection, on: bool) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+        .bind(DEDUP_IDENTITY_SETTING)
+        .bind(if on { "on" } else { "" })
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// The dedup's repair of the edge and derived-record layers, unchecked: the
