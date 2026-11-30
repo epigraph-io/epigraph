@@ -5012,6 +5012,30 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          one boolean the act already decides on. A viewer predicate would restate the policy; \
          no content leaves.",
     ),
+    // Backlog 7200fafd: decompose_claims' "already decomposed" and edge-dedup
+    // probes on the application login.
+    (
+        "edge.rs",
+        "decomposition_exists",
+        "READ of one nullable boolean, `public.epigraph_decomposition_exists($1, $2)`, migration \
+         379's SECURITY DEFINER existence test over `edges` (an in-force `decomposes_to` edge \
+         parent->child, or parent->any), whatever the edge's visibility by design: the run must \
+         not decompose or wire a parent twice because the first decomposition is private to a \
+         group it is not in. The definer gates on 115's `epigraph_session_writes_node(parent, \
+         'claim')`, read from the stamped session's writable set, and answers NULL to anyone \
+         who does not WRITE the parent, so only a writer learns the bit. It returns no id, \
+         count, owner or content, and there is no viewer filter to splice.",
+    ),
+    (
+        "edge.rs",
+        "decomposed_parents_by_definer",
+        "READ of the batched form of `decomposition_exists`: `unnest($1::uuid[])` filtered by \
+         migration 379's SECURITY DEFINER `public.epigraph_decomposition_exists(id) IS TRUE` \
+         over `edges`. It returns only ids the CALLER passed in (no row of `edges` or `claims` \
+         leaves the definer), and an id comes back only when the stamped session WRITES that \
+         parent (115's `epigraph_session_writes_node`) and it has an in-force `decomposes_to` \
+         edge: one bit per caller-supplied id, never a count or an owner.",
+    ),
 ];
 
 /// A generic-executor repo fn must spend a viewer, or say in writing why it has

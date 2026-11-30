@@ -137,17 +137,31 @@
 //!    That loses nothing: only public parents are ever decomposed
 //!    (`skipped_not_public` on the maintenance path);
 //! 2. a PUBLIC parent whose only `decomposes_to` edges are hidden from the
-//!    agent (private to a group it is not in) reads as undecomposed, because
-//!    row security also filters the `NOT EXISTS` edge probe. The run
-//!    decomposes it again. Where the hidden edge points at a private atom,
-//!    the result is a second set of public atoms. Where it points at a
-//!    PUBLIC atom and the model returns the same text, `if_not_exists`
-//!    returns that same atom, and the edge dedup probe
-//!    (`EdgeRepository::create_if_absent_including_retracted_conn`) is
-//!    filtered by row security on this login too, so a second, public
-//!    `(parent, atom, decomposes_to)` edge is written next to the hidden
-//!    one (no unique index stops it since migration 018). The second case is
-//!    derived from the code, not measured.
+//!    agent (private to a group it is not in) reads as undecomposed to the
+//!    `NOT EXISTS` edge probe, because row security filters it. What happens
+//!    next depends on whether the agent WRITES the parent (its owning group
+//!    is in the agent's writable set; backlog 7200fafd, migration 379):
+//!    * it writes the parent: selection, `--apply-plan`'s plan check and
+//!      `--redecompose`'s already-split check also ask the existence-only
+//!      definer `epigraph_decomposition_exists`, which answers whatever the
+//!      edge's visibility, so the parent is skipped
+//!      (`skipped_decomposed_unseen` on the `selection:` line). Before each
+//!      edge write the same definer is asked about that `(parent, atom)`
+//!      pair, so an atom the model returns identically (and `if_not_exists`
+//!      hands back) gets no second edge beside a hidden one, also under
+//!      `--redecompose --include-decomposed`;
+//!    * it only reads the parent (a world-owned public claim, or another
+//!      group's): the definer answers nothing, and the run decomposes the
+//!      parent again, as before. Where the hidden edge points at a private
+//!      atom, the result is a second set of public atoms. Where it points at
+//!      a PUBLIC atom and the model returns the same text, `if_not_exists`
+//!      returns that same atom, and the edge dedup probe
+//!      (`EdgeRepository::create_if_absent_including_retracted_conn`, row
+//!      security filtered on this login too) writes a second, public
+//!      `(parent, atom, decomposes_to)` edge next to the hidden one (no
+//!      unique index stops it since migration 018). An accepted residual
+//!      (`docs/tenancy.md`). A RETRACTED hidden edge is not counted by the
+//!      definer either.
 //!
 //! The `--singleton-ledger` and `--count-eligible` flags behave identically
 //! on both paths.
@@ -1524,10 +1538,11 @@ fn report_selection(
     let not_public = count(|w| matches!(w, Ineligible::NotPublic { .. }));
     let atomic = count(|w| matches!(w, Ineligible::LooksAtomic { .. }));
     let judged = count(|w| matches!(w, Ineligible::JudgedAtomic));
+    let unseen = count(|w| matches!(w, Ineligible::DecomposedOutOfView));
     eprintln!(
         "selection: priority={priority:?}{} scanned={} chosen={} skipped_backlog={backlog} \
          skipped_looks_atomic={atomic} skipped_judged_atomic={judged} \
-         skipped_not_public={not_public}",
+         skipped_not_public={not_public} skipped_decomposed_unseen={unseen}",
         if explicit { " (ids-file order)" } else { "" },
         sel.scanned,
         sel.chosen.len(),

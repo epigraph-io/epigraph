@@ -1196,3 +1196,522 @@ async fn the_scheduled_command_runs_on_the_fleet_login(pool: PgPool) {
     }
     drop_login(&pool, &app_role).await;
 }
+
+// =============================================================================
+// Hidden decompositions of a parent the runner WRITES (backlog 7200fafd,
+// migration 379)
+// =============================================================================
+
+/// A public claim owned by `group` (the fixture's public seeder gives the
+/// world group, which no session writes).
+async fn seed_owned_public_claim(pool: &PgPool, author: Uuid, group: Uuid, text: &str) -> Uuid {
+    let id = viewer_fixture::seed_public_claim(pool, author, text).await;
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("own the public claim");
+    id
+}
+
+/// A `parent -decomposes_to-> atom` edge private to `group`, whatever its
+/// endpoints (an explicit `('group', G)` declaration between public endpoints
+/// is kept since migration 120; forced here on the superuser pool).
+async fn seed_hidden_decomposes_to(pool: &PgPool, parent: Uuid, atom: Uuid, group: Uuid) {
+    seed_decomposes_to(pool, parent, atom).await;
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $3, co_owner_group_id = NULL \
+         WHERE source_id = $1 AND target_id = $2 AND relationship = 'decomposes_to'",
+    )
+    .bind(parent)
+    .bind(atom)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("make the edge private");
+}
+
+/// `(epigraph_decomposition_exists(id), visible decomposes_to out-edges,
+/// epigraph_session_writes_node(id))` for each id, on an `epigraph_app`
+/// transaction stamped for `agent` exactly as the run stamps its own.
+async fn app_session_view(
+    pool: &PgPool,
+    agent: Uuid,
+    ids: &[Uuid],
+) -> Vec<(Option<bool>, i64, bool)> {
+    let url = viewer_fixture::database_url_for(pool).await;
+    let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &url,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
+    let viewer = epigraph_db::visibility::Viewer::resolve(pool, agent)
+        .await
+        .expect("resolve the acting agent");
+    let mut tx = scoped.begin_as(&viewer).await.expect("stamped transaction");
+    let mut out = Vec::new();
+    for &id in ids {
+        let exists: Option<bool> =
+            sqlx::query_scalar("SELECT public.epigraph_decomposition_exists($1)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("the definer on the app role");
+        let visible: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'decomposes_to'",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let writes: bool =
+            sqlx::query_scalar("SELECT public.epigraph_session_writes_node($1, 'claim')")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        out.push((exists, visible, writes));
+    }
+    tx.rollback().await.unwrap();
+    out
+}
+
+async fn decomposes_to_count(pool: &PgPool, parent: Uuid, atom: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+         WHERE source_id = $1 AND target_id = $2 AND relationship = 'decomposes_to'",
+    )
+    .bind(parent)
+    .bind(atom)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// DONE (1) and (3) of backlog 7200fafd, on the application login.
+///
+/// * P is PUBLIC and owned by the acting agent's group (the agent WRITES it);
+///   its only `decomposes_to` edge points at an atom private to another
+///   group, so row security hides it. Selection, an `--ids-file` write run
+///   and an `--apply-plan` of a line for P all leave P alone: no atom POST,
+///   no second set of atoms, no new edge.
+/// * M is PUBLIC and world-owned (the agent can only READ it), with the same
+///   hidden decomposition: the definer answers NULL and selection still
+///   chooses M, exactly as before 379 (the accepted residual).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writable_parent_with_a_hidden_decomposition_is_not_decomposed_again(pool: PgPool) {
+    let (app_role, app_url) = create_login(&pool, "epigraph_app").await;
+    let (acting, acting_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-7200-acting").await;
+    let (author, author_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-7200-author").await;
+
+    let p_text =
+        "Hidden parent P spins at nine hertz. Hidden parent P also glows a faint shade of green.";
+    let p = seed_owned_public_claim(&pool, acting, acting_group, p_text).await;
+    let p_atom =
+        viewer_fixture::seed_group_claim(&pool, author, author_group, "P private atom.").await;
+    seed_hidden_decomposes_to(&pool, p, p_atom, author_group).await;
+    let m = viewer_fixture::seed_public_claim(
+        &pool,
+        author,
+        "Read-only parent M has a first part. Read-only parent M also has a second part.",
+    )
+    .await;
+    let m_atom =
+        viewer_fixture::seed_group_claim(&pool, author, author_group, "M private atom.").await;
+    seed_hidden_decomposes_to(&pool, m, m_atom, author_group).await;
+
+    let view = app_session_view(&pool, acting, &[p, m]).await;
+    assert_eq!(
+        (view[0].1, view[0].2),
+        (0, true),
+        "CALIBRATION: the agent writes P and cannot see P's edge"
+    );
+    assert_eq!(
+        (view[1].1, view[1].2),
+        (0, false),
+        "CALIBRATION: the agent only reads M and cannot see M's edge"
+    );
+    assert_eq!(
+        view[0].0,
+        Some(true),
+        "the definer tells P's writer P is decomposed"
+    );
+    assert_eq!(
+        view[1].0, None,
+        "DONE (3): no existence bit for a read-only parent"
+    );
+
+    let acting_s = acting.to_string();
+
+    // Selection on the fleet login.
+    let scan = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--dry-run",
+            "--priority",
+            "oldest",
+            "--limit",
+            "10000",
+        ],
+        &[],
+    )
+    .ok();
+    assert!(
+        !scan.listed().contains(&p),
+        "DONE (1): P is decomposed (hidden from the agent, known to its writer) and must \
+         not be selected:\n{}",
+        scan.stderr
+    );
+    assert_eq!(
+        scan.selection_count("skipped_decomposed_unseen"),
+        1,
+        "{}",
+        scan.stderr
+    );
+    assert!(
+        scan.listed().contains(&m),
+        "DONE (3): the read-only parent M behaves as before 379 (selected):\n{}",
+        scan.stderr
+    );
+
+    // A writing run naming P: nothing is POSTed, nothing is written.
+    let api = MockServer::start().await;
+    mount_whoami(&api, acting).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/claims"))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": Uuid::new_v4()})),
+        )
+        .mount(&api)
+        .await;
+    let fixture = temp_path("fixture-7200", "json");
+    std::fs::write(
+        &fixture,
+        serde_json::json!({ p_text: {
+            "atoms": ["Hidden parent P spins at nine hertz.",
+                      "Hidden parent P also glows a faint shade of green."],
+            "generality": [0, 0]} })
+        .to_string(),
+    )
+    .unwrap();
+    let ids = temp_path("ids-7200", "txt");
+    std::fs::write(&ids, format!("{p}\n")).unwrap();
+    let api_uri = api.uri();
+    let env = [
+        ("EPIGRAPH_API", api_uri.as_str()),
+        ("EPIGRAPH_TOKEN", "decomp-test-token"),
+        ("DECOMPOSE_FIXTURE_PATH", s(&fixture)),
+    ];
+    let w = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--provider",
+            "fixture",
+            "--ids-file",
+            s(&ids),
+        ],
+        &env,
+    );
+    assert!(!w.stderr.contains(BYPASS_REFUSAL), "{}", w.stderr);
+    let w = w.ok();
+    assert!(
+        w.stderr.contains(&format!(
+            "SKIP {p} (named in --ids-file): already has an in-force"
+        )),
+        "P must be skipped with its reason:\n{}",
+        w.stderr
+    );
+
+    // An `--apply-plan` line for P (written before P's decomposition, say):
+    // refused, nothing written.
+    let plan = temp_path("plan-7200", "jsonl");
+    std::fs::write(
+        &plan,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "kind": "decomposition",
+                "claim_id": p,
+                "agent_id": acting,
+                "content": p_text,
+                "atoms": ["Hidden parent P spins at nine hertz.",
+                          "Hidden parent P also glows a faint shade of green."],
+                "generality": [0, 0],
+                "model": "fixture",
+            })
+        ),
+    )
+    .unwrap();
+    let a = run(
+        &app_url,
+        &["--as-agent", acting_s.as_str(), "--apply-plan", s(&plan)],
+        &env,
+    )
+    .ok();
+    assert!(
+        a.stderr
+            .contains(&format!("REFUSED {p}: NoLongerUndecomposed")),
+        "the plan line for P must be refused:\n{}",
+        a.stderr
+    );
+
+    let posted = api
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .count();
+    assert_eq!(posted, 0, "DONE (1): no atom of P may be POSTed");
+    let p_edges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'decomposes_to'",
+    )
+    .bind(p)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        p_edges, 1,
+        "DONE (1): P keeps its one hidden decomposition and gains none"
+    );
+
+    for f in [&fixture, &ids, &plan] {
+        std::fs::remove_file(f).ok();
+    }
+    drop_login(&pool, &app_role).await;
+}
+
+/// DONE (2) of backlog 7200fafd, on the application login: P (public, the
+/// agent writes it) has a `decomposes_to` edge to the PUBLIC atom A1 that is
+/// private to another group, so row security hides the edge. A
+/// `--redecompose --include-decomposed` run (which selects P whatever its
+/// edges and adds atoms beside them) gets A1's text back from the model, and
+/// the atom POST hands back A1 itself (`if_not_exists`). The edge write asks
+/// the definer about `(P, A1)` and writes no second edge; A2, a new pair, is
+/// wired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_hidden_edge_onto_the_same_public_atom_is_not_written_twice(pool: PgPool) {
+    let (app_role, app_url) = create_login(&pool, "epigraph_app").await;
+    let (acting, acting_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-7200-dup").await;
+    let (_author, author_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-7200-dup-a").await;
+
+    let parent_text =
+        "Dedup parent P rotates freely. Dedup parent P has a friction coefficient of 3e-21.";
+    let atom1_text = "Dedup parent P rotates freely.";
+    let atom2_text = "Dedup parent P has a friction coefficient of 3e-21.";
+    let p = seed_owned_public_claim(&pool, acting, acting_group, parent_text).await;
+    let a1 = seed_owned_public_claim(&pool, acting, acting_group, atom1_text).await;
+    let a2 = seed_owned_public_claim(&pool, acting, acting_group, atom2_text).await;
+    seed_hidden_decomposes_to(&pool, p, a1, author_group).await;
+
+    let view = app_session_view(&pool, acting, &[p]).await;
+    assert_eq!(
+        (view[0].1, view[0].2),
+        (0, true),
+        "CALIBRATION: the agent writes P and cannot see P's edge to A1"
+    );
+
+    let api = MockServer::start().await;
+    mount_whoami(&api, acting).await;
+    for (text, id) in [(atom1_text, a1), (atom2_text, a2)] {
+        Mock::given(method("POST"))
+            .and(path("/api/v1/claims"))
+            .and(header("authorization", "Bearer decomp-test-token"))
+            .and(body_string_contains(text))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": id})))
+            .expect(1)
+            .mount(&api)
+            .await;
+    }
+    let fixture = temp_path("fixture-7200-dup", "json");
+    std::fs::write(
+        &fixture,
+        serde_json::json!({ parent_text: {"atoms": [atom1_text, atom2_text], "generality": [0, 1]} })
+            .to_string(),
+    )
+    .unwrap();
+    let ids = temp_path("ids-7200-dup", "txt");
+    std::fs::write(&ids, format!("{p}\n")).unwrap();
+
+    let acting_s = acting.to_string();
+    let api_uri = api.uri();
+    let r = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--provider",
+            "fixture",
+            "--redecompose",
+            "--include-decomposed",
+            "--include-short",
+            "--ids-file",
+            s(&ids),
+        ],
+        &[
+            ("EPIGRAPH_API", api_uri.as_str()),
+            ("EPIGRAPH_TOKEN", "decomp-test-token"),
+            ("DECOMPOSE_FIXTURE_PATH", s(&fixture)),
+        ],
+    );
+    assert!(!r.stderr.contains(BYPASS_REFUSAL), "{}", r.stderr);
+    let r = r.ok();
+
+    assert_eq!(
+        decomposes_to_count(&pool, p, a1).await,
+        1,
+        "DONE (2): the hidden (P, A1) edge must not get a second, visible twin:\n{}",
+        r.stderr
+    );
+    assert_eq!(
+        decomposes_to_count(&pool, p, a2).await,
+        1,
+        "A2 is a new pair and is wired:\n{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains("decompose complete: 2 atoms, 1 decomposes_to edges"),
+        "{}",
+        r.stderr
+    );
+
+    for f in [&fixture, &ids] {
+        std::fs::remove_file(f).ok();
+    }
+    drop_login(&pool, &app_role).await;
+}
+
+/// `--redecompose` without `--include-decomposed` refuses a claim that
+/// already has children: on the application login that includes children
+/// hidden from the agent, for a parent it writes (backlog 7200fafd). Both
+/// arms: the selection (`--dry-run --ids-file`, a SKIP line with the reason)
+/// and the plan check (`--apply-plan` of a `--redecompose` line, REFUSED).
+#[sqlx::test(migrations = "../../migrations")]
+async fn redecompose_does_not_split_a_writable_parent_with_hidden_children_again(pool: PgPool) {
+    let (app_role, app_url) = create_login(&pool, "epigraph_app").await;
+    let (acting, acting_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-7200-redo").await;
+    let (author, author_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-7200-redo-a").await;
+
+    let p_text = "Split parent S hums at low pitch. Split parent S also leaks a little heat.";
+    let p = seed_owned_public_claim(&pool, acting, acting_group, p_text).await;
+    let child =
+        viewer_fixture::seed_group_claim(&pool, author, author_group, "S private atom.").await;
+    seed_hidden_decomposes_to(&pool, p, child, author_group).await;
+    let view = app_session_view(&pool, acting, &[p]).await;
+    assert_eq!(
+        (view[0].1, view[0].2),
+        (0, true),
+        "CALIBRATION: the agent writes S and cannot see S's child edge"
+    );
+
+    let acting_s = acting.to_string();
+    let ids = temp_path("ids-7200-redo", "txt");
+    std::fs::write(&ids, format!("{p}\n")).unwrap();
+    let sel = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--redecompose",
+            "--include-short",
+            "--dry-run",
+            "--ids-file",
+            s(&ids),
+        ],
+        &[],
+    )
+    .ok();
+    assert!(
+        !sel.listed().contains(&p),
+        "S has a (hidden) child and must not be re-split:\n{}",
+        sel.stderr
+    );
+    assert!(
+        sel.stderr.contains(&format!(
+            "SKIP {p} (named in --ids-file): already has an in-force"
+        )),
+        "S must be skipped with its reason:\n{}",
+        sel.stderr
+    );
+
+    let api = MockServer::start().await;
+    mount_whoami(&api, acting).await;
+    let plan = temp_path("plan-7200-redo", "jsonl");
+    std::fs::write(
+        &plan,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "kind": "decomposition",
+                "claim_id": p,
+                "agent_id": acting,
+                "content": p_text,
+                "atoms": ["Split parent S hums at low pitch.",
+                          "Split parent S also leaks a little heat."],
+                "generality": [0, 0],
+                "model": "fixture",
+            })
+        ),
+    )
+    .unwrap();
+    let api_uri = api.uri();
+    let a = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--redecompose",
+            "--apply-plan",
+            s(&plan),
+        ],
+        &[
+            ("EPIGRAPH_API", api_uri.as_str()),
+            ("EPIGRAPH_TOKEN", "decomp-test-token"),
+        ],
+    )
+    .ok();
+    assert!(
+        a.stderr
+            .contains(&format!("REFUSED {p}: NoLongerUndecomposed")),
+        "the --redecompose plan line for S must be refused:\n{}",
+        a.stderr
+    );
+    let posted = api
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .count();
+    assert_eq!(posted, 0, "no atom of S may be POSTed");
+    let s_edges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'decomposes_to'",
+    )
+    .bind(p)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        s_edges, 1,
+        "S keeps its one hidden child edge and gains none"
+    );
+
+    for f in [&ids, &plan] {
+        std::fs::remove_file(f).ok();
+    }
+    drop_login(&pool, &app_role).await;
+}

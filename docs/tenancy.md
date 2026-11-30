@@ -2231,6 +2231,26 @@ deferral names only an edge out of force (an act that deletes the row closes
 its window first). The owner-only rule is row security: it is enforced for
 sessions on the application role, and a privileged session bypasses it.
 
+**Decomposition existence for writable parents (same class as ac646225,
+ruling 3586c394); for read-only parents an RLS-run decomposition may
+duplicate atoms (accepted, backlog d3c48874).** `decompose_claims --as-agent`
+runs on the application login, so its "already decomposed" probe and its
+edge dedup see only the `decomposes_to` edges row security shows the acting
+agent. For a parent the agent WRITES (its owning group is in the session's
+writable set), migration 379's definer `epigraph_decomposition_exists(parent,
+child)` tells it whether an in-force `decomposes_to` edge from that parent
+(to that child) exists, whatever the edge's visibility: one bit, never an id,
+a count or an owner (backlog 7200fafd). So the run skips such a parent
+(`skipped_decomposed_unseen`) and writes no second edge beside a hidden one.
+For a parent the agent can only READ (a world-owned public claim, or another
+group's), the definer answers NULL and nothing changes: a public parent whose
+only decomposition is private to a group the agent is not in still reads as
+undecomposed, and the run writes a second set of public atoms for it, or a
+second public edge onto a public atom the model names again. That is
+accepted. The maintenance path sees every edge and has neither gap. A
+retracted hidden edge, and a hidden edge INTO the parent, are not counted by
+the definer either.
+
 **The retraction cascade is an administrative act (117).** A supersede, a dedup
 or a consolidation is the caller's act, written with the caller's authority on
 its own stamped transaction. Since batch OA1 the two claim acts need only
