@@ -500,7 +500,9 @@ fn the_workspace_scan_matches_every_spelling_of_the_server_agent() {
 /// also refuses, outside the two crates: minting a write identity
 /// (`.write_identity(`), building a context (`Ctx::new(`), whose identity key
 /// decides the agent `write_identity(None, ..)` answers, and calling the
-/// service crate's author-authority helpers directly.
+/// service crate's author-authority helpers directly, including the
+/// author-stamped embed in `epigraph_service::claims` (backlog 371bd58a),
+/// which stamps a store as whatever author UUID its caller names.
 ///
 /// `read_as` is not matched: it stamps a connection with a viewer the caller
 /// already holds, which `epigraph_db::ScopedPool::read_as` (public) does too,
@@ -520,6 +522,7 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
         "author_write_authority",
         "begin_author_stamped_tx",
         "store_embedding_author_stamped",
+        "embed_claim_author_stamped",
     ];
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut roots = Vec::new();
