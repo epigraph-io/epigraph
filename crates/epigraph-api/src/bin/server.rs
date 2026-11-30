@@ -18,7 +18,10 @@
 // (`replay_deferred_cascades`); the job queue is drained by
 // `epigraph-jobs-drain.timer` (`drain_jobs`, in this crate).
 use epigraph_api::metrics::Metrics;
-use epigraph_api::routes::webhooks::{start_webhook_dispatcher, WebhookDeliveryConfig};
+use epigraph_api::routes::webhooks::{
+    start_webhook_dispatcher, WebhookDeliveryConfig, WebhookSecretKey, WEBHOOK_SECRET_KEY_ENV,
+    WEBHOOK_SECRET_KEY_ID_ENV,
+};
 use epigraph_api::{create_router, ApiConfig, AppState};
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -193,6 +196,40 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    // The key that seals webhook signing secrets at rest (migration 378). Read
+    // ONCE here and handed to registration (a router `Extension`) and to the
+    // dispatcher; nothing reads the environment per request. Both unset is
+    // not fatal (the server is useful without webhooks) but it is loud:
+    // registration answers 503 and no stored subscription is delivered to.
+    // Configured WRONGLY (one variable without the other, a key that is not
+    // 32 bytes of standard base64, a blank key id) refuses the boot, like the
+    // sibling key variables: a typo must not become a silent outage of every
+    // stored subscription. Read here, before any connection, so the refusal
+    // does not wait on the database (the rate-limit block's precedent). Only
+    // variable NAMES and the key id are ever logged, never the key.
+    let webhook_secret_key = match WebhookSecretKey::from_env() {
+        Ok(Some(key)) => {
+            tracing::info!(key_id = key.key_id(), "webhook secret key loaded");
+            Some(Arc::new(key))
+        }
+        Ok(None) => {
+            tracing::warn!(
+                "{WEBHOOK_SECRET_KEY_ENV} / {WEBHOOK_SECRET_KEY_ID_ENV} are not set: \
+                 POST /api/v1/webhooks answers 503 and stored subscriptions are not delivered"
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!(
+                "ERROR: the webhook secret key ({WEBHOOK_SECRET_KEY_ENV} / \
+                 {WEBHOOK_SECRET_KEY_ID_ENV}) is misconfigured: {e}. Set both correctly, \
+                 or unset both to run without webhooks."
+            );
+            std::process::exit(1);
+        }
+    };
+
     let rate_limit = env.rate_limit;
     if rate_limit.unrecognised_switch {
         tracing::warn!(
@@ -767,19 +804,24 @@ async fn main() {
         }
     }
 
+    let webhook_delivery_config = WebhookDeliveryConfig {
+        secret_key: webhook_secret_key.clone(),
+        ..WebhookDeliveryConfig::default()
+    };
+
     // Start webhook dispatcher (subscribes to event bus for delivery)
     #[cfg(feature = "db")]
     let _webhook_sub = start_webhook_dispatcher(
         &state.event_bus,
         state.db_pool.clone(),
         state.webhook_store.clone(),
-        WebhookDeliveryConfig::default(),
+        webhook_delivery_config,
     );
     #[cfg(not(feature = "db"))]
     let _webhook_sub = start_webhook_dispatcher(
         &state.event_bus,
         state.webhook_store.clone(),
-        WebhookDeliveryConfig::default(),
+        webhook_delivery_config,
     );
     tracing::info!("Webhook dispatcher started");
 
@@ -871,10 +913,14 @@ async fn main() {
 
     // The request-id, trace and timeout layers wrap the whole router
     // (`epigraph_api::serving::apply_layers`).
-    let app = epigraph_api::serving::apply_layers(
-        create_router(state).layer(axum::Extension(metrics.clone())),
-        &serve,
-    );
+    let router = create_router(state).layer(axum::Extension(metrics.clone()));
+    // Absent when no key is configured; `register_webhook` reads it as an
+    // `Option` and answers 503 without it.
+    let router = match webhook_secret_key {
+        Some(key) => router.layer(axum::Extension(key)),
+        None => router,
+    };
+    let app = epigraph_api::serving::apply_layers(router, &serve);
 
     // ---------------------------------------------------------------------
     // Internal metrics listener (PR-03, §10.3 Q1 option (a)).

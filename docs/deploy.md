@@ -609,6 +609,7 @@ For the others, anything else is off.
 | `EPIGRAPH_API_SIGNING_KEY_FILE` | unset | A file holding the API's own 32-byte Ed25519 signing key, as 64 hex characters. The API attests the edges its routes write and the claims `POST /api/v1/claims` and `/api/v1/claims/batch` write with it. Unset → those edges and claims are written unsigned, logged once. Set but unusable → the server refuses to start. The module doc of `crates/epigraph-api/src/edge_signer.rs` covers rotation. |
 | `EPIGRAPH_API_ALLOW_BORROWED_SIGNER` | unset | Set to exactly `1` to let the API start when `EPIGRAPH_API_SIGNING_KEY_FILE` holds a BORROWED key: one that is another agent's public key (the MCP server's, an author's), not a dedicated `epigraph-api-signer` agent's or an active `signing` row's. Unset, or any other value, refuses the boot with `is not a dedicated API signer agent`. Under the override the API signs its edges and claims as that agent and logs a WARNING naming the override. Not yet detected: a key that is ANOTHER agent's active `signing` row (for example the MCP server's separate signing key) is used as-is with no refusal and no warning, because the database does not tell the API's own provisioned signer from another server's; keep the API's key distinct from every other key. Backlog d03c7e78. |
 | `EPIGRAPH_API_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the edge verifier still admits its signing key (clamped to 1..=300). A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within the stop lead, logs an ERROR and stops the server; a revocation is seen at the next check, so a shorter interval narrows the window in which edges and claims carry a refused signature. Only read with `EPIGRAPH_API_SIGNING_KEY_FILE` set. |
+| `EPIGRAPH_WEBHOOK_SECRET_KEY`, `EPIGRAPH_WEBHOOK_SECRET_KEY_ID` | unset (webhooks unavailable) | The AES-256-GCM key that seals every webhook signing secret before it is stored (migration 378), as 32 bytes in standard base64 (`openssl rand -base64 32`), and the name stored beside each ciphertext. Set both or neither. Both unset → the server boots with webhooks unavailable (a WARN at boot): `POST /api/v1/webhooks` answers **503** and no stored subscription is delivered to. One set without the other, a key that is not standard base64 or does not decode to 32 bytes, or a blank key id → the server refuses to start (exit 1, naming the variable, never the value). One key at a time: changing either value, or losing the key, makes every stored subscription undeliverable until it is re-registered. See "Webhook signing secrets at rest". |
 | `EPIGRAPH_WEBAUTHN_RP_ID`, `EPIGRAPH_WEBAUTHN_ORIGIN` | unset | The passkey relying party. Both unset → passkeys off, and the ceremonies answer 503. A partial or malformed configuration → exit 1. The RP id is effectively permanent: a passkey registered under one never asserts under another. |
 | `EPIGRAPH_WEBAUTHN_AAGUIDS`, `EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE` | — | The attestation allowlist (authenticator model UUIDs) and the PEM file of the roots they chain to: `packed` and `tpm` attestation by a listed model. Both or neither; required unless `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` is set. |
 | `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` | unset | A PEM file of Android hardware attestation roots. They are trusted for EVERY key they attest, but only in the `android-key` format, for a device-bound (not backup-eligible), user-verified credential whose attestation puts it in a TEE or StrongBox on a device with a locked bootloader and a Verified boot; any other format chaining to them is refused. Usable alone or with the allowlist. Requires `EPIGRAPH_WEBAUTHN_ANDROID_KEY_STATUS_FILE`. An unreadable file, one with no certificate, a certificate that does not parse, or a root also in `EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE` → exit 1. Section 10, "Android hardware keys and a synced second passkey". |
@@ -1813,6 +1814,62 @@ The dispatcher builds each request's client with
 never resolves the name again (a fallback resolver refuses every other name),
 and follows no redirects or proxies. Any future webhook sender must build its
 client there too.
+
+### Webhook signing secrets at rest (migration 378)
+
+Each subscription's HMAC signing secret is stored as AES-256-GCM ciphertext
+(`webhook_subscriptions.secret_ciphertext`, `secret_nonce`,
+`secret_key_id`). The table has no plaintext column. The key is not in the
+database. The API reads it once at boot from `EPIGRAPH_WEBHOOK_SECRET_KEY`
+(32 bytes, standard base64) and its name from
+`EPIGRAPH_WEBHOOK_SECRET_KEY_ID`:
+
+```ini
+EPIGRAPH_WEBHOOK_SECRET_KEY=<output of: openssl rand -base64 32>
+EPIGRAPH_WEBHOOK_SECRET_KEY_ID=webhook-2026-01   # any non-blank name
+```
+
+* **Registration** seals the secret under the key, bound to the new
+  subscription's id and the key id, before anything is stored. The plaintext
+  is never stored, never logged and never returned. With no key configured,
+  `POST /api/v1/webhooks` answers **503** and stores nothing.
+* **Delivery** opens the sealed secret only to sign one payload. If the
+  stored key id differs from the configured one, or the key does not open the
+  ciphertext, or no key is configured, that subscription is not delivered to.
+  The delivery is recorded as failed with `attempts: 0`, nothing is dialled,
+  and an ERROR is logged on the `webhook.delivery.secret` target with the
+  subscription id and the reason (key ids and lengths only, never the secret
+  or the key).
+* **Boot** logs `webhook secret key loaded` with the key id, or a WARN
+  naming the variables when both are unset (the server boots without
+  webhooks). A partial or malformed configuration refuses the boot (exit 1),
+  naming the variable and never its value, so a typo cannot become a silent
+  outage of every stored subscription.
+* **One key, no rotation.** There is no keyring. Changing the key bytes or the
+  key id, or losing the key, makes every stored subscription undeliverable
+  until its owner registers it again. Keep the key with the other server
+  secrets, and back it up: without it the stored secrets cannot be recovered.
+
+**Upgrading to migration 378.** The migration refuses (`webhook_subscriptions
+has rows: re-encrypt them before dropping plaintext (ec302794)`) while the
+table has any row, because SQL cannot encrypt without the key and dropping
+the plaintext column would destroy those secrets. Before you apply it:
+
+1. Measure: `SELECT count(*) FROM webhook_subscriptions;`.
+2. If it is not zero, the table must be emptied before 378 runs. The shipped
+   path is to delete those rows and have their owners register again after
+   the upgrade (each owner registers with its own secret; the server never
+   held a way to tell them a new one). Carrying the existing secrets over
+   instead (export them, empty the table, migrate, then seal each one through
+   `WebhookSecretKey::seal`) needs a re-seal tool this release does not
+   ship: the AAD binds a domain tag, the subscription id and the key id, so a
+   generic AES-GCM tool produces rows that never open. Which of the two to do
+   is an operator decision.
+3. Set both variables on the API, then migrate, then deploy the binary.
+
+The rollback, `docs/runbooks/378-undo.sql`, is valid only while the table is
+empty (it refuses otherwise): it cannot turn ciphertext back into the
+plaintext a pre-378 binary reads.
 
 ### Tokens for the in-repo Python helpers
 
