@@ -53,9 +53,12 @@
 -- (`epigraph_is_instance_admin(principal)`: it holds `role:platform-custodian`
 -- at the statement clock, on a READ COMMITTED or read-only transaction, 361)
 -- and, while the admin-scope switch is armed (128), the session must also be
--- elevated (`epigraph_is_elevated()`). The custodian's live assignment is the
--- one the audit row names. A maintenance session is not an admin here: the
--- act needs a person to approve it.
+-- elevated (`epigraph_is_elevated()`). That admits only the actor 130's
+-- recorder requires of a custodial act (its CUS04): 123's
+-- `epigraph_live_role_assignment` answers no assignment for a principal that
+-- is not (still) a registered human or that has an `operator_links` row. The
+-- custodian's live assignment is the one the audit row names. A maintenance
+-- session is not an admin here: the act needs a person to approve it.
 --
 -- REFUSALS, each changing nothing. The code opens the message; the SQLSTATE
 -- is the standard one shown (the 310 pattern):
@@ -64,17 +67,21 @@
 --   AIL02 (22023) a missing argument, a blank reason, the same agent on both
 --         sides, or an ingest id that names no agent;
 --   AIL03 (22023) the ingest side is not a PERSON author record created by
---         document ingest: a role node, a registered system identity, the
---         OAuth placeholder (`key_kind = 'derived'`) or any agent with an
---         OAuth client, a host-registered identity (a prompt snapshot), an
---         agent with an LLM model on its profile, an agent bound to a human
---         (operator link or client allowance, live or retired), or an agent
+--         document ingest: a role node, a registered system identity, an
+--         organization node (`org:` display name, as the provenance route's
+--         `find_or_create_org_agent` writes it, or the `organization`
+--         label), a `derived` key (the unkeyed LLM identity, the OAuth
+--         placeholder) or any agent with an OAuth client, a host-registered
+--         identity (a prompt snapshot), an LLM agent (an LLM model on its
+--         profile, or the legacy `mcp-llm-agent` source), an agent bound to
+--         a human (operator link or client allowance, live or retired), or an
+--         agent
 --         with no in-force, ingest-written `authored -> paper` edge that the
 --         ingest attached by NAME (no `explicit_agent_id`; pending
---         countersignature excluded). The key arms (a name- or ORCID-derived
---         key; never the legacy system constant, an `org:` key or the unkeyed
---         LLM identity, even though 230 classes those seed-derived too) need
---         BLAKE3, which PostgreSQL cannot compute (230's header): they are
+--         countersignature excluded). The key arms (the key is the name- or
+--         ORCID-derived key of the record's STORED name or ORCID, and never
+--         the legacy system constant, which 230 also classes seed-derived)
+--         need BLAKE3, which PostgreSQL cannot compute (230's header): they are
 --         decided by the one caller, `AgentIdentityLinkRepository::link_conn`,
 --         with the same code, after this verb accepted the call and inside a
 --         savepoint it rolls back to (the link and its audit row with it);
@@ -319,12 +326,18 @@ BEGIN
         WHEN v_agent.agent_type = 'role' THEN 'a role node'
         WHEN EXISTS (SELECT 1 FROM public.system_agents s WHERE s.agent_id = p_ingest)
             THEN 'a registered system identity'
-        WHEN v_agent.key_kind = 'derived' THEN 'an OAuth principal''s placeholder key'
+        WHEN v_agent.display_name LIKE 'org:%'
+             OR COALESCE(v_agent.labels @> ARRAY['organization']::text[], false)
+            THEN 'an organization node'
+        WHEN v_agent.key_kind = 'derived'
+            THEN 'a derived key (the unkeyed LLM identity or an OAuth placeholder)'
         WHEN EXISTS (SELECT 1 FROM public.oauth_clients c WHERE c.agent_id = p_ingest)
             THEN 'an OAuth principal'
         WHEN EXISTS (SELECT 1 FROM public.agent_prompt_snapshots ps WHERE ps.agent_id = p_ingest)
             THEN 'a host-registered agent identity'
-        WHEN COALESCE(v_agent.properties ? 'llm_model', false) THEN 'an LLM agent'
+        WHEN COALESCE(v_agent.properties ? 'llm_model', false)
+             OR COALESCE(v_agent.properties ->> 'source' = 'mcp-llm-agent', false)
+            THEN 'an LLM agent'
         WHEN public.epigraph_human_of(p_ingest, false) IS NOT NULL
             THEN 'an agent bound to a human (an operator link or client allowance)'
         WHEN NOT EXISTS (

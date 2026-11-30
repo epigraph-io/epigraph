@@ -3189,10 +3189,11 @@ impl AgentIdentityLinkRepository {
     /// definer accepted the call and before it is kept: the record's key must
     /// be the ingest's name- or ORCID-derived author key (`did_key_for_author`
     /// of its stored name or ORCID), and never a system role's legacy
-    /// public-constant key. So an `org:` key, the unkeyed LLM identity and the
-    /// legacy system constant are refused although 230 classes them
-    /// seed-derived too. A refusal there rolls the definer's row and audit
-    /// back (a savepoint), so `conn` must be in a transaction.
+    /// public-constant key (which 230 classes seed-derived too). The shapes
+    /// SQL can see (an `org:` organization node, a `derived` key such as the
+    /// unkeyed LLM identity, an LLM profile) are the definer's own `AIL03`
+    /// arms. A refusal here rolls the definer's row and audit back (a
+    /// savepoint), so `conn` must be in a transaction.
     ///
     /// # Errors
     /// `DbError::Refused`: `Authority` for a caller that is not a live instance

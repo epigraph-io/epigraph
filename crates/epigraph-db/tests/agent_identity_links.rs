@@ -10,11 +10,16 @@
 //!   row; unlink stamps `revoked_at` and keeps the row; no edge, claim or
 //!   signature is written by either verb.
 //! * A non-admin (a registered human that holds no custodian role, an
-//!   unstamped session) is refused `AIL01`, and nothing changes.
+//!   unstamped session, a custodian whose human client was suspended, a
+//!   custodian not elevated while admin scopes are armed) is refused `AIL01`,
+//!   and nothing changes.
 //! * Each refusal of the item text has its code: the ingest side not a person
 //!   author record (`AIL03`: a role node, a system identity, an OAuth
-//!   principal, an LLM agent, a bound agent, no name-attached authorship, an
-//!   `org:` key, the legacy system constant), the human side not a registered
+//!   principal, an LLM agent (by profile or legacy source), an organization
+//!   node in the provenance route's shape, the unkeyed LLM identity's
+//!   `derived` key, a bound agent, no name-attached authorship; and the
+//!   repository's key arms: a key not derived from the stored name, the
+//!   legacy system constant), the human side not a registered
 //!   human (`AIL04`), two humans (`AIL05`), a record already live-linked
 //!   (`AIL06`), and the unlink refusals (`AIL07`, `AIL08`).
 //! * The link grants no write authority: the human cannot supersede the
@@ -225,6 +230,14 @@ fn refusal<T: std::fmt::Debug>(r: &Result<T, DbError>) -> (RefusalKind, String) 
     }
 }
 
+/// The refusal's whole message, to tell which arm of a shared code fired.
+fn message_of<T: std::fmt::Debug>(r: &Result<T, DbError>) -> String {
+    match r {
+        Err(DbError::Refused { message, .. }) => message.clone(),
+        other => panic!("expected a designed refusal, got {other:?}"),
+    }
+}
+
 async fn links_rows(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM agent_identity_links")
         .fetch_one(pool)
@@ -374,32 +387,83 @@ async fn a_non_admin_is_refused_and_nothing_changes(pool: PgPool) {
         .execute(&mut *conn)
         .await
         .expect("rollback");
+    drop(conn);
+
+    // A custodian whose human client was suspended after the grant: the
+    // assignment row is still live, but the actor is no longer the registered
+    // human 130's recorder requires of a custodial act (its CUS04), and 123's
+    // `epigraph_live_role_assignment` (under `epigraph_is_instance_admin`)
+    // already answers it no assignment. A pin of that parity.
+    let lapsed = human(&pool, "Lapsed Custodian").await;
+    fixture::make_custodian(&pool, lapsed).await;
+    sqlx::query("UPDATE oauth_clients SET status = 'suspended' WHERE agent_id = $1")
+        .bind(lapsed)
+        .execute(&pool)
+        .await
+        .expect("suspend the custodian's human client");
+    let r = link_as(&pool, Some(lapsed), record2, person, "lapsed").await;
+    assert_eq!(
+        refusal(&r),
+        (RefusalKind::Authority, "AIL01".to_string()),
+        "a custodian that is no longer a registered human"
+    );
+
+    // While admin scopes are armed (128), a live custodian whose session is
+    // not elevated is refused.
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query("SELECT public.epigraph_set_admin_scope_enforcement(true, 'fixture')")
+            .execute(&mut *conn)
+            .await
+            .expect("arm admin scopes");
+        (conn, ())
+    })
+    .await;
+    let r = link_as(&pool, Some(adm), record2, person, "armed").await;
+    assert_eq!(
+        refusal(&r),
+        (RefusalKind::Authority, "AIL01".to_string()),
+        "armed, not elevated"
+    );
+    let r = unlink_as(&pool, adm, link.link_id, "armed").await;
+    assert_eq!(
+        refusal(&r),
+        (RefusalKind::Authority, "AIL01".to_string()),
+        "armed, not elevated: unlink"
+    );
+    assert_eq!(links_rows(&pool).await, 1, "only the admin's one link");
+    assert_eq!(audit_rows(&pool, "agent.identity_link").await, 1);
 }
 
 /// A key-arm refusal (decided after the definer accepted the call) rolls the
-/// definer's link and audit row back, even when the caller then commits.
+/// definer's link and audit row back, even when the caller then commits. The
+/// record's key is the name key of a DIFFERENT name than the one it stores,
+/// so the definer accepts it and only the repository's key arm refuses.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_key_refusal_leaves_nothing_behind_on_a_committed_transaction(pool: PgPool) {
     let adm = admin(&pool).await;
     let person = human(&pool, "Vera Lusk").await;
-    let org = Uuid::new_v4();
-    let (_, org_key) = epigraph_crypto::did_key::did_key_for_author(None, "org:Lusk Works");
+    let mismatched = Uuid::new_v4();
+    let (_, other_key) = epigraph_crypto::did_key::did_key_for_author(None, "Lusk Works Other");
     sqlx::query(
         "INSERT INTO agents (id, public_key, display_name, key_kind) \
          VALUES ($1, $2, 'Lusk Works', 'seed-derived')",
     )
-    .bind(org)
-    .bind(org_key.as_slice())
+    .bind(mismatched)
+    .bind(other_key.as_slice())
     .execute(&pool)
     .await
-    .expect("org node");
-    authored_by_name(&pool, org).await;
+    .expect("a record whose key is not its stored name's");
+    authored_by_name(&pool, mismatched).await;
 
     let scoped = app_pool(&pool).await;
     let v = viewer(&pool, adm).await;
     let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
-    let r = AgentIdentityLinkRepository::link_conn(&mut tx, org, person, "probe").await;
+    let r = AgentIdentityLinkRepository::link_conn(&mut tx, mismatched, person, "probe").await;
     assert_eq!(refusal(&r), (RefusalKind::Input, "AIL03".to_string()));
+    assert!(
+        message_of(&r).contains("no name- or ORCID-derived author key"),
+        "the repository's key arm refused it: {r:?}"
+    );
     tx.commit()
         .await
         .expect("the transaction is still usable and commits");
@@ -476,6 +540,51 @@ async fn each_refusal_has_its_code(pool: PgPool) {
         .await
         .expect("operator link");
     drop(conn);
+    // An organization node exactly as the provenance route writes it
+    // (`find_or_create_org_agent`): display name `org:<normalized>`, the
+    // `organization` label, and the name key of that same string, so its key
+    // IS name-derived from its stored name and only the definer's org arm
+    // refuses it. A second one carries the display name alone.
+    let org_name = format!(
+        "org:{}",
+        epigraph_crypto::did_key::normalize_author_name("Acme Labs")
+    );
+    let org = author_record(&pool, &org_name).await;
+    sqlx::query("UPDATE agents SET labels = ARRAY['organization'] WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .expect("org label");
+    authored_by_name(&pool, org).await;
+    let org_unlabelled = person_record(&pool, "org:borel_institute").await;
+    // The unkeyed LLM identity as stored since 161: an `llm-agent:` key of
+    // kind `derived`, no `llm_model` on the profile.
+    let unkeyed_llm = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, key_kind) \
+         VALUES ($1, $2, 'Helper Model', 'derived')",
+    )
+    .bind(unkeyed_llm)
+    .bind(
+        epigraph_crypto::did_key::keypair_from_llm_agent("fixture-model", "a prompt")
+            .public_key()
+            .as_slice(),
+    )
+    .execute(&pool)
+    .await
+    .expect("unkeyed LLM identity");
+    authored_by_name(&pool, unkeyed_llm).await;
+    // The legacy LLM identity (the old epigraph-mcp create path): a person
+    // name key, `source = 'mcp-llm-agent'`, no `llm_model`.
+    let legacy_llm = person_record(&pool, "Legacy Llm Person").await;
+    sqlx::query(
+        "UPDATE agents SET properties = properties || '{\"source\": \"mcp-llm-agent\"}'::jsonb \
+          WHERE id = $1",
+    )
+    .bind(legacy_llm)
+    .execute(&pool)
+    .await
+    .expect("legacy llm source");
     let unauthored = author_record(&pool, "Unauthored Person").await;
     let explicit = author_record(&pool, "Explicit Person").await;
     {
@@ -491,34 +600,66 @@ async fn each_refusal_has_its_code(pool: PgPool) {
         )
         .await;
     }
-    for (who, what) in [
-        (role_node, "a role node"),
-        (system, "a registered system identity"),
-        (oauth, "an OAuth principal"),
-        (llm, "an LLM agent"),
-        (bound, "an agent bound to a human"),
-        (unauthored, "no name-attached authorship"),
-        (explicit, "only an explicit-id authorship"),
+    for (who, what, arm) in [
+        (role_node, "a role node", "is a role node"),
+        (
+            system,
+            "a registered system identity",
+            "is a registered system identity",
+        ),
+        (oauth, "an OAuth principal", "is an OAuth principal"),
+        (llm, "an LLM agent", "is an LLM agent"),
+        (legacy_llm, "a legacy LLM agent", "is an LLM agent"),
+        (
+            org,
+            "a production-shape org node",
+            "is an organization node",
+        ),
+        (
+            org_unlabelled,
+            "an org: display name",
+            "is an organization node",
+        ),
+        (unkeyed_llm, "the unkeyed LLM identity", "is a derived key"),
+        (
+            bound,
+            "an agent bound to a human",
+            "is an agent bound to a human",
+        ),
+        (
+            unauthored,
+            "no name-attached authorship",
+            "no in-force authorship",
+        ),
+        (
+            explicit,
+            "only an explicit-id authorship",
+            "no in-force authorship",
+        ),
     ] {
         let r = link_as(&pool, Some(adm), who, person, "probe").await;
         assert_eq!(refusal(&r), input("AIL03"), "{what}");
+        assert!(
+            message_of(&r).contains(arm),
+            "{what}: the definer's own arm refused it: {r:?}"
+        );
     }
 
     // AIL03, the key arms the repository decides after the definer accepted
-    // the call (and rolls back): an `org:` key, and the legacy system
-    // constant, each with a name-attached authorship.
-    let org = Uuid::new_v4();
-    let (_, org_key) = epigraph_crypto::did_key::did_key_for_author(None, "org:Acme Labs");
+    // the call (and rolls back): a key that is not its stored name's, and the
+    // legacy system constant, each with a name-attached authorship.
+    let mismatched = Uuid::new_v4();
+    let (_, other_key) = epigraph_crypto::did_key::did_key_for_author(None, "Acme Labs Other");
     sqlx::query(
         "INSERT INTO agents (id, public_key, display_name, key_kind) \
          VALUES ($1, $2, 'Acme Labs', 'seed-derived')",
     )
-    .bind(org)
-    .bind(org_key.as_slice())
+    .bind(mismatched)
+    .bind(other_key.as_slice())
     .execute(&pool)
     .await
-    .expect("org node");
-    authored_by_name(&pool, org).await;
+    .expect("a record whose key is not its stored name's");
+    authored_by_name(&pool, mismatched).await;
     let legacy = Uuid::new_v4();
     let legacy_key = epigraph_db::repos::system_agent::SystemAgentRole::ALL[0].legacy_public_key();
     sqlx::query(
@@ -537,9 +678,24 @@ async fn each_refusal_has_its_code(pool: PgPool) {
         .await
         .expect("the legacy key's agent");
     authored_by_name(&pool, legacy).await;
-    for (who, what) in [(org, "an org key"), (legacy, "the legacy system constant")] {
+    for (who, what, arm) in [
+        (
+            mismatched,
+            "a key not derived from its stored name",
+            "no name- or ORCID-derived author key",
+        ),
+        (
+            legacy,
+            "the legacy system constant",
+            "legacy public-constant key",
+        ),
+    ] {
         let r = link_as(&pool, Some(adm), who, person, "probe").await;
         assert_eq!(refusal(&r), input("AIL03"), "{what}");
+        assert!(
+            message_of(&r).contains(arm),
+            "{what}: the repository's key arm refused it: {r:?}"
+        );
     }
 
     // AIL04: the human side is not a registered human (here, another
