@@ -185,10 +185,14 @@ async fn recent_drain_finds_a_fresh_contradiction_then_stamps_it(pool: PgPool) {
     assert_eq!(seeds, vec![fresh], "only the fresh, unscanned claim is due");
 
     // The sweep's own authority: a bypass viewer (backlog c6a964f8).
-    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let report = sweep_seeds(
         &pool,
-        &viewer,
+        &mut session,
         &seeds,
         SweepInputs {
             cfg: mid_band_config(),

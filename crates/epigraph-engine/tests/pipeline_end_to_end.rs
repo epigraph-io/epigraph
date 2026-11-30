@@ -18,10 +18,15 @@ use uuid::Uuid;
 #[path = "viewer_fixture.rs"]
 mod viewer_fixture;
 
-/// `run_pipeline` the way the sweep runs it: under a bypass viewer.
+/// `run_pipeline` the way the sweep runs it: the pair scorer on a maintenance
+/// session (its connection and bypass viewer together).
 async fn run_bypass(pool: &PgPool, inputs: RunInputs) -> anyhow::Result<RunReport> {
-    let (_scoped, viewer) = viewer_fixture::bypass(pool).await;
-    run_pipeline(pool, &viewer, inputs).await
+    let scoped = viewer_fixture::scoped_pool(pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
+    run_pipeline(pool, &mut session, inputs).await
 }
 
 async fn insert_agent(pool: &PgPool) -> Uuid {

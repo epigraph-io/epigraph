@@ -6,7 +6,7 @@
 use epigraph_db::repos::match_features::MatchFeatureRepository;
 use epigraph_db::Viewer;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 /// All computed features for a candidate pair plus the combined score.
@@ -135,10 +135,12 @@ fn renormalized_score(weighted: &[(f32, Option<f32>)]) -> f32 {
 /// 4. belief_alignment from stored CDST mass functions.
 /// 5. theme_proximity from claims.theme_id + claim_themes.centroid.
 ///
-/// Every statement reads as `viewer`: the sweep passes its maintenance bypass,
-/// and a scoped viewer gets features built only from rows it may see.
+/// Every statement reads as `viewer`, on `conn`, the connection that viewer
+/// was minted for: the sweep passes its maintenance session's connection and
+/// bypass, and a scoped viewer on its stamped connection gets features built
+/// only from rows it may see.
 pub async fn score_pair(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     viewer: &Viewer,
     a: Uuid,
     b: Uuid,
@@ -146,7 +148,7 @@ pub async fn score_pair(
 ) -> Result<MatchFeatures, sqlx::Error> {
     // The five statements live in the repository; the doc above describes
     // what each computes.
-    let f = MatchFeatureRepository::pair_features(pool, viewer, a, b).await?;
+    let f = MatchFeatureRepository::pair_features(conn, viewer, a, b).await?;
     let embed_cosine = f.embed_cosine;
     let method_match_opt = f.method_match;
     let temporal_dist_days = f.temporal_dist_days;

@@ -151,19 +151,20 @@ pub struct SweepInputs {
 
 /// Run the matcher over `seeds`, then (when `inputs.stamp`) stamp them so the
 /// next sweep moves forward. A pipeline error returns before the stamp, so a
-/// failed run leaves its seeds due.
+/// failed run leaves its seeds due. The pair scorer reads on `scorer`, the
+/// sweep's maintenance session (its connection and bypass viewer together).
 ///
 /// # Errors
 /// `run_pipeline` failing, or the stamp update failing.
 pub async fn sweep_seeds(
     pool: &PgPool,
-    viewer: &epigraph_db::Viewer,
+    scorer: &mut epigraph_db::MaintenanceSession<'_>,
     seeds: &[Uuid],
     inputs: SweepInputs,
 ) -> anyhow::Result<RunReport> {
     let report = run_pipeline(
         pool,
-        viewer,
+        scorer,
         RunInputs {
             seeds: seeds.to_vec(),
             cfg: inputs.cfg,

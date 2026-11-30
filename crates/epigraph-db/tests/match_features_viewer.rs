@@ -110,7 +110,8 @@ async fn seed_pair(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
 }
 
 async fn features(pool: &PgPool, viewer: &Viewer, a: Uuid, b: Uuid) -> PairFeatureRow {
-    MatchFeatureRepository::pair_features(pool, viewer, a, b)
+    let mut conn = pool.acquire().await.expect("acquire");
+    MatchFeatureRepository::pair_features(&mut conn, viewer, a, b)
         .await
         .expect("pair_features")
 }

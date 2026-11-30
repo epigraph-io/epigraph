@@ -14,15 +14,18 @@
 //! `claim_clusters`, `edges`, `mass_functions`) is filtered by the caller's
 //! [`Viewer`] through a spliced marker. The one production caller is the
 //! `cross_source_sweep` CLI, which holds a `MaintenancePool` and passes its
-//! bypass viewer, so the corpus-wide sweep reads every row as before (a bypass
-//! renders no predicate and binds nothing). A scoped viewer reads only the rows
+//! maintenance session's connection and bypass viewer together, so the
+//! corpus-wide sweep reads every row as before (a bypass renders no predicate
+//! and binds nothing). The statements run on the connection the caller passes
+//! (never a raw pool), so the viewer and the connection it was minted for
+//! travel together. A scoped viewer reads only the rows
 //! it may see: a feature built from rows it cannot see does not fire, exactly
 //! as if those rows did not exist. `claim_themes` carries no tenancy and is
 //! read unfiltered, but only for theme ids taken from claims the viewer can
 //! see.
 
 use crate::visibility::Viewer;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 /// The raw per-pair values the scorer's five statements produce. `None`
@@ -65,26 +68,29 @@ impl MatchFeatureRepository {
     /// # Errors
     /// The first failing statement's error.
     pub async fn pair_features(
-        pool: &PgPool,
+        conn: &mut PgConnection,
         viewer: &Viewer,
         a: Uuid,
         b: Uuid,
     ) -> Result<PairFeatureRow, sqlx::Error> {
         // Every statement binds `(a, b)` and then the viewer's group array at
-        // `$3`, which a bypass viewer does not emit and must not bind.
-        let run = |sql: &'static str| {
-            let sql = viewer.splice(sql, 3);
-            async move {
+        // `$3`, which a bypass viewer does not emit and must not bind. All five
+        // run on the caller's connection, the one its viewer was minted for
+        // (a raw pool would admit public rows only under row security,
+        // whatever the viewer says).
+        macro_rules! run {
+            ($sql:expr $(,)?) => {{
+                let sql = viewer.splice($sql, 3);
                 let mut q = sqlx::query(&sql).bind(a).bind(b);
                 if let Some(g) = viewer.group_bind() {
                     q = q.bind(g);
                 }
-                q.fetch_one(pool).await
-            }
-        };
+                q.fetch_one(&mut *conn).await
+            }};
+        }
 
         // Embedding cosine + scalar features.
-        let row1 = run(r#"
+        let row1 = run!(r#"
             WITH a AS (SELECT c.embedding, c.properties, c.created_at FROM claims c
                        WHERE c.id = $1 /* {VISIBILITY:c} */),
                  b AS (SELECT c.embedding, c.properties, c.created_at FROM claims c
@@ -107,11 +113,10 @@ impl MatchFeatureRepository {
                     )))::int,
                     0
                 ) AS temporal_dist_days
-        "#)
-        .await?;
+        "#)?;
 
         // Jaccard features.
-        let row2 = run(
+        let row2 = run!(
             r#"
             WITH
                 -- Subject-predicate pairs per claim
@@ -192,12 +197,11 @@ impl MatchFeatureRepository {
                     )
                 )::real AS citation_overlap
         "#,
-        )
-        .await?;
+        )?;
 
         // Adamic-Adar on claim<->claim edges (any relationship). Common
         // neighbours of (a, b) weighted by 1/ln(degree), tanh-normalised.
-        let row3 = run(r#"
+        let row3 = run!(r#"
             -- Every leg filters retracted edges. Without this the matcher has a
             -- feedback loop: retiring a promoted match retracts its edge, but the
             -- retracted edge still counts as a shared neighbour, so `graph_overlap`
@@ -237,13 +241,12 @@ impl MatchFeatureRepository {
             SELECT
                 TANH(SUM(1.0 / GREATEST(LN(d::float8), 0.5)))::real AS graph_overlap
             FROM deg
-        "#)
-        .await?;
+        "#)?;
 
         // belief_alignment's inputs: BetP of the binary frame's supported
         // hypothesis, m({0}) + 0.5 * m({0,1}), from the newest unretracted
         // mass function per claim.
-        let row4 = run(r#"
+        let row4 = run!(r#"
             WITH
                 ma AS (
                     SELECT mf.masses FROM mass_functions mf
@@ -264,11 +267,10 @@ impl MatchFeatureRepository {
                 (SELECT COALESCE((masses->>'0')::float8, 0.0)
                       + 0.5 * COALESCE((masses->>'0,1')::float8, 0.0)
                  FROM mb) AS betp_b
-        "#)
-        .await?;
+        "#)?;
 
         // theme_proximity via claims.theme_id + claim_themes.centroid.
-        let row5 = run(r#"
+        let row5 = run!(r#"
             WITH a AS (SELECT c.theme_id FROM claims c WHERE c.id = $1 /* {VISIBILITY:c} */),
                  b AS (SELECT c.theme_id FROM claims c WHERE c.id = $2 /* {VISIBILITY:c} */)
             SELECT
@@ -290,8 +292,7 @@ impl MatchFeatureRepository {
                             0.5::real
                         )
                 END AS theme_proximity
-        "#)
-        .await?;
+        "#)?;
 
         Ok(PairFeatureRow {
             embed_cosine: row1.try_get("embed_cosine")?,

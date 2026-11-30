@@ -14,7 +14,8 @@ use uuid::Uuid;
 /// `epigraph-db/tests/match_features_viewer.rs`).
 async fn score(pool: &PgPool, a: Uuid, b: Uuid) -> Result<MatchFeatures, sqlx::Error> {
     let (_scoped, viewer) = fixture::bypass(pool).await;
-    score_pair(pool, &viewer, a, b, &Weights::default()).await
+    let mut conn = pool.acquire().await?;
+    score_pair(&mut conn, &viewer, a, b, &Weights::default()).await
 }
 
 // ---------------------------------------------------------------------------

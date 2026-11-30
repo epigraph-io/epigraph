@@ -220,13 +220,13 @@ async fn main() -> anyhow::Result<()> {
     // whole run. DedupSweep is reused rather than adding a reason
     // (viewer_ratchet.rs holds the set): cross-source matching is the sweep
     // that finds the same finding stated by two sources.
-    let session = maint
+    let mut session = maint
         .viewer(epigraph_db::visibility::SystemReason::DedupSweep)
         .await
         .map_err(|e| anyhow::anyhow!("maintenance viewer: {e}"))?;
     let report = sweep_seeds(
         &pool,
-        session.viewer(),
+        &mut session,
         &seeds,
         SweepInputs {
             cfg,

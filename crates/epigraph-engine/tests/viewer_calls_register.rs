@@ -316,27 +316,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "export_provenance_prov_o",
         &["AgentDisclosureRepository::names"],
     ),
-    // maintenance: the cross-source matcher, reached only from the
-    // `cross_source_sweep` operator binary on its maintenance pool, whose
-    // bypass viewer it holds for the pair scorer (`score_pair`, a viewed call;
-    // backlog c6a964f8). The blockers' corpus-wide candidate reads (still
-    // inline, counted by `no_inline_sql_in_engine.rs`) and the policy's
-    // `match_candidates` rows and promoted edges run on that pool. It returns
-    // counts and a run id.
-    (
-        "matching/pipeline.rs",
-        "run_pipeline",
-        &[
-            "MatchCandidateRepo::new",
-            "Policy::act",
-            "Policy::act",
-            "Policy::act",
-            "Policy::new",
-            "Policy::verdict_writes_suppressed",
-            "StanceProbeBlocker::prepare",
-            "union_block_detailed",
-        ],
-    ),
     // audit: the caller's own recall event, written as its own principal.
     (
         "recall.rs",
