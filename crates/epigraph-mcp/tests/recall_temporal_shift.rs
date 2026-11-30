@@ -168,8 +168,37 @@ fn link_body(result: &rmcp::model::CallToolResult) -> Value {
     serde_json::from_str(&text).expect("LinkEpistemicResponse")
 }
 
+/// The edge carries a verifying v1 attestation over the row as stored: the
+/// signed edge writer wrote it, not an unsigned insert.
+async fn assert_signed(pool: &PgPool, edge: Uuid) {
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let check = epigraph_db::repos::EdgeSignatureRepository::verify_conn(&mut conn, &bypass, edge)
+        .await
+        .expect("verify")
+        .unwrap_or_else(|| panic!("edge {edge} not readable"));
+    assert!(check.signed && check.signature_valid, "{check:?}");
+    assert_eq!(
+        check.signature_scheme,
+        Some(epigraph_crypto::SignatureScheme::V1),
+        "{check:?}"
+    );
+    assert_eq!(check.content_matches, Some(true), "{check:?}");
+}
+
+/// The interval and truth value a belief move would change.
+async fn belief_of(pool: &PgPool, id: Uuid) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+    sqlx::query_as(
+        "SELECT belief, plausibility, pignistic_prob, truth_value FROM claims WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("read belief interval")
+}
+
 /// `link_epistemic` admits `shifted_to` and writes one durable edge in the
-/// caller's direction.
+/// caller's direction, signed by the edge writer.
 #[sqlx::test(migrations = "../../migrations")]
 async fn link_epistemic_accepts_shifted_to(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
@@ -182,6 +211,11 @@ async fn link_epistemic_accepts_shifted_to(pool: PgPool) {
     let body = link_body(&out);
     assert_eq!(body["was_created"], json!(true), "{body}");
     assert_eq!(body["relationship"], json!("shifted_to"), "{body}");
+    let edge: Uuid = body["edge_id"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .expect("edge_id");
+    assert_signed(&pool, edge).await;
 
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
@@ -527,4 +561,69 @@ async fn a_private_shift_edge_moves_nothing_for_an_outsider(pool: PgPool) {
         row(&theirs, prior).get("deranked_by_shift").is_none(),
         "{theirs}"
     );
+}
+
+/// The write path on the application role, the role production runs: the
+/// server's own principal links two shared claims with `shifted_to`, the edge
+/// is written once and signed, neither claim's belief moves, and the reversal
+/// is refused with the designed text, all under row security.
+#[sqlx::test(migrations = "../../migrations")]
+async fn shifted_to_on_the_app_role_writes_once_signed_and_moves_no_belief(pool: PgPool) {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(&pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(!bypassrls, "epigraph_app holds BYPASSRLS");
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let who: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&plain)
+        .await
+        .expect("session_user");
+    assert_eq!(
+        who, "epigraph_app",
+        "the unstamped pool is the app role too"
+    );
+    let server = build_scoped_test_server(plain, scoped);
+    let principal = server.server_agent_id().await.expect("server agent");
+    let viewer = Viewer::resolve(&pool, principal).await.expect("viewer");
+
+    let (author, _) = fixture::seed_agent_with_group(&pool, "shift-app-role").await;
+    let (prior, successor) = seed_pair(&pool, author).await;
+    let prior_before = belief_of(&pool, prior).await;
+    let successor_before = belief_of(&pool, successor).await;
+
+    let out = do_link_epistemic(&server, &viewer, link(prior, successor, "shifted_to"), None)
+        .await
+        .unwrap_or_else(|e| panic!("shifted_to on the app role: {e:?}"));
+    let body = link_body(&out);
+    assert_eq!(body["was_created"], json!(true), "{body}");
+    assert_eq!(body["belief_wired"], json!(false), "{body}");
+    let edge: Uuid = body["edge_id"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .expect("edge_id");
+    assert_signed(&pool, edge).await;
+    assert_eq!(belief_of(&pool, prior).await, prior_before);
+    assert_eq!(belief_of(&pool, successor).await, successor_before);
+
+    let err = do_link_epistemic(&server, &viewer, link(successor, prior, "shifted_to"), None)
+        .await
+        .expect_err("the reversal is refused on the app role too");
+    assert_eq!(err.message, epigraph_db::SHIFTED_TO_PAIR_REFUSAL);
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM edges WHERE relationship = 'shifted_to' \
+           AND ((source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1))",
+    )
+    .bind(prior)
+    .bind(successor)
+    .fetch_one(&pool)
+    .await
+    .expect("count shifted_to rows");
+    assert_eq!(rows, 1, "one shifted_to row over the pair");
 }
