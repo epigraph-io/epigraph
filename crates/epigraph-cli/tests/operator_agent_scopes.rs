@@ -638,8 +638,11 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
     drop(conn);
     // defaulted: 001's default `agent_type` 'human', NOT a registered
     // operator, an active client, admin of its own personal group. 356's
-    // guard refuses it; the seed must skip it and go on.
-    let (defaulted, _) = default_typed_agent(&pool, "ags-seed-defaulted").await;
+    // guard refused it; migration 370's guard (live on this tree) reads only
+    // registered operators and role nodes, never `agent_type`, so the seed
+    // probes it, the guard admits it, and it is granted like any eligible
+    // agent (`seed_follows_the_live_guard_for_a_default_typed_agent`).
+    let (defaulted, defaulted_personal) = default_typed_agent(&pool, "ags-seed-defaulted").await;
 
     let everyone = [
         human,
@@ -657,9 +660,10 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
         ((linked, team), set(&WRITER)),
         ((client, client_personal), set(&ADMIN)),
         ((mixed, mixed_personal), set(&ADMIN)),
+        ((defaulted, defaulted_personal), set(&ADMIN)),
     ]);
     let rows: usize = expected.values().map(BTreeSet::len).sum();
-    assert_eq!(rows, 26);
+    assert_eq!(rows, 32);
 
     let (role, dsn) = maintenance_login(&pool).await;
     let base = [
@@ -698,7 +702,7 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
     );
     assert!(
         dry.stdout
-            .contains("1 skipped as a registered human operator, 1 skipped by the scope guard"),
+            .contains("1 skipped as a registered human operator, 0 skipped by the scope guard"),
         "{}",
         dry.show()
     );
@@ -709,21 +713,21 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
         dry.show()
     );
     assert!(
-        dry.stdout.contains(&format!("SKIPPED-GUARD\t{defaulted}")),
+        !dry.stdout.contains(&format!("SKIPPED-GUARD\t{defaulted}")),
         "{}",
         dry.show()
     );
     assert!(
-        !dry.stdout
+        dry.stdout
             .contains(&format!("MEMBERSHIP\tagent {defaulted}")),
-        "a guard-skipped agent leaves the plan\n{}",
+        "an agent the live guard admits is in the plan\n{}",
         dry.show()
     );
     for line in [
-        "ROLE\tadmin\tmemberships=3\trows=18\talready=0",
+        "ROLE\tadmin\tmemberships=4\trows=24\talready=0",
         "ROLE\treader\tmemberships=1\trows=0\talready=0",
         "ROLE\twriter\tmemberships=2\trows=8\talready=0",
-        "KIND\tpersonal\tmemberships=4\trows=22\talready=0",
+        "KIND\tpersonal\tmemberships=5\trows=28\talready=0",
         "KIND\tteam\tmemberships=2\trows=4\talready=0",
     ] {
         assert!(
@@ -779,7 +783,7 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
     );
     assert_eq!(
         events_by_agent(&pool, "platform.agent_scope_granted").await,
-        BTreeMap::from([(linked, 14), (client, 6), (mixed, 6)])
+        BTreeMap::from([(linked, 14), (client, 6), (mixed, 6), (defaulted, 6)])
     );
     assert_eq!(manifest_ops(&m).len(), rows);
 
@@ -832,8 +836,9 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
 /// default-typed agent its rows: the seed defers to the live guard and holds
 /// no `agent_type` rule of its own.
 ///
-/// The guard is rewritten in THIS throwaway database only: 356's body with
-/// its `agent_type` clause replaced by the `platform_roles` test.
+/// Migration 370 installs that guard, so on a database migrated to the head
+/// the test checks that the live guard is 370's (the `platform_roles` test,
+/// no `agent_type` clause) instead of rewriting 356's body.
 #[sqlx::test(migrations = "../../migrations")]
 async fn seed_follows_the_live_guard_for_a_default_typed_agent(pool: PgPool) {
     let def: String = sqlx::query_scalar(
@@ -842,21 +847,10 @@ async fn seed_follows_the_live_guard_for_a_default_typed_agent(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .expect("the guard's definition");
-    let clause = "a.agent_type IN ('human', 'role')";
-    assert_eq!(
-        def.matches(clause).count(),
-        1,
-        "356's guard text moved:\n{def}"
+    assert!(
+        !def.contains("a.agent_type IN ('human', 'role')") && def.contains("platform_roles"),
+        "the live guard is not 370's (platform_roles, never agent_type):\n{def}"
     );
-    let swapped = def.replace(
-        clause,
-        "EXISTS (SELECT 1 FROM public.platform_roles r WHERE r.role_node_id = a.id)",
-    );
-    assert_ne!(swapped, def);
-    sqlx::raw_sql(&swapped)
-        .execute(&pool)
-        .await
-        .expect("install the 370-shaped guard");
 
     let (human, _) = fixture::seed_human_operator(&pool, "ags-swap-human").await;
     let (defaulted, personal) = default_typed_agent(&pool, "ags-swap-defaulted").await;
