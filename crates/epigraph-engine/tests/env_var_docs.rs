@@ -126,6 +126,14 @@ const DYNAMIC_READERS: &[DynamicReader] = &[
         why: "the `*_env` keys of providers.toml name the variables (docs/deploy.md step 7)",
     },
     DynamicReader {
+        file: "crates/epigraph-api/src/routes/webhooks.rs",
+        lookups: &["read"],
+        computed: 1,
+        why: "`WebhookSecretKey::from_env`'s `read` closure, whose calls pass the file's \
+              `WEBHOOK_SECRET_KEY_ENV` and `WEBHOOK_SECRET_KEY_ID_ENV` constants (both in \
+              docs/deploy.md)",
+    },
+    DynamicReader {
         file: "crates/epigraph-api/src/security/rate_limit.rs",
         lookups: &["get"],
         computed: 1,
