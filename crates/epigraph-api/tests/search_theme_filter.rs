@@ -475,34 +475,21 @@ async fn stranger_pinned_diverse_sees_no_private_claim_or_neighbour(pool: PgPool
     assert_eq!(mine.centroid_dim_used, Some(1536));
     assert!(hit_ids(&mine).contains(&c.x), "control: the member sees X");
 
-    // (b) 3072 with no `embedding_3072` member: falls through to pinned flat.
-    let other = bare_theme(&pool, "tf-div other 3072 theme").await;
-    sqlx::query("UPDATE claim_themes SET centroid_3072 = $2::vector WHERE id = $1")
-        .bind(other)
-        .bind(vec_3072())
-        .execute(&pool)
-        .await
-        .expect("3072 centroid");
-    let mut req = pinned_diverse(q, c.theme);
-    req.centroid_dim = Some(3072);
-    let theirs = search(&pool, state.clone(), c.stranger, req)
-        .await
-        .expect("stranger pinned diverse at 3072");
-    assert_eq!(
-        theirs.centroid_dim_used, None,
-        "fell through to the flat tail"
-    );
-    assert_no_leak(&c, &body(&theirs), "stranger, diverse 3072 fall-through");
-    assert_eq!(theirs.theme_scope.as_ref().unwrap().member_count, 2);
-    assert_eq!(hit_ids(&theirs), vec![c.p1, c.p2]);
-
-    let mut req = pinned_diverse(q, c.theme);
-    req.centroid_dim = Some(3072);
-    let mine = search(&pool, state, c.member, req)
-        .await
-        .expect("member pinned diverse at 3072");
-    assert_eq!(mine.centroid_dim_used, None);
-    assert!(hit_ids(&mine).contains(&c.x), "control: the member sees X");
+    // (b) 3072 is refused for every reader since #1225 (backlog c54590e7: the
+    // 3072 column is offline-only), before any read, so it cannot leak either.
+    for (who, reader) in [("stranger", c.stranger), ("member", c.member)] {
+        let mut req = pinned_diverse(q, c.theme);
+        req.centroid_dim = Some(3072);
+        match search(&pool, state.clone(), reader, req).await {
+            Err(ApiError::ValidationError { field, .. }) => {
+                assert_eq!(
+                    field, "centroid_dim",
+                    "{who}: the 3072 refusal names the field"
+                );
+            }
+            other => panic!("{who}: pinned diverse at 3072 must be refused: {other:?}"),
+        }
+    }
 }
 
 /// Test 17.
@@ -1037,36 +1024,24 @@ async fn unpinned_unpaged_response_shape_is_unchanged_below_the_budget(pool: PgP
     }
 }
 
-/// Test 31.
+/// Test 31. Was the 3072 fall-through of a pinned diverse request with no
+/// 3072 candidates; since #1225 (backlog c54590e7) a 3072 request is refused
+/// before any read, so the test pins that refusal for a pinned diverse
+/// request whose theme has 3072 centroids and members.
 #[sqlx::test(migrations = "../../migrations")]
-async fn pinned_diverse_with_no_candidates_falls_through_to_pinned_flat(pool: PgPool) {
+async fn pinned_diverse_at_3072_is_refused(pool: PgPool) {
     let embedder = mock_embedder();
-    let q = "3072 fall through";
+    let q = "3072 refused";
     let p = probe_vec(&embedder, q).await;
     let (agent, _g) = seed_agent_with_group(&pool, "tf-3072").await;
     let t = bare_theme(&pool, "tf-3072 T").await;
-    let other = bare_theme(&pool, "tf-3072 other").await;
     sqlx::query("UPDATE claim_themes SET centroid_3072 = $2::vector WHERE id = $1")
-        .bind(other)
+        .bind(t)
         .bind(vec_3072())
         .execute(&pool)
         .await
         .expect("3072 centroid");
-    let mut in_t = Vec::new();
-    for i in 0..3 {
-        in_t.push(
-            public_at(
-                &pool,
-                agent,
-                &format!("tf-3072 t{i}"),
-                &tilt(&p, 10.0 + i as f64),
-                t,
-            )
-            .await,
-        );
-    }
-    // A claim in the other theme, at the probe, with both embeddings.
-    let o = public_at(&pool, agent, "tf-3072 other claim", &tilt(&p, 0.0), other).await;
+    let o = public_at(&pool, agent, "tf-3072 claim", &tilt(&p, 0.0), t).await;
     sqlx::query("UPDATE claims SET embedding_3072 = $2::vector WHERE id = $1")
         .bind(o)
         .bind(vec_3072())
@@ -1076,15 +1051,10 @@ async fn pinned_diverse_with_no_candidates_falls_through_to_pinned_flat(pool: Pg
     let state = split_state_with_embedder(&pool, embedder).await;
     let mut req = pinned_diverse(q, t);
     req.centroid_dim = Some(3072);
-    let out = search(&pool, state, agent, req)
-        .await
-        .expect("fall-through");
-    assert_eq!(out.centroid_dim_used, None, "the flat tail answered");
-    assert_eq!(hit_ids(&out), in_t, "hits come only from T");
-    assert!(
-        out.next_cursor.is_none(),
-        "a diverse request gets no cursor"
-    );
+    match search(&pool, state, agent, req).await {
+        Err(ApiError::ValidationError { field, .. }) => assert_eq!(field, "centroid_dim"),
+        other => panic!("pinned diverse at 3072 must be refused: {other:?}"),
+    }
 }
 
 /// Test 32.
