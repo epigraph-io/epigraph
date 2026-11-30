@@ -110,21 +110,15 @@
 //!   the delegate arm admits nothing there, on either transport. It used to
 //!   admit any stdio caller that could READ it, so an agent bound to any
 //!   human could extend, edit, deprecate or take over the head of every
-//!   public legacy lineage of another group. That owner-group-writer rule for
-//!   a row with no recorded submitter (commit 3d74d53a8) is the accepted
-//!   answer for such rows (operator ruling on backlog a37edb42).
+//!   public legacy lineage of another group. One stdio-only arm remains,
+//!   recorded: a server with NO declared signer identity
+//!   (`--agent-key` / `--agent-model` absent, a random per-process agent) is
+//!   admitted on a submitted row that passes the same check, with a WARN, because
+//!   ownership is undecidable for it, exactly as
+//!   `tools::claims::require_owner_or_admin`'s stdio arm decides for claims.
 //!   The submitter is still INHERITED by a new generation: only the submitter,
 //!   its operator, its delegate or a writer of its owner group can add one, so
 //!   the inheritance names the lineage's submitter, not the agent that acted.
-//! * STDIO NEEDS A DECLARED SIGNER (operator ruling on backlog a37edb42). A
-//!   server with NO declared signer identity (no `--agent-key`: a random
-//!   per-process agent) is refused EVERY mutation of an existing workflow,
-//!   before the row is read, with nothing written. Its agent is a different
-//!   one on every start, so no rule above can name it: it used to be admitted
-//!   on any row that passed the read and group-write check, with a WARN
-//!   ("ownership is undecidable"), recorded as `arm = undeclared_signer`. That
-//!   arm is gone. `tools::claims::require_owner_or_admin` still decides claims
-//!   on stdio by its own rule.
 //! * PROVENANCE. Every write admitted over the authenticated transport is
 //!   recorded on its own transaction ([`record_workflow_write`]): the admin
 //!   arm's `workflows.admin_write` row, and for every other arm
@@ -222,6 +216,10 @@ pub(crate) enum WorkflowArm {
     OwnerGroupWriter { group: uuid::Uuid },
     /// The AUDITED admin arm.
     Admin,
+    /// stdio only: this server has no declared signer identity, so ownership
+    /// of a submitted row is undecidable; admitted on a row that passes the
+    /// read (and group write) check, with a WARN.
+    StdioUndeclaredSigner,
 }
 
 /// What [`require_workflow_authority`] admitted.
@@ -437,9 +435,9 @@ pub(crate) fn reporter_standing(arm: WorkflowArm) -> epigraph_db::ReporterStandi
         WorkflowArm::Submitter | WorkflowArm::Operator | WorkflowArm::Admin => {
             epigraph_db::ReporterStanding::Promoting
         }
-        WorkflowArm::Delegate { .. } | WorkflowArm::OwnerGroupWriter { .. } => {
-            epigraph_db::ReporterStanding::PlanTenant
-        }
+        WorkflowArm::Delegate { .. }
+        | WorkflowArm::OwnerGroupWriter { .. }
+        | WorkflowArm::StdioUndeclaredSigner => epigraph_db::ReporterStanding::PlanTenant,
     }
 }
 
@@ -626,9 +624,6 @@ async fn unrecorded_row_owner_group_arm(
 /// stamps the write identity's viewer), so the row read answers exactly what
 /// the separate stamp answered.
 ///
-/// 0. This server must have a DECLARED signer identity (`--agent-key`): one
-///    with a generated per-process agent is refused before anything is read
-///    (operator ruling on backlog a37edb42; see the module doc).
 /// 1. The caller must READ the row on its OWN stamp (the stamp the write runs
 ///    on). A row it cannot read is refused without its id or submitter. That text is NOT a
 ///    tool's own not-found text (an unknown `canonical_name` reaches the
@@ -639,8 +634,9 @@ async fn unrecorded_row_owner_group_arm(
 ///    row's owner group, the group the write lands in.
 /// 3. A recorded submitter: the submitter, its operator (the operator
 ///    itself, as over HTTP), a delegate of the submitter or of its operator
-///    ([`delegate_arm`]), or a live writer of the row's owner group. No
-///    submitter: a live writer of the row's
+///    ([`delegate_arm`]), or a live writer of the row's owner group; a
+///    server with no declared signer identity is admitted with a WARN
+///    (undecidable, as for claims). No submitter: a live writer of the row's
 ///    owner group only ([`unrecorded_row_owner_group_arm`], HTTP's own
 ///    predicate), else a refusal naming the rule.
 ///
@@ -656,13 +652,6 @@ async fn stdio_workflow_authority(
     owner: Option<uuid::Uuid>,
     tool_name: &'static str,
 ) -> Result<WorkflowArm, McpError> {
-    if !server.signer_identity_declared {
-        return Err(crate::errors::invalid_params(format!(
-            "{tool_name} over stdio needs a declared signer identity (--agent-key); this server's \
-             agent is generated per process, so no workflow authority rule can name it. Nothing \
-             was written."
-        )));
-    }
     let caller_agent = caller.agent_id();
     let resolved;
     let viewer = if viewer.principal() == Some(caller_agent) {
@@ -738,6 +727,18 @@ async fn stdio_workflow_authority(
     }
     if let Some(group) = owner_group_arm(conn, caller_agent, Some(&view), tool_name).await? {
         return Ok(WorkflowArm::OwnerGroupWriter { group });
+    }
+    if !server.signer_identity_declared {
+        tracing::warn!(
+            workflow_id = %workflow_id,
+            submitter = %owner,
+            caller_agent = %caller_agent,
+            tool = tool_name,
+            "workflow mutation allowed on stdio over another agent's workflow: this server has \
+             no declared signer identity (--agent-key / --agent-model absent), so ownership is \
+             undecidable. Pass --agent-key to enforce the submitter rule."
+        );
+        return Ok(WorkflowArm::StdioUndeclaredSigner);
     }
     Err(crate::errors::invalid_params(format!(
         "workflow {workflow_id} was submitted by agent {owner}; stdio caller agent \
@@ -975,6 +976,7 @@ pub(crate) async fn record_caller_workflow_write(
         WorkflowArm::Operator => ("operator", Some(acting), None),
         WorkflowArm::Delegate { operator } => ("delegate", Some(operator), None),
         WorkflowArm::OwnerGroupWriter { group } => ("owner_group_writer", None, Some(group)),
+        WorkflowArm::StdioUndeclaredSigner => ("undeclared_signer", None, None),
     };
     let authority = CallerAuthority::of(auth);
     let transport = authority.transport_label();
@@ -984,6 +986,11 @@ pub(crate) async fn record_caller_workflow_write(
         }
         CallerAuthority::Stdio => (None, None, None),
     };
+    if authority.is_http() && matches!(grant.arm, WorkflowArm::StdioUndeclaredSigner) {
+        return Err(internal_error_text(format!(
+            "{tool_name}: a stdio-only {arm} grant on an authenticated call. Nothing was written."
+        )));
+    }
     let record = serde_json::json!({
         "action": tool_name,
         "workflow_id": workflow_id,

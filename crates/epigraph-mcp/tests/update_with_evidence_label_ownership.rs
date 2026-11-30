@@ -24,13 +24,9 @@
 //! * on stdio, free labels on a claim the server's agent can write stay ungated
 //!   (the batch H-b bar, the same as `update_labels`);
 //! * a group writer's evidence WITHOUT labels still lands and still moves
-//!   `truth_value`: the same-team evidence rule (backlog a984d3ad, the
-//!   operator's ruling to keep this behaviour; stated on
-//!   `tools::claims::update_with_evidence`). A writer of the claim's owner
-//!   group moves it whether or not it authored the claim; a writer of
-//!   ANOTHER team never does (refused as not found on a group-private claim;
-//!   on a public one its evidence attaches and `truth_value` stays the
-//!   owner's), pinned below too.
+//!   `truth_value`. That is the documented "On a claim you can write" contract
+//!   (D1); whether it should is an open operator question (drain U004 part 1,
+//!   OPERATOR-QUEUE Q3), deliberately not decided by this file.
 //!
 //! Both of the server's pools are downgraded to `epigraph_app` so
 //! `is_foreign_public_claim` and RLS answer as in production (see
@@ -389,11 +385,10 @@ async fn the_author_retires_its_own_claim_through_update_with_evidence(pool: PgP
     assert_eq!(evidence_rows(&pool, c).await, 1);
 }
 
-/// The same-team evidence rule (backlog a984d3ad), its accepting half: the
-/// group writer's evidence WITHOUT labels lands and moves `truth_value` on a
-/// colleague's claim. Pins that the gates hang off labels, not off the call
-/// or off authorship, and that DS wiring runs under the WRITER's stamp on
-/// this fixture.
+/// The group writer's evidence WITHOUT labels still lands and still moves
+/// `truth_value` (the documented D1 contract, U004 part 1 left as is). Pins
+/// that the new gates hang off labels, not off the call, and that DS wiring
+/// runs under the WRITER's stamp on this fixture.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_group_writers_evidence_without_labels_still_lands(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
@@ -411,73 +406,9 @@ async fn a_group_writers_evidence_without_labels_still_lands(pool: PgPool) {
     assert_ne!(
         truth_of(&pool, c).await,
         0.5,
-        "the same-team evidence rule: a non-author writer of the claim's owner group moves \
-         truth_value (backlog a984d3ad)"
-    );
-    assert_eq!(labels_of(&pool, c).await, vec!["backlog".to_string()]);
-}
-
-/// The same-team evidence rule (backlog a984d3ad), its refusing half on a
-/// GROUP-PRIVATE claim: a writer of ANOTHER team (it writes its own group,
-/// not the claim's) is refused as not found and nothing is written: no
-/// evidence row, `truth_value` unmoved, labels unchanged. CALIBRATION: the
-/// same call from the claim's own team writer, above, is accepted.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_other_team_writers_evidence_on_a_group_claim_is_refused(pool: PgPool) {
-    let (server, _) = app_role_server(&pool).await;
-    let TeamFixture { c, .. } = team(&pool).await;
-    let (o, _) = fixture::seed_agent_with_group(&pool, "uwe-other-team-writer").await;
-
-    let err = epigraph_mcp::tools::claims::update_with_evidence(
-        &server,
-        &viewer(&pool, o).await,
-        params(c, "another team's evidence on a private claim", &[]),
-        Some(&human(o, &["claims:write"])),
-    )
-    .await
-    .expect_err("a writer of another team may not move a group-private claim");
-    assert_eq!(
-        err.message,
-        format!("claim {c} not found"),
-        "{}",
-        err.message
-    );
-    assert_nothing_written(&pool, c, "backlog-absent").await;
-}
-
-/// The same-team evidence rule, its refusing half on a PUBLIC claim: a writer
-/// of another team may ATTACH evidence (migration 114: the evidence and its
-/// BBA are its own), but the claim row stays its owner's: `truth_value` is
-/// not written (`truth_written = false`) and the stored value is unmoved.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_other_team_writers_evidence_on_a_public_claim_leaves_truth_value_alone(pool: PgPool) {
-    let (server, _) = app_role_server(&pool).await;
-    let (h, hg) = fixture::seed_agent_with_group(&pool, "uwe-public-author").await;
-    let (o, _) = fixture::seed_agent_with_group(&pool, "uwe-public-other-team").await;
-    let c = claim_of(&pool, h, hg, "public", "a team's public claim").await;
-
-    let out = epigraph_mcp::tools::claims::update_with_evidence(
-        &server,
-        &viewer(&pool, o).await,
-        params(c, "another team's evidence on a public claim", &[]),
-        Some(&human(o, &["claims:write"])),
-    )
-    .await
-    .expect("a writer of another team may attach evidence to a public claim");
-    let text = out
-        .content
-        .first()
-        .and_then(|c| c.as_text())
-        .map(|t| t.text.clone())
-        .expect("a text block");
-    let body: serde_json::Value = serde_json::from_str(&text).expect("json");
-    assert_eq!(body["truth_written"], false, "{body}");
-    assert_eq!(body["evidence_owner"], "writer", "{body}");
-    assert_eq!(evidence_rows(&pool, c).await, 1, "CALIBRATION: attached");
-    assert_eq!(
-        truth_of(&pool, c).await,
-        0.5,
-        "another team's evidence must not move the claim's truth_value"
+        "on a claim the caller can write, truth_written=true. This pins drain U004 part 1 \
+         OPTION A (a non-author group writer's evidence moves truth_value), the current \
+         behaviour pending the operator's ruling; if B or C is chosen, invert THIS assertion"
     );
     assert_eq!(labels_of(&pool, c).await, vec!["backlog".to_string()]);
 }

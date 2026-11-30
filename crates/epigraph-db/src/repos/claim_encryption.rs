@@ -169,51 +169,6 @@ impl ClaimEncryptionRepository {
         Ok(rows.into_iter().map(|r| (r.claim_id, r)).collect())
     }
 
-    /// The sealed form of claim `claim_id` as the caller reads it, for
-    /// `verify_claim` (backlog 0a6ce179): `(encrypted_content,
-    /// pre_seal_signature_present)`, or `None` when no `claim_encryption` row
-    /// is visible to the caller.
-    ///
-    /// `None` is "not sealed" ONLY for a caller that could read the row: 077's
-    /// `claim_encryption_tenancy` policy reads by membership of the SEALING
-    /// group, so a reader of the claim outside that group gets `None` for a
-    /// sealed claim too. The caller tells the two apart by the claim's own
-    /// content (the seal's sentinel).
-    ///
-    /// `pre_seal_signature_present` is whether the seal took a stash
-    /// (`pre_seal_stashed`, migration 357) of a signature that existed. Only
-    /// presence is returned, never the signature: checking it needs the
-    /// plaintext digest, which the server does not hold.
-    ///
-    /// Viewer-filtered through the parent claim, like
-    /// [`Self::get_by_claim_ids_conn`], with row security as the backstop.
-    ///
-    /// # Errors
-    /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(conn, viewer))]
-    pub async fn sealed_form_conn(
-        conn: &mut sqlx::PgConnection,
-        viewer: &crate::visibility::Viewer,
-        claim_id: Uuid,
-    ) -> Result<Option<(Vec<u8>, bool)>, DbError> {
-        let sql = viewer.splice(
-            r#"
-            SELECT ce.encrypted_content,
-                   (ce.pre_seal_stashed AND ce.pre_seal_signature IS NOT NULL)
-            FROM claim_encryption ce
-            JOIN claims c ON c.id = ce.claim_id
-            WHERE ce.claim_id = $1
-              /* {VISIBILITY:c} */
-            "#,
-            2,
-        );
-        let mut q = sqlx::query_as::<_, (Vec<u8>, bool)>(&sql).bind(claim_id);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        Ok(q.fetch_optional(&mut *conn).await?)
-    }
-
     /// Get all encrypted claims for a group
     ///
     /// # Errors

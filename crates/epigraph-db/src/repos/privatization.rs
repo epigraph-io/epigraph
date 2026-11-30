@@ -887,18 +887,6 @@ pub struct NewPlan<'a> {
 /// the statement, not supplied per row by the caller.
 const SEAL_CONTENT_SENTINEL: &str = "'[sealed:x' || replace(c.id::text, '-', '') || ']'";
 
-/// [`SEAL_CONTENT_SENTINEL`] for claim `claim_id`, formatted in Rust: the
-/// `content` a sealed claim row carries. One rule in two languages; change
-/// both together.
-///
-/// For a reader that cannot read the claim's `claim_encryption` row (077's
-/// policy reads by membership of the sealing group), the sentinel is how it
-/// tells a sealed row from a plain one (`verify_claim`, backlog 0a6ce179).
-#[must_use]
-pub fn seal_content_sentinel(claim_id: Uuid) -> String {
-    format!("[sealed:x{}]", claim_id.simple())
-}
-
 /// [`SEAL_CONTENT_SENTINEL`] for `claim_versions`, which is keyed on its
 /// parent claim so every version of one claim carries one sentinel.
 const SEAL_VERSION_SENTINEL: &str = "'[sealed:x' || replace(v.claim_id::text, '-', '') || ']'";
