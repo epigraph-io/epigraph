@@ -1,0 +1,85 @@
+{
+  "source": {
+    "title": "Sample Physics",
+    "source_type": "Textbook",
+    "authors": [
+      {
+        "name": "OpenStax",
+        "affiliations": [
+          "Rice University"
+        ],
+        "roles": [
+          "publisher"
+        ]
+      }
+    ],
+    "doi": "openstax:sample-physics",
+    "journal": "OpenStax Textbook",
+    "metadata": {
+      "extractor": "extract_textbook.py",
+      "extraction_stage": "structure_recovery_only",
+      "book_slug": "sample-physics",
+      "license": "http://creativecommons.org/licenses/by/4.0/",
+      "equation_mode": "tex"
+    }
+  },
+  "thesis": "Sample Physics",
+  "thesis_derivation": "TopDown",
+  "sections": [
+    {
+      "title": "Ch 1: Electrostatics > Coulomb's Law in Equations",
+      "paragraphs": [
+        {
+          "text": "The magnitude of the electrostatic force between two point charges is $F=(kq_{1}q_{2})/(r^{2})$, where the distance between the charges enters squared.",
+          "atoms": [],
+          "generality": [],
+          "confidence": 0.85,
+          "methodology": "textbook_assertion"
+        },
+        {
+          "text": "The distance at which two equal charges feel a given force follows by solving for r, which gives $r=sqrt(kq^{2}/F)$ in standard units.",
+          "atoms": [],
+          "generality": [],
+          "confidence": 0.85,
+          "methodology": "textbook_assertion"
+        },
+        {
+          "text": "The Coulomb constant is written in terms of the vacuum permittivity as $k = \\frac{1}{4\\pi\\varepsilon_0}$ in vacuum and is smaller inside a dielectric.",
+          "atoms": [],
+          "generality": [],
+          "confidence": 0.85,
+          "methodology": "textbook_assertion"
+        },
+        {
+          "text": "A system of point charges can also be written compactly as a matrix such as [equation] when many charges interact at once.",
+          "atoms": [],
+          "generality": [],
+          "confidence": 0.85,
+          "methodology": "textbook_assertion"
+        },
+        {
+          "text": "The forces on a test charge add as vectors: the net force is the sum $F_{net}$ of all pairwise forces; each pairwise force obeys Coulomb's law independently",
+          "atoms": [],
+          "generality": [],
+          "confidence": 0.85,
+          "methodology": "textbook_assertion"
+        },
+        {
+          "text": "Table: Charge of the electron $q_{e}$ — electron | $-1.6$",
+          "atoms": [],
+          "generality": [],
+          "confidence": 0.8,
+          "methodology": "textbook_assertion"
+        },
+        {
+          "text": "Coulomb force is defined as: the electrostatic force between two charges, with magnitude $(kqQ)/(r^{2})$",
+          "atoms": [],
+          "generality": [],
+          "confidence": 0.9,
+          "methodology": "textbook_assertion"
+        }
+      ]
+    }
+  ],
+  "relationships": []
+}

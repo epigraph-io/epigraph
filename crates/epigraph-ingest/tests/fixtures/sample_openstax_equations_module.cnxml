@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document xmlns="http://cnx.rice.edu/cnxml" xmlns:md="http://cnx.rice.edu/mdml" xmlns:m="http://www.w3.org/1998/Math/MathML" class="">
+  <title>Coulomb's Law in Equations</title>
+  <metadata>
+    <md:content-id>m00043</md:content-id>
+    <md:uuid>66666666-7777-8888-9999-000000000000</md:uuid>
+  </metadata>
+  <content>
+    <section>
+      <title>Coulomb's Law</title>
+      <para id="p1">The magnitude of the electrostatic force between two point charges is <m:math><m:mrow><m:mi>F</m:mi><m:mo>=</m:mo><m:mfrac><m:mrow><m:mi>k</m:mi><m:msub><m:mi>q</m:mi><m:mn>1</m:mn></m:msub><m:msub><m:mi>q</m:mi><m:mn>2</m:mn></m:msub></m:mrow><m:msup><m:mi>r</m:mi><m:mn>2</m:mn></m:msup></m:mfrac></m:mrow></m:math>, where the distance between the charges enters squared.</para>
+      <para id="p2">The distance at which two equal charges feel a given force follows by solving for r, which gives <m:math><m:mi>r</m:mi><m:mo>=</m:mo><m:msqrt><m:mi>k</m:mi><m:msup><m:mi>q</m:mi><m:mn>2</m:mn></m:msup><m:mo>/</m:mo><m:mi>F</m:mi></m:msqrt></m:math> in standard units.</para>
+      <para id="p3">The Coulomb constant is written in terms of the vacuum permittivity as <m:math><m:semantics><m:mrow><m:mi>k</m:mi><m:mo>=</m:mo><m:mn>8.99</m:mn></m:mrow><m:annotation encoding="TeX">k = \frac{1}{4\pi\varepsilon_0}</m:annotation></m:semantics></m:math> in vacuum and is smaller inside a dielectric.</para>
+      <para id="p4">A system of point charges can also be written compactly as a matrix such as <m:math><m:mtable><m:mtr><m:mtd><m:mn>1</m:mn></m:mtd></m:mtr></m:mtable></m:math> when many charges interact at once.</para>
+      <para id="p5">The forces on a test charge add as vectors: <list><item>the net force is the sum <m:math><m:msub><m:mi>F</m:mi><m:mi>net</m:mi></m:msub></m:math> of all pairwise forces</item><item>each pairwise force obeys Coulomb's law independently</item></list></para>
+      <table id="t1">
+        <caption>Charge of the electron <m:math><m:msub><m:mi>q</m:mi><m:mi>e</m:mi></m:msub></m:math></caption>
+        <tgroup cols="2">
+          <tbody>
+            <row><entry>electron</entry><entry><m:math><m:mo>-</m:mo><m:mn>1.6</m:mn></m:math></entry></row>
+          </tbody>
+        </tgroup>
+      </table>
+    </section>
+  </content>
+  <glossary>
+    <definition>
+      <term>Coulomb force</term>
+      <meaning>the electrostatic force between two charges, with magnitude <m:math><m:mfrac><m:mrow><m:mi>k</m:mi><m:mi>q</m:mi><m:mi>Q</m:mi></m:mrow><m:msup><m:mi>r</m:mi><m:mn>2</m:mn></m:msup></m:mfrac></m:math></meaning>
+    </definition>
+  </glossary>
+</document>

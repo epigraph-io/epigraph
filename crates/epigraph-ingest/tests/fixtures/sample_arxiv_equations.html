@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>raw head title (ignored)</title></head>
+<body>
+  <h1>Mass-Energy Equivalence in Structured Sources</h1>
+  <div class="authors">Ada Lovelace, Charles Babbage and Grace Hopper</div>
+  <div class="abstract">
+    <p>We check that equations survive structure recovery when the parser is
+    asked to keep them as TeX instead of dropping them.</p>
+  </div>
+  <section>
+    <h2>Introduction</h2>
+    <p>The rest energy of a body is given by
+    <math alttext="E=mc^2" display="inline" class="ltx_Math"><semantics><mrow><mi>E</mi><mo>=</mo><mrow><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></mrow></mrow><annotation encoding="application/x-tex">E=mc^2</annotation></semantics></math>
+    where the speed of light enters squared, and the momentum of a photon is
+    <math><mi>p</mi><mo>=</mo><mfrac><mi>E</mi><mi>c</mi></mfrac></math>
+    in natural form.</p>
+  </section>
+  <section>
+    <h2>Method</h2>
+    <p>Each recovered section becomes one node in the downstream hierarchy, and
+    a matrix such as
+    <math><mtable><mtr><mtd><mn>1</mn></mtd></mtr></mtable></math>
+    has no linear form, so it is kept as a placeholder token.</p>
+  </section>
+  <footer>nav junk <math alttext="x"><mi>x</mi></math> that must be skipped</footer>
+</body>
+</html>
