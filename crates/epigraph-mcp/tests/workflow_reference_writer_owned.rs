@@ -20,6 +20,8 @@
 //! 3. A reference to a workflow private to a group A only READS is refused by
 //!    name with nothing written, the co-owned meet row security would admit
 //!    included; promoted to writer, A's same call is admitted.
+//! 4. The generic edge tools stay relationship-blind: A rewrites and retracts
+//!    its PUBLIC plan's `executes` edges, Z is refused `not_owner`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -522,5 +524,89 @@ async fn an_executes_onto_a_step_of_a_group_the_writer_only_reads_is_refused(poo
         state(&pool, edge).await,
         (a.group, "group".to_string(), Some(team), true),
         "the co-owned meet"
+    );
+}
+
+/// CHARACTERIZATION (review of 0239f852): the generic edge tools look at no
+/// relationship and no generation, so after 381 a PUBLIC plan's `executes`
+/// edges are as mutable by their writer as a group plan's are by the group's
+/// writers (`workflow_pin_read_contract`'s
+/// `a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge`). What
+/// differs is WHO: a public plan's edge is its writer's group's, so Z, which
+/// reads the plan, is refused `not_owner` on both tools and writes nothing,
+/// while A rewrites one edge's `plan_index` and retracts another, which the
+/// plan readers then report as reordered / retracted (they never repair).
+/// Before 381 both of A's calls were refused as administrative.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_plans_writer_rewrites_and_retracts_its_executes_edges(pool: PgPool) {
+    let (a, z) = sides(&pool).await;
+    let w = store(&a, "public", &["first mutable step", "second mutable step"]).await;
+    let edges: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND relationship = 'executes' \
+            AND valid_to IS NULL ORDER BY (properties->>'plan_index')::int NULLS LAST, id",
+    )
+    .bind(w)
+    .fetch_all(&pool)
+    .await
+    .expect("the plan's executes edges");
+    assert!(
+        edges.len() >= 2,
+        "CALIBRATION: two executes edges: {edges:?}"
+    );
+    let (first, second) = (edges[0], edges[1]);
+    let index_of = |edge: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT properties->>'plan_index' FROM edges WHERE id = $1",
+            )
+            .bind(edge)
+            .fetch_one(&pool)
+            .await
+            .expect("plan_index")
+        }
+    };
+    let before = index_of(first).await;
+    let reindex = |e: Uuid| PatchEdgeParams {
+        edge_id: e.to_string(),
+        valid_to: None,
+        properties: Some(serde_json::json!({"plan_index": 7})),
+    };
+
+    // Z reads the public plan, but the edges are A's: refused by name.
+    let z_viewer = z.viewer().await;
+    let e = do_patch_edge(&z.server, &z_viewer, reindex(first), None)
+        .await
+        .expect_err("not Z's to reorder");
+    assert_eq!(
+        e.data.clone().expect("not_owner data")["rule"],
+        "owned_by_another_writer",
+        "{e:?}"
+    );
+    let e = do_delete_edge(&z.server, &z_viewer, delete(second), None)
+        .await
+        .expect_err("not Z's to retract");
+    assert_eq!(
+        e.data.clone().expect("not_owner data")["rule"],
+        "owned_by_another_writer",
+        "{e:?}"
+    );
+    assert_eq!(index_of(first).await, before, "Z wrote nothing");
+    assert!(state(&pool, second).await.3, "Z retracted nothing");
+
+    // A, the plan's writer, may do both.
+    let a_viewer = a.viewer().await;
+    do_patch_edge(&a.server, &a_viewer, reindex(first), None)
+        .await
+        .unwrap_or_else(|e| panic!("A reorders its plan edge: {}", e.message));
+    assert_eq!(index_of(first).await.as_deref(), Some("7"));
+    do_delete_edge(&a.server, &a_viewer, delete(second), None)
+        .await
+        .unwrap_or_else(|e| panic!("A retracts its plan edge: {}", e.message));
+    assert!(!state(&pool, second).await.3, "retracted");
+    assert_eq!(
+        state(&pool, first).await,
+        (a.group, "public".to_string(), None, true),
+        "still A's, still public"
     );
 }
