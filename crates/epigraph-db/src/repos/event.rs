@@ -463,7 +463,7 @@ impl EventRepository {
     /// A savepoint keeps the contract in both shapes: the event row either lands
     /// or is rolled back alone, and the caller's transaction is still usable
     /// either way. Same construction and same reasoning as
-    /// `epigraph-mcp/src/claim_helper.rs::emit_verb_edge_best_effort`.
+    /// `epigraph-service/src/claims.rs::emit_verb_edge_best_effort`.
     ///
     /// `events` is not RLS-enabled by migration 077 and not in 079's FORCE set,
     /// so today the INSERT is governed by GRANTs alone and the abort is latent
