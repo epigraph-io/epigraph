@@ -40,9 +40,10 @@ concurrent writes an offset page drifts, so it skips or repeats rows.
 
 - **Default: an unsigned, versioned keyset position.** The format is
   `k1.<created_at micros>.<id simple>`, read in `(created_at DESC, id DESC)`
-  order. That is `epigraph_db::repos::claim::LabelCursor` (`encode` and
-  `decode`). `decode` refuses a foreign prefix and any position Postgres
-  cannot represent, so every decoded cursor binds.
+  order. That is `epigraph_db::repos::claim::KeysetPosition` (`encode` and
+  `decode`; `LabelCursor` is its older name, kept as an alias). `decode`
+  refuses a foreign prefix and any position Postgres cannot represent, so
+  every decoded cursor binds.
   - The `k1.` prefix is the version. A later format takes a new prefix, and
     the old one is then refused rather than half-parsed.
   - The id breaks the tie between rows that share a `created_at`, for example
