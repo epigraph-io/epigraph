@@ -117,8 +117,14 @@ async fn a_foreign_perspective_is_refused_over_http_and_the_owner_writes(pool: P
 /// is neither the lens's owner nor holds `claims:admin` (the context's armed
 /// scopes exclude the admin-only ones), so it is refused.
 ///
-/// Load-bearing: with the removed arm re-inserted, this returned `Ok` and
-/// stored the map.
+/// Load-bearing when it was written: with the removed arm re-inserted, this
+/// returned `Ok` and stored the map.
+///
+/// Since main's #1213 (backlog 1646c653) a principal-less listener cannot
+/// write at all: `write_identity` refuses the context before the ownership
+/// gate runs, so the nil-principal ownership arm is no longer reachable
+/// through this context. The test now pins that earlier refusal and that
+/// nothing is written; the removed arm itself has no remaining caller here.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_principal_less_listener_does_not_own_an_ownerless_perspective(pool: PgPool) {
     use epigraph_mcp::auth::unauthenticated_context;
@@ -126,8 +132,7 @@ async fn a_principal_less_listener_does_not_own_an_ownerless_perspective(pool: P
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let (signer, _token, viewer) = seed_caller(&pool, &["claims:write"]).await;
     // Since backlog 1646c653 the listener's context takes only its principal
-    // (the write opt-in is gone); called directly, past the scope gate, the
-    // tool's ownership check is still the one that must refuse.
+    // (the write opt-in is gone).
     let ctx = unauthenticated_context(Some(signer));
     assert!(!ctx.has_scope("claims:admin"), "fixture: no admin arm");
     assert_eq!(
@@ -153,9 +158,10 @@ async fn a_principal_less_listener_does_not_own_an_ownerless_perspective(pool: P
         .await
         .expect_err("a principal-less listener must not set an ownerless lens");
     assert!(
-        err.message
-            .contains(&format!("is owned by agent {}", Uuid::nil())),
-        "the ownership refusal, not a not-found or no-row refusal: {}",
+        err.message.contains(
+            "serves callers with no authenticated principal, and such a caller cannot write"
+        ),
+        "the principal-less write refusal (#1213), before any ownership check: {}",
         err.message
     );
     assert_eq!(stored(&pool, id).await, None, "nothing written");
