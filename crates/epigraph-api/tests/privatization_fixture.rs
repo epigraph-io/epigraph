@@ -125,8 +125,6 @@ pub async fn derived_from(pool: &PgPool, source: Uuid, target: Uuid) -> Uuid {
     id
 }
 
-/// Give `claim` a deterministic, position-varying embedding.
-///
 /// Retire the `embedding_generation` job migration 375's outbox queued when
 /// the fixture claim `claim` was inserted, as the drain would have long before
 /// the scenario under test.
@@ -147,6 +145,8 @@ pub async fn retire_outbox_job(pool: &PgPool, claim: Uuid) {
     .expect("retire the outbox's embedding job for the fixture claim");
 }
 
+/// Give `claim` a deterministic, position-varying embedding.
+///
 /// Acceptance clause 6 is BIT-IDENTITY on `content`, `content_tsv` and
 /// `embedding` across a restrict round trip, and a NULL embedding satisfies
 /// "unchanged" without exercising anything. A constant vector would too — every
