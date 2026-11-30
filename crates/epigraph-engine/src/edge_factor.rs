@@ -296,6 +296,7 @@ pub fn edge_source_open_world(
     match ow_opt {
         None => (pl - bel).max(0.0) * profile.edge_factor.open_world_fraction_default,
         Some(ow) if EDGE_RESTRICTION_READS_OPEN_WORLD => ow,
+        // belief-profile: allow-literal (no open-world mass while the gate is off)
         Some(_) => 0.0,
     }
 }
