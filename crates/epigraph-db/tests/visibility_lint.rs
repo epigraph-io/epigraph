@@ -3463,6 +3463,29 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          does not write the claim's owner group (BPF01) or a claim not yet promoted (BPF02). \
          It returns a count, no row. The viewer is spent on the stamp, which the definer reads.",
     ),
+    (
+        "submit_idempotency.rs",
+        "lock",
+        "LOCK only: a transaction-scoped advisory lock on (principal, key) on the packet \
+         submit's STAMPED transaction (`AppState::begin_claim_write`), migration 380. It reads \
+         no row and returns nothing; the key it serializes is the caller's own.",
+    ),
+    (
+        "submit_idempotency.rs",
+        "find",
+        "READ of migration 380's `submit_idempotency_records` (no `visibility` / \
+         `owner_group_id`) on the packet submit's STAMPED transaction: the table's row \
+         security admits only rows whose `principal_id` is the session principal, so the \
+         viewer is spent on the stamp and an in-query predicate has nothing more to name.",
+    ),
+    (
+        "submit_idempotency.rs",
+        "record",
+        "WRITE of one migration 380 `submit_idempotency_records` row on the packet submit's \
+         STAMPED transaction; the INSERT policy's WITH CHECK admits only the session \
+         principal's own `principal_id`. The table has no tenancy columns; it returns only \
+         whether it wrote.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it

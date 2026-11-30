@@ -104,6 +104,7 @@ pub mod sheaf;
 pub mod sources;
 pub mod span;
 pub mod structural;
+pub mod submit_idempotency;
 pub mod system_agent;
 pub mod task;
 pub mod trace;
@@ -298,6 +299,7 @@ pub use sources::{
     SOURCE_AUTHORS_MAX,
 };
 pub use structural::{BeliefIntervalRow, StructuralRepository};
+pub use submit_idempotency::SubmitIdempotencyRepository;
 pub use trace::{ReasoningTraceRepository, TraceProvenanceStep};
 pub use triple::{IndexCounts, MentionRow, TripleRepository, TripleRow};
 pub use webhook::{WebhookSubscriptionRepository, WebhookSubscriptionRow};

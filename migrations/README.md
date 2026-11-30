@@ -5645,6 +5645,30 @@ the commit that closes it. No block is open.
   definers, drops the new one and the column; `executes` edges a 364 `delete_step` retired stay retired, and the
   pre-364 readers do not filter on them). **Deploy order:** migrate, then deploy the binary, then
   re-run section 3 (a deprecation the old binary made in between wrote 0.05 and no `retired_at`).
+- **380**: `submit_idempotency_records` (backlog 7849aac6). `POST /api/v1/submit/packet`'s
+  `claim.idempotency_key` was answered from a per-process in-memory map (10 000 entries, oldest
+  evicted), so a retry after a restart, on another process, or racing the first submit was answered
+  as a claim de-duplication with an empty `evidence_ids`. Adds `submit_idempotency_records`
+  (`principal_id uuid NOT NULL`, `idempotency_key text NOT NULL` at most 256 bytes, `response jsonb
+  NOT NULL`, `created_at`; primary key `(principal_id, idempotency_key)`). `principal_id` is NOT
+  NULL on purpose: a principal-less request uses no record, and a shared NULL namespace would let
+  one principal-less session read another's response. Row security, FORCEd at creation: SELECT and
+  INSERT admit only rows whose `principal_id` is the session principal (`=`, so an unstamped
+  session reads and writes none); 126's three refusal-only elevated policies (class T-SUBMIT); the
+  application role holds SELECT and INSERT only; 166's `role_agent_write_check` is installed. The
+  route takes a transaction-scoped advisory lock on (principal, key) at the start of the submit's
+  stamped transaction, answers a committed record found under it with the stored response
+  (`was_duplicate = true`, placement fields omitted) and writes nothing, and otherwise stores the
+  response on the same transaction before COMMIT (`INSERT ... ON CONFLICT DO NOTHING`; a conflict
+  is answered the same way). No pruning yet (retention note in the header). Registered in
+  `state.rs::FORCE_PROTECTED_SET`, `docs/runbooks/079-undo.sql`, `locked_decisions.rs`,
+  `rls_enforcement.rs` (UPDATE and DELETE deliberately uncovered) and `elevation_arms_census.rs`.
+  Pinned by `epigraph-db/tests/submit_idempotency_records.rs` (posture, principal isolation on the
+  application role, the repository, the undo twice) and
+  `epigraph-api/tests/submit_idempotency_durable.rs` (concurrent same-key submits, a retry on a
+  new `AppState`, another principal's key). Undo: `docs/runbooks/380-undo.sql` (roll the binary
+  back FIRST; drops the table and every record). **Deploy order:** migrate, then deploy the binary
+  (it reads and writes the table on every keyed submit; there is no fallback).
   The other direction has no re-run: an ADMIN deprecation the old binary makes in the window runs
   364's re-bodied definer, which sets only `retired_at`, so the old binary lists that row as live
   until the swap; keep the window short. `delete_step` now also links the deleted step's

@@ -890,6 +890,10 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // that creates them, on the same precedent; privileged policies only. Inert
     // on a database below 356 (the count is over relations that exist).
     "agent_scopes",
+    // Packet-submit idempotency records (380, backlog 7849aac6), FORCEd by the
+    // migration that creates them, on the same precedent; each principal reads
+    // and writes only its own rows. Inert on a database below 380.
+    "submit_idempotency_records",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.
