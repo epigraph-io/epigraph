@@ -125,6 +125,26 @@ pub async fn derived_from(pool: &PgPool, source: Uuid, target: Uuid) -> Uuid {
     id
 }
 
+/// Retire the `embedding_generation` job migration 375's outbox queued when
+/// the fixture claim `claim` was inserted, as the drain would have long before
+/// the scenario under test.
+///
+/// A test that counts the queue, dequeues its head or drains it, and whose
+/// subject is the privatization queue (or the unseal's own embedding job),
+/// would otherwise also see the outbox's job: a second row per claim, an older
+/// head, or (with a provider that may not write `claims.embedding`) a pending
+/// job of an unregistered type that makes the drain exit 4.
+pub async fn retire_outbox_job(pool: &PgPool, claim: Uuid) {
+    sqlx::query(
+        "DELETE FROM jobs WHERE job_type = 'embedding_generation' \
+           AND payload #>> '{EmbeddingGeneration,claim_id}' = $1::text",
+    )
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("retire the outbox's embedding job for the fixture claim");
+}
+
 /// Give `claim` a deterministic, position-varying embedding.
 ///
 /// Acceptance clause 6 is BIT-IDENTITY on `content`, `content_tsv` and

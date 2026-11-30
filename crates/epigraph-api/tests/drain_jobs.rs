@@ -566,6 +566,8 @@ async fn a_plan_whose_job_the_reaper_failed_is_reported_on_every_run_until_abort
 
     let world = fx::World::seed(&pool).await;
     let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "stranded seed").await;
+    // The drain's exit code below is about the plan, not the outbox's job.
+    fx::retire_outbox_job(&pool, claim).await;
     let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
     let correlation = fx::dispatch(&pool, &world, plan, "applying").await;
     let job = {

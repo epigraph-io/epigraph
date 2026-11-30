@@ -56,6 +56,21 @@ use viewer_fixture::{
     downgraded_pool, scoped_pool, seed_agent_with_group, seed_group_claim, seed_public_claim,
 };
 
+/// Retire the `embedding_generation` job migration 375's outbox queued at the
+/// fixture claim's insert, as the drain would have long before the dispatch.
+/// The tests that call it count the whole queue or dequeue its head, and their
+/// subject is the privatization job alone.
+async fn retire_outbox_job(pool: &PgPool, claim: Uuid) {
+    sqlx::query(
+        "DELETE FROM jobs WHERE job_type = 'embedding_generation' \
+           AND payload #>> '{EmbeddingGeneration,claim_id}' = $1::text",
+    )
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("retire the outbox's embedding job for the fixture claim");
+}
+
 // ===========================================================================
 // The happy path, and the sec-F7 response shape.
 // ===========================================================================
@@ -1183,6 +1198,7 @@ async fn apply_with_a_stale_digest_is_refused_with_409(pool: PgPool) {
     let world = World::seed(&pool).await;
     let state = split_state(&pool).await;
     let claim = seed_public_claim(&pool, world.actor, "digest subject").await;
+    retire_outbox_job(&pool, claim).await;
 
     let (_, Json(preview)) = create_plan(
         ViewerExtractor(Viewer::resolve(&pool, world.actor).await.expect("resolve")),
@@ -1265,6 +1281,7 @@ async fn apply_writes_the_event_flips_the_plan_and_enqueues_one_job(pool: PgPool
     let world = World::seed(&pool).await;
     let state = split_state(&pool).await;
     let claim = seed_public_claim(&pool, world.actor, "dispatch subject").await;
+    retire_outbox_job(&pool, claim).await;
 
     let (_, Json(preview)) = create_plan(
         ViewerExtractor(Viewer::resolve(&pool, world.actor).await.expect("resolve")),
@@ -1364,6 +1381,7 @@ async fn the_enqueued_job_satisfies_the_runners_precondition_at_first_dequeue(po
     let world = World::seed(&pool).await;
     let state = split_state(&pool).await;
     let claim = seed_public_claim(&pool, world.actor, "dequeue subject").await;
+    retire_outbox_job(&pool, claim).await;
 
     let (_, Json(preview)) = create_plan(
         ViewerExtractor(Viewer::resolve(&pool, world.actor).await.expect("resolve")),

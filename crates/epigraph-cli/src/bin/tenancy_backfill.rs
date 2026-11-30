@@ -2886,6 +2886,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // migration runner's superuser it keeps working with more authority than
     // intended (083's case), which only this check reports.
     ("epigraph_workflow_edges_follow", 368),
+    // 375 (backlog ccb47d69), the claims embedding outbox: a deferred trigger
+    // function that, at a claim's COMMIT, re-reads the FORCEd `claims` row and
+    // inserts one `embedding_generation` row into `jobs`, both through
+    // `epigraph_definer_bypass()` (the owner; 119's `jobs_app` admits nothing
+    // else). Under a non-superuser non-member owner the job insert is refused
+    // 42501 at COMMIT, so every claim write fails (loud, an outage of every
+    // write path), which this entry reports before it happens.
+    ("epigraph_enqueue_claim_embedding", 375),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4299,6 +4307,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_reprovision_write_scopes_reverse",
         "public.epigraph_reprovision_write_scopes_reverse(uuid, text[], text[], text[], text[], jsonb, text, jsonb)",
+        false,
+    ),
+    // 375: the claims embedding outbox's trigger function. Fired by its
+    // trigger on every role's claim insert (a trigger's firing checks no
+    // EXECUTE); no role calls it, and EXECUTE is revoked from PUBLIC.
+    (
+        "epigraph_enqueue_claim_embedding",
+        "public.epigraph_enqueue_claim_embedding()",
         false,
     ),
 ];

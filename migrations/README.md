@@ -5854,6 +5854,43 @@ the commit that closes it. No block is open.
   e.target_id);` (an un-marked or re-marked pair's retracted record also shows; check `valid_to`);
   retract (`valid_to = now()`) or drop the key from each forged row. **Applied to throwaway
   databases only, NOT to any deployed database.**
+- **375**: `claims_embedding_outbox` (backlog ccb47d69, split 1/3 of 9a4af27e). A claim's vector
+  is written after its insert commits, best-effort, so a lost embed left `is_current AND embedding
+  IS NULL` with nothing durable recording the debt. Adds `epigraph_enqueue_claim_embedding()`
+  (plpgsql trigger function, SECURITY DEFINER, owner `epigraph_maintenance`, `SET search_path =
+  pg_catalog, pg_temp`, every name qualified, EXECUTE revoked from PUBLIC; registered at 375 in
+  `tenancy_backfill.rs`) and `claims_enqueue_embedding`, a CONSTRAINT trigger AFTER INSERT ON
+  `claims`, DEFERRABLE INITIALLY DEFERRED, FOR EACH ROW, WHEN `embedding IS NULL` and the row is
+  in `EMBEDDABLE_POPULATION` less its `claim_encryption` clause (a WHEN holds no subquery). At
+  COMMIT the body re-reads the row by id under the WHOLE const, the seal clause included (a
+  `fully_private` `POST /api/v1/claims` seals its claim inside the insert transaction), and
+  inserts one `embedding_generation` job (payload `{"EmbeddingGeneration": {"claim_id": ..}}`, pending,
+  retry 0 of 3). Deferred, not a plain AFTER INSERT trigger, because `POST /api/v1/claims` and
+  `/submit/packet` write `labels` and `properties` by UPDATE after the INSERT: a plain trigger
+  would enqueue a never-succeeding job for every telemetry and `properties.event` claim on those
+  paths. `jobs_app` (119) is unchanged: an application session's own `INSERT INTO jobs` is still
+  refused 42501; the job type is fixed and the payload is the inserted row's id. Pinned by
+  `epigraph-db/tests/claims_embedding_outbox.rs` (one job per committed app-role claim; none for a
+  vector at insert, a rollback, telemetry, `properties.event`, `is_current = false`, or any of
+  those written by UPDATE before COMMIT; the 42501; the catalog shape; and
+  `the_trigger_when_is_the_embeddable_population_less_the_seal`, which reads the const from
+  `src/repos/claim.rs` and fails when the WHEN or the body drift from it: KEEP THEM IN STEP),
+  `epigraph-mcp/tests/claims_embedding_outbox_mcp.rs` (`submit_claim`),
+  `epigraph-api/tests/claims_embedding_outbox_http.rs` (`POST /api/v1/claims`, its telemetry,
+  event and `fully_private` claims, and a claim sealed after COMMIT whose job is refused by the production handler without a vector) and
+  `epigraph-jobs`'s `embedding_generation_payload_shape_is_pinned`. Undo:
+  `docs/runbooks/375-undo.sql` (drops the trigger and the function; enqueued jobs stay).
+  **Deploy order:** none against the binaries, but the drain must run with a provider that owns
+  `claims.embedding` (OpenAI) BEFORE applying: otherwise the embedding handler is not registered,
+  every new claim adds a pending job of an unregistered type and every drain exits 4. **Measure**
+  first: new claims per day (one `jobs` row each, never pruned), the drain timer's interval and
+  per-run throughput against that rate, and the share of new claims that bulk ingest writes (their
+  jobs mostly complete as `already_embedded` skips after the ingest's own embedding loop). A job
+  whose claim leaves the population before the drain runs (superseded, sealed, labelled telemetry
+  or deleted later, with no vector) fails transiently, and each failing attempt makes that drain
+  run exit 1, up to 3 runs. The queue takes jobs oldest-first across types, so after a bulk ingest
+  privatization jobs wait behind its embedding jobs.
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -65,6 +65,8 @@ async fn make_keyed(pool: &PgPool, group: Uuid) {
 /// A claim owned by the seal target, with one version and one evidence row.
 async fn seed_subject(pool: &PgPool, world: &fx::World, content: &str) -> Uuid {
     let claim = viewer_fixture::seed_public_claim(pool, world.actor, content).await;
+    // The unseal's own embedding job is what this file counts and drains.
+    fx::retire_outbox_job(pool, claim).await;
     sqlx::query(
         "INSERT INTO claim_versions (claim_id, version_number, content, truth_value, \
                                      created_by, visibility, owner_group_id) \
