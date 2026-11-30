@@ -8,15 +8,9 @@ If you want to add features to EpiGraph itself, start with [`CLAUDE.md`](../../C
 
 ## Adding science-specific tooling
 
-If your use case involves experiments, protocols, samples, blobs, countersignatures, or synthesis claims, you want the **episcience** layer on top of the kernel. See https://github.com/epigraph-io/episcience.
+The hypothesis and experiment loop belongs to the kernel: a hypothesis is a claim, experiments and their results are kernel tables, and the `analyze` step stores the belief update as a mass function on the hypothesis. [The hypothesis and experiment loop](02-concepts.md#7--the-hypothesis-and-experiment-loop) names its HTTP routes, CLIs and tables. It is not exposed as MCP tools: no tool on the kernel's MCP server creates a hypothesis or an experiment, so an MCP-only client cannot drive the loop, and the routes and CLIs are the kernel's surface for it.
 
-The kernel does carry the hypothesis and experiment loop itself, but not as MCP tools:
-
-- **Tables:** `experiments` and `experiment_results` (migration 023); a hypothesis is a claim.
-- **HTTP routes:** `POST /api/v1/hypothesis` with `/api/v1/hypothesis/:id/status` and `/promote`; `POST /api/v1/experiments/hypothesize`, `/design` and `/new`; `/api/v1/experiments/:id/start` and `/results`; `/api/v1/experiments/:eid/results/:rid/measurements` and `/analyze` (`routes/hypothesis.rs`, `experiments.rs` and `experiment_loop.rs` in `crates/epigraph-api`). The `analyze` step is the belief update: it stores a mass function on the hypothesis.
-- **CLIs** in `crates/epigraph-cli`: `hypothesis`, `experiment`, `protocol_gen` and `method_search`.
-
-No tool on the kernel's MCP server creates a hypothesis or an experiment, so an MCP-only client cannot drive the loop from the kernel alone: the routes and CLIs above are the kernel's surface for it.
+If your use case needs samples, structured protocols, blobs, countersignatures or synthesis claims on top of that loop, you want the **episcience** layer, which builds on the kernel's loop. See https://github.com/epigraph-io/episcience.
 
 ## Deploying in production
 
@@ -33,6 +27,10 @@ If you run several development sessions (for example, several Claude Code sessio
 Newest first. Where a commit reached `main` through a merge, the PR is given
 as "via #N".
 
+- 2026-11-29 (backlog f4af78cb): said the hypothesis and experiment loop
+  belongs to the kernel and that episcience builds on it, and moved the loop's
+  route, CLI and table list into
+  [`02-concepts.md` §7](02-concepts.md#7--the-hypothesis-and-experiment-loop).
 - 2026-11-04 (PR #764): pointed the deploy link at the production install
   (section 2) and the legacy procedures (section 13) of the rewritten
   `docs/deploy.md`, in place of the 2026-05-05 reconcile alone. Replaced a

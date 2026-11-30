@@ -218,8 +218,9 @@ impl Ctx {
     /// * `Some(auth)` (the HTTP listener): the caller, `auth.agent_id`. A token
     ///   with no agent principal is refused, as `request_viewer` refuses it. So
     ///   is a principal-less caller ([`crate::write_identity::is_principal_less`], the
-    ///   `--allow-unauthenticated-http` context) without a write scope: no human
-    ///   is named there, so there is no author to write as (batch HTTP-id).
+    ///   `--allow-unauthenticated-http` context), whatever its scopes: no human
+    ///   is named there, so there is no author to write as (batch HTTP-id,
+    ///   backlog 1646c653).
     /// * `None` (stdio, and the operator CLIs that drive the tool functions
     ///   directly): this server's own agent, exactly as before batch H-b.
     ///
@@ -248,10 +249,11 @@ impl Ctx {
                 self.agent_id().await?,
             ));
         };
-        // Batch HTTP-id: a principal-less caller writes only where the listener
-        // opted in (`--allow-unauthenticated-writes`, which grants the write
-        // scopes); by default its context is read-only and nothing is authored.
-        if crate::write_identity::is_principal_less(auth) && !auth.has_scope("claims:write") {
+        // Batch HTTP-id: a principal-less caller (an unauthenticated listener's
+        // injected context) names no human, so it authors nothing, whatever
+        // scopes it carries (backlog 1646c653 removed the write opt-in that
+        // granted it `claims:write` and authored as the listener's signer).
+        if crate::write_identity::is_principal_less(auth) {
             return Err(crate::write_identity::principal_less_write_refusal());
         }
         let principal = auth

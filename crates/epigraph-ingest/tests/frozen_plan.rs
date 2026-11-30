@@ -241,6 +241,7 @@ fn input(edges: Vec<ExecutesEdge>) -> FrozenPlanInput {
         goal: "Read the ACME-123456 queue once and summarise it.".to_string(),
         parent_id: None,
         truth_value: 1.0,
+        retired: false,
         submitter: Some(Uuid::from_u128(0xa1)),
         edges,
         chain_order: Vec::new(),

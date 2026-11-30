@@ -1,5 +1,7 @@
 # EpiGraph Explorer — implementation plan (Phases 1+2)
 
+**Outcome:** implemented (checked against origin/main 60e7f72c7, 2026-11-29). Phases 1 and 2 landed in #461 (`services/explorer/`). Later Explorer work follows the Atlas specs, not this plan.
+
 **Date:** 2026-09-15
 **Spec:** `docs/superpowers/specs/2026-09-15-epigraph-explorer-ui-design.md`
 **Handoff:** `docs/superpowers/plans/2026-09-15-epigraph-explorer-handoff.md`

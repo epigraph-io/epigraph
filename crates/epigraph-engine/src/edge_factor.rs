@@ -346,10 +346,12 @@ pub fn finish_edge_bba(
     // Phase 2 (issue #197) canonical-key write: resolve the raw
     // relationship string (e.g. "supports") through the served profile's
     // `evidence_type_aliases` (filled from `calibration.toml`) to the
-    // canonical SciFact-calibrated key (`"derived_support"`), so the fold
-    // resolves a real calibrated weight instead of the unknown-type weight,
-    // and a profile override of the alias reaches edge-written rows exactly
-    // as it reaches raw-typed ones. See [`edge_evidence_type`].
+    // canonical key (`"derived_support"`), so the fold resolves the
+    // configured `derived_*` weight instead of the unknown-type weight, and a
+    // profile override of the alias reaches edge-written rows exactly as it
+    // reaches raw-typed ones. See [`edge_evidence_type`]. The `derived_*`
+    // weights are provisional placeholders, NOT SciFact-calibrated (see
+    // calibration.toml; retune tracked by backlog ab17ea6e).
     let evidence_type = edge_evidence_type(relationship, profile);
     Ok(EdgeBba {
         masses_json,

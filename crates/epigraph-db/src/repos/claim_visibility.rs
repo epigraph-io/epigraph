@@ -933,9 +933,11 @@ impl ClaimRepository {
     /// * a claim with no cache (`pignistic_prob IS NULL`);
     /// * a claim at the deprecation marker (`truth_value` 0.05, whether or not
     ///   it is current): the marker is a state set by a retirement
-    ///   (`deprecate_claim`, `deprecate_workflow`) or a step's soft delete
-    ///   (`delete_step`, which leaves the step current), not a fold, so it
-    ///   carries no input, and writing over it would revive what was retired;
+    ///   (`deprecate_claim`, `deprecate_workflow`'s claim-side retirement) or
+    ///   a step's soft delete written before migration 364 (`delete_step`
+    ///   left the step current; it now retires the plan's membership edge and
+    ///   writes no truth), not a fold, so it carries no input, and writing
+    ///   over it would revive what was retired;
     /// * a claim whose `truth_value` already equals the new value;
     /// * a claim whose owner group `viewer` does not write (the write gate).
     ///

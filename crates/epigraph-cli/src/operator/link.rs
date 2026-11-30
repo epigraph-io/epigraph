@@ -72,8 +72,8 @@ impl LinkStatus {
 
 /// The text for a refused call. `RVK01` and `RVK02` get their own, naming the
 /// operator as the cause and the fix as an operator action, the distinction
-/// `epigraph_mcp::operator::link_refusal_text` draws for the stdio self-link;
-/// every other error keeps the function's own message.
+/// `epigraph_service::operator_link::link_refusal_text` draws for the stdio
+/// self-link; every other error keeps the function's own message.
 #[must_use]
 pub fn refusal_text(operator: Uuid, e: &DbError) -> String {
     match e {

@@ -564,12 +564,18 @@ async fn authored_by(pool: &PgPool, agent: Uuid, claim: Uuid) -> bool {
     .expect("AUTHORED edge")
 }
 
-async fn truth(pool: &PgPool, id: Uuid) -> f64 {
-    sqlx::query_scalar("SELECT truth_value FROM claims WHERE id = $1")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .expect("truth value")
+/// Whether `delete_step` took the step claim out of its plan: every
+/// `executes` edge into it is out of force (it retires the membership edge
+/// and does not write the claim; backlog 99f6dd92).
+async fn soft_deleted(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT count(*) > 0 AND bool_and(valid_to IS NOT NULL) FROM edges \
+          WHERE target_id = $1 AND relationship = 'executes'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("membership")
 }
 
 async fn step_lineage(pool: &PgPool, id: Uuid) -> Uuid {
@@ -932,10 +938,7 @@ async fn team_writer_cycle(pool: &PgPool, w: &World, via: Via<'_>, caller: Uuid,
         .await
         .unwrap_or_else(|e| panic!("{tag}: the submitter deletes a step: {e}"));
     assert_eq!(deleted, added);
-    assert!(
-        (truth(pool, added).await - 0.05).abs() < 1e-9,
-        "{tag}: soft-deleted"
-    );
+    assert!(soft_deleted(pool, added).await, "{tag}: soft-deleted");
 
     // 4. A declared tenancy the caller writes: ('group', alpha).
     let name = format!("acme-{tag}-declared");
@@ -1102,13 +1105,25 @@ async fn the_operators_linked_agent_writes_where_the_system_agent_did_but_as_its
         claim_row(&pool, added).await,
         (w.c, "public".into(), w.op_g)
     );
-    let lineage = step_lineage(&pool, legacy_steps[0].0).await;
+    // The MIDDLE step (`s0 -> s1 -> added`), so the delete also links its
+    // neighbours with a `step_follows` edge written on the caller's stamp.
+    let lineage = step_lineage(&pool, legacy_steps[1].0).await;
     let deleted = via
         .delete_step(LEGACY, lineage)
         .await
         .expect("soft-delete a system-authored step");
-    assert_eq!(deleted, legacy_steps[0].0);
-    assert!((truth(&pool, deleted).await - 0.05).abs() < 1e-9);
+    assert_eq!(deleted, legacy_steps[1].0);
+    assert!(soft_deleted(&pool, deleted).await);
+    let bridged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'step_follows'",
+    )
+    .bind(legacy_steps[0].0)
+    .bind(added)
+    .fetch_one(&pool)
+    .await
+    .expect("count the bridge");
+    assert_eq!(bridged, 1, "the deleted step's neighbours are linked");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

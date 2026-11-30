@@ -128,12 +128,14 @@ async fn structural(pool: &PgPool, wf: Uuid) -> Vec<Uuid> {
     .expect("executed claims")
 }
 
-async fn truth(pool: &PgPool, wf: Uuid) -> f64 {
-    sqlx::query_scalar("SELECT truth_value FROM workflows WHERE id = $1")
+/// Whether the row is retired (`retired_at` set; migration 364). A
+/// deprecation no longer writes the row's `truth_value` (backlog 99f6dd92).
+async fn retired(pool: &PgPool, wf: Uuid) -> bool {
+    sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
         .bind(wf)
         .fetch_one(pool)
         .await
-        .expect("workflow truth")
+        .expect("workflow lifecycle")
 }
 
 async fn is_current(pool: &PgPool, claim: Uuid) -> bool {
@@ -182,12 +184,12 @@ fn params(wf: Uuid) -> DeprecateWorkflowParams {
 ///
 /// * A `claims:admin` token whose client was revoked is refused, nothing
 ///   written and nothing audited.
-/// * With the grant live, the row is deprecated (0.05) and exactly one
+/// * With the grant live, the row is deprecated (`retired_at`) and exactly one
 ///   `workflows.admin_write` row records it, written by 237's definer (its
 ///   `workflow_row` facts) around the tool's own record (`write.reason`).
 ///
 /// On the stamp (the code before this change) the admin's UPDATE matched no
-/// row, the tool committed and answered success, and the row stayed at 1.0.
+/// row, the tool committed and answered success, and the row stayed live.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_admin_deprecates_another_groups_plan_through_the_audited_definer(pool: PgPool) {
     let su = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -224,10 +226,7 @@ async fn an_admin_deprecates_another_groups_plan_through_the_audited_definer(poo
     tools::workflows::deprecate_workflow(&app, &admin_viewer, params(wf), Some(&admin_token))
         .await
         .expect_err("a revoked grant deprecates nothing");
-    assert!(
-        (truth(&pool, wf).await - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, wf).await, "row untouched");
     assert!(
         admin_audits(&pool, admin).await.is_empty(),
         "nothing audited"
@@ -248,10 +247,7 @@ async fn an_admin_deprecates_another_groups_plan_through_the_audited_definer(poo
         serde_json::json!([wf.to_string()]),
         "{body}"
     );
-    assert!(
-        (truth(&pool, wf).await - 0.05).abs() < 1e-12,
-        "the row is deprecated"
-    );
+    assert!(retired(&pool, wf).await, "the row is deprecated");
     let audits = admin_audits(&pool, admin).await;
     assert_eq!(audits.len(), 1, "one audit row per target: {audits:?}");
     let a = &audits[0];
@@ -303,10 +299,7 @@ async fn an_identity_arm_caller_that_does_not_write_the_rows_group_is_refused_wh
         "refused by the row check: {}",
         err.message
     );
-    assert!(
-        (truth(&pool, wf).await - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, wf).await, "row untouched");
     for c in &claims {
         assert!(is_current(&pool, *c).await, "claim {c} untouched");
     }
@@ -326,7 +319,7 @@ async fn an_identity_arm_caller_that_does_not_write_the_rows_group_is_refused_wh
     tools::workflows::deprecate_workflow(&app, &owner_viewer, params(wf), Some(&owner_token))
         .await
         .expect("a writer of the row's group deprecates it");
-    assert!((truth(&pool, wf).await - 0.05).abs() < 1e-12);
+    assert!(retired(&pool, wf).await);
     for c in &claims {
         assert!(!is_current(&pool, *c).await, "claim {c} retired");
     }
@@ -377,10 +370,7 @@ async fn a_flat_deprecation_never_leaves_its_hierarchical_row_live(pool: PgPool)
         err.message
     );
     assert!(is_current(&pool, id).await, "the claim stays current");
-    assert!(
-        (truth(&pool, id).await - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, id).await, "row untouched");
 
     // CALIBRATION: with the row in the caller's group, both halves land.
     sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE id = $1")
@@ -393,5 +383,5 @@ async fn a_flat_deprecation_never_leaves_its_hierarchical_row_live(pool: PgPool)
         .await
         .expect("a writer of both deprecates both");
     assert!(!is_current(&pool, id).await);
-    assert!((truth(&pool, id).await - 0.05).abs() < 1e-12);
+    assert!(retired(&pool, id).await);
 }

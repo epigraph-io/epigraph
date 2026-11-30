@@ -11,28 +11,30 @@
 //!
 //! One database, two runs of the binary under the SAME signer key:
 //!
-//! 1. the read-only listener (the default): a public claim is served
+//! 1. the `--allow-unauthenticated-http` listener (always read-only since
+//!    backlog 1646c653 removed its write opt-in): a public claim is served
 //!    (calibration: the listener reads at all), a claim in the server agent's
-//!    personal group reads as not found, and the dedicated reader agent
-//!    (reserved by migration 241, looked up by `listener_principal`) is still
-//!    the one row with that key, with no membership;
-//! 2. CALIBRATION, `--allow-unauthenticated-writes`: the listener's principal
-//!    is the server agent, and the same group claim IS served. So the group row
-//!    is one the binary's server principal reads with, and its absence in run 1
-//!    is the listener's principal, not a seeding mistake.
+//!    personal group reads as not found, a `submit_claim` is refused at the
+//!    scope gate and writes nothing, and the dedicated reader agent (reserved
+//!    by migration 241, looked up by `listener_principal`) is still the one
+//!    row with that key, with no membership;
+//! 2. CALIBRATION, an AUTHENTICATED (`--jwt-secret`) listener of the same
+//!    binary, with a bearer for the server agent: the same group claim IS
+//!    served. So the group row is one the server agent reads with, and its
+//!    absence in run 1 is the listener's principal, not a seeding mistake.
+//!    (This run used to be the write opt-in listener, which read with the
+//!    server agent's groups; that is exactly what 1646c653 removed.)
 //!
 //! Superuser harness (BYPASSRLS), as in the sibling file: what is pinned is the
-//! in-query visibility predicate each read splices from its viewer.
+//! in-query visibility predicate each read splices from its viewer. The
+//! application-role half is `unauthenticated_listener_app_role.rs`.
 //!
-//! Verified to fail, by mutating `main`'s `listener_principal(...)` call:
-//! * `UnauthenticatedWrites::AsListenerSigner` passed in place of
-//!   `unauthenticated_writes` (the server agent as the read-only listener's
-//!   principal): the group claim is served in run 1;
-//! * the pre-fe514fc3 shape, `UnauthenticatedPrincipal::lazily_from(probe)
-//!   .with_writes(unauthenticated_writes)`: the public claim is refused in run 1
-//!   (`request_viewer` refuses a grouped principal-less viewer). (Before
-//!   migration 241 that shape also left no reader agent; 241 now reserves the
-//!   row, so that half no longer distinguishes it.)
+//! Verified to fail, by mutating `main`'s principal wiring:
+//! * the server agent injected in place of `listener_principal(pool)` (the
+//!   pre-fe514fc3 wiring, and the removed opt-in's): the public claim is
+//!   refused in run 1 (`request_viewer` refuses a grouped principal-less
+//!   viewer). (Before migration 241 that shape also left no reader agent; 241
+//!   now reserves the row, so that half no longer distinguishes it.)
 
 #![cfg(unix)]
 
@@ -96,10 +98,16 @@ fn socket_path(tag: &str) -> PathBuf {
     ))
 }
 
-/// Start `epigraph-mcp-full --listen unix:<socket> --allow-unauthenticated-http`
-/// (plus `extra` flags) against `db_url`, signing as `key_hex`, and wait until
-/// the socket accepts a connection.
-fn start_listener(db_url: &str, key_hex: &str, tag: &str, extra: &[&str]) -> Running {
+/// The authenticated calibration listener's HS256 secret (production-length).
+const JWT_SECRET: &str = "unauthenticated-listener-binary-calibration-secret!";
+
+/// The read-only listener's auth flag.
+const UNAUTHENTICATED: &[&str] = &["--allow-unauthenticated-http"];
+
+/// Start `epigraph-mcp-full --listen unix:<socket>` with the `auth` flags
+/// against `db_url`, signing as `key_hex`, and wait until the socket accepts a
+/// connection.
+fn start_listener(db_url: &str, key_hex: &str, tag: &str, auth: &[&str]) -> Running {
     let socket = socket_path(tag);
     let _ = std::fs::remove_file(&socket);
     let listen = format!("unix:{}", socket.display());
@@ -110,9 +118,8 @@ fn start_listener(db_url: &str, key_hex: &str, tag: &str, extra: &[&str]) -> Run
         key_hex,
         "--listen",
         listen.as_str(),
-        "--allow-unauthenticated-http",
     ];
-    args.extend_from_slice(extra);
+    args.extend_from_slice(auth);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_epigraph-mcp-full"));
     // Only what this test sets reaches the child: an exported EPIGRAPH_* (agent
     // identity, operator, tokens, allowed hosts, ...) in the shell running the
@@ -178,8 +185,8 @@ fn accepts(socket: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
 
-/// A client that dials `socket` for every request. The listener validates no
-/// credential, so no request below carries an `Authorization` header.
+/// A client that dials `socket` for every request. On the unauthenticated
+/// listener no request carries an `Authorization` header.
 fn client_for(socket: &Path) -> reqwest::Client {
     reqwest::Client::builder()
         .unix_socket(socket)
@@ -212,6 +219,7 @@ async fn read_sse_data(resp: &mut reqwest::Response) -> String {
 
 async fn post(
     client: &reqwest::Client,
+    bearer: Option<&str>,
     session: Option<&str>,
     body: serde_json::Value,
 ) -> reqwest::Response {
@@ -220,15 +228,19 @@ async fn post(
         .header("Accept", ACCEPT)
         .header("Content-Type", "application/json")
         .json(&body);
+    if let Some(t) = bearer {
+        req = req.bearer_auth(t);
+    }
     if let Some(s) = session {
         req = req.header(SESSION_HEADER, s);
     }
     req.send().await.expect("POST over the unix socket")
 }
 
-async fn handshake(client: &reqwest::Client) -> String {
+async fn handshake(client: &reqwest::Client, bearer: Option<&str>) -> String {
     let mut resp = post(
         client,
+        bearer,
         None,
         serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -248,6 +260,7 @@ async fn handshake(client: &reqwest::Client) -> String {
     let _ = read_sse_data(&mut resp).await;
     let notif = post(
         client,
+        bearer,
         Some(&session),
         serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
     )
@@ -256,17 +269,51 @@ async fn handshake(client: &reqwest::Client) -> String {
     session
 }
 
-async fn get_claim(client: &reqwest::Client, session: &str, id: u32, claim: Uuid) -> String {
+async fn call(
+    client: &reqwest::Client,
+    bearer: Option<&str>,
+    session: &str,
+    id: u32,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> String {
     let mut resp = post(
         client,
+        bearer,
         Some(session),
         serde_json::json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": "get_claim", "arguments": {"claim_id": claim.to_string()}}
+            "params": {"name": tool, "arguments": arguments}
         }),
     )
     .await;
     read_sse_data(&mut resp).await
+}
+
+async fn get_claim(
+    client: &reqwest::Client,
+    bearer: Option<&str>,
+    session: &str,
+    id: u32,
+    claim: Uuid,
+) -> String {
+    call(
+        client,
+        bearer,
+        session,
+        id,
+        "get_claim",
+        serde_json::json!({"claim_id": claim.to_string()}),
+    )
+    .await
+}
+
+async fn claims_with_content(pool: &PgPool, content: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM claims WHERE content = $1")
+        .bind(content)
+        .fetch_one(pool)
+        .await
+        .expect("claims by content")
 }
 
 async fn agents_with_key(pool: &PgPool, key: &[u8]) -> Vec<Uuid> {
@@ -325,26 +372,52 @@ async fn the_binary_unauthenticated_listener_serves_public_rows_only(pool: PgPoo
 
     // 1. The read-only listener: public only.
     let (url, k) = (db_url.clone(), key.clone());
-    let read_only = tokio::task::spawn_blocking(move || start_listener(&url, &k, "ro", &[]))
-        .await
-        .expect("join");
+    let read_only =
+        tokio::task::spawn_blocking(move || start_listener(&url, &k, "ro", UNAUTHENTICATED))
+            .await
+            .expect("join");
     let client = client_for(&read_only.socket);
-    let session = handshake(&client).await;
+    let session = handshake(&client, None).await;
 
-    let served = get_claim(&client, &session, 2, public).await;
+    let served = get_claim(&client, None, &session, 2, public).await;
     assert!(
         served.contains("c80597de public row"),
         "CALIBRATION: the read-only listener must serve a public claim:\n{served}\n\
          --- listener log ---\n{}",
         read_only.log()
     );
-    let hidden = get_claim(&client, &session, 3, private).await;
+    let hidden = get_claim(&client, None, &session, 3, private).await;
     assert!(
         !hidden.contains("c80597de server-group row")
             && hidden.contains(&format!("claim {private} not found")),
         "a claim in the server agent's group must read as NOT FOUND to an unauthenticated \
          caller of the binary's read-only listener:\n{hidden}\n--- listener log ---\n{}",
         read_only.log()
+    );
+    // Backlog 1646c653: and it writes nothing. Refused at the scope gate, with
+    // the principal-less cause, and no row is written.
+    let content = "1646c653 an unauthenticated write";
+    let refused = call(
+        &client,
+        None,
+        &session,
+        4,
+        "submit_claim",
+        serde_json::json!({"content": content, "methodology": "extraction",
+            "evidence_data": "x", "evidence_type": "empirical", "confidence": 0.5}),
+    )
+    .await;
+    assert!(
+        refused.contains("requires scope 'claims:write'")
+            && refused.contains("no authenticated principal"),
+        "a write on the binary's unauthenticated listener must be refused at the scope \
+         gate:\n{refused}\n--- listener log ---\n{}",
+        read_only.log()
+    );
+    assert_eq!(
+        claims_with_content(&pool, content).await,
+        0,
+        "nothing written"
     );
     drop(read_only);
 
@@ -357,25 +430,37 @@ async fn the_binary_unauthenticated_listener_serves_public_rows_only(pool: PgPoo
     assert_ne!(readers[0], server_agent);
     assert_eq!(live_memberships(&pool, readers[0]).await, 0);
 
-    // 2. CALIBRATION: the write opt-in reads with the server agent, so the same
-    // group claim is served. Without this, run 1's "not found" could be a
-    // group the binary's server principal never belonged to.
+    // 2. CALIBRATION: the same binary, authenticated, with a bearer for the
+    // server agent, serves the same group claim. Without this, run 1's "not
+    // found" could be a group the server agent never belonged to.
+    let bearer = epigraph_auth::JwtConfig::from_secret(JWT_SECRET.as_bytes())
+        .issue_access_token(
+            Uuid::new_v4(),
+            vec!["claims:read".to_string()],
+            "service",
+            None,
+            Some(server_agent),
+            chrono::Duration::minutes(5),
+            epigraph_auth::AccessTokenBinding::NONE,
+        )
+        .expect("mint the server agent's bearer")
+        .0;
     let (url, k) = (db_url.clone(), key.clone());
-    let opt_in = tokio::task::spawn_blocking(move || {
-        start_listener(&url, &k, "rw", &["--allow-unauthenticated-writes"])
+    let authenticated = tokio::task::spawn_blocking(move || {
+        start_listener(&url, &k, "jwt", &["--jwt-secret", JWT_SECRET])
     })
     .await
     .expect("join");
-    let client = client_for(&opt_in.socket);
-    let session = handshake(&client).await;
-    let shown = get_claim(&client, &session, 2, private).await;
+    let client = client_for(&authenticated.socket);
+    let session = handshake(&client, Some(&bearer)).await;
+    let shown = get_claim(&client, Some(&bearer), &session, 2, private).await;
     assert!(
         shown.contains("c80597de server-group row"),
-        "CALIBRATION: the --allow-unauthenticated-writes listener reads with the server agent's \
-         group, so it must serve the group claim:\n{shown}\n--- listener log ---\n{}",
-        opt_in.log()
+        "CALIBRATION: the server agent reads its own group, so an authenticated listener must \
+         serve the group claim to its bearer:\n{shown}\n--- listener log ---\n{}",
+        authenticated.log()
     );
-    drop(opt_in);
+    drop(authenticated);
 
     // Both runs resolved the ONE pre-registered signer row.
     assert_eq!(

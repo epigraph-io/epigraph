@@ -411,6 +411,97 @@ pub(crate) async fn require_workflow_authority(
     )))
 }
 
+/// A hierarchical outcome reporter's standing over the workflow (migration
+/// 363, backlog 1b2a760b), decided by [`require_workflow_authority`] on the
+/// report's own transaction and NEVER refusing: a caller it would refuse is
+/// an [`epigraph_db::ReporterStanding::Outsider`], whose report is private to
+/// its own group and does not count toward promotion. Only the arms the
+/// promotion rule names (the submitter, its operator, the audited admin arm)
+/// count; every other arm keeps the plan's tenancy without counting.
+///
+/// Reporting stays open to every reader of the plan, as before; the standing
+/// only decides where the rows live and whether they count.
+#[derive(Clone, Copy)]
+pub(crate) struct ReporterAuthority<'a> {
+    pub server: &'a EpiGraphMcpFull,
+    pub auth: Option<&'a epigraph_auth::AuthContext>,
+    pub viewer: &'a epigraph_db::visibility::Viewer,
+}
+
+/// The standing each [`WorkflowArm`] gives a reporter.
+pub(crate) fn reporter_standing(arm: WorkflowArm) -> epigraph_db::ReporterStanding {
+    match arm {
+        WorkflowArm::Submitter | WorkflowArm::Operator | WorkflowArm::Admin => {
+            epigraph_db::ReporterStanding::Promoting
+        }
+        WorkflowArm::Delegate { .. }
+        | WorkflowArm::OwnerGroupWriter { .. }
+        | WorkflowArm::StdioUndeclaredSigner => epigraph_db::ReporterStanding::PlanTenant,
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::tools::workflow_hierarchical::ReporterStandingProbe for ReporterAuthority<'_> {
+    async fn standing(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        workflow_id: uuid::Uuid,
+    ) -> Result<epigraph_db::ReporterStanding, McpError> {
+        let ReporterAuthority {
+            server,
+            auth,
+            viewer,
+        } = *self;
+        // A caller with no write identity (an HTTP token naming no agent) has
+        // no authority to hold; the database then finds it no group to own
+        // the report either, and the report is refused before any row.
+        let Ok(caller) = server.write_identity(auth, viewer).await else {
+            return Ok(epigraph_db::ReporterStanding::Outsider);
+        };
+        let not_found = || {
+            crate::errors::invalid_params(format!("no hierarchical workflow with id {workflow_id}"))
+        };
+        match require_workflow_authority(
+            server,
+            conn,
+            auth,
+            caller,
+            viewer,
+            workflow_id,
+            "report_hierarchical_outcome",
+            &not_found,
+        )
+        .await
+        {
+            Ok(grant) => {
+                let standing = reporter_standing(grant.arm);
+                // The admin arm moves the promotion sample of a workflow it
+                // does not own: audited on this transaction, as every admin
+                // workflow write is, so the report and its audit row commit
+                // together. Reached only by a recorded report (a replay
+                // returns before the standing is read).
+                if grant.is_admin() {
+                    audit_admin_workflow_write(
+                        conn,
+                        auth,
+                        caller,
+                        "report_hierarchical_outcome",
+                        workflow_id,
+                        grant.owner,
+                        serde_json::json!({ "counts_for_promotion": true }),
+                    )
+                    .await?;
+                }
+                Ok(standing)
+            }
+            // A failed read is a failed report; a refusal is a reader without
+            // authority (the refusal paths write nothing and log nothing).
+            Err(e) if e.code == rmcp::model::ErrorCode::INTERNAL_ERROR => Err(e),
+            Err(_) => Ok(epigraph_db::ReporterStanding::Outsider),
+        }
+    }
+}
+
 /// The owner-group writer arm: `Some(group)` when the caller can READ the row
 /// (`view`, its own view of it) and holds a live writer or admin membership
 /// of the row's owner group NOW, on `conn` (the write's own transaction,

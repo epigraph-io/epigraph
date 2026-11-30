@@ -5,15 +5,15 @@
 //! what changed.
 //!
 //! Before this change the tool ran `ClaimRepository::deprecate_claim` on the
-//! `workflows` id (zero rows: it is not a claim), set the `workflows` row's
-//! truth to 0.05 with no authority check, and pushed the id into
+//! `workflows` id (zero rows: it is not a claim), wrote the `workflows` row's
+//! deprecation with no authority check, and pushed the id into
 //! `deprecated_ids` unconditionally. The thesis, phase and step claims stayed
 //! `is_current = true` with their embeddings, so they kept surfacing in recall;
 //! a random UUID was "deprecated" too; `cascade: true` walked only
 //! claim-to-claim edges and so never reached a workflow-to-workflow variant.
 //!
 //! Every assertion reads PERSISTED state (`claims.is_current`, the two ANN
-//! columns, `workflows.truth_value`, `security_events`), never only the
+//! columns, `workflows.retired_at`, `security_events`), never only the
 //! response, because the response is the thing that lied.
 //!
 //! The claims are SHARED: a step's id is `compound_claim_id(hash(text),
@@ -221,6 +221,16 @@ async fn executed(pool: &PgPool, wf: Uuid, levels: &[&str]) -> Vec<Uuid> {
     .expect("executed claims")
 }
 
+/// Whether the row is retired (`retired_at` set; migration 364). A
+/// deprecation no longer writes the row's `truth_value` (backlog 99f6dd92).
+async fn retired(pool: &PgPool, wf: Uuid) -> bool {
+    sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
+        .bind(wf)
+        .fetch_one(pool)
+        .await
+        .expect("workflow lifecycle")
+}
+
 async fn truth(pool: &PgPool, wf: Uuid) -> f64 {
     sqlx::query_scalar("SELECT truth_value FROM workflows WHERE id = $1")
         .bind(wf)
@@ -360,9 +370,11 @@ async fn deprecating_a_hierarchical_workflow_retires_its_claims(pool: PgPool) {
             "claim {c} must leave both ANN columns"
         );
     }
-    assert!(
-        (truth(&pool, wf).await - 0.05).abs() < 1e-12,
-        "the workflows row is deprecated"
+    assert!(retired(&pool, wf).await, "the workflows row is deprecated");
+    assert_eq!(
+        truth(&pool, wf).await,
+        1.0,
+        "the row's belief is kept: lifecycle is retired_at, not truth_value"
     );
     for a in &atoms {
         assert!(
@@ -422,10 +434,7 @@ async fn a_shared_step_of_a_live_generation_stays_current(pool: PgPool) {
         is_current(&pool, phase1[0]).await,
         "gen1's phase is untouched"
     );
-    assert!(
-        (truth(&pool, gen1).await - 1.0).abs() < 1e-12,
-        "gen1 is untouched"
-    );
+    assert!(!retired(&pool, gen1).await, "gen1 is untouched");
     let body = first_text(&res);
     assert_eq!(
         ids(&body, "kept_shared_claim_ids"),
@@ -465,7 +474,7 @@ async fn cascade_walks_workflow_variants(pool: PgPool) {
             .expect("cascade");
     for wf in [gen0, gen1] {
         assert!(
-            (truth(&pool, wf).await - 0.05).abs() < 1e-12,
+            retired(&pool, wf).await,
             "workflow {wf} is deprecated by the cascade"
         );
     }
@@ -573,10 +582,7 @@ async fn a_stranger_cannot_deprecate_a_submitted_workflow(pool: PgPool) {
         "refused by the workflow authority rule: {}",
         err.message
     );
-    assert!(
-        (truth(&pool, wf).await - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, wf).await, "row untouched");
     for c in &owned {
         assert!(is_current(&pool, *c).await, "claim {c} untouched");
     }
@@ -613,7 +619,7 @@ async fn a_stranger_cannot_deprecate_a_submitted_workflow(pool: PgPool) {
     )
     .await
     .expect("a live claims:admin grant deprecates another agent's workflow");
-    assert!((truth(&pool, other).await - 0.05).abs() < 1e-12);
+    assert!(retired(&pool, other).await);
     assert_eq!(workflow_admin_audits(&pool, admin).await, 1, "audited once");
     let audited: Option<String> = sqlx::query_scalar(
         "SELECT details->>'workflow_id' FROM security_events \
@@ -663,10 +669,7 @@ async fn a_legacy_workflow_is_deprecated_only_through_the_audited_admin_arm(pool
         "refused by the legacy rule: {}",
         err.message
     );
-    assert!(
-        (truth(&pool, wf).await - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, wf).await, "row untouched");
     for c in &owned {
         assert!(is_current(&pool, *c).await, "claim {c} untouched");
     }
@@ -760,10 +763,7 @@ async fn stdio_deprecation_needs_the_submitter(pool: PgPool) {
         "{}",
         err.message
     );
-    assert!(
-        (truth(&pool, wf).await - 0.05).abs() > 1e-6,
-        "row untouched"
-    );
+    assert!(!retired(&pool, wf).await, "row untouched");
     for c in &owned {
         assert!(is_current(&pool, *c).await, "claim {c} kept");
     }
@@ -774,7 +774,7 @@ async fn stdio_deprecation_needs_the_submitter(pool: PgPool) {
     tools::workflows::deprecate_workflow(&server, &public, params(mine, false), None)
         .await
         .expect("the stdio submitter deprecates its own workflow");
-    assert!((truth(&pool, mine).await - 0.05).abs() < 1e-12);
+    assert!(retired(&pool, mine).await);
     for c in &mine_claims {
         assert!(!is_current(&pool, *c).await, "claim {c} retired over stdio");
     }
@@ -850,14 +850,8 @@ async fn cascade_refuses_when_any_descendant_is_anothers(pool: PgPool) {
         err.message
     );
     // ALL OR NOTHING: gen0, which the caller may deprecate, is untouched too.
-    assert!(
-        (truth(&pool, gen0).await - 1.0).abs() < 1e-12,
-        "gen0 row untouched"
-    );
-    assert!(
-        (truth(&pool, gen1).await - 1.0).abs() < 1e-12,
-        "gen1 row untouched"
-    );
+    assert!(!retired(&pool, gen0).await, "gen0 row untouched");
+    assert!(!retired(&pool, gen1).await, "gen1 row untouched");
     for c in &gen0_claims {
         assert!(is_current(&pool, *c).await, "gen0 claim {c} untouched");
     }
@@ -871,7 +865,7 @@ async fn cascade_refuses_when_any_descendant_is_anothers(pool: PgPool) {
     )
     .await
     .expect("gen1's submitter deprecates gen1");
-    assert!((truth(&pool, gen1).await - 0.05).abs() < 1e-12);
+    assert!(retired(&pool, gen1).await);
 }
 
 /// The audited admin arm records one `workflows.admin_write` row PER target
@@ -914,10 +908,7 @@ async fn an_admin_cascade_audits_every_target(pool: PgPool) {
     .await
     .expect("the audited admin arm cascades over another agent's lineage");
     for wf in [gen0, gen1] {
-        assert!(
-            (truth(&pool, wf).await - 0.05).abs() < 1e-12,
-            "{wf} deprecated"
-        );
+        assert!(retired(&pool, wf).await, "{wf} deprecated");
     }
     assert_eq!(
         workflow_admin_audits(&pool, admin).await,
@@ -965,7 +956,7 @@ async fn cascade_is_transitive_and_never_climbs(pool: PgPool) {
         .expect("cascade from a0");
     for wf in [a0, a1, a2] {
         assert!(
-            (truth(&pool, wf).await - 0.05).abs() < 1e-12,
+            retired(&pool, wf).await,
             "workflow {wf} is reached by the cascade from a0"
         );
     }
@@ -991,13 +982,10 @@ async fn cascade_is_transitive_and_never_climbs(pool: PgPool) {
             .await
             .expect("cascade from b1");
     for wf in [b1, b2] {
-        assert!(
-            (truth(&pool, wf).await - 0.05).abs() < 1e-12,
-            "{wf} deprecated"
-        );
+        assert!(retired(&pool, wf).await, "{wf} deprecated");
     }
     assert!(
-        (truth(&pool, b0).await - 1.0).abs() < 1e-12,
+        !retired(&pool, b0).await,
         "the cascade never climbs to the ancestor b0"
     );
     assert!(
@@ -1097,8 +1085,8 @@ async fn an_unreadable_flat_claim_is_an_error_not_a_deprecation(pool: PgPool) {
 }
 
 /// Two deprecations of one lineage cannot both keep a step each thinks the
-/// other still runs. gen1's deprecation is held open (its truth is already
-/// 0.05, uncommitted) while gen0 is deprecated; gen0's call must wait for it
+/// other still runs. gen1's deprecation is held open (its `retired_at` is
+/// already set, uncommitted) while gen0 is deprecated; gen0's call must wait for it
 /// and then see gen1 as dead, so the step they share is retired. Without the
 /// lineage lock, gen0's call reads gen1 as live under READ COMMITTED, keeps
 /// the step, and the step is stranded current with no live workflow.
@@ -1117,7 +1105,7 @@ async fn a_concurrent_deprecation_of_the_sharing_generation_is_waited_for(pool: 
     let step = step[0];
 
     let mut held = pool.begin().await.expect("begin the held deprecation");
-    sqlx::query("UPDATE workflows SET truth_value = 0.05 WHERE id = $1")
+    sqlx::query("UPDATE workflows SET retired_at = now() WHERE id = $1")
         .bind(gen1)
         .execute(&mut *held)
         .await
@@ -1220,10 +1208,7 @@ async fn an_unauthorized_deprecation_takes_no_lineage_lock(pool: PgPool) {
         "an unauthorized caller must be refused before it locks any lineage row, but its \
          refusal waited {stranger_took:?} on a sibling generation's row lock held for {HOLD:?}"
     );
-    assert!(
-        (truth(&pool, gen0).await - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, gen0).await, "row untouched");
 
     // CALIBRATION: the submitter's call waits on the same held lock.
     let held = hold_row_lock(&pool, gen1).await;
@@ -1249,7 +1234,7 @@ async fn an_unauthorized_deprecation_takes_no_lineage_lock(pool: PgPool) {
         "calibration: an authorized deprecation locks the lineage, so it waited on the held \
          sibling lock (took {owner_took:?}, held {HOLD:?})"
     );
-    assert!((truth(&pool, gen0).await - 0.05).abs() < 1e-12);
+    assert!(retired(&pool, gen0).await);
 }
 
 /// TOCTOU. Authority is checked before the lineage lock (so a refusal costs no
@@ -1318,10 +1303,7 @@ async fn authority_is_rechecked_under_the_lineage_lock(pool: PgPool) {
         "refused by the re-check, naming the NEW submitter: {}",
         err.message
     );
-    assert!(
-        (truth(&pool, wf).await - 1.0).abs() < 1e-12,
-        "row untouched"
-    );
+    assert!(!retired(&pool, wf).await, "row untouched");
     for c in &owned {
         assert!(is_current(&pool, *c).await, "claim {c} untouched");
     }

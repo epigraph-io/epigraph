@@ -925,7 +925,10 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 117 -> 113 (backlog ec968070): the admin policy writes `record_outcome`,
 /// `resolve_challenge` and `decay_sweep` were deleted (`routes/policies.rs`
 /// 8 -> 4). No file reached zero.
-const HIGH_WATER: usize = 113;
+/// 113 -> 112 (backlog 900c2cb0): the retired `fully_private` create tier took
+/// `create_claim_core`'s sealed-submit epoch read off the raw pool
+/// (`routes/claims.rs` 7 -> 6). No file reached zero.
+const HIGH_WATER: usize = 112;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1073,7 +1076,11 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // write target through `AppState::read_as` and runs its truth, trace,
     // embedding and properties writes on one `AppState::write_as` transaction;
     // its provenance append stays on the pool.
-    ("routes/claims.rs", 7),
+    // 7 -> 6 (backlog 900c2cb0): the retired `fully_private` create tier took
+    // `create_claim_core`'s sealed-submit epoch read
+    // (`GroupKeyEpochRepository::get_current_epoch(&state.db_pool, ..)`) with
+    // it. Read off this test's own failure (`recorded 7, measured 6`).
+    ("routes/claims.rs", 6),
     // `routes/claims_query.rs` was 5 and is GONE, not zeroed: PR-28, conversion
     // shard 2, moved all five onto `AppState::read_as`. Same rule as
     // `routes/lineage.rs` below — `measure()` only ever emits non-zero entries,

@@ -16,8 +16,10 @@
 #             caller: every request gets the injected context naming the
 #             listener's own signer): the same three writes, a claims:admin
 #             tool, a read, and the principal-less caller's attempt to retire
-#             the human's item; then, on a binary that has it, the same with
-#             --allow-unauthenticated-writes (batch HTTP-id's opt-in)
+#             the human's item; then, on an OLD binary that still lists it,
+#             the same with --allow-unauthenticated-writes (batch HTTP-id's
+#             opt-in, removed by backlog 1646c653); on a binary that removed
+#             it, that the flag refuses to start, naming --jwt-secret
 #   retired   a FORMER shared signer: a listener key that served two principals
 #             (so it carries OPERATED_BY auth-lineage edges to both), then
 #             link-retired to the human through migration 107's
@@ -271,11 +273,23 @@ if want unauth; then
   echo
   echo "=== unauth: a PRINCIPAL-LESS caller on --allow-unauthenticated-http (the default) ==="
   unauth_arm unauth
+  # Backlog 1646c653 removed the opt-in. A binary that removed it hides the
+  # flag from --help and refuses to start with it; an OLD binary (the BASE side
+  # of an a/b run) still lists it, and its opt-in arm is measured as before.
   if "$BIN" --help 2>/dev/null | grep -q -- --allow-unauthenticated-writes; then
     echo "--- the same listener with --allow-unauthenticated-writes (expect: writes authored by the unlinked SIGNER; the human's item still refused)"
     unauth_arm unauthw
   else
-    echo "   (this binary has no --allow-unauthenticated-writes: every write above ran on the pre-HTTP-id listener)"
+    rm -f "$SOCK"
+    REFUSAL=$(env -u MAINTENANCE_DATABASE_URL -u EPIGRAPH_JWT_SECRET DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn \
+              timeout 30 "$BIN" --agent-key "$(run_seed unauthw)" --listen "unix:$SOCK" \
+              --allow-unauthenticated-http --allow-unauthenticated-writes 2>&1 >/dev/null); RC=$?
+    if [ "$RC" -ne 0 ] && printf '%s' "$REFUSAL" | grep -q 'allow-unauthenticated-writes was removed'; then
+      echo "   --allow-unauthenticated-writes: REFUSED at start (exit $RC), naming --jwt-secret: $(printf '%s' "$REFUSAL" | grep -c -- --jwt-secret) line(s)"
+    else
+      echo "   (this binary has no --allow-unauthenticated-writes: every write above ran on the pre-HTTP-id listener; exit $RC)"
+    fi
+    rm -f "$SOCK"
   fi
 fi
 

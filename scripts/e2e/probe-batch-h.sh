@@ -147,14 +147,14 @@ start_server() {
     # MAINTENANCE_DATABASE_URL unset and the application DSN is itself able to
     # bypass RLS: the documented fallback must NOT attach it.
     fallback_bypass) env -u MAINTENANCE_DATABASE_URL DATABASE_URL="$E2E_MAINT_DSN" RUST_LOG=warn "$BIN" \
-             --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES---allow-unauthenticated-writes} \
+             --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} \
              >> "$E2E/bh.$LABEL.log" 2>&1 & ;;
     # Authenticated HTTP (no maintenance DSN: D9).
     auth)  env -u MAINTENANCE_DATABASE_URL EPIGRAPH_JWT_SECRET="$JWT_SECRET" DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn "$BIN" \
              --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" \
              >> "$E2E/bh.$LABEL.log" 2>&1 & ;;
     none)  env -u MAINTENANCE_DATABASE_URL DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn "$BIN" \
-             --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES---allow-unauthenticated-writes} \
+             --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} \
              >> "$E2E/bh.$LABEL.log" 2>&1 & ;;
   esac
   PID=$!

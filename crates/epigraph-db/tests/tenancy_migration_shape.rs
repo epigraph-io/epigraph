@@ -1256,6 +1256,10 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         // 062's shape (`papers_tenancy.rs::paper_rows_carry_the_tier_a_shape`),
         // backfilled by that migration itself, so it has no ledger row.
         .chain(std::iter::once("papers"))
+        // Plus migration 363's `workflow_outcome_reports` (backlog 1b2a760b):
+        // each report is derived from its workflow by that migration itself,
+        // so it has no ledger row either.
+        .chain(std::iter::once("workflow_outcome_reports"))
         .collect();
     assert_eq!(
         observed, expected,
