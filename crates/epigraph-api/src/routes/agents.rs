@@ -134,6 +134,21 @@ pub struct AgentResponse {
     pub labels: Vec<String>,
     pub orcid: Option<String>,
     pub ror_id: Option<String>,
+    /// On `GET /api/v1/agents/:id` of a registered human: the document ingest
+    /// author records an admin linked to it (migration 371), each
+    /// `{agent_id, display_name, link_id}`, shown only to a reader the human
+    /// is named to. Omitted when empty, and on every other route.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub linked_identities: Vec<LinkedIdentityResponse>,
+}
+
+/// One author record linked to a human (migration 371), as
+/// [`AgentResponse::linked_identities`] lists it.
+#[derive(Serialize, Debug, Clone)]
+pub struct LinkedIdentityResponse {
+    pub agent_id: Uuid,
+    pub display_name: Option<String>,
+    pub link_id: Uuid,
 }
 
 /// Agent reputation response
@@ -157,6 +172,7 @@ impl From<Agent> for AgentResponse {
             labels: agent.labels,
             orcid: agent.orcid,
             ror_id: agent.ror_id,
+            linked_identities: Vec::new(),
         }
     }
 }
@@ -446,6 +462,7 @@ pub async fn create_agent(
         labels: vec![],
         orcid: None,
         ror_id: None,
+        linked_identities: Vec::new(),
     };
 
     Ok(Json(response))
@@ -482,8 +499,20 @@ pub async fn get_agent(
             id: id.to_string(),
         })?;
     let d = AgentDisclosureRepository::disclosure(&mut read, &[id]).await?;
+    // Migration 371's links, on the same stamped connection: empty unless the
+    // agent is a human named to this caller with a live link.
+    let linked = epigraph_db::AgentLookupRepository::linked_identities(&mut read, id).await?;
 
-    Ok(Json(redact_profile(agent, &d)))
+    let mut response = redact_profile(agent, &d);
+    response.linked_identities = linked
+        .into_iter()
+        .map(|l| LinkedIdentityResponse {
+            agent_id: l.agent_id,
+            display_name: l.display_name,
+            link_id: l.link_id,
+        })
+        .collect();
+    Ok(Json(response))
 }
 
 /// A viewer-stamped connection for `handler`, or the 500 every scoped read in
@@ -540,6 +569,7 @@ pub async fn get_agent(
         labels: vec![],
         orcid: None,
         ror_id: None,
+        linked_identities: Vec::new(),
     };
 
     Ok(Json(response))
@@ -1414,6 +1444,105 @@ pub async fn update_agent(
     Err(ApiError::ServiceUnavailable {
         service: "Agent updates require database".to_string(),
     })
+}
+
+/// Body of `POST /api/v1/admin/agents/:id/identity-links` (MCP
+/// `link_agent_identity`, backlog 9e24553e).
+#[derive(Debug, Deserialize)]
+pub struct LinkAgentIdentityRequest {
+    /// The document ingest's PERSON author record to link to the human `:id`.
+    pub ingest_agent_id: Uuid,
+    /// Why the two are the same person (recorded in the audit trail).
+    pub reason: String,
+}
+
+/// Query of `DELETE /api/v1/admin/agents/:id/identity-links/:link_id`.
+#[derive(Debug, Deserialize)]
+pub struct UnlinkAgentIdentityQuery {
+    /// Why the link is ended (recorded in the audit trail).
+    pub reason: String,
+}
+
+/// Link a document ingest's PERSON author record to the registered human
+/// `:id` (migration 371; MCP `link_agent_identity`).
+///
+/// POST /api/v1/admin/agents/:id/identity-links
+///
+/// `claims:admin` (the `RequireScopeAdmin` extractor, checked before anything
+/// is read), and the database requires the caller's principal to be a live
+/// instance admin. Runs migration 371's definer on a transaction stamped
+/// from the caller (`epigraph_db::repos::agent::AgentIdentityLinkRepository`,
+/// the code the tool runs). Display only: no edge, claim or signature is
+/// written, and the link grants no write authority. 201 with
+/// `{link_id, ingest_agent_id, human_agent_id}`. Refusals by kind (operator
+/// ruling R-55), each with the definer's coded words: 400 (AIL02..AIL05, two
+/// humans included), 403 (AIL01, and a token without `claims:admin`), 409
+/// (AIL06, the record is already linked).
+#[cfg(feature = "db")]
+pub async fn link_agent_identity(
+    State(state): State<AppState>,
+    ViewerExtractor(viewer): ViewerExtractor,
+    _admin: crate::middleware::bearer::RequireScopeAdmin,
+    Path(id): Path<Uuid>,
+    Json(request): Json<LinkAgentIdentityRequest>,
+) -> Result<
+    (
+        axum::http::StatusCode,
+        Json<epigraph_db::repos::agent::AgentIdentityLink>,
+    ),
+    ApiError,
+> {
+    let mut tx = state.write_as(&viewer, "link_agent_identity").await?;
+    let link = epigraph_db::repos::agent::AgentIdentityLinkRepository::link_conn(
+        &mut tx,
+        request.ingest_agent_id,
+        id,
+        &request.reason,
+    )
+    .await?;
+    tx.commit().await.map_err(|e| ApiError::InternalError {
+        message: format!("Failed to commit the identity link: {e}"),
+    })?;
+    Ok((axum::http::StatusCode::CREATED, Json(link)))
+}
+
+/// End the identity link `:link_id` of the human `:id` (migration 371; MCP
+/// `unlink_agent_identity`). The row stays with its unlink recorded.
+///
+/// DELETE /api/v1/admin/agents/:id/identity-links/:link_id?reason=...
+///
+/// `claims:admin` and a live instance admin, as [`link_agent_identity`]. A
+/// live link of another human is answered 404 and nothing is changed (the
+/// definer's unlink is dropped uncommitted). 200 with the ended link.
+/// Refusals, decided by the definer before the `:id` check: 400 (AIL02, and
+/// AIL07 for an unknown link), 403 (AIL01), 409 (AIL08, already unlinked,
+/// whichever human it named).
+#[cfg(feature = "db")]
+pub async fn unlink_agent_identity(
+    State(state): State<AppState>,
+    ViewerExtractor(viewer): ViewerExtractor,
+    _admin: crate::middleware::bearer::RequireScopeAdmin,
+    Path((id, link_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<UnlinkAgentIdentityQuery>,
+) -> Result<Json<epigraph_db::repos::agent::AgentIdentityLink>, ApiError> {
+    let mut tx = state.write_as(&viewer, "unlink_agent_identity").await?;
+    let ended = epigraph_db::repos::agent::AgentIdentityLinkRepository::unlink_conn(
+        &mut tx,
+        link_id,
+        &query.reason,
+    )
+    .await?;
+    if ended.human_agent_id != id {
+        // Dropped without a commit: the unlink is rolled back.
+        return Err(ApiError::NotFound {
+            entity: "IdentityLink".to_string(),
+            id: link_id.to_string(),
+        });
+    }
+    tx.commit().await.map_err(|e| ApiError::InternalError {
+        message: format!("Failed to commit the identity unlink: {e}"),
+    })?;
+    Ok(Json(ended))
 }
 
 #[cfg(test)]

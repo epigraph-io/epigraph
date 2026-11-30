@@ -2893,6 +2893,19 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // (fail CLOSED, loud). Disarmed it reads only the switch and returns.
     ("epigraph_require_agent_scope", 370),
     ("epigraph_require_session_agent_scope", 370),
+    // 371 (backlog 44146638), the agent identity links: the shared admin gate,
+    // the link and unlink verbs and the live-link reader. All four read the
+    // FORCEd `agent_identity_links` (and the gate the FORCEd
+    // `role_assignments`, the verbs the FORCEd `edges`) through
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner the
+    // gate finds no assignment and refuses AIL01, the verbs' writes meet the
+    // privileged policies and are refused, and the reader returns no link:
+    // fail CLOSED (no link is made, and every card reads as unlinked), quiet
+    // for the reader, which this entry reports.
+    ("epigraph_agent_identity_link_admin", 371),
+    ("epigraph_link_agent_identity", 371),
+    ("epigraph_unlink_agent_identity", 371),
+    ("epigraph_agent_identity_links_of", 371),
     // 375 (backlog ccb47d69), the claims embedding outbox: a deferred trigger
     // function that, at a claim's COMMIT, re-reads the FORCEd `claims` row and
     // inserts one `embedding_generation` row into `jobs`, both through
@@ -4352,6 +4365,31 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_require_session_agent_scope",
         "public.epigraph_require_session_agent_scope(uuid, text)",
         true,
+    ),
+    // 371: the identity-link verbs and reader are called on the request DSN
+    // (the admin routes and tools, the agent card and find_agent); without the
+    // grant every link is 42501 and every card read fails. The admin gate they
+    // share is internal: an app grant would only let a session ask whether it
+    // is a custodian.
+    (
+        "epigraph_link_agent_identity",
+        "public.epigraph_link_agent_identity(uuid, uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_unlink_agent_identity",
+        "public.epigraph_unlink_agent_identity(uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_agent_identity_links_of",
+        "public.epigraph_agent_identity_links_of(uuid[])",
+        true,
+    ),
+    (
+        "epigraph_agent_identity_link_admin",
+        "public.epigraph_agent_identity_link_admin()",
+        false,
     ),
     // 375: the claims embedding outbox's trigger function. Fired by its
     // trigger on every role's claim insert (a trigger's firing checks no

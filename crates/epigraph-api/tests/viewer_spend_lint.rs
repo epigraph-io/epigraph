@@ -233,14 +233,32 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // untenanted: the agent rows (`agents` is USING (true)); their name, ORCID
     // and ROR id are nulled through the stamped disclosure (migration 309,
-    // `AgentDisclosureRepository::disclosure` on `read_as(viewer)`).
+    // `AgentDisclosureRepository::disclosure` on `read_as(viewer)`). stamped:
+    // the human's identity links (migration 371), read through
+    // `epigraph_agent_identity_links_of` on the same `read_as(viewer)`
+    // connection, which withholds a link whose human the stamp may not see
+    // named.
     (
         "agents.rs",
         "get_agent",
         &[
             "AgentDisclosureRepository::disclosure",
+            "AgentLookupRepository::linked_identities",
             "AgentRepository::get_by_id",
         ],
+    ),
+    // stamped: the admin identity-link verbs (migration 371) run on the
+    // handler's `write_as(viewer)` transaction; the definer reads the stamped
+    // principal for its admin gate and returns only the link it wrote.
+    (
+        "agents.rs",
+        "link_agent_identity",
+        &["AgentIdentityLinkRepository::link_conn"],
+    ),
+    (
+        "agents.rs",
+        "unlink_agent_identity",
+        &["AgentIdentityLinkRepository::unlink_conn"],
     ),
     // stamped: `GET /agents/me` (backlog 076e94cc) reads only the principal's
     // OWN agent row, the one the token acts as, on `read_as(viewer)`; the id

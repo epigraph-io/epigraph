@@ -2424,6 +2424,10 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // that creates them; no tenancy columns (a record's tenancy is its
     // paper's), so reached through PAPER_INGEST_RECORD_TABLES below.
     "paper_ingest_records",
+    // Agent identity links (371, backlog 44146638): FORCEd by the migration
+    // that creates them; no tenancy columns, so reached through
+    // AGENT_IDENTITY_TABLES below.
+    "agent_identity_links",
 ];
 
 /// The ten non-`tier_a` members 079 FORCEs, named so the arithmetic below is
@@ -2515,6 +2519,9 @@ const AGENT_IDENTITY_TABLES: &[&str] = &[
     "agent_prompt_blobs",
     "agent_prompt_snapshots",
     "agent_succession",
+    // Migration 371 (backlog 44146638): the admin-approved links from an
+    // ingest author record to its human, FORCEd at creation, the same kind.
+    "agent_identity_links",
 ];
 
 /// The role-to-group bindings, which migration 165 creates and FORCEs. An

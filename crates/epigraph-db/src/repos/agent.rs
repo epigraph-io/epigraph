@@ -3136,6 +3136,237 @@ impl AgentRepository {
     }
 }
 
+/// One row of migration 371's `agent_identity_links` as the verbs return it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct AgentIdentityLink {
+    /// The link's id (the unlink handle).
+    pub link_id: Uuid,
+    /// The document ingest's person author record.
+    pub ingest_agent_id: Uuid,
+    /// The registered human it belongs to.
+    pub human_agent_id: Uuid,
+}
+
+/// A LIVE identity link, as migration 371's reader returns it to a session
+/// that may see its human named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveAgentIdentityLink {
+    /// The link's id.
+    pub link_id: Uuid,
+    /// The document ingest's person author record.
+    pub ingest_agent_id: Uuid,
+    /// The registered human it belongs to.
+    pub human_agent_id: Uuid,
+    /// When the link was made.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Migration 371's admin-only, audited, reversible side link from a document
+/// ingest's PERSON author record to the registered human it belongs to
+/// (backlog 44146638, split 1/3 of a53ac5ca).
+///
+/// Display only: the agent card and `find_agent` read live links
+/// ([`Self::live_links_conn`]); nothing else does, so a link grants no
+/// write authority (no supersede, countersign, retract or evidence right over
+/// the record's claims, papers or edges), and neither verb writes an edge, a
+/// claim or a signature. Each verb runs on the CALLER's stamped transaction;
+/// the definer decides who may (a live instance admin) and records one
+/// `platform.custodial_act` audit row.
+///
+/// Reached as `epigraph_db::repos::agent::AgentIdentityLinkRepository`.
+pub struct AgentIdentityLinkRepository;
+
+/// Map migration 371's refusals (`AIL01`..`AIL09`) to designed refusals of the
+/// kind the refusal-code registry gives them.
+fn map_identity_link_error(e: sqlx::Error) -> DbError {
+    DbError::from_definer(e, crate::refusal_codes::Family::Ail)
+}
+
+impl AgentIdentityLinkRepository {
+    /// Link `ingest` (a document ingest's person author record) to `human` (a
+    /// registered human), through migration 371's
+    /// `epigraph_link_agent_identity`, on `conn` (a transaction stamped from
+    /// the caller's viewer; the caller commits).
+    ///
+    /// The definer cannot compute BLAKE3 (migration 230's header), so the key
+    /// arms of its `AIL03` are decided here, with the same code, after the
+    /// definer accepted the call and before it is kept: the record's key must
+    /// be the ingest's name- or ORCID-derived author key (`did_key_for_author`
+    /// of its stored name or ORCID), and never a system role's legacy
+    /// public-constant key (which 230 classes seed-derived too). The shapes
+    /// SQL can see (an `org:` organization node, a `derived` key such as the
+    /// unkeyed LLM identity, an LLM profile) are the definer's own `AIL03`
+    /// arms. A refusal here rolls the definer's row and audit back (a
+    /// savepoint), so `conn` must be in a transaction.
+    ///
+    /// # Errors
+    /// `DbError::Refused`: `Authority` for a caller that is not a live instance
+    /// admin (AIL01); `Input` for a missing argument or blank reason (AIL02), an
+    /// ingest side that is not a person author record created by document
+    /// ingest (AIL03), a human side that is not a registered human (AIL04), or
+    /// an ingest side that is a human principal (AIL05: two humans); `State`
+    /// when the record already has a live link (AIL06). Nothing is changed on
+    /// any of them. `DbError::QueryFailed` otherwise.
+    pub async fn link_conn(
+        conn: &mut sqlx::PgConnection,
+        ingest: Uuid,
+        human: Uuid,
+        reason: &str,
+    ) -> Result<AgentIdentityLink, DbError> {
+        // The definer decides first (the admin gate, then every SQL-decidable
+        // refusal), under a savepoint, so a non-admin learns nothing and two
+        // humans answer the definer's AIL05; the key arms then decide on the
+        // row the definer accepted, and a refusal there rolls the link and its
+        // audit row back to the savepoint. A savepoint also refuses an
+        // autocommit connection (25P01), where nothing could be rolled back.
+        sqlx::query("SAVEPOINT epigraph_identity_link")
+            .execute(&mut *conn)
+            .await?;
+        let linked: Result<(Uuid, Uuid, Uuid), DbError> = sqlx::query_as(
+            "SELECT link_id, ingest_agent_id, human_agent_id \
+               FROM public.epigraph_link_agent_identity($1, $2, $3)",
+        )
+        .bind(ingest)
+        .bind(human)
+        .bind(reason)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_identity_link_error);
+        let refused = match &linked {
+            Err(_) => None,
+            Ok(_) => Self::author_key_refusal(&mut *conn, ingest).await?,
+        };
+        if linked.is_err() || refused.is_some() {
+            sqlx::query("ROLLBACK TO SAVEPOINT epigraph_identity_link")
+                .execute(&mut *conn)
+                .await?;
+        }
+        sqlx::query("RELEASE SAVEPOINT epigraph_identity_link")
+            .execute(&mut *conn)
+            .await?;
+        if let Some(message) = refused {
+            return Err(DbError::Refused {
+                kind: crate::errors::RefusalKind::Input,
+                message,
+            });
+        }
+        let (link_id, ingest_agent_id, human_agent_id) = linked?;
+        Ok(AgentIdentityLink {
+            link_id,
+            ingest_agent_id,
+            human_agent_id,
+        })
+    }
+
+    /// The key arms of `AIL03` the definer cannot decide (no BLAKE3 in
+    /// PostgreSQL): the record's key must be the document ingest's name- or
+    /// ORCID-derived author key of its stored name or ORCID, and never a
+    /// system role's legacy public-constant key. `Some(message)` refuses.
+    async fn author_key_refusal(
+        conn: &mut sqlx::PgConnection,
+        ingest: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        let row: Option<(Vec<u8>, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT public_key, display_name, orcid FROM agents WHERE id = $1")
+                .bind(ingest)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some((public_key, name, orcid)) = row else {
+            return Ok(Some(format!(
+                "AIL02: no agent {ingest}; nothing was changed"
+            )));
+        };
+        if <[u8; 32]>::try_from(public_key.as_slice())
+            .is_ok_and(|k| crate::is_reserved_author_key(&k))
+        {
+            return Ok(Some(format!(
+                "AIL03: {ingest} holds a system role's legacy public-constant key, not a person \
+                 author record created by document ingest; nothing was changed"
+            )));
+        }
+        let (by_name, by_orcid) = crate::repos::agent_lookup::derived_key_evidence(
+            &public_key,
+            name.as_deref(),
+            orcid.as_deref(),
+        );
+        if by_name || by_orcid {
+            Ok(None)
+        } else {
+            Ok(Some(format!(
+                "AIL03: {ingest} has no name- or ORCID-derived author key (the document \
+                 ingest's did_key_for_author of its name or ORCID), so it is not a person \
+                 author record created by document ingest; nothing was changed"
+            )))
+        }
+    }
+
+    /// Unlink `link` through migration 371's `epigraph_unlink_agent_identity`
+    /// on `conn` (stamped; the caller commits): the row stays, with its revoke
+    /// stamped, and the record may be linked again.
+    ///
+    /// # Errors
+    /// `DbError::Refused`: `Authority` (AIL01) as [`Self::link_conn`]; `Input`
+    /// for a missing argument or blank reason (AIL02) or an unknown link
+    /// (AIL07); `State` for a link already unlinked (AIL08).
+    /// `DbError::QueryFailed` otherwise.
+    pub async fn unlink_conn(
+        conn: &mut sqlx::PgConnection,
+        link: Uuid,
+        reason: &str,
+    ) -> Result<AgentIdentityLink, DbError> {
+        let (link_id, ingest_agent_id, human_agent_id): (Uuid, Uuid, Uuid) = sqlx::query_as(
+            "SELECT link_id, ingest_agent_id, human_agent_id \
+               FROM public.epigraph_unlink_agent_identity($1, $2)",
+        )
+        .bind(link)
+        .bind(reason)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_identity_link_error)?;
+        Ok(AgentIdentityLink {
+            link_id,
+            ingest_agent_id,
+            human_agent_id,
+        })
+    }
+
+    /// The live links with either side in `agents` (at most 200), each only
+    /// when the session `conn` is stamped as may see the link's human NAMED
+    /// (migration 309's rule) or is privileged; otherwise the link is withheld
+    /// entirely, so a card reads exactly as without it.
+    ///
+    /// # Errors
+    /// `DbError::Refused { Input }` for more than 200 ids (AIL02);
+    /// `DbError::QueryFailed` otherwise.
+    pub async fn live_links_conn(
+        conn: &mut sqlx::PgConnection,
+        agents: &[Uuid],
+    ) -> Result<Vec<LiveAgentIdentityLink>, DbError> {
+        if agents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(Uuid, Uuid, Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT link_id, ingest_agent_id, human_agent_id, created_at \
+               FROM public.epigraph_agent_identity_links_of($1::uuid[])",
+        )
+        .bind(agents)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_identity_link_error)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(link_id, ingest_agent_id, human_agent_id, created_at)| LiveAgentIdentityLink {
+                    link_id,
+                    ingest_agent_id,
+                    human_agent_id,
+                    created_at,
+                },
+            )
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod author_naming_tests {
     use super::{AuthorNaming, AuthorNamingFacts};

@@ -338,6 +338,11 @@ pub const REGISTRY: &[RefusalCode] = &[
     // 42501, answered by the REST and MCP error mappings (any write path can
     // reach it).
     in_42501(AGENT_SCOPE_REFUSED, Answer::Route),
+    // Migration 371: the agent identity link verbs and their table's guard
+    // (AIL09, reached by no application session).
+    prefix("AIL01", AUTHORITY), prefix("AIL02", INPUT), prefix("AIL03", INPUT),
+    prefix("AIL04", INPUT), prefix("AIL05", INPUT), prefix("AIL06", STATE),
+    prefix("AIL07", INPUT), prefix("AIL08", STATE), prefix("AIL09", STATE),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
@@ -358,6 +363,8 @@ pub enum Family {
     Tgp,
     /// `PSDnn`, migration 377: the set-once `papers.source_digest`.
     Psd,
+    /// `AILnn`, migration 371: the agent identity links.
+    Ail,
 }
 
 impl Family {
@@ -369,6 +376,7 @@ impl Family {
             Self::Bug => "BUG",
             Self::Tgp => "TGP",
             Self::Psd => "PSD",
+            Self::Ail => "AIL",
         }
     }
 

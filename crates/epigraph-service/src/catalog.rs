@@ -275,6 +275,12 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("backfill_embeddings", CLAIMS_ADMIN),
     ("recompute_beliefs", CLAIMS_ADMIN),
     ("sweep_semantic_duplicates", CLAIMS_ADMIN),
+    // Migration 371 (backlog 9e24553e): an instance admin links a document
+    // ingest's person author record to its registered human, and ends the
+    // link. Admin on both transports (the REST twins in routes/mcp_twins.rs
+    // TWINS); the definer also requires a live instance admin.
+    ("link_agent_identity", CLAIMS_ADMIN),
+    ("unlink_agent_identity", CLAIMS_ADMIN),
 ];
 
 /// Who is asking for the manifest, as [`listed`] needs it.

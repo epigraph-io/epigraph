@@ -844,6 +844,17 @@ pub fn create_router_with_extensions(
             "/api/v1/admin/clients/:id/approve",
             post(admin::approve_client),
         )
+        // Agent identity links (migration 371, backlog 9e24553e): claims:admin,
+        // and the definer requires a live instance admin. MCP twins
+        // `link_agent_identity` / `unlink_agent_identity` (mcp_twins::TWINS).
+        .route(
+            "/api/v1/admin/agents/:id/identity-links",
+            post(agents::link_agent_identity),
+        )
+        .route(
+            "/api/v1/admin/agents/:id/identity-links/:link_id",
+            delete(agents::unlink_agent_identity),
+        )
         // entity_types registry: register a non-core type (entity-types:write scope)
         .route(
             "/api/v1/admin/entity-types",

@@ -849,6 +849,21 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ("agent_lookup.rs", "find_agent", &["scoped"]),
     // opener: `scoped`.
     ("agent_lookup.rs", "get_agent", &["scoped"]),
+    // write: `AgentIdentityLinkRepository::link_conn` (migration 371's admin
+    // definer, which reads the stamped principal); opener: `scoped`, whose
+    // `begin_as(viewer)` stamps the transaction.
+    (
+        "agent_lookup.rs",
+        "link_agent_identity",
+        &["AgentIdentityLinkRepository::link_conn", "scoped"],
+    ),
+    // write: `AgentIdentityLinkRepository::unlink_conn`; opener: `scoped`, as
+    // `link_agent_identity`.
+    (
+        "agent_lookup.rs",
+        "unlink_agent_identity",
+        &["AgentIdentityLinkRepository::unlink_conn", "scoped"],
+    ),
     // write: `MassFunctionRepository::retract_conn`; opener:
     // `claim_helper::begin_author_stamped_tx`.
     (

@@ -393,6 +393,15 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          paper or its agent, by the foreign keys' cascade. Under FORCE the absent DELETE \
          policy default-denies every non-superuser role, and 366 grants DELETE to nobody.",
     ),
+    (
+        "agent_identity_links",
+        "DELETE",
+        "An agent identity link (371) is ended by its revoke stamp, never deleted: the row is \
+         the record that an admin linked an ingest author record to a person, and when it \
+         was unlinked. Under FORCE the absent DELETE policy default-denies every \
+         non-superuser role, 371 grants DELETE to nobody, and its guard refuses DELETE and \
+         TRUNCATE for every role, a superuser included, short of disabling triggers.",
+    ),
 ];
 
 /// Every relation the migrations FORCE.
@@ -477,6 +486,8 @@ const PROTECTED: &[&str] = &[
     "agent_scopes",
     // Migration 366 (backlog b7354adc): the same posture, privileged policies only.
     "paper_ingest_records",
+    // Migration 371 (backlog 44146638): 356's posture, privileged policies only.
+    "agent_identity_links",
 ];
 
 // ===========================================================================
@@ -2189,6 +2200,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
         "migration 376 (backlog 8173292a): the papers whose key an operator marked \
          unresolved; REVOKE ALL from epigraph_app, written and cleared by the 376 \
          maintenance definers only",
+    ),
+    (
+        "agent_identity_links",
+        "migration 371 (backlog 44146638): which ingest author record an admin linked to \
+         which person; REVOKE ALL from epigraph_app, written through the two admin verbs and \
+         read through epigraph_agent_identity_links_of only",
     ),
 ];
 

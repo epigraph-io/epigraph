@@ -8,6 +8,8 @@
 //! | `GET /api/v1/claims/undecomposed?limit=&offset=` | `query_undecomposed_claims` |
 //! | `GET /api/v1/claims/:id/verify` | `verify_claim` |
 //! | `GET /api/v1/alternative-sets/suggestions?target_claim_id=&min_pair_strength=&exclude_settled=&surface_reconsiderations=` | `suggest_alternative_sets` |
+//! | `POST /api/v1/admin/agents/:id/identity-links` (in `routes::agents`) | `link_agent_identity` |
+//! | `DELETE /api/v1/admin/agents/:id/identity-links/:link_id` (in `routes::agents`) | `unlink_agent_identity` |
 //!
 //! # One implementation, two surfaces
 //!
@@ -56,9 +58,9 @@ use epigraph_mcp::types::{
 };
 
 /// Every twin here: its route, and the MCP tool it answers for. Each tool's
-/// `scope_map` entry must be `claims:read`, the scope
-/// [`require_claims_read`] checks (unit test
-/// `every_twin_requires_its_tools_scope`).
+/// `scope_map` entry must be the scope its route checks: `claims:read`
+/// ([`require_claims_read`]) for the read twins, `claims:admin` for a route
+/// under `/api/v1/admin/` (unit test `every_twin_requires_its_tools_scope`).
 pub const TWINS: &[(&str, &str)] = &[
     ("POST /api/v1/ingest/structure-source", "structure_source"),
     (
@@ -73,6 +75,18 @@ pub const TWINS: &[(&str, &str)] = &[
     (
         "GET /api/v1/alternative-sets/suggestions",
         "suggest_alternative_sets",
+    ),
+    // Migration 371 (backlog 9e24553e): the identity-link admin pair. Their
+    // handlers live in `routes::agents` and call the repository the tools
+    // call (`epigraph_db::repos::agent::AgentIdentityLinkRepository`); they
+    // require `claims:admin`, as their `scope_map` entries do.
+    (
+        "POST /api/v1/admin/agents/:id/identity-links",
+        "link_agent_identity",
+    ),
+    (
+        "DELETE /api/v1/admin/agents/:id/identity-links/:link_id",
+        "unlink_agent_identity",
     ),
 ];
 
@@ -202,15 +216,22 @@ mod tests {
     use super::*;
 
     /// A twin requires exactly its tool's scope. `require_claims_read` checks
-    /// `claims:read`; a tool whose `scope_map` entry moves fails here rather
-    /// than leaving its HTTP twin weaker or stronger than it.
+    /// `claims:read`, and an admin route (`/api/v1/admin/`) `claims:admin`; a
+    /// tool whose `scope_map` entry moves fails here rather than leaving its
+    /// HTTP twin weaker or stronger than it.
     #[test]
     fn every_twin_requires_its_tools_scope() {
         for (route, tool) in TWINS {
+            let path = route.split_once(' ').map_or(*route, |(_, p)| p);
+            let expected = if path.starts_with("/api/v1/admin/") {
+                epigraph_core::canonical_scopes::CLAIMS_ADMIN
+            } else {
+                "claims:read"
+            };
             assert_eq!(
                 epigraph_mcp::scope_map::required_scope(tool),
-                Some("claims:read"),
-                "{route} answers for `{tool}` and checks claims:read"
+                Some(expected),
+                "{route} answers for `{tool}` and checks {expected}"
             );
         }
     }

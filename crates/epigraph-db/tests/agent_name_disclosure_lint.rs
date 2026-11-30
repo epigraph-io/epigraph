@@ -118,6 +118,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "epigraph-db/src/repos/agent.rs",
+        "author_key_refusal",
+        "an internal check (migration 371's AIL03 key arms): reads the raw name and ORCID only to \
+         recompute the ingest's derived author key and compare it with the stored key; returns a \
+         refusal that names the agent's id, never its name or ORCID",
+    ),
+    (
+        "epigraph-db/src/repos/agent.rs",
         "ensure_for_client",
         "the PROVISIONING writer (spec 9): reads the locked client row and the agent it adopts; \
          returns the caller's OWN principal, never another agent's identity",

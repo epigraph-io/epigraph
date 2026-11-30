@@ -217,6 +217,12 @@ const EXCLUDED: &[(&str, &str)] = &[
          definer trigger), and no elevated read arm is added, so an elevated session reads only \
          what its tenancy admits",
     ),
+    (
+        "agent_identity_links",
+        "agent identity links (371): written only through the two audited admin verbs, read \
+         only through epigraph_agent_identity_links_of, which shows a link only where its \
+         human is named to the session; a link confers no read and widens nothing",
+    ),
 ];
 
 /// THE READ-PATH WRITE CENSUS (plan §1.5), checked in. An elevated READ breaks
