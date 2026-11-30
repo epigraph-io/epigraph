@@ -274,6 +274,110 @@ class TestEquationsTex(unittest.TestCase):
 
 
 
+_CNXML_HEAD = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<document xmlns="http://cnx.rice.edu/cnxml" xmlns:md="http://cnx.rice.edu/mdml" '
+    'xmlns:m="http://www.w3.org/1998/Math/MathML" class="">'
+    "<title>Edge</title><metadata><md:content-id>m1</md:content-id></metadata>"
+    "<content><section><title>Edge</title>"
+)
+_CNXML_TAIL = "</section></content></document>"
+
+
+class TestTexModeKeepsTheOffModeStructure(unittest.TestCase):
+    """The parsers' length / transitional / heading gates are evaluated on the
+    off-mode text, so --equations=tex keeps exactly the sections and
+    paragraphs the default keeps and changes only their text. Each input sits
+    next to a gate so the rendered TeX alone would move it across."""
+
+    def _module(self, para_xml: str, equations: str):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "index.cnxml"
+            path.write_text(_CNXML_HEAD + para_xml + _CNXML_TAIL)
+            return extract_textbook.parse_module(path, equations=equations)
+
+    def _cnxml_paragraphs(self, para_xml: str, equations: str) -> list[str]:
+        mod = self._module(para_xml, equations)
+        chapter = extract_textbook.Chapter(title="C", chapter_number=1, module_ids=[mod.module_id])
+        section = extract_textbook._module_to_section(mod, chapter, "Book")
+        return [] if section is None else [p.text for p in section.paragraphs]
+
+    def _off_len(self, para_xml: str) -> int:
+        (block,) = self._module(para_xml, "off").content_blocks or [{"text": ""}]
+        return len(block["text"])
+
+    def test_cnxml_50_char_block_gate_uses_the_off_text(self):
+        # 54 chars off ("[equation]"), 47 in tex ("$F$"): kept in both modes.
+        shrink = '<para id="a">The force on the charge is written here as <m:math><m:mi>F</m:mi></m:math>.</para>'
+        # 30 chars off, 53 in tex: dropped in both modes.
+        grow = ('<para id="b">The relation <m:math alttext="E^{2}=(pc)^{2}+(m_{0}c^{2})^{2}">'
+                "<m:mi>E</m:mi></m:math> holds.</para>")
+        for xml, kept in ((shrink, 1), (grow, 0)):
+            with self.subTest(xml=xml):
+                off = self._module(xml, "off").content_blocks
+                tex = self._module(xml, "tex").content_blocks
+                self.assertEqual((len(off), len(tex)), (kept, kept))
+        self.assertIn("as $F$.", self._module(shrink, "tex").content_blocks[0]["text"])
+
+    def test_cnxml_80_char_paragraph_gate_uses_the_off_text(self):
+        # 83 chars off, 76 in tex: a paragraph in both modes.
+        shrink = ('<para id="a">The net force on the small test charge in this setup is written '
+                  "as <m:math><m:mi>F</m:mi></m:math> here.</para>")
+        # 58 chars off, 81 in tex: no paragraph in either mode.
+        grow = ('<para id="b">The relativistic energy of a moving body obeys '
+                '<m:math><m:semantics><m:mi>E</m:mi><m:annotation encoding="TeX">'
+                "E^{2}=(pc)^{2}+(m_{0}c^{2})^{2}</m:annotation></m:semantics></m:math>.</para>")
+        self.assertTrue(80 <= self._off_len(shrink) < 87 and 50 <= self._off_len(grow) < 80)
+        for xml, kept in ((shrink, 1), (grow, 0)):
+            with self.subTest(xml=xml):
+                self.assertEqual(len(self._cnxml_paragraphs(xml, "off")), kept)
+                self.assertEqual(len(self._cnxml_paragraphs(xml, "tex")), kept)
+        (text,) = self._cnxml_paragraphs(shrink, "tex")
+        self.assertTrue(text.endswith("written as $F$ here."), text)
+
+    def test_cnxml_transitional_filter_uses_the_off_text(self):
+        # Off: one period and a leading "See" -> transitional, dropped. The
+        # rendered TeX adds three periods, which alone would make it pass.
+        xml = ('<para id="t">See the figure for the field strength measured at each of the probe '
+               'positions, which is <m:math alttext="E = 1.5, 2.5, 3.5"><m:mi>E</m:mi></m:math>.</para>')
+        self.assertGreaterEqual(self._off_len(xml), 80)
+        self.assertEqual(self._cnxml_paragraphs(xml, "off"), [])
+        self.assertEqual(self._cnxml_paragraphs(xml, "tex"), [])
+
+    def _html_sections(self, body: str, equations: str) -> list[tuple[str, str]]:
+        html = f"<html><body><h1>T</h1>{body}</body></html>"
+        doc = extract_html.html_to_document_extraction(html, ARXIV_URL, equations=equations).to_dict()
+        return [(s["title"], s["paragraphs"][0]["text"]) for s in doc["sections"]]
+
+    def test_html_50_char_section_gate_uses_the_off_text(self):
+        # Under 50 chars of prose; the alttext alone would carry it past 50.
+        body = ("<section><h2>Short</h2><p>Mass and energy obey "
+                "<math alttext='E^{2}=(pc)^{2}+(m_{0}c^{2})^{2}'><mi>E</mi></math>.</p></section>")
+        self.assertEqual(self._html_sections(body, "off"), [])
+        self.assertEqual(self._html_sections(body, "tex"), [])
+
+    def test_html_math_only_heading_does_not_open_a_section(self):
+        prose = "This paragraph carries well over fifty characters of ordinary prose text."
+        body = (f"<section><h2>Intro</h2><p>{prose}</p>"
+                "<h2><math alttext='x'><mi>x</mi></math></h2>"
+                f"<p>{prose} Again, with <math alttext='y^2'><mi>y</mi></math> inline.</p></section>")
+        off = self._html_sections(body, "off")
+        tex = self._html_sections(body, "tex")
+        self.assertEqual([t for t, _ in off], ["Intro"])
+        self.assertEqual([t for t, _ in tex], ["Intro"])
+        self.assertIn("with $y^2$ inline.", tex[0][1])
+
+    def test_html_author_blob_ignores_math(self):
+        # A TeX comma in an author block would otherwise split off an author.
+        html = ("<html><body><h1>T</h1><div class='authors'>Ann Lee <math alttext='a, b'>"
+                "<mi>a</mi></math></div><section><h2>A</h2><p>This paragraph carries well "
+                "over fifty characters of ordinary prose text.</p></section></body></html>")
+        for equations in ("off", "tex"):
+            with self.subTest(equations=equations):
+                doc = extract_html.html_to_document_extraction(html, ARXIV_URL, equations=equations).to_dict()
+                self.assertEqual([a["name"] for a in doc["source"]["authors"]], ["Ann Lee"])
+
+
 class TestRenderMath(unittest.TestCase):
     """The shapes the fixtures do not reach."""
 

@@ -25,7 +25,9 @@ onto the live hierarchical DocumentExtraction (crates/epigraph-ingest/src/docume
     --equations=tex keeps each equation inline as $<tex>$ (alttext, a TeX
     annotation, or linearised presentation MathML; '[equation]' when it cannot
     be linearised; see lib/mathml.py) and records equation_mode: tex in the
-    metadata. Paragraph boundaries are the same in both modes.
+    metadata. The paragraph gates (the 50- and 80-character minimums and the
+    transitional filter) are evaluated on the off-mode text, so both modes
+    keep the same paragraphs; only their text differs.
 
 Usage:
     git clone --depth 1 https://github.com/openstax/osbooks-college-physics.git /tmp/phys
@@ -217,13 +219,19 @@ def _extract_content_blocks(element, module: Module, section_title: str = "", eq
                                     equations=equations)
         elif tag == "para":
             text = _extract_text(child, equations).strip()
-            if len(text) >= 50:
-                module.content_blocks.append({
+            # Every length / transitional gate is evaluated on the off-mode
+            # text, so equations="tex" keeps exactly the paragraphs "off" keeps.
+            gate_text = text if equations == "off" else _extract_text(child).strip()
+            if len(gate_text) >= 50:
+                block = {
                     "type": "paragraph",
                     "id": child.get("id", ""),
                     "text": text,
                     "section": section_title,
-                })
+                }
+                if equations != "off":
+                    block["gate_text"] = gate_text
+                module.content_blocks.append(block)
         elif tag == "table":
             caption_el = child.find("cnxml:caption", NS)
             caption = _extract_text(caption_el, equations) if caption_el is not None else ""
@@ -298,7 +306,8 @@ def _module_to_section(module: Module, chapter: Chapter, book_title: str) -> Sec
     for block in module.content_blocks:
         if block["type"] == "paragraph":
             text = block["text"]
-            if len(text) < 80 or _is_transitional(text):
+            gate_text = block.get("gate_text", text)  # off-mode text (see _extract_content_blocks)
+            if len(gate_text) < 80 or _is_transitional(gate_text):
                 continue
             paragraphs.append(ParagraphOut(
                 text=text, confidence=0.85, methodology="textbook_assertion",

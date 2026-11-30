@@ -9,7 +9,10 @@ CNXML) behind their `--equations` option (backlog 3b8df970):
     default would mint new paragraph hashes on re-ingest of an already-ingested
     document.
   * `tex`: each <math> becomes `$<tex>$`, and the parser records
-    `equation_mode: tex` in the extraction metadata.
+    `equation_mode: tex` in the extraction metadata. Each parser evaluates
+    its structural gates (minimum lengths, empty headings, ...) on the
+    off-mode text, so tex mode keeps the same sections and paragraphs and
+    changes only their text.
 
 `render_math` picks, in order:
   1. the `alttext` attribute (arXiv/LaTeXML carries the author's TeX there);
