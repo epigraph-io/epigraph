@@ -745,6 +745,15 @@ pub async fn auto_wire_ds_for_claim(
 ///   `COALESCE(pignistic_prob, truth_value)`, so a caller that does not seed
 ///   (a non-owner attaching to a public claim, `backfill_factors`) still has a
 ///   prior to clamp to.
+///
+/// # Whose evidence moves the claim (backlog a984d3ad)
+///
+/// This function combines every writer's BBA into the claim's DS cache; it
+/// does not decide whether the caller may move `truth_value`. Its MCP caller
+/// `tools::claims::update_with_evidence` decides that by group (the
+/// same-team evidence rule in its doc): a writer of the claim's owner group
+/// moves `truth_value` whether or not it authored the claim, and anyone else
+/// (seeding nothing, `seed_truth_prior = false`) leaves it the owner's.
 #[allow(clippy::too_many_arguments)]
 pub async fn auto_wire_ds_update(
     conn: &mut sqlx::PgConnection,

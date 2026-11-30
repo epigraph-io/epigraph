@@ -52,7 +52,7 @@ use epigraph_mcp::tools::alternative_sets::{
 };
 use epigraph_mcp::types::{
     CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, QueryUndecomposedClaimsParams,
-    StructureSourceParams, UndecomposedClaimResponse, VerifyResponse,
+    StructureSourceParams, UndecomposedClaimResponse,
 };
 
 /// Every twin here: its route, and the MCP tool it answers for. Each tool's
@@ -165,7 +165,7 @@ pub async fn verify_claim(
     State(state): State<AppState>,
     auth_ctx: Option<Extension<AuthContext>>,
     Path(claim_id): Path<String>,
-) -> Result<Json<VerifyResponse>, ApiError> {
+) -> Result<Json<epigraph_mcp::tools::claims::VerifyClaimReport>, ApiError> {
     require_claims_read(auth_ctx, "verify_claim")?;
     let id = epigraph_mcp::errors::parse_uuid(&claim_id).map_err(from_tool)?;
     let mut read = super::open_scoped_read(&state, &viewer, "verify_claim").await?;

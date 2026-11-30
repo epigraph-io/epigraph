@@ -1429,6 +1429,16 @@ pub async fn get_claim(
 /// recomputing a compound digest from an inferred seed would reintroduce
 /// exactly that, one level deeper. The workflow seed is read off the graph, and
 /// a match against it requires a blake3 preimage of the stored digest.
+///
+/// # A sealed claim is reported as sealed, not as tampered (backlog 0a6ce179)
+///
+/// The seal (`PrivatizationRepository::seal_claims_conn`) replaces the body
+/// with an id sentinel, the digest with BLAKE3 of the CIPHERTEXT, and the
+/// signature with the server's v1 signature over that digest (backlog
+/// aa366aa6, migration 357). Compared as a plain row, every sealed claim
+/// reported `mismatch`, the tampering signal. See [`VerifyClaimReport`] for
+/// what a sealed row reports to a member of the sealing group and to anyone
+/// else who reads it.
 pub async fn verify_claim(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1459,7 +1469,7 @@ pub async fn verify_claim_report(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     id: Uuid,
-) -> Result<Option<VerifyResponse>, McpError> {
+) -> Result<Option<VerifyClaimReport>, McpError> {
     let claim_id = ClaimId::from_uuid(id);
     let Some(claim) = ClaimRepository::get_by_id(&mut *conn, viewer, claim_id)
         .await
@@ -1467,6 +1477,10 @@ pub async fn verify_claim_report(
     else {
         return Ok(None);
     };
+
+    // A sealed row's digest is BLAKE3 of its ciphertext, never of its body
+    // (the sentinel), so it is checked against the ciphertext or not at all.
+    let seal = read_seal(&mut *conn, viewer, id, &claim.content).await?;
 
     // Integrity: BLAKE3 over the body vs. the digest STORED on the row.
     //
@@ -1476,7 +1490,17 @@ pub async fn verify_claim_report(
     // against itself, the answer was unconditionally "matches", and a claim
     // whose body had been mutated without rewriting its digest verified clean.
     let computed_hash = ContentHasher::hash(claim.content.as_bytes());
-    let hash_check = if computed_hash == claim.content_hash {
+    let hash_check = if let Some(seal) = &seal {
+        match seal {
+            Seal::Readable {
+                ciphertext_digest, ..
+            } if *ciphertext_digest == claim.content_hash => HashCheck::Match,
+            // The ciphertext, or the digest beside it, was rewritten.
+            Seal::Readable { .. } => HashCheck::Mismatch,
+            // The ciphertext is not this caller's to read: nothing to compare.
+            Seal::Unreadable => HashCheck::NotApplicable,
+        }
+    } else if computed_hash == claim.content_hash {
         HashCheck::Match
     } else {
         // The digest is not blake3(body). Two very different causes, and only
@@ -1582,7 +1606,7 @@ pub async fn verify_claim_report(
     );
     let signature_valid = binding.signature_valid;
 
-    Ok(Some(VerifyResponse {
+    let check = VerifyResponse {
         claim_id: id.to_string(),
         signature_valid,
         signed,
@@ -1597,7 +1621,146 @@ pub async fn verify_claim_report(
             HashCheck::NotApplicable => None,
         },
         truth_value: claim.truth_value.value(),
+    };
+    Ok(Some(VerifyClaimReport {
+        check,
+        sealed: seal.is_some(),
+        pre_seal_signature_present: match seal {
+            Some(Seal::Readable {
+                pre_seal_signature_present,
+                ..
+            }) => Some(pre_seal_signature_present),
+            Some(Seal::Unreadable) | None => None,
+        },
     }))
+}
+
+/// What `verify_claim` and `GET /api/v1/claims/:id/verify` answer:
+/// [`VerifyResponse`] (flattened, so every field it had keeps its name and
+/// place) plus whether the row is SEALED (backlog 0a6ce179).
+///
+/// # A sealed row
+///
+/// The seal empties the body to an id sentinel, binds `content_hash` to
+/// BLAKE3 of the ciphertext, and replaces the signature with the server's v1
+/// signature over that digest, signed as the server's signer agent (backlog
+/// aa366aa6). So on a sealed row:
+///
+/// * `signed` / `signature_valid` / `key_kind` are the SERVER's attestation
+///   of the sealed form, checked exactly as on any row; `key_bound` is false
+///   unless the server's key is the author's. The author's original signature
+///   is not on the row.
+/// * `hash_check`, for a member of the sealing group (a reader of the
+///   `claim_encryption` row): `match` when BLAKE3 of the stored ciphertext is
+///   the stored digest, `mismatch` when it is not (the ciphertext or the
+///   digest was rewritten). For an elevated reader outside the sealing
+///   group (the only other reader a sealed claim has): `not_applicable`,
+///   because the ciphertext is not its to read.
+///
+/// `sealed` means the privatization SEAL: a sentinel body. A row whose body
+/// is not the sentinel is compared as a plain row, whatever side row it has:
+/// so a digest altered without a seal still reports `mismatch`, a sealed
+/// row whose body was rewritten reports `mismatch`, and a `fully_private`
+/// row the claims route created (`[private]` body, client ciphertext in
+/// `claim_encryption`) reports `sealed: false` and `match` as before. A
+/// sentinel body with no readable row is treated as sealed only for an
+/// elevated reader of a non-public claim; for anyone else it is a rewritten
+/// body (see `sentinel_without_row_is_a_seal`).
+#[derive(Debug, serde::Serialize)]
+pub struct VerifyClaimReport {
+    /// The crypto report; see [`VerifyResponse`].
+    #[serde(flatten)]
+    pub check: VerifyResponse,
+    /// Whether the claim is sealed (above).
+    pub sealed: bool,
+    /// Present only to a member of the sealing group: whether the seal stashed
+    /// an original signature (`claim_encryption.pre_seal_signature`, migration
+    /// 357). Presence only. It is NOT verified: its digest is BLAKE3 of the
+    /// plaintext, which the server does not hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_seal_signature_present: Option<bool>,
+}
+
+/// What [`verify_claim_report`] knows about a claim's seal.
+enum Seal {
+    /// The caller reads the claim's `claim_encryption` row.
+    Readable {
+        /// BLAKE3 over the stored ciphertext.
+        ciphertext_digest: [u8; 32],
+        pre_seal_signature_present: bool,
+    },
+    /// A sentinel body on a non-public claim, and an elevated caller that
+    /// cannot read the row (see [`sentinel_without_row_is_a_seal`]).
+    Unreadable,
+}
+
+/// The seal of claim `id` (body `content`) as the caller reads it on `conn`;
+/// `None` for a claim that is not sealed. See [`VerifyClaimReport`].
+///
+/// The body is checked FIRST: the seal always writes the id sentinel, so a
+/// body that is not the sentinel is no seal, whatever side row exists. That
+/// keeps two rows on the plain comparison: a `fully_private` row the claims
+/// route created (`[private]` body, digest over that body, a
+/// `claim_encryption` row of client ciphertext), which is honest and
+/// reports `match`; and a sealed row whose body was rewritten, which reports
+/// `mismatch` (BLAKE3 of the new body is not the ciphertext digest).
+async fn read_seal(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    id: Uuid,
+    content: &str,
+) -> Result<Option<Seal>, McpError> {
+    if content != epigraph_db::repos::privatization::seal_content_sentinel(id) {
+        return Ok(None);
+    }
+    if let Some((ciphertext, pre_seal_signature_present)) =
+        epigraph_db::ClaimEncryptionRepository::sealed_form_conn(&mut *conn, viewer, id)
+            .await
+            .map_err(internal_error)?
+    {
+        return Ok(Some(Seal::Readable {
+            ciphertext_digest: ContentHasher::hash(&ciphertext),
+            pre_seal_signature_present,
+        }));
+    }
+    let visibility = ClaimRepository::tenancy_of_conn(&mut *conn, viewer, &[id])
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .next()
+        .map(|(_, visibility, _)| visibility);
+    Ok(
+        sentinel_without_row_is_a_seal(visibility.as_deref(), viewer.group_bind())
+            .then_some(Seal::Unreadable),
+    )
+}
+
+/// Whether a claim whose body is the seal sentinel, but whose
+/// `claim_encryption` row the caller does not read, counts as SEALED for this
+/// caller. `visibility` is the claim's; `viewer_groups` is the viewer's
+/// scoped group set (`None` for an elevated or bypass viewer, whose in-query
+/// read predicate is always-true).
+///
+/// Only an elevated (or bypass) reader of a NON-public claim can honestly
+/// miss the row of a real seal:
+///
+/// * a public claim is never sealed (trigger `claim_encryption_no_public_sealed`,
+///   migration 081; a sealed claim is refused share and publicize), so a
+///   sentinel body on one is a rewritten body, for every reader;
+/// * a scoped viewer reads a non-public claim only as a member of its owner
+///   group, and a seal's row is under that group (migration 232) and read by
+///   its membership (077), so that viewer WOULD read the row;
+/// * an elevated session gets no widened read of `claim_encryption`
+///   (migration 126 adds write refusals only), so outside the sealing group
+///   it reads the claim but not the row, and is told `sealed` with no
+///   integrity verdict.
+///
+/// Everyone else compares the row as a plain one (and gets `mismatch`).
+fn sentinel_without_row_is_a_seal(
+    visibility: Option<&str>,
+    viewer_groups: Option<&[Uuid]>,
+) -> bool {
+    viewer_groups.is_none() && visibility.is_some_and(|v| v != "public")
 }
 
 /// The steps of `ds_auto::auto_wire_ds_update` (and the helpers it calls)
@@ -1797,6 +1960,31 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     Ok(ds)
 }
 
+/// MCP `update_with_evidence`: attach evidence to an existing claim, run the
+/// Dempster-Shafer update ([`ds_auto::auto_wire_ds_update`]) and, on a claim
+/// the caller may write, move its `truth_value`, all in one caller-stamped
+/// transaction.
+///
+/// # The same-team evidence rule (backlog a984d3ad)
+///
+/// Who may move a claim's `truth_value` with evidence is decided by GROUP,
+/// not by authorship:
+///
+/// * a live writer (or admin) of the claim's owner group moves it, whether or
+///   not it authored the claim: a team's claims are the team's, and a
+///   colleague's evidence is evidence (`truth_written = true`,
+///   `evidence_owner = "claim_owner"`);
+/// * a caller outside that group never does. On a group-private claim it
+///   cannot read, the call is refused as not found with nothing written; on
+///   a PUBLIC claim it may attach to (migration 114), the evidence and its
+///   BBA are its own and the claim row stays its owner's (`truth_written =
+///   false`, `truth_after = truth_before`), and labels are refused.
+///
+/// Authorship gates only the LABELS such a call carries (over HTTP every
+/// label, on every transport the retirement label), below.
+///
+/// Pinned on the application role by
+/// `tests/update_with_evidence_label_ownership.rs`.
 pub async fn update_with_evidence(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1953,11 +2141,11 @@ pub async fn update_with_evidence(
     // config A, a writer of the team group owning a colleague's claim
     // relabelled it, because D1 gives its stamp that reach and the group test
     // above does not ask who authored the claim. Only when labels are present:
-    // the evidence itself, and the truth write it drives on a claim the caller
-    // can write, stay the documented group-writer contract (whether a
-    // non-author's evidence should move truth_value is an open operator
-    // question, drain U004 part 1). On stdio free labels stay ungated, the
-    // batch H-b bar; the retirement label is gated on every transport below.
+    // the evidence itself, and the truth write it drives, follow the
+    // same-team evidence rule in this function's doc (a writer of the claim's
+    // owner group moves truth_value whether or not it authored the claim;
+    // backlog a984d3ad). On stdio free labels stay ungated, the batch H-b
+    // bar; the retirement label is gated on every transport below.
     // `claim` was read on THIS stamped tx; a refusal drops `tx` and rolls back.
     if !params.labels.is_empty() {
         CallerAuthority::of(auth)
@@ -3701,6 +3889,44 @@ pub async fn undecomposed_claims_page(
 mod tests {
     // Nested in `tests` because `tests/no_inline_sql_in_tools.rs` requires the first
     // `#[cfg(test)]` in a tools file to introduce `mod tests` and be the last item.
+    mod sealed_sentinel_tests {
+        //! Who is told `sealed` for a sentinel body whose `claim_encryption` row
+        //! it does not read (backlog 0a6ce179). The reads around it are
+        //! measured end-to-end in `epigraph-api/tests/mcp_twin_read_routes.rs`.
+        use super::super::sentinel_without_row_is_a_seal;
+        use uuid::Uuid;
+
+        #[test]
+        fn a_scoped_reader_is_never_told_sealed_without_the_row() {
+            let groups = [Uuid::new_v4()];
+            // A scoped reader of a non-public claim is in its owner group and
+            // would read the row: a sentinel alone is a rewritten body.
+            assert!(!sentinel_without_row_is_a_seal(
+                Some("group"),
+                Some(&groups)
+            ));
+            assert!(!sentinel_without_row_is_a_seal(
+                Some("public"),
+                Some(&groups)
+            ));
+            // The public viewer: a scoped viewer with no groups.
+            assert!(!sentinel_without_row_is_a_seal(Some("public"), Some(&[])));
+        }
+
+        #[test]
+        fn a_public_claim_is_never_taken_for_sealed() {
+            // Even by an elevated viewer: a public claim cannot be sealed.
+            assert!(!sentinel_without_row_is_a_seal(Some("public"), None));
+            assert!(!sentinel_without_row_is_a_seal(None, None));
+        }
+
+        #[test]
+        fn an_elevated_reader_of_a_non_public_claim_is_told_sealed() {
+            assert!(sentinel_without_row_is_a_seal(Some("group"), None));
+            assert!(sentinel_without_row_is_a_seal(Some("private"), None));
+        }
+    }
+
     mod dedup_block_tests {
         //! The lists `dedup_block` reports per path. Both arms are also measured
         //! end-to-end: the content-hash arm in `tests/dedup_response_signal.rs`,
