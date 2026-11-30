@@ -12,8 +12,10 @@ design: a tool reaches the MCP server either as a kernel tool or as a
 downstream product's federated tool.
 
 - **Kernel tool** → add it to the `#[tool_router] impl` in
-  `epigraph-mcp/src/server.rs` *and* to `SCOPE_MAP` in `scope_map.rs` (a
-  coverage test fails until you do).
+  `epigraph-mcp/src/server.rs` *and* to `SCOPE_MAP` in
+  `crates/epigraph-service/src/catalog.rs` (a coverage test fails until you
+  do). `epigraph-mcp/src/scope_map.rs` only re-exports that table and holds
+  the coverage tests; do not add a table there.
 - **Downstream product** → run a separate `rmcp` server on loopback
   streamable-HTTP and mount it via `EPIGRAPH_MCP_EXTENSIONS`. See
   `epigraph-mcp/src/federation/` and

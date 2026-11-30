@@ -48,8 +48,13 @@
 //! * [`workflow_outcome`]: the warning and log text both transports of a
 //!   hierarchical outcome report give for step rows they could not attribute
 //!   (backlog c30363a8).
+//! * [`catalog`]: the per-operation OAuth scope table
+//!   ([`SCOPE_MAP`](catalog::SCOPE_MAP), [`required_scope`](catalog::required_scope))
+//!   and the listing rule a caller's tool catalog is filtered by
+//!   ([`catalog_for`](catalog::catalog_for)), over a tool list the caller supplies.
 
 pub mod background;
+pub mod catalog;
 pub mod ctx;
 pub mod dedup_sweep;
 pub mod ds_auto;

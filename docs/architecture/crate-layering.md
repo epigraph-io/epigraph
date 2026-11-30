@@ -34,7 +34,7 @@ lives, not which scopes guard it.
 | Crate | Role |
 |---|---|
 | `epigraph-api` | Front end: the HTTP API (`/api/v1/...`, OAuth endpoints) and its server binary. |
-| `epigraph-mcp` | Front end: the MCP server (`#[tool_router]` tools, `SCOPE_MAP`). |
+| `epigraph-mcp` | Front end: the MCP server (`#[tool_router]` tools; `SCOPE_MAP` is re-exported from `epigraph_service::catalog`). |
 | `epigraph-cli` | Front end: the operator binaries under `src/bin/` and the library code only they use. |
 | `epigraph-service` | The service crate. The first steps of the 93e01896 wave create it, with the shared error type (`ServiceError`, `HttpClass`) and the tenancy context (`Ctx`). Later steps move the shared operations into it. |
 

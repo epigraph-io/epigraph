@@ -67,8 +67,10 @@ epigraph-engine = { workspace = true }
 epigraph-embeddings = { workspace = true }
 epigraph-db = { workspace = true, optional = true }
 epigraph-mcp = { workspace = true, optional = true }
-# Shared operations (the workflow outcome warnings). `db` only: it pulls in
-# epigraph-db and sqlx, which `--no-default-features` stays free of.
+# Shared operations (the workflow outcome warnings; the tool catalog, scope
+# table and listing rule the MCP tools route filters by, backlog 7299e380).
+# `db` only: it pulls in epigraph-db and sqlx, which `--no-default-features`
+# stays free of.
 epigraph-service = { workspace = true, optional = true }
 # The passkey enrollment ceremony (elevation plan EL-3). `db` only: it links
 # OpenSSL through webauthn-rs, and `--no-default-features` stays free of it
