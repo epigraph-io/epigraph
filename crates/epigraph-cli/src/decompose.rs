@@ -944,6 +944,17 @@ mod db_writes {
         /// is skipped, not wired, and not in `atom_claim_ids`; the parent's
         /// other atoms are still wired. Deterministic while the claim stays
         /// where it is: re-running the same answer refuses it again.
+        ///
+        /// What a refusal leaves behind. The atom POST ran before the edge
+        /// was refused, and it records the atom's derivation on both of its
+        /// dedup arms (see the cycle guard below), so a refused atom keeps
+        /// that derivation row with no edge, as `refused_cycle`'s backstop
+        /// does. A parent with some atoms refused is wired to the rest only:
+        /// it can be a compound with ONE child, and having an edge it leaves
+        /// the undecomposed population, so the refused text is not retried.
+        /// A parent whose atoms are ALL refused gets no edge and no ledger
+        /// entry, so it stays undecomposed, and every later run sends it to
+        /// the model again and is refused again.
         pub refused_root_attach: Vec<Uuid>,
     }
 
