@@ -2025,8 +2025,9 @@ enum AgentScopesAct {
         manifest_out: Option<PathBuf>,
     },
     /// Declare today's effective grants: for every agent with an active
-    /// OAuth client or a live operator link (humans and role nodes skipped),
-    /// each live membership's classes (writer: claim_write, evidence_write,
+    /// OAuth client or a live operator link (registered human operators
+    /// skipped; an agent the live scope guard refuses as a human or role node
+    /// is skipped and counted), each live membership's classes (writer: claim_write, evidence_write,
     /// edge_write, label_write; admin: those plus share_publicize and
     /// group_admin; reader: none), skipping keys already declared. Prints
     /// per-role and per-group-kind counts. Dry run rolls back.

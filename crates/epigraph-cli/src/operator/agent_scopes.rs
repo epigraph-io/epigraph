@@ -27,14 +27,24 @@
 //! * `seed --from-memberships`: declare, for every ELIGIBLE agent, exactly
 //!   the classes its live memberships imply today, so arming the scope doors
 //!   starts at today's effective grants and any narrowing is a later,
-//!   reviewed step. Eligible means an agent identity (not a human operator,
-//!   not `agent_type` 'human' / 'role': 356's guard refuses those, so they
-//!   are skipped and counted) with an ACTIVE OAuth client
+//!   reviewed step. Eligible means an agent with an ACTIVE OAuth client
 //!   (`oauth_clients.status = 'active'`, any client type) or a LIVE operator
 //!   link: an un-retired `operator_links` row whose operator is still a live
 //!   human operator (`epigraph_is_human_operator`; the same "live link" 346's
 //!   operator arm admits). An agent whose only clients are revoked,
 //!   suspended or pending, and with no live link, is not seeded.
+//!   A registered human operator is skipped and counted (`SKIPPED-HUMAN`):
+//!   every version of the scope guard refuses it. Whether any OTHER agent is
+//!   "a human or a role node" is the LIVE guard's call, not this module's:
+//!   356 also reads `agents.agent_type` 'human' / 'role' (which 001 defaults
+//!   to 'human'), and 370 reads only `human_operators` and
+//!   `platform_roles.role_node_id`. So an agent either guard could treat that
+//!   way (its `agent_type` is 'human' / 'role', or it is a catalogued role
+//!   node) is PROBED: its first grant runs under a savepoint, and the guard's
+//!   "is a human or a role node" refusal (AGS02, 55000) rolls back to it and
+//!   skips the agent (`SKIPPED-GUARD`); any other refusal aborts the run.
+//!   Every count the seed prints, confirms and records is of what the guard
+//!   admitted, after the probes.
 //!   Per (agent, group) the STRONGEST live role decides (a group can come
 //!   back as a direct row and a role-derived row): `writer` ->
 //!   [`WRITER_CLASSES`], `admin` -> [`ADMIN_CLASSES`], `reader` -> nothing.
@@ -276,28 +286,71 @@ struct NewScope<'a> {
     role_attachment: Option<Uuid>,
 }
 
+/// One grant definer call, with the database's own error.
+async fn grant_id(conn: &mut PgConnection, n: &NewScope<'_>) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar("SELECT public.epigraph_agent_scope_grant($1, $2, $3, $4, $5, $6, $7)")
+        .bind(n.agent)
+        .bind(n.group)
+        .bind(n.class)
+        .bind(n.reason)
+        .bind(n.valid_from)
+        .bind(n.valid_to)
+        .bind(n.role_attachment)
+        .fetch_one(conn)
+        .await
+}
+
+fn grant_refused(e: sqlx::Error, n: &NewScope<'_>) -> anyhow::Error {
+    anyhow::Error::new(e).context(format!(
+        "epigraph_agent_scope_grant({}, {}, {}) refused; nothing was committed",
+        n.agent, n.group, n.class
+    ))
+}
+
 /// One grant definer call; returns the new row.
 async fn call_grant(conn: &mut PgConnection, n: &NewScope<'_>) -> anyhow::Result<ScopeRow> {
-    let id: Uuid =
-        sqlx::query_scalar("SELECT public.epigraph_agent_scope_grant($1, $2, $3, $4, $5, $6, $7)")
-            .bind(n.agent)
-            .bind(n.group)
-            .bind(n.class)
-            .bind(n.reason)
-            .bind(n.valid_from)
-            .bind(n.valid_to)
-            .bind(n.role_attachment)
-            .fetch_one(&mut *conn)
-            .await
-            .with_context(|| {
-                format!(
-                    "epigraph_agent_scope_grant({}, {}, {}) refused; nothing was committed",
-                    n.agent, n.group, n.class
-                )
-            })?;
+    let id = grant_id(conn, n).await.map_err(|e| grant_refused(e, n))?;
     scope_row(conn, id, false)
         .await?
         .context("the granted row is not readable")
+}
+
+/// The scope guard's refusal of a human or a role node (356 and 370 word it
+/// alike: `AGS02: <agent> is a human or a role node; ...`, SQLSTATE 55000).
+#[must_use]
+pub fn is_human_or_role_refusal(code: Option<&str>, message: &str) -> bool {
+    code == Some("55000")
+        && message.starts_with("AGS02:")
+        && message.contains("is a human or a role node")
+}
+
+/// One grant definer call under a savepoint: `None` when the live guard
+/// refuses the agent as a human or a role node (rolled back to the
+/// savepoint); any other refusal is an error, and the run aborts.
+async fn probe_grant(
+    conn: &mut PgConnection,
+    n: &NewScope<'_>,
+) -> anyhow::Result<Option<ScopeRow>> {
+    let mut sp = conn.begin().await.context("opening the probe savepoint")?;
+    match grant_id(&mut sp, n).await {
+        Ok(id) => {
+            sp.commit().await.context("releasing the probe savepoint")?;
+            Ok(Some(
+                scope_row(conn, id, false)
+                    .await?
+                    .context("the granted row is not readable")?,
+            ))
+        }
+        Err(sqlx::Error::Database(d))
+            if is_human_or_role_refusal(d.code().as_deref(), d.message()) =>
+        {
+            sp.rollback()
+                .await
+                .context("rolling back to the probe savepoint")?;
+            Ok(None)
+        }
+        Err(e) => Err(grant_refused(e, n)),
+    }
 }
 
 /// One revoke definer call: whether it revoked the row now.
@@ -812,6 +865,18 @@ pub struct SeedMembership {
     pub expired: Vec<&'static str>,
 }
 
+/// One agent the seed may declare scopes for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Eligible {
+    pub agent: Uuid,
+    /// A registered human operator: skipped without a probe (every guard
+    /// version refuses it).
+    pub human_operator: bool,
+    /// A guard version could refuse it as a human or a role node: its first
+    /// grant is probed under a savepoint.
+    pub probe: bool,
+}
+
 /// Counts per role or per group kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tally {
@@ -824,7 +889,14 @@ pub struct Tally {
 #[derive(Debug, Clone, Default)]
 pub struct SeedPlan {
     pub eligible_agents: usize,
+    /// Registered human operators, skipped without a probe.
     pub skipped_human: Vec<Uuid>,
+    /// Agents whose first grant is probed (see [`Eligible::probe`]).
+    pub probe: BTreeSet<Uuid>,
+    /// Agents the live guard refused as a human or a role node.
+    pub skipped_guard: Vec<Uuid>,
+    /// The number of probes the run made.
+    pub probes: usize,
     pub memberships: Vec<SeedMembership>,
     pub by_role: BTreeMap<String, Tally>,
     pub by_kind: BTreeMap<String, Tally>,
@@ -836,22 +908,55 @@ impl SeedPlan {
     pub fn rows(&self) -> usize {
         self.memberships.iter().map(|m| m.grant.len()).sum()
     }
+
+    /// Recount `by_role` and `by_kind` from `memberships`.
+    fn retally(&mut self) {
+        self.by_role.clear();
+        self.by_kind.clear();
+        for m in &self.memberships {
+            for t in [
+                self.by_role.entry(m.role.clone()).or_default(),
+                self.by_kind.entry(m.kind.clone()).or_default(),
+            ] {
+                t.memberships += 1;
+                t.rows += m.grant.len();
+                t.already += m.already.len();
+            }
+        }
+    }
+
+    /// Drop the agents the live guard refused (their memberships leave the
+    /// plan and every count), and record them as `skipped_guard`.
+    pub fn skip_guarded(&mut self, refused: &BTreeSet<Uuid>) {
+        if refused.is_empty() {
+            return;
+        }
+        self.memberships.retain(|m| !refused.contains(&m.agent));
+        self.skipped_guard.extend(refused.iter().copied());
+        self.eligible_agents = self.eligible_agents.saturating_sub(refused.len());
+        self.retally();
+    }
 }
 
 /// Build the plan from the eligible agents' live memberships and the keys
 /// already declared. Pure, so the mapping is testable without a database.
 #[must_use]
 pub fn plan(
-    eligible: &[(Uuid, bool)],
+    eligible: &[Eligible],
     live: &[(Uuid, Uuid, String, String)],
     unrevoked: &[(Uuid, Uuid, String, bool)],
 ) -> SeedPlan {
     let mut p = SeedPlan {
-        eligible_agents: eligible.iter().filter(|(_, human)| !human).count(),
+        eligible_agents: eligible.iter().filter(|e| !e.human_operator).count(),
         skipped_human: eligible
             .iter()
-            .filter(|(_, h)| *h)
-            .map(|(a, _)| *a)
+            .filter(|e| e.human_operator)
+            .map(|e| e.agent)
+            .collect(),
+        probe: eligible
+            .iter()
+            .filter(|e| !e.human_operator && e.probe)
+            .map(|e| e.agent)
             .collect(),
         ..SeedPlan::default()
     };
@@ -894,25 +999,20 @@ pub fn plan(
                 None => m.grant.push(class),
             }
         }
-        for t in [
-            p.by_role.entry(role).or_default(),
-            p.by_kind.entry(kind).or_default(),
-        ] {
-            t.memberships += 1;
-            t.rows += m.grant.len();
-            t.already += m.already.len();
-        }
         p.memberships.push(m);
     }
+    p.retally();
     p
 }
 
 /// Read the eligible agents, their live memberships and the declared keys.
 async fn read_plan(conn: &mut PgConnection) -> anyhow::Result<SeedPlan> {
-    let eligible: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT a.id, \
-                (public.epigraph_is_human_operator(a.id) \
-                 OR a.agent_type::text IN ('human', 'role')) \
+    // `probe`: 356's guard also refuses `agent_type` 'human' / 'role', 370's
+    // a catalogued role node; the live guard decides (see `probe_grant`).
+    let eligible: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+        "SELECT a.id, public.epigraph_is_human_operator(a.id), \
+                (a.agent_type::text IN ('human', 'role') \
+                 OR EXISTS (SELECT 1 FROM public.platform_roles r WHERE r.role_node_id = a.id)) \
            FROM public.agents a \
           WHERE EXISTS (SELECT 1 FROM public.oauth_clients c \
                          WHERE c.agent_id = a.id AND c.status::text = 'active') \
@@ -924,10 +1024,18 @@ async fn read_plan(conn: &mut PgConnection) -> anyhow::Result<SeedPlan> {
     .fetch_all(&mut *conn)
     .await
     .context("reading the eligible agents")?;
+    let eligible: Vec<Eligible> = eligible
+        .into_iter()
+        .map(|(agent, human_operator, probe)| Eligible {
+            agent,
+            human_operator,
+            probe,
+        })
+        .collect();
     let agents: Vec<Uuid> = eligible
         .iter()
-        .filter(|(_, human)| !human)
-        .map(|(a, _)| *a)
+        .filter(|e| !e.human_operator)
+        .map(|e| e.agent)
         .collect();
     let live: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
         "SELECT x.agent, m.group_id, g.kind::text, m.role \
@@ -975,41 +1083,59 @@ pub async fn seed(
     set_lock_timeout(&mut tx).await?;
     // A concurrent grant of a planned key makes its definer call fail on
     // `agent_scopes_one_unrevoked` (23505), and the whole run rolls back.
-    let plan = read_plan(&mut tx).await?;
-    if o.apply {
-        let want = o.confirm_count.expect("validated");
-        if plan.rows() != want {
-            tx.rollback().await.context("rolling back")?;
-            bail!(
-                "--confirm-count {want} does not match the {} scope row(s) this seed would \
-                 grant; nothing was written. Re-run the dry run and confirm its count.",
-                plan.rows()
-            );
-        }
-    }
+    let mut plan = read_plan(&mut tx).await?;
     let mut lines = Vec::with_capacity(plan.rows());
+    let mut probed: BTreeSet<Uuid> = BTreeSet::new();
+    let mut refused: BTreeSet<Uuid> = BTreeSet::new();
+    // `memberships` is ordered by (agent, group), so an agent's first grant
+    // (the probed one) comes before any other grant of that agent.
     for m in &plan.memberships {
+        if refused.contains(&m.agent) {
+            continue;
+        }
         let reason = format!("{} (seeded from a live {} membership)", o.reason, m.role);
         for class in &m.grant {
-            let row = call_grant(
-                &mut tx,
-                &NewScope {
-                    agent: m.agent,
-                    group: m.group,
-                    class,
-                    reason: &reason,
-                    valid_from: None,
-                    valid_to: None,
-                    role_attachment: None,
-                },
-            )
-            .await?;
+            let n = NewScope {
+                agent: m.agent,
+                group: m.group,
+                class,
+                reason: &reason,
+                valid_from: None,
+                valid_to: None,
+                role_attachment: None,
+            };
+            let row = if plan.probe.contains(&m.agent) && probed.insert(m.agent) {
+                match probe_grant(&mut tx, &n).await? {
+                    Some(row) => row,
+                    None => {
+                        refused.insert(m.agent);
+                        break;
+                    }
+                }
+            } else {
+                call_grant(&mut tx, &n).await?
+            };
             lines.push(line_of(Op::Granted, &row));
+        }
+    }
+    plan.probes = probed.len();
+    plan.skip_guarded(&refused);
+    if o.apply {
+        let want = o.confirm_count.expect("validated");
+        if lines.len() != want {
+            tx.rollback().await.context("rolling back")?;
+            bail!(
+                "--confirm-count {want} does not match the {} scope row(s) this seed grants; \
+                 nothing was written. Re-run the dry run and confirm its count.",
+                lines.len()
+            );
         }
     }
     let extra = json!({
         "eligible_agents": plan.eligible_agents,
         "skipped_human": plan.skipped_human.len(),
+        "skipped_guard": plan.skipped_guard.len(),
+        "probes": plan.probes,
         "by_role": plan.by_role.iter().map(|(k, t)| (k.clone(), json!({
             "memberships": t.memberships, "rows": t.rows, "already": t.already
         }))).collect::<serde_json::Map<_, _>>(),
@@ -1044,15 +1170,18 @@ pub fn describe_seed(s: &SeedOutcome) -> Vec<String> {
     };
     let already: usize = p.memberships.iter().map(|m| m.already.len()).sum();
     let expired: usize = p.memberships.iter().map(|m| m.expired.len()).sum();
+    let rows = s.outcome.lines.len();
     let mut out = vec![format!(
         "{mode}: agent-scopes seed --from-memberships: {} eligible agent(s) (an active OAuth \
-         client or a live operator link), {} skipped as a human or role node, {} membership \
-         group(s), {} scope row(s) to grant, {already} already declared ({expired} of them \
-         expired and un-revoked: revoke to re-grant)",
+         client or a live operator link), {} skipped as a registered human operator, {} \
+         skipped by the scope guard as a human or role node ({} probed under a savepoint), \
+         {} membership group(s), {rows} scope row(s) to grant, {already} already declared \
+         ({expired} of them expired and un-revoked: revoke to re-grant)",
         p.eligible_agents,
         p.skipped_human.len(),
+        p.skipped_guard.len(),
+        p.probes,
         p.memberships.len(),
-        p.rows(),
     )];
     for (role, t) in &p.by_role {
         out.push(format!(
@@ -1091,6 +1220,9 @@ pub fn describe_seed(s: &SeedOutcome) -> Vec<String> {
     for a in &p.skipped_human {
         out.push(format!("SKIPPED-HUMAN\t{a}"));
     }
+    for a in &p.skipped_guard {
+        out.push(format!("SKIPPED-GUARD\t{a}"));
+    }
     match &s.outcome.manifest {
         Some(m) => out.push(format!(
             "manifest {} (undo: agent-scopes reverse --manifest {} --reason TEXT --apply \
@@ -1099,9 +1231,8 @@ pub fn describe_seed(s: &SeedOutcome) -> Vec<String> {
             m.display()
         )),
         None => out.push(format!(
-            "re-run with --apply --confirm-count {} --manifest-out FILE (rolled back: nothing \
-             was written)",
-            p.rows()
+            "re-run with --apply --confirm-count {rows} --manifest-out FILE (rolled back: nothing \
+             was written)"
         )),
     }
     out
@@ -1371,8 +1502,13 @@ mod tests {
     #[test]
     fn the_strongest_role_per_group_decides_and_humans_and_declared_keys_are_skipped() {
         let (a, h, g1, g2, g3) = (u(1), u(2), u(10), u(11), u(12));
+        let e = |agent, human_operator| Eligible {
+            agent,
+            human_operator,
+            probe: false,
+        };
         let p = plan(
-            &[(a, false), (h, true)],
+            &[e(a, false), e(h, true)],
             &[
                 (a, g1, "team".into(), "writer".into()),
                 (a, g1, "team".into(), "admin".into()),
@@ -1413,6 +1549,64 @@ mod tests {
                 already: 0
             })
         );
+    }
+
+    #[test]
+    fn a_guard_refused_agent_leaves_the_plan_and_every_count() {
+        let (a, b, g1, g2, g3) = (u(1), u(2), u(10), u(11), u(12));
+        let mut p = plan(
+            &[
+                Eligible {
+                    agent: a,
+                    human_operator: false,
+                    probe: true,
+                },
+                Eligible {
+                    agent: b,
+                    human_operator: false,
+                    probe: false,
+                },
+            ],
+            &[
+                (a, g1, "personal".into(), "admin".into()),
+                (a, g3, "team".into(), "writer".into()),
+                (b, g2, "personal".into(), "admin".into()),
+            ],
+            &[],
+        );
+        assert_eq!(p.probe, BTreeSet::from([a]));
+        assert_eq!((p.eligible_agents, p.rows()), (2, 16));
+        p.skip_guarded(&BTreeSet::from([a]));
+        assert_eq!(p.skipped_guard, vec![a]);
+        assert_eq!((p.eligible_agents, p.rows()), (1, 6));
+        assert!(p.memberships.iter().all(|m| m.agent == b));
+        assert_eq!(
+            p.by_kind.get("personal"),
+            Some(&Tally {
+                memberships: 1,
+                rows: 6,
+                already: 0
+            })
+        );
+        assert_eq!(p.by_kind.get("team"), None);
+        assert_eq!(p.by_role.get("writer"), None);
+    }
+
+    #[test]
+    fn only_the_guards_human_or_role_refusal_is_a_skip() {
+        let human = "AGS02: 0000 is a human or a role node; only an agent identity is given \
+                     declared scopes";
+        assert!(is_human_or_role_refusal(Some("55000"), human));
+        assert!(!is_human_or_role_refusal(Some("23505"), human));
+        assert!(!is_human_or_role_refusal(None, human));
+        assert!(!is_human_or_role_refusal(
+            Some("55000"),
+            "AGS02: a scope is never back-dated (valid_from x is before now)"
+        ));
+        assert!(!is_human_or_role_refusal(
+            Some("55000"),
+            "AGS02: role attachment x is not a live attachment of agent y"
+        ));
     }
 
     #[test]

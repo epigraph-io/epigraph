@@ -18,9 +18,14 @@
 //!   {share_publicize, group_admin} per live membership (reader: nothing) of
 //!   every agent with an active OAuth client or a live operator link; it
 //!   skips an agent whose only client is revoked, an agent whose only link
-//!   is retired, an agent with neither, and a human operator; it prints per-role and per-group-kind counts; a wrong
-//!   `--confirm-count` writes nothing; a re-run plans nothing; its manifest
-//!   reverses it.
+//!   is retired, an agent with neither, and a registered human operator; it
+//!   prints per-role and per-group-kind counts; a wrong `--confirm-count`
+//!   writes nothing; a re-run plans nothing; its manifest reverses it;
+//! * whether any other agent is "a human or a role node" is the LIVE guard's
+//!   call: an agent left at 001's default `agent_type` 'human' with an active
+//!   client is skipped (SKIPPED-GUARD, the run goes on, every count leaves it
+//!   out) under 356's guard, and granted its rows under a guard that, like
+//!   370's, reads only registered operators and catalogued role nodes.
 
 mod viewer_fixture;
 
@@ -173,6 +178,31 @@ fn manifest_ops(p: &Path) -> Vec<String> {
             v["op"].as_str().expect("op").to_string()
         })
         .collect()
+}
+
+/// An agent left at 001's default `agent_type` ('human'), not a registered
+/// human operator, with an active service client and its personal group.
+async fn default_typed_agent(pool: &PgPool, label: &str) -> (Uuid, Uuid) {
+    let (agent, personal) = fixture::seed_agent_with_group(pool, label).await;
+    sqlx::query("UPDATE agents SET agent_type = DEFAULT WHERE id = $1")
+        .bind(agent)
+        .execute(pool)
+        .await
+        .expect("default agent_type");
+    let t: Option<String> = sqlx::query_scalar("SELECT agent_type::text FROM agents WHERE id = $1")
+        .bind(agent)
+        .fetch_one(pool)
+        .await
+        .expect("agent_type");
+    assert_eq!(t.as_deref(), Some("human"), "001's default");
+    let operator: bool = sqlx::query_scalar("SELECT public.epigraph_is_human_operator($1)")
+        .bind(agent)
+        .fetch_one(pool)
+        .await
+        .expect("is_human_operator");
+    assert!(!operator, "not a registered operator");
+    client_of(pool, agent, "active").await;
+    (agent, personal)
 }
 
 /// grant, list, revoke and reverse on one agent, end to end.
@@ -503,8 +533,21 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
         .await
         .expect("retired link");
     drop(conn);
+    // defaulted: 001's default `agent_type` 'human', NOT a registered
+    // operator, an active client, admin of its own personal group. 356's
+    // guard refuses it; the seed must skip it and go on.
+    let (defaulted, _) = default_typed_agent(&pool, "ags-seed-defaulted").await;
 
-    let everyone = [human, linked, client, revoked_only, mixed, bare, retired];
+    let everyone = [
+        human,
+        linked,
+        client,
+        revoked_only,
+        mixed,
+        bare,
+        retired,
+        defaulted,
+    ];
     let expected: BTreeMap<(Uuid, Uuid), BTreeSet<String>> = BTreeMap::from([
         ((linked, linked_personal), set(&ADMIN)),
         ((linked, human_group), set(&WRITER)),
@@ -545,13 +588,26 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
         dry.show()
     );
     assert!(
-        dry.stdout.contains("1 skipped as a human"),
+        dry.stdout
+            .contains("1 skipped as a registered human operator, 1 skipped by the scope guard"),
+        "{}",
+        dry.show()
+    );
+    assert!(dry.stdout.contains("(1 probed"), "{}", dry.show());
+    assert!(
+        dry.stdout.contains(&format!("SKIPPED-HUMAN\t{human}")),
         "{}",
         dry.show()
     );
     assert!(
-        dry.stdout.contains(&format!("SKIPPED-HUMAN\t{human}")),
+        dry.stdout.contains(&format!("SKIPPED-GUARD\t{defaulted}")),
         "{}",
+        dry.show()
+    );
+    assert!(
+        !dry.stdout
+            .contains(&format!("MEMBERSHIP\tagent {defaulted}")),
+        "a guard-skipped agent leaves the plan\n{}",
         dry.show()
     );
     for line in [
@@ -656,6 +712,90 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
     for p in [&m, &m_undo] {
         let _ = std::fs::remove_file(p);
     }
+    sqlx::query(&format!("DROP ROLE {role}"))
+        .execute(&pool)
+        .await
+        .expect("drop role");
+}
+
+/// Under a guard that, like 370's, reads only registered operators and
+/// catalogued role nodes (never `agent_type`), the seed grants a
+/// default-typed agent its rows: the seed defers to the live guard and holds
+/// no `agent_type` rule of its own.
+///
+/// The guard is rewritten in THIS throwaway database only: 356's body with
+/// its `agent_type` clause replaced by the `platform_roles` test.
+#[sqlx::test(migrations = "../../migrations")]
+async fn seed_follows_the_live_guard_for_a_default_typed_agent(pool: PgPool) {
+    let def: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('public.epigraph_agent_scopes_guard()'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the guard's definition");
+    let clause = "a.agent_type IN ('human', 'role')";
+    assert_eq!(
+        def.matches(clause).count(),
+        1,
+        "356's guard text moved:\n{def}"
+    );
+    let swapped = def.replace(
+        clause,
+        "EXISTS (SELECT 1 FROM public.platform_roles r WHERE r.role_node_id = a.id)",
+    );
+    assert_ne!(swapped, def);
+    sqlx::raw_sql(&swapped)
+        .execute(&pool)
+        .await
+        .expect("install the 370-shaped guard");
+
+    let (human, _) = fixture::seed_human_operator(&pool, "ags-swap-human").await;
+    let (defaulted, personal) = default_typed_agent(&pool, "ags-swap-defaulted").await;
+    let (role, dsn) = maintenance_login(&pool).await;
+    let base = [
+        "agent-scopes",
+        "seed",
+        "--from-memberships",
+        "--reason",
+        "declare today's grants",
+    ];
+    let dry = run_dsn(&base, &dsn);
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        dry.stdout.contains(
+            "1 skipped as a registered human operator, 0 skipped by the scope guard as a \
+             human or role node (1 probed"
+        ),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout.contains("6 scope row(s) to grant"),
+        "{}",
+        dry.show()
+    );
+    assert_eq!(totals(&pool).await, (0, 0, 0));
+
+    let m = tmp("swap-seed");
+    let mut args: Vec<&str> = base.to_vec();
+    args.extend_from_slice(&[
+        "--apply",
+        "--confirm-count",
+        "6",
+        "--manifest-out",
+        m.to_str().expect("utf-8"),
+    ]);
+    let applied = run_dsn(&args, &dsn);
+    assert_eq!(applied.code, 0, "{}", applied.show());
+    assert_eq!(
+        live_scopes(&pool, &[human, defaulted]).await,
+        BTreeMap::from([((defaulted, personal), set(&ADMIN))]),
+        "{}",
+        applied.show()
+    );
+    assert_eq!(totals(&pool).await, (6, 6, 0));
+
+    let _ = std::fs::remove_file(&m);
     sqlx::query(&format!("DROP ROLE {role}"))
         .execute(&pool)
         .await
