@@ -1726,6 +1726,7 @@ mod unmark_refusal_tests {
             },
             DbError::DuplicateKey {
                 entity: DIAGNOSTIC.into(),
+                constraint: Some(DIAGNOSTIC.into()),
             },
             DbError::QueryFailed {
                 source: sqlx::Error::Protocol(DIAGNOSTIC.into()),

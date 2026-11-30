@@ -432,6 +432,17 @@ pub struct AgentRef {
     pub display_name: Option<String>,
 }
 
+/// One side of a live identity link (migration 371) shown on a card: on a
+/// human's card, each document ingest author record linked to it
+/// (`linked_identities`); on the record's own card, the human it is linked
+/// to (`linked_to`).
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkedIdentity {
+    pub agent_id: Uuid,
+    pub display_name: Option<String>,
+    pub link_id: Uuid,
+}
+
 /// One live role assignment (or, in `role_attachments`, one live role
 /// attachment) shown on a card.
 #[derive(Debug, Clone, Serialize)]
@@ -530,6 +541,16 @@ pub struct AgentCard {
     /// reader, its name under the disclosure rule. `None` for an unbound
     /// agent, a retired link, a revoked allowance and a human itself.
     pub operator_human: Option<AgentRef>,
+    /// On a registered human's card: the document ingest's person author
+    /// records an admin linked to it (migration 371), `[{agent_id,
+    /// display_name, link_id}]`, whose papers and asserted claims `counts`
+    /// includes. Shown only to a reader the human is NAMED to (migration 309's
+    /// rule); to anyone else the card reads exactly as without the link.
+    /// Empty for every other card.
+    pub linked_identities: Vec<LinkedIdentity>,
+    /// On a linked author record's own card: the human it is linked to, under
+    /// the same rule. `None` otherwise.
+    pub linked_to: Option<LinkedIdentity>,
     pub created_at: DateTime<Utc>,
     pub counts: CardCounts,
 }
@@ -869,7 +890,12 @@ impl AgentLookupRepository {
         let human_names =
             crate::repos::agent_disclosure::AgentDisclosureRepository::names(conn, &humans).await?;
 
-        // 4. Counts under the caller's viewer.
+        // 4. Live identity links (migration 371), each only where its human is
+        //    named to this session, and the names of their other sides.
+        let links = IdentityLinks::read(conn, &ids).await?;
+
+        // 5. Counts under the caller's viewer (a human's include its linked
+        //    records' rows).
         let counts = if with_counts {
             Self::counts(conn, viewer, &ids).await?
         } else {
@@ -950,6 +976,8 @@ impl AgentLookupRepository {
                     id: h,
                     display_name: human_names.get(&h).cloned().flatten(),
                 }),
+                linked_identities: links.of_human(id),
+                linked_to: links.of_record(id),
                 created_at,
                 counts: counts.get(&id).copied().unwrap_or(CardCounts {
                     authored_papers: 0,
@@ -960,6 +988,20 @@ impl AgentLookupRepository {
             });
         }
         Ok(out)
+    }
+
+    /// The author records live-linked to the human `id` (migration 371), as
+    /// the card's `linked_identities` lists them: only when the session `conn`
+    /// is stamped as may see the human named. Empty otherwise, and for any
+    /// agent that is not a linked human.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a read fails.
+    pub async fn linked_identities(
+        conn: &mut PgConnection,
+        id: Uuid,
+    ) -> Result<Vec<LinkedIdentity>, DbError> {
+        Ok(IdentityLinks::read(conn, &[id]).await?.of_human(id))
     }
 
     /// One agent's card (`get_agent`), or `None` for an id with no agent.
@@ -1176,19 +1218,28 @@ impl AgentLookupRepository {
         let cards = Self::cards_inner(conn, viewer, &ids, false).await?;
         let by_id: HashMap<Uuid, &AgentNameMatch> =
             matches.iter().map(|m| (m.agent_id, m)).collect();
-        let limit = usize::try_from(query.limit).unwrap_or(1);
-        let mut results: Vec<AgentSearchHit> = cards
-            .into_iter()
-            .filter(|c| query.kind.is_none_or(|k| c.kind == k))
-            .filter(|c| {
-                query
+        // A live-linked author record (migration 371) the session may see the
+        // link of is FOLDED into its human: one card, the human's, at the
+        // record's rank, listing the record in `linked_identities`. The record
+        // is still its own card by id (`card`). A record folds only into a
+        // human card the `kind` / `role` filters keep; otherwise its own card
+        // stays and is filtered as itself (so `kind = ingest_author` still
+        // answers the record).
+        let passes = |c: &AgentCard| {
+            query.kind.is_none_or(|k| c.kind == k)
+                && query
                     .role
                     .as_deref()
                     .is_none_or(|r| c.roles.iter().any(|cr| cr.role == r))
-            })
+        };
+        let cards = Self::fold_linked(conn, viewer, cards, &passes).await?;
+        let limit = usize::try_from(query.limit).unwrap_or(1);
+        let mut results: Vec<AgentSearchHit> = cards
+            .into_iter()
+            .filter(|(c, _)| passes(c))
             .take(limit)
-            .filter_map(|card| {
-                by_id.get(&card.id).map(|m| AgentSearchHit {
+            .filter_map(|(card, matched)| {
+                by_id.get(&matched).map(|m| AgentSearchHit {
                     tier: m.tier,
                     score: m.score,
                     card,
@@ -1208,6 +1259,54 @@ impl AgentLookupRepository {
             results,
             candidates_truncated,
         })
+    }
+
+    /// `find`'s fold: each card paired with the matched id it ranks by. A card
+    /// of a live-linked author record whose link the session may see
+    /// (`linked_to`) is replaced by its human's card (read here when the human
+    /// did not match itself), keeping the record's rank, when `keep` keeps
+    /// the human's card (else the record's own card stays); a card already
+    /// listed is listed once, at its best rank.
+    async fn fold_linked(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        cards: Vec<AgentCard>,
+        keep: &(dyn Fn(&AgentCard) -> bool + Sync),
+    ) -> Result<Vec<(AgentCard, Uuid)>, DbError> {
+        let present: std::collections::HashSet<Uuid> = cards.iter().map(|c| c.id).collect();
+        let mut missing: Vec<Uuid> = Vec::new();
+        for c in &cards {
+            if let Some(h) = &c.linked_to {
+                if !present.contains(&h.agent_id) && !missing.contains(&h.agent_id) {
+                    missing.push(h.agent_id);
+                }
+            }
+        }
+        let mut humans: HashMap<Uuid, AgentCard> = HashMap::new();
+        for chunk in missing.chunks(usize::try_from(CANDIDATE_POOL).unwrap_or(200)) {
+            for c in Self::cards_inner(conn, viewer, chunk, false).await? {
+                humans.insert(c.id, c);
+            }
+        }
+        let by_id: HashMap<Uuid, AgentCard> = cards.iter().map(|c| (c.id, c.clone())).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(cards.len());
+        for c in cards {
+            let matched = c.id;
+            let target = c.linked_to.as_ref().map(|h| h.agent_id);
+            // The human's card, when it was read and the filters keep it;
+            // otherwise (unread, or filtered out) the record's own card.
+            let folded =
+                target.filter(|t| by_id.get(t).or_else(|| humans.get(t)).is_some_and(keep));
+            let card = folded
+                .and_then(|t| by_id.get(&t).or_else(|| humans.get(&t)).cloned())
+                .unwrap_or(c);
+            if !seen.insert(card.id) {
+                continue;
+            }
+            out.push((card, matched));
+        }
+        Ok(out)
     }
 
     /// Migration 198's disclosed role assignments of `ids`, by agent.
@@ -1268,6 +1367,21 @@ impl AgentLookupRepository {
         viewer: &Viewer,
         ids: &[Uuid],
     ) -> Result<HashMap<Uuid, CardCounts>, DbError> {
+        // Each card counts its own rows and, for a human, the rows of every
+        // author record live-linked to it whose link this session may see
+        // (migration 371): `(card, member)` pairs, each paper and claim still
+        // counted once per card, every row still under the caller's viewer.
+        let links = IdentityLinks::read(conn, ids).await?;
+        let mut cards: Vec<Uuid> = Vec::with_capacity(ids.len());
+        let mut members: Vec<Uuid> = Vec::with_capacity(ids.len());
+        for id in ids {
+            cards.push(*id);
+            members.push(*id);
+            for l in links.of_human(*id) {
+                cards.push(*id);
+                members.push(l.agent_id);
+            }
+        }
         let in_force = |alias: &str| EDGE_IN_FORCE.replace("e.", &format!("{alias}."));
         let sql = viewer.splice(
             &format!(
@@ -1275,19 +1389,19 @@ impl AgentLookupRepository {
             SELECT u.id,
                    (SELECT count(*) FROM (
                         SELECT DISTINCT e.target_id FROM edges e
-                         WHERE e.source_id = u.id AND e.source_type = 'agent'
+                         WHERE e.source_id = ANY(u.members) AND e.source_type = 'agent'
                            AND e.relationship = 'authored' AND e.target_type = 'paper'
                            AND {in_force_e} AND NOT {pending_e} AND {ingest_e}
                            /* {{EDGE_VISIBILITY:e}} */
                          LIMIT $2) p) AS papers,
                    (SELECT count(*) FROM (
                         SELECT DISTINCT ep.target_id FROM edges ep
-                         WHERE ep.source_id = u.id AND ep.source_type = 'agent'
+                         WHERE ep.source_id = ANY(u.members) AND ep.source_type = 'agent'
                            AND ep.relationship = 'authored' AND ep.target_type = 'paper'
                            AND {in_force_ep} AND {pending_ep} AND {ingest_ep}
                            AND NOT EXISTS (
                                SELECT 1 FROM edges eo
-                                WHERE eo.source_id = u.id AND eo.source_type = 'agent'
+                                WHERE eo.source_id = ANY(u.members) AND eo.source_type = 'agent'
                                   AND eo.relationship = 'authored' AND eo.target_type = 'paper'
                                   AND eo.target_id = ep.target_id
                                   AND {in_force_eo} AND NOT {pending_eo} AND {ingest_eo}
@@ -1296,19 +1410,19 @@ impl AgentLookupRepository {
                          LIMIT $2) pp) AS pending_papers,
                    (SELECT count(*) FROM (
                         (SELECT c.id FROM claims c
-                          WHERE c.agent_id = u.id
+                          WHERE c.agent_id = ANY(u.members)
                             /* {{VISIBILITY:c}} */
                           LIMIT $2)
                         UNION
                         (SELECT DISTINCT c2.id FROM edges e2
                            JOIN claims c2 ON c2.id = e2.target_id
-                          WHERE e2.source_id = u.id AND e2.source_type = 'agent'
+                          WHERE e2.source_id = ANY(u.members) AND e2.source_type = 'agent'
                             AND e2.relationship = 'asserts' AND e2.target_type = 'claim'
                             AND {in_force_e2} AND {ingest_e2}
                             AND EXISTS (
                                 SELECT 1 FROM edges ea
                                   JOIN edges pa ON pa.source_id = ea.target_id
-                                 WHERE ea.source_id = u.id AND ea.source_type = 'agent'
+                                 WHERE ea.source_id = e2.source_id AND ea.source_type = 'agent'
                                    AND ea.relationship = 'authored' AND ea.target_type = 'paper'
                                    AND {in_force_ea} AND NOT {pending_ea} AND {ingest_ea}
                                    AND pa.source_type = 'paper' AND pa.relationship = 'asserts'
@@ -1320,7 +1434,9 @@ impl AgentLookupRepository {
                             /* {{EDGE_VISIBILITY:e2}} */
                             /* {{VISIBILITY:c2}} */
                           LIMIT $2)) k) AS claims
-              FROM unnest($1::uuid[]) AS u(id)
+              FROM (SELECT m.card AS id, pg_catalog.array_agg(m.member) AS members
+                      FROM unnest($1::uuid[], $3::uuid[]) AS m(card, member)
+                     GROUP BY m.card) u
             ",
                 in_force_e = EDGE_IN_FORCE,
                 pending_e = authorship_pending_sql("e"),
@@ -1341,11 +1457,12 @@ impl AgentLookupRepository {
                 same_e2_ea = same_ingest_sql("e2", "ea"),
                 same_pa_ea = same_ingest_sql("pa", "ea"),
             ),
-            3,
+            4,
         );
         let mut q = sqlx::query_as::<_, (Uuid, i64, i64, i64)>(&sql)
-            .bind(ids)
-            .bind(COUNT_CAP + 1);
+            .bind(&cards)
+            .bind(COUNT_CAP + 1)
+            .bind(&members);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -1365,6 +1482,66 @@ impl AgentLookupRepository {
                 )
             })
             .collect())
+    }
+}
+
+/// The live identity links (migration 371) of a set of agents, as one session
+/// may see them, with the display name of each side.
+struct IdentityLinks {
+    /// human -> its linked records.
+    by_human: HashMap<Uuid, Vec<LinkedIdentity>>,
+    /// record -> its human.
+    by_record: HashMap<Uuid, LinkedIdentity>,
+}
+
+impl IdentityLinks {
+    /// The links with either side in `ids`, through the session-scoped reader
+    /// (a link whose human the session may not see named is withheld), and the
+    /// names of both sides through migration 309's disclosure.
+    async fn read(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Self, DbError> {
+        let links =
+            crate::repos::agent::AgentIdentityLinkRepository::live_links_conn(conn, ids).await?;
+        let mut sides: Vec<Uuid> = links
+            .iter()
+            .flat_map(|l| [l.ingest_agent_id, l.human_agent_id])
+            .collect();
+        sides.sort_unstable();
+        sides.dedup();
+        let names =
+            crate::repos::agent_disclosure::AgentDisclosureRepository::names(conn, &sides).await?;
+        let name = |id: &Uuid| names.get(id).cloned().flatten();
+        let mut by_human: HashMap<Uuid, Vec<LinkedIdentity>> = HashMap::new();
+        let mut by_record = HashMap::new();
+        for l in links {
+            by_human
+                .entry(l.human_agent_id)
+                .or_default()
+                .push(LinkedIdentity {
+                    agent_id: l.ingest_agent_id,
+                    display_name: name(&l.ingest_agent_id),
+                    link_id: l.link_id,
+                });
+            by_record.insert(
+                l.ingest_agent_id,
+                LinkedIdentity {
+                    agent_id: l.human_agent_id,
+                    display_name: name(&l.human_agent_id),
+                    link_id: l.link_id,
+                },
+            );
+        }
+        Ok(Self {
+            by_human,
+            by_record,
+        })
+    }
+
+    fn of_human(&self, id: Uuid) -> Vec<LinkedIdentity> {
+        self.by_human.get(&id).cloned().unwrap_or_default()
+    }
+
+    fn of_record(&self, id: Uuid) -> Option<LinkedIdentity> {
+        self.by_record.get(&id).cloned()
     }
 }
 

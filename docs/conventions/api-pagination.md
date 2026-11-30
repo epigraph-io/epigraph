@@ -14,6 +14,11 @@ their clients already parse (see [Legacy](#legacy)). The code side is
 - `limit`: optional. It defaults to **20** and is clamped into **`[1, 100]`**,
   unless the endpoint documents its own bounds. A clamp is not an error.
 
+A new endpoint reads both with `routes/pagination.rs::PageParams`:
+`limit(DEFAULT_LIMIT, MAX_LIMIT)` applies the default and the clamp, and
+`position()` decodes `after`, answering a 400 `ValidationError` on field
+`after` for a token it cannot decode.
+
 An endpoint may also take filters, for example a time window or a claim id.
 A filter can only narrow the set a page is cut from, never widen it.
 
@@ -40,9 +45,10 @@ concurrent writes an offset page drifts, so it skips or repeats rows.
 
 - **Default: an unsigned, versioned keyset position.** The format is
   `k1.<created_at micros>.<id simple>`, read in `(created_at DESC, id DESC)`
-  order. That is `epigraph_db::repos::claim::LabelCursor` (`encode` and
-  `decode`). `decode` refuses a foreign prefix and any position Postgres
-  cannot represent, so every decoded cursor binds.
+  order. That is `epigraph_db::repos::claim::KeysetPosition` (`encode` and
+  `decode`; `LabelCursor` is its older name, kept as an alias). `decode`
+  refuses a foreign prefix and any position Postgres cannot represent, so
+  every decoded cursor binds.
   - The `k1.` prefix is the version. A later format takes a new prefix, and
     the old one is then refused rather than half-parsed.
   - The id breaks the tie between rows that share a `created_at`, for example

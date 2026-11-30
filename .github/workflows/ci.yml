@@ -318,6 +318,13 @@ jobs:
         # else runs its parsers, so a regression to a hard-coded loopback host
         # would go unseen. Synthetic DSNs only: no database, no network.
         run: scripts/e2e/test-dsn-guard.sh
+      - name: Self-test the memory-bench scratch database script
+        # experiments/memory-bench/scratch-db.sh starts a throwaway API for
+        # the memory benchmark. Its safety rules: a cluster DSN only on a
+        # loopback non-5432 port, children under a scrubbed environment,
+        # teardown only of what carries the run's marker. Stub binaries
+        # only: no database, no network, no docker.
+        run: experiments/memory-bench/test-scratch-db.sh
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
@@ -798,9 +805,10 @@ jobs:
         # /api/v1/analyze/unconstrained handler (whose provider errors must go
         # through llm_unavailable) was pinned only by a source-scan test, and
         # epigraph-cli's genai-gated bins and tests were never built (backlog
-        # e0f0cb68). One invocation per package, NOT `-p a -p b`: api's `genai`
-        # does not enable epigraph-cli's, so a combined run would unify
-        # features and could hide a break that only api-alone shows.
+        # e0f0cb68). One invocation per package, NOT `-p a -p b`: the cli turns
+        # on `epigraph-service/llm` unconditionally (365f85a4), so a combined
+        # run would unify it into the api build and hide a `genai` that forgot
+        # to enable it, a break that only api-alone shows.
         run: |
           cargo clippy -p epigraph-api --features genai --all-targets --locked -- -D warnings
           cargo clippy -p epigraph-cli --features genai --all-targets --locked -- -D warnings

@@ -30,6 +30,8 @@ use uuid::Uuid;
 /// An ingesting server whose plain and scoped pools both run as
 /// `epigraph_app`, signing with `signer`.
 async fn app_role_server(pool: &PgPool, signer: AgentSigner) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -92,6 +94,7 @@ async fn an_ingested_author_node_is_seed_derived_and_never_a_verifier(pool: PgPo
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

@@ -7,6 +7,11 @@
 //! the evidence rows it wrote. Before the fix both writers stored
 //! `Source: <title> (DOI: <doi>). Passage: '<paragraph text>'` for every new
 //! claim, whatever the source's licence.
+//!
+//! Since migration 365 a public ingest of a paper whose licence does not
+//! permit retention is refused whole (its paragraph claims would republish
+//! the paragraph), so the tests of such a paper's evidence ingest privately
+//! (`ingest_privately`); the open-licence tests still ingest publicly.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -58,12 +63,30 @@ async fn make_server(pool: PgPool) -> EpiGraphMcpFull {
 /// through the audited maintenance definer (migration 255), on a session that
 /// is the maintenance role. The application role cannot write the column.
 async fn set_licence(pool: &PgPool, doi: &str, title: &str, licence: &str) {
+    set_licence_in(
+        pool,
+        doi,
+        title,
+        licence,
+        epigraph_core::TenancyDecl::instance_wide(),
+    )
+    .await;
+}
+
+/// [`set_licence`] on the paper row of the scope `decl` names.
+async fn set_licence_in(
+    pool: &PgPool,
+    doi: &str,
+    title: &str,
+    licence: &str,
+    decl: epigraph_core::TenancyDecl,
+) {
     let paper_id = PaperRepository::get_or_create(
         &mut pool.acquire().await.expect("acquire"),
         doi,
         Some(title),
         None,
-        epigraph_core::TenancyDecl::instance_wide(),
+        decl,
     )
     .await
     .expect("paper row");
@@ -78,6 +101,59 @@ async fn set_licence(pool: &PgPool, doi: &str, title: &str, licence: &str) {
         (conn, ())
     })
     .await;
+}
+
+/// Since migration 365 a PUBLIC ingest of a paper whose licence does not
+/// permit retention is refused whole (`LIC05`): its paragraph claims would
+/// republish the paragraph. What such a paper's evidence keeps is pinned on a
+/// PRIVATE ingest, as a seeded agent into its own group, with `licence`
+/// recorded first on that group's paper row (the scope the walk finds).
+async fn ingest_privately(
+    pool: &PgPool,
+    title: &str,
+    doi: &str,
+    licence: Option<&str>,
+    spine: bool,
+) {
+    let (agent, home) = fixture::seed_agent_with_group(pool, "retention").await;
+    if let Some(licence) = licence {
+        set_licence_in(
+            pool,
+            doi,
+            title,
+            licence,
+            epigraph_core::TenancyDecl::group(home),
+        )
+        .await;
+    }
+    let server = make_server(pool.clone()).await;
+    let viewer = epigraph_db::visibility::Viewer::resolve(pool, agent)
+        .await
+        .expect("viewer");
+    let token = epigraph_auth::AuthContext {
+        client_id: uuid::Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(uuid::Uuid::new_v4()),
+        client_type: epigraph_auth::ClientType::Agent,
+        scopes: vec!["claims:write".to_string()],
+        jti: uuid::Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+    let extraction = extraction(title, doi);
+    let choice = epigraph_core::VisibilityChoice::Private;
+    if spine {
+        do_ingest_document_spine(&server, &viewer, &extraction, Some(&token), choice)
+            .await
+            .expect("private spine ingest succeeds");
+    } else {
+        do_ingest_document(&server, &viewer, &extraction, Some(&token), choice)
+            .await
+            .expect("private ingest succeeds");
+    }
 }
 
 /// Every evidence body this paper's ingest wrote, with its stored digest.
@@ -131,17 +207,7 @@ fn assert_citation_locator_hash(rows: &[(String, Vec<u8>)], expect_rows_with_pas
 #[sqlx::test(migrations = "../../migrations")]
 async fn document_ingest_drops_passage_when_licence_unknown(pool: PgPool) {
     let (title, doi) = ("Unlicensed Retention Paper", "10.9999/b60-unlicensed");
-    let server = make_server(pool.clone()).await;
-    let viewer = fixture::public_viewer(&pool).await;
-    do_ingest_document(
-        &server,
-        &viewer,
-        &extraction(title, doi),
-        None,
-        epigraph_core::VisibilityChoice::Public,
-    )
-    .await
-    .expect("ingest succeeds");
+    ingest_privately(&pool, title, doi, None, false).await;
 
     let rows = evidence_for(&pool, title).await;
     // thesis + section + paragraph + atom, all new.
@@ -174,18 +240,7 @@ async fn document_ingest_drops_passage_when_licence_unknown(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn document_ingest_drops_passage_under_restrictive_licence(pool: PgPool) {
     let (title, doi) = ("NonCommercial Retention Paper", "10.9999/b60-noncommercial");
-    set_licence(&pool, doi, title, "CC-BY-NC-4.0").await;
-    let server = make_server(pool.clone()).await;
-    let viewer = fixture::public_viewer(&pool).await;
-    do_ingest_document(
-        &server,
-        &viewer,
-        &extraction(title, doi),
-        None,
-        epigraph_core::VisibilityChoice::Public,
-    )
-    .await
-    .expect("ingest succeeds");
+    ingest_privately(&pool, title, doi, Some("CC-BY-NC-4.0"), false).await;
 
     let rows = evidence_for(&pool, title).await;
     assert_eq!(rows.len(), 4, "{rows:#?}");
@@ -231,16 +286,7 @@ async fn document_ingest_retains_passage_under_open_licence(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn spine_ingest_drops_passage_when_licence_unknown(pool: PgPool) {
     let (title, doi) = ("Unlicensed Spine Paper", "10.9999/b60-spine-unlicensed");
-    let server = make_server(pool.clone()).await;
-    do_ingest_document_spine(
-        &server,
-        &fixture::public_viewer(&pool).await,
-        &extraction(title, doi),
-        None,
-        epigraph_core::VisibilityChoice::Public,
-    )
-    .await
-    .expect("spine ingest succeeds");
+    ingest_privately(&pool, title, doi, None, true).await;
 
     let rows = evidence_for(&pool, title).await;
     assert!(!rows.is_empty(), "the spine writes evidence for new claims");

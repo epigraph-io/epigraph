@@ -50,18 +50,24 @@ use uuid::Uuid;
 /// The `--window` default: one day.
 pub const DEFAULT_WINDOW: &str = "1d";
 
-/// The structural marker for a status claim (alongside `telemetry`, which is
-/// already in [`STATUS_CLAIM_LABELS`]).
+/// The structural marker for a status claim. Like `telemetry`, it is now one
+/// of [`STATUS_CLAIM_LABELS`]' generic entries (backlog 093a17b1); kept here
+/// so the drain excludes it whatever that list holds.
 pub const STATUS_MARKER_LABEL: &str = "status";
 
 /// Labels that keep a claim out of the `--recent` drain: [`STATUS_MARKER_LABEL`]
-/// plus every [`STATUS_CLAIM_LABELS`] entry. Matched EXACTLY, as the novelty
-/// gate matches them: a topic label such as `daily-journal` is not excluded.
+/// plus every [`STATUS_CLAIM_LABELS`] entry, each once. Matched EXACTLY, as the
+/// novelty gate matches them: a topic label such as `daily-journal` is not
+/// excluded.
 #[must_use]
 pub fn excluded_labels() -> Vec<&'static str> {
-    std::iter::once(STATUS_MARKER_LABEL)
-        .chain(STATUS_CLAIM_LABELS.iter().copied())
-        .collect()
+    let mut labels = vec![STATUS_MARKER_LABEL];
+    for l in STATUS_CLAIM_LABELS {
+        if !labels.contains(&l) {
+            labels.push(l);
+        }
+    }
+    labels
 }
 
 /// Parse a `--window` value: a positive integer followed by `d`, `h` or `m`
@@ -145,17 +151,20 @@ pub struct SweepInputs {
 
 /// Run the matcher over `seeds`, then (when `inputs.stamp`) stamp them so the
 /// next sweep moves forward. A pipeline error returns before the stamp, so a
-/// failed run leaves its seeds due.
+/// failed run leaves its seeds due. The pair scorer reads on `scorer`, the
+/// sweep's maintenance session (its connection and bypass viewer together).
 ///
 /// # Errors
 /// `run_pipeline` failing, or the stamp update failing.
 pub async fn sweep_seeds(
     pool: &PgPool,
+    scorer: &mut epigraph_db::MaintenanceSession<'_>,
     seeds: &[Uuid],
     inputs: SweepInputs,
 ) -> anyhow::Result<RunReport> {
     let report = run_pipeline(
         pool,
+        scorer,
         RunInputs {
             seeds: seeds.to_vec(),
             cfg: inputs.cfg,
@@ -222,5 +231,9 @@ mod tests {
             !ex.contains(&"daily-journal"),
             "topic labels are not status labels"
         );
+        let mut unique = ex.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ex.len(), "each label once: {ex:?}");
     }
 }

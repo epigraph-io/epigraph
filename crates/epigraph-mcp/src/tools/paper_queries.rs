@@ -82,6 +82,11 @@ const MAX_PAPER_CLAIM_LIMIT: i64 = 200;
 /// Most ingests of one paper `query_paper` names in `ingests`.
 const MAX_PAPER_INGESTS: i64 = 10;
 
+/// What `query_paper`'s `source_digest` is a digest of: the plain, unkeyed
+/// BLAKE3 the document ingest walk records (`record_source_digest` in
+/// `tools::ingestion`).
+const SOURCE_DIGEST_ALG: &str = "blake3";
+
 /// Most authors listed for the listed ingest.
 const MAX_INGEST_AUTHORS: i64 = 200;
 
@@ -186,6 +191,8 @@ pub async fn query_paper(
             claims: vec![],
             ingests: vec![],
             ingests_truncated: false,
+            source_digest: None,
+            source_digest_alg: None,
         });
     };
 
@@ -199,6 +206,11 @@ pub async fn query_paper(
         .await
         .map_err(internal_error)?;
     let claim_count = asserted_count.max(labeled_count);
+    // The recorded source digest (migration 377), on the same stamped read
+    // that found the row.
+    let source_digest = PaperRepository::source_digest(&mut *read, paper.id)
+        .await
+        .map_err(internal_error)?;
 
     let mut principals =
         PaperRepository::ingest_principals(&mut *read, viewer, paper.id, MAX_PAPER_INGESTS + 1)
@@ -320,6 +332,8 @@ pub async fn query_paper(
         claims,
         ingests,
         ingests_truncated,
+        source_digest_alg: source_digest.as_ref().map(|_| SOURCE_DIGEST_ALG),
+        source_digest,
     })
 }
 
@@ -434,6 +448,18 @@ pub async fn query_claims_by_label(
             data: None,
         });
     }
+    // One currency parameter and default across the query_claims* family
+    // (backlog 5179afe6): current only unless the caller asks. The deprecated
+    // `current_only` keeps its documented meaning, `false` = no filter.
+    let is_current = Currency::resolve(
+        params.currency,
+        params
+            .current_only
+            .map(|c| if c { Currency::Current } else { Currency::All }),
+        "current_only",
+    )
+    .map_err(crate::errors::invalid_params)?
+    .is_current_filter();
     // `after` present (even "") selects the keyset response shape; absent
     // keeps the legacy bare array (backlog 6f072833).
     let keyset = params.after.is_some();
@@ -464,7 +490,7 @@ pub async fn query_claims_by_label(
         epigraph_db::LabelQuery {
             labels: &params.labels,
             exclude_labels: &params.exclude_labels,
-            current_only: params.current_only,
+            is_current,
             min_truth,
             limit,
             offset,

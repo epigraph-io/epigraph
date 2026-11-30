@@ -264,7 +264,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "MassFunctionRepository::store_in_slot",
             "edge_intra_locality_factor",
             "edge_source_is_intra",
-            "sqlx::query_as(SELECT).fetch_optional",
         ],
     ),
     // keyed: whether the edge the caller just wrote is in force.
@@ -300,13 +299,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "MassFunctionRepository::update_claim_belief",
             "MassFunctionRepository::update_claim_classification",
         ],
-    ),
-    // keyed: `is_current` of the claim `roles_batch` just read through the
-    // viewer (an unreadable claim answers `NotVisible` before it).
-    (
-        "edge_factor.rs",
-        "vacate_refusal",
-        &["sqlx::query_scalar(SELECT).fetch_optional"],
     ),
     // write
     (
@@ -407,15 +399,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "supersede_delta.rs",
         "delta_block",
-        &["sqlx::query_as(dynamic).fetch_all"],
+        &["SupersedeDeltaRepository::claim_cache_rows"],
     ),
     (
         "supersede_delta.rs",
         "measure",
         &[
+            "SupersedeDeltaRepository::edge_relationship_spellings",
+            "SupersedeDeltaRepository::transaction_mode",
             "r131_report",
-            "sqlx::query_as(SELECT).fetch_one",
-            "sqlx::query_as(dynamic).fetch_all",
             "supersedes_edge_bbas",
         ],
     ),
@@ -423,8 +415,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "supersede_delta.rs",
         "measure_k10_retro",
         &[
+            "SupersedeDeltaRepository::retired_source_retracted_bba_count",
             "retired_source_edge_bbas",
-            "sqlx::query_scalar(dynamic).fetch_one",
         ],
     ),
     // privileged + session

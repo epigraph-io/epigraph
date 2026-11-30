@@ -47,6 +47,8 @@ const DATE: &str = "2026-10-05";
 /// Built FROM A `ScopedPool`, as in `verify_claim_after_document_ingest.rs`, so
 /// the walk runs the production `begin_author_stamped_tx` path.
 async fn make_server(pool: PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let scoped = fixture::scoped_pool(&pool).await;
     let signer = AgentSigner::generate();
     let embedder = McpEmbedder::new(pool.clone(), None).with_scoped_pool(scoped.clone());
@@ -234,6 +236,7 @@ async fn an_unexpanded_caller_label_is_refused_before_the_paper_node_is_written(
             ),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -276,6 +279,7 @@ async fn an_unexpanded_caller_label_is_refused_before_the_paper_node_is_written(
             ),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -321,6 +325,7 @@ impl CwdFixture {
             file_path: self.0.display().to_string(),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         }
     }
 }

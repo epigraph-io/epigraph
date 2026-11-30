@@ -2865,6 +2865,77 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // narrowed plan's reports keep the old pair) or CLOSED (42501, the
     // re-tenant refused), as for 240's follow.
     ("epigraph_workflow_outcome_reports_follow", 363),
+    // 366 (backlog b7354adc), a paper's recorded ingest entry: the walk's
+    // recorder and the paper listing's reader. Both read and write the FORCEd
+    // `paper_ingest_records` (definer-only policies) and read `papers` and
+    // `workflows` through `epigraph_definer_bypass()`, and the reader reads
+    // the FORCEd `agent_prompt_snapshots`. Under a non-member owner the
+    // recorder's paper read sees only what the owner's tenancy admits and its
+    // INSERT is refused by the table's policy (every document ingest fails:
+    // loud, fail-closed), and the reader sees no record (every ingest is
+    // listed as derived: quiet, the stake that makes the owner a control
+    // here).
+    ("epigraph_record_paper_ingest", 366),
+    ("epigraph_paper_ingest_records", 366),
+    // 368 (backlog 67befd57), a workflow's edges re-met when its `workflows`
+    // row changes its pair (AFTER UPDATE). Its UPDATE of the FORCEd `edges`
+    // is admitted by `epigraph_definer_bypass()` (the owner), and the body
+    // refuses to run without it: under a non-member owner every re-tenant of
+    // a `workflows` row errors 42501 and rolls back (loud, fail-CLOSED; the
+    // privatization batch and `reown-workflows` halt with it). Under the
+    // migration runner's superuser it keeps working with more authority than
+    // intended (083's case), which only this check reports.
+    ("epigraph_workflow_edges_follow", 368),
+    // 370 (backlogs 30ef13a8, f363aea6), the declared agent scope check and
+    // its principal-bound wrapper. The check reads the FORCEd `agent_scopes`
+    // through `epigraph_definer_bypass()` (the owner): under a non-member
+    // owner it sees no row, so once armed every agent write is refused AGS01
+    // (fail CLOSED, loud). Disarmed it reads only the switch and returns.
+    ("epigraph_require_agent_scope", 370),
+    ("epigraph_require_session_agent_scope", 370),
+    // 371 (backlog 44146638), the agent identity links: the shared admin gate,
+    // the link and unlink verbs and the live-link reader. All four read the
+    // FORCEd `agent_identity_links` (and the gate the FORCEd
+    // `role_assignments`, the verbs the FORCEd `edges`) through
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner the
+    // gate finds no assignment and refuses AIL01, the verbs' writes meet the
+    // privileged policies and are refused, and the reader returns no link:
+    // fail CLOSED (no link is made, and every card reads as unlinked), quiet
+    // for the reader, which this entry reports.
+    ("epigraph_agent_identity_link_admin", 371),
+    ("epigraph_link_agent_identity", 371),
+    ("epigraph_unlink_agent_identity", 371),
+    ("epigraph_agent_identity_links_of", 371),
+    // 375 (backlog ccb47d69), the claims embedding outbox: a deferred trigger
+    // function that, at a claim's COMMIT, re-reads the FORCEd `claims` row and
+    // inserts one `embedding_generation` row into `jobs`, both through
+    // `epigraph_definer_bypass()` (the owner; 119's `jobs_app` admits nothing
+    // else). Under a non-superuser non-member owner the job insert is refused
+    // 42501 at COMMIT, so every claim write fails (loud, an outage of every
+    // write path), which this entry reports before it happens.
+    ("epigraph_enqueue_claim_embedding", 375),
+    // 376 (backlog 8173292a), the operator's audited paper key correction and
+    // unresolved mark. Their reads and UPDATE of the FORCEd `papers` are
+    // admitted by `epigraph_definer_bypass()` (the owner) or by the caller's
+    // maintenance SESSION (`epigraph_bypass()` reads session_user). What a
+    // non-member owner costs is privileges: an owner without INSERT on
+    // `paper_correction_audit` refuses every call 42501 and the key UPDATE
+    // rolls back with it (loud, fail-closed). Under the migration runner's
+    // superuser both keep working with more authority than intended.
+    ("epigraph_correct_paper_doi", 376),
+    ("epigraph_mark_paper_key_unresolved", 376),
+    // 376 (backlog 3be6b9f1), the operator's audited title and journal
+    // correction: the same reads, the same audit INSERT, the same stake
+    // (fail-closed under a non-member owner).
+    ("epigraph_correct_paper_metadata", 376),
+    // 379 (backlog 7200fafd), the existence-only decomposition probe
+    // `decompose_claims --as-agent` asks for a parent its session writes. Its
+    // read of the FORCEd `edges` is admitted whatever the edge's visibility
+    // by `epigraph_definer_bypass()` (the owner). Under a non-member owner it
+    // is filtered to the edges the session sees, so it answers what the
+    // row-security probe already answered and a hidden decomposition is
+    // missed again: fail OPEN (quiet, the parent is decomposed twice).
+    ("epigraph_decomposition_exists", 379),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -3928,6 +3999,21 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_operator_bound_at(uuid, timestamptz)",
         true,
     ),
+    // 366: every document ingest records its entry through it on the
+    // request DSN, inside the walk; without the grant every ingest is 42501.
+    (
+        "epigraph_record_paper_ingest",
+        "public.epigraph_record_paper_ingest(uuid, uuid, uuid, text)",
+        true,
+    ),
+    // 366: GET /api/v1/papers reads each listed ingest's record through it
+    // on the request DSN; without the grant every paper listing with an
+    // ingest is 42501.
+    (
+        "epigraph_paper_ingest_records",
+        "public.epigraph_paper_ingest_records(uuid, uuid[], boolean)",
+        true,
+    ),
     // 208: MCP `countersign_authorship` calls it on the request DSN as
     // the caller; without the grant every countersign is 42501.
     (
@@ -4264,6 +4350,83 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_reprovision_write_scopes_reverse",
         "public.epigraph_reprovision_write_scopes_reverse(uuid, text[], text[], text[], text[], jsonb, text, jsonb)",
         false,
+    ),
+    // 370: the declared agent scope check is EXECUTE for its owner only (an
+    // app grant would let a request DSN ask about any agent's scopes); the
+    // row doors call the principal-bound wrapper on the application role's
+    // statements, so a missing grant there is 42501 on every armed agent
+    // evidence, edge and label write.
+    (
+        "epigraph_require_agent_scope",
+        "public.epigraph_require_agent_scope(uuid, uuid, text)",
+        false,
+    ),
+    (
+        "epigraph_require_session_agent_scope",
+        "public.epigraph_require_session_agent_scope(uuid, text)",
+        true,
+    ),
+    // 371: the identity-link verbs and reader are called on the request DSN
+    // (the admin routes and tools, the agent card and find_agent); without the
+    // grant every link is 42501 and every card read fails. The admin gate they
+    // share is internal: an app grant would only let a session ask whether it
+    // is a custodian.
+    (
+        "epigraph_link_agent_identity",
+        "public.epigraph_link_agent_identity(uuid, uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_unlink_agent_identity",
+        "public.epigraph_unlink_agent_identity(uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_agent_identity_links_of",
+        "public.epigraph_agent_identity_links_of(uuid[])",
+        true,
+    ),
+    (
+        "epigraph_agent_identity_link_admin",
+        "public.epigraph_agent_identity_link_admin()",
+        false,
+    ),
+    // 375: the claims embedding outbox's trigger function. Fired by its
+    // trigger on every role's claim insert (a trigger's firing checks no
+    // EXECUTE); no role calls it, and EXECUTE is revoked from PUBLIC.
+    (
+        "epigraph_enqueue_claim_embedding",
+        "public.epigraph_enqueue_claim_embedding()",
+        false,
+    ),
+    // 376: correcting a paper's document key, or marking it unresolved, is a
+    // maintenance act; an app grant would let the request DSN move any
+    // paper's key (the lookup ingest finds a paper and its licence by).
+    (
+        "epigraph_correct_paper_doi",
+        "public.epigraph_correct_paper_doi(uuid, text, text)",
+        false,
+    ),
+    (
+        "epigraph_mark_paper_key_unresolved",
+        "public.epigraph_mark_paper_key_unresolved(uuid, text)",
+        false,
+    ),
+    // 376: the audited title and journal correction is a maintenance act
+    // too; an app grant would let the request DSN write an operator's audit
+    // row for its own edit.
+    (
+        "epigraph_correct_paper_metadata",
+        "public.epigraph_correct_paper_metadata(uuid, text, text, text)",
+        false,
+    ),
+    // 379: `decompose_claims --as-agent` asks it on the application login.
+    // Without the grant every such run errors (42501) on its first selection.
+    // It answers only a writer of the parent, one bit.
+    (
+        "epigraph_decomposition_exists",
+        "public.epigraph_decomposition_exists(uuid, uuid)",
+        true,
     ),
 ];
 
@@ -6052,6 +6215,8 @@ mod definer_register_tests {
         // 363: the outcome-report tenancy stamp and its follow.
         "epigraph_workflow_outcome_report_inherit_tenancy",
         "epigraph_workflow_outcome_reports_follow",
+        // 368: a workflow row's edges re-met on its re-tenant.
+        "epigraph_workflow_edges_follow",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

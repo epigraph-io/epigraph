@@ -172,6 +172,26 @@ fn refresh_grant(token: &str) -> Value {
     serde_json::json!({ "grant_type": "refresh_token", "refresh_token": token })
 }
 
+/// A LEGACY agent or service chain, seeded on the superuser pool exactly as
+/// `client_credentials` wrote one before it stopped issuing refresh tokens
+/// (RFC 6749 section 4.4.3, backlog f78376c5): 32 random bytes, hex on the
+/// wire, the BLAKE3 hash stored, no family and no issuing app. Such chains
+/// stay live in a deployed database until they lapse or are revoked, and the
+/// refresh grant still serves them. Returns the hex token.
+async fn legacy_client_credentials_chain(pool: &PgPool, client: Uuid, scopes: &[String]) -> String {
+    let raw: [u8; 32] = rand::random();
+    epigraph_db::repos::refresh_token::RefreshTokenRepository::create(
+        pool,
+        blake3::hash(&raw).as_bytes(),
+        client,
+        scopes,
+        Utc::now() + Duration::days(90),
+    )
+    .await
+    .expect("seed a legacy client_credentials chain");
+    hex::encode(raw)
+}
+
 async fn live_tokens(pool: &PgPool, client: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM refresh_tokens WHERE client_id = $1 AND revoked_at IS NULL",
@@ -386,12 +406,16 @@ async fn client_credentials_and_revoke_on_the_app_role(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "client_credentials: {body}");
+    assert!(
+        body.get("refresh_token").is_none(),
+        "client_credentials issues no refresh token: {body}"
+    );
+    assert_eq!(live_tokens(&pool, client).await, 0, "and stores none");
 
-    // /oauth/revoke retires the issued refresh token through the definer; a
-    // revoked token is a plain 401 afterwards, not reuse.
-    let rt = body["refresh_token"]
-        .as_str()
-        .expect("client_credentials issues a refresh token");
+    // /oauth/revoke retires a legacy client_credentials chain through the
+    // definer; a revoked token is a plain 401 afterwards, not reuse.
+    let rt = legacy_client_credentials_chain(&pool, client, &scopes).await;
+    let rt = rt.as_str();
     {
         let req = Request::builder()
             .method(Method::POST)
@@ -504,8 +528,10 @@ async fn a_refresh_narrows_when_the_client_grant_shrinks(pool: PgPool) {
     assert_eq!(live_scopes(&pool, client).await, vec![s("claims:read")]);
 }
 
-/// `client_credentials` mints its refresh token from `requested ∩ granted`;
-/// refreshing it must not widen it to the whole grant either.
+/// A legacy `client_credentials` chain stores `requested ∩ granted` (the
+/// grant no longer opens one, but chains it opened before stay live until they
+/// lapse or are revoked); refreshing it must not widen it to the whole grant
+/// either.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_client_credentials_refresh_never_widens_the_requested_scope(pool: PgPool) {
     let secret = [9u8; 32];
@@ -542,7 +568,9 @@ async fn a_client_credentials_refresh_never_widens_the_requested_scope(pool: PgP
     .await;
     assert_eq!(status, StatusCode::OK, "client_credentials: {body}");
     assert_eq!(body["scope"], "claims:read");
-    let rt = body["refresh_token"].as_str().unwrap().to_string();
+    assert!(body.get("refresh_token").is_none(), "{body}");
+    // What the old grant stored for `scope=claims:read`.
+    let rt = legacy_client_credentials_chain(&pool, client, &[s("claims:read")]).await;
 
     let (status, body) = post_token(
         app.clone(),

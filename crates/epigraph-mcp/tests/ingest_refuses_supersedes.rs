@@ -47,6 +47,8 @@ const ACT_ONLY: &str = "written only by the supersession act";
 const SPELLINGS: [&str; 3] = ["supersedes", "SUPERSEDES", "Supersedes"];
 
 async fn server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     build_scoped_test_server(pool.clone(), fixture::scoped_pool(pool).await)
 }
 
@@ -162,6 +164,7 @@ async fn an_inline_ingest_relationship_of_supersedes_is_refused_before_the_paper
             wait: Some(false),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -194,6 +197,7 @@ async fn an_inline_ingest_relationship_of_supersedes_is_refused_before_the_paper
                 wait: Some(false),
                 visibility: Some("public".to_string()),
                 group_id: None,
+                workflow_id: None,
             },
             None,
         )
@@ -230,6 +234,7 @@ impl CwdFixture {
             file_path: self.0.display().to_string(),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         }
     }
 }

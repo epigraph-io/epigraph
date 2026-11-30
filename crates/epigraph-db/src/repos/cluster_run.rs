@@ -36,8 +36,29 @@
 //!
 //! The retention sweep ([`ClusterRunRepository::gc_bridge_runs`]) is NOT
 //! decided by that stamp: see its doc.
+//!
+//! # The nightly Louvain run (`algo = 'louvain'`)
+//!
+//! [`ClusterRunRepository::louvain_claim_nodes`],
+//! [`ClusterRunRepository::louvain_edges`],
+//! [`ClusterRunRepository::write_louvain_clusters`],
+//! [`ClusterRunRepository::louvain_cluster_count`],
+//! [`ClusterRunRepository::insert_louvain_run`] and
+//! [`ClusterRunRepository::gc_louvain_runs`] are the SQL of the `cluster_graph`
+//! job (`epigraph_jobs::cluster_graph::runner::run_clustering`), which ran them
+//! inline until backlog c6a964f8. That job runs on the drain timer's
+//! maintenance pool (operator decision D9), which bypasses row security, and it
+//! clusters the whole corpus: its reads are corpus-wide maintenance
+//! enumerators, where a scoped viewer would be wrong rather than safer, so they
+//! take the pool and no `Viewer` (registered in
+//! `epigraph-db/tests/pool_read_lint.rs`). The membership rows it writes take
+//! their claim's tenancy (migration 070), and every reader of them splices the
+//! caller's viewer. The run's `graph_clusters` aggregates (`size`, `mean_betp`,
+//! the dominant frame) carry no tenancy; see `graph_view.rs` for which readers
+//! recompute them per viewer.
 
 use chrono::{DateTime, Utc};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::errors::DbError;
@@ -80,6 +101,30 @@ pub struct ClaimPlacement {
     pub neighborhood_id: Option<Uuid>,
     pub run_completed_at: Option<DateTime<Utc>>,
 }
+
+/// One node of the nightly Louvain graph: a claim, its cached pignistic
+/// probability, and ONE frame it belongs to (the lowest `claim_frames.frame_id`,
+/// or `None` when it has none).
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct LouvainClaimNode {
+    pub id: Uuid,
+    pub pignistic_prob: Option<f64>,
+    pub frame_id: Option<Uuid>,
+}
+
+/// One `graph_clusters` row of a Louvain run, as the job computed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewGraphCluster {
+    pub id: Uuid,
+    pub label: String,
+    pub size: i32,
+    pub mean_betp: Option<f64>,
+    pub dominant_frame_id: Option<Uuid>,
+}
+
+/// Membership rows are written in batches of this many `(claim, cluster)`
+/// pairs, one multi-row `INSERT` each.
+const MEMBERSHIP_BATCH: usize = 1000;
 
 pub struct ClusterRunRepository;
 
@@ -434,6 +479,217 @@ impl ClusterRunRepository {
              WHERE run_id NOT IN (SELECT run_id FROM graph_cluster_runs)",
         )
         .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Every CURRENT claim with its cached `pignistic_prob` and one frame: the
+    /// node set of the nightly Louvain run. `DISTINCT ON (c.id)` over
+    /// `LEFT JOIN claim_frames` keeps one row per claim, the lowest frame id,
+    /// so the pick is deterministic.
+    ///
+    /// `c.is_current`, the spelling every reader of a run joins on
+    /// (`graph_view.rs`): a superseded claim is not a node, so it gets no
+    /// membership row and does not count toward a cluster's stored `size` and
+    /// `mean_betp`, and its edges (skipped by the job for want of a node, and
+    /// by the `cluster_edges` aggregate for want of a membership row) do not
+    /// connect clusters (backlog c6a964f8's review). Otherwise corpus-wide and
+    /// unfiltered by design: see the module doc.
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn louvain_claim_nodes(pool: &PgPool) -> Result<Vec<LouvainClaimNode>, sqlx::Error> {
+        sqlx::query_as::<_, LouvainClaimNode>(
+            "SELECT DISTINCT ON (c.id)
+                    c.id, c.pignistic_prob, cf.frame_id
+             FROM claims c
+             LEFT JOIN claim_frames cf ON cf.claim_id = c.id
+             WHERE c.is_current
+             ORDER BY c.id, cf.frame_id",
+        )
+        .fetch_all(pool)
+        .await
+    }
+
+    /// `(source_id, target_id)` of every edge whose `relationship` is one of
+    /// `relationships`: the Louvain run's edge set. Corpus-wide, as
+    /// [`Self::louvain_claim_nodes`].
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn louvain_edges(
+        pool: &PgPool,
+        relationships: &[&str],
+    ) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+        sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT source_id AS source, target_id AS target
+             FROM edges
+             WHERE relationship = ANY($1)",
+        )
+        .bind(relationships)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// Write a Louvain run's clusters and memberships in ONE transaction:
+    /// one `graph_clusters` row per entry of `clusters` (with `degraded`), then
+    /// one `claim_cluster_membership` row per `(claim_id, cluster_id)` of
+    /// `memberships`, in batches of 1000. With `inter_cluster_edges` set, it
+    /// then aggregates `cluster_edges` for the run: per unordered pair of
+    /// distinct clusters, the count of edges of those relationships between
+    /// their members.
+    ///
+    /// # Errors
+    /// The first failing statement's error; nothing is committed then.
+    pub async fn write_louvain_clusters(
+        pool: &PgPool,
+        run_id: Uuid,
+        clusters: &[NewGraphCluster],
+        degraded: bool,
+        memberships: &[(Uuid, Uuid)],
+        inter_cluster_edges: Option<&[&str]>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        for c in clusters {
+            sqlx::query(
+                "INSERT INTO graph_clusters
+                 (id, run_id, label, size, mean_betp, dominant_type, dominant_frame_id, degraded)
+                 VALUES ($1, $2, $3, $4, $5, 'claim', $6, $7)",
+            )
+            .bind(c.id)
+            .bind(run_id)
+            .bind(&c.label)
+            .bind(c.size)
+            .bind(c.mean_betp)
+            .bind(c.dominant_frame_id)
+            .bind(degraded)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for batch in memberships.chunks(MEMBERSHIP_BATCH) {
+            let mut q = String::from(
+                "INSERT INTO claim_cluster_membership (claim_id, cluster_id, run_id) VALUES ",
+            );
+            let params: Vec<String> = (0..batch.len())
+                .map(|i| {
+                    let base = i * 3;
+                    format!("(${}, ${}, ${})", base + 1, base + 2, base + 3)
+                })
+                .collect();
+            q.push_str(&params.join(", "));
+            let mut query = sqlx::query(&q);
+            for (claim_id, cluster_id) in batch {
+                query = query.bind(claim_id).bind(cluster_id).bind(run_id);
+            }
+            query.execute(&mut *tx).await?;
+        }
+
+        if let Some(relationships) = inter_cluster_edges {
+            sqlx::query(
+                r#"
+                INSERT INTO cluster_edges (run_id, cluster_a, cluster_b, weight)
+                SELECT $1::uuid AS run_id,
+                       LEAST(ma.cluster_id, mb.cluster_id) AS cluster_a,
+                       GREATEST(ma.cluster_id, mb.cluster_id) AS cluster_b,
+                       COUNT(*)::int AS weight
+                FROM edges e
+                JOIN claim_cluster_membership ma ON ma.claim_id = e.source_id AND ma.run_id = $1
+                JOIN claim_cluster_membership mb ON mb.claim_id = e.target_id AND mb.run_id = $1
+                WHERE e.relationship = ANY($2)
+                  AND ma.cluster_id <> mb.cluster_id
+                GROUP BY 1, 2, 3
+                "#,
+            )
+            .bind(run_id)
+            .bind(relationships)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await
+    }
+
+    /// How many `graph_clusters` rows run `run_id` has.
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn louvain_cluster_count(pool: &PgPool, run_id: Uuid) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM graph_clusters WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_one(pool)
+            .await
+    }
+
+    /// Record a finished Louvain run. `algo` is left to its column default,
+    /// `'louvain'` (migration 028), which [`Self::latest`] selects on.
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn insert_louvain_run(
+        pool: &PgPool,
+        run_id: Uuid,
+        cluster_count: i32,
+        degraded: bool,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(run_id)
+        .bind(cluster_count)
+        .bind(degraded)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The Louvain job's retention sweep: keep the newest `retain` runs by
+    /// `completed_at`, then delete the `cluster_edges`,
+    /// `claim_cluster_membership` and `graph_clusters` rows of every run that
+    /// no longer has a `graph_cluster_runs` row.
+    ///
+    /// NOT scoped by `algo`, unlike [`Self::gc_bridge_runs`]: the count of
+    /// runs kept spans Louvain AND bridge runs, so this sweep can retire bridge
+    /// runs too. That is how the job behaved before its SQL moved here, and is
+    /// left as it was.
+    ///
+    /// ZERO ROWS IS FINE HERE (W10 sweep): it runs on the maintenance pool
+    /// (migration 119 grants it these DELETEs), which bypasses row security,
+    /// so a row it does not delete is a row that does not exist. It is
+    /// idempotent cleanup either way: the `graph_clusters` DELETE cascades the
+    /// same memberships through `claim_cluster_membership_cluster_id_fkey`.
+    ///
+    /// # Errors
+    /// The first failing statement's error.
+    pub async fn gc_louvain_runs(pool: &PgPool, retain: u32) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            WITH old AS (
+                SELECT run_id FROM graph_cluster_runs
+                ORDER BY completed_at DESC
+                OFFSET $1
+            )
+            DELETE FROM graph_cluster_runs WHERE run_id IN (SELECT run_id FROM old);
+            "#,
+        )
+        .bind(i64::from(retain))
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM cluster_edges WHERE run_id NOT IN (SELECT run_id FROM graph_cluster_runs)",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM claim_cluster_membership WHERE run_id NOT IN (SELECT run_id FROM graph_cluster_runs)",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM graph_clusters WHERE run_id NOT IN (SELECT run_id FROM graph_cluster_runs)",
+        )
+        .execute(pool)
         .await?;
         Ok(())
     }

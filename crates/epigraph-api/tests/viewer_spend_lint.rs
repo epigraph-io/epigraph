@@ -233,14 +233,32 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // untenanted: the agent rows (`agents` is USING (true)); their name, ORCID
     // and ROR id are nulled through the stamped disclosure (migration 309,
-    // `AgentDisclosureRepository::disclosure` on `read_as(viewer)`).
+    // `AgentDisclosureRepository::disclosure` on `read_as(viewer)`). stamped:
+    // the human's identity links (migration 371), read through
+    // `epigraph_agent_identity_links_of` on the same `read_as(viewer)`
+    // connection, which withholds a link whose human the stamp may not see
+    // named.
     (
         "agents.rs",
         "get_agent",
         &[
             "AgentDisclosureRepository::disclosure",
+            "AgentLookupRepository::linked_identities",
             "AgentRepository::get_by_id",
         ],
+    ),
+    // stamped: the admin identity-link verbs (migration 371) run on the
+    // handler's `write_as(viewer)` transaction; the definer reads the stamped
+    // principal for its admin gate and returns only the link it wrote.
+    (
+        "agents.rs",
+        "link_agent_identity",
+        &["AgentIdentityLinkRepository::link_conn"],
+    ),
+    (
+        "agents.rs",
+        "unlink_agent_identity",
+        &["AgentIdentityLinkRepository::unlink_conn"],
     ),
     // stamped: `GET /agents/me` (backlog 076e94cc) reads only the principal's
     // OWN agent row, the one the token acts as, on `read_as(viewer)`; the id
@@ -1357,8 +1375,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ("rag.rs", "search_evidence", &["generate_query_embedding"]),
     // no SQL (embeddings, including `generate_walk_query_embedding`, the
     // pageable request's variant that answers 503 instead of the mock when the
-    // service fails) and untenanted (claim_themes, the centroid-dimension
-    // probe). The diverse arm's content read left this list when it became
+    // service fails) and untenanted (claim_themes). The centroid-dimension
+    // probe's `sqlx::query_scalar` left with the 3072 auto-detect (backlog
+    // c54590e7). The diverse arm's content read left this list when it became
     // `ClaimRepository::semantic_selected_claims(.., &viewer, ..)` (backlog
     // 67c905a3).
     (
@@ -1368,9 +1387,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ClaimThemeRepository::find_similar_themes_at_dim",
             "generate_query_embedding",
             "generate_query_embedding",
-            "generate_query_embedding_with_dim",
             "generate_walk_query_embedding",
-            "sqlx::query_scalar(SELECT).fetch_one",
         ],
     ),
     // agents are untenanted: the binding read is migration 149's SECURITY
@@ -1494,11 +1511,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // database's lineage-authority check for the caller. The lineage lock
     // (backlog bf2e9aa6) locks the parent's row and takes an advisory lock on
     // the same stamped transaction; it returns nothing to the caller.
+    // stamped: `WorkflowRepository::embed_opt_out_any`, one boolean about the
+    // workflows the locked authority pass returned (migration 382), under the
+    // `workflows` table's row security on that transaction; a row it cannot
+    // read answers "opted out".
     (
         "workflows.rs",
         "evolve_step",
         &[
             "ClaimRepository::evolve_step_conn",
+            "WorkflowRepository::embed_opt_out_any",
             "WorkflowRepository::lock_step_lineage_for_evolve",
             "record_api_lineage_writes",
             "versioning::admin_session_or_deferral",
@@ -1518,10 +1540,12 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // write: the ingest runs AS THE CALLER, on a transaction stamped from the
     // handler's viewer (`begin_caller_workflow_tx`, viewed), as do the
     // post-commit embeds; the authorship edges name that principal.
+    // write: `record_api_embed_opt_out` sets the row's `embed_opt_out` on that
+    // transaction (migration 382) and returns the row's one flag.
     (
         "workflows.rs",
         "ingest_workflow",
-        &["record_api_authorship"],
+        &["record_api_authorship", "record_api_embed_opt_out"],
     ),
     // The `workflows` row lock, the plan check and the counter UPDATE are
     // one viewed call, `WorkflowRepository::record_hierarchical_outcome`
@@ -1572,11 +1596,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write: as ingest_workflow (the caller's own stamp, viewed; authorship
-    // edges), plus the `workflow.created` event.
+    // edges, `record_api_embed_opt_out`'s read of the row's flag), plus the
+    // `workflow.created` event.
     (
         "workflows.rs",
         "store_workflow",
-        &["EventRepository::insert", "record_api_authorship"],
+        &[
+            "EventRepository::insert",
+            "record_api_authorship",
+            "record_api_embed_opt_out",
+        ],
     ),
     // ── route helpers a handler hands its viewer to ──────────────────────
     //
@@ -1717,7 +1746,27 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "sqlx::query(?).execute",
             "sqlx::query(UPDATE).execute",
             "sqlx::query(UPDATE).execute",
+            // The idempotency key's lock, the record found under it, and the
+            // response stored before COMMIT with the record re-read on a
+            // conflict (migration 380, backlog 7849aac6): on the same stamped
+            // claim-write transaction, whose row security admits only the
+            // caller's own records (`principal_id = epigraph_principal_id()`),
+            // keyed on the viewer's own principal.
+            "SubmitIdempotencyRepository::find",
+            "SubmitIdempotencyRepository::find",
+            "SubmitIdempotencyRepository::lock",
+            "SubmitIdempotencyRepository::record",
         ],
+    ),
+    // stamped: submit.rs::stored_submission reads the caller's own
+    // idempotency record (migration 380, backlog 7849aac6) on a claim-write
+    // transaction stamped with this viewer, and rolls it back; 380's row
+    // security admits only rows whose `principal_id` is the session
+    // principal, and the key it asks for is the viewer's own principal's.
+    (
+        "submit.rs",
+        "stored_submission",
+        &["SubmitIdempotencyRepository::find"],
     ),
     // write: workflows.rs's ingest helpers run on the caller-stamped
     // transaction; the lineage anchors are workflows rows, read under row
@@ -1764,10 +1813,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     //   (`api_owner_group_arm`, given the viewed read's owner group; asked of
     //   the live-membership definer and the caller-stamped session, not of a
     //   viewer) and the admin grant.
+    // stamped: `WorkflowRepository::embed_opt_out_any`, one boolean about the
+    // workflow the step was just written to and every workflow executing the
+    // step claim's lineage (migration 382), under the `workflows` table's row
+    // security on the caller's transaction; a row it cannot read answers
+    // "opted out". definer: `WorkflowRepository::step_lineage_executors`
+    // (migration 219), that set's workflow ids, unfiltered, kept server-side:
+    // they reach the caller only as that one boolean.
     (
         "workflows.rs",
         "add_step",
         &[
+            "WorkflowRepository::embed_opt_out_any",
+            "WorkflowRepository::step_lineage_executors",
             "audit_api_admin_workflow_write",
             "epigraph_ingest_executor::add_step",
             "record_api_authorship",

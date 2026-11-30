@@ -19,8 +19,10 @@
 //! PR-09, when handlers and MCP tools start taking viewers for real.
 //!
 //! Scope: HTTP route handlers (`epigraph-api/src/routes/`) and MCP tool
-//! implementations (`epigraph-mcp/src/tools/`). Both are request-serving code
-//! reached by an authenticated (or, before PR-03, unauthenticated) caller.
+//! implementations (`epigraph-mcp/src/tools/`), plus the service crate
+//! (`epigraph-service/src/`) the tools' shared operations moved to. All are
+//! request-serving code reached by an authenticated (or, before PR-03,
+//! unauthenticated) caller.
 //! Background jobs, CLI bins and the repo layer are deliberately NOT scanned —
 //! a maintenance job holding a lease is the entire point of the mechanism.
 
@@ -68,6 +70,10 @@ fn scan_roots() -> Vec<PathBuf> {
     vec![
         manifest.join("src/routes"),
         crates.join("epigraph-mcp/src/tools"),
+        // The service crate: the shared operations both transports run on a
+        // caller's behalf, moved out of `epigraph-mcp/src/tools/` (backlog
+        // 9a826a1a moved `tools::ds_auto` here).
+        crates.join("epigraph-service/src"),
     ]
 }
 

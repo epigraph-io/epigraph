@@ -55,6 +55,26 @@
 //! assert!((measures::belief_classical(&m, &h1) - 0.6).abs() < 1e-12);
 //! assert!((measures::plausibility_classical(&m, &h1) - 1.0).abs() < 1e-12);
 //! ```
+//!
+//! # Refutation under open-world mass (exact CDST)
+//!
+//! A refutation (a `not_all` valuation, or an F row on the atom) is one more
+//! positive BBA, and in exact CDST any positive focal element meets the
+//! open-world `~` mass as conflict. Dempster's rule renormalizes that conflict
+//! away, so with `~` on a claim a refutation can RAISE both Bel and Pl. The
+//! worked case, pinned by `tests/conjunction_properties.rs`
+//! (`not_all_with_open_world_follows_the_served_fold_even_upward`):
+//!
+//! - leaf {T .5, `~` .3, Θ .2}: Bel .5, Pl .7;
+//! - a refuting valuation at m = .1 (F .1, Θ .9) annihilates the `~` .3 and
+//!   T .5 × F .1, so K = .35; T .45, F .02 and Θ .18 survive;
+//! - after renormalizing by .65: Bel = .45 / .65 ≈ .692, Pl = .63 / .65 ≈ .969.
+//!
+//! This is intended, not a defect. It is exactly what the served Dempster
+//! fold (R-107) gives for the same rows, and the operator ruled on 2026-11-17
+//! to keep exact CDST here (backlog 4657136b) rather than special-case
+//! refutations. [`crate::conjunction::conj_belief`] and
+//! [`crate::conjunction::conj_belief_with_valuation`] follow the same reading.
 
 use crate::mass::{FocalElement, MassFunction};
 use epigraph_core::TruthValue;
@@ -252,6 +272,33 @@ fn conflict_renormalized(m: &MassFunction, raw: f64) -> f64 {
     raw / (1.0 - m_conflict)
 }
 
+/// Open-world mass: the mass on every complement (`~`) focal element, on the
+/// same denominator as [`belief`], [`plausibility`] and
+/// [`pignistic_probability`] (genuine conflict divided out, open-world mass
+/// kept). The value `claims.open_world_mass` caches (backlog 9ad84331).
+///
+/// It is NOT `MassFunction::mass_of_missing`, which is `m(Ω, ~)` alone:
+/// `(∅, ~)` (total open-world ignorance) and the complement of a proper
+/// subset, such as `~{FALSE}` ("the truth is outside FALSE, possibly outside
+/// the frame"), are open-world mass too, and Bel/Pl exclude all three alike.
+/// So with conflict divided out, `Σ positive + open_world_mass = 1`.
+///
+/// Normalized onto `[0, 1]` like the other cached measures: the sum of a
+/// closed-world BBA (no complement element passes the filter) is `-0.0`, and
+/// a signed zero must not reach the cache.
+#[must_use]
+pub fn open_world_mass(m: &MassFunction) -> f64 {
+    normalize_unit_interval(conflict_renormalized(m, m.open_world_fraction()))
+}
+
+/// Normalize an open-world mass onto `[0.0, 1.0]` at the `claims` write
+/// boundary, as [`clamp_claim_belief_measures`] does for the other five
+/// cached measures (`-0.0` and `NaN` become `0.0`).
+#[must_use]
+pub fn clamp_open_world_mass(open_world_mass: f64) -> f64 {
+    normalize_unit_interval(open_world_mass)
+}
+
 /// Commonality function: total mass of all positive supersets of target
 ///
 /// `q(A)` = sum `m(B)` for all B positive where `A.subset` subset of `B.subset`
@@ -405,6 +452,60 @@ mod tests {
 
     fn ternary_frame() -> FrameOfDiscernment {
         FrameOfDiscernment::new("tri", vec!["a".into(), "b".into(), "c".into()]).unwrap()
+    }
+
+    // ======== Open-world mass (backlog 9ad84331) ========
+
+    /// Every complement element counts, not only `m(Ω, ~)`: here `~{FALSE}`
+    /// and `(∅, ~)` carry open-world mass that `mass_of_missing` does not see.
+    #[test]
+    fn open_world_mass_sums_every_complement_element() {
+        let frame = binary_frame();
+        let mut masses = BTreeMap::new();
+        masses.insert(FocalElement::positive(BTreeSet::from([0])), 0.4);
+        masses.insert(FocalElement::negative(BTreeSet::from([1])), 0.2);
+        masses.insert(FocalElement::missing(&frame), 0.1);
+        masses.insert(FocalElement::vacuous(), 0.05);
+        masses.insert(FocalElement::theta(&frame), 0.25);
+        let m = MassFunction::new(frame, masses).unwrap();
+        assert!((m.mass_of_missing() - 0.1).abs() < 1e-12);
+        assert!(
+            (open_world_mass(&m) - 0.35).abs() < 1e-12,
+            "got {}",
+            open_world_mass(&m)
+        );
+    }
+
+    /// On the denominator Bel and Pl use: conflict divided out, so with
+    /// `m(∅) = .2` the `~` mass .2 caches as .25, and positive mass plus
+    /// open-world mass is 1.
+    #[test]
+    fn open_world_mass_shares_the_conflict_denominator() {
+        let frame = binary_frame();
+        let mut masses = BTreeMap::new();
+        masses.insert(FocalElement::conflict(), 0.2);
+        masses.insert(FocalElement::positive(BTreeSet::from([0])), 0.4);
+        masses.insert(FocalElement::missing(&frame), 0.2);
+        masses.insert(FocalElement::theta(&frame), 0.2);
+        let m = MassFunction::new(frame, masses).unwrap();
+        let ow = open_world_mass(&m);
+        assert!((ow - 0.25).abs() < 1e-12, "got {ow}");
+        let pl = plausibility(&m, &FocalElement::positive(BTreeSet::from([0])));
+        let refute = plausibility(&m, &FocalElement::positive(BTreeSet::from([1])));
+        let bel = belief(&m, &FocalElement::positive(BTreeSet::from([0])));
+        // Σ positive = m({T}) + m(Θ) = Pl(T) + (Pl(F) - m(Θ)), renormalized.
+        let theta_n = pl - bel;
+        assert!((pl + (refute - theta_n) + ow - 1.0).abs() < 1e-12);
+    }
+
+    /// A closed-world BBA caches a POSITIVE zero (the empty sum is `-0.0`).
+    #[test]
+    fn a_closed_world_bba_has_positive_zero_open_world_mass() {
+        let m = MassFunction::simple(binary_frame(), BTreeSet::from([0]), 0.7).unwrap();
+        assert_eq!(open_world_mass(&m).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(clamp_open_world_mass(-0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(clamp_open_world_mass(f64::NAN).to_bits(), 0.0_f64.to_bits());
+        assert!((clamp_open_world_mass(1.0 + 1e-12) - 1.0).abs() < f64::EPSILON);
     }
 
     // ======== Commonality ========

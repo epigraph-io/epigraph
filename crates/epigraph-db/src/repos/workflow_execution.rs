@@ -84,6 +84,7 @@ impl WorkflowExecutionRepository {
                 if db_err.is_unique_violation() {
                     return DbError::DuplicateKey {
                         entity: "WorkflowExecution".to_string(),
+                        constraint: db_err.constraint().map(str::to_owned),
                     };
                 }
             }

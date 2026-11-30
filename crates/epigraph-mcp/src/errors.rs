@@ -150,7 +150,7 @@ pub fn federated_call_error(
 
 /// The caller-facing text of a refusal the codebase authored, or `None`.
 ///
-/// Two shapes qualify:
+/// Three shapes qualify:
 ///
 /// * a `sqlx::Error::Database` (bare or inside `DbError::QueryFailed`) whose
 ///   own message opens with a schema refusal code ([`coded`]: `FA07: ...`,
@@ -164,6 +164,12 @@ pub fn federated_call_error(
 ///   `DbError::QueryFailed`, does not qualify: `epigraph-engine` stringifies
 ///   other errors into that variant and sqlx raises its own protocol errors
 ///   through it (backlog e0f0cb68).
+/// * a coded write-authority refusal the central conversion classified
+///   ([`write_authority_refusal_text`]: RVK01/RVK02, OPL01/OPL02, ROL01).
+///   The same database refusal raw (`sqlx::Error`) is the first shape, so a
+///   repository that returns `DbError` must not turn the caller's remedy into
+///   the redacted fault (backlog 9122935f); OPL02 is the fixed text, so the
+///   human operator's id stays in the log.
 ///
 /// A designed refusal without a code (a `RAISE` that names no code) is
 /// redacted like any other error: that fails closed.
@@ -176,10 +182,61 @@ fn designed_refusal(e: &dyn std::any::Any) -> Option<String> {
         return match db {
             epigraph_db::DbError::Refused { message, .. } => Some(message.clone()),
             epigraph_db::DbError::QueryFailed { source } => database(source),
-            _ => None,
+            other => write_authority_refusal_text(other),
         };
     }
     e.downcast_ref::<sqlx::Error>().and_then(database)
+}
+
+/// The OPL02 text every MCP surface answers in place of the database's words,
+/// which name the agent's human operator ("... belongs to human operator
+/// <id>"): a human's id is a disclosure the human-identity rule keeps to
+/// readers it admits (spec 2026-11-24, row I3; finding L8). The REST surface
+/// answers the same fixed text (`epigraph-api/src/errors.rs`); the ids stay in
+/// the server log.
+const OPERATOR_SCOPE_REFUSED_TEXT: &str = "OPL02: the write is outside the groups its human \
+     operator holds writer/admin membership in, or names an author that belongs to another \
+     human than the caller's; an agent writes only where its own operator writes, and only in \
+     its own human's name. Nothing was written.";
+
+/// The caller-facing text of a coded write-authority refusal that
+/// `From<sqlx::Error> for DbError` classified from the refusal registry, or
+/// `None`. One mapping for [`db_caller_error`] (`INVALID_REQUEST`),
+/// [`designed_refusal`] (what [`internal_error`] relays) and
+/// [`write_authority_caller_error`]:
+///
+/// * migration 105's RVK01/RVK02: the database's message, as written;
+/// * migration 122's OPL01 and 166's ROL01: the variant's rendering, the
+///   database's message with its code and the fix;
+/// * OPL02: [`OPERATOR_SCOPE_REFUSED_TEXT`], never the database's words.
+///
+/// `ElevatedReadOnly` is not here: it is the scoped pool's own refusal, never
+/// a database refusal, and only [`db_caller_error`] answers it.
+fn write_authority_refusal_text(e: &epigraph_db::DbError) -> Option<String> {
+    use epigraph_db::DbError as D;
+    match e {
+        D::MembershipRevoked { message } | D::PersonalGroupNotOwned { message } => {
+            Some(message.clone())
+        }
+        D::OperatorLinkRequired { .. } | D::RoleHolderRequired { .. } => Some(e.to_string()),
+        D::OperatorScopeRefused { .. } => Some(OPERATOR_SCOPE_REFUSED_TEXT.to_string()),
+        _ => None,
+    }
+}
+
+/// A coded write-authority refusal ([`write_authority_refusal_text`]) as the
+/// caller's `INVALID_REQUEST`, logged at `warn` with the database's own words
+/// (OPL02's human id included, which the reply withholds); `None` for any
+/// other error. For a mapper generic over its error (`deprecate_workflow`'s)
+/// that cannot hand the error to [`db_caller_error`] by value.
+pub(crate) fn write_authority_caller_error(e: &epigraph_db::DbError) -> Option<McpError> {
+    let text = write_authority_refusal_text(e)?;
+    tracing::warn!(detail = %e, "the database refused the writer's authority");
+    Some(McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: Cow::from(text),
+        data: None,
+    })
 }
 
 /// Log a designed refusal [`internal_error`] is about to send as written
@@ -204,6 +261,16 @@ fn log_designed_refusal(e: &dyn std::any::Any, text: &str) {
             return;
         }
         Some(epigraph_db::DbError::QueryFailed { source }) => Some(source),
+        // A classified write-authority refusal: the database's own words
+        // (OPL02's human id included, which `text` withholds).
+        Some(db) if write_authority_refusal_text(db).is_some() => {
+            tracing::warn!(
+                target: "mcp.internal_error",
+                detail = %db,
+                "the database refused the writer's authority"
+            );
+            return;
+        }
         Some(_) => None,
         None => e.downcast_ref::<sqlx::Error>(),
     };
@@ -336,48 +403,16 @@ pub fn parse_uuid(s: &str) -> Result<uuid::Uuid, McpError> {
 /// Every other `DbError` variant stays `INTERNAL_ERROR` — a connection fault or
 /// a failed query is not the caller's fault and must not read as one.
 pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
+    // Migration 105's RVK01/RVK02, 122's OPL01 (it names only the unbound
+    // agent, never a human) and OPL02 (the fixed text: the database's words
+    // name the human operator, which stays in the log), and 166's ROL01 (a
+    // role's agent without its live holder): one mapping,
+    // `write_authority_refusal_text`, which `internal_error` relays too.
+    if let Some(denial) = write_authority_caller_error(&e) {
+        return denial;
+    }
     match e {
         epigraph_db::DbError::InvalidData { reason } => invalid_params(reason),
-        epigraph_db::DbError::MembershipRevoked { message }
-        | epigraph_db::DbError::PersonalGroupNotOwned { message } => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(message),
-            data: None,
-        },
-        // Migration 122's OPL01 names only the unbound agent (the caller's own
-        // write identity or the author it named), never a human: forwarded as
-        // the database words it, code and fix included.
-        e @ epigraph_db::DbError::OperatorLinkRequired { .. } => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(e.to_string()),
-            data: None,
-        },
-        // OPL02 carries the database's own words, which name the agent's human
-        // operator ("... belongs to human operator <id>"): a human's id is a
-        // disclosure the human-identity rule keeps to readers it admits (spec
-        // 2026-11-24, row I3; finding L8). Mapped to the fixed text the REST
-        // surface already answers (`epigraph-api/src/errors.rs`); the ids stay
-        // in the server log.
-        epigraph_db::DbError::OperatorScopeRefused { message } => {
-            tracing::warn!(detail = %message, "linked agent outside its operator's groups");
-            McpError {
-                code: ErrorCode::INVALID_REQUEST,
-                message: Cow::from(
-                    "OPL02: the write is outside the groups its human operator holds \
-                     writer/admin membership in, or names an author that belongs to another \
-                     human than the caller's; an agent writes only where its own operator \
-                     writes, and only in its own human's name. Nothing was written.",
-                ),
-                data: None,
-            }
-        }
-        // Migration 166's ROL01 (a role's agent without its live holder): the
-        // same class of denial; its rendering carries the code and the fix.
-        e @ epigraph_db::DbError::RoleHolderRequired { .. } => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(e.to_string()),
-            data: None,
-        },
         // Row security let the caller read the row but not change it
         // (migrations 115/117): the same class of denial.
         e @ epigraph_db::DbError::WriteRefused { .. } => McpError {
@@ -402,6 +437,20 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
             message: Cow::from(db.message().to_string()),
             data: None,
         },
+        // Migration 370's AGS01 (an armed agent outside its declared write
+        // scopes): the database's coded text names the caller's own agent,
+        // the class and the group, never an operator; a caller error.
+        epigraph_db::DbError::QueryFailed {
+            source: sqlx::Error::Database(db),
+        } if epigraph_db::refusal_codes::lookup(&*db).map(|c| c.code)
+            == Some(epigraph_db::refusal_codes::AGENT_SCOPE_REFUSED) =>
+        {
+            McpError {
+                code: ErrorCode::INVALID_REQUEST,
+                message: Cow::from(db.message().to_string()),
+                data: None,
+            }
+        }
         other => internal_error(other),
     }
 }
@@ -670,6 +719,56 @@ mod tests {
             elevated.message.contains("ELEVATED READ-ONLY"),
             "{}",
             elevated.message
+        );
+    }
+
+    /// Migration 370's AGS01 (raised as 42501 from a trigger on any write
+    /// path) is a caller error carrying the database's coded text; a plain
+    /// 42501 privilege refusal is not taken by that arm. Mutation caught: the
+    /// arm removed (AGS01 falls to `internal_error`'s -32603).
+    #[test]
+    fn an_agent_outside_its_declared_scopes_is_a_coded_caller_error() {
+        #[derive(Debug)]
+        struct FakeDbError(&'static str);
+        impl std::fmt::Display for FakeDbError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for FakeDbError {}
+        impl sqlx::error::DatabaseError for FakeDbError {
+            fn message(&self) -> &str {
+                self.0
+            }
+            fn code(&self) -> Option<Cow<'_, str>> {
+                Some(Cow::Borrowed("42501"))
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::Other
+            }
+        }
+        let refused = |m: &'static str| epigraph_db::DbError::QueryFailed {
+            source: sqlx::Error::Database(Box::new(FakeDbError(m))),
+        };
+        let text = "AGS01: agent a holds no live declared edge_write scope in group g; an \
+                    agent writes only where its declared scopes admit it; nothing was written";
+        let e = db_caller_error(refused(text));
+        assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "a denial, not a fault");
+        assert_eq!(e.message, text);
+        let plain = db_caller_error(refused("permission denied for function f"));
+        assert_ne!(
+            plain.code,
+            ErrorCode::INVALID_REQUEST,
+            "a plain privilege refusal is not this arm's"
         );
     }
 
@@ -992,6 +1091,107 @@ mod tests {
                         .to_string()
                 })
         });
+    }
+
+    /// A coded write-authority refusal that `From<sqlx::Error> for DbError`
+    /// classified reaches the caller through `internal_error` as the same
+    /// refusal did raw (backlog 9122935f): ten repositories that returned
+    /// `sqlx::Error` now return `DbError`, and every `.map_err(internal_error)`
+    /// site behind them would otherwise answer ROL01/OPL01/RVK0x with the
+    /// redacted fault. OPL02 is the fixed text, its human id only in the log.
+    /// The other classified variants stay redacted (calibration).
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_classified_write_authority_refusal_is_relayed_by_internal_error() {
+        use epigraph_db::DbError as D;
+        for (e, code) in [
+            (
+                D::MembershipRevoked {
+                    message: "RVK01: agent a-71c3 holds only REVOKED memberships".into(),
+                },
+                "RVK01",
+            ),
+            (
+                D::PersonalGroupNotOwned {
+                    message: "RVK02: group g-71c3 is not agent a's personal group".into(),
+                },
+                "RVK02",
+            ),
+            (
+                D::OperatorLinkRequired {
+                    message: "OPL01: agent b-71c3 is not bound to a human operator".into(),
+                },
+                "OPL01",
+            ),
+            (
+                D::RoleHolderRequired {
+                    message: "ROL01: agent r-71c3 is attached to role q".into(),
+                },
+                "ROL01",
+            ),
+        ] {
+            let relayed = internal_error(e);
+            assert_eq!(relayed.code, ErrorCode::INTERNAL_ERROR, "{relayed:?}");
+            assert!(
+                relayed.message.contains(code) && relayed.message.contains("-71c3"),
+                "{code} reaches the caller with the database's words: {relayed:?}"
+            );
+        }
+
+        let human = "5d1b1f2e-0000-4000-8000-0000000071c3";
+        let scope = internal_error(D::OperatorScopeRefused {
+            message: format!(
+                "OPL02: agent a writes for b, which belongs to human operator {human}"
+            ),
+        });
+        assert_eq!(scope.message, OPERATOR_SCOPE_REFUSED_TEXT, "{scope:?}");
+        assert!(
+            logs_contain(human),
+            "the human's id is kept in the server log"
+        );
+
+        for redacted in [
+            D::DuplicateKey {
+                entity: "analysis".into(),
+                constraint: Some("analyses_pkey".into()),
+            },
+            D::ForeignKeyViolation {
+                constraint: "analyses_agent_id_fkey".into(),
+            },
+            D::ElevatedReadOnly,
+        ] {
+            assert_eq!(
+                internal_error(redacted).message,
+                INTERNAL_ERROR_MESSAGE,
+                "calibration: only the write-authority refusals are relayed"
+            );
+        }
+    }
+
+    /// `deprecate_workflow`'s mapper (and any other generic one) answers the
+    /// same classified denials as `db_caller_error`: `INVALID_REQUEST`, one
+    /// text per variant.
+    #[test]
+    fn write_authority_caller_error_matches_db_caller_error() {
+        use epigraph_db::DbError as D;
+        let samples = || {
+            vec![
+                D::RoleHolderRequired {
+                    message: "ROL01: agent r is attached to role q".into(),
+                },
+                D::OperatorScopeRefused {
+                    message: "OPL02: human operator 71c3".into(),
+                },
+            ]
+        };
+        for (e, again) in samples().into_iter().zip(samples()) {
+            let generic = write_authority_caller_error(&e).expect("a write-authority refusal");
+            let by_value = db_caller_error(again);
+            assert_eq!(generic.code, ErrorCode::INVALID_REQUEST);
+            assert_eq!(generic.code, by_value.code);
+            assert_eq!(generic.message, by_value.message);
+        }
+        assert!(write_authority_caller_error(&D::ElevatedReadOnly).is_none());
     }
 
     /// The schema-code gate decides which database text reaches the caller,

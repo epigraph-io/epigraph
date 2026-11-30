@@ -1,6 +1,6 @@
 //! Integration test for [`query_claims_by_label`] after Task 3 of the
 //! backlog-retirement plan: surfaces `labels`/`is_current`/`supersedes` on
-//! `ClaimResponse` and accepts `exclude_labels` + `current_only` filters.
+//! `ClaimResponse` and accepts `exclude_labels` + `currency` filters.
 //!
 //! Seeds three backlog claims directly via SQL (one current open, one current
 //! resolved, one superseded pointing at the open one), then exercises the
@@ -39,7 +39,8 @@ async fn query_by_label_returns_labels_and_filters(pool: PgPool) {
         QueryClaimsByLabelParams {
             labels: vec!["backlog".into()],
             exclude_labels: vec![],
-            current_only: false,
+            currency: Some(epigraph_mcp::types::Currency::All),
+            current_only: None,
             min_truth: None,
             limit: Some(10),
             offset: None,
@@ -86,7 +87,8 @@ async fn query_by_label_returns_labels_and_filters(pool: PgPool) {
         QueryClaimsByLabelParams {
             labels: vec!["backlog".into()],
             exclude_labels: vec!["resolved".into()],
-            current_only: false,
+            currency: Some(epigraph_mcp::types::Currency::All),
+            current_only: None,
             min_truth: None,
             limit: Some(10),
             offset: None,
@@ -106,14 +108,15 @@ async fn query_by_label_returns_labels_and_filters(pool: PgPool) {
         "exclude_labels=[resolved] should drop backlog_resolved"
     );
 
-    // current_only=true: drops the superseded one.
+    // currency=current: drops the superseded one.
     let result = query_claims_by_label(
         &server,
         &viewer,
         QueryClaimsByLabelParams {
             labels: vec!["backlog".into()],
             exclude_labels: vec![],
-            current_only: true,
+            currency: Some(epigraph_mcp::types::Currency::Current),
+            current_only: None,
             min_truth: None,
             limit: Some(10),
             offset: None,
@@ -122,7 +125,7 @@ async fn query_by_label_returns_labels_and_filters(pool: PgPool) {
         },
     )
     .await
-    .expect("query_claims_by_label current_only");
+    .expect("query_claims_by_label currency=current");
     let claims = parse_claims(&result);
     assert_eq!(claims.len(), 2);
     let superseded_str = backlog_superseded.as_uuid().to_string();
@@ -130,7 +133,7 @@ async fn query_by_label_returns_labels_and_filters(pool: PgPool) {
         claims
             .iter()
             .all(|c| c["id"].as_str().unwrap() != superseded_str),
-        "current_only=true should drop backlog_superseded"
+        "currency=current should drop backlog_superseded"
     );
 
     // Both filters combined: only the live open backlog claim survives.
@@ -140,7 +143,8 @@ async fn query_by_label_returns_labels_and_filters(pool: PgPool) {
         QueryClaimsByLabelParams {
             labels: vec!["backlog".into()],
             exclude_labels: vec!["resolved".into()],
-            current_only: true,
+            currency: Some(epigraph_mcp::types::Currency::Current),
+            current_only: None,
             min_truth: None,
             limit: Some(10),
             offset: None,
@@ -195,7 +199,8 @@ async fn query_by_label_hides_private_content_from_strangers(pool: PgPool) {
     let params = || QueryClaimsByLabelParams {
         labels: vec!["backlog".into()],
         exclude_labels: vec![],
-        current_only: false,
+        currency: Some(epigraph_mcp::types::Currency::All),
+        current_only: None,
         min_truth: None,
         limit: Some(10),
         offset: None,

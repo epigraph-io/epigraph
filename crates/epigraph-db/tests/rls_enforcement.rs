@@ -378,6 +378,47 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          DELETE to nobody, and its guard refuses DELETE and TRUNCATE for every role, a \
          superuser included, short of disabling triggers.",
     ),
+    (
+        "paper_ingest_records",
+        "UPDATE",
+        "A recorded paper ingest (366) is written once, at the ingest, and never changed: it \
+         is the record of who ran that ingest, for whom, with which snapshot and workflow. \
+         Under FORCE the absent UPDATE policy default-denies every non-superuser role, and \
+         366 grants UPDATE to nobody (the application role holds no privilege on the table).",
+    ),
+    (
+        "paper_ingest_records",
+        "DELETE",
+        "A recorded paper ingest (366) is never deleted by a session: it goes only with its \
+         paper or its agent, by the foreign keys' cascade. Under FORCE the absent DELETE \
+         policy default-denies every non-superuser role, and 366 grants DELETE to nobody.",
+    ),
+    (
+        "agent_identity_links",
+        "DELETE",
+        "An agent identity link (371) is ended by its revoke stamp, never deleted: the row is \
+         the record that an admin linked an ingest author record to a person, and when it \
+         was unlinked. Under FORCE the absent DELETE policy default-denies every \
+         non-superuser role, 371 grants DELETE to nobody, and its guard refuses DELETE and \
+         TRUNCATE for every role, a superuser included, short of disabling triggers.",
+    ),
+    // ---- Migration 380: packet-submit idempotency records. ----------------
+    (
+        "submit_idempotency_records",
+        "UPDATE",
+        "A submit's idempotency record (380) is written once, on the submit's own \
+         transaction, and answers every repeat of its key; nothing edits it. Under FORCE \
+         the absent UPDATE policy default-denies every non-superuser role, and 380 grants \
+         the application SELECT and INSERT only.",
+    ),
+    (
+        "submit_idempotency_records",
+        "DELETE",
+        "A submit's idempotency record (380) is never deleted by the application; no \
+         retention runs yet (380's header). Under FORCE the absent DELETE policy \
+         default-denies every non-superuser role, and 380 grants the application SELECT \
+         and INSERT only.",
+    ),
 ];
 
 /// Every relation the migrations FORCE.
@@ -460,6 +501,12 @@ const PROTECTED: &[&str] = &[
     // list when migration 354 dropped them.
     // Migration 356 (backlog d7ee64a6): 166's posture, privileged policies only.
     "agent_scopes",
+    // Migration 366 (backlog b7354adc): the same posture, privileged policies only.
+    "paper_ingest_records",
+    // Migration 371 (backlog 44146638): 356's posture, privileged policies only.
+    "agent_identity_links",
+    // Migration 380 (backlog 7849aac6): each principal's own rows only.
+    "submit_idempotency_records",
 ];
 
 // ===========================================================================
@@ -2144,6 +2191,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          (SPEC 2.8), read only through the epigraph_mf_purge_granted definer",
     ),
     (
+        "paper_ingest_records",
+        "migration 366 (backlog b7354adc): each paper ingest's recorded agent, human, snapshot \
+         and workflow; REVOKE ALL from epigraph_app, written by epigraph_record_paper_ingest \
+         and read through epigraph_paper_ingest_records only",
+    ),
+    (
         "person_team_groups",
         "migration 263 (backlog triage T75): which keyless team groups a Person made and may \
          invite to; REVOKE ALL from epigraph_app, so it cannot mark a group invitable, written \
@@ -2154,6 +2207,24 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
         "migration 263 (backlog triage T75): per-transaction admissions of one roster row for \
          the 164 groups guards; REVOKE ALL from epigraph_app, so it cannot grant itself a \
          roster row, written and read only by the 263 definers",
+    ),
+    (
+        "paper_correction_audit",
+        "migration 376 (backlog 8173292a): the operator's paper key corrections; REVOKE ALL \
+         from epigraph_app, so it cannot forge or read the trail, written by the 376 \
+         maintenance definers and read on the maintenance DSN",
+    ),
+    (
+        "paper_key_unresolved",
+        "migration 376 (backlog 8173292a): the papers whose key an operator marked \
+         unresolved; REVOKE ALL from epigraph_app, written and cleared by the 376 \
+         maintenance definers only",
+    ),
+    (
+        "agent_identity_links",
+        "migration 371 (backlog 44146638): which ingest author record an admin linked to \
+         which person; REVOKE ALL from epigraph_app, written through the two admin verbs and \
+         read through epigraph_agent_identity_links_of only",
     ),
 ];
 

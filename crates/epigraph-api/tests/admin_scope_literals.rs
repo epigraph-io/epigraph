@@ -4,8 +4,9 @@
 //! `epigraph_auth::AuthContext::has_scope`, which treats the admin-only
 //! scopes as absent on an unelevated request once the admin-scope switch is
 //! armed. Three static rules keep it the only one, over the source of
-//! `epigraph-api`, `epigraph-mcp` and `epigraph-auth` (the gate module,
-//! `epigraph-auth/src/lib.rs`, aside):
+//! `epigraph-api`, `epigraph-mcp`, `epigraph-auth` (the gate module,
+//! `epigraph-auth/src/lib.rs`, aside) and `epigraph-service`, which holds the
+//! MCP scope table and the listing rule since backlog 7299e380:
 //!
 //! 1. The number of admin-only scope string literals (`"claims:admin"`,
 //!    `"clients:admin"`, `"entity-types:write"`, `"groups:admin"`,
@@ -44,6 +45,9 @@ const ADMIN_ONLY: &[&str] = &[
 /// 68 -> 66: `resolve_challenge`'s and `decay_sweep`'s
 /// `check_scopes(&auth, &["claims:admin"])` went with the deleted admin
 /// policy write handlers (backlog ec968070).
+/// 65 stays 65 with `epigraph-service` scanned (backlog 7299e380): the scope
+/// table's `CLAIMS_ADMIN` became a re-export of `epigraph-core`'s (-1), and
+/// the service crate's one literal, in `ctx.rs`, is now counted (+1).
 const HIGH_WATER: usize = 65;
 
 /// The gate module: the chokepoint itself spells the scopes.
@@ -64,11 +68,16 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `(crate-relative display path, source)` for every `src` file of the three
+/// `(crate-relative display path, source)` for every `src` file of the four
 /// crates, the gate module aside.
 fn sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
-    for c in ["epigraph-api", "epigraph-mcp", "epigraph-auth"] {
+    for c in [
+        "epigraph-api",
+        "epigraph-mcp",
+        "epigraph-auth",
+        "epigraph-service",
+    ] {
         rust_files(&crates_dir().join(c).join("src"), &mut files);
     }
     let mut out: Vec<(String, String)> = files

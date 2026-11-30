@@ -76,7 +76,7 @@ pub struct AnalysisRepository;
 
 impl AnalysisRepository {
     /// Insert a single analysis record.
-    pub async fn insert(pool: &PgPool, analysis: &AnalysisRecord) -> Result<Uuid, sqlx::Error> {
+    pub async fn insert(pool: &PgPool, analysis: &AnalysisRecord) -> Result<Uuid, DbError> {
         sqlx::query(
             "INSERT INTO analyses (id, analysis_type, method_description, inference_path, \
              constraints, coverage_context, input_evidence_ids, agent_id, properties, created_at) \
@@ -98,7 +98,7 @@ impl AnalysisRepository {
     }
 
     /// Retrieve an analysis by ID.
-    pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<AnalysisRecord>, sqlx::Error> {
+    pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<AnalysisRecord>, DbError> {
         let row: Option<AnalysisRow> = sqlx::query_as(
             "SELECT id, analysis_type, method_description, inference_path, \
              constraints, coverage_context, input_evidence_ids, agent_id, \
@@ -116,7 +116,7 @@ impl AnalysisRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
-    ) -> Result<Vec<AnalysisRecord>, sqlx::Error> {
+    ) -> Result<Vec<AnalysisRecord>, DbError> {
         let sql = viewer.splice(
             "SELECT a.id, a.analysis_type, a.method_description, a.inference_path, \
              a.constraints, a.coverage_context, a.input_evidence_ids, a.agent_id, \
@@ -144,7 +144,7 @@ impl AnalysisRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         analysis_id: Uuid,
-    ) -> Result<Vec<ClaimSummary>, sqlx::Error> {
+    ) -> Result<Vec<ClaimSummary>, DbError> {
         // Role-aware (backlog fe1cdcdf): a compound's cached `truth_value` is
         // a fold of its own BBAs, not a belief, so the order ranks
         // non-compounds by it and lists every compound after them, by `id`.

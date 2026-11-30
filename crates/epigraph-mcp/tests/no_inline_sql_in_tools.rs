@@ -60,9 +60,9 @@ use std::path::{Path, PathBuf};
 ///
 /// Four groups, all reviewed:
 ///
-/// * **`recall.rs` (12, all production).** `fetch_batched_context`'s ten
-///   statements plus `embedded_3072_population` and `compute_corpus_scope`.
-///   All twelve are viewer-filtered as of PR-09 — they carry the static
+/// * **`recall.rs` (11, all production).** `fetch_batched_context`'s ten
+///   statements plus `compute_corpus_scope` (`embedded_3072_population` left
+///   with the 3072 auto-detect, backlog c54590e7). All eleven are viewer-filtered as of PR-09 — they carry the static
 ///   three-bind `visibility = 'public' OR owner_group_id = ANY(...)` form,
 ///   because `sqlx::query!` needs a compile-time literal of fixed arity and so
 ///   cannot take a `Viewer::splice` result. Relocation to the repo layer is
@@ -82,10 +82,14 @@ use std::path::{Path, PathBuf};
 ///   `#[cfg(test)] mod tests`. Counted so the total means something.
 const EXPECTED_INLINE_SQL: &[(&str, usize, usize)] = &[
     ("ds.rs", 1, 0),
-    ("ds_auto.rs", 1, 0),
+    // `tools::ds_auto` moved to the service crate and is re-exported from
+    // `tools/` (backlog 9a826a1a); its read-back is still counted, under its
+    // new path ([`MOVED_TOOL_MODULES`]).
+    ("epigraph-service/src/ds_auto.rs", 1, 0),
     ("link_epistemic.rs", 1, 0),
     ("novelty_gate.rs", 0, 2),
-    // 13, not 12, since main's a3803f94 (backlog 922a1e54) landed the
+    // 12 since the 3072 auto-detect's `embedded_3072_population` was deleted
+    // (backlog c54590e7); it was 13, not 12, since main's a3803f94 (backlog 922a1e54) landed the
     // epistemic-edge neighbours query here. It arrived by MERGE, not by being
     // authored on this branch, so the ratchet is being updated rather than
     // overridden.
@@ -97,7 +101,7 @@ const EXPECTED_INLINE_SQL: &[(&str, usize, usize)] = &[
     // siblings in the same function carried one — the predicate is added in this
     // same commit. Moving it to the repo layer is filed as follow-up work; doing it
     // inside a merge resolution would bury a refactor in a conflict fix.
-    ("recall.rs", 13, 0),
+    ("recall.rs", 12, 0),
     // Test sites 3 -> 9 (U033, 2026-10-13): the all-or-nothing test's
     // failure-injection trigger (CREATE FUNCTION + CREATE TRIGGER), the shared
     // counters-and-rows read-back (2), and the two goal-embedding row counts.
@@ -132,6 +136,27 @@ const QUERY_TOKEN: &str = "sqlx::query";
 
 fn tools_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools")
+}
+
+/// Tool modules that moved to the service crate and are re-exported from
+/// `tools/` (`tools::ds_auto` is `pub use epigraph_service::ds_auto::*`,
+/// backlog 9a826a1a). They are scanned as if still under `tools/`, keyed
+/// `epigraph-service/src/<name>.rs`, so a move does not take their SQL out of
+/// the ratchet.
+const MOVED_TOOL_MODULES: &[&str] = &["ds_auto.rs"];
+
+/// Every scanned file: `tools/` plus the [`MOVED_TOOL_MODULES`].
+fn scanned_files() -> Vec<(String, String)> {
+    let mut out = rs_files(&tools_dir());
+    let service = Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src");
+    for name in MOVED_TOOL_MODULES {
+        let path = service.join(name);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        out.push((format!("epigraph-service/src/{name}"), src));
+    }
+    out.sort();
+    out
 }
 
 fn rs_files(dir: &Path) -> Vec<(String, String)> {
@@ -185,7 +210,7 @@ fn count_sites(src: &str) -> (usize, usize) {
 /// The ratchet. A new inline query under `tools/` fails here.
 #[test]
 fn inline_sql_in_tools_is_exactly_the_reviewed_residue() {
-    let mut actual: Vec<(String, usize, usize)> = rs_files(&tools_dir())
+    let mut actual: Vec<(String, usize, usize)> = scanned_files()
         .into_iter()
         .filter_map(|(name, src)| {
             let (prod, test) = count_sites(&src);
@@ -222,7 +247,7 @@ fn inline_sql_in_tools_is_exactly_the_reviewed_residue() {
 /// that turns an inert fixture assertion into a live unfiltered read.
 #[test]
 fn no_inline_sql_migrates_from_a_test_module_into_production() {
-    for (name, src) in rs_files(&tools_dir()) {
+    for (name, src) in scanned_files() {
         let (prod, _) = count_sites(&src);
         let expected_prod = EXPECTED_INLINE_SQL
             .iter()
@@ -246,7 +271,7 @@ fn no_inline_sql_migrates_from_a_test_module_into_production() {
 /// `mod tests` and the file ends with that module.
 #[test]
 fn the_cfg_test_boundary_is_the_last_item_in_every_file_that_has_one() {
-    for (name, src) in rs_files(&tools_dir()) {
+    for (name, src) in scanned_files() {
         let Some(cut) = src.find("#[cfg(test)]") else {
             continue;
         };

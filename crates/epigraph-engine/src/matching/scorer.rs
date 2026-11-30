@@ -3,8 +3,10 @@
 //! See `docs/superpowers/specs/2026-05-21-cross-source-matching-design.md`
 //! Tasks 11 + 12.
 
+use epigraph_db::repos::match_features::MatchFeatureRepository;
+use epigraph_db::Viewer;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 /// All computed features for a candidate pair plus the combined score.
@@ -125,241 +127,40 @@ fn renormalized_score(weighted: &[(f32, Option<f32>)]) -> f32 {
 
 /// Compute all 9 features for the claim pair `(a, b)` and combine them.
 ///
-/// Uses five focused queries to keep each one readable and debuggable:
+/// Uses five focused queries to keep each one readable and debuggable (they
+/// live in `epigraph_db::repos::match_features::MatchFeatureRepository`):
 /// 1. Embedding cosine + scalar fields (method_match, temporal_dist_days).
 /// 2. Jaccard features (triple_overlap, entity_jaccard, nbhd_overlap, citation_overlap).
 /// 3. Adamic-Adar graph_overlap over claim↔claim edges.
 /// 4. belief_alignment from stored CDST mass functions.
 /// 5. theme_proximity from claims.theme_id + claim_themes.centroid.
+///
+/// Every statement reads as `viewer`, on `conn`, the connection that viewer
+/// was minted for: the sweep passes its maintenance session's connection and
+/// bypass, and a scoped viewer on its stamped connection gets features built
+/// only from rows it may see.
 pub async fn score_pair(
-    pool: &PgPool,
+    conn: &mut PgConnection,
+    viewer: &Viewer,
     a: Uuid,
     b: Uuid,
     w: &Weights,
 ) -> Result<MatchFeatures, sqlx::Error> {
-    // ------------------------------------------------------------------
-    // Query 1: embedding cosine + scalar features
-    // ------------------------------------------------------------------
-    let row1 = sqlx::query(
-        r#"
-        WITH a AS (SELECT embedding, properties, created_at FROM claims WHERE id = $1),
-             b AS (SELECT embedding, properties, created_at FROM claims WHERE id = $2)
-        SELECT
-            COALESCE(
-                (1.0 - ((SELECT embedding FROM a) <=> (SELECT embedding FROM b)))::real,
-                0.0::real
-            ) AS embed_cosine,
-            CASE
-                WHEN (SELECT properties->>'method_id' FROM a) IS NULL
-                  OR (SELECT properties->>'method_id' FROM b) IS NULL
-                    THEN NULL
-                ELSE (SELECT properties->>'method_id' FROM a)
-                     = (SELECT properties->>'method_id' FROM b)
-            END AS method_match,
-            COALESCE(
-                ABS(EXTRACT(DAY FROM (
-                    (SELECT created_at FROM a) - (SELECT created_at FROM b)
-                )))::int,
-                0
-            ) AS temporal_dist_days
-        "#,
-    )
-    .bind(a)
-    .bind(b)
-    .fetch_one(pool)
-    .await?;
+    // The five statements live in the repository; the doc above describes
+    // what each computes.
+    let f = MatchFeatureRepository::pair_features(conn, viewer, a, b).await?;
+    let embed_cosine = f.embed_cosine;
+    let method_match_opt = f.method_match;
+    let temporal_dist_days = f.temporal_dist_days;
+    let triple_overlap_opt = f.triple_overlap;
+    let entity_jaccard_opt = f.entity_jaccard;
+    let nbhd_overlap_opt = f.nbhd_overlap;
+    let citation_overlap_opt = f.citation_overlap;
+    let graph_overlap_opt = f.graph_overlap;
 
-    let embed_cosine: f32 = row1.try_get("embed_cosine")?;
-    let method_match_opt: Option<bool> = row1.try_get("method_match")?;
-    let temporal_dist_days: i32 = row1.try_get("temporal_dist_days")?;
-
-    // ------------------------------------------------------------------
-    // Query 2: Jaccard features
-    // ------------------------------------------------------------------
-    let row2 = sqlx::query(
-        r#"
-        WITH
-            -- Subject-predicate pairs per claim
-            ta_sp AS (
-                SELECT subject_id, predicate FROM triples WHERE claim_id = $1
-            ),
-            tb_sp AS (
-                SELECT subject_id, predicate FROM triples WHERE claim_id = $2
-            ),
-            -- Entity sets (subject ∪ object) per claim
-            ta_ent AS (
-                SELECT subject_id AS e FROM triples WHERE claim_id = $1
-                UNION
-                SELECT object_id  AS e FROM triples WHERE claim_id = $1 AND object_id IS NOT NULL
-            ),
-            tb_ent AS (
-                SELECT subject_id AS e FROM triples WHERE claim_id = $2
-                UNION
-                SELECT object_id  AS e FROM triples WHERE claim_id = $2 AND object_id IS NOT NULL
-            ),
-            -- Cluster IDs per claim (at most 1 row each)
-            cca AS (SELECT cluster_id FROM claim_clusters WHERE claim_id = $1),
-            ccb AS (SELECT cluster_id FROM claim_clusters WHERE claim_id = $2),
-            -- Citation targets per claim. Deliberately NOT filtered on
-            -- `valid_to`: `cites` is bibliographic, and nothing in the codebase
-            -- retracts a citation. Filtering here would be inert today and would
-            -- wrongly couple bibliographic overlap to evidential retraction if a
-            -- retraction path for `cites` is ever added.
-            cita AS (
-                SELECT target_id FROM edges
-                WHERE source_id = $1 AND relationship = 'cites'
-            ),
-            citb AS (
-                SELECT target_id FROM edges
-                WHERE source_id = $2 AND relationship = 'cites'
-            )
-        SELECT
-            -- triple_overlap: Jaccard(ta_sp, tb_sp)
-            (
-                (SELECT COUNT(*)::real FROM (SELECT * FROM ta_sp INTERSECT SELECT * FROM tb_sp) i)
-                / NULLIF(
-                    (SELECT COUNT(*)::real FROM (SELECT * FROM ta_sp UNION SELECT * FROM tb_sp) u),
-                    0
-                )
-            )::real AS triple_overlap,
-            -- entity_jaccard: Jaccard(ta_ent, tb_ent)
-            (
-                (SELECT COUNT(*)::real FROM (SELECT * FROM ta_ent INTERSECT SELECT * FROM tb_ent) i)
-                / NULLIF(
-                    (SELECT COUNT(*)::real FROM (SELECT * FROM ta_ent UNION SELECT * FROM tb_ent) u),
-                    0
-                )
-            )::real AS entity_jaccard,
-            -- nbhd_overlap: Jaccard(cca.cluster_id, ccb.cluster_id)
-            (
-                (SELECT COUNT(*)::real FROM (SELECT * FROM cca INTERSECT SELECT * FROM ccb) i)
-                / NULLIF(
-                    (SELECT COUNT(*)::real FROM (SELECT * FROM cca UNION SELECT * FROM ccb) u),
-                    0
-                )
-            )::real AS nbhd_overlap,
-            -- citation_overlap: Jaccard(cita.target_id, citb.target_id)
-            (
-                (SELECT COUNT(*)::real FROM (SELECT * FROM cita INTERSECT SELECT * FROM citb) i)
-                / NULLIF(
-                    (SELECT COUNT(*)::real FROM (SELECT * FROM cita UNION SELECT * FROM citb) u),
-                    0
-                )
-            )::real AS citation_overlap
-        "#,
-    )
-    .bind(a)
-    .bind(b)
-    .fetch_one(pool)
-    .await?;
-
-    let triple_overlap_opt: Option<f32> = row2.try_get("triple_overlap")?;
-    let entity_jaccard_opt: Option<f32> = row2.try_get("entity_jaccard")?;
-    let nbhd_overlap_opt: Option<f32> = row2.try_get("nbhd_overlap")?;
-    let citation_overlap_opt: Option<f32> = row2.try_get("citation_overlap")?;
-
-    // ------------------------------------------------------------------
-    // Query 3: Adamic-Adar on claim↔claim edges (any relationship).
-    //
-    // Common neighbors of (a, b) weighted by 1/ln(degree), so a rare shared
-    // neighbor counts more than a hub. tanh-normalizes the unbounded sum
-    // into (0, 1). Heavy-looking SQL but the inner subquery is bounded by
-    // claim degree (typically small), and the existing
-    // (source_id) / (target_id) indexes on `edges` cover the neighbor scan.
-    // ------------------------------------------------------------------
-    let row3 = sqlx::query(
-        r#"
-        -- Every leg filters retracted edges. Without this the matcher has a
-        -- feedback loop: retiring a promoted match retracts its edge, but the
-        -- retracted edge still counts as a shared neighbour, so `graph_overlap`
-        -- stays inflated for the pair that was just retired and can push it back
-        -- above threshold to be re-proposed. The retirement would silently undo
-        -- itself on the next sweep.
-        WITH na AS (
-            SELECT target_id AS nbr FROM edges
-                WHERE source_id = $1 AND source_type = 'claim' AND target_type = 'claim'
-                  AND (valid_to IS NULL OR valid_to > now())
-            UNION
-            SELECT source_id FROM edges
-                WHERE target_id = $1 AND source_type = 'claim' AND target_type = 'claim'
-                  AND (valid_to IS NULL OR valid_to > now())
-        ),
-        nb AS (
-            SELECT target_id AS nbr FROM edges
-                WHERE source_id = $2 AND source_type = 'claim' AND target_type = 'claim'
-                  AND (valid_to IS NULL OR valid_to > now())
-            UNION
-            SELECT source_id FROM edges
-                WHERE target_id = $2 AND source_type = 'claim' AND target_type = 'claim'
-                  AND (valid_to IS NULL OR valid_to > now())
-        ),
-        common AS (
-            SELECT na.nbr FROM na JOIN nb USING (nbr)
-            WHERE na.nbr <> $1 AND na.nbr <> $2
-        ),
-        deg AS (
-            SELECT c.nbr, (
-                SELECT COUNT(*) FROM edges
-                WHERE (source_id = c.nbr OR target_id = c.nbr)
-                  AND source_type = 'claim' AND target_type = 'claim'
-                  AND (valid_to IS NULL OR valid_to > now())
-            ) AS d FROM common c
-        )
-        SELECT
-            TANH(SUM(1.0 / GREATEST(LN(d::float8), 0.5)))::real AS graph_overlap
-        FROM deg
-        "#,
-    )
-    .bind(a)
-    .bind(b)
-    .fetch_one(pool)
-    .await?;
-    let graph_overlap_opt: Option<f32> = row3.try_get("graph_overlap")?;
-
-    // ------------------------------------------------------------------
-    // Query 4: belief_alignment from stored CDST mass functions.
-    //
-    // Pulls the most recent mass_functions row per claim, computes BetP
-    // for the supported hypothesis: m({0}) + 0.5 * m({0,1}). Then
-    // alignment = clamp(1 - 2|BetP_a - BetP_b|, 0, 1). When either claim
-    // has no mass function, alignment = 1.0 (neutral — no signal either
-    // way; let other features decide).
-    //
-    // The frame is binary {supported, unsupported} per cdst_bp's
-    // BINARY_FRAME; keys in `masses` JSONB are comma-separated focal-set
-    // indices: "0" = {supported}, "1" = {unsupported}, "0,1" = θ.
-    // ------------------------------------------------------------------
-    let row4 = sqlx::query(
-        r#"
-        WITH
-            ma AS (
-                SELECT masses FROM mass_functions
-                WHERE claim_id = $1 AND retracted_at IS NULL
-                ORDER BY created_at DESC
-                LIMIT 1
-            ),
-            mb AS (
-                SELECT masses FROM mass_functions
-                WHERE claim_id = $2 AND retracted_at IS NULL
-                ORDER BY created_at DESC
-                LIMIT 1
-            )
-        SELECT
-            (SELECT COALESCE((masses->>'0')::float8, 0.0)
-                  + 0.5 * COALESCE((masses->>'0,1')::float8, 0.0)
-             FROM ma) AS betp_a,
-            (SELECT COALESCE((masses->>'0')::float8, 0.0)
-                  + 0.5 * COALESCE((masses->>'0,1')::float8, 0.0)
-             FROM mb) AS betp_b
-        "#,
-    )
-    .bind(a)
-    .bind(b)
-    .fetch_one(pool)
-    .await?;
-    let betp_a: Option<f64> = row4.try_get("betp_a")?;
-    let betp_b: Option<f64> = row4.try_get("betp_b")?;
-    let belief_alignment_opt: Option<f32> = match (betp_a, betp_b) {
+    // belief_alignment = clamp(1 - 2|BetP_a - BetP_b|, 0, 1) over the binary
+    // frame's {supported, unsupported}.
+    let belief_alignment_opt: Option<f32> = match (f.betp_a, f.betp_b) {
         (Some(pa), Some(pb)) => Some((1.0 - 2.0 * (pa - pb).abs()).clamp(0.0, 1.0) as f32),
         // No mass function on at least one side → not applicable (excluded
         // from the renormalized denominator, rather than a neutral 0.5 that
@@ -367,48 +168,9 @@ pub async fn score_pair(
         _ => None,
     };
 
-    // ------------------------------------------------------------------
-    // Query 5: theme_proximity via claims.theme_id + claim_themes.centroid.
-    //
-    // Shared-theme pairs → 1.0 (strong same-topic signal). Different-theme
-    // pairs → centroid cosine, which compresses semantically-distant
-    // themes (marketing vs. astronomy) to near-0 even when individual
-    // embeddings drift toward overlap. Either claim unthemed → 0.5
-    // (neutral, same rationale as belief_alignment missing case). The
-    // HNSW index on `idx_claim_themes_centroid` makes the centroid lookup
-    // O(1) per side.
-    // ------------------------------------------------------------------
-    let row5 = sqlx::query(
-        r#"
-        WITH a AS (SELECT theme_id FROM claims WHERE id = $1),
-             b AS (SELECT theme_id FROM claims WHERE id = $2)
-        SELECT
-            CASE
-                WHEN (SELECT theme_id FROM a) IS NULL
-                  OR (SELECT theme_id FROM b) IS NULL
-                    THEN NULL
-                WHEN (SELECT theme_id FROM a) = (SELECT theme_id FROM b)
-                    THEN 1.0::real
-                ELSE
-                    COALESCE(
-                        (1.0 - (
-                            (SELECT centroid FROM claim_themes
-                                WHERE id = (SELECT theme_id FROM a))
-                            <=>
-                            (SELECT centroid FROM claim_themes
-                                WHERE id = (SELECT theme_id FROM b))
-                        ))::real,
-                        0.5::real
-                    )
-            END AS theme_proximity
-        "#,
-    )
-    .bind(a)
-    .bind(b)
-    .fetch_one(pool)
-    .await?;
-    let tp_opt: Option<f32> = row5.try_get("theme_proximity")?;
-    let theme_proximity_opt: Option<f32> = tp_opt.map(|v| v.clamp(0.0, 1.0));
+    // Shared-theme pairs → 1.0; different themes → centroid cosine; either
+    // unthemed → not applicable.
+    let theme_proximity_opt: Option<f32> = f.theme_proximity.map(|v| v.clamp(0.0, 1.0));
 
     // ------------------------------------------------------------------
     // Combined score: renormalized weighted average over fired features.

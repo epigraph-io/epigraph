@@ -392,6 +392,23 @@ pub struct BbaUnretraction {
     pub scoped_beliefs_cleared: i64,
 }
 
+/// Migration 372's partial unique index: per (claim, frame, source agent) at
+/// most ONE live row with no perspective whose slot is none or `dedup_moved`
+/// (backlog f592b351). Every reader folds a `dedup_moved` row as the
+/// unslotted row it was, so a second such live row would count the source
+/// twice; a write that would store one fails 23505 on this index, which
+/// [`crate::DbError`] answers as [`ONE_LIVE_UNSLOTTED_REFUSAL`] (a refusal of
+/// state) and [`MassFunctionRepository::unretract_conn`] as
+/// [`BbaRetractError::State`].
+pub const ONE_LIVE_UNSLOTTED_INDEX: &str = "mass_functions_one_live_unslotted_per_source";
+
+/// The caller-facing text of a [`ONE_LIVE_UNSLOTTED_INDEX`] refusal. It names
+/// no row: the other view may be one the caller cannot read.
+pub const ONE_LIVE_UNSLOTTED_REFUSAL: &str =
+    "this source already has a live unslotted BBA on this claim and frame (a dedup repair may \
+     have moved its view of a duplicate claim here), and a claim folds one such view per source; \
+     nothing was written. Retract the other view first, or un-mark the dedup that moved it";
+
 /// Why [`MassFunctionRepository::retract_conn`] or
 /// [`MassFunctionRepository::unretract_conn`] refused.
 #[derive(Debug, thiserror::Error)]
@@ -406,6 +423,11 @@ pub enum BbaRetractError {
     /// RT04: the reason is empty or too long.
     #[error("invalid reason: {0}")]
     InvalidReason(String),
+    /// The row's current state does not admit the change: un-retracting it
+    /// would give its source a second live unslotted view of the claim on
+    /// that frame ([`ONE_LIVE_UNSLOTTED_INDEX`], migration 372).
+    #[error("refused: {0}")]
+    State(String),
     /// Anything else.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -427,6 +449,12 @@ fn bba_definer_error(e: sqlx::Error, id: Uuid, act: &str) -> BbaRetractError {
              {act} it; nothing was written"
         )),
         Some("22023") => BbaRetractError::InvalidReason(message),
+        Some("23505")
+            if matches!(&e, sqlx::Error::Database(d)
+                if d.constraint() == Some(ONE_LIVE_UNSLOTTED_INDEX)) =>
+        {
+            BbaRetractError::State(ONE_LIVE_UNSLOTTED_REFUSAL.to_string())
+        }
         _ => BbaRetractError::Db(DbError::from(e)),
     }
 }
@@ -616,9 +644,11 @@ pub struct MassFunctionRow {
 }
 
 impl MassFunctionRow {
-    /// The slot this row is keyed on, if any (migration 267). A row with an
-    /// unknown `slot_kind` (none exists: `mass_functions_slot_shape`) reads as
-    /// unslotted.
+    /// The slot this row is keyed on, if any (migration 267). A row on a
+    /// `dedup_moved` slot (migration 372) reads as unslotted, on purpose: it is
+    /// an unslotted row a dedup repair moved onto its canonical past a
+    /// retracted row holding its key, and the slot exists only to give it a
+    /// free key there; every reader treats it as the row it was.
     #[must_use]
     pub fn slot(&self) -> Option<BbaSlot> {
         BbaSlot::from_columns(self.slot_kind.as_deref(), self.slot_id)
@@ -681,7 +711,8 @@ impl BbaSlot {
     }
 
     /// The slot two stored columns name; `None` when either is NULL or the
-    /// kind is not one of the three.
+    /// kind is not one of the three (`dedup_moved`, migration 372, is not: see
+    /// [`MassFunctionRow::slot`]).
     #[must_use]
     pub fn from_columns(kind: Option<&str>, id: Option<Uuid>) -> Option<Self> {
         match (kind?, id?) {
@@ -706,11 +737,11 @@ pub struct MassFunctionRepository;
 
 /// The cached Dempster-Shafer summary denormalized onto `claims`.
 ///
-/// These six values are one logical unit — a single frame's combined belief — and
-/// are always written together, so they travel as one value rather than six
-/// positional floats.
+/// These seven values are one logical unit — a single frame's combined belief —
+/// and are always written together, so they travel as one value rather than
+/// seven positional floats.
 ///
-/// `belief_frame_id` names the frame the other five summarize (backlog 696d3a1c,
+/// `belief_frame_id` names the frame the other six summarize (backlog 696d3a1c,
 /// migration 092). `claim_frames` is keyed `PRIMARY KEY (claim_id, frame_id)`, so a
 /// claim legitimately holds different beliefs in different contexts; without this
 /// field the cached number is an anonymous one-of-N that reads as authoritative.
@@ -721,6 +752,12 @@ pub struct CachedBelief {
     pub mass_on_empty: f64,
     pub pignistic_prob: Option<f64>,
     pub mass_on_missing: f64,
+    /// The fold's open-world mass, `epigraph_ds::measures::open_world_mass`:
+    /// every complement focal element, not only `mass_on_missing`'s `m(Ω, ~)`
+    /// (backlog 9ad84331). `0.0` for a closed-world fold. Edge restriction
+    /// does not consume it yet (`epigraph-engine`
+    /// `edge_factor::EDGE_RESTRICTION_READS_OPEN_WORLD`); the sheaf reads do.
+    pub open_world_mass: f64,
     pub belief_frame_id: Option<Uuid>,
 }
 
@@ -858,7 +895,9 @@ impl MassFunctionRepository {
     /// The ON CONFLICT is what makes a stamped caller's RETRY safe after a
     /// failure further down its own pipeline: the row is keyed on
     /// `(claim_id, frame_id, source_agent_id, perspective_id, slot)` and
-    /// re-storing the same BBA updates it rather than combining mass twice.
+    /// re-storing the same BBA returns the stored row, unchanged and with its
+    /// `created_at` (backlog d36606ef), rather than combining mass twice; a
+    /// changed BBA replaces it.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -979,6 +1018,28 @@ impl MassFunctionRepository {
     }
 
     /// The one upsert every public writer shares.
+    ///
+    /// # An identical resubmission writes nothing (backlog d36606ef)
+    ///
+    /// The `DO UPDATE` runs only when a column it writes differs from the
+    /// stored row (`IS DISTINCT FROM` over the seven written columns), or when
+    /// the stored row is RETRACTED. Re-sending the same BBA used to rewrite the
+    /// row with `created_at = NOW()`, and `created_at` elects a claim's
+    /// cache-owner frame when none is recorded
+    /// ([`Self::cache_owner_frame_for_claim`]), so a resubmission could move
+    /// the claim's cache to another frame. Unchanged, the row keeps its
+    /// `created_at` and its row version, and the statement returns the stored
+    /// row's id from the same key.
+    ///
+    /// A retracted row is always "updated", so 184's
+    /// `mass_functions_retracted_rewrite_guard` (which reads `created_at`)
+    /// still refuses the write as RT07 instead of the identical case
+    /// returning the retracted row's id as if it had been stored.
+    ///
+    /// The fallback read is the statement's own snapshot. A conflicting row a
+    /// concurrent transaction committed after that snapshot was taken is seen
+    /// by `ON CONFLICT` but not by the read; that identical concurrent write is
+    /// answered [`DbError::Conflict`] (retry it) rather than a wrong id.
     #[allow(clippy::too_many_arguments)]
     async fn store_keyed<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
@@ -998,21 +1059,42 @@ impl MassFunctionRepository {
             BbaKey::Perspective(p) => (p, None, None),
             BbaKey::Slot(s) => (None, Some(s.kind()), Some(s.id())),
         };
-        let row: (Uuid,) = sqlx::query_as(
+        let row: Option<(Uuid,)> = sqlx::query_as(
             r#"
-            INSERT INTO mass_functions
-                (claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-            ON CONFLICT (claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id) DO UPDATE
-            SET masses = EXCLUDED.masses,
-                conflict_k = EXCLUDED.conflict_k,
-                combination_method = EXCLUDED.combination_method,
-                source_strength = EXCLUDED.source_strength,
-                evidence_type = EXCLUDED.evidence_type,
-                locality_tag = EXCLUDED.locality_tag,
-                evidence_id = EXCLUDED.evidence_id,
-                created_at = NOW()
-            RETURNING id
+            WITH upserted AS (
+                INSERT INTO mass_functions
+                    (claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                ON CONFLICT (claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id) DO UPDATE
+                SET masses = EXCLUDED.masses,
+                    conflict_k = EXCLUDED.conflict_k,
+                    combination_method = EXCLUDED.combination_method,
+                    source_strength = EXCLUDED.source_strength,
+                    evidence_type = EXCLUDED.evidence_type,
+                    locality_tag = EXCLUDED.locality_tag,
+                    evidence_id = EXCLUDED.evidence_id,
+                    created_at = NOW()
+                WHERE mass_functions.retracted_at IS NOT NULL
+                   OR (mass_functions.masses, mass_functions.conflict_k,
+                       mass_functions.combination_method, mass_functions.source_strength,
+                       mass_functions.evidence_type, mass_functions.locality_tag,
+                       mass_functions.evidence_id)
+                      IS DISTINCT FROM
+                      (EXCLUDED.masses, EXCLUDED.conflict_k, EXCLUDED.combination_method,
+                       EXCLUDED.source_strength, EXCLUDED.evidence_type, EXCLUDED.locality_tag,
+                       EXCLUDED.evidence_id)
+                RETURNING id
+            )
+            SELECT id FROM upserted
+            UNION ALL
+            SELECT k.id FROM mass_functions k
+             WHERE NOT EXISTS (SELECT 1 FROM upserted)
+               AND k.retracted_at IS NULL
+               AND k.claim_id = $1 AND k.frame_id = $2
+               AND k.source_agent_id IS NOT DISTINCT FROM $3
+               AND k.perspective_id IS NOT DISTINCT FROM $4
+               AND k.slot_kind IS NOT DISTINCT FROM $5
+               AND k.slot_id IS NOT DISTINCT FROM $6
             "#,
         )
         .bind(claim_id)
@@ -1028,10 +1110,14 @@ impl MassFunctionRepository {
         .bind(evidence_type)
         .bind(locality_tag)
         .bind(evidence_id)
-        .fetch_one(executor)
+        .fetch_optional(executor)
         .await?;
 
-        Ok(row.0)
+        row.map(|(id,)| id).ok_or_else(|| DbError::Conflict {
+            reason: "a concurrent write stored this BBA's key with the same values first; \
+                     retry the write"
+                .to_string(),
+        })
     }
 
     /// Whether the assessment slot row `(claim_id, frame_id, source_agent_id,
@@ -1739,7 +1825,7 @@ impl MassFunctionRepository {
             own AS (
                 UPDATE claims
                 SET belief = NULL, plausibility = NULL, mass_on_empty = NULL,
-                    pignistic_prob = NULL, mass_on_missing = NULL,
+                    pignistic_prob = NULL, mass_on_missing = NULL, open_world_mass = 0.0,
                     classification = NULL, updated_at = NOW()
                 WHERE id = $1
                   AND NOT (SELECT foreign_public FROM acc)
@@ -1813,7 +1899,11 @@ impl MassFunctionRepository {
                 cached.mass_on_empty,
                 cached.mass_on_missing,
             );
+        let open_world_mass = epigraph_ds::measures::clamp_open_world_mass(cached.open_world_mass);
 
+        // A non-owner's write goes through migration 367's eight-argument
+        // definer, which delegates to the seven-argument one and writes
+        // `open_world_mass` (audited) only when that one took the write.
         let sql = format!(
             r#"
             WITH acc AS (SELECT {foreign} AS foreign_public),
@@ -1821,13 +1911,13 @@ impl MassFunctionRepository {
                 UPDATE claims
                 SET belief = $1, plausibility = $2, mass_on_empty = $3,
                     pignistic_prob = $4, mass_on_missing = $5, belief_frame_id = $7,
-                    updated_at = NOW()
+                    open_world_mass = $8, updated_at = NOW()
                 WHERE id = $6
                   AND NOT (SELECT foreign_public FROM acc)
                 RETURNING 1
             )
             SELECT CASE WHEN acc.foreign_public
-                        THEN public.epigraph_foreign_belief_cache($6, $1, $2, $3, $4, $5, $7) > 0
+                        THEN public.epigraph_foreign_belief_cache($6, $1, $2, $3, $4, $5, $7, $8) > 0
                         ELSE (SELECT count(*) FROM own) > 0
                    END
               FROM acc
@@ -1842,6 +1932,7 @@ impl MassFunctionRepository {
             .bind(mass_on_missing)
             .bind(claim_id)
             .bind(cached.belief_frame_id)
+            .bind(open_world_mass)
             .fetch_one(executor)
             .await?;
 
@@ -2323,7 +2414,7 @@ impl MassFunctionRepository {
     /// mark_duplicate flip `is_current = false` but leave the claim's
     /// `mass_functions` rows in place; without the filter the bulk path would
     /// recompute beliefs on retired claims. This mirrors the sibling
-    /// labels-target path (`list_by_labels(.., current_only = true, ..)`).
+    /// labels-target path (`list_by_labels(.., is_current = Some(true), ..)`).
     /// `recompute_beliefs`' explicit `claim_ids` target bypasses this method,
     /// so a caller can still deliberately recompute a non-current claim by id.
     #[instrument(skip(executor, viewer))]
@@ -2999,20 +3090,24 @@ mod tests {
             Some(0.6),
             mass_on_missing: // pignistic_prob
             0.05,
+            open_world_mass: // mass_on_missing
+            0.15,
             belief_frame_id: None,
         },
         )
         .await
         .expect("update_claim_belief must succeed for in-range / drifted inputs");
 
-        let (belief, plausibility, mass_on_empty, pignistic_prob, mass_on_missing): (
+        let (belief, plausibility, mass_on_empty, pignistic_prob, mass_on_missing, open_world_mass): (
             f64,
             f64,
             f64,
             Option<f64>,
             f64,
+            f64,
         ) = sqlx::query_as(
-            "SELECT belief, plausibility, mass_on_empty, pignistic_prob, mass_on_missing
+            "SELECT belief, plausibility, mass_on_empty, pignistic_prob, mass_on_missing,
+                    open_world_mass
              FROM claims WHERE id = $1",
         )
         .bind(claim_id)
@@ -3041,6 +3136,10 @@ mod tests {
         assert_eq!(
             mass_on_missing, 0.05,
             "mass_on_missing column must receive arg 5"
+        );
+        assert_eq!(
+            open_world_mass, 0.15,
+            "open_world_mass column must receive the cache's open_world_mass (backlog 9ad84331)"
         );
     }
 

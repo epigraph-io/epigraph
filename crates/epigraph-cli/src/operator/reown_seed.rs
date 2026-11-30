@@ -20,6 +20,21 @@
 //!   [`super::authors_personal_group`]); visibility is kept. A claim whose
 //!   author has no such group is HELD: it is never handed to the world, to the
 //!   operator or to anyone else in its author's place.
+//!
+//!   `--carry-non-public-for <claims-file>` (backlog 6130955b) is the
+//!   operator's audited per-claim opt-in for one more shape: a seed claim
+//!   whose only rule-3 hold is NON-PUBLIC EDGES (an edge to a group-private
+//!   claim is that group's, by the edges trigger's meet). For exactly the
+//!   listed ids rule 3 is waived for edges, and those edges move with the
+//!   claim UNCHANGED: a public-to-public owner change does not move a
+//!   non-public edge's meet, so its readers are the same before and after
+//!   (the batch refuses any change). Every unlisted claim keeps rule 3 and is
+//!   HELD; a listed claim with a non-public row of any OTHER table (which the
+//!   trigger would widen to public), or a public edge with a non-public
+//!   endpoint (which it would narrow), is still HELD. The manifest records
+//!   each carried edge's owner, visibility and co-owner like every row, its
+//!   header and the audit row name the listed ids and the edges each
+//!   carried, and `reown-reverse` restores them exactly.
 //! * `reown-seed workflows --target-group G`: every workflow lineage with a
 //!   seed-owned generation moves, as `reown-workflows --visibility keep` would
 //!   move it, into a group the operator NAMES (an active team or community
@@ -42,7 +57,8 @@
 //! per-table `pg_stat_xact_user_tables` census, the unstamped `epigraph_app`
 //! readability check by key, Atlas epochs and `behavioral_executions` follows
 //! accounted for), the same rule 3 (every row it carries is public before and
-//! after, so nobody gains or loses a row), and derived rows follow the claim
+//! after, so nobody gains or loses a row; `--carry-non-public-for` waives it
+//! for the listed claims' edges only), and derived rows follow the claim
 //! through `epigraph_propagate_tenancy` (a writer-owned row keeps its writer's
 //! group, an edge is not rewritten: migrations 114, 120, 168). `workflows` is
 //! `reown-workflows` with its seed-source path (`reown_workflows::Options::
@@ -120,6 +136,9 @@ pub struct ClaimsOptions {
     pub reason: String,
     pub batch_size: usize,
     pub lock_timeout: String,
+    /// `--carry-non-public-for`: the claim ids whose non-public edges move
+    /// with them (see the module doc). Empty without the flag.
+    pub carry: BTreeSet<Uuid>,
 }
 
 /// Refuse obviously bad options before connecting.
@@ -271,6 +290,10 @@ pub struct ClaimsReport {
     pub audit_written: bool,
     /// Claims the seed group still owns at the end.
     pub seed_claims_left: i64,
+    /// Eligible listed claims -> the non-public edges each carries.
+    pub carried: BTreeMap<Uuid, usize>,
+    /// Listed ids that carry nothing, with why.
+    pub carry_not_used: Vec<(Uuid, &'static str)>,
 }
 
 /// The process exit code: 2 when a batch rolled back; under `--apply`, 3 when
@@ -335,16 +358,44 @@ pub async fn run_claims(
         report.targets.insert(*author, group);
         for chunk in claims.chunks(opts.batch_size.max(1)) {
             let ids: Vec<Uuid> = chunk.iter().map(|c| c.id).collect();
-            let c =
-                reown::classify(conn, &specs, &ids, chunk, Rule::Seed, group, &mut caches).await?;
+            let c = reown::classify(
+                conn,
+                &specs,
+                &ids,
+                chunk,
+                Rule::Seed,
+                group,
+                &opts.carry,
+                &mut caches,
+            )
+            .await?;
             plan.eligible.extend(c.eligible);
             plan.held.extend(c.held);
             plan.already.extend(c.already);
             plan.attached.extend(c.attached);
+            plan.carried.extend(c.carried);
         }
     }
     report.plan_eligible = plan.eligible.len();
     report.plan_held.clone_from(&plan.held);
+    report.carried.clone_from(&plan.carried);
+    let selected: BTreeSet<Uuid> = by_author.values().flatten().map(|c| c.id).collect();
+    let held: BTreeSet<Uuid> = plan.held.iter().map(|(id, _)| *id).collect();
+    for id in &opts.carry {
+        if report.carried.contains_key(id) {
+            continue;
+        }
+        report.carry_not_used.push((
+            *id,
+            if !selected.contains(id) {
+                "not a seed-owned claim; nothing to carry"
+            } else if held.contains(id) {
+                "HELD for another reason (its HELD line says why); nothing carried"
+            } else {
+                "carries no non-public edge; it moves under rule 3 as it is"
+            },
+        ));
+    }
 
     writeln!(
         out,
@@ -375,6 +426,16 @@ pub async fn run_claims(
     for (id, h) in &plan.held {
         writeln!(out, "HELD\t{id}\t{h}")?;
     }
+    for (id, n) in &report.carried {
+        writeln!(
+            out,
+            "CARRY\t{id}\t{n} non-public edge(s) move with it unchanged (--carry-non-public-for; \
+             their tenancy is recorded in the manifest)"
+        )?;
+    }
+    for (id, why) in &report.carry_not_used {
+        writeln!(out, "CARRY-NOT-USED\t{id}\t{why}")?;
+    }
     let mut attached_by_table: BTreeMap<&str, usize> = BTreeMap::new();
     for (t, _) in plan.attached.keys() {
         *attached_by_table.entry(t.as_str()).or_default() += 1;
@@ -385,9 +446,11 @@ pub async fn run_claims(
     writeln!(
         out,
         "RULE: a seed-owned claim moves to its AUTHOR's own personal group and keeps its \
-         visibility; every row it carries must be public (else HELD); derived rows follow the \
-         claim, a writer-owned row keeps its writer's group, and edges are not rewritten \
-         (migrations 114, 120, 168); an author with no personal group of its own holds its claims"
+         visibility; every row it carries must be public (else HELD), except a non-public EDGE of \
+         a claim listed in --carry-non-public-for, which moves with it unchanged; derived rows \
+         follow the claim, a writer-owned row keeps its writer's group, and edges are not \
+         rewritten (migrations 114, 120, 168); an author with no personal group of its own holds \
+         its claims"
     )?;
     if opts.apply && opts.confirm_count != Some(plan.eligible.len()) {
         bail!(
@@ -406,7 +469,12 @@ pub async fn run_claims(
     }
 
     // ---- manifest ----
-    let header = json!({
+    let carried_json = report
+        .carried
+        .iter()
+        .map(|(c, n)| (c.to_string(), json!(n)))
+        .collect::<serde_json::Map<_, _>>();
+    let mut header = json!({
         "manifest": MANIFEST,
         "version": super::manifest::VERSION,
         "operator": opts.operator,
@@ -422,6 +490,12 @@ pub async fn run_claims(
         "reason": opts.reason,
         "created_at": chrono::Utc::now().to_rfc3339(),
     });
+    // Only a run given the flag says so, so every other manifest is
+    // byte-for-byte what it was.
+    if !opts.carry.is_empty() {
+        header["carry_non_public_for"] = json!(opts.carry);
+        header["carried_non_public_edges"] = json!(carried_json);
+    }
     let header_sha256 = sha256_hex(serde_json::to_string(&header)?.as_bytes());
     let mut sink = if opts.apply {
         let mut w = Writer::create_new(&opts.manifest_out, &header)?;
@@ -464,6 +538,8 @@ pub async fn run_claims(
             "held": plan.held.len(),
         },
         "batch_size": opts.batch_size,
+        "carry_non_public_for": opts.carry,
+        "carried_non_public_edges": carried_json,
     });
 
     // ---- batches: per author, so each batch has one target ----
@@ -489,6 +565,7 @@ pub async fn run_claims(
             target: *group,
             mode: DerivedMode::FollowClaim,
             lock_timeout: &opts.lock_timeout,
+            carry: &opts.carry,
         };
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
         // The audit row rides in the first batch that moves anything, written
@@ -719,6 +796,7 @@ mod tests {
             reason: "why".into(),
             batch_size: 10,
             lock_timeout: "5s".into(),
+            carry: BTreeSet::new(),
         }
     }
 

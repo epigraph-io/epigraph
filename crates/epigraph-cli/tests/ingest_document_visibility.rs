@@ -273,6 +273,8 @@ async fn an_explicit_public_cli_ingest_lands_public(pool: PgPool) {
     let (agent, key) = cli_agent(&pool, 0x33).await;
     // A team the agent writes, so `public` is not merely the absence of one.
     team_with_writer(&pool, agent).await;
+    // Migration 365: a public ingest needs a licence that permits retention.
+    viewer_fixture::papers_default_to_an_open_licence(&pool).await;
 
     let run = ingest(&pool, &key, &["--visibility", "public"]).await;
     assert_eq!(run.code, Some(0), "{}", run.show());

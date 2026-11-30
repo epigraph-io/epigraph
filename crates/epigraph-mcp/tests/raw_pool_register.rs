@@ -250,7 +250,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         DELEGATES_THE_STAMP,
     ),
     (
-        "epigraph-mcp/src/claim_helper.rs",
+        "epigraph-service/src/claims.rs",
         "embed_claim_author_stamped_for",
         1,
         DELEGATES_THE_STAMP,
@@ -436,15 +436,6 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         FIXTURE_ENTRY,
     ),
     (
-        "epigraph-mcp/src/tools/recall.rs",
-        "detect_centroid_dim",
-        1,
-        "TEST_ONLY_WRAPPER: `recall::__test_only::detect_centroid_dim`, a #[doc(hidden)] \
-         wrapper taking `&PgPool` so a #[sqlx::test] can pin the centroid-dimension decision; \
-         no tool routes through it (the tool's own detect_centroid_dim takes the stamped \
-         read).",
-    ),
-    (
         "epigraph-mcp/src/unauthenticated_reader.rs",
         "find_reserved",
         2,
@@ -501,7 +492,9 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
 /// `store_workflow_goal_embedding`: a server with no ScopedPool is now refused
 /// by the stamped path's own guard instead, removing four rows and the
 /// NO_SCOPED_POOL_FALLBACK class: 63 -> 59.
-const HIGH_WATER: usize = 59;
+/// Backlog c54590e7 deleted recall's 3072 auto-detect and with it the
+/// `__test_only::detect_centroid_dim` pool wrapper: 59 -> 58.
+const HIGH_WATER: usize = 58;
 
 // ===========================================================================
 // The scanner.

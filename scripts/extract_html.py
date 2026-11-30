@@ -15,14 +15,23 @@ SCOPE — structure recovery only:
   * HTML collapses each section's prose into a single text blob (no reliable
     paragraph boundaries in arbitrary HTML), so each Section maps to exactly
     ONE Paragraph. (CNXML, by contrast, preserves real <para> boundaries.)
-  * <math>/MathML is SKIPPED by the parser (SKIP_TAGS); equations are not
-    extracted. Flagged limitation, acceptable for structure recovery.
+  * <math>/MathML: by default (--equations=off) it is SKIPPED (SKIP_TAGS)
+    and equations are not extracted, so the default output is byte-identical
+    to the parser's historical output. --equations=tex keeps each equation
+    inline as $<tex>$ (alttext, a TeX annotation, or linearised presentation
+    MathML; '[equation]' when it cannot be linearised; see lib/mathml.py) and
+    records equation_mode: tex in the metadata. The structural checks (the
+    50-character section minimum, empty headings, abstract and author
+    detection) are evaluated on the off-mode text, so both modes yield the
+    same sections; only the text inside them differs.
 
 Usage:
     python3 scripts/extract_html.py https://arxiv.org/html/2603.04139v1 \
         --output extractions/
     python3 scripts/extract_html.py path/to/page.html --from-file \
         --uri https://arxiv.org/html/2603.04139v1 --output extractions/
+    python3 scripts/extract_html.py https://arxiv.org/html/2603.04139v1 \
+        --equations=tex --output extractions/
 
 --output (the directory the JSON is written to) is required; there is no
 default location.
@@ -37,6 +46,7 @@ import json
 import re
 import sys
 import urllib.request
+import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -48,30 +58,60 @@ from lib.document_extraction import (  # noqa: E402
     ParagraphOut,
     SectionOut,
 )
+from lib.mathml import EQUATION_MODES, EQUATIONS_HELP, check_equation_mode, render_math  # noqa: E402
 
 
 class _ParsedSection:
-    __slots__ = ("title", "text", "level")
+    __slots__ = ("title", "text", "level", "gate_title")
 
-    def __init__(self, title: str, level: int = 2):
+    def __init__(self, title: str, level: int = 2, gate_title: str | None = None):
         self.title = title
         self.text = ""
         self.level = level
+        # The title as equations="off" renders it (math dropped). The abstract
+        # checks key on it, so both modes pick the same sections.
+        self.gate_title = title if gate_title is None else gate_title
+
+
+def _joined(buf: list[tuple[str, bool]], with_math: bool = True) -> str:
+    """Whitespace-normalised text of a buffer of (text, is_math) pieces.
+
+    with_math=False gives the text equations="off" would have produced (it
+    never captures math), which is what every structural gate is evaluated on.
+    """
+    return re.sub(r"\s+", " ", " ".join(t for t, is_math in buf if with_math or not is_math)).strip()
+
+
+def _has_off_text(buf: list[tuple[str, bool]]) -> bool:
+    return any(not is_math for _, is_math in buf)
 
 
 class HTMLTextExtractor(HTMLParser):
     """Minimal HTML-to-text parser preserving section structure.
 
-    Verbatim port of V2 HTMLTextExtractor: <math> is in SKIP_TAGS so equations
-    are dropped; h1=title, h2-h4=section boundaries; abstract + author blocks
-    detected by class/id substring.
+    Port of V2 HTMLTextExtractor: h1=title, h2-h4=section boundaries; abstract
+    + author blocks detected by class/id substring. <math> stays in SKIP_TAGS,
+    so with equations="off" (the default) equations are dropped exactly as in
+    V2. With equations="tex" a <math> outside any skipped region is rebuilt as
+    an element tree and its render_math text is added where the element stood;
+    a <math> inside a skipped region (nav, footer, ...) is still skipped.
+
+    Each text buffer holds (text, is_math) pieces. The structural gates (the
+    50-character section minimum, the empty-heading, abstract and author
+    checks) are evaluated on the pieces that are not math, i.e. on exactly the
+    text equations="off" sees, so both modes yield the same sections; only
+    the text inside them differs. The author blob is always the off-mode text.
     """
 
     SKIP_TAGS = {"script", "style", "nav", "footer", "header", "noscript", "svg", "math"}
     HEADING_TAGS = {"h1", "h2", "h3", "h4"}
 
-    def __init__(self):
+    def __init__(self, equations: str = "off"):
         super().__init__()
+        self._equations = check_equation_mode(equations)
+        # Open elements of the <math> being captured (equations="tex"); [0] is
+        # the <math> itself. Empty when not inside a captured equation.
+        self._math_stack: list[ET.Element] = []
         self.title = ""
         self.authors = ""
         self.abstract = ""
@@ -79,17 +119,24 @@ class HTMLTextExtractor(HTMLParser):
         self._current_section: _ParsedSection | None = None
         self._skip_depth = 0
         self._in_abstract = False
-        self._abstract_buf: list[str] = []
-        self._text_buf: list[str] = []
-        self._heading_buf: list[str] = []
+        self._abstract_buf: list[tuple[str, bool]] = []
+        self._text_buf: list[tuple[str, bool]] = []
+        self._heading_buf: list[tuple[str, bool]] = []
         self._in_heading = False
         self._heading_level = 0
         self._title_found = False
         self._in_authors = False
-        self._authors_buf: list[str] = []
+        self._authors_buf: list[tuple[str, bool]] = []
 
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
+        if self._math_stack:
+            el = ET.SubElement(self._math_stack[-1], tag, {k: v or "" for k, v in attrs})
+            self._math_stack.append(el)
+            return
+        if tag == "math" and self._equations == "tex" and self._skip_depth == 0:
+            self._math_stack.append(ET.Element(tag, {k: v or "" for k, v in attrs}))
+            return
         if tag in self.SKIP_TAGS:
             self._skip_depth += 1
             return
@@ -111,6 +158,9 @@ class HTMLTextExtractor(HTMLParser):
             self._heading_buf = []
 
     def handle_endtag(self, tag):
+        if self._math_stack:
+            self._close_math_element(tag)
+            return
         if tag in self.SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
@@ -118,43 +168,77 @@ class HTMLTextExtractor(HTMLParser):
             return
         if tag in self.HEADING_TAGS or (tag == "h1" and not self._title_found):
             self._in_heading = False
-            heading_text = re.sub(r"\s+", " ", " ".join(self._heading_buf)).strip()
+            heading_text = _joined(self._heading_buf)
+            heading_gate = _joined(self._heading_buf, with_math=False)
             if self._heading_level == 1 and not self._title_found:
                 self.title = heading_text
                 self._title_found = True
-            elif heading_text and self._heading_level >= 2:
+            elif heading_gate and self._heading_level >= 2:
                 self._flush_section()
-                self._current_section = _ParsedSection(title=heading_text, level=self._heading_level)
+                self._current_section = _ParsedSection(
+                    title=heading_text, level=self._heading_level, gate_title=heading_gate
+                )
             self._heading_buf = []
-        if tag in ("div", "section", "blockquote") and self._in_abstract and self._abstract_buf:
-            self.abstract = re.sub(r"\s+", " ", " ".join(self._abstract_buf)).strip()
+        if tag in ("div", "section", "blockquote") and self._in_abstract and _has_off_text(self._abstract_buf):
+            self.abstract = _joined(self._abstract_buf)
             self._in_abstract = False
         if tag in ("div", "section") and self._in_authors:
             self._in_authors = False
-            authors_text = re.sub(r"\s+", " ", " ".join(self._authors_buf)).strip()
+            # The author blob is a name list split on commas, not prose: it is
+            # always the off-mode text, so a TeX comma cannot add an author.
+            authors_text = _joined(self._authors_buf, with_math=False)
             if authors_text and not self.authors:
                 self.authors = authors_text
 
+    def _close_math_element(self, tag):
+        # Pop to the nearest open element of this name, which also closes any
+        # unclosed children (HTML need not be well formed). A stray end tag
+        # matches nothing and is ignored.
+        for i in range(len(self._math_stack) - 1, -1, -1):
+            if self._math_stack[i].tag == tag:
+                break
+        else:
+            return
+        root = self._math_stack[0]
+        del self._math_stack[i:]
+        if not self._math_stack:
+            self._add_text(render_math(root), is_math=True)
+
+    def _math_data(self, data):
+        cur = self._math_stack[-1]
+        if len(cur):
+            cur[-1].tail = (cur[-1].tail or "") + data
+        else:
+            cur.text = (cur.text or "") + data
+
     def handle_data(self, data):
+        if self._math_stack:
+            self._math_data(data)
+            return
         if self._skip_depth > 0:
             return
+        self._add_text(data)
+
+    def _add_text(self, data, is_math: bool = False):
         text = data.strip()
         if not text:
             return
+        piece = (text, is_math)
         if self._in_heading:
-            self._heading_buf.append(text)
+            self._heading_buf.append(piece)
             return
         if self._in_abstract:
-            self._abstract_buf.append(text)
+            self._abstract_buf.append(piece)
         if self._in_authors:
-            self._authors_buf.append(text)
+            self._authors_buf.append(piece)
         if self._current_section is not None:
-            self._text_buf.append(text)
+            self._text_buf.append(piece)
 
     def _flush_section(self):
-        if self._current_section and self._text_buf:
-            self._current_section.text = re.sub(r"\s+", " ", " ".join(self._text_buf)).strip()
-            if len(self._current_section.text) > 50:  # skip tiny sections (V2 rule)
+        if self._current_section and _has_off_text(self._text_buf):
+            self._current_section.text = _joined(self._text_buf)
+            # skip tiny sections (V2 rule), measured on the off-mode text
+            if len(_joined(self._text_buf, with_math=False)) > 50:
                 self.sections.append(self._current_section)
         self._text_buf = []
 
@@ -162,7 +246,7 @@ class HTMLTextExtractor(HTMLParser):
         self._flush_section()
         if not self.abstract and self.sections:
             for s in self.sections:
-                if "abstract" in s.title.lower():
+                if "abstract" in s.gate_title.lower():
                     self.abstract = s.text[:2000]
                     break
 
@@ -196,14 +280,16 @@ def _split_authors(joined: str) -> list[Author]:
     return [Author(name=n, roles=["author"]) for n in names] or [Author(name=joined, roles=["author"])]
 
 
-def html_to_document_extraction(html: str, url: str = "") -> DocumentExtractionOut:
+def html_to_document_extraction(html: str, url: str = "", equations: str = "off") -> DocumentExtractionOut:
     """Parse HTML and map to the live DocumentExtraction shape.
 
     arXiv: source_type=Paper, uri=url, doi=10.48550/arXiv.<id>; abstract becomes
     the (top-down) thesis; each recovered section -> one Section with one
     Paragraph (HTML has no reliable intra-section paragraph boundaries).
+    equations="tex" keeps <math> as $<tex>$ and adds equation_mode: tex to the
+    metadata; the default "off" output is unchanged.
     """
-    parser = HTMLTextExtractor()
+    parser = HTMLTextExtractor(equations=equations)
     parser.feed(html)
     parser.finalize()
 
@@ -218,7 +304,7 @@ def html_to_document_extraction(html: str, url: str = "") -> DocumentExtractionO
 
     sections_out: list[SectionOut] = []
     for s in parser.sections:
-        if "abstract" in s.title.lower():
+        if "abstract" in s.gate_title.lower():
             continue  # abstract becomes the thesis, not a body section
         sections_out.append(
             SectionOut(
@@ -239,6 +325,14 @@ def html_to_document_extraction(html: str, url: str = "") -> DocumentExtractionO
             )
         )
 
+    metadata = {
+        "extractor": "extract_html.py",
+        "extraction_stage": "structure_recovery_only",
+        "arxiv_id": arxiv_id or None,
+    }
+    if equations == "tex":
+        metadata["equation_mode"] = "tex"
+
     return DocumentExtractionOut(
         title=parser.title or (f"arXiv:{arxiv_id}" if arxiv_id else "Untitled"),
         source_type="Paper",
@@ -248,11 +342,7 @@ def html_to_document_extraction(html: str, url: str = "") -> DocumentExtractionO
         thesis=(parser.abstract or None),
         thesis_derivation="TopDown",
         sections=sections_out,
-        metadata={
-            "extractor": "extract_html.py",
-            "extraction_stage": "structure_recovery_only",
-            "arxiv_id": arxiv_id or None,
-        },
+        metadata=metadata,
     )
 
 
@@ -272,6 +362,7 @@ def main():
         "--output", "-o", required=True,
         help="Directory to write <name>_extraction.json to (required; no default)",
     )
+    ap.add_argument("--equations", choices=EQUATION_MODES, default="off", help=EQUATIONS_HELP)
     args = ap.parse_args()
 
     if args.from_file:
@@ -281,7 +372,7 @@ def main():
         url = args.input.strip()
         html = fetch_html(url)
 
-    doc = html_to_document_extraction(html, url).to_dict()
+    doc = html_to_document_extraction(html, url, equations=args.equations).to_dict()
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{_basename_for(url, doc['source']['title'])}_extraction.json"

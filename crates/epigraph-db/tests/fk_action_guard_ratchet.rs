@@ -146,9 +146,12 @@ fn writes(action: &str) -> bool {
     matches!(action, "CASCADE" | "SET NULL" | "SET DEFAULT")
 }
 
-/// The [`Fk`] rows on `claims` / `edges` whose action writes the row.
+/// The [`Fk`] rows on `claims` / `edges` / `workflows` whose action writes the
+/// row. `workflows` has none (measured: `owner_group_id` ON DELETE RESTRICT,
+/// `parent_id` NO ACTION); it is scanned so that a writing action added to it
+/// fails here (see [`RATCHETED_TABLES`]).
 async fn guarded_writing_actions(pool: &PgPool) -> BTreeSet<Fk> {
-    foreign_keys(pool, &["claims", "edges"])
+    foreign_keys(pool, &["claims", "edges", "workflows"])
         .await
         .into_iter()
         .filter(|fk| writes(&fk.4) || writes(&fk.5))
@@ -176,7 +179,8 @@ async fn no_unlisted_fk_action_writes_a_setting_guarded_table(pool: PgPool) {
     assert_eq!(
         found,
         listed(GUARDED_WRITING_ACTIONS),
-        "the foreign keys whose referential action writes `claims` or `edges` changed. An FK \
+        "the foreign keys whose referential action writes `claims`, `edges` or `workflows` \
+         changed. An FK \
          action runs as the referencing table's owner, so a guard keyed on a row-naming \
          setting and epigraph_definer_bypass() does not discriminate it (SPEC §7.1, SF-17). \
          Decide whether any setting-keyed guard on that table must hold against it (if so, \
@@ -228,9 +232,17 @@ async fn the_scan_reports_a_probe_writing_action(pool: PgPool) {
     );
 }
 
-/// The tables this ratchet covers: `claims` and `edges` through
+/// The tables this ratchet covers: `claims`, `edges` and `workflows` through
 /// [`GUARDED_WRITING_ACTIONS`], `mass_functions` through [`MASS_FUNCTIONS_FKS`].
-const RATCHETED_TABLES: &[&str] = &["claims", "edges", "mass_functions"];
+///
+/// `workflows` since migration 368 (backlog 67befd57): its re-meet trigger
+/// `epigraph_workflow_edges_follow` consults `epigraph_definer_bypass()` and
+/// reads `epigraph.workflow_edges_remeet_xact`, an opt-out honoured only for a
+/// privileged SESSION (`epigraph_bypass()` reads session_user) and only when
+/// it names the current transaction. An FK action runs in the writing
+/// session, so it cannot lend an application session that opt-out; and no
+/// foreign key on `workflows` has a writing action today.
+const RATCHETED_TABLES: &[&str] = &["claims", "edges", "mass_functions", "workflows"];
 
 /// T-N9: the guarded-table list, DERIVED from the catalog for the shape SF-17
 /// is about: a table one of whose own triggers runs a function that reads a
@@ -238,7 +250,8 @@ const RATCHETED_TABLES: &[&str] = &["claims", "edges", "mass_functions"];
 /// `epigraph_definer_bypass()`. That is the guard an FK referential action
 /// defeats (it runs as the referencing table's owner, where the definer
 /// bypass can be true and the session's settings are in force). Measured on a
-/// fresh database migrated to head: none. Before migration 251 it was
+/// fresh database migrated to head: `workflows` (migration 368's re-meet
+/// trigger; see [`RATCHETED_TABLES`]). Before migration 251 it was
 /// `mass_functions` alone (184's `epigraph_mass_function_retract_guard`, whose
 /// clear arm read `epigraph.mf_unretract_id`); 251 keys that arm on a consumed
 /// ledger grant and the guard reads no setting. The scan's calibration is
@@ -271,9 +284,13 @@ async fn setting_keyed_guard_tables(pool: &PgPool) -> BTreeSet<String> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn every_table_with_a_setting_keyed_trigger_guard_is_ratcheted(pool: PgPool) {
-    // No calibration on a real table: since 251 none carries the shape (see
-    // `setting_keyed_guard_tables`); the probe test below proves the scan.
+    // Calibration on a real table: since 368 `workflows` carries the shape
+    // (see `setting_keyed_guard_tables`); the probe test below proves the scan.
     let found = setting_keyed_guard_tables(&pool).await;
+    assert!(
+        found.contains("workflows"),
+        "CALIBRATION: 368's re-meet trigger on workflows is found: {found:?}"
+    );
     let ratcheted: BTreeSet<String> = RATCHETED_TABLES.iter().map(|t| (*t).to_string()).collect();
     let unlisted: Vec<&String> = found.difference(&ratcheted).collect();
     assert!(

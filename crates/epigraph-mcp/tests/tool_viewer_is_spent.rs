@@ -390,10 +390,32 @@ struct ViewerFn {
     body: String,
 }
 
-/// Every `fn` under `src/tools/` whose parameter list mentions `Viewer`.
+/// Tool modules that moved to the service crate and are re-exported from
+/// `src/tools/` (`tools::ds_auto` is `pub use epigraph_service::ds_auto::*`,
+/// backlog 9a826a1a), keyed `epigraph-service/src/<name>.rs` as
+/// [`root_files`] keys them. The fn-level check reads them as it read them
+/// under `src/tools/`, so the move does not take their SQL out of this lint.
+const MOVED_TOOL_MODULES: &[&str] = &["ds_auto.rs"];
+
+fn moved_tool_files() -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src");
+    MOVED_TOOL_MODULES
+        .iter()
+        .map(|name| {
+            let path = dir.join(name);
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            (format!("epigraph-service/src/{name}"), src)
+        })
+        .collect()
+}
+
+/// Every `fn` under `src/tools/`, or in a [`MOVED_TOOL_MODULES`] file, whose
+/// parameter list mentions `Viewer`.
 fn viewer_taking_fns() -> Vec<ViewerFn> {
     tool_files()
         .into_iter()
+        .chain(moved_tool_files())
         .flat_map(|(file, src)| viewer_taking_fns_in(&file, &src))
         .collect()
 }
@@ -827,6 +849,21 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ("agent_lookup.rs", "find_agent", &["scoped"]),
     // opener: `scoped`.
     ("agent_lookup.rs", "get_agent", &["scoped"]),
+    // write: `AgentIdentityLinkRepository::link_conn` (migration 371's admin
+    // definer, which reads the stamped principal); opener: `scoped`, whose
+    // `begin_as(viewer)` stamps the transaction.
+    (
+        "agent_lookup.rs",
+        "link_agent_identity",
+        &["AgentIdentityLinkRepository::link_conn", "scoped"],
+    ),
+    // write: `AgentIdentityLinkRepository::unlink_conn`; opener: `scoped`, as
+    // `link_agent_identity`.
+    (
+        "agent_lookup.rs",
+        "unlink_agent_identity",
+        &["AgentIdentityLinkRepository::unlink_conn", "scoped"],
+    ),
     // write: `MassFunctionRepository::retract_conn`; opener:
     // `claim_helper::begin_author_stamped_tx`.
     (
@@ -907,7 +944,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["require_owner_or_admin"],
     ),
     // write: `ClaimRepository::patch_claim_atomic_conn`, `admin_write::admin_patch`; opener:
-    // `claim_helper::begin_author_stamped_tx`; authority: `require_owner_or_admin`.
+    // `claim_helper::begin_author_stamped_tx`; authority:
+    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
     (
         "claims.rs",
         "patch_claim",
@@ -915,7 +953,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::patch_claim_atomic_conn",
             "admin_write::admin_patch",
             "claim_helper::begin_author_stamped_tx",
-            "require_owner_or_admin",
+            "must_own",
         ],
     ),
     // authority: `claim_helper::resolve_claim_visibility`.
@@ -925,14 +963,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["claim_helper::resolve_claim_visibility"],
     ),
     // write: `ClaimRepository::update_labels_conn`, `admin_write::admin_patch`; authority:
-    // `require_owner_or_admin`.
+    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
     (
         "claims.rs",
         "relabel_claim",
         &[
             "ClaimRepository::update_labels_conn",
             "admin_write::admin_patch",
-            "require_owner_or_admin",
+            "must_own",
         ],
     ),
     // write: `ClaimRepository::update_labels_conn`,
@@ -970,7 +1008,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `ClaimRepository::update_labels_conn`, `ClaimRepository::update_truth_value_conn`,
     // `EvidenceRepository::create_with_source_url`; opener:
     // `claim_helper::begin_author_stamped_tx`; authority:
-    // `foreign_attach::is_foreign_public_claim`, `require_owner_or_admin`. (The DS wiring and
+    // `foreign_attach::is_foreign_public_claim`,
+    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP). (The DS wiring and
     // its divergence record run in `wire_attached_evidence_in_tx`, entry below.)
     (
         "claims.rs",
@@ -981,7 +1020,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EvidenceRepository::create_with_source_url",
             "claim_helper::begin_author_stamped_tx",
             "foreign_attach::is_foreign_public_claim",
-            "require_owner_or_admin",
+            "must_own",
         ],
     ),
     // untenanted: `AgentRepository::key_kind_of_public_key`, the `agents.key_kind` of the
@@ -1057,7 +1096,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,
     // `MassFunctionRepository::update_claim_belief`; stamped: `optional_read_under_savepoint`.
     (
-        "ds_auto.rs",
+        "epigraph-service/src/ds_auto.rs",
         "auto_wire_ds_for_claim",
         &[
             "FrameRepository::assign_claim",
@@ -1072,7 +1111,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `MassFunctionRepository::update_claim_belief`; stamped:
     // `optional_read_under_savepoint`; narrows: `derivation_scope::retain_for_cache`.
     (
-        "ds_auto.rs",
+        "epigraph-service/src/ds_auto.rs",
         "auto_wire_ds_update_filed_on",
         &[
             "FrameRepository::assign_claim",
@@ -1088,13 +1127,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `FrameRepository::create`.
     (
-        "ds_auto.rs",
+        "epigraph-service/src/ds_auto.rs",
         "ensure_axis_frame",
         &["FrameRepository::create"],
     ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`.
     (
-        "ds_auto.rs",
+        "epigraph-service/src/ds_auto.rs",
         "wire_single_batch_entry",
         &[
             "FrameRepository::assign_claim",
@@ -1153,12 +1192,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // audit: `record_lineage_writes`; maintenance: `supersede::admin_session_or_deferral`; no SQL:
     // `workflow_ingest::embed_created_workflow_claims`. With no ScopedPool the opener refuses
     // (backlog 4cbd4192 removed the `server.pool.begin()` fallback). `require_lineage_authority`
-    // now takes the viewer (its own entry).
+    // now takes the viewer (its own entry). stamped: `WorkflowRepository::embed_opt_out_any`,
+    // one boolean about the workflows the locked authority pass returned (migration 382), on the
+    // write transaction under the `workflows` table's forced row security; a row it cannot read
+    // answers "opted out".
     (
         "evolve_step.rs",
         "evolve_step",
         &[
             "ClaimRepository::evolve_step_conn",
+            "WorkflowRepository::embed_opt_out_any",
             "claim_helper::begin_author_stamped_tx",
             "record_lineage_writes",
             "supersede::admin_session_or_deferral",
@@ -1247,10 +1290,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // under the global plan's ids or hashes (scoped in its SQL), for a pre-246 ingest; then
     // `PaperRepository::public_twin_recorded_claims_conn`, what the document key's public row
     // recorded, gated and filtered to the group's own and public rows in its SQL.
+    //
+    // Staging 2026-11-30 (2): stamped: `WorkflowRepository::exists` (#1235, backlog b7354adc:
+    // the named ingest workflow must be readable on the walk's own stamped transaction, so
+    // `workflows` row security is the filter); audit: `AuthoredByRepository::record_paper_ingest`
+    // (#1235, migration 366's recorder definer on the same transaction, which resolves the human
+    // and snapshot itself and writes only the session principal's record); write:
+    // `record_source_digest` (#1241: migration 377's set-once
+    // `papers.source_digest` on the row this transaction got or created, row security admitting
+    // only a row the session reads; it returns a digest, never claim content).
     (
         "ingestion.rs",
         "walk_document",
         &[
+            "AuthoredByRepository::record_paper_ingest",
             "ClaimIngestRepository::record_signed_conn",
             "ClaimIngestRepository::record_signed_conn",
             "ClaimRepository::lock_new_content_hash_agents",
@@ -1263,6 +1316,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "PaperRepository::get_or_create_stored",
             "PaperRepository::licence",
             "ReasoningTraceRepository::create",
+            "WorkflowRepository::exists",
             "begin_ingest_tx",
             "begin_ingest_tx",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
@@ -1272,6 +1326,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ingest_plan_for_scope",
             "label_resolved_claim",
             "persist_planned_claim",
+            "record_source_digest",
             "resolve_ingest_visibility",
             "spawn_ingest_embeds",
         ],
@@ -1337,14 +1392,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // opener: `claim_helper::begin_author_stamped_tx`; authority:
-    // `claims::require_owner_or_admin`.
+    // `claims::require_owner_or_admin`, `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
     (
         "label_dedup.rs",
         "write_check",
         &[
             "claim_helper::begin_author_stamped_tx",
             "claims::require_owner_or_admin",
-            "claims::require_owner_or_admin",
+            "must_own",
         ],
     ),
     // write: `EdgeRepository::create_symmetric_if_absent_returning_signed_conn`; opener:
@@ -1495,6 +1550,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "foreign_attach::is_foreign_public_claim",
         ],
     ),
+    // stamped: `PaperRepository::source_digest` (#1241: migration 377's digest
+    // of the one paper row the same stamped read already found through the viewer; `papers` has
+    // row security, and the answer is one BLAKE3 hex string, never claim content).
+    (
+        "paper_queries.rs",
+        "query_paper",
+        &["PaperRepository::source_digest"],
+    ),
     // write: `EdgeRepository::create_signed`, `PerspectiveRepository::create`. Raw pool: both
     // writes run on `server.pool` (registered in `raw_pool_register.rs`).
     (
@@ -1506,14 +1569,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write: `PerspectiveRepository::set_source_reliability_conn`; opener:
-    // `claim_helper::begin_author_stamped_tx`; authority: `claims::require_owner_or_admin`.
+    // `claim_helper::begin_author_stamped_tx`; authority:
+    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
     (
         "perspectives.rs",
         "set_source_reliability",
         &[
             "PerspectiveRepository::set_source_reliability_conn",
             "claim_helper::begin_author_stamped_tx",
-            "claims::require_owner_or_admin",
+            "must_own",
         ],
     ),
     // untenanted: `EntityRepository::find_by_name_and_type`, `EntityRepository::get`.
@@ -1580,11 +1644,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_caller_workflow_tx`; audit:
     // `workflow_authority::record_workflow_write`; no SQL:
     // `workflow_ingest::embed_created_workflow_claims`. `require_authority_over` now takes the
-    // viewer (its own entry).
+    // viewer (its own entry). stamped: `WorkflowRepository::embed_opt_out_any`, one boolean
+    // about the workflow the step was just written to and every workflow executing the step
+    // claim's lineage (migration 382), on the caller's workflow transaction under the
+    // `workflows` table's forced row security; a row it cannot read answers "opted out".
+    // definer: `WorkflowRepository::step_lineage_executors` (migration 219), that set's workflow
+    // ids, unfiltered, kept server-side: they reach the caller only as that one boolean.
     (
         "step_ops.rs",
         "add_step",
         &[
+            "WorkflowRepository::embed_opt_out_any",
+            "WorkflowRepository::step_lineage_executors",
             "claim_helper::begin_caller_workflow_tx",
             "epigraph_ingest_executor::add_step",
             "epigraph_ingest_executor::record_caller_authorship",
@@ -1866,6 +1937,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // audit: `workflow_authority::audit_admin_workflow_write`,
     // `workflow_authority::record_caller_workflow_write`.
     // `workflow_authority::require_workflow_authority` now takes the viewer (its own entry).
+    // write: `record_ingest_embed_opt_out`, the row's `embed_opt_out` on the ingest's own
+    // transaction (migration 382), returning the row's one flag.
     (
         "workflow_ingest.rs",
         "execute_workflow_ingest_with_inserted",
@@ -1875,6 +1948,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_caller_workflow_tx",
             "claim_helper::begin_caller_workflow_tx",
             "epigraph_ingest_executor::record_caller_authorship",
+            "record_ingest_embed_opt_out",
             "workflow_authority::audit_admin_workflow_write",
             "workflow_authority::record_caller_workflow_write",
         ],

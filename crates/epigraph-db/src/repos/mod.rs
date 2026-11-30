@@ -39,6 +39,7 @@ pub mod claim_history;
 pub mod claim_id_prefix;
 pub mod claim_ingest;
 pub mod claim_role;
+pub mod claim_shift;
 pub mod claim_theme;
 pub mod claim_version;
 pub mod claim_visibility;
@@ -75,17 +76,18 @@ pub mod group_key_epoch;
 pub mod group_membership;
 pub mod ingest_written;
 pub mod instance_admin;
+pub mod job;
 pub mod learning_event;
 pub mod lineage;
 pub mod maintenance_lock;
 pub mod mass_function;
 pub mod match_candidate;
+pub mod match_features;
 pub mod method;
 pub mod oauth_client;
 pub mod paper;
 pub mod passkey;
 pub mod passkey_ceremony;
-pub mod pattern_template;
 pub mod person_team_group;
 pub mod perspective;
 pub mod policy;
@@ -104,6 +106,8 @@ pub mod sheaf;
 pub mod sources;
 pub mod span;
 pub mod structural;
+pub mod submit_idempotency;
+pub mod supersede_delta;
 pub mod system_agent;
 pub mod task;
 pub mod trace;
@@ -187,16 +191,16 @@ pub use claim::{
     NearestClaimHit, PatchClaimDiff, PatchClaimInput, PromotionStanding, SemanticFlatPage,
     SemanticSelectedClaim, SortDirection, SupersedeActor, SupersedeEdgeMigration, SupersedeTool,
     SweepCandidate, UnmarkedDuplicate, CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES,
-    DEDUP_IDENTITY_KEY_RESERVED, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
-    EXPANSION_RELATIONSHIPS, RESERVED_EDGE_PROPERTIES, SUPERSEDE_ACT_KEY_RESERVED,
-    SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_TOOLS,
+    DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY,
+    DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS, RESERVED_EDGE_PROPERTIES,
+    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_TOOLS,
 };
 pub use claim_context::{
     ClaimContextRepository, ContextClaimRow, ContextEdgeRow, ContextEdgeTally, ContextPage,
     ContextPaperRow, CONTEXT_EPISTEMIC_RELATIONSHIPS,
 };
 pub use claim_history::{
-    PredecessorHit, RetiredLexicalHit, MAX_HISTORY_ROWS, MAX_PREDECESSOR_DEPTH,
+    PredecessorHit, RetiredLexicalHit, RetiredLexicalScope, MAX_HISTORY_ROWS, MAX_PREDECESSOR_DEPTH,
 };
 pub use claim_id_prefix::{
     id_prefix_bounds, ClaimIdPrefixMatch, ClaimIdPrefixRepository, ID_PREFIX_CONTENT_CHARS,
@@ -210,6 +214,7 @@ pub use claim_ingest::{
     INGEST_RECORD_RELATIONSHIP, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
 pub use claim_ingest::{INGEST_AUTHORS_PROPERTY, MAX_RECORDED_AUTHORS};
+pub use claim_shift::ShiftedPair;
 pub use claim_theme::{
     centroid_columns_for_dim, BoundaryClaimRow, ClaimThemeRepository, ClaimThemeRow,
     DistantClaimsRow, NeighbourhoodThemeCoverage, RecomputedThemeRow, SplitCandidateRow,
@@ -222,7 +227,8 @@ pub use claim_visibility::{
     VisibilityActOutcome, WriteTenancyReport,
 };
 pub use cluster_run::{
-    BridgeEdgeRow, ClaimPlacement, ClusterRunRepository, ClusterRunRow, ALGO_LOUVAIN_BRIDGE,
+    BridgeEdgeRow, ClaimPlacement, ClusterRunRepository, ClusterRunRow, LouvainClaimNode,
+    NewGraphCluster, ALGO_LOUVAIN_BRIDGE,
 };
 pub use community::{CommunityRepository, MembershipOutcome};
 pub use conflict_density::{ConflictDensityRepository, FrameConflictDensity, HighConflictClaim};
@@ -275,7 +281,7 @@ pub use method::{
 };
 pub use paper::{
     AssertedClaimRow, IngestAssertedClaimRow, PaperAuthorEdge, PaperAuthorListing,
-    PaperIngestPrincipal, PaperRepository, PaperRow, AUTHORED_EXPLICIT_KEY,
+    PaperIngestPrincipal, PaperRepository, PaperRow, SourceDigestSet, AUTHORED_EXPLICIT_KEY,
     AUTHORED_INGESTED_BY_KEY, AUTHORED_NAME_KEY, AUTHORED_PENDING_KEY, AUTHORED_REPLACES_KEY,
     AUTHORED_REPLACES_KEY_RESERVED,
 };
@@ -298,6 +304,7 @@ pub use sources::{
     SOURCE_AUTHORS_MAX,
 };
 pub use structural::{BeliefIntervalRow, StructuralRepository};
+pub use submit_idempotency::SubmitIdempotencyRepository;
 pub use trace::{ReasoningTraceRepository, TraceProvenanceStep};
 pub use triple::{IndexCounts, MentionRow, TripleRepository, TripleRow};
 pub use webhook::{WebhookSubscriptionRepository, WebhookSubscriptionRow};
@@ -326,12 +333,13 @@ pub use group::{GroupRepository, GroupRow};
 pub use group_key_epoch::{GroupKeyEpochRepository, KeyEpochRow, RotateOutcome};
 pub use group_membership::{GroupMembershipRepository, MembershipRow, RevokeOutcome};
 pub use instance_admin::{InstanceAdminRepository, InstanceAdminRow};
+pub use job::{JobRepository, JobRow, JobTxError, ReapedRow, StrandedPlanRow};
+pub use match_features::{MatchFeatureRepository, PairFeatureRow};
 pub use oauth_client::{OAuthClientRepository, OAuthClientRow};
 pub use passkey::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use passkey_ceremony::{
     CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, VerifiedPasskey,
 };
-pub use pattern_template::{PatternTemplateRepository, PatternTemplateRow};
 pub use provenance::{ProvenanceLogRow, ProvenanceRepository, AUTO_POLICY_AUTHORIZER_ID};
 pub use refresh_token::{
     RefreshCheck, RefreshRevokeReason, RefreshRotateOutcome, RefreshTokenRepository,
@@ -341,6 +349,7 @@ pub use revoked_access_token::RevokedAccessTokenRepository;
 pub use role_assignment::{RoleAssignmentRepository, RoleAssignmentRow};
 pub use security_event::{SecurityEventFilter, SecurityEventRepository, SecurityEventRow};
 pub use span::{SpanRepository, SpanRow};
+pub use supersede_delta::{EdgeKeyedBba, FactorlessEdge, SupersedeDeltaRepository};
 pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use task::{TaskRepository, TaskRow};
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};

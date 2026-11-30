@@ -1,8 +1,11 @@
 //! POST /oauth/token — OAuth2 token issuance.
 //!
 //! Supports:
-//! - client_credentials with Ed25519 proof (agents) or client_secret (services)
-//! - refresh_token (all client types; agents and services authenticate on it too)
+//! - client_credentials with Ed25519 proof (agents) or client_secret (services),
+//!   with NO refresh token (RFC 6749 section 4.4.3): the client mints again
+//! - refresh_token (all client types; agents and services authenticate on it too).
+//!   An agent or service chain is a legacy one, minted by `client_credentials`
+//!   before it stopped issuing refresh tokens
 //! - external provider grant types (registered via providers.toml; e.g. google_id_token, cloudflare_access_jwt)
 //! - `urn:epigraph:grant:elevate`: a confirmed grant-mode elevation ticket, redeemed once
 //!   for a short, refreshless, elevated access token (elevation plan EL-5)
@@ -111,8 +114,10 @@ pub struct TokenResponse {
     pub access_token: String,
     pub token_type: String,
     pub expires_in: i64,
-    /// Absent (not `null`) when the grant issues none: the elevate grant
-    /// never does. Every other grant issues one.
+    /// Absent (not `null`) when the grant issues none: `client_credentials`
+    /// (RFC 6749 section 4.4.3), the elevate, run-token and token-exchange
+    /// grants never do. The refresh grant, the authorization-code exchange
+    /// and the external-provider grants issue one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
     pub scope: String,
@@ -831,8 +836,10 @@ fn access_token_ttl(client_type: &str) -> Duration {
 }
 
 /// Refresh-token lifetime by client type: agent 24 h, human 30 d, service
-/// 90 d; an unknown type gets the shortest. Shared by the same three grants as
-/// [`access_token_ttl`]. The refresh rotation's database-side expiry cap
+/// 90 d; an unknown type gets the shortest. Used by the `refresh_token` and
+/// `authorization_code` grants (`client_credentials` issues no refresh token;
+/// the agent and service rows cap the rotation of legacy chains it minted
+/// before). The refresh rotation's database-side expiry cap
 /// mirrors this table (`rotation_caps_each_client_types_successor_at_its_refresh_ttl`
 /// in `epigraph-db/tests/app_role_table_lockdown.rs`); change both together.
 #[cfg(feature = "db")]
@@ -1075,9 +1082,6 @@ async fn handle_client_credentials(
             None => granted.clone(),
         }
     };
-    // The refresh chain stores the consent, not the chokepoint's output; see
-    // [`crate::oauth::scopes::chain_scopes`].
-    let chain_scopes = crate::oauth::scopes::chain_scopes(requested_scopes.clone());
     let effective_scopes = crate::oauth::scopes::grantable(
         state,
         client.id,
@@ -1091,8 +1095,8 @@ async fn handle_client_credentials(
     // their next token, and so all four mint sites share one code path.
     let agent_id = principal_agent_id(state, client.id, client.agent_id).await?;
     // No `fam`: this grant serves agent and service clients only (every other
-    // type is refused above), and [`binds_refresh_family`] binds humans only,
-    // although a refresh token is issued below.
+    // type is refused above), [`binds_refresh_family`] binds humans only, and
+    // this grant issues no refresh token.
     let binding = epigraph_auth::AccessTokenBinding::NONE;
     let (access_token, _jti) = state
         .jwt_config
@@ -1109,34 +1113,20 @@ async fn handle_client_credentials(
             message: format!("JWT signing failed: {e}"),
         })?;
 
-    // Generate refresh token
-    let refresh_token = {
-        use rand::Rng;
-        let raw: [u8; 32] = rand::thread_rng().gen();
-        let token_str = hex::encode(raw);
-        let hash = blake3::hash(&raw);
-        let refresh_ttl = refresh_token_ttl(&client.client_type);
-        epigraph_db::repos::refresh_token::RefreshTokenRepository::create(
-            &state.db_pool,
-            hash.as_bytes(),
-            client.id,
-            &chain_scopes,
-            Utc::now() + refresh_ttl,
-        )
-        .await
-        .map_err(|e| ApiError::InternalError {
-            message: e.to_string(),
-        })?;
-        token_str
-    };
-
+    // No refresh token (RFC 6749 section 4.4.3, backlog f78376c5): the client
+    // holds its own credential and mints again with it, so a refresh token adds
+    // no capability, only a long-lived bearer credential nothing presents.
+    // Nothing is persisted either: a client that re-mints per call used to
+    // leave one live, never-used `refresh_tokens` row behind per call. Chains
+    // minted here before this change still refresh (the refresh grant is
+    // unchanged) until they lapse or are revoked.
     Ok((
         StatusCode::OK,
         Json(TokenResponse {
             access_token,
             token_type: "Bearer".to_string(),
             expires_in: ttl.num_seconds(),
-            refresh_token: Some(refresh_token),
+            refresh_token: None,
             scope: effective_scopes.join(" "),
             issued_token_type: None,
         }),

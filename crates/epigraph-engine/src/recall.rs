@@ -49,8 +49,9 @@
 //! fallback on Hierarchical, the same way a failed ANN leg does. A query
 //! vector at a dimension other than 1536 fails the 1536-d ANN read first, so
 //! Auto and Similarity drop to the text fallback before the theme leg runs;
-//! on Hierarchical the theme read refuses any dimension but 1536 or 3072 and
-//! drops to the text fallback the same way.
+//! on Hierarchical the theme leg refuses any dimension but 1536 (the 3072-d
+//! columns are offline-only, backlog c54590e7) and drops to the text fallback
+//! the same way.
 //!
 //! # Which connection the reads run on
 //!
@@ -176,6 +177,34 @@ pub const THEME_LEG_THEMES: i32 = 3;
 /// recall fuses with.
 pub const RRF_K: f64 = 60.0;
 
+/// The one vector dimension online recall reads (backlog c54590e7): the 1536-d
+/// `claims.embedding` and `claim_themes.centroid`, which every write path
+/// fills. `embedding_3072` / `centroid_3072` are offline-only: their only
+/// writer is the `epigraph-cli reembed` CLI, so an online read over them
+/// misses every claim written since the last re-embed. [`theme_leg_on`] and
+/// [`crate::diverse_retrieval::run_diverse_pipeline_conn`] refuse any other
+/// dimension; the dim-generic repository reads stay available offline.
+pub const ONLINE_RECALL_DIM: usize = 1536;
+
+/// Refuse a query dimension other than [`ONLINE_RECALL_DIM`] on an online
+/// recall read, with the same [`epigraph_db::DbError::InvalidData`] the
+/// repository's own dimension gate raises, so every caller's fallback treats
+/// it as it treats an unsupported dimension.
+///
+/// # Errors
+/// `InvalidData` naming `dim` when it is not [`ONLINE_RECALL_DIM`].
+pub(crate) fn refuse_offline_dim(dim: usize) -> Result<(), epigraph_db::DbError> {
+    if dim == ONLINE_RECALL_DIM {
+        return Ok(());
+    }
+    Err(epigraph_db::DbError::InvalidData {
+        reason: format!(
+            "online recall reads the {ONLINE_RECALL_DIM}-d embedding only; dimension {dim} \
+             is refused (the 3072-d column is offline-only: only the reembed CLI writes it)"
+        ),
+    })
+}
+
 /// Whether an ANN page is sparse enough for Auto to add the theme leg.
 ///
 /// The hit floor is capped at `limit`: a caller asking for 2 results who got
@@ -277,8 +306,9 @@ pub struct ThemeLeg {
 /// ([`ClaimThemeRepository::claims_in_themes_at_dim_since`]) and the savepoint
 /// below are the same on both surfaces.
 ///
-/// `dim` is the query vector's dimension (1536 or 3072; any other is refused
-/// by the theme read). `since`, when set, keeps members created at or after
+/// `dim` is the query vector's dimension. Only [`ONLINE_RECALL_DIM`] (1536)
+/// is read; any other, 3072 included, is refused before the savepoint opens
+/// (backlog c54590e7: the 3072-d columns are offline-only). `since`, when set, keeps members created at or after
 /// it, so a windowed caller's theme leg holds the same window as its ANN leg.
 ///
 /// Runs in a nested transaction (a savepoint when `conn` is already in one,
@@ -299,6 +329,7 @@ pub async fn theme_leg_on(
     limit: usize,
     since: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<ThemeLeg, epigraph_db::DbError> {
+    refuse_offline_dim(dim)?;
     let mut bracket = sqlx::Connection::begin(&mut *conn).await?;
     let got = theme_leg_reads(&mut bracket, viewer, pgvec, dim, limit, since).await;
     match got {

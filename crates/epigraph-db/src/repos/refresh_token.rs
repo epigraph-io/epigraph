@@ -95,8 +95,9 @@ impl RefreshRevokeReason {
 }
 
 impl RefreshTokenRepository {
-    /// Open a chain bound to no connector app (`client_credentials`, the
-    /// external-provider grants). See [`Self::create_issued_to`].
+    /// Open a chain bound to no connector app (the external-provider
+    /// grants; `client_credentials` issues no refresh token, RFC 6749
+    /// s4.4.3). See [`Self::create_issued_to`].
     #[instrument(skip(pool, token_hash))]
     pub async fn create(
         pool: &PgPool,

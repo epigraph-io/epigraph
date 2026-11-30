@@ -154,8 +154,7 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    authors' keys, but the PR-node packet still carries an all-zero
    placeholder signature, because its author is the orchestrator agent and
    the ingester does not hold that agent's key. So the server must run with
-   `EPIGRAPH_REQUIRE_SIGNATURES` unset or false. That is a known limit, as
-   is the in-process idempotency cache below.
+   `EPIGRAPH_REQUIRE_SIGNATURES` unset or false. That is a known limit.
 
    This step has not been run end to end, and it may be refused. The
    token's principal is never an author of these packets: the authors are
@@ -173,16 +172,22 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    | commit | `source:git-history`, `node:commit`, `repo:<slug>` | an agent keyed by the author key file and the author's email |
 
    **Re-runs.** The packets carry the idempotency keys `repo:<slug>`,
-   `pr:<slug>#<n>` and `git:<sha>`, but the server checks those keys only
-   in an in-process cache, which a restart empties. What holds across
-   restarts is the claim store's dedup on content and author agent, and
-   every edge is posted with `if_not_exists`. So a re-run with the same
-   inputs makes nothing new, with two exceptions:
+   `pr:<slug>#<n>` and `git:<sha>`. The server stores the first response to
+   each key in the database, per token principal, so a key holds across
+   restarts. A re-run with the same token is answered with the first run's
+   claim for every key it sends again and writes nothing for it, even when
+   the packet changed: an edited PR title or body is not written. A token of
+   another principal has its own keys, so its packets reach the claim
+   store, which de-duplicates on content and author agent. Every edge is
+   posted with `if_not_exists`. So a re-run with the same inputs makes
+   nothing new, with two exceptions:
 
-   - a re-run under a different orchestrator makes a second PR claim and a
-     second `repo decomposes_to PR` edge;
+   - a re-run with another principal's token under a different orchestrator
+     makes a second PR claim and a second `repo decomposes_to PR` edge (with
+     the same token, the `pr:` key answers with the first PR claim);
    - two commits by one author with the same header (`[chore][deps] bump
-     lockfile`, say) become one commit claim.
+     lockfile`, say) become one commit claim: their `git:` keys differ, and
+     the claim store de-duplicates them.
 
    The edges are `repo decomposes_to PR`, dated at the merge time, and
    `PR decomposes_to commit`, dated at the commit time. A UUID in the PR body

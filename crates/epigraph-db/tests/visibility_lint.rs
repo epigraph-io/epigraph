@@ -1262,6 +1262,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "declare_dedup_identity",
+        "NO ROW READ. A module-private helper that sets or clears the transaction-local \
+         `DEDUP_IDENTITY_SETTING` (`set_config(.., true)`) that migration 369's guard reads \
+         (backlog 69c78f9a): only the dedup act's identity-edge writer (around its one INSERT, \
+         in a savepoint of its own) and the legacy identity-edge backfill call it, each \
+         clearing it again after its writes. It reads and writes no table, so there is no \
+         row for a viewer to filter.",
+    ),
+    (
+        "claim.rs",
         "lock_content_hash_agent",
         "NO ROW READ. Takes a transaction-scoped advisory lock keyed on (content_hash, agent_id) \
          (backlog 00f1a517, migration 150) and returns nothing: it reads no table, so there is \
@@ -2535,6 +2545,46 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          before the LIMIT. The audience is the session; a viewer bind would be a second source.",
     ),
     (
+        "supersede_delta.rs",
+        "retired_source_edge_bbas",
+        "READ of `mass_functions` joined to `edges` and `claims`: the live edge-keyed BBAs a retired claim's edges froze onto current claims (K10). Shared by the supersede cascade, the retroactive sweep and the dry-run delta, which all run it on the privileged maintenance connection: a scoped viewer would make the cascade leave other groups' stale BBAs in place and the delta under-count.",
+    ),
+    (
+        "supersede_delta.rs",
+        "supersedes_edge_bbas",
+        "READ of `mass_functions` joined to `edges` and `claims`: the live BBAs keyed on a `supersedes` edge (K12(b)), measured, never removed, by the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. It runs on the privileged maintenance connection; a scoped viewer would under-count.",
+    ),
+    (
+        "supersede_delta.rs",
+        "r131_factorless_edges",
+        "READ of `edges`, `claims` and `factors`: the in-force corroborates / refutes edges between current claims that carry no BP factor (ruling R-131), for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8 and the operator's r131 factor mint. Maintenance connection; the mint must see every group's edges.",
+    ),
+    (
+        "supersede_delta.rs",
+        "retired_source_retracted_bba_count",
+        "READ of `mass_functions`, one count: the retracted edge-keyed BBAs a K10 invalidation keeps (retracted_key_kept), for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. One scalar leaves the function, on the privileged maintenance connection.",
+    ),
+    (
+        "supersede_delta.rs",
+        "set_local_statement_timeout",
+        "No table: `SET LOCAL statement_timeout` inside the dry-run delta's own REPEATABLE READ READ ONLY transaction, for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. It reads and returns no row, so there is nothing a viewer could filter.",
+    ),
+    (
+        "supersede_delta.rs",
+        "transaction_mode",
+        "No table: `current_setting('transaction_read_only')` and `current_setting('transaction_isolation')`, read back so a delta report proves the transaction it ran in, for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. Returns two settings, never a row.",
+    ),
+    (
+        "supersede_delta.rs",
+        "edge_relationship_spellings",
+        "READ of `edges` by id: the stored relationship spelling of edges the delta already selected through `supersedes_edge_bbas` on the same maintenance connection, for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. Returns `(id, relationship)` of ids the caller holds.",
+    ),
+    (
+        "supersede_delta.rs",
+        "claim_cache_rows",
+        "READ of `claims` by id: the raw cache columns (belief, plausibility, pignistic_prob, classification) of the claims holding rows the delta selected, so it can report old beside new, for the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. Maintenance connection; the ids are the caller's own selection.",
+    ),
+    (
         "system_agent.rs",
         "lookup",
         "READ of migration 148's `system_agents` row for one role, with \
@@ -3441,6 +3491,28 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `for_claim` and `for_paper_ingests` take the viewer and pass only agents of rows the \
          viewer already read.",
     ),
+    // Backlog b7354adc, migration 366: the recorded paper ingest entry.
+    (
+        "authored_by.rs",
+        "record_paper_ingest",
+        "WRITE through migration 366's `epigraph_record_paper_ingest` SECURITY DEFINER function, \
+         called by the document walk on its own stamped transaction. The definer computes the \
+         human and snapshot itself, refuses an agent other than the session principal, and \
+         refuses a paper or workflow the session may not read (the `papers_read` / \
+         `workflows_read` arms, spelled in the definer); `paper_ingest_records` has no \
+         application privilege, so there is no row the caller could name to read.",
+    ),
+    (
+        "authored_by.rs",
+        "recorded_ingests",
+        "READ through migration 366's PRINCIPAL-BOUND `epigraph_paper_ingest_records` SECURITY \
+         DEFINER function: it answers only a session that may read the paper (the \
+         `papers_read` arms, from the stamped session's groups) and nulls the snapshot for a \
+         caller 161's prompt-history gate refuses. `paper_ingest_records` has no \
+         `visibility` / `owner_group_id` (its tenancy is its paper's). Private; its caller \
+         `for_paper_ingests` takes the viewer and passes only principals \
+         `PaperRepository::ingest_principals` listed for it.",
+    ),
     (
         "authored_by.rs",
         "snapshot_at",
@@ -3462,6 +3534,85 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `hypothesis_assessment` to `research_validity`, and the definer refuses a session that \
          does not write the claim's owner group (BPF01) or a claim not yet promoted (BPF02). \
          It returns a count, no row. The viewer is spent on the stamp, which the definer reads.",
+    ),
+    (
+        "paper.rs",
+        "set_source_digest_if_null",
+        "WRITE of one `papers.source_digest` (migration 377) on the document ingest's own \
+         author-stamped transaction, for the paper row that transaction just got or created in \
+         its declared scope: an UPDATE guarded on `source_digest IS NULL` (row security admits \
+         only a row the session reads; 377's trigger refuses moving a set value), then a \
+         read-back of that one row's digest, which the caller compares with the one it \
+         computed. A digest, never claim content.",
+    ),
+    (
+        "agent.rs",
+        "link_conn",
+        "WRITE through migration 371's SECURITY DEFINER `epigraph_link_agent_identity` on the \
+         caller's STAMPED transaction: the definer admits only a live instance admin read from \
+         the stamped principal (AIL01), writes one `agent_identity_links` row (no `visibility` / \
+         `owner_group_id`; FORCEd, no application privilege) and its audit row, and returns the \
+         link it wrote. The viewer is spent on the stamp, which the definer reads.",
+    ),
+    (
+        "agent.rs",
+        "unlink_conn",
+        "WRITE through migration 371's SECURITY DEFINER `epigraph_unlink_agent_identity` on the \
+         caller's STAMPED transaction, gated as `link_conn`; returns the link it ended.",
+    ),
+    (
+        "agent.rs",
+        "author_key_refusal",
+        "READ of one `agents` row's public key, name and ORCID (`agents_identity` is USING \
+         (true), no tenancy columns) to recompute the ingest's derived author key for 371's \
+         AIL03 key arms; it returns only a refusal naming the agent's id, never a row.",
+    ),
+    (
+        "agent.rs",
+        "live_links_conn",
+        "READ through migration 371's SECURITY DEFINER `epigraph_agent_identity_links_of` on the \
+         caller's STAMPED connection: the definer returns a live link only when the stamped \
+         session may see its human named (309's `epigraph_human_named_to_viewer`), so the \
+         audience is the definer's, decided on the stamp; `agent_identity_links` has no \
+         `visibility` / `owner_group_id` and no application privilege.",
+    ),
+    (
+        "agent_lookup.rs",
+        "linked_identities",
+        "READ of one human's live identity links through `live_links_conn` (371's \
+         session-audienced definer) and their names through `AgentDisclosureRepository::names` \
+         (309's disclosure), both on the caller's STAMPED connection.",
+    ),
+    (
+        "agent_lookup.rs",
+        "read",
+        "`IdentityLinks::read`: the card's identity links through `live_links_conn` (371's \
+         session-audienced definer) and both sides' names through \
+         `AgentDisclosureRepository::names` (309's disclosure), on the caller's STAMPED \
+         connection; no tenancy columns to splice.",
+    ),
+    (
+        "submit_idempotency.rs",
+        "lock",
+        "LOCK only: a transaction-scoped advisory lock on (principal, key) on the packet \
+         submit's STAMPED transaction (`AppState::begin_claim_write`), migration 380. It reads \
+         no row and returns nothing; the key it serializes is the caller's own.",
+    ),
+    (
+        "submit_idempotency.rs",
+        "find",
+        "READ of migration 380's `submit_idempotency_records` (no `visibility` / \
+         `owner_group_id`) on the packet submit's STAMPED transaction: the table's row \
+         security admits only rows whose `principal_id` is the session principal, so the \
+         viewer is spent on the stamp and an in-query predicate has nothing more to name.",
+    ),
+    (
+        "submit_idempotency.rs",
+        "record",
+        "WRITE of one migration 380 `submit_idempotency_records` row on the packet submit's \
+         STAMPED transaction; the INSERT policy's WITH CHECK admits only the session \
+         principal's own `principal_id`. The table has no tenancy columns; it returns only \
+         whether it wrote.",
     ),
 ];
 
@@ -4940,6 +5091,60 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          unstamped application pool it refused every group-owned hypothesis. SCOPE: executor \
          only; the SQL is unchanged.",
     ),
+    (
+        "paper.rs",
+        "source_digest",
+        "READ of `papers.source_digest` for one paper id (migration 377), on the caller's \
+         stamped read (`query_paper`) or the ingest's own transaction, for the paper row that \
+         session just found through the viewer-spliced document-key lookup or got-or-created: \
+         `papers` has row security (246), so the row is admitted only because that session may \
+         read it, and the answer is one BLAKE3 hex string, never claim content.",
+    ),
+    (
+        "workflow.rs",
+        "set_embed_opt_out",
+        "UPDATE `workflows` SET `embed_opt_out = true` by primary key (migration 382, backlog \
+         58b5433e), for an `ingest_workflow` with `embed: false` (REST and MCP) on the row its \
+         plan walk just wrote, on the ingest's own caller-stamped transaction. A write, so the \
+         control is 183's `workflows_update` and 237's owner-scoped `workflows_update_owner` \
+         against the connection's GUCs; `rows_affected` tells the caller a refused set, which \
+         refuses the ingest. No read for a viewer to filter; no content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "embed_opt_out_any",
+        "READ of `workflows` only: whether any of the given ids has `embed_opt_out` set, or is \
+         not readable (fail closed), by primary key (migration 382). Asked by `add_step` and \
+         `evolve_step` (REST and MCP) and by the ingest entry points, each on the act's own \
+         caller-stamped transaction, so 183's `workflows_read` row security bounds it; a hidden \
+         row answers `true`, the same answer as an opted-out one, so it is no oracle beyond the \
+         one boolean the act already decides on. A viewer predicate would restate the policy; \
+         no content leaves.",
+    ),
+    // Backlog 7200fafd: decompose_claims' "already decomposed" and edge-dedup
+    // probes on the application login.
+    (
+        "edge.rs",
+        "decomposition_exists",
+        "READ of one nullable boolean, `public.epigraph_decomposition_exists($1, $2)`, migration \
+         379's SECURITY DEFINER existence test over `edges` (an in-force `decomposes_to` edge \
+         parent->child, or parent->any), whatever the edge's visibility by design: the run must \
+         not decompose or wire a parent twice because the first decomposition is private to a \
+         group it is not in. The definer gates on 115's `epigraph_session_writes_node(parent, \
+         'claim')`, read from the stamped session's writable set, and answers NULL to anyone \
+         who does not WRITE the parent, so only a writer learns the bit. It returns no id, \
+         count, owner or content, and there is no viewer filter to splice.",
+    ),
+    (
+        "edge.rs",
+        "decomposed_parents_by_definer",
+        "READ of the batched form of `decomposition_exists`: `unnest($1::uuid[])` filtered by \
+         migration 379's SECURITY DEFINER `public.epigraph_decomposition_exists(id) IS TRUE` \
+         over `edges`. It returns only ids the CALLER passed in (no row of `edges` or `claims` \
+         leaves the definer), and an id comes back only when the stamped session WRITES that \
+         parent (115's `epigraph_session_writes_node`) and it has an in-force `decomposes_to` \
+         edge: one bit per caller-supplied id, never a count or an owner.",
+    ),
 ];
 
 /// A generic-executor repo fn must spend a viewer, or say in writing why it has
@@ -5550,16 +5755,22 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // a definer that applies its own audience), `disclosed_roles` (the role-assignment
     // definer), `disclosed_attachments` (269's role-attachment definer, which decides on the
     // session in its body) and the operator humans' names through the one disclosure reader.
+    // stamped: the identity links (migration 371) through their session-audienced definer.
     (
         "agent_lookup.rs",
         "cards_inner",
         &[
             "AgentDisclosureRepository::names",
+            "IdentityLinks::read",
             "Self::disclosed_attachments",
             "Self::disclosed_roles",
             "sqlx::query_as(SELECT).fetch_all",
         ],
     ),
+    // stamped: the identity links (migration 371) whose linked records' rows a human's card
+    // counts, read through the session-audienced definer on the STAMPED connection; every
+    // counted row is then spliced by the viewer.
+    ("agent_lookup.rs", "counts", &["IdentityLinks::read"]),
     // untenanted: `atlas_layout_regions` and the region bundle rows; each is kept only where
     // `visible_themes` (spliced) admits a theme.
     (
@@ -5641,6 +5852,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "AgentDisclosureRepository::names",
             "Self::bound_at",
+            "Self::recorded_ingests",
             "Self::snapshot_at",
         ],
     ),

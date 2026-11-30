@@ -103,10 +103,10 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     // without DATABASE_URL. No backlog item moves it yet (378ee0c0 names the
     // read); it belongs with the typed config.
     ("state.rs", "new", "378ee0c0: AppState::new's DATABASE_URL"),
-    // TODO(b2017136): server.rs::main's env and config gates move into a
-    // library `boot::check_env_gates()`. Narrow or delete this entry when
-    // those reads move behind a settings type.
-    ("boot.rs", "check_env_gates", "TODO b2017136"),
+    // The environment gates (backlog b2017136): `check_env_gates` is the
+    // settings pattern's `from_env` for the boot gates, one lookup closure
+    // feeding `check_env_gates_from`, called once by bin/server.rs.
+    ("boot.rs", "check_env_gates", "settings pattern (b2017136)"),
 ];
 
 const NEEDLES: &[&str] = &["env::var(", "env::var_os("];

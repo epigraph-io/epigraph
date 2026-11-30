@@ -481,27 +481,36 @@ pub async fn store_workflow(
             &extraction,
             auth,
             params.tenancy.map(|t| t.decl()),
+            false,
         )
         .await?;
     let caller = server.write_identity(auth, viewer).await?;
 
-    // Embed inline, best-effort. Satisfies the is_current=true → has-embedding
-    // invariant (CLAUDE.md "Embedding policy"). Mirrors `do_ingest_workflow` —
-    // without this, step claims created via `store_workflow` land without
-    // embeddings and break semantic search. Stored through the caller, which
-    // authored them (an undeclared store is private to its owner group).
-    crate::tools::workflow_ingest::embed_created_workflow_claims(server, caller, &inserted).await;
-
-    // Also embed the workflow goal into workflows.goal_embedding for
-    // embedding-first find_workflow_hierarchical (and the matching above).
-    // The vector computed before the ingest is reused; an embedder failure
-    // there was already logged.
-    if let (Some(wf_id), Some(qvec)) = (
-        crate::tools::workflow_ingest::goal_embedding_target(&response),
-        goal_vec.as_deref(),
-    ) {
-        crate::tools::workflow_ingest::store_workflow_goal_embedding(server, caller, wf_id, qvec)
+    // A workflow row that opted out of embedding (migration 382: a scaffold an
+    // `embed: false` ingest filled earlier) gets no vector from this call.
+    if !response.embed_opt_out {
+        // Embed inline, best-effort. Satisfies the is_current=true →
+        // has-embedding invariant (CLAUDE.md "Embedding policy"). Mirrors
+        // `do_ingest_workflow` — without this, step claims created via
+        // `store_workflow` land without embeddings and break semantic search.
+        // Stored through the caller, which authored them (an undeclared store
+        // is private to its owner group).
+        crate::tools::workflow_ingest::embed_created_workflow_claims(server, caller, &inserted)
             .await;
+
+        // Also embed the workflow goal into workflows.goal_embedding for
+        // embedding-first find_workflow_hierarchical (and the matching above).
+        // The vector computed before the ingest is reused; an embedder failure
+        // there was already logged.
+        if let (Some(wf_id), Some(qvec)) = (
+            crate::tools::workflow_ingest::goal_embedding_target(&response),
+            goal_vec.as_deref(),
+        ) {
+            crate::tools::workflow_ingest::store_workflow_goal_embedding(
+                server, caller, wf_id, qvec,
+            )
+            .await;
+        }
     }
 
     success_json(&StoreWorkflowResponse {
@@ -1980,10 +1989,21 @@ pub async fn deprecate_workflow(
 /// denial the caller can act on, `INVALID_REQUEST` naming the missing group
 /// write authority, as `evolve_step` answers its own `42501`; it used to be
 /// the opaque INTERNAL_ERROR, which reads as a server fault and invites a
-/// retry. A CODED refusal (`XX00: ...`) and every other error keep
+/// retry. A coded refusal of the writer's authority that the repository
+/// classified (migration 166's ROL01, 122's OPL01/OPL02, 105's RVK01/RVK02)
+/// is the same caller's denial, `INVALID_REQUEST` naming its code, as
+/// `db_caller_error` answers it on every other write tool (backlog 9122935f:
+/// since `WorkflowRepository` returns `DbError` it arrives classified). Any
+/// other CODED refusal (`XX00: ...`) and every other error keep
 /// [`internal_error`]'s handling.
 fn deprecate_write_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
     let any: &dyn std::any::Any = &e;
+    if let Some(denial) = any
+        .downcast_ref::<epigraph_db::DbError>()
+        .and_then(crate::errors::write_authority_caller_error)
+    {
+        return denial;
+    }
     let source = match any.downcast_ref::<epigraph_db::DbError>() {
         Some(epigraph_db::DbError::QueryFailed { source }) => Some(source),
         _ => any.downcast_ref::<sqlx::Error>(),

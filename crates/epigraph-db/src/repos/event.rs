@@ -3,6 +3,7 @@
 //! Events track system-wide activity with monotonically increasing
 //! graph versions for snapshotting.
 
+use crate::errors::DbError;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -94,7 +95,7 @@ impl EventRepository {
         event_type: &str,
         actor_id: Option<Uuid>,
         payload: &serde_json::Value,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, DbError> {
         Self::insert_on(pool, event_type, actor_id, payload).await
     }
 
@@ -113,7 +114,7 @@ impl EventRepository {
         event_type: &str,
         actor_id: Option<Uuid>,
         payload: &serde_json::Value,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, DbError> {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO events (id, event_type, actor_id, payload, graph_version, created_at) \
@@ -318,7 +319,7 @@ impl EventRepository {
     ///
     /// # Errors
     ///
-    /// Returns the underlying [`sqlx::Error`] if the query fails.
+    /// Returns a [`DbError`] if the query fails.
     pub async fn list<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
@@ -326,7 +327,7 @@ impl EventRepository {
         actor_id: Option<Uuid>,
         cursor: Option<EventCursor>,
         limit: i64,
-    ) -> Result<Vec<EventRow>, sqlx::Error> {
+    ) -> Result<Vec<EventRow>, DbError> {
         let order = if cursor.is_some() {
             "e.created_at ASC, e.id ASC"
         } else {
@@ -378,7 +379,7 @@ impl EventRepository {
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        q.fetch_all(executor).await
+        q.fetch_all(executor).await.map_err(DbError::from)
     }
 
     /// Get the latest graph version number.
@@ -392,7 +393,7 @@ impl EventRepository {
     /// cannot see a viewer-less function at all; this note is the record that
     /// the exclusion is a decision rather than an omission. It is NOT a
     /// `VISIBILITY-EXEMPT` annotation, which that lint would not read here.
-    pub async fn get_latest_version(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    pub async fn get_latest_version(pool: &PgPool) -> Result<i64, DbError> {
         let version: Option<i64> = sqlx::query_scalar("SELECT MAX(graph_version) FROM events")
             .fetch_one(pool)
             .await?;
@@ -462,7 +463,7 @@ impl EventRepository {
     /// A savepoint keeps the contract in both shapes: the event row either lands
     /// or is rolled back alone, and the caller's transaction is still usable
     /// either way. Same construction and same reasoning as
-    /// `epigraph-mcp/src/claim_helper.rs::emit_verb_edge_best_effort`.
+    /// `epigraph-service/src/claims.rs::emit_verb_edge_best_effort`.
     ///
     /// `events` is not RLS-enabled by migration 077 and not in 079's FORCE set,
     /// so today the INSERT is governed by GRANTs alone and the abort is latent

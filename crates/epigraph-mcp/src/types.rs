@@ -3,6 +3,53 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// The `novelty_threshold` parameter text of `submit_claim` and `memorize`,
+/// written ONCE (backlog 093a17b1). The two tools differ only in what
+/// corroborates a matched claim (`$corroborates`) and the verb for the
+/// near-duplicate flag (`$flagged`). The status-label list is pinned to
+/// `epigraph_core::labels::STATUS_CLAIM_LABELS` by
+/// `novelty_gate::tests::tool_schema_descriptions_list_every_status_label`;
+/// write each label as a bare token there (no quotes or colons touching it).
+macro_rules! novelty_threshold_doc {
+    ($corroborates:literal, $flagged:literal) => {
+        concat!(
+            "Semantic novelty gate threshold on ANN cosine distance to the nearest existing \
+             (is_current) claim, checked only on genuinely new content (after content-hash \
+             dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of \
+             inserting a new claim, and ",
+            $corroborates,
+            " (an evidence row, its BBA combined into the claim's belief, an AUTHORED edge \
+             from you; the claim's truth_value, labels and content stay its owner's): the \
+             response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. \
+             If you cannot write that claim, or it has a different visibility than this \
+             write, your own claim is inserted instead, ",
+            $flagged,
+            " 'near-duplicate' when everyone who can read it can also read the match, and \
+             corroboration.refused says why. A match in [threshold, 0.15) still inserts but \
+             is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the \
+             0.15 near-duplicate label still applies. Not needed for recurring status \
+             reports: a claim labelled status or telemetry, the generic status labels, or \
+             with one of the legacy product labels gen-status, generator-summary, \
+             review-status, revise-status, research-scan, norcal-rfp-gen-status, \
+             norcal-rfp-review-status, norcal-rfp-revise-status, norcal-rfp-dedup-status, \
+             grant-gen-status, grant-run-status, grant-dedup-status or journal-status (kept \
+             until their reporters relabel to status) is never deduplicated by this gate \
+             (as if 0.0 were passed), so successive runs that differ only in numbers and \
+             dates each persist as their own claim."
+        )
+    };
+}
+
+/// `submit_claim`'s `novelty_threshold` description (the `novelty_threshold_doc` template).
+pub const SUBMIT_CLAIM_NOVELTY_THRESHOLD_DOC: &str =
+    novelty_threshold_doc!("this call's evidence corroborates it", "labeled");
+
+/// `memorize`'s `novelty_threshold` description (the `novelty_threshold_doc` template).
+pub const MEMORIZE_NOVELTY_THRESHOLD_DOC: &str = novelty_threshold_doc!(
+    "this memory corroborates it as testimony evidence",
+    "tagged"
+);
+
 // Defensive deserializer for `Option<Vec<String>>` parameters.
 //
 // Some MCP clients double-encode array arguments when they appear
@@ -139,7 +186,7 @@ pub struct SubmitClaimParams {
     pub labels: Vec<String>,
 
     #[schemars(
-        description = "Semantic novelty gate threshold on ANN cosine distance to the nearest existing (is_current) claim, checked only on genuinely new content (after content-hash dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of inserting a new claim, and this call's evidence corroborates it (an evidence row, its BBA combined into the claim's belief, an AUTHORED edge from you; the claim's truth_value, labels and content stay its owner's): the response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. If you cannot write that claim, or it has a different visibility than this write, your own claim is inserted instead, labeled 'near-duplicate' when everyone who can read it can also read the match, and corroboration.refused says why. A match in [threshold, 0.15) still inserts but is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the 0.15 near-duplicate label still applies. Not needed for recurring status reports: a claim labelled telemetry, gen-status, generator-summary, review-status, revise-status, research-scan, norcal-rfp-gen-status, norcal-rfp-review-status, norcal-rfp-revise-status, norcal-rfp-dedup-status, grant-gen-status, grant-run-status, grant-dedup-status or journal-status is never deduplicated by this gate (as if 0.0 were passed), so successive runs that differ only in numbers and dates each persist as their own claim."
+        description = SUBMIT_CLAIM_NOVELTY_THRESHOLD_DOC
     )]
     #[serde(default)]
     pub novelty_threshold: Option<f64>,
@@ -240,6 +287,64 @@ impl From<DatasetEvidenceParams> for epigraph_core::DatasetManifestInput {
     }
 }
 
+/// The retirement population a `query_claims*` read returns (backlog
+/// `5179afe6`): one parameter, one default, across `query_claims` and
+/// `query_claims_by_label`, which used to name it `is_current` (default
+/// current) and `current_only` (default both) respectively.
+///
+/// `current` is `is_current = true` only (the default), `superseded` the
+/// superseded / retired rows only, `all` both populations.
+//
+// The variants carry plain `//` comments, not doc comments, on purpose:
+// schemars renders a unit-variant enum with variant docs as a per-variant
+// `oneOf`, and the tool schema should advertise the flat
+// `{"type": "string", "enum": [...]}` the way `RecallRouteParam` does (pinned
+// by `tool_input_schema_types`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Currency {
+    // `is_current = true` only. The default.
+    #[default]
+    Current,
+    // Superseded / retired rows only.
+    Superseded,
+    // Both populations.
+    All,
+}
+
+impl Currency {
+    /// The repository's `is_current` filter: `Some(true)`, `Some(false)` or
+    /// `None` (no filter).
+    #[must_use]
+    pub const fn is_current_filter(self) -> Option<bool> {
+        match self {
+            Self::Current => Some(true),
+            Self::Superseded => Some(false),
+            Self::All => None,
+        }
+    }
+
+    /// Resolve `currency` against a deprecated alias already mapped to a
+    /// [`Currency`]. Either alone decides; neither means [`Currency::Current`];
+    /// both must agree.
+    ///
+    /// # Errors
+    /// The alias contradicts `currency`. The message names `alias`.
+    pub fn resolve(
+        currency: Option<Self>,
+        alias: Option<Self>,
+        alias_name: &str,
+    ) -> Result<Self, String> {
+        match (currency, alias) {
+            (Some(c), Some(a)) if c != a => Err(format!(
+                "`{alias_name}` (deprecated) contradicts `currency`; pass `currency` alone"
+            )),
+            (Some(c), _) | (None, Some(c)) => Ok(c),
+            (None, None) => Ok(Self::Current),
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct QueryClaimsParams {
     #[schemars(
@@ -261,15 +366,20 @@ pub struct QueryClaimsParams {
     pub limit: Option<i64>,
 
     #[schemars(
-        description = "Retirement-state filter. DEFAULTS TO true: superseded/refuted claims are \
-                       excluded unless you pass false explicitly, which returns ONLY superseded \
-                       rows. Omitting this is not 'no filter' — it is 'current claims only', so a \
-                       queue built on this tool does not keep re-surfacing claims that have \
-                       already been resolved. THERE IS NO VALUE THAT RETURNS BOTH POPULATIONS: \
-                       true and false are the only two states and each excludes the other \
-                       (this tool did return both when the parameter was omitted; it no longer \
-                       does). To see both, call twice — once with true, once with false — and \
-                       merge the results."
+        description = "Which retirement population to return: \"current\" (the DEFAULT: \
+                       superseded/refuted claims are excluded, so a queue built on this tool \
+                       does not keep re-surfacing claims that were already resolved), \
+                       \"superseded\" (retired rows only) or \"all\" (both). The same \
+                       parameter, values and default as query_claims_by_label's `currency`. \
+                       Does not change the response shape."
+    )]
+    #[serde(default)]
+    pub currency: Option<Currency>,
+
+    #[schemars(
+        description = "DEPRECATED alias of `currency`: true = \"current\", false = \
+                       \"superseded\". Passing it together with a `currency` it contradicts \
+                       is refused as invalid params."
     )]
     pub is_current: Option<bool>,
 
@@ -806,7 +916,7 @@ pub struct MemorizeParams {
     pub tags: Option<Vec<String>>,
 
     #[schemars(
-        description = "Semantic novelty gate threshold on ANN cosine distance to the nearest existing (is_current) claim, checked only on genuinely new content (after content-hash dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of inserting a new claim, and this memory corroborates it as testimony evidence (an evidence row, its BBA combined into the claim's belief, an AUTHORED edge from you; the claim's truth_value, labels and content stay its owner's): the response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. If you cannot write that claim, or it has a different visibility than this write, your own claim is inserted instead, tagged 'near-duplicate' when everyone who can read it can also read the match, and corroboration.refused says why. A match in [threshold, 0.15) still inserts but is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the 0.15 near-duplicate label still applies. Not needed for recurring status reports: a claim labelled telemetry, gen-status, generator-summary, review-status, revise-status, research-scan, norcal-rfp-gen-status, norcal-rfp-review-status, norcal-rfp-revise-status, norcal-rfp-dedup-status, grant-gen-status, grant-run-status, grant-dedup-status or journal-status is never deduplicated by this gate (as if 0.0 were passed), so successive runs that differ only in numbers and dates each persist as their own claim."
+        description = MEMORIZE_NOVELTY_THRESHOLD_DOC
     )]
     #[serde(default)]
     pub novelty_threshold: Option<f64>,
@@ -934,7 +1044,7 @@ pub struct RecallParams {
     pub offset: Option<i64>,
 
     #[schemars(
-        description = "When true, REPLACE the flat `results` array with an `epistemic_partition` \
+        description = "SHAPE-CHANGING OPT-IN. When true, REPLACE the flat `results` array with an `epistemic_partition` \
                        object grouping the same hits into `confirmed` (belief_score at or above the \
                        served belief profile's gates.confirmed_score, default 0.75, and \
                        not contested), `open_question` (is_contested — any live \
@@ -995,6 +1105,19 @@ pub struct RecallParams {
     )]
     #[serde(default)]
     pub route: Option<RecallRouteParam>,
+
+    #[schemars(
+        description = "When true, also return `historical`: up to 10 RETIRED claims \
+                       (superseded, merged or withdrawn) you may read, each {claim_id, content, \
+                       retired: true, successor_id (when a readable claim replaced it), leg: \
+                       \"lineage\" (a predecessor of a claim on this page) or \"lexical\" (its \
+                       own text matches the query, within tags/agent_id/since/theme scope), \
+                       score}. Every historical score is below the lowest score in `results`, \
+                       which still holds current claims only. Not gated by min_truth. Default \
+                       false: no `historical` key, byte-identical to recall without it."
+    )]
+    #[serde(default)]
+    pub include_superseded: Option<bool>,
 }
 
 /// The spelling of `recall`'s `route` parameter (backlog a47df8ed); see
@@ -1094,10 +1217,16 @@ pub struct QueryClaimsByLabelParams {
     pub exclude_labels: Vec<String>,
 
     #[schemars(
-        description = "When true, returns only claims with is_current = true (drops superseded/retired claims). Default: false."
+        description = "Which retirement population to return: \"current\" (the DEFAULT: superseded/retired claims are dropped), \"superseded\" (retired rows only) or \"all\" (both). The same parameter, values and default as query_claims' `currency`. Does not change the response shape."
     )]
     #[serde(default)]
-    pub current_only: bool,
+    pub currency: Option<Currency>,
+
+    #[schemars(
+        description = "DEPRECATED alias of `currency`: true = \"current\", false = \"all\" (no retirement filter, this parameter's old default). Omitting it no longer returns superseded rows; pass currency=\"all\" for them. Passing it together with a `currency` it contradicts is refused as invalid params."
+    )]
+    #[serde(default)]
+    pub current_only: Option<bool>,
 
     #[schemars(description = "Minimum truth value (0.0-1.0, default 0.0)")]
     pub min_truth: Option<f64>,
@@ -1112,7 +1241,7 @@ pub struct QueryClaimsByLabelParams {
     pub offset: Option<i64>,
 
     #[schemars(
-        description = "Opaque keyset cursor. When present, the response is an object {claims: [...], next_cursor: string|null} instead of a bare array: pass \"\" for the first page, then each response's next_cursor unchanged; next_cursor is null once the set is exhausted. Omit it for the legacy bare-array response. Cannot be combined with a non-zero `offset`."
+        description = "SHAPE-CHANGING OPT-IN. Opaque keyset cursor. When present (even \"\"), the response is an object {claims: [...], next_cursor: string|null} instead of a bare array: pass \"\" for the first page, then each response's next_cursor unchanged; next_cursor is null once the set is exhausted. Omit it for the legacy bare-array response. Cannot be combined with a non-zero `offset`."
     )]
     #[serde(default)]
     pub after: Option<String>,
@@ -1316,7 +1445,7 @@ pub struct IngestWorkflowParams {
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
 
     #[schemars(
-        description = "Whether to embed the created claims and the workflow goal (default true). false sends no text to the embedding provider and stores no vector, so the claims stay out of semantic recall and semantic dedup."
+        description = "Whether to embed the created claims and the workflow goal (default true). false sends no text to the embedding provider and stores no vector, so the claims stay out of semantic recall and semantic dedup. false is stored on the workflow: later generations, add_step and evolve_step embed nothing either."
     )]
     #[serde(default)]
     pub embed: Option<bool>,
@@ -2303,6 +2432,17 @@ pub struct RecallResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contesting_claim_ids: Vec<uuid::Uuid>,
 
+    /// `true` when `recall` moved this hit below a candidate for the same page
+    /// that replaced its value: it is the source of an in-force `shifted_to`
+    /// edge to that current claim (backlog 3e52ecff). The move runs before
+    /// `min_truth`, `exclude_contested` and `diversity_radius`, so one of those
+    /// can still drop the successor from `results`. The hit keeps its own
+    /// `rrf_score`, so on a page with a moved hit the order is not the score
+    /// order. Omitted (not `false`) when unmoved, so a page with no succession
+    /// edge is byte-identical to before. Always omitted on workflow hits.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deranked_by_shift: bool,
+
     /// When this result was created — `claims.created_at` for a claim hit,
     /// `workflows.created_at` for a workflow hit. Never `updated_at`, never
     /// the request time.
@@ -2682,7 +2822,7 @@ pub struct IngestDocumentParams {
     pub wait: Option<bool>,
 
     #[schemars(
-        description = "Who may read the claim: \"team\" (the default), \"private\" or \"public\". Omitted: PRIVATE if your own default is private (set_default_group private: true), else your default team (set_default_group) while you may still write it, else your human operator's default (private, or its team on the same condition), else your only team, else PRIVATE with a visibility_note saying why; never public unless you ask for it. \"team\" writes into group_id, or your default team, and needs a live writer or admin membership of that team, yours or your human operator's (a reader membership is refused and nothing is written). \"private\" is readable only by your home group (your personal group, or your operator's). \"public\" is readable by every authenticated agent. Applies to every claim this ingest creates; their evidence, traces and asserts edges inherit it. It also scopes the paper's own record (title, DOI, journal): a team or private ingest writes a paper row only that group reads, so its processed_by stamp and its authored and asserts edges (including onto already-public claims it converges onto) are the group's too, and to anyone outside the group check_already_ingested and query_paper answer as for an unknown document. Another group's private copy of the same document is a separate paper. Still readable by every agent whatever you pass: the author agents themselves (an author's name), and an author's asserts edge onto an already-public claim the ingest converges onto (which ties that name to that claim, though not to the document), so do not ingest a document whose author list is itself confidential. Publicizing or sharing the claims later does not yet widen the paper row. Claims the ingest converges onto (existing atoms) keep their own visibility. If the same content already exists from you with another visibility, the existing claim is returned unchanged and visibility_note says so. publicize_claims (team admins) and share_claims_with_team change it later."
+        description = "Who may read the claim: \"team\" (the default), \"private\" or \"public\". Omitted: PRIVATE if your own default is private (set_default_group private: true), else your default team (set_default_group) while you may still write it, else your human operator's default (private, or its team on the same condition), else your only team, else PRIVATE with a visibility_note saying why; never public unless you ask for it. \"team\" writes into group_id, or your default team, and needs a live writer or admin membership of that team, yours or your human operator's (a reader membership is refused and nothing is written). \"private\" is readable only by your home group (your personal group, or your operator's). \"public\" is readable by every authenticated agent. A public ingest of a paper whose recorded licence does not permit republishing its text (an unset licence does not) is refused whole with LIC05 and writes nothing, because its paragraph claims carry the paragraphs verbatim: ingest it to a team or private instead, or have an operator record a permitting licence on the paper first (with wait: false the refusal reaches only the server log). Applies to every claim this ingest creates; their evidence, traces and asserts edges inherit it. It also scopes the paper's own record (title, DOI, journal): a team or private ingest writes a paper row only that group reads, so its processed_by stamp and its authored and asserts edges (including onto already-public claims it converges onto) are the group's too, and to anyone outside the group check_already_ingested and query_paper answer as for an unknown document. Another group's private copy of the same document is a separate paper. Still readable by every agent whatever you pass: the author agents themselves (an author's name), and an author's asserts edge onto an already-public claim the ingest converges onto (which ties that name to that claim, though not to the document), so do not ingest a document whose author list is itself confidential. Publicizing or sharing the claims later does not yet widen the paper row. Claims the ingest converges onto (existing atoms) keep their own visibility. If the same content already exists from you with another visibility, the existing claim is returned unchanged and visibility_note says so. publicize_claims (team admins) and share_claims_with_team change it later."
     )]
     #[serde(default)]
     pub visibility: Option<String>,
@@ -2692,6 +2832,12 @@ pub struct IngestDocumentParams {
     )]
     #[serde(default)]
     pub group_id: Option<String>,
+
+    #[schemars(
+        description = "Optional: the ingest workflow this ingest follows, as a `workflows` row UUID (what ingest_workflow returns and get_workflow_plan takes). Recorded, with the ingesting agent, the human it is bound to, its prompt snapshot and the time, on the paper's ingest entry (GET /api/v1/papers: `workflow_id`, `derived: false`), shown only to readers who may read that workflow. Only the first ingest of a paper by an agent is recorded. A workflow you cannot read is refused and nothing is written."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
 }
 
 /// Inline counterpart to `IngestDocumentParams`. Where `ingest_document`
@@ -2715,7 +2861,7 @@ pub struct IngestDocumentInlineParams {
     pub wait: Option<bool>,
 
     #[schemars(
-        description = "Who may read the claim: \"team\" (the default), \"private\" or \"public\". Omitted: PRIVATE if your own default is private (set_default_group private: true), else your default team (set_default_group) while you may still write it, else your human operator's default (private, or its team on the same condition), else your only team, else PRIVATE with a visibility_note saying why; never public unless you ask for it. \"team\" writes into group_id, or your default team, and needs a live writer or admin membership of that team, yours or your human operator's (a reader membership is refused and nothing is written). \"private\" is readable only by your home group (your personal group, or your operator's). \"public\" is readable by every authenticated agent. Applies to every claim this ingest creates; their evidence, traces and asserts edges inherit it. It also scopes the paper's own record (title, DOI, journal): a team or private ingest writes a paper row only that group reads, so its processed_by stamp and its authored and asserts edges (including onto already-public claims it converges onto) are the group's too, and to anyone outside the group check_already_ingested and query_paper answer as for an unknown document. Another group's private copy of the same document is a separate paper. Still readable by every agent whatever you pass: the author agents themselves (an author's name), and an author's asserts edge onto an already-public claim the ingest converges onto (which ties that name to that claim, though not to the document), so do not ingest a document whose author list is itself confidential. Publicizing or sharing the claims later does not yet widen the paper row. Claims the ingest converges onto (existing atoms) keep their own visibility. If the same content already exists from you with another visibility, the existing claim is returned unchanged and visibility_note says so. publicize_claims (team admins) and share_claims_with_team change it later."
+        description = "Who may read the claim: \"team\" (the default), \"private\" or \"public\". Omitted: PRIVATE if your own default is private (set_default_group private: true), else your default team (set_default_group) while you may still write it, else your human operator's default (private, or its team on the same condition), else your only team, else PRIVATE with a visibility_note saying why; never public unless you ask for it. \"team\" writes into group_id, or your default team, and needs a live writer or admin membership of that team, yours or your human operator's (a reader membership is refused and nothing is written). \"private\" is readable only by your home group (your personal group, or your operator's). \"public\" is readable by every authenticated agent. A public ingest of a paper whose recorded licence does not permit republishing its text (an unset licence does not) is refused whole with LIC05 and writes nothing, because its paragraph claims carry the paragraphs verbatim: ingest it to a team or private instead, or have an operator record a permitting licence on the paper first (with wait: false the refusal reaches only the server log). Applies to every claim this ingest creates; their evidence, traces and asserts edges inherit it. It also scopes the paper's own record (title, DOI, journal): a team or private ingest writes a paper row only that group reads, so its processed_by stamp and its authored and asserts edges (including onto already-public claims it converges onto) are the group's too, and to anyone outside the group check_already_ingested and query_paper answer as for an unknown document. Another group's private copy of the same document is a separate paper. Still readable by every agent whatever you pass: the author agents themselves (an author's name), and an author's asserts edge onto an already-public claim the ingest converges onto (which ties that name to that claim, though not to the document), so do not ingest a document whose author list is itself confidential. Publicizing or sharing the claims later does not yet widen the paper row. Claims the ingest converges onto (existing atoms) keep their own visibility. If the same content already exists from you with another visibility, the existing claim is returned unchanged and visibility_note says so. publicize_claims (team admins) and share_claims_with_team change it later."
     )]
     #[serde(default)]
     pub visibility: Option<String>,
@@ -2725,6 +2871,12 @@ pub struct IngestDocumentInlineParams {
     )]
     #[serde(default)]
     pub group_id: Option<String>,
+
+    #[schemars(
+        description = "Optional: the ingest workflow this ingest follows, as a `workflows` row UUID (what ingest_workflow returns and get_workflow_plan takes). Recorded, with the ingesting agent, the human it is bound to, its prompt snapshot and the time, on the paper's ingest entry (GET /api/v1/papers: `workflow_id`, `derived: false`), shown only to readers who may read that workflow. Only the first ingest of a paper by an agent is recorded. A workflow you cannot read is refused and nothing is written."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
 }
 
 /// Parameters for the `ingest_document_spine` MCP tool. Phase 1 of the
@@ -2740,7 +2892,7 @@ pub struct IngestDocumentSpineParams {
     pub extraction: epigraph_ingest::document::schema::DocumentExtraction,
 
     #[schemars(
-        description = "Who may read the claim: \"team\" (the default), \"private\" or \"public\". Omitted: PRIVATE if your own default is private (set_default_group private: true), else your default team (set_default_group) while you may still write it, else your human operator's default (private, or its team on the same condition), else your only team, else PRIVATE with a visibility_note saying why; never public unless you ask for it. \"team\" writes into group_id, or your default team, and needs a live writer or admin membership of that team, yours or your human operator's (a reader membership is refused and nothing is written). \"private\" is readable only by your home group (your personal group, or your operator's). \"public\" is readable by every authenticated agent. Applies to every claim this ingest creates; their evidence, traces and asserts edges inherit it. It also scopes the paper's own record (title, DOI, journal): a team or private ingest writes a paper row only that group reads, so its processed_by stamp and its authored and asserts edges (including onto already-public claims it converges onto) are the group's too, and to anyone outside the group check_already_ingested and query_paper answer as for an unknown document. Another group's private copy of the same document is a separate paper. Still readable by every agent whatever you pass: the author agents themselves (an author's name), and an author's asserts edge onto an already-public claim the ingest converges onto (which ties that name to that claim, though not to the document), so do not ingest a document whose author list is itself confidential. Publicizing or sharing the claims later does not yet widen the paper row. Claims the ingest converges onto (existing atoms) keep their own visibility. If the same content already exists from you with another visibility, the existing claim is returned unchanged and visibility_note says so. publicize_claims (team admins) and share_claims_with_team change it later."
+        description = "Who may read the claim: \"team\" (the default), \"private\" or \"public\". Omitted: PRIVATE if your own default is private (set_default_group private: true), else your default team (set_default_group) while you may still write it, else your human operator's default (private, or its team on the same condition), else your only team, else PRIVATE with a visibility_note saying why; never public unless you ask for it. \"team\" writes into group_id, or your default team, and needs a live writer or admin membership of that team, yours or your human operator's (a reader membership is refused and nothing is written). \"private\" is readable only by your home group (your personal group, or your operator's). \"public\" is readable by every authenticated agent. A public ingest of a paper whose recorded licence does not permit republishing its text (an unset licence does not) is refused whole with LIC05 and writes nothing, because its paragraph claims carry the paragraphs verbatim: ingest it to a team or private instead, or have an operator record a permitting licence on the paper first. Applies to every claim this ingest creates; their evidence, traces and asserts edges inherit it. It also scopes the paper's own record (title, DOI, journal): a team or private ingest writes a paper row only that group reads, so its processed_by stamp and its authored and asserts edges (including onto already-public claims it converges onto) are the group's too, and to anyone outside the group check_already_ingested and query_paper answer as for an unknown document. Another group's private copy of the same document is a separate paper. Still readable by every agent whatever you pass: the author agents themselves (an author's name), and an author's asserts edge onto an already-public claim the ingest converges onto (which ties that name to that claim, though not to the document), so do not ingest a document whose author list is itself confidential. Publicizing or sharing the claims later does not yet widen the paper row. Claims the ingest converges onto (existing atoms) keep their own visibility. If the same content already exists from you with another visibility, the existing claim is returned unchanged and visibility_note says so. publicize_claims (team admins) and share_claims_with_team change it later."
     )]
     #[serde(default)]
     pub visibility: Option<String>,
@@ -2750,6 +2902,12 @@ pub struct IngestDocumentSpineParams {
     )]
     #[serde(default)]
     pub group_id: Option<String>,
+
+    #[schemars(
+        description = "Optional: the ingest workflow this ingest follows, as a `workflows` row UUID (what ingest_workflow returns and get_workflow_plan takes). Recorded, with the ingesting agent, the human it is bound to, its prompt snapshot and the time, on the paper's ingest entry (GET /api/v1/papers: `workflow_id`, `derived: false`), shown only to readers who may read that workflow. Only the first ingest of a paper by an agent is recorded. A workflow you cannot read is refused and nothing is written."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2794,6 +2952,21 @@ pub struct IngestDocumentSpineResponse {
     pub converged_claims_caller_labels_withheld: usize,
     /// `true` when every paragraph in the extraction already existed; nothing new was written.
     pub already_ingested: bool,
+    /// See `IngestDocumentResponse::source_digest_mismatch`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_digest_mismatch: Option<SourceDigestMismatch>,
+}
+
+/// A Tier-1 ingest whose `source_text` digests differently from the digest
+/// the paper row already records (migration 377's set-once
+/// `papers.source_digest`). The ingest completed; the row keeps `stored`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceDigestMismatch {
+    /// The digest the paper records: the BLAKE3 (unkeyed, lowercase hex) of
+    /// the exact UTF-8 `source_text` of the first Tier-1 ingest that set it.
+    pub stored: String,
+    /// The BLAKE3 of THIS ingest's `source_text`.
+    pub computed: String,
 }
 
 /// Parameters for the `structure_source` MCP tool. Deterministically slices raw
@@ -3056,7 +3229,7 @@ pub struct LinkEpistemicParams {
     pub target_claim_id: String,
 
     #[schemars(
-        description = "Epistemic relationship type. One of: supports, corroborates, elaborates, generalizes, specializes, contradicts, refutes; or the structural relations that move no belief: cites, qualifies (a scope caveat: the source bounds the conditions under which the target applies; moves no belief), and EQUIVALENT_TO (the two claims say the same thing and both stay current; moves no belief), in that exact upper-case spelling. Use qualifies, not contradicts, for a caveat that limits where the target holds without saying it is false. (supersedes is intentionally NOT accepted — use supersede_claim.)"
+        description = "Epistemic relationship type. One of: supports, corroborates, elaborates, generalizes, specializes, contradicts, refutes; or the structural relations that move no belief: cites, qualifies (a scope caveat: the source bounds the conditions under which the target applies; moves no belief), EQUIVALENT_TO (the two claims say the same thing and both stay current; moves no belief), in that exact upper-case spelling, and shifted_to (temporal succession: the target's value replaced the source's; moves no belief, and recall ranks the source below the target; a pair carries at most one, so the reversal is refused). Use qualifies, not contradicts, for a caveat that limits where the target holds without saying it is false. (supersedes is intentionally NOT accepted — use supersede_claim.)"
     )]
     pub relationship: String,
 
@@ -3194,6 +3367,16 @@ pub struct IngestDocumentResponse {
     /// `tenancy.scoped_write`).
     pub converged_claims_caller_labels_withheld: usize,
     pub already_ingested: bool,
+    /// Present only for a Tier-1 ingest (the extraction carries
+    /// `source_text`) of a paper whose recorded `source_digest` differs from
+    /// the BLAKE3 of this ingest's text: the paper keeps the first digest
+    /// (set once) and the ingest completed as usual. Absent for a Tier-2
+    /// ingest, for a paper this ingest gave its first digest, for one that
+    /// already recorded the same digest, and for a chunked ingest
+    /// (`source.metadata.chapter_index`), whose text is one chunk of the
+    /// document and is not recorded. A `wait: false` walk logs it instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_digest_mismatch: Option<SourceDigestMismatch>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3283,6 +3466,18 @@ pub struct PaperResponse {
     pub ingests: Vec<PaperIngestSummary>,
     /// More ingests exist than are in `ingests`.
     pub ingests_truncated: bool,
+    /// The paper's recorded source digest (migration 377): the digest
+    /// commits to the exact UTF-8 `source_text` of the Tier-1 ingest that
+    /// set it, the FIRST Tier-1 ingest of this paper row (it is set once per
+    /// row, so per scope: a group's private copy of a public paper records
+    /// its own; a later ingest of other text into the same row was answered
+    /// `source_digest_mismatch` and changed nothing). Lowercase hex of `source_digest_alg`. `null`
+    /// when no Tier-1 ingest has recorded one (a Tier-2 paper, a chunked
+    /// ingest, a paper ingested before 377) and for an unknown document.
+    pub source_digest: Option<String>,
+    /// `"blake3"` (plain, unkeyed BLAKE3 over the text's bytes) when
+    /// `source_digest` is set, else `null`.
+    pub source_digest_alg: Option<&'static str>,
 }
 
 /// One claim of one ingest's listing of a paper.
@@ -4002,13 +4197,13 @@ pub struct PublishEventParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct PublicizeClaimsParams {
     #[schemars(
-        description = "UUIDs of team or private claims to make PUBLIC (1 to 500). All or nothing: if any claim is not found, not readable, sealed, or owned by a group you are not a live ADMIN of, nothing changes and the error lists each refused claim. Already-public claims are reported as already_public. The owner group is unchanged. Unpinned evidence and traces follow the claim, and edges between claims that are now public become public. Give claim_ids or selection, not both."
+        description = "UUIDs of team or private claims to make PUBLIC (1 to 500). All or nothing: if any claim is not found, not readable, sealed, or owned by a group you are not a live ADMIN of, nothing changes and the error lists each refused claim. Already-public claims are reported as already_public. A paragraph claim (level 2) that a document ingest created from a paper whose recorded licence does not permit republishing its text (an unset licence does not) is never made public: the whole call is refused with LIC05 and nothing changes. The owner group is unchanged. Unpinned evidence and traces follow the claim, and edges between claims that are now public become public. Give claim_ids or selection, not both."
     )]
     #[serde(default)]
     pub claim_ids: Vec<String>,
 
     #[schemars(
-        description = "Instead of claim_ids: a root claim and the closure to walk from it (by default what it decomposes_to and supports, outgoing, 3 edges deep). Every claim reached that you may publish is published with the root; a claim you may not (another group's, sealed, not yours to publish, superseded) is a boundary: listed with its reason, left untouched, and not walked through. A claim you cannot read is never followed or named. All or nothing, at most 500 claims."
+        description = "Instead of claim_ids: a root claim and the closure to walk from it (by default what it decomposes_to and supports, outgoing, 3 edges deep). Every claim reached that you may publish is published with the root; a claim you may not (another group's, sealed, not yours to publish, superseded) is a boundary: listed with its reason, left untouched, and not walked through. A claim you cannot read is never followed or named. All or nothing, at most 500 claims. A closed-licence paper's paragraph claim reached by the walk is not a boundary: the whole call is refused with LIC05 (see claim_ids)."
     )]
     #[serde(default)]
     pub selection: Option<SelectionParams>,

@@ -35,7 +35,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ("crates/epigraph-cli/src/bin/hypothesis.rs", "promote", 1, "SPEC §4.1 W13: CLI copy_to_frame on promotion; PR-W4"),
     // --- epigraph-db --------------------------------------------------------
     ("crates/epigraph-db/src/repos/claim.rs", "const MOVE_BBAS_ONTO_CANONICAL_SQL", 1, "SPEC §4.1 W14: dedup moves a duplicate's BBAs onto its canonical; PR-L1c never moves rows onto a compound"),
-    ("crates/epigraph-db/src/repos/claim.rs", "repair_marked_duplicate", 1, "SPEC §4.1 W14: dedup repair re-points BBAs; PR-L1c"),
+    ("crates/epigraph-db/src/repos/claim.rs", "repair_marked_duplicate", 2, "SPEC §4.1 W14: dedup repair re-points BBAs, and re-keys a duplicate's live unslotted row onto the ('dedup_moved', dup) slot before the shared move when the canonical holds its key only with a retracted row (migration 372, backlog f592b351; never on a compound canonical); PR-L1c"),
     ("crates/epigraph-db/src/repos/claim.rs", "reverse_marked_duplicate", 4, "SPEC §4.1 W14: undoing a dedup moves BBAs back; PR-L1c"),
     ("crates/epigraph-db/src/repos/edge.rs", "remove_withdrawn_edge_bbas_conn", 1, "SPEC §4.2: edge withdrawal deletes the edge's factor BBAs (a lifecycle act on the target atom)"),
     ("crates/epigraph-db/src/repos/edge.rs", "withdraw_edge_bbas_conn", 1, "SPEC §4.2: edge withdrawal deletes the edge's factor BBAs (a lifecycle act on the target atom)"),
@@ -51,9 +51,9 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ("crates/epigraph-engine/src/retraction_cascade.rs", "const DELETE_EXACT_EDGE_ROWS_SQL", 1, "SPEC §11 K10(3) retro sweep (OD-10; R-178(2), R-179): deletes exactly the measured LIVE edge-keyed rows off a retired source (retracted_at IS NULL), returning each as stored for the undo; a lifecycle act on the holder, re-derived by the K10(2) repair"),
     // --- epigraph-mcp -------------------------------------------------------
     ("crates/epigraph-mcp/src/tools/ds.rs", "submit_ds_evidence", 1, "SPEC §4.1 W3: MCP submit_ds_evidence; warn-then-refuse on compounds is PR-W1a"),
-    ("crates/epigraph-mcp/src/tools/ds_auto.rs", "auto_wire_ds_for_claim", 1, "SPEC §4.1 W2: the first BBA of a newly created claim"),
-    ("crates/epigraph-mcp/src/tools/ds_auto.rs", "auto_wire_ds_update_filed_on", 2, "SPEC §4.1 W1 and W4: the evidence BBA and the truth_value seed; PR-W1e puts the compound guard inside"),
-    ("crates/epigraph-mcp/src/tools/ds_auto.rs", "wire_single_batch_entry", 1, "SPEC §4.1 W5: ingest atom BBA; PR-W3 keys it to the atom's evidence row"),
+    ("crates/epigraph-service/src/ds_auto.rs", "auto_wire_ds_for_claim", 1, "SPEC §4.1 W2: the first BBA of a newly created claim"),
+    ("crates/epigraph-service/src/ds_auto.rs", "auto_wire_ds_update_filed_on", 2, "SPEC §4.1 W1 and W4: the evidence BBA and the truth_value seed; PR-W1e puts the compound guard inside"),
+    ("crates/epigraph-service/src/ds_auto.rs", "wire_single_batch_entry", 1, "SPEC §4.1 W5: ingest atom BBA; PR-W3 keys it to the atom's evidence row"),
     // --- scripts ------------------------------------------------------------
     ("scripts/backfill_intra_source_evidence_discount.py", "execute_backfill", 1, "SPEC §4.1 W13 script: rewrites source_strength; write path frozen (af23a73d changed only its calibration-file choice and docstring)"),
     ("scripts/backfill_locality_tag.py", "<module>", 2, "rewrites the locality_tag metadata column only; masses untouched"),
@@ -356,7 +356,7 @@ fn the_spec_named_writers_are_measured() {
         // verb was removed (backlog e750f605), so the file writes nothing now.
         "crates/epigraph-engine/src/edge_factor.rs",
         "crates/epigraph-mcp/src/tools/ds.rs",
-        "crates/epigraph-mcp/src/tools/ds_auto.rs",
+        "crates/epigraph-service/src/ds_auto.rs",
         "scripts/migrate_provenance_bba.py",
         "scripts/link_mass_function_evidence.py",
         "scripts/backfill_source_strength.py",

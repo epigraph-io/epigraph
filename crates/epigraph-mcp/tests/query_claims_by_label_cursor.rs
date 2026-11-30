@@ -27,7 +27,8 @@ fn params(label: &str, limit: i64, after: Option<String>) -> QueryClaimsByLabelP
     QueryClaimsByLabelParams {
         labels: vec![label.to_string()],
         exclude_labels: vec![],
-        current_only: false,
+        currency: Some(epigraph_mcp::types::Currency::All),
+        current_only: None,
         min_truth: None,
         limit: Some(limit),
         offset: None,

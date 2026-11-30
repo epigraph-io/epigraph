@@ -49,6 +49,11 @@ rustix = { version = "1.1", default-features = false, features = ["std", "proces
 # new crate.
 zeroize = "1"
 
+# `papers.source_digest` (migration 377): the document ingest walk records the
+# plain, unkeyed BLAKE3 of a Tier-1 extraction's `source_text`. Already a
+# workspace dependency (and this crate's dev-dependency); no new crate.
+blake3 = { workspace = true }
+
 # MCP protocol (no sqlx dep — coexists with workspace sqlx 0.7)
 rmcp = { workspace = true }
 schemars = { workspace = true }
@@ -110,7 +115,7 @@ epigraph-db = { workspace = true, features = ["test-support"] }
 epigraph-ingest = { workspace = true }
 reqwest = { workspace = true }
 blake3 = { workspace = true }
-tower = "0.5"
+tower = { workspace = true }
 # `tokio::time::pause` for the session keep-alive tests
 # (`tests/mcp_session_keep_alive.rs`), which wait out minutes of virtual time.
 tokio = { workspace = true, features = ["test-util"] }

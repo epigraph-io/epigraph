@@ -121,6 +121,7 @@ use rmcp::model::{CallToolResult, ContentBlock, ErrorCode};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::caller_authority::CallerAuthority;
 use crate::errors::{db_caller_error, internal_error, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::tools::claims::OwnershipGrant;
@@ -291,7 +292,7 @@ async fn load_profile(
     auth: Option<&epigraph_auth::AuthContext>,
     args: &ProfileArgs<'_>,
 ) -> Result<LoadedProfile, McpError> {
-    let http = auth.is_some();
+    let http = CallerAuthority::of(auth).is_http();
     let cfg = &server.label_dedup;
     let (bytes, source) = match (args.path, args.json, args.claim_id) {
         (Some(path), None, None) => {
@@ -1196,15 +1197,11 @@ async fn write_check(
                     .await?
                     .map(|why| format!("not_owner: {why}"));
             let owned = reason.is_none();
-            let grant = if auth.is_some() {
-                crate::tools::claims::require_owner_or_admin(
-                    server, &mut read, auth, caller, author,
-                )
+            let grant = CallerAuthority::of(auth)
+                .must_own(server, &mut read, caller, author)
                 .await
                 .ok()
-            } else {
-                None
-            };
+                .flatten();
             let touches = w
                 .add
                 .iter()

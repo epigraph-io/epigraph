@@ -218,15 +218,21 @@ const REDACTED: &[(&[&str], &str)] = &[
         "the cascade deferral record; only CX03 is mapped",
     ),
     (
+        &["DIE01"],
+        "the dedup identity edges guard (369); the application surfaces refuse the key \
+         first (RESERVED_EDGE_PROPERTIES), so only a writer that skipped that check reaches it",
+    ),
+    (
         &["ELV09", "ELV10"],
         "the custodial act, admin act consume and role assignment elevation checks",
     ),
     (&["EVP01"], "the evidence passage licence guard"),
     (
-        &["FA01", "FA02", "FA03", "FA04", "FA05", "FA06", "FA07", "FA08"],
+        &["FA01", "FA02", "FA03", "FA04", "FA05", "FA06", "FA07", "FA08", "FA09"],
         "the foreign aggregate, belief cache, claim frame and dedup BBA-move guards \
-         (FA06 is a DETAIL); repos/claim.rs authors its own FA04/FA07 pre-check \
-         refusals, but no arm maps the database's",
+         (FA06 is a DETAIL), and the belief cache's open-world mass range check (FA09, \
+         367); repos/claim.rs authors its own FA04/FA07 pre-check refusals, but no arm \
+         maps the database's",
     ),
     (&["FCT01"], "the factor triggers on edges"),
     (
@@ -276,14 +282,20 @@ const REDACTED: &[(&[&str], &str)] = &[
         "the workflow outcome record, workflow lock, admin deprecate and plan membership \
          retirement (`delete_step` answers WFO05's 42501 as StepNotWritable)",
     ),
-    // Migration 356: the declared agent scopes record. The guard
-    // (`epigraph_agent_scopes_guard`, 55000) and the two maintenance verbs
-    // (`epigraph_agent_scope_grant`, `epigraph_agent_scope_revoke`, 42501 for
-    // a non-maintenance session) are reached only by a maintenance or
-    // superuser SESSION over SQL: no crate calls them (the application role
-    // holds no privilege on the table or the verbs), so no Rust arm answers
-    // the code and no caller sees it (backlog d7ee64a6).
-    (&["AGS02"], "migration 356's agent-scope guard and maintenance verbs; no Rust caller"),
+    // Migration 376: the paper key and metadata correction definers, reached only by a
+    // maintenance or superuser SESSION over SQL (the application role holds
+    // no EXECUTE), so no Rust arm answers the code (backlogs 8173292a and
+    // 3be6b9f1).
+    (
+        &[
+            "PKC01", "PKC02", "PKC03", "PKC04", "PKC05", "PKC06", "PKC07", "PKC08", "PKC09",
+        ],
+        "migration 376's paper key correction definers; no Rust caller",
+    ),
+    (
+        &["PMC01", "PMC02", "PMC03", "PMC04", "PMC05", "PMC06"],
+        "migration 376's paper title and journal correction definer; no Rust caller",
+    ),
 ];
 
 /// The registry: the reviewed message-code lists and the custom SQLSTATEs

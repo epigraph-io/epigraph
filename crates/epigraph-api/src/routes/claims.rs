@@ -3086,7 +3086,7 @@ pub async fn list_by_labels(
         epigraph_db::LabelQuery {
             labels: &labels,
             exclude_labels: &exclude_labels,
-            current_only,
+            is_current: current_only.then_some(true),
             min_truth,
             limit,
             offset,

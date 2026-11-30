@@ -355,8 +355,7 @@ impl Read {
             .len(),
             Read::MethodEvidence => {
                 MethodRepository::get_evidence_strength(&mut *conn, viewer, corpus.method)
-                    .await
-                    .map_err(epigraph_db::DbError::from)?
+                    .await?
                     .claim_count as usize
             }
         })

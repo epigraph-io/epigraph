@@ -197,6 +197,7 @@ pub async fn ingest_document(
     refuse_lineage_relationships(&extraction)?;
     refuse_bad_author_ids(&extraction)?;
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
+    let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
 
     // The ingest is handed to a task DETACHED from this request, so it needs an
     // owned viewer: a spawned task is `'static` and cannot borrow the caller's.
@@ -240,15 +241,24 @@ pub async fn ingest_document(
         choice,
     )
     .await?;
+    preflight_workflow(server, &viewer, "ingest_document", workflow_id).await?;
     // Warn-only, from the payload, before the walk detaches (backlog 72850d43).
     let atomicity = extraction_atomicity(&extraction);
     // `wait` defaults to TRUE (backlog 81d8afe0): a detached walk's failure
     // reaches only the server log, so the queued answer is the explicit
     // `wait: false` opt-in, never what a caller gets by naming nothing.
     if params.wait.unwrap_or(true) {
-        return ingest_in_request(server, &viewer, &extraction, auth, &doi, choice)
-            .await
-            .map(|r| with_atomicity(r, atomicity));
+        return ingest_in_request(
+            server,
+            &viewer,
+            &extraction,
+            auth,
+            &doi,
+            choice,
+            workflow_id,
+        )
+        .await
+        .map(|r| with_atomicity(r, atomicity));
     }
     // Nothing is written before the walk (backlog b995f117): the walk writes the
     // `papers` row on its own transaction, under the id announced here.
@@ -280,6 +290,7 @@ pub async fn ingest_document(
             auth.as_ref(),
             choice,
             Some(paper_id),
+            workflow_id,
         )
         .await
         {
@@ -393,6 +404,7 @@ pub async fn ingest_document_inline(
     // Defaults to TRUE, as in `ingest_document` above (backlog 81d8afe0).
     let wait = params.wait.unwrap_or(true);
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
+    let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
     let extraction = params.extraction;
     let doi = resolve_doi(&extraction);
     let title = extraction.source.title.clone();
@@ -422,12 +434,21 @@ pub async fn ingest_document_inline(
         choice,
     )
     .await?;
+    preflight_workflow(server, &viewer, "ingest_document_inline", workflow_id).await?;
     // Warn-only, from the payload, before the walk detaches (backlog 72850d43).
     let atomicity = extraction_atomicity(&extraction);
     if wait {
-        return ingest_in_request(server, &viewer, &extraction, auth, &doi, choice)
-            .await
-            .map(|r| with_atomicity(r, atomicity));
+        return ingest_in_request(
+            server,
+            &viewer,
+            &extraction,
+            auth,
+            &doi,
+            choice,
+            workflow_id,
+        )
+        .await
+        .map(|r| with_atomicity(r, atomicity));
     }
     // Nothing is written before the walk; see `ingest_document` above.
     let paper_id = paper.id;
@@ -450,6 +471,7 @@ pub async fn ingest_document_inline(
             auth.as_ref(),
             choice,
             Some(paper_id),
+            workflow_id,
         )
         .await
         {
@@ -492,8 +514,9 @@ async fn ingest_in_request(
     auth: Option<&epigraph_auth::AuthContext>,
     doi: &str,
     choice: epigraph_core::VisibilityChoice,
+    workflow_id: Option<Uuid>,
 ) -> Result<CallToolResult, McpError> {
-    do_ingest_document(server, viewer, extraction, auth, choice)
+    ingest_document_walk(server, viewer, extraction, auth, choice, None, workflow_id)
         .await
         .map_err(|e| McpError {
             code: e.code,
@@ -824,7 +847,64 @@ pub async fn ingest_document_spine(
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
-    do_ingest_document_spine(server, viewer, &params.extraction, auth, choice).await
+    let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
+    spine_walk(
+        server,
+        viewer,
+        &params.extraction,
+        auth,
+        choice,
+        workflow_id,
+    )
+    .await
+}
+
+/// Parse an ingest's optional `workflow_id` (backlog b7354adc): the
+/// `workflows` row the ingest follows, recorded on the paper's ingest entry.
+/// Whether the caller may read it is checked on a connection
+/// ([`preflight_workflow`], and again in the walk).
+fn parse_ingest_workflow(workflow_id: Option<&str>) -> Result<Option<Uuid>, McpError> {
+    workflow_id
+        .map(|w| {
+            Uuid::parse_str(w.trim())
+                .map_err(|_| invalid_params(format!("workflow_id {w:?} is not a UUID")))
+        })
+        .transpose()
+}
+
+/// The refusal for a `workflow_id` the ingesting agent may not read: the same
+/// words for an unknown id and for another group's workflow, so the answer is
+/// no existence oracle.
+fn unreadable_workflow(workflow_id: Uuid) -> McpError {
+    invalid_params(format!(
+        "workflow_id {workflow_id} names no workflow you can read (a `workflows` row id, as \
+         ingest_workflow or get_workflow_plan name it); nothing was written"
+    ))
+}
+
+/// Refuse, before anything is written or detached, a `workflow_id` the
+/// caller may not read, on the caller's own stamped read: the ingest is
+/// authored by the request's principal, so its reads are the caller's. The
+/// walk checks again on its own transaction, and migration 366's recorder a
+/// third time.
+async fn preflight_workflow(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    tool_name: &'static str,
+    workflow_id: Option<Uuid>,
+) -> Result<(), McpError> {
+    let Some(workflow_id) = workflow_id else {
+        return Ok(());
+    };
+    let mut read = server.read_as(viewer, tool_name).await?;
+    let readable = epigraph_db::WorkflowRepository::readable_ids(&mut read, viewer, &[workflow_id])
+        .await
+        .map_err(internal_error)?;
+    if readable.contains(&workflow_id) {
+        Ok(())
+    } else {
+        Err(unreadable_workflow(workflow_id))
+    }
 }
 
 /// Parse an ingest's `visibility` / `group_id` (docs/tenancy/claim-visibility-controls.md).
@@ -860,9 +940,12 @@ pub use epigraph_ingest::common::licence::passage_retention_permitted;
 /// `epigraph_ingest::document::builder::passage_locator`).
 ///
 /// This removes the passage from the evidence row only. A level-2 paragraph
-/// claim's own `content` is still the paragraph text (see
-/// `epigraph_ingest::document::builder::build_ingest_plan`), which is a
-/// separate decision.
+/// claim's own `content` stays the paragraph text, verbatim (see
+/// `epigraph_ingest::document::builder::build_ingest_plan`; Tier-1 extraction
+/// is verbatim by design), and stays team-scoped: migration 365 refuses
+/// (`LIC05`) every write that would make such a claim public while the paper
+/// whose ingest created it has no licence that permits retention, a
+/// public-visibility ingest of that paper included.
 ///
 /// The evidence row's `content_hash` is the hash of THIS string, so two
 /// different passages on one claim still produce two different rows.
@@ -1504,13 +1587,42 @@ pub async fn do_ingest_document_reporting(
     auth: Option<&epigraph_auth::AuthContext>,
     choice: epigraph_core::VisibilityChoice,
 ) -> Result<(CallToolResult, IngestTenancy), McpError> {
-    ingest_document_walk_reporting(server, viewer, extraction, auth, choice, None).await
+    ingest_document_walk_reporting(server, viewer, extraction, auth, choice, None, None).await
 }
 
-/// The detached handlers' walk: [`do_ingest_document`], inserting a NEW
-/// group copy of the paper under `group_copy_id`, the random id
-/// [`PaperRepository::planned`] chose and the queued answer announced (a
-/// public row's id is derived from its key either way).
+/// [`do_ingest_document`] for an ingest that follows the ingest workflow
+/// `workflow_id` (a `workflows` row id the ingesting agent may read), which
+/// the paper's ingest entry records (backlog b7354adc). A `workflow_id` the
+/// agent may not read is refused before anything is written.
+///
+/// # Errors
+/// Every error of [`do_ingest_document`], and `invalid_params` for an
+/// unreadable `workflow_id`.
+pub async fn do_ingest_document_in_workflow(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    extraction: &DocumentExtraction,
+    auth: Option<&epigraph_auth::AuthContext>,
+    choice: epigraph_core::VisibilityChoice,
+    workflow_id: Uuid,
+) -> Result<CallToolResult, McpError> {
+    ingest_document_walk(
+        server,
+        viewer,
+        extraction,
+        auth,
+        choice,
+        None,
+        Some(workflow_id),
+    )
+    .await
+}
+
+/// The handlers' walk: [`do_ingest_document`], inserting a NEW group copy of
+/// the paper under `group_copy_id` (the detached handlers pass the random id
+/// [`PaperRepository::planned`] chose and the queued answer announced; a
+/// public row's id is derived from its key either way), and recording
+/// `workflow_id` on the paper's ingest entry.
 async fn ingest_document_walk(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1518,15 +1630,25 @@ async fn ingest_document_walk(
     auth: Option<&epigraph_auth::AuthContext>,
     choice: epigraph_core::VisibilityChoice,
     group_copy_id: Option<Uuid>,
+    workflow_id: Option<Uuid>,
 ) -> Result<CallToolResult, McpError> {
-    ingest_document_walk_reporting(server, viewer, extraction, auth, choice, group_copy_id)
-        .await
-        .map(|(result, _)| result)
+    ingest_document_walk_reporting(
+        server,
+        viewer,
+        extraction,
+        auth,
+        choice,
+        group_copy_id,
+        workflow_id,
+    )
+    .await
+    .map(|(result, _)| result)
 }
 
 /// The full walk, behind [`do_ingest_document_reporting`] and
 /// [`ingest_document_walk`]: `group_copy_id` is the id a NEW group copy of the
-/// paper is inserted under (`None`: a fresh random one).
+/// paper is inserted under (`None`: a fresh random one), and `workflow_id`
+/// the ingest workflow recorded on the paper's ingest entry.
 async fn ingest_document_walk_reporting(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1534,6 +1656,7 @@ async fn ingest_document_walk_reporting(
     auth: Option<&epigraph_auth::AuthContext>,
     choice: epigraph_core::VisibilityChoice,
     group_copy_id: Option<Uuid>,
+    workflow_id: Option<Uuid>,
 ) -> Result<(CallToolResult, IngestTenancy), McpError> {
     let walk = walk_document(
         server,
@@ -1542,6 +1665,7 @@ async fn ingest_document_walk_reporting(
         auth,
         choice,
         group_copy_id,
+        workflow_id,
         IngestLevels::Full,
     )
     .await?;
@@ -1571,6 +1695,7 @@ async fn ingest_document_walk_reporting(
         converged_claims_unlabelled: walk.converged_unlabelled,
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
+        source_digest_mismatch: walk.source_digest_mismatch,
     })?;
     Ok((result, tenancy))
 }
@@ -1634,11 +1759,74 @@ struct DocumentWalk {
     embeds_queued: usize,
     claims_ds_wired: Option<usize>,
     ds_frame_id: Option<String>,
+    /// The paper already recorded another source digest
+    /// ([`record_source_digest`]).
+    source_digest_mismatch: Option<SourceDigestMismatch>,
+}
+
+/// The BLAKE3 (plain, unkeyed, lowercase hex) of a Tier-1 extraction's exact
+/// UTF-8 `source_text`: what `papers.source_digest` records (migration 377).
+/// `None` for a Tier-2 extraction (no `source_text`) and for a chunked one
+/// (`source.metadata.chapter_index`): many chunks share one paper row, and a
+/// chunk's text is not the document's, so recording the first chunk's would
+/// make every later chunk read as a different source.
+fn source_digest_of(extraction: &DocumentExtraction) -> Option<String> {
+    // The same test as `effective_pipeline_version`'s per-chapter stamp.
+    if extraction
+        .source
+        .metadata
+        .get("chapter_index")
+        .and_then(serde_json::Value::as_u64)
+        .is_some()
+    {
+        return None;
+    }
+    extraction
+        .source_text
+        .as_deref()
+        .map(|text| blake3::hash(text.as_bytes()).to_hex().to_string())
+}
+
+/// Record a Tier-1 ingest's [`source_digest_of`] on its paper row, on the
+/// walk's transaction, when the row has none
+/// (`PaperRepository::set_source_digest_if_null`). A row that already records
+/// ANOTHER digest keeps it (set once) and the ingest goes on: the answer is
+/// the mismatch, for the response, and a WARN for the detached walk whose
+/// response nobody reads.
+async fn record_source_digest(
+    conn: &mut sqlx::PgConnection,
+    extraction: &DocumentExtraction,
+    paper_id: Uuid,
+    tool_name: &str,
+) -> Result<Option<SourceDigestMismatch>, McpError> {
+    let Some(computed) = source_digest_of(extraction) else {
+        return Ok(None);
+    };
+    match PaperRepository::set_source_digest_if_null(conn, paper_id, &computed)
+        .await
+        .map_err(internal_error)?
+    {
+        epigraph_db::repos::SourceDigestSet::Set
+        | epigraph_db::repos::SourceDigestSet::Unchanged => Ok(None),
+        epigraph_db::repos::SourceDigestSet::Mismatch { stored } => {
+            tracing::warn!(
+                paper = %paper_id,
+                stored = %stored,
+                computed = %computed,
+                "{tool_name}: the paper records another source digest; it keeps the first, \
+                 and this ingest's text is not the one its digest commits to"
+            );
+            Ok(Some(SourceDigestMismatch { stored, computed }))
+        }
+    }
 }
 
 /// The document walk, at `levels`. `group_copy_id` is the id a NEW group copy
-/// of the paper is inserted under (`None`: a fresh random one).
-#[allow(clippy::too_many_lines)]
+/// of the paper is inserted under (`None`: a fresh random one); `workflow_id`
+/// is the ingest workflow the paper's ingest entry records (`None`: none).
+// Eight arguments: the two optional ids are independent inputs of one walk,
+// and every caller is in this file.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn walk_document(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1646,6 +1834,7 @@ async fn walk_document(
     auth: Option<&epigraph_auth::AuthContext>,
     choice: epigraph_core::VisibilityChoice,
     group_copy_id: Option<Uuid>,
+    workflow_id: Option<Uuid>,
     levels: IngestLevels,
 ) -> Result<DocumentWalk, McpError> {
     let tool_name = levels.tool_name();
@@ -1736,6 +1925,18 @@ async fn walk_document(
     let resolution = resolve_ingest_visibility(server, author.agent_id(), choice).await?;
     let mut tx = begin_ingest_tx(server, author, tool_name, resolution.grant()).await?;
     let decl = tx.owner_decl(agent_id, tool_name, &resolution).await?;
+    // The ingest workflow, on the walk's own stamped transaction, before any
+    // write: a workflow the ingesting agent may not read is refused here,
+    // with nothing written (the handlers already refused it in the request;
+    // this covers every other caller of the walk).
+    if let Some(workflow_id) = workflow_id {
+        let readable = epigraph_db::WorkflowRepository::exists(&mut *tx, workflow_id)
+            .await
+            .map_err(internal_error)?;
+        if !readable {
+            return Err(unreadable_workflow(workflow_id));
+        }
+    }
     // ── 2. Get-or-create the paper node, in the declared scope ──
     let paper = PaperRepository::get_or_create_stored(
         &mut tx,
@@ -1748,6 +1949,10 @@ async fn walk_document(
     .await
     .map_err(internal_error)?;
     let paper_id = paper.id;
+    // The source digest (migration 377), on this transaction, so a walk that
+    // fails records none.
+    let source_digest_mismatch =
+        record_source_digest(&mut tx, extraction, paper_id, tool_name).await?;
     // The title the row HOLDS, for the response only (backlog 288801f8): the
     // upsert is fill-only, so a re-ingest under another title keeps the stored
     // one. Evidence text and provenance keep the extraction's.
@@ -2278,6 +2483,25 @@ async fn walk_document(
     .await
     .map_err(internal_error)?;
 
+    // ── 5c. Record the ingest — INSIDE the walk ──
+    // Who ran it, the human that agent is bound to, the prompt snapshot it is
+    // running and the ingest workflow it follows, as of now (backlog
+    // b7354adc, migration 366): `GET /api/v1/papers` lists the ingest as
+    // RECORDED (`derived: false`) from it. Migration 366's recorder computes
+    // the human and the snapshot itself and keeps the FIRST record of a
+    // (paper, agent) pair, so a re-run records nothing. In this transaction,
+    // so it exists if and only if the walk committed, at the instant of the
+    // walk's edges.
+    epigraph_db::AuthoredByRepository::record_paper_ingest(
+        &mut tx,
+        paper_id,
+        agent_id,
+        workflow_id,
+        tool_name,
+    )
+    .await
+    .map_err(internal_error)?;
+
     tx.commit().await.map_err(|e| {
         crate::errors::internal_error_logged(format!("{tool_name}: could not commit"), e)
     })?;
@@ -2386,6 +2610,7 @@ async fn walk_document(
         embeds_queued: queued,
         claims_ds_wired,
         ds_frame_id,
+        source_digest_mismatch,
     })
 }
 
@@ -2864,6 +3089,19 @@ pub async fn do_ingest_document_spine(
     auth: Option<&epigraph_auth::AuthContext>,
     choice: epigraph_core::VisibilityChoice,
 ) -> Result<CallToolResult, McpError> {
+    spine_walk(server, viewer, extraction, auth, choice, None).await
+}
+
+/// [`do_ingest_document_spine`], recording `workflow_id` on the paper's
+/// ingest entry.
+async fn spine_walk(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    extraction: &DocumentExtraction,
+    auth: Option<&epigraph_auth::AuthContext>,
+    choice: epigraph_core::VisibilityChoice,
+    workflow_id: Option<Uuid>,
+) -> Result<CallToolResult, McpError> {
     let walk = walk_document(
         server,
         viewer,
@@ -2871,6 +3109,7 @@ pub async fn do_ingest_document_spine(
         auth,
         choice,
         None,
+        workflow_id,
         IngestLevels::Spine,
     )
     .await?;
@@ -2889,6 +3128,7 @@ pub async fn do_ingest_document_spine(
         converged_claims_unlabelled: walk.converged_unlabelled,
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.paragraphs_new == 0 && walk.paragraphs_converged > 0,
+        source_digest_mismatch: walk.source_digest_mismatch,
     })
 }
 

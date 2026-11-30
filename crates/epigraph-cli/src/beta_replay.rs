@@ -58,6 +58,8 @@
 //!   `ds_auto::auto_wire_ds_for_claim` (the creation BBA of `submit_claim` /
 //!   `memorize`) and `ds_auto::auto_wire_ds_batch` (batch ingest's
 //!   self-assertion, `epigraph_engine::source_dependence::INGEST_ASSERTION_METHOD`).
+//!   A `dedup_moved` slot (migration 372: a dedup repair re-keyed such a row
+//!   onto its canonical past a retracted row) does not change that shape.
 //!   Every `auto_wire` evidence write (`auto_wire_ds_update`) files under the
 //!   evidence row's slot (`slot_kind = 'evidence'`, migration 267; its
 //!   perspective before 267);
@@ -73,7 +75,7 @@
 //! Left out by default ([`DEFAULT_EXCLUDED_METHODS`]), and counted by label in
 //! the report:
 //!
-//! * `truth_value_seed` rows (`epigraph_mcp::tools::ds_auto::TRUTH_VALUE_SEED_METHOD`):
+//! * `truth_value_seed` rows (`epigraph_service::ds_auto::TRUTH_VALUE_SEED_METHOD`):
 //!   the claim's authored `truth_value` restated as a BBA. It is a prior, not
 //!   evidence; the Beta track has its own prior, and `update_with_evidence`,
 //!   which writes the seed, does not count it live;
@@ -182,7 +184,7 @@ pub const INGEST_TEMPLATE_LABEL: &str = "ingest_template";
 /// module documentation for why each one is a prior or a placeholder, not
 /// evidence.
 pub const DEFAULT_EXCLUDED_METHODS: [&str; 4] = [
-    epigraph_mcp::tools::ds_auto::TRUTH_VALUE_SEED_METHOD,
+    epigraph_service::ds_auto::TRUTH_VALUE_SEED_METHOD,
     CREATION_LABEL,
     "prior",
     INGEST_TEMPLATE_LABEL,
@@ -372,7 +374,7 @@ async fn fold_inputs(
         "SELECT mf.claim_id, \
                 CASE WHEN {template} THEN '{INGEST_TEMPLATE_LABEL}' \
                      WHEN mf.combination_method = 'auto_wire' AND mf.perspective_id IS NULL \
-                          AND mf.slot_id IS NULL \
+                          AND (mf.slot_id IS NULL OR mf.slot_kind = 'dedup_moved') \
                           THEN '{CREATION_LABEL}' \
                      WHEN mf.combination_method = 'auto_wire' AND EXISTS ( \
                           SELECT 1 FROM evidence e WHERE e.id = mf.evidence_id \

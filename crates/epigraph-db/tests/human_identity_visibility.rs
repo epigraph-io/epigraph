@@ -1408,7 +1408,8 @@ async fn only_an_agents_own_assertion_names_its_human(pool: PgPool) {
     // (1) leaks#1 (a): the stranger links P -supports-> T. The edge writers
     // (`edge_factor.rs::auto_wire_ds_for_edge`, REST and MCP) file the edge
     // factor on T, attributed to P's AUTHOR, with T's visibility and a fresh
-    // `created_at` (`store_keyed`'s `created_at = NOW()` on every re-wire).
+    // `created_at` (`store_keyed`'s `created_at = NOW()` on every write that
+    // changes the row).
     let edge: Uuid = sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
          VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",

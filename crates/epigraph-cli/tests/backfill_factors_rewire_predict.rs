@@ -859,8 +859,11 @@ async fn predict_converges_on_a_cycle_and_equals_the_apply(pool: PgPool) {
 /// * `d_row_other` (P0 − M_s): ~0 for the `r173` row (it IS the wire from the
 ///   source's pre-move interval) and large for the pre-#401 row; `d_row_cal`
 ///   (P1 − P0) is the move itself, non-zero;
-/// * `ow_clamped`: set only on the edge whose source stores an open-world
-///   mass wider than its interval;
+/// * `ow_clamped`: follows the open-world mass the wire takes, not the raw
+///   column: a source storing an open-world mass wider than its interval is
+///   flagged only when edge restriction reads the stored value
+///   (`EDGE_RESTRICTION_READS_OPEN_WORLD`), and never on a closed-world
+///   source;
 /// * `not_selectable`: an edge sourced at the moved claim, holding a live
 ///   row, but no longer in force, is counted, not silently skipped;
 /// * `d_edge_belief` / `d_edge_plausibility`: on a fresh target R is the
@@ -874,14 +877,11 @@ async fn predict_reports_row_components_movers_and_unselectable_edges(pool: PgPo
     let ch = chain(&pool, &viewer).await;
     let author = seed_agent(&pool, "predict-report").await;
     let frame = binary_frame(&pool, &viewer).await;
-    // A source whose stored open-world mass (0.999) exceeds its interval's
-    // width, wired and then moved like `a`.
+    // A source wired and then moved like `a`, whose stored open-world mass
+    // (0.999, set after the move: the move's refold writes the fold's own
+    // open-world mass, 0 for this closed-world BBA) exceeds its interval's
+    // width.
     let wide = fresh_claim(&pool, &viewer, author, frame, "wide ow", EVIDENCE_A).await;
-    sqlx::query("UPDATE claims SET open_world_mass = 0.999 WHERE id = $1")
-        .bind(wide)
-        .execute(&pool)
-        .await
-        .unwrap();
     let y = fresh_claim(
         &pool,
         &viewer,
@@ -913,6 +913,11 @@ async fn predict_reports_row_components_movers_and_unselectable_edges(pool: PgPo
     .unwrap();
     let mut wave = ch.wave.clone();
     wave.push(move_claim(&pool, &viewer, wide, EVIDENCE_B).await);
+    sqlx::query("UPDATE claims SET open_world_mass = 0.999 WHERE id = $1")
+        .bind(wide)
+        .execute(&pool)
+        .await
+        .unwrap();
     let stored_b = cache(&pool, ch.b).await;
 
     let report = predict(&pool, &viewer, &wave).await;
@@ -950,7 +955,13 @@ async fn predict_reports_row_components_movers_and_unselectable_edges(pool: PgPo
         "PREMISE: ow exceeds the width {}",
         pl - bel
     );
-    assert!(wide_e.ow_clamped, "{wide_e:?}");
+    // Edge restriction reads the stored value closed-world, so the wire
+    // takes 0 for it and clamps nothing: the raw column is not flagged.
+    assert_eq!(
+        wide_e.ow_clamped,
+        epigraph_engine::edge_factor::EDGE_RESTRICTION_READS_OPEN_WORLD,
+        "{wide_e:?}"
+    );
     assert_eq!(wide_e.outcome, "rewire", "{wide_e:?}");
     assert!(
         report.edges.iter().all(|e| e.edge_id != gone),

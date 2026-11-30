@@ -44,6 +44,15 @@ async fn a_database_at_head_boots(pool: PgPool) {
 /// database below 354 that holds harvester rows, see 354's header.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_below_354_boots(pool: PgPool) {
+    // 370 re-states two of 354's bodies, so its undo runs first.
+    let undo_370 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/370-undo.sql"),
+    )
+    .expect("370-undo.sql");
+    sqlx::raw_sql(&undo_370)
+        .execute(&pool)
+        .await
+        .expect("the 370 undo applies at head");
     let undo = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/354-undo.sql"),
     )
@@ -222,5 +231,70 @@ async fn a_database_with_240_undone_still_boots(pool: PgPool) {
     assert!(
         state.assert_tenancy_triggers_armed().await.is_ok(),
         "240's triggers must be required only where one of 240's functions says 240 ran"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Migration 368's tier: a workflow row's own edges follow its re-tenant
+// ---------------------------------------------------------------------------
+//
+// A dropped re-meet trigger errors nowhere: a workflow is moved or narrowed
+// and the edges that name it stay readable to its old readers.
+
+/// Dropped, with its function still installed: refused, and named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dropped_368_trigger_is_refused(pool: PgPool) {
+    sqlx::query("DROP TRIGGER workflows_edges_inherit_tenancy ON public.workflows")
+        .execute(&pool)
+        .await
+        .expect("drop the 368 trigger");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    let msg = state
+        .assert_tenancy_triggers_armed()
+        .await
+        .expect_err("a database at 368 without its re-meet trigger must not serve")
+        .to_string();
+    assert!(
+        msg.contains("workflows.workflows_edges_inherit_tenancy"),
+        "the refusal must name workflows.workflows_edges_inherit_tenancy; got: {msg}"
+    );
+}
+
+/// Disabled (present, `tgenabled = 'D'`): refused by the enabled-ness check,
+/// which the trigger's `%_inherit_tenancy` name puts it under.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_disabled_368_trigger_is_refused(pool: PgPool) {
+    sqlx::query("ALTER TABLE public.workflows DISABLE TRIGGER workflows_edges_inherit_tenancy")
+        .execute(&pool)
+        .await
+        .expect("disable the 368 trigger");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    let msg = state
+        .assert_tenancy_triggers_armed()
+        .await
+        .expect_err("a disabled 368 trigger must not serve")
+        .to_string();
+    assert!(
+        msg.contains("workflows_edges_inherit_tenancy"),
+        "the refusal must name workflows_edges_inherit_tenancy; got: {msg}"
+    );
+}
+
+/// The discriminator: a database with 368 undone by its documented runbook is
+/// behind, not broken, and boots.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_database_with_368_undone_still_boots(pool: PgPool) {
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/368-undo.sql"),
+    )
+    .expect("368-undo.sql");
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("run 368's undo");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    assert!(
+        state.assert_tenancy_triggers_armed().await.is_ok(),
+        "368's trigger must be required only where 368's function says 368 ran"
     );
 }

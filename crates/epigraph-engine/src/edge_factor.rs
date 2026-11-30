@@ -85,10 +85,8 @@ pub async fn auto_wire_ds_for_edge(
         return Ok(EdgeFactorOutcome::NonEpistemic);
     }
 
-    let source_row: Option<(Option<f64>, Option<f64>, Option<f64>)> =
-        sqlx::query_as("SELECT belief, plausibility, open_world_mass FROM claims WHERE id = $1")
-            .bind(source_id)
-            .fetch_optional(&mut *conn)
+    let source_row =
+        epigraph_db::ClaimRepository::edge_source_interval(&mut *conn, viewer, source_id)
             .await
             .map_err(|e| format!("fetch source interval: {e}"))?;
     let Some((Some(bel), Some(pl), ow_opt)) = source_row else {
@@ -258,6 +256,49 @@ pub fn build_edge_bba(
     }
 }
 
+/// Whether edge restriction reads a source's STORED `claims.open_world_mass`.
+///
+/// `false`: a stored value (`Some`) is read as 0, closed-world, exactly what
+/// every edge factor was built from while nothing wrote the column (every row
+/// held its 0.0 default). The column now carries the fold's open-world mass
+/// (backlog 9ad84331), but this reader cannot take it as ignorance yet:
+///
+/// * CDST plausibility counts positive focal elements only, so a source's
+///   complement mass already lies in `1 − Pl`, which
+///   [`EpistemicInterval::to_mass_function`] emits as mass on FALSE, while the
+///   interval clamps the stored value into `Pl − Bel` and relabels that much
+///   closed-world ignorance as open-world;
+/// * the edge BBA carries the relabelled part as `m(Ω, ~)`, which the
+///   Dempster fold counts as conflict against every positive element of the
+///   target and normalises away (`epigraph-ds`
+///   `conflict_ratchet_regression::reserved_open_world_mass_survives_only_as_missing_intersect_missing`).
+///
+/// Together they make an edge from a source with complement mass MORE
+/// assertive than the closed-world reading, not more ignorant. How an edge
+/// BBA should carry a source's open-world mass is a separate decision; until
+/// it is made this stays `false`, and wire, predict, backfill and audit all
+/// read through [`restrict_edge_source`], so they agree.
+pub const EDGE_RESTRICTION_READS_OPEN_WORLD: bool = false;
+
+/// The open-world mass edge restriction takes for a source with cached
+/// `(bel, pl)` and stored `open_world_mass` `ow_opt`: no stored value is
+/// `profile`'s default fraction of `Pl − Bel`; a stored one is that value
+/// when [`EDGE_RESTRICTION_READS_OPEN_WORLD`] holds and 0 otherwise.
+#[must_use]
+pub fn edge_source_open_world(
+    bel: f64,
+    pl: f64,
+    ow_opt: Option<f64>,
+    profile: &BeliefProfile,
+) -> f64 {
+    match ow_opt {
+        None => (pl - bel).max(0.0) * profile.edge_factor.open_world_fraction_default,
+        Some(ow) if EDGE_RESTRICTION_READS_OPEN_WORLD => ow,
+        // belief-profile: allow-literal (no open-world mass while the gate is off)
+        Some(_) => 0.0,
+    }
+}
+
 /// The first half of [`build_edge_bba`]: restrict the source interval
 /// through the relationship's transmission factor and apply the vacuous test.
 #[must_use]
@@ -269,11 +310,8 @@ pub fn restrict_edge_source(
     let restriction =
         restriction_kind_with_profile(relationship, &RestrictionProfile::scientific());
     let (bel, pl, ow_opt) = source;
-    let source_interval = EpistemicInterval::new(
-        bel,
-        pl,
-        ow_opt.unwrap_or((pl - bel).max(0.0) * profile.edge_factor.open_world_fraction_default),
-    );
+    let source_interval =
+        EpistemicInterval::new(bel, pl, edge_source_open_world(bel, pl, ow_opt, profile));
 
     // Extract the restriction transmission factor `f`. This is the baseline
     // per-BBA reliability before locality composition. (`f` is ALSO folded
@@ -874,6 +912,9 @@ pub struct CombinedBeliefPreview {
     pub pignistic_prob: f64,
     pub conflict_k: f64,
     pub missing_mass: f64,
+    /// `epigraph_ds::measures::open_world_mass` of the fold (backlog
+    /// 9ad84331): every complement element, not only `missing_mass`'s `m(Ω, ~)`.
+    pub open_world_mass: f64,
     /// CDST classification label, only computed on the canonical binary
     /// frame (mirrors the `frame.id == BINARY_FRAME_NAME` gate in
     /// `recompute_combined_belief`), except that a vacated cache (ruling
@@ -1237,11 +1278,18 @@ pub fn is_known_evidence_type_key_in(key: &str, profile: &BeliefProfile) -> bool
 /// does. Every known tag is lowercase, so a known tag folds the same way in
 /// both.
 ///
-/// `intra_methodological_overlap` is left out on purpose: no write path emits
-/// it yet, and it is 28 characters against the column's `varchar(20)`
-/// (migration 045; `epigraph-mcp`'s `LOCALITY_TAG_MAX_CHARS`), so storing it
-/// fails.
-pub const KNOWN_LOCALITY_TAGS: &[&str] = &["cross", "intra", "intra_self_cite", "unknown"];
+/// `intra_methodological_overlap` (28 characters) is the tag a non-DOI intra
+/// heuristic is to write (backlog 14c03c71). Migration 228 widened the column
+/// from 045's `varchar(20)` to `varchar(64)` (`epigraph-mcp`'s
+/// `LOCALITY_TAG_MAX_CHARS`), so it is stored as given, and the fold treats it
+/// as intra because it begins with `intra`.
+pub const KNOWN_LOCALITY_TAGS: &[&str] = &[
+    "cross",
+    "intra",
+    "intra_methodological_overlap",
+    "intra_self_cite",
+    "unknown",
+];
 
 /// Whether `tag` is in [`KNOWN_LOCALITY_TAGS`]. A tag outside it is stored
 /// as given and never refused: a misspelt intra tag (`self-cite`) just
@@ -1548,6 +1596,7 @@ async fn preview_of_combined(
         pignistic_prob: betp,
         conflict_k: conflict,
         missing_mass: missing,
+        open_world_mass: measures::open_world_mass(combined),
         classification,
     })
 }
@@ -1723,6 +1772,7 @@ async fn recompute_combined_belief(
             mass_on_empty: preview.conflict_k,
             pignistic_prob: Some(preview.pignistic_prob),
             mass_on_missing: preview.missing_mass,
+            open_world_mass: preview.open_world_mass,
             belief_frame_id: Some(frame_id),
         },
     )
@@ -2423,9 +2473,7 @@ pub async fn vacate_refusal(
     let Some(role) = roles.get(&claim_id).copied() else {
         return Ok(Some(VacateOutcome::NotVisible));
     };
-    let current: Option<bool> = sqlx::query_scalar("SELECT is_current FROM claims WHERE id = $1")
-        .bind(claim_id)
-        .fetch_optional(&mut *conn)
+    let current = epigraph_db::ClaimRepository::is_current_conn(&mut *conn, viewer, claim_id)
         .await
         .map_err(|e| format!("is_current: {e}"))?;
     match current {
@@ -2473,6 +2521,7 @@ async fn write_atom_cache(
             mass_on_empty: interval.mass_on_conflict(),
             pignistic_prob: Some(interval.pignistic_prob()),
             mass_on_missing: interval.mass_on_missing(),
+            open_world_mass: interval.open_world_mass(),
             belief_frame_id: Some(binary),
         },
     )
@@ -2541,7 +2590,7 @@ async fn ensure_binary_frame_row(
     // `23505` (a lost first-creation race, or a same-named frame the viewer
     // cannot see) would abort the caller's transaction, fail the fallback with
     // `25P02`, and turn the caller's COMMIT into a silent ROLLBACK. Same shape
-    // and reason as `epigraph_mcp::tools::ds_auto::ensure_axis_frame`.
+    // and reason as `epigraph_service::ds_auto::ensure_axis_frame`.
     let mut sp = conn
         .begin()
         .await
@@ -2578,7 +2627,7 @@ async fn ensure_binary_frame_row(
 /// The row is checked before it is used: its name must be
 /// [`CLAIM_VALIDITY_FRAME_NAME`] and its ordered hypotheses
 /// [`CLAIM_VALIDITY_HYPOTHESES`] (a frame denotes one ordered axis, as in
-/// `epigraph_mcp::tools::ds_auto::ensure_axis_frame`). A missing or different
+/// `epigraph_service::ds_auto::ensure_axis_frame`). A missing or different
 /// row is an error, so a caller refuses before it writes anything. A frame
 /// some caller NAMED `claim_validity` under another id is never consulted.
 ///

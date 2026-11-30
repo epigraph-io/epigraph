@@ -76,6 +76,16 @@ Two consequences the rest of this plan is built on:
    `D-PR17-maintenance-lease-coupling-is-a-convention` (§2.2.4). Making that structural is
    the highest-value item in this plan that nobody has scheduled.
 
+**End state (ruling 98b19197, 2026-11-24; backlog 99242548).** This paragraph postdates the
+`be04aabd` snapshot above. Both read layers are permanent defence in depth, and neither is
+deleted once §2.1 drains: the Rust `Viewer::splice` predicates stay the application's
+enforcement boundary, and RLS guards every other role (a `pg_dump` as a non-member, a
+maintenance session, a second application). Step 11d stays gated on BOTH ratchets reaching
+zero: `HIGH_WATER` in `crates/epigraph-db/tests/no_unscoped_pool.rs` (API routes) and
+`HIGH_WATER` in `crates/epigraph-mcp/tests/raw_pool_register.rs` (MCP). The conversion tail
+is tracked by backlog 30c84267 (API routes) and 4cbd4192 (MCP and engine residuals). The
+same ruling is recorded in `docs/tenancy.md` ("Row-level security, and who may declassify").
+
 ---
 
 ## §2 — Critical path: conversion → FORCE-correctness → 11d → deploy

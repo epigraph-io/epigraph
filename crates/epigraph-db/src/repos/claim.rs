@@ -13,6 +13,10 @@ use sqlx::PgPool;
 use tracing::instrument;
 use uuid::Uuid;
 
+/// A claim's cached `(belief, plausibility, open_world_mass)`, each NULL when
+/// never combined: what [`ClaimRepository::edge_source_interval`] returns.
+pub type EdgeSourceInterval = (Option<f64>, Option<f64>, Option<f64>);
+
 /// Repository for Claim operations
 pub struct ClaimRepository;
 
@@ -292,8 +296,10 @@ pub struct LabelQuery<'a> {
     pub labels: &'a [String],
     /// Drop any claim whose labels intersect these (`&&` overlap). Empty = no exclusion.
     pub exclude_labels: &'a [String],
-    /// Restrict to `is_current = true`, dropping superseded rows.
-    pub current_only: bool,
+    /// Retirement-state filter: `Some(true)` keeps current claims only,
+    /// `Some(false)` superseded/retired ones only, `None` both. Same
+    /// convention as [`ClaimRepository::list_by_belief_range`]'s `is_current`.
+    pub is_current: Option<bool>,
     /// Minimum `truth_value`.
     pub min_truth: f64,
     /// Max rows returned.
@@ -313,7 +319,7 @@ impl Default for LabelQuery<'_> {
         Self {
             labels: &[],
             exclude_labels: &[],
-            current_only: false,
+            is_current: None,
             min_truth: 0.0,
             limit: 100,
             offset: 0,
@@ -322,22 +328,28 @@ impl Default for LabelQuery<'_> {
     }
 }
 
-/// A keyset position in [`ClaimRepository::list_by_labels`]'s
-/// `(created_at DESC, id DESC)` order: the last row of the previous page.
+/// A keyset position in a `(created_at DESC, id DESC)` order: the last row
+/// of the previous page. Any list read in that order can page by it
+/// ([`ClaimRepository::list_by_labels`] was the first; the claim-context and
+/// recall-event reads and the REST `Page<T>` endpoints use it too).
 ///
 /// Callers see it only as the opaque token from [`Self::encode`], which the
-/// REST `GET /api/v1/claims/by-labels` and MCP `query_claims_by_label`
-/// surfaces hand out as the next-page cursor and accept back as `after`.
-/// A token names a row the caller was already served, and a forged one
-/// only moves the starting point of a read that stays viewer-filtered.
+/// REST and MCP surfaces hand out as the next-page cursor and accept back as
+/// `after`. A token names a row the caller was already served, and a forged
+/// one only moves the starting point of a read that stays viewer-filtered,
+/// so it is not signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LabelCursor {
+pub struct KeysetPosition {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub id: Uuid,
 }
 
-/// Version prefix of [`LabelCursor`]'s token, so a later format can be told
-/// apart (and an old one refused) rather than half-parsed.
+/// The name [`KeysetPosition`] had while `list_by_labels` was its only
+/// reader. The same type, kept so existing callers compile unchanged.
+pub type LabelCursor = KeysetPosition;
+
+/// Version prefix of [`KeysetPosition`]'s token, so a later format can be
+/// told apart (and an old one refused) rather than half-parsed.
 const LABEL_CURSOR_PREFIX: &str = "k1.";
 
 /// Postgres `timestamptz`'s earliest value (4714-11-24 00:00 BC UTC) in Unix
@@ -348,7 +360,7 @@ const LABEL_CURSOR_PREFIX: &str = "k1.";
 /// so only the lower edge needs checking.
 const PG_TIMESTAMPTZ_MIN_MICROS: i64 = -210_866_803_200_000_000;
 
-impl LabelCursor {
+impl KeysetPosition {
     /// The cursor of `claim`, the last row of a page.
     #[must_use]
     pub fn of(claim: &Claim) -> Self {
@@ -1029,6 +1041,23 @@ pub struct DedupRepair {
     /// retracted row holds its key (ruling R-103), so the copy can neither
     /// move onto it nor be dropped in its favour.
     pub kept_on_duplicate_by_retracted_holder: Vec<Uuid>,
+    /// The duplicate's LIVE non-edge rows (part 3) whose key the canonical
+    /// holds only with a RETRACTED row, moved onto the canonical RE-KEYED on
+    /// the slot `('dedup_moved', <duplicate>)` (migration 372, backlog
+    /// f592b351): the retracted row keeps its key, and the live evidence is
+    /// folded on the canonical instead of on no claim. Each is also in
+    /// [`Self::pooled_bbas`]; the revert record names its original key.
+    pub rekeyed_bbas: Vec<Uuid>,
+    /// The duplicate's LIVE non-edge rows whose key the canonical holds only
+    /// with a RETRACTED row but which cannot be re-keyed, left on the
+    /// duplicate (they are in [`Self::kept_on_duplicate`] too): a row that
+    /// already carries a perspective or a slot (migration 267 allows one of
+    /// the two, never both), an unslotted `edge_factor` row, whose cache
+    /// admissibility is read off its having no perspective and no slot, or a
+    /// row with no source agent. Also every live row ALREADY on a
+    /// `dedup_moved` slot: an earlier repair moved it onto this claim, and no
+    /// later repair moves it again (its own un-mark expects it here).
+    pub live_rows_left_on_duplicate: Vec<Uuid>,
     /// The canonical has an in-force `decomposes_to` out-edge, so nothing was
     /// pooled onto it.
     pub canonical_is_compound: bool,
@@ -1051,6 +1080,26 @@ pub struct MovedBba {
     pub visibility: String,
     /// Its `writer_owned` on the duplicate.
     pub writer_owned: bool,
+    /// Set when the repair RE-KEYED the row onto the canonical's
+    /// `('dedup_moved', <duplicate>)` slot (migration 372, backlog f592b351):
+    /// the key columns it had on the duplicate, which an un-mark restores.
+    /// Absent from a record written before 372 and for every row moved at
+    /// its own key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(skip)]
+    pub rekeyed_from: Option<BbaKeyColumns>,
+}
+
+/// The key columns of a BBA besides (claim, frame, source agent): what a
+/// re-keyed row had on the duplicate ([`MovedBba::rekeyed_from`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BbaKeyColumns {
+    /// `perspective_id`.
+    pub perspective_id: Option<Uuid>,
+    /// `slot_kind`.
+    pub slot_kind: Option<String>,
+    /// `slot_id`.
+    pub slot_id: Option<Uuid>,
 }
 
 /// An edge the dedup repair re-pointed, with its tenancy before the move (the
@@ -1205,6 +1254,19 @@ pub const DUPLICATE_IDENTITY_RELATIONSHIP: &str = "same_as";
 /// with this key is a dedup's record; a `same_as` edge without it is somebody's
 /// assertion and no dedup reads or retracts it.
 pub const DUPLICATE_IDENTITY_PROPERTY: &str = "dedup";
+
+/// The transaction-local setting a writer of a dedup identity edge declares
+/// (`on`) around its own INSERT. Migration 369's `edges_dedup_identity_guard`
+/// refuses (`DIE01`) any INSERT carrying [`DUPLICATE_IDENTITY_PROPERTY`], any
+/// UPDATE that adds the key or changes its value, and any UPDATE that moves
+/// (endpoints or relationship) or revives (`valid_to` back to NULL or into the
+/// future) a keyed `same_as` row, on a transaction that has not declared it;
+/// there is no privileged arm. Only the dedup act's
+/// writer (`mark_duplicate_act`) and the legacy backfill
+/// ([`ClaimRepository::backfill_legacy_dedup_identity_edges_conn`]) declare
+/// it, each inside a savepoint of its own that clears it again, so no other
+/// write of the caller's transaction can carry the key.
+pub const DEDUP_IDENTITY_SETTING: &str = "epigraph.dedup_identity_edge";
 
 /// Whether an application edge write's `properties` carry
 /// [`DUPLICATE_IDENTITY_PROPERTY`]. That key marks a dedup act's identity edge,
@@ -2937,6 +2999,61 @@ impl ClaimRepository {
         }
         let row: Option<ClaimBeliefColumns> = q.fetch_optional(executor).await?;
         Ok(row)
+    }
+
+    /// The cached interval an epistemic edge's BBA is built from: the source
+    /// claim's `(belief, plausibility, open_world_mass)`, each NULL when never
+    /// combined. `None` when the claim does not exist or the viewer cannot
+    /// read it.
+    ///
+    /// `edge_factor::auto_wire_ds_for_edge` ran this inline on its caller's
+    /// connection until backlog c6a964f8. Its callers hand it the viewer their
+    /// connection is stamped with (or the maintenance bypass viewer), so the
+    /// spliced predicate agrees with row security and filters nothing the
+    /// connection could see.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn edge_source_interval(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<EdgeSourceInterval>, DbError> {
+        let sql = viewer.splice(
+            "SELECT belief, plausibility, open_world_mass FROM claims \
+             WHERE id = $1 /* {VISIBILITY:claims} */",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, EdgeSourceInterval>(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(&mut *conn).await?)
+    }
+
+    /// The claim's `is_current`, or `None` when it does not exist or the
+    /// viewer cannot read it. `edge_factor::vacate_refusal` ran this inline
+    /// until backlog c6a964f8, right after a viewer-filtered role read of the
+    /// same claim.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn is_current_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<bool>, DbError> {
+        let sql = viewer.splice(
+            "SELECT is_current FROM claims WHERE id = $1 /* {VISIBILITY:claims} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(&mut *conn).await?)
     }
 
     /// The scalar an epistemic quality gate (`min_truth`) should compare
@@ -6604,8 +6721,8 @@ impl ClaimRepository {
     /// - `exclude_labels`: drop any claim whose label set intersects this
     ///   collection (PostgreSQL `&&` overlap operator). Empty slice = no
     ///   exclusion.
-    /// - `current_only`: when true, restrict to `is_current = true` (drops
-    ///   superseded rows).
+    /// - `is_current`: `Some(true)` restricts to current claims (drops
+    ///   superseded rows), `Some(false)` to superseded ones, `None` keeps both.
     ///
     /// # Returns
     /// Pairs of `(Claim, labels)`. The returned `Claim` carries the row's
@@ -6621,7 +6738,7 @@ impl ClaimRepository {
         let LabelQuery {
             labels,
             exclude_labels,
-            current_only,
+            is_current,
             min_truth,
             limit,
             offset,
@@ -6644,7 +6761,7 @@ impl ClaimRepository {
             WHERE c.labels @> $1
               AND ($2 <= 0 OR (c.truth_value >= $2 AND NOT {compound}))
               AND ($3::text[] = '{{}}'::text[] OR NOT (c.labels && $3))
-              AND ($4 = false OR COALESCE(c.is_current, true) = true)
+              AND ($4::bool IS NULL OR COALESCE(c.is_current, true) = $4)
               AND ($7::timestamptz IS NULL OR (c.created_at, c.id) < ($7::timestamptz, $8::uuid))
               /* {{VISIBILITY:c}} */
             ORDER BY c.created_at DESC, c.id DESC
@@ -6660,7 +6777,7 @@ impl ClaimRepository {
             .bind(labels)
             .bind(min_truth)
             .bind(exclude_labels)
-            .bind(current_only)
+            .bind(is_current)
             .bind(limit)
             .bind(offset)
             .bind(after.map(|a| a.created_at))
@@ -9378,7 +9495,9 @@ impl ClaimRepository {
     ///   row of `update_with_evidence` or `report_workflow_outcome`. An
     ///   `auto_wire` row with neither is a creation BBA (`submit_claim`,
     ///   `memorize`, batch ingest), the claim's prior, which no live writer
-    ///   counts.
+    ///   counts. A `dedup_moved` slot (migration 372) is not a slot here: it
+    ///   is a creation row a dedup repair re-keyed onto its canonical past a
+    ///   retracted row, still the prior it was.
     ///
     /// The hypothesis index is the claim's CURRENT `claim_frames` index on the
     /// row's frame (`None` when it has none; such a row counts nothing).
@@ -9408,7 +9527,9 @@ impl ClaimRepository {
                     AND {not_retracted} AND NOT {cached} \
                     AND (mf.combination_method = ANY($2::text[]) \
                          OR (mf.combination_method = 'auto_wire' \
-                             AND (mf.perspective_id IS NOT NULL OR mf.slot_id IS NOT NULL))) \
+                             AND (mf.perspective_id IS NOT NULL \
+                                  OR (mf.slot_id IS NOT NULL \
+                                      AND mf.slot_kind IS DISTINCT FROM 'dedup_moved')))) \
                     /* {{VISIBILITY:mf}} */ \
                   ORDER BY mf.created_at, mf.id"
             ),
@@ -9522,9 +9643,10 @@ impl ClaimRepository {
     /// compares vectors that were never comparable, and on a corpus embedded
     /// only at 3072 it silently returns NO pairs at all — which every caller
     /// that reads "no pair" as "far apart" would report as a perfectly diverse
-    /// result set. `recall_with_context` chooses its dim at runtime
-    /// (`detect_centroid_dim`), which is why this parameter exists rather than
-    /// the column being hardcoded as it was when this function had no callers.
+    /// result set. `recall_with_context` once chose its dim at runtime, which
+    /// is why this parameter exists rather than the column being hardcoded as
+    /// it was when this function had no callers; online recall is 1536-only
+    /// since backlog c54590e7, and the dim stays a parameter for offline use.
     ///
     /// # An unmeasurable pair is ABSENT from the result, never distance 0
     ///
@@ -10434,6 +10556,10 @@ impl ClaimRepository {
                 reason: format!("legacy identity backfill: provenance does not serialize: {e}"),
             })?;
         let duplicate_ids: Vec<Uuid> = selected.iter().map(|(d, _)| *d).collect();
+        // Migration 369: this INSERT is the one write of `tx` that carries the
+        // dedup identity key, declared for it alone (`tx` rolls the setting
+        // back with everything else on an error).
+        declare_dedup_identity(&mut tx, true).await?;
         let written: Vec<(Uuid, Uuid)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
              INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties)
@@ -10455,6 +10581,7 @@ impl ClaimRepository {
         .bind(&provenance_json)
         .fetch_all(&mut *tx)
         .await?;
+        declare_dedup_identity(&mut tx, false).await?;
         tx.commit().await?;
         for d in &mut out.duplicates {
             d.identity_edge = written
@@ -14138,6 +14265,7 @@ async fn mark_duplicate_act(
     canon_uuid: Uuid,
     provenance: &DuplicateProvenance,
 ) -> Result<Uuid, DbError> {
+    use sqlx::Acquire;
     if dup_uuid == canon_uuid {
         // Input: a claim cannot be its own duplicate.
         return Err(DbError::Refused {
@@ -14243,8 +14371,14 @@ async fn mark_duplicate_act(
     .bind(&provenance_json)
     .fetch_one(&mut *conn)
     .await?;
-    crate::repos::edge::EdgeRepository::create_signed_conn(
-        &mut *conn,
+    // Migration 369 refuses the key on any write whose transaction has not
+    // declared itself the act: declared here for this INSERT alone, inside a
+    // savepoint of its own, so an error rolls the declaration back with the
+    // INSERT and no later write of the caller's transaction can carry it.
+    let mut sp = conn.begin().await?;
+    declare_dedup_identity(&mut sp, true).await?;
+    let edge = crate::repos::edge::EdgeRepository::create_signed_conn(
+        &mut sp,
         key,
         dup_uuid,
         "claim",
@@ -14255,7 +14389,23 @@ async fn mark_duplicate_act(
         None,
         None,
     )
-    .await
+    .await?;
+    declare_dedup_identity(&mut sp, false).await?;
+    sp.commit().await?;
+    Ok(edge)
+}
+
+/// Declare [`DEDUP_IDENTITY_SETTING`] on `conn`'s transaction (`on`) or clear
+/// it (`off`). Only the dedup act's identity-edge writer
+/// ([`mark_duplicate_act`]) and the legacy backfill call it, each around its
+/// own single INSERT.
+async fn declare_dedup_identity(conn: &mut sqlx::PgConnection, on: bool) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+        .bind(DEDUP_IDENTITY_SETTING)
+        .bind(if on { "on" } else { "" })
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// The dedup's repair of the edge and derived-record layers, unchecked: the
@@ -14606,6 +14756,8 @@ async fn repair_marked_duplicate(
              SELECT mf.id FROM mass_functions mf
               WHERE mf.claim_id = $2 AND {poolable_sql}
                 AND NOT EXISTS ({CANONICAL_HOLDS_KEY_SQL})
+                AND NOT EXISTS ({CANONICAL_HOLDS_LIVE_TWIN_SQL})
+                AND mf.slot_kind IS DISTINCT FROM 'dedup_moved'
               ORDER BY mf.id"#
         ))
         .bind(canon_uuid)
@@ -14613,8 +14765,55 @@ async fn repair_marked_duplicate(
         .fetch_all(&mut *conn)
         .await?
     };
+    // Backlog f592b351: the duplicate's LIVE poolable rows whose key the
+    // canonical holds only with a RETRACTED row, and of whose view the
+    // canonical holds no live twin (`CANONICAL_HOLDS_LIVE_TWIN_SQL`: a live
+    // row at the key, or, for an unslotted row, a live `dedup_moved` row of
+    // the same source and frame an earlier repair moved there). The retracted
+    // row keeps its key (ruling R-103); a row with no perspective, no slot and
+    // a source agent moves anyway, re-keyed onto the slot ('dedup_moved',
+    // dup) (part 3), and every other such row stays on the duplicate and is
+    // reported. An unslotted `edge_factor` row stays too: the cache
+    // admissibility rule (`derivation_scope::cache_admissible_predicate`,
+    // mirrored by migration 267's foreign-cache definer) admits it for having
+    // no perspective and no slot, so a slot would change how it is folded.
+    // A live row already on a `dedup_moved` slot is reported here as well: it
+    // never moves again (part 3), so the chain D -> C -> E cannot give E a
+    // second view of its source, and D's un-mark still finds it on C.
+    let (rekeyable, live_rows_left_on_duplicate): (Vec<Uuid>, Vec<Uuid>) = if canonical_is_compound
+    {
+        (Vec::new(), Vec::new())
+    } else {
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+             SELECT mf.id,
+                    (mf.perspective_id IS NULL AND mf.slot_kind IS NULL
+                     AND mf.source_agent_id IS NOT NULL
+                     AND mf.combination_method IS DISTINCT FROM 'edge_factor')
+               FROM mass_functions mf
+              WHERE mf.claim_id = $2 AND {poolable_sql} AND mf.retracted_at IS NULL
+                AND ((EXISTS ({CANONICAL_HOLDS_KEY_SQL})
+                      AND NOT EXISTS ({CANONICAL_HOLDS_LIVE_TWIN_SQL}))
+                     OR mf.slot_kind = 'dedup_moved')
+              ORDER BY mf.id"#
+        ))
+        .bind(canon_uuid)
+        .bind(dup_uuid)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut rekeyable = Vec::new();
+        let mut left = Vec::new();
+        for (id, can_rekey) in rows {
+            if can_rekey {
+                rekeyable.push(id);
+            } else {
+                left.push(id);
+            }
+        }
+        (rekeyable, left)
+    };
 
-    if !retargeted_ids.is_empty() || !poolable.is_empty() {
+    if !retargeted_ids.is_empty() || !poolable.is_empty() || !rekeyable.is_empty() {
         // `canonical` must be assigned to every frame whose BBAs it is about
         // to inherit, or the frame-scoped read paths
         // (`claim_frames.hypothesis_index`) would not see them. The copy is
@@ -14781,10 +14980,18 @@ async fn repair_marked_duplicate(
     // (migration 114). Three kinds stay on the duplicate, and are reported:
     //
     // * a row whose (frame, source agent, perspective, slot) key the canonical
-    //   already holds: the same source's view of the same proposition, which
-    //   pooling would count twice; the canonical keeps its own and the
-    //   duplicate's copy is KEPT (not dropped, unlike part 2's edge rule), so
-    //   nothing is destroyed and an un-mark has nothing to restore;
+    //   already holds with a LIVE row: the same source's view of the same
+    //   proposition, which pooling would count twice; the canonical keeps its
+    //   own and the duplicate's copy is KEPT (not dropped, unlike part 2's
+    //   edge rule), so nothing is destroyed and an un-mark has nothing to
+    //   restore. The same holds where the canonical's live row with that
+    //   view sits on a `dedup_moved` slot (an earlier repair moved it there).
+    //   Where the canonical's row at the key is RETRACTED and no live twin
+    //   exists, a row with no perspective and no slot moves re-keyed on
+    //   ('dedup_moved', dup) (`rekeyable` above, migration 372); any other
+    //   stays, reported in `live_rows_left_on_duplicate`;
+    // * a row already on a `dedup_moved` slot: never moved again (a chain
+    //   D -> C -> E leaves D's row on C, where D's un-mark looks for it);
     // * an `attributed_v1` row: under atom-level belief those are re-derived
     //   by the attributor for the canonical, never moved;
     // * every row, when the canonical is a compound (above).
@@ -14793,8 +15000,36 @@ async fn repair_marked_duplicate(
     // moved BBA keeps citing its row through `evidence_id`, and the canonical
     // reaches them through the identity edge.
     let mut pooled_bbas: Vec<Uuid> = Vec::new();
-    if !poolable.is_empty() {
-        let pooled: Vec<MovedBba> = sqlx::query_as(&format!(
+    // The re-key happens on the duplicate first (its key there, (dup, frame,
+    // agent, -, 'dedup_moved', dup), is free: the row had no slot), so the
+    // shared move below carries it to the canonical without colliding with
+    // the retracted holder.
+    let mut rekeyed_bbas: Vec<Uuid> = if rekeyable.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+             UPDATE mass_functions mf
+                SET slot_kind = 'dedup_moved', slot_id = $1
+              WHERE mf.claim_id = $1 AND mf.id = ANY($2)
+                AND mf.perspective_id IS NULL AND mf.slot_kind IS NULL
+                AND mf.source_agent_id IS NOT NULL
+                AND mf.retracted_at IS NULL
+             RETURNING mf.id"#,
+        )
+        .bind(dup_uuid)
+        .bind(&rekeyable)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    rekeyed_bbas.sort_unstable();
+    let to_pool: Vec<Uuid> = poolable
+        .iter()
+        .chain(rekeyed_bbas.iter())
+        .copied()
+        .collect();
+    if !to_pool.is_empty() {
+        let mut pooled: Vec<MovedBba> = sqlx::query_as(&format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
              WITH before AS (
                  SELECT b.id, b.owner_group_id, b.visibility::text AS visibility, b.writer_owned
@@ -14804,9 +15039,18 @@ async fn repair_marked_duplicate(
         ))
         .bind(canon_uuid)
         .bind(dup_uuid)
-        .bind(&poolable)
+        .bind(&to_pool)
         .fetch_all(&mut *conn)
         .await?;
+        for m in &mut pooled {
+            if rekeyed_bbas.binary_search(&m.id).is_ok() {
+                m.rekeyed_from = Some(BbaKeyColumns {
+                    perspective_id: None,
+                    slot_kind: None,
+                    slot_id: None,
+                });
+            }
+        }
         pooled_bbas = pooled.iter().map(|m| m.id).collect();
         pooled_bbas.sort_unstable();
         moved_rows.extend(pooled);
@@ -14817,7 +15061,9 @@ async fn repair_marked_duplicate(
           WHERE mf.claim_id = $2
             AND (mf.slot_kind IS DISTINCT FROM 'edge'
                  OR NOT EXISTS (SELECT 1 FROM edges e WHERE e.id = mf.slot_id))
-            AND ($3 OR NOT {poolable_sql} OR EXISTS ({CANONICAL_HOLDS_KEY_SQL}))
+            AND ($3 OR NOT {poolable_sql} OR EXISTS ({CANONICAL_HOLDS_KEY_SQL})
+                 OR EXISTS ({CANONICAL_HOLDS_LIVE_TWIN_SQL})
+                 OR mf.slot_kind = 'dedup_moved')
           ORDER BY mf.id"#
     ))
     .bind(canon_uuid)
@@ -14952,6 +15198,8 @@ async fn repair_marked_duplicate(
         pooled_bbas,
         kept_on_duplicate,
         kept_on_duplicate_by_retracted_holder,
+        rekeyed_bbas,
+        live_rows_left_on_duplicate,
         canonical_is_compound,
         revert: DedupRevert {
             identity_edge,
@@ -15172,6 +15420,11 @@ async fn reverse_marked_duplicate(
     // the slot is a later write: the row stays where it is (drifted). So is a
     // RETRACTED cached row (migration 184): it is kept for audit and holds its
     // key (rulings R-79, R-103), so the input it blocks is reported drifted.
+    //
+    // A row the repair RE-KEYED onto the canonical's ('dedup_moved', dup)
+    // slot (`MovedBba::rekeyed_from`, migration 372, backlog f592b351) goes
+    // back to the key it had on the duplicate, and both tests above read
+    // that key; it returns only while it is still on that dedup slot.
     let moved_ids: Vec<Uuid> = record.moved_bbas.iter().map(|m| m.id).collect();
     let moved_json =
         serde_json::to_value(&record.moved_bbas).map_err(|e| DbError::InvalidData {
@@ -15181,19 +15434,24 @@ async fn reverse_marked_duplicate(
         out.cleared_cached_rows = sqlx::query(&format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
              DELETE FROM mass_functions k
-              USING mass_functions m
+              USING mass_functions m,
+                    jsonb_to_recordset($3) AS r(id uuid, rekeyed_from jsonb)
               WHERE k.claim_id = $2 AND {} AND k.retracted_at IS NULL
-                AND m.id = ANY($3) AND m.claim_id = ANY($1)
+                AND m.id = r.id AND m.claim_id = ANY($1)
                 AND m.frame_id = k.frame_id
                 AND m.source_agent_id IS NOT DISTINCT FROM k.source_agent_id
-                AND m.perspective_id IS NOT DISTINCT FROM k.perspective_id
-                AND m.slot_kind IS NOT DISTINCT FROM k.slot_kind
-                AND m.slot_id IS NOT DISTINCT FROM k.slot_id"#,
+                AND (CASE WHEN r.rekeyed_from IS NULL THEN m.perspective_id
+                          ELSE (r.rekeyed_from->>'perspective_id')::uuid END,
+                     CASE WHEN r.rekeyed_from IS NULL THEN m.slot_kind
+                          ELSE r.rekeyed_from->>'slot_kind' END,
+                     CASE WHEN r.rekeyed_from IS NULL THEN m.slot_id
+                          ELSE (r.rekeyed_from->>'slot_id')::uuid END)
+                    IS NOT DISTINCT FROM (k.perspective_id, k.slot_kind, k.slot_id)"#,
             crate::repos::mass_function::cached_combination_predicate("k.")
         ))
         .bind(&chain)
         .bind(dup_uuid)
-        .bind(&moved_ids)
+        .bind(&moved_json)
         .execute(&mut *conn)
         .await?
         .rows_affected();
@@ -15206,17 +15464,31 @@ async fn reverse_marked_duplicate(
                     visibility = CASE WHEN d.visibility::text = 'public'
                                       THEN r.visibility ELSE d.visibility END,
                     writer_owned = CASE WHEN d.visibility::text = 'public'
-                                        THEN r.writer_owned ELSE false END
+                                        THEN r.writer_owned ELSE false END,
+                    perspective_id = CASE WHEN r.rekeyed_from IS NULL THEN mf.perspective_id
+                                          ELSE (r.rekeyed_from->>'perspective_id')::uuid END,
+                    slot_kind = CASE WHEN r.rekeyed_from IS NULL THEN mf.slot_kind
+                                     ELSE r.rekeyed_from->>'slot_kind' END,
+                    slot_id = CASE WHEN r.rekeyed_from IS NULL THEN mf.slot_id
+                                   ELSE (r.rekeyed_from->>'slot_id')::uuid END
                FROM jsonb_to_recordset($3)
-                    AS r(id uuid, owner_group_id uuid, visibility text, writer_owned boolean),
+                    AS r(id uuid, owner_group_id uuid, visibility text, writer_owned boolean,
+                         rekeyed_from jsonb),
                     claims d
               WHERE d.id = $2 AND mf.id = r.id AND mf.claim_id = ANY($1)
+                AND (r.rekeyed_from IS NULL
+                     OR (mf.slot_kind = 'dedup_moved' AND mf.slot_id = $2))
                 AND NOT EXISTS (SELECT 1 FROM mass_functions k
                                  WHERE k.claim_id = $2 AND k.frame_id = mf.frame_id
                                    AND k.source_agent_id IS NOT DISTINCT FROM mf.source_agent_id
-                                   AND k.perspective_id IS NOT DISTINCT FROM mf.perspective_id
-                                   AND k.slot_kind IS NOT DISTINCT FROM mf.slot_kind
-                                   AND k.slot_id IS NOT DISTINCT FROM mf.slot_id)
+                                   AND (k.perspective_id, k.slot_kind, k.slot_id)
+                                       IS NOT DISTINCT FROM
+                                       (CASE WHEN r.rekeyed_from IS NULL THEN mf.perspective_id
+                                             ELSE (r.rekeyed_from->>'perspective_id')::uuid END,
+                                        CASE WHEN r.rekeyed_from IS NULL THEN mf.slot_kind
+                                             ELSE r.rekeyed_from->>'slot_kind' END,
+                                        CASE WHEN r.rekeyed_from IS NULL THEN mf.slot_id
+                                             ELSE (r.rekeyed_from->>'slot_id')::uuid END))
              RETURNING mf.id"#,
         )
         .bind(&chain)
@@ -15527,14 +15799,35 @@ fn poolable_bba_sql() -> String {
     )
 }
 
-/// The canonical (`$1`) already holds a row under the duplicate row `mf`'s
-/// `mass_functions_unique_per_key` key (migrations 034, 267).
+/// The canonical (`$1`) already holds a row, LIVE or RETRACTED, under the
+/// duplicate row `mf`'s `mass_functions_unique_per_key` key (migrations 034,
+/// 267): the key is taken, so `mf` cannot move there at its own key.
 const CANONICAL_HOLDS_KEY_SQL: &str = "SELECT 1 FROM mass_functions k \
       WHERE k.claim_id = $1 AND k.frame_id = mf.frame_id \
         AND k.source_agent_id IS NOT DISTINCT FROM mf.source_agent_id \
         AND k.perspective_id IS NOT DISTINCT FROM mf.perspective_id \
         AND k.slot_kind IS NOT DISTINCT FROM mf.slot_kind \
         AND k.slot_id IS NOT DISTINCT FROM mf.slot_id";
+
+/// The canonical (`$1`) already holds a LIVE row with the duplicate row
+/// `mf`'s view (backlog f592b351): the canonical already counts that source's
+/// view, so `mf` stays. Either a live row at `mf`'s own key, or, when `mf` is
+/// an unslotted row with no perspective (or one on a `dedup_moved` slot,
+/// which every reader folds as unslotted), a live row of the same source and
+/// frame with no perspective whose slot is none or `dedup_moved`: the set
+/// migration 372's `mass_functions_one_live_unslotted_per_source` keeps to
+/// one row. A key the canonical holds only with a retracted row counts
+/// nothing there, and the repair re-keys the duplicate's row past it.
+const CANONICAL_HOLDS_LIVE_TWIN_SQL: &str = "SELECT 1 FROM mass_functions k \
+      WHERE k.claim_id = $1 AND k.frame_id = mf.frame_id \
+        AND k.source_agent_id IS NOT DISTINCT FROM mf.source_agent_id \
+        AND k.retracted_at IS NULL \
+        AND ((k.perspective_id IS NOT DISTINCT FROM mf.perspective_id \
+              AND k.slot_kind IS NOT DISTINCT FROM mf.slot_kind \
+              AND k.slot_id IS NOT DISTINCT FROM mf.slot_id) \
+             OR (mf.perspective_id IS NULL AND k.perspective_id IS NULL \
+                 AND (mf.slot_kind IS NULL OR mf.slot_kind = 'dedup_moved') \
+                 AND (k.slot_kind IS NULL OR k.slot_kind = 'dedup_moved')))";
 
 #[cfg(test)]
 mod hybrid_candidates_tests {
@@ -15601,5 +15894,103 @@ mod hybrid_candidates_tests {
                 pool_saturated: false
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod keyset_position_tests {
+    use super::{KeysetPosition, LabelCursor};
+    use uuid::Uuid;
+
+    const ID: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+    /// Postgres `timestamptz`'s earliest value, written out rather than
+    /// imported so the test pins the decoder's bound, not the constant.
+    const PG_MIN_MICROS: i64 = -210_866_803_200_000_000;
+
+    fn at(micros: i64) -> KeysetPosition {
+        KeysetPosition {
+            created_at: chrono::DateTime::from_timestamp_micros(micros).unwrap(),
+            id: Uuid::parse_str(ID).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_token_is_k1_micros_id_and_round_trips() {
+        let p = at(1_790_000_000_123_456);
+        assert_eq!(p.encode(), format!("k1.1790000000123456.{ID}"));
+        assert_eq!(KeysetPosition::decode(&p.encode()), Some(p));
+        // A pre-epoch position and Postgres's earliest one round-trip too.
+        for micros in [-1, PG_MIN_MICROS] {
+            let p = at(micros);
+            assert_eq!(KeysetPosition::decode(&p.encode()), Some(p), "{micros}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_prefix_is_refused() {
+        for bad in [
+            format!("k2.1790000000123456.{ID}"),
+            format!("K1.1790000000123456.{ID}"),
+            format!("1790000000123456.{ID}"),
+            format!(".1790000000123456.{ID}"),
+            format!("x.k1.1790000000123456.{ID}"),
+        ] {
+            assert_eq!(KeysetPosition::decode(&bad), None, "must refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn non_numeric_micros_are_refused() {
+        // Each token carries a well-formed id, so only the micros parse
+        // refuses it.
+        for bad in [
+            format!("k1.notanumber.{ID}"),
+            format!("k1..{ID}"),
+            format!("k1.0x10.{ID}"),
+            format!("k1.1e6.{ID}"),
+            format!("k1.99999999999999999999.{ID}"),
+        ] {
+            assert_eq!(KeysetPosition::decode(&bad), None, "must refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_malformed_id_is_refused() {
+        // Each token carries valid micros, so the id parse or the missing
+        // separator refuses it.
+        for bad in [
+            "k1.1790000000123456".to_string(),
+            "k1.1790000000123456.".to_string(),
+            "k1.1790000000123456.not-a-uuid".to_string(),
+            // Splits at the first dot: micros `1`, id `5.<id>`.
+            format!("k1.1.5.{ID}"),
+        ] {
+            assert_eq!(KeysetPosition::decode(&bad), None, "must refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn micros_below_the_postgres_minimum_are_refused() {
+        // Inside chrono's range, so only the explicit bound refuses them.
+        assert!(chrono::DateTime::from_timestamp_micros(PG_MIN_MICROS - 1).is_some());
+        for micros in [PG_MIN_MICROS - 1, -230_000_000_000_000_000] {
+            let bad = format!("k1.{micros}.{ID}");
+            assert_eq!(KeysetPosition::decode(&bad), None, "must refuse {bad:?}");
+        }
+        assert!(KeysetPosition::decode(&format!("k1.{PG_MIN_MICROS}.{ID}")).is_some());
+    }
+
+    #[test]
+    fn label_cursor_is_the_same_type() {
+        fn takes(p: KeysetPosition) -> KeysetPosition {
+            p
+        }
+        let old = LabelCursor {
+            created_at: at(7).created_at,
+            id: at(7).id,
+        };
+        assert_eq!(takes(old), at(7));
+        assert_eq!(LabelCursor::decode(&at(7).encode()), Some(at(7)));
     }
 }

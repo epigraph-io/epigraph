@@ -104,3 +104,65 @@ async fn a_foreign_perspective_is_refused_over_http_and_the_owner_writes(pool: P
         Some(serde_json::json!({"western_clinical": 0.4}))
     );
 }
+
+/// A principal-less context (the `--allow-unauthenticated-writes` listener's,
+/// `client_id` nil, no `owner_id`) does not own an OWNERLESS perspective
+/// (backlog 8d878778 review).
+///
+/// The tool sends an ownerless perspective to the ownership gate as the nil
+/// uuid. The removed `owner_id`/`client_id` arm compared
+/// `owner_id.unwrap_or(client_id)`, which is nil on that context, to that
+/// target and granted authorship, so any caller of such a listener could set
+/// the reliability of every ownerless lens it could see. The listener's signer
+/// is neither the lens's owner nor holds `claims:admin` (the context's armed
+/// scopes exclude the admin-only ones), so it is refused.
+///
+/// Load-bearing when it was written: with the removed arm re-inserted, this
+/// returned `Ok` and stored the map.
+///
+/// Since main's #1213 (backlog 1646c653) a principal-less listener cannot
+/// write at all: `write_identity` refuses the context before the ownership
+/// gate runs, so the nil-principal ownership arm is no longer reachable
+/// through this context. The test now pins that earlier refusal and that
+/// nothing is written; the removed arm itself has no remaining caller here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_principal_less_listener_does_not_own_an_ownerless_perspective(pool: PgPool) {
+    use epigraph_mcp::auth::unauthenticated_context;
+
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let (signer, _token, viewer) = seed_caller(&pool, &["claims:write"]).await;
+    // Since backlog 1646c653 the listener's context takes only its principal
+    // (the write opt-in is gone).
+    let ctx = unauthenticated_context(Some(signer));
+    assert!(!ctx.has_scope("claims:admin"), "fixture: no admin arm");
+    assert_eq!(
+        ctx.owner_id.unwrap_or(ctx.client_id),
+        Uuid::nil(),
+        "fixture: the context whose legacy principal is the nil uuid"
+    );
+    let id = epigraph_db::PerspectiveRepository::create(
+        &pool,
+        "an ownerless lens",
+        None,
+        None,
+        Some("analytical"),
+        &[],
+        Some("ai_generated"),
+        Some(0.5),
+    )
+    .await
+    .expect("seed ownerless perspective")
+    .id;
+
+    let err = tools::perspectives::set_source_reliability(&server, &viewer, params(id), Some(&ctx))
+        .await
+        .expect_err("a principal-less listener must not set an ownerless lens");
+    assert!(
+        err.message.contains(
+            "serves callers with no authenticated principal, and such a caller cannot write"
+        ),
+        "the principal-less write refusal (#1213), before any ownership check: {}",
+        err.message
+    );
+    assert_eq!(stored(&pool, id).await, None, "nothing written");
+}

@@ -104,6 +104,19 @@ than silently falling back to binary (returned as an error; with
 
 **Authors.** See [Document authors](#document-authors).
 
+**Source digest.** A Tier-1 ingest (the extraction carries `source_text`)
+records the BLAKE3 (unkeyed, lowercase hex) of that exact UTF-8 text on the
+paper row, inside the walk's transaction, if the row has none yet;
+`query_paper` returns it as `source_digest`, with `source_digest_alg:
+"blake3"` (both `null` when none is recorded). It is set once per paper row: the first Tier-1
+ingest of this paper row fixes it (each scope's copy of a paper has its own
+row and so its own digest). A later Tier-1 ingest of different text into the
+same row still completes, the row keeps the
+first digest, and the result carries `source_digest_mismatch {stored,
+computed}` (with `wait: false` only the server log shows it). A Tier-2 ingest
+(no `source_text`) records nothing, and so does a chunked ingest
+(`source.metadata.chapter_index`): a chunk's text is not the whole document.
+
 **Atomicity warning.** The response (the walk's result, or the `wait: false`
 acknowledgement) carries `atomicity {atoms_screened, compound_atoms,
 examples, note}` when some atoms appear to assert several independent things
@@ -144,6 +157,9 @@ thesis, sections and paragraphs and ignores atom fields.
   write.
 - Every claim the walk writes or converges on gets a
   `paper -ingested_claim-> claim` record, as in `ingest_document_inline`.
+- With `source_text` it records the paper's source digest, and answers
+  `source_digest_mismatch`, as in
+  [ingest_document_inline](#ingest_document_inline).
 - Authors: see [Document authors](#document-authors). Give the same
   `agent_id` on the spine call and on the `ingest_document_inline` call: a
   spine call without it attaches the name-derived author, which this server
@@ -341,6 +357,13 @@ their `executes` edges take one tenancy.
 **Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
 text is sent to the embedding provider.
 
+- The opt-out is stored on the workflow row and outlives the call. A new
+  generation inherits its parent's opt-out (an explicit `embed=true` does not
+  clear it), and `add_step` and `evolve_step` on an opted-out workflow embed
+  nothing either.
+- If the opt-out cannot be recorded on the row (the calling agent may not
+  update it), the ingest is refused and nothing is written.
+
 **Authors.** Workflow authors are resolved by name only.
 `source.authors[].agent_id`, which the shared author schema lists for
 document ingest, is refused here (invalid params, nothing written).
@@ -375,6 +398,13 @@ inserts at the 0-indexed slot i of the `step_follows` chain, and the returned
 
 **Idempotence and atomicity.** Idempotent on `(canonical_name, step_text)`
 via a deterministic claim id. All-or-nothing.
+
+**Embedding.** The new step is embedded after the write, best-effort, and the
+response's `embedded` is true only when this call stored its vector. Nothing
+is embedded when the workflow, or any workflow that already executes the step
+claim (an earlier generation of the same `canonical_name`), opted out with
+`ingest_workflow`'s `embed=false`. `evolve_step` follows the same rule for
+every workflow executing the step's lineage, and also answers `embedded`.
 
 **Tenancy.** A step added to a group-private workflow takes the workflow
 row's group, and so do its `executes` and chain edges. A step added to a
@@ -584,3 +614,14 @@ resolved  ->  scan-pending  ->  observed:yes | observed:partial | observed:no
   removed or reconciles it with an existing `observed:*` label (resolving an
   already-observed item again adds `scan-pending` beside that label). The
   check that consumes this label owns those cases.
+
+## query_claims
+
+Queries claims by belief-score range, newest first. The served description
+carries the contract; the paging caveat below was moved out of it in the
+2026-11-30 staging trim (backlog 52ede4f1), verbatim, and the `created_before`
+parameter's own schema text states it too.
+
+**Paging under writes.** Offsets are positional: a claim created or
+back-dated into the window mid-walk shifts later pages, repeating or skipping
+one row; narrow created_before to a past instant for a stable walk.

@@ -29,7 +29,8 @@
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
 //!   `split-paper` / `reverse-split-paper`,
 //!   `factor-audit` / `factor-audit-reverse`,
-//!   `link-legacy-authors`, `link-retired`.
+//!   `link-legacy-authors`, `link-retired`;
+//! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
 //! migration 107 left out of scope (`link-retired`, `reown-claims` and
@@ -102,7 +103,8 @@
 //!         --reason TEXT]
 //!     epigraph-operator reown-reverse --manifest reown-wf-1.jsonl [--apply]
 //!     epigraph-operator reown-seed claims --operator <uuid> --manifest-out seed-claims-1.jsonl \
-//!         [--apply --confirm-count N --ruling TEXT --reason TEXT]
+//!         [--carry-non-public-for claims.txt] [--apply --confirm-count N --ruling TEXT \
+//!         --reason TEXT]
 //!     epigraph-operator reown-seed workflows --target-group <uuid> --operator <uuid> \
 //!         --manifest-out seed-wf-1.jsonl [--apply --confirm-count N --ruling TEXT --reason TEXT]
 //!         (claims first: the workflows act refuses while a plan claim is seed-owned)
@@ -205,8 +207,20 @@
 //!     epigraph-operator privatization revert --plan <uuid> --actor <uuid> --assignment <uuid> \
 //!         --reason TEXT [--apply --plan-digest b3:<hex>]
 //!     epigraph-operator privatization purge-sealed-centroids --reason TEXT [--apply]
+//!     epigraph-operator agent-scopes list --agent <uuid> [--include-revoked]
+//!     epigraph-operator agent-scopes grant --agent <uuid> --group <uuid> --class C [--class C ...] \
+//!         --reason TEXT [--valid-from <RFC3339>] [--valid-to <RFC3339>] \
+//!         [--role-attachment <uuid>] [--apply --manifest-out ags-1.jsonl]
+//!     epigraph-operator agent-scopes revoke --scope <uuid> [--scope <uuid> ...] --reason TEXT \
+//!         [--apply --manifest-out ags-2.jsonl]
+//!     epigraph-operator agent-scopes seed --from-memberships --reason TEXT \
+//!         [--apply --confirm-count N --manifest-out ags-seed-1.jsonl]
+//!     epigraph-operator agent-scopes reverse --manifest ags-1.jsonl --reason TEXT \
+//!         [--apply --manifest-out ags-1-undo.jsonl]
+//!         (exit 3: a line was HELD, changed since the run, or MISSING)
 
 use clap::{Parser, Subcommand};
+use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
@@ -1409,7 +1423,9 @@ enum Command {
     /// (backlog 2d60f619), through the same writer every evidence insert
     /// calls: `supports`, or `refutes` where the row's BBAs argue against its
     /// claim. Rows with any edge to their claim (any relationship, any state)
-    /// and SEALED rows are left alone and counted. Dry run (default) is
+    /// are left alone and counted; a SEALED row is written like any other (the
+    /// edge has no content and takes its endpoints' meet) and counted on its
+    /// own line. Dry run (default) is
     /// read-only. Reversed by `reverse-evidence-edges --manifest`.
     BackfillEvidenceEdges {
         /// Perform the writes. Without it, the census only (read-only).
@@ -1726,6 +1742,15 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// The declared per-agent write scopes (migration 356): list an agent's
+    /// declared rows beside its effective grants, grant, revoke, seed them
+    /// from live memberships, and reverse an applied run from its manifest.
+    /// Every write is a dry run unless `--apply`, and every apply writes a
+    /// manifest.
+    AgentScopes {
+        #[command(subcommand)]
+        act: AgentScopesAct,
+    },
 }
 
 /// The two acts of `reown-seed`.
@@ -1734,13 +1759,23 @@ enum ReownSeedAct {
     /// Move every claim the seed group owns, and every row that follows it,
     /// to the claim's AUTHOR's own personal group, keeping visibility. A
     /// claim whose author has no personal group of its own, or that carries a
-    /// non-public row, is HELD (an `--apply` then exits 3).
+    /// non-public row, is HELD (an `--apply` then exits 3), except as
+    /// `--carry-non-public-for` allows.
     Claims {
         #[command(flatten)]
         common: SeedCommon,
         /// Claims per transaction (one author per batch).
         #[arg(long, default_value_t = 200)]
         batch_size: usize,
+        /// A file of claim ids (one per line, `#` comments) for which rule 3
+        /// is waived for NON-PUBLIC EDGES only: such an edge moves with its
+        /// claim unchanged (its readers are the same before and after), and
+        /// the manifest records it so `reown-reverse` restores it exactly. An
+        /// unlisted claim with a non-public edge stays HELD, and a listed one
+        /// with a non-public row of any other table stays HELD. The ids go
+        /// into the manifest header and the audit row.
+        #[arg(long)]
+        carry_non_public_for: Option<PathBuf>,
     },
     /// Move every workflow lineage with a seed-owned generation (its rows,
     /// its plan edges) into `--target-group`, keeping visibility, as
@@ -1943,6 +1978,242 @@ struct MemberTarget {
     apply: bool,
 }
 
+/// The `agent-scopes` verbs.
+#[derive(Subcommand)]
+enum AgentScopesAct {
+    /// Print an agent's declared scope rows beside its effective door grants
+    /// (its live memberships, and the classes each role implies). Read-only.
+    List {
+        #[arg(long)]
+        agent: Uuid,
+        /// Also print revoked rows.
+        #[arg(long)]
+        include_revoked: bool,
+    },
+    /// Grant one or more action classes to an agent in one group, through
+    /// `epigraph_agent_scope_grant` (one audited row each). Refused for a key
+    /// that already has an un-revoked row. Dry run rolls back.
+    Grant {
+        #[arg(long)]
+        agent: Uuid,
+        #[arg(long)]
+        group: Uuid,
+        /// claim_write, evidence_write, edge_write, label_write,
+        /// share_publicize or group_admin. Repeatable.
+        #[arg(long = "class", required = true)]
+        classes: Vec<String>,
+        /// Recorded on each row; the agent can read it in its own audit rows.
+        #[arg(long)]
+        reason: String,
+        /// When the scope opens (default now; never back-dated).
+        #[arg(long)]
+        valid_from: Option<chrono::DateTime<chrono::Utc>>,
+        /// When it closes (default open-ended).
+        #[arg(long)]
+        valid_to: Option<chrono::DateTime<chrono::Utc>>,
+        /// A live role attachment of the agent the scope rides on.
+        #[arg(long)]
+        role_attachment: Option<Uuid>,
+        /// Commit; needs `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the reversal manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
+    /// Revoke declared scope rows by id, through
+    /// `epigraph_agent_scope_revoke` (one audited row each; a revoke is
+    /// final). Dry run rolls back.
+    Revoke {
+        /// Repeatable.
+        #[arg(long = "scope", required = true)]
+        scopes: Vec<Uuid>,
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the reversal manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
+    /// Declare today's effective grants: for every agent with an active
+    /// OAuth client or a live operator link (registered human operators
+    /// skipped; an agent the live scope guard refuses as a human or role node
+    /// is skipped and counted), each live membership's classes (writer: claim_write, evidence_write,
+    /// edge_write, label_write; admin: those plus share_publicize and
+    /// group_admin; reader: none), skipping keys already declared. Prints
+    /// per-role and per-group-kind counts. Dry run rolls back.
+    Seed {
+        /// Required: the only source a seed reads.
+        #[arg(long, required = true)]
+        from_memberships: bool,
+        /// Recorded on each row (with the membership role appended).
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--confirm-count` and `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's row count, repeated back.
+        #[arg(long)]
+        confirm_count: Option<usize>,
+        /// Under `--apply`, the reversal manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
+    /// Undo an applied `agent-scopes` run from its manifest: revoke what it
+    /// granted, grant again (from now) what it revoked. Exit 3 when a line
+    /// was HELD or MISSING. Dry run rolls back.
+    Reverse {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--manifest-out` (this run's own manifest).
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
+}
+
+impl AgentScopesAct {
+    /// Refuse incomplete options before any connection is made.
+    fn validate(&self) -> anyhow::Result<()> {
+        match self {
+            Self::List { .. } => Ok(()),
+            Self::Grant { .. } => agent_scopes::validate_grant(&self.grant_options()),
+            Self::Revoke { .. } => agent_scopes::validate_revoke(&self.revoke_options()),
+            Self::Seed { .. } => agent_scopes::validate_seed(&self.seed_options()),
+            Self::Reverse {
+                reason,
+                apply,
+                manifest_out,
+                ..
+            } => {
+                agent_scopes::validate_reason(reason)?;
+                agent_scopes::validate_manifest_out(*apply, manifest_out.as_deref())
+            }
+        }
+    }
+
+    fn grant_options(&self) -> agent_scopes::GrantOptions {
+        let Self::Grant {
+            agent,
+            group,
+            classes,
+            reason,
+            valid_from,
+            valid_to,
+            role_attachment,
+            apply,
+            manifest_out,
+        } = self
+        else {
+            unreachable!("grant_options of a grant")
+        };
+        agent_scopes::GrantOptions {
+            agent: *agent,
+            group: *group,
+            classes: classes.clone(),
+            reason: reason.clone(),
+            valid_from: *valid_from,
+            valid_to: *valid_to,
+            role_attachment: *role_attachment,
+            apply: *apply,
+            manifest_out: manifest_out.clone(),
+        }
+    }
+
+    fn revoke_options(&self) -> agent_scopes::RevokeOptions {
+        let Self::Revoke {
+            scopes,
+            reason,
+            apply,
+            manifest_out,
+        } = self
+        else {
+            unreachable!("revoke_options of a revoke")
+        };
+        agent_scopes::RevokeOptions {
+            scopes: scopes.clone(),
+            reason: reason.clone(),
+            apply: *apply,
+            manifest_out: manifest_out.clone(),
+        }
+    }
+
+    fn seed_options(&self) -> agent_scopes::SeedOptions {
+        let Self::Seed {
+            reason,
+            apply,
+            confirm_count,
+            manifest_out,
+            ..
+        } = self
+        else {
+            unreachable!("seed_options of a seed")
+        };
+        agent_scopes::SeedOptions {
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+        }
+    }
+
+    /// Run the verb on the maintenance connection; returns the exit code.
+    async fn run(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        who: &client_scope::Operator,
+    ) -> anyhow::Result<i32> {
+        let (lines, code) = match self {
+            Self::List {
+                agent,
+                include_revoked,
+            } => {
+                let l = agent_scopes::list(conn, *agent, *include_revoked).await?;
+                (agent_scopes::describe_list(&l), 0)
+            }
+            Self::Grant { .. } => {
+                let o = agent_scopes::grant(conn, &self.grant_options(), who).await?;
+                (agent_scopes::describe("grant", &o), 0)
+            }
+            Self::Revoke { .. } => {
+                let o = agent_scopes::revoke(conn, &self.revoke_options(), who).await?;
+                (agent_scopes::describe("revoke", &o), 0)
+            }
+            Self::Seed { .. } => {
+                let o = agent_scopes::seed(conn, &self.seed_options(), who).await?;
+                (agent_scopes::describe_seed(&o), 0)
+            }
+            Self::Reverse {
+                manifest,
+                reason,
+                apply,
+                manifest_out,
+            } => {
+                let o = agent_scopes::reverse(
+                    conn,
+                    manifest,
+                    reason,
+                    *apply,
+                    manifest_out.as_deref(),
+                    who,
+                )
+                .await?;
+                let code = if o.incomplete() { 3 } else { 0 };
+                (agent_scopes::describe_reverse(&o), code)
+            }
+        };
+        for line in lines {
+            println!("{line}");
+        }
+        Ok(code)
+    }
+}
+
 async fn main_inner() -> anyhow::Result<i32> {
     let cli = Cli::parse();
     // Refuse a blank switch reason before any connection is made.
@@ -2108,8 +2379,23 @@ async fn main_inner() -> anyhow::Result<i32> {
     // reown-seed's options, likewise refused before any connection.
     let seed_opts = match &cli.command {
         Command::ReownSeed {
-            act: ReownSeedAct::Claims { common, batch_size },
+            act:
+                ReownSeedAct::Claims {
+                    common,
+                    batch_size,
+                    carry_non_public_for,
+                },
         } => {
+            let carry = match carry_non_public_for {
+                Some(path) => {
+                    let ids = operator::read_ids_file(path)?;
+                    if ids.is_empty() {
+                        anyhow::bail!("no claim ids in {}", path.display());
+                    }
+                    ids.into_iter().collect()
+                }
+                None => std::collections::BTreeSet::new(),
+            };
             let o = reown_seed::ClaimsOptions {
                 operator: common.operator,
                 manifest_out: common.manifest_out.clone(),
@@ -2119,6 +2405,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 reason: common.reason.clone(),
                 batch_size: *batch_size,
                 lock_timeout: common.lock_timeout.clone(),
+                carry,
             };
             reown_seed::validate_claims(&o)?;
             Some((Some(o), None))
@@ -2427,6 +2714,9 @@ async fn main_inner() -> anyhow::Result<i32> {
             role_agent::validate(role, reason, None, None)?;
         }
         _ => {}
+    }
+    if let Command::AgentScopes { act } = &cli.command {
+        act.validate()?;
     }
     let db = operator::connect().await?;
     eprintln!(
@@ -3915,6 +4205,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             )
             .await?;
             Ok(0)
+        }
+        Command::AgentScopes { act } => {
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            act.run(&mut conn, &who).await
         }
     }
 }

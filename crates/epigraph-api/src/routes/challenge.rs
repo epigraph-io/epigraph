@@ -322,7 +322,7 @@ pub async fn submit_challenge(
         )
         .await
         .map_err(|e| {
-            if crate::errors::is_insufficient_privilege(&e) {
+            if crate::errors::db_is_insufficient_privilege(&e) {
                 tracing::warn!(
                     target: "tenancy.scoped_write",
                     handler = "submit_challenge",
@@ -565,8 +565,8 @@ pub struct ChallengeResolutionResponse {
 
 /// The SQLSTATE of a database error.
 #[cfg(feature = "db")]
-fn sqlstate(e: &sqlx::Error) -> Option<String> {
-    e.as_database_error()
+fn sqlstate(e: &epigraph_db::DbError) -> Option<String> {
+    e.unclassified_database_error()
         .and_then(sqlx::error::DatabaseError::code)
         .map(std::borrow::Cow::into_owned)
 }

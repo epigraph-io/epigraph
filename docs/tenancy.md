@@ -665,6 +665,19 @@ system agent is live-linked to one human, another human's callers are refused
 rather than writing into that human's group; a per-operator system identity is
 the follow-up that lets them ingest workflows.
 
+**A personal group carries no curator boundary for workflow plans
+(accepted, ruling be6ab08c; backlog 9d734ac3).** A group-tenancy workflow
+ingest (`tenancy: {"visibility": "group", "owner_group_id": G}`) admits a
+caller that ITSELF holds a live writer or admin membership of `G`. Linking an
+agent to a human `H` gives it a writer row in `H`'s personal group, so in
+that group every agent linked to `H` passes the own-membership check and
+can ingest, `add_step` and `evolve_step` the private plans there (the
+owner-group writer arm). This is accepted. A plan that needs a curator
+boundary, such as an approved science lineage or a pinned workflow, must be
+owned by a TEAM group, whose membership is granted agent by agent
+(`crates/epigraph-api/tests/workflow_ingest_group_tenancy.rs` pins both
+ownerships).
+
 ### System agents (migration 148)
 
 Which agent IS that shared system agent is recorded, not derived. Migration
@@ -1079,6 +1092,44 @@ resolve no viewer, so they refuse a delegated request themselves
 (`routes/webhooks.rs::refuse_delegated`), before they read the subscription
 store: a delegated token neither lists nor reads nor deletes any
 subscription, the operated agent's own included.
+
+**Delegator credential reach (accepted, R-183; backlog 1dcb2b7d).** The
+delegator's `client_secret` is the only credential the grant asks for: it
+names the principal by its identity public key, which is not a secret. So
+whoever holds that secret (a leaked host file, say) can mint a run token for
+ANY identity that is live-linked to the delegator's operator `P`, whose
+delegation is live, and whose attested model `EPIGRAPH_RUN_TOKEN_MODELS`
+lists. The models list narrows which identities qualify; it is not
+authority. Through such a token the holder reads what the identity reads and
+reaches what ruling R-183 gives an agent acting for `P`:
+
+* **it can read** every claim, edge and agent row the operated agent's own
+  viewer sees (`claims:read edges:read agents:read` lie inside the ceiling).
+  Linking gives that agent a writer row in `P`'s personal group, so this is
+  every private claim and edge in `P`'s personal group, and in every team
+  group the identity belongs to;
+* **it can** edit, as the submitter, every workflow that `P` submitted or
+  that an agent operated by `P` submitted (the delegate arm of the workflow
+  authority check), and every workflow owned by a group the operated agent
+  writes, `P`'s personal group included (the owner-group writer arm);
+* **it can** retire, supersede or relabel a claim authored by `P` or by any
+  agent linked to `P` (the actor arm above), and write new claims, but only
+  in groups `P` writes (`OPL02`);
+* **it cannot** register, list, read or delete a webhook. Webhooks are
+  principal-only (backlog 9cd4592b, above);
+* **it cannot** change a group or its membership, or manage an agent or a
+  client: every such scope lies outside the delegated ceiling;
+* **it cannot** write into the agent's own personal group or another human's
+  (`OPL02`), and it cannot reach any human but `P`, because the allowance
+  names one operator.
+
+The revocations above cut it. Suspending the delegator client is the
+one-step cut. This reach is accepted while run tokens are armed for the
+operator alone (ruling fcacc1b4 on backlog 1dcb2b7d). Before
+`EPIGRAPH_RUN_TOKENS` is armed for any other human, the delegated authority
+must first be narrowed by the declared per-agent (group, action-class)
+scope model of backlog f8cde19f. Arming it for another human before that
+model lands extends this whole reach to that human.
 
 An old binary decodes a `dlg` token as an ordinary token for an operated agent
 and refuses it, so any deploy order fails closed.
@@ -2065,6 +2116,25 @@ split: while `DATABASE_URL` still names the owning superuser, **all three
 migrations are observably inert**. The risk lives in deploy step 11d, not in
 the schema change.
 
+**End state (ruling 98b19197, 2026-11-24; backlog 99242548).** Read
+visibility is enforced twice, and BOTH layers are permanent defence in
+depth. Neither is deleted once the conversion tail drains:
+
+* the Rust `Viewer::splice` predicates stay the application's enforcement
+  boundary;
+* row-level security on a GUC-stamped connection guards every other role
+  (a `pg_dump` as a non-member, a maintenance session, a second
+  application).
+
+Step 11d (pointing the application at a role without `BYPASSRLS`) stays
+gated on BOTH ratchets reaching zero: `HIGH_WATER` in
+`crates/epigraph-db/tests/no_unscoped_pool.rs` (API routes) and `HIGH_WATER`
+in `crates/epigraph-mcp/tests/raw_pool_register.rs` (MCP). A cutover ahead
+of that broke `submit_claim` and `memorize` writes
+(`docs/tenancy/progress.json`). The conversion tail is tracked by backlog
+30c84267 (API routes) and 4cbd4192 (MCP and engine residuals); the ratchet
+constants are the measurement, so no count is restated here.
+
 ### Same query, different principal
 
 A REST read and a REST edge write act as the principal of the token that calls
@@ -2160,6 +2230,26 @@ claims of every open deferral of the edge, not only the oldest one's. A
 deferral names only an edge out of force (an act that deletes the row closes
 its window first). The owner-only rule is row security: it is enforced for
 sessions on the application role, and a privileged session bypasses it.
+
+**Decomposition existence for writable parents (same class as ac646225,
+ruling 3586c394); for read-only parents an RLS-run decomposition may
+duplicate atoms (accepted, backlog d3c48874).** `decompose_claims --as-agent`
+runs on the application login, so its "already decomposed" probe and its
+edge dedup see only the `decomposes_to` edges row security shows the acting
+agent. For a parent the agent WRITES (its owning group is in the session's
+writable set), migration 379's definer `epigraph_decomposition_exists(parent,
+child)` tells it whether an in-force `decomposes_to` edge from that parent
+(to that child) exists, whatever the edge's visibility: one bit, never an id,
+a count or an owner (backlog 7200fafd). So the run skips such a parent
+(`skipped_decomposed_unseen`) and writes no second edge beside a hidden one.
+For a parent the agent can only READ (a world-owned public claim, or another
+group's), the definer answers NULL and nothing changes: a public parent whose
+only decomposition is private to a group the agent is not in still reads as
+undecomposed, and the run writes a second set of public atoms for it, or a
+second public edge onto a public atom the model names again. That is
+accepted. The maintenance path sees every edge and has neither gap. A
+retracted hidden edge, and a hidden edge INTO the parent, are not counted by
+the definer either.
 
 **The retraction cascade is an administrative act (117).** A supersede, a dedup
 or a consolidation is the caller's act, written with the caller's authority on

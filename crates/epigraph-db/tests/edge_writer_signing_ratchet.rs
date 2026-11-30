@@ -664,12 +664,6 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
-        "crates/epigraph-mcp/src/claim_helper.rs",
-        "emit_verb_edge_best_effort",
-        1,
-        Signed,
-    ),
-    site(
         "crates/epigraph-mcp/src/server.rs",
         "record_auth_lineage",
         1,
@@ -715,6 +709,14 @@ const REGISTER: &[Site] = &[
     site(
         "crates/epigraph-mcp/src/tools/perspectives.rs",
         "create_perspective",
+        1,
+        Signed,
+    ),
+    // The claim write path's best-effort verb-edge emit, moved from the MCP
+    // server's `claim_helper.rs` with backlog 371bd58a.
+    site(
+        "crates/epigraph-service/src/claims.rs",
+        "emit_verb_edge_best_effort",
         1,
         Signed,
     ),
@@ -1391,7 +1393,7 @@ mod tests {
     let measured = measure();
     for key in [
         (
-            "crates/epigraph-mcp/src/claim_helper.rs",
+            "crates/epigraph-service/src/claims.rs",
             "emit_verb_edge_best_effort",
         ),
         (

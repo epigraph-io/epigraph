@@ -100,7 +100,7 @@ async fn challenge(
     claim: Uuid,
     challenger: Uuid,
     tag: &str,
-) -> Result<Uuid, sqlx::Error> {
+) -> Result<Uuid, epigraph_db::DbError> {
     ChallengeRepository::create(
         &mut *conn,
         claim,
@@ -569,9 +569,25 @@ async fn a_privatized_claims_outsider_challenge_reads_only_with_the_claim(pool: 
 // resolution status, and nothing else.
 // =========================================================================
 
+/// An error that may carry a database error: a raw statement's
+/// `sqlx::Error`, or the `DbError` a repository returns.
+trait AsDatabaseError {
+    fn database_error(&self) -> Option<&(dyn sqlx::error::DatabaseError + 'static)>;
+}
+impl AsDatabaseError for sqlx::Error {
+    fn database_error(&self) -> Option<&(dyn sqlx::error::DatabaseError + 'static)> {
+        self.as_database_error()
+    }
+}
+impl AsDatabaseError for epigraph_db::DbError {
+    fn database_error(&self) -> Option<&(dyn sqlx::error::DatabaseError + 'static)> {
+        self.unclassified_database_error()
+    }
+}
+
 /// The SQLSTATE of a database error, or `None` for any other error.
-fn sqlstate(e: &sqlx::Error) -> Option<String> {
-    e.as_database_error()
+fn sqlstate(e: &impl AsDatabaseError) -> Option<String> {
+    e.database_error()
         .and_then(|d| d.code())
         .map(|c| c.into_owned())
 }

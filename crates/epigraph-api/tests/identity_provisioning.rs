@@ -133,6 +133,32 @@ async fn client_credentials_mints_a_token_carrying_an_agent_id(pool: PgPool) {
     assert_eq!(after.0, Some(agent_id));
 }
 
+/// A LEGACY chain of the client `client_id`, seeded as `client_credentials`
+/// wrote one before it stopped issuing refresh tokens (RFC 6749 section
+/// 4.4.3, backlog f78376c5): 32 random bytes, hex on the wire, the BLAKE3 hash
+/// stored with the client's granted scopes, no family. Such chains stay live
+/// in a deployed database until they lapse or are revoked, and the refresh
+/// grant still serves them. Returns the hex token.
+async fn legacy_chain(pool: &PgPool, client_id: &str) -> String {
+    let (client, scopes): (Uuid, Vec<String>) =
+        sqlx::query_as("SELECT id, granted_scopes FROM oauth_clients WHERE client_id = $1")
+            .bind(client_id)
+            .fetch_one(pool)
+            .await
+            .expect("the client row");
+    let raw: [u8; 32] = rand::random();
+    epigraph_db::repos::refresh_token::RefreshTokenRepository::create(
+        pool,
+        blake3::hash(&raw).as_bytes(),
+        client,
+        &scopes,
+        chrono::Utc::now() + chrono::Duration::hours(24),
+    )
+    .await
+    .expect("seed a legacy client_credentials chain");
+    hex::encode(raw)
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn refresh_token_grant_also_carries_the_agent_id(pool: PgPool) {
     let (_row_id, client_id, secret) = seed_service_client(&pool, "refresh-client").await;
@@ -151,7 +177,11 @@ async fn refresh_token_grant_also_carries_the_agent_id(pool: PgPool) {
         .as_str()
         .unwrap()
         .to_string();
-    let refresh = first["refresh_token"].as_str().unwrap().to_string();
+    assert!(
+        first.get("refresh_token").is_none(),
+        "client_credentials issues no refresh token: {first}"
+    );
+    let refresh = legacy_chain(&pool, &client_id).await;
 
     let (status, body) = post_json(
         app(pool.clone()),

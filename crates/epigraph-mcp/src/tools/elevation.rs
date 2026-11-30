@@ -81,52 +81,13 @@ pub fn acts_on_the_elevation(tool: &str) -> bool {
     ELEVATION_ACTS.contains(&tool)
 }
 
-/// Who is asking for the manifest, as [`listed`] needs it.
-#[derive(Debug, Clone, Copy)]
-pub struct ManifestCaller<'a> {
-    /// The HTTP transport (stdio: `false`).
-    pub http: bool,
-    /// The request's `AuthContext`, with the admin-scope switch and the
-    /// database-checked elevation already stamped (`None` on stdio).
-    pub auth: Option<&'a AuthContext>,
-    /// Whether the principal holds a live elevating role (the database's
-    /// answer; `false` when it could not be asked).
-    pub holds_elevating_role: bool,
-    /// Whether this server serves connector-mode elevation.
-    pub connector_elevation: bool,
-}
-
-/// The tool that proposes an admin act (elevation plan EL-12b): listed only
-/// to an ELEVATED request, resolved and recorded at dispatch like every other
-/// tool (it is NOT one of [`ELEVATION_ACTS`]).
-pub const PROPOSE_ADMIN_ACT: &str = "propose_admin_act";
-
-/// Whether `tool` is listed to `caller` (elevation plan EL-11, EL-12b).
-///
-/// * `sudo`: only over HTTP, to a holder of a live elevating role, while
-///   connector mode is on (off, it could only refuse).
-/// * `unsudo`: only over HTTP, to a holder of a live elevating role.
-/// * `propose_admin_act`: only over HTTP, to a request whose elevation the
-///   database confirmed (`AuthContext::elevation`).
-/// * An admin-only-scoped tool, over HTTP: only when the request's scope gate
-///   would admit it (`has_scope`, which armed is "the request is elevated"
-///   and unarmed is "the token carries the scope"). Over stdio, as before:
-///   stdio has no scope gate.
-/// * Everything else: listed. General per-scope filtering is out of scope.
-#[must_use]
-pub fn listed(tool: &str, caller: &ManifestCaller<'_>) -> bool {
-    match tool {
-        "sudo" => caller.http && caller.holds_elevating_role && caller.connector_elevation,
-        "unsudo" => caller.http && caller.holds_elevating_role,
-        PROPOSE_ADMIN_ACT => caller.http && caller.auth.is_some_and(|a| a.elevation.is_some()),
-        _ => match crate::scope_map::required_scope(tool) {
-            Some(scope) if caller.http && epigraph_auth::is_admin_only_scope(scope) => {
-                caller.auth.is_some_and(|a| a.has_scope(scope))
-            }
-            _ => true,
-        },
-    }
-}
+/// The manifest's listing rule (who is listed `sudo`, `unsudo`,
+/// `propose_admin_act` and the admin-only-scoped tools), moved to the service
+/// crate's catalog with the scope table it reads (backlog 7299e380) and
+/// re-exported here under its old paths. `propose_admin_act` is NOT one of
+/// [`ELEVATION_ACTS`]: it is resolved and recorded at dispatch like every
+/// other tool.
+pub use epigraph_service::catalog::{listed, ManifestCaller, PROPOSE_ADMIN_ACT};
 
 /// Whether a token could belong to a principal that holds an elevating role:
 /// a HUMAN client's token naming its principal. Only such a token is worth a

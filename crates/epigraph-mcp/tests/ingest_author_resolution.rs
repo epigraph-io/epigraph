@@ -56,6 +56,8 @@ use uuid::Uuid;
 
 /// An ingesting server whose plain and scoped pools both run as `epigraph_app`.
 async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -79,6 +81,8 @@ fn privileged_server(pool: &PgPool) -> EpiGraphMcpFull {
 /// A server on the harness (superuser) pools, for workflow ingest, whose
 /// refusal under test runs before any database access.
 async fn superuser_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let scoped = fixture::scoped_pool(pool).await;
     let embedder = McpEmbedder::new(pool.clone(), None).with_scoped_pool(scoped.clone());
     EpiGraphMcpFull::new(pool.clone(), AgentSigner::generate(), embedder, false)
@@ -287,6 +291,7 @@ async fn ingest_wait(
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -638,6 +643,7 @@ async fn a_bad_agent_id_is_refused_before_the_paper_row_on_the_queued_path(pool:
                 wait: Some(false),
                 visibility: Some("public".to_string()),
                 group_id: None,
+                workflow_id: None,
             },
             None,
         )
@@ -677,6 +683,7 @@ async fn a_bad_agent_id_is_refused_before_the_paper_row_on_the_queued_path(pool:
             wait: Some(false),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -703,6 +710,7 @@ async fn a_bad_agent_id_is_refused_before_the_paper_row_on_the_queued_path(pool:
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -744,6 +752,7 @@ async fn spine(server: &EpiGraphMcpFull, pool: &PgPool, extraction: DocumentExtr
             extraction,
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -953,6 +962,7 @@ async fn an_mcp_server_refuses_to_replace_a_name_derived_author_and_writes_nothi
                 wait,
                 visibility: Some("public".to_string()),
                 group_id: None,
+                workflow_id: None,
             },
             None,
         )
@@ -1261,6 +1271,7 @@ async fn an_explicit_id_equal_to_another_entrys_name_derived_node_is_refused(poo
             wait: None,
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

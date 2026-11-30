@@ -424,7 +424,8 @@ async fn the_app_role_cannot_repoint_a_licensed_paper_onto_another_doi(pool: PgP
 /// CATALOG RATCHET: the application role holds INSERT on every `papers`
 /// column except `licence`, UPDATE on `title` and `journal` only (an
 /// allowlist: `doi` and `id` are what ingest finds a paper and its licence
-/// by), neither on `licence`, and nothing table-level. A migration that
+/// by) and on 377's set-once `source_digest` (its trigger refuses moving a
+/// set value), neither on `licence`, and nothing table-level. A migration that
 /// adds a `papers` column the request path UPDATEs must grant it by name and
 /// extend the allowlist here and in 255's section 8 deliberately; one that
 /// re-grants table-level INSERT or UPDATE re-opens the licence and fails here.
@@ -445,7 +446,7 @@ async fn the_app_role_writes_only_the_allowlisted_paper_columns(pool: PgPool) {
         rows.iter().any(|(c, _, _)| c == "licence"),
         "papers.licence is missing: {rows:?}"
     );
-    const UPDATABLE: [&str; 2] = ["title", "journal"];
+    const UPDATABLE: [&str; 3] = ["title", "journal", "source_digest"];
     for (col, ins, upd) in &rows {
         if col == "licence" {
             assert!(

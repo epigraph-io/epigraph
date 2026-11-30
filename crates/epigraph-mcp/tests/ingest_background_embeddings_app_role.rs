@@ -62,6 +62,8 @@ async fn app_role_server(pool: &PgPool, seed: u8) -> EpiGraphMcpFull {
 /// [`app_role_server`], or with no embedding provider at all (`provider:
 /// false`: no key and no generator, so `embeddings_disabled()` is true).
 async fn app_role_server_with(pool: &PgPool, seed: u8, provider: bool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -108,6 +110,7 @@ fn params(
         wait: Some(wait),
         visibility: visibility.map(str::to_string),
         group_id: group.map(|g| g.to_string()),
+        workflow_id: None,
     }
 }
 
@@ -335,6 +338,7 @@ async fn a_default_spine_ingest_into_the_authors_team_is_embedded(pool: PgPool) 
             extraction,
             visibility: None,
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -457,6 +461,7 @@ async fn a_server_with_no_embedding_provider_reports_nothing_queued(pool: PgPool
             extraction,
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

@@ -58,6 +58,8 @@ use uuid::Uuid;
 
 /// The factory exactly as `main` builds it for the HTTP listener.
 async fn factory_like_main(pool: &PgPool) -> SessionFactory {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let scoped = fixture::scoped_pool(pool).await;
     let signer = Arc::new(AgentSigner::from_bytes(&[0x5Eu8; 32]).expect("signer"));
     let embedder = Arc::new(McpEmbedder::new(pool.clone(), None).with_scoped_pool(scoped.clone()));
@@ -134,6 +136,7 @@ async fn control_a_new_session_of_a_live_server_agent_ingests(pool: PgPool) {
             extraction: doc("10.9999/per-session-control"),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -186,6 +189,7 @@ async fn a_new_session_does_not_revive_a_revoked_server_agent(pool: PgPool) {
             extraction: doc("10.9999/per-session-revoked"),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -249,6 +253,7 @@ async fn a_restarted_process_does_not_revive_a_revoked_server_agent(pool: PgPool
             extraction: doc("10.9999/per-session-restarted"),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

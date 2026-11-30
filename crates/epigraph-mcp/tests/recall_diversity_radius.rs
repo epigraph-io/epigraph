@@ -131,6 +131,7 @@ fn params(query: &str, diversity_radius: Option<f64>, include_workflows: bool) -
         epistemic_partition: false,
         diversity_radius,
         route: None,
+        include_superseded: None,
     }
 }
 

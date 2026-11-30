@@ -3,6 +3,7 @@
 //! Gaps represent missing knowledge identified by comparing
 //! graph-constrained and unconstrained analyses.
 
+use crate::errors::DbError;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -100,7 +101,7 @@ impl GapRepository {
         gaps: &[GapRecord],
         proprietary_count: i32,
         confidence_boundary: Option<&str>,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, DbError> {
         let id = Uuid::new_v4();
         #[allow(clippy::cast_possible_wrap)]
         let gap_count = gaps.len() as i32;
@@ -134,7 +135,7 @@ impl GapRepository {
         pool: &PgPool,
         question_pattern: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<GapAnalysisResult>, sqlx::Error> {
+    ) -> Result<Vec<GapAnalysisResult>, DbError> {
         let rows: Vec<GapAnalysisRow> = if let Some(pattern) = question_pattern {
             let like = format!("%{pattern}%");
             sqlx::query_as(
@@ -173,7 +174,7 @@ impl GapRepository {
     pub async fn get_gap_analysis<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<Option<GapAnalysisResult>, sqlx::Error> {
+    ) -> Result<Option<GapAnalysisResult>, DbError> {
         let row: Option<GapAnalysisRow> = sqlx::query_as(
             "SELECT id, question, analysis_a_id, analysis_b_id, graph_claims_count, \
              unconstrained_claims_count, matched_count, gap_count, proprietary_count, \

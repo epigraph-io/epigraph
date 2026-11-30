@@ -109,14 +109,17 @@ pub struct PaperAuthorView {
 }
 
 /// One ingest of a paper: the principal whose document ingest wrote it, with
-/// the human it acted for and the model it ran (backlog b7354adc, owner
-/// ruling A5), so a reader can show "ingested by <human> using <model> on
-/// <date>".
+/// the human it acted for, the model it ran and the ingest workflow it
+/// followed (backlog b7354adc), so a reader can show "ingested by <human>
+/// using <model> on <date>".
 ///
 /// `agent`, `human` and `prompt_snapshot` are the parts
-/// `GET /api/v1/claims/:id` gives a claim's filer in `authored_by`, read by
-/// the same repo code (`epigraph_db::AuthoredByRepository`) for the pair
-/// (this principal, `ingested_at`), each under the caller's viewer:
+/// `GET /api/v1/claims/:id` gives a claim's filer in `authored_by`, each
+/// under the caller's viewer (`epigraph_db::AuthoredByRepository::
+/// for_paper_ingests`). A RECORDED entry (`derived: false`) carries what the
+/// ingest wrote when it ran; a DERIVED one (`derived: true`, an ingest that
+/// ran before ingests were recorded) reads them for the pair (this
+/// principal, `ingested_at`) from the binding and snapshot history:
 ///
 /// * `agent`: every reader of the ingest;
 /// * `human`: every reader of the ingest; the human the agent was bound to at
@@ -124,7 +127,10 @@ pub struct PaperAuthorView {
 ///   then and on a human's own ingest (`agent` is that human);
 /// * `prompt_snapshot`: the audience `epigraph_db::PROMPT_SNAPSHOT_AUDIENCE`
 ///   names (ruled: the agent's linked human and admins), otherwise `null`,
-///   exactly as when no snapshot was recorded. Never any prompt text.
+///   exactly as when no snapshot was recorded. Never any prompt text;
+/// * `workflow_id`: a recorded entry's ingest workflow, for a caller who may
+///   read that workflow; otherwise `null`, as for an ingest that named none
+///   and for every derived entry.
 #[derive(Serialize, Debug)]
 pub struct PaperIngestView {
     /// The ingesting agent's id (the same id as `agent.id`).
@@ -139,13 +145,17 @@ pub struct PaperIngestView {
     /// The prompt snapshot (model, identity prompt hash, start) the agent was
     /// running at `ingested_at`, for a caller the snapshot gate admits.
     pub prompt_snapshot: Option<crate::routes::claims::PromptSnapshotView>,
-    /// When the paper was ingested by this principal: `first_written_at`.
+    /// When the paper was ingested by this principal: the recorded instant,
+    /// or `first_written_at` for a derived entry.
     pub ingested_at: chrono::DateTime<chrono::Utc>,
-    /// Always `true`: nothing records an ingest's human or model when it
-    /// runs, so this entry is DERIVED from the paper's first ingest activity
-    /// (the principal's oldest readable ingest-written edge, and the binding
-    /// and snapshot history at that instant). A recorded entry, when ingests
-    /// start writing one, will say `false`.
+    /// The `workflows` row the ingest recorded it followed, for a caller who
+    /// may read it; otherwise `null`.
+    pub workflow_id: Option<Uuid>,
+    /// `false`: the ingest recorded this entry when it ran. `true`: no record
+    /// exists (the ingest ran before ingests were recorded), so the entry is
+    /// DERIVED from the paper's first ingest activity (the principal's oldest
+    /// readable ingest-written edge, and the binding and snapshot history at
+    /// that instant), and `workflow_id` is `null`.
     pub derived: bool,
 }
 
@@ -231,8 +241,9 @@ async fn paper_listings(
                         agent: by.agent,
                         human: by.human,
                         prompt_snapshot: by.prompt_snapshot,
-                        ingested_at: p.first_written_at,
-                        derived: true,
+                        ingested_at: p.ingested_at,
+                        workflow_id: p.workflow_id,
+                        derived: p.derived,
                     }
                 })
                 .collect(),

@@ -758,7 +758,7 @@ async fn admin_deprecate(
     )
     .await
     .map_err(|e| {
-        e.as_database_error()
+        e.unclassified_database_error()
             .and_then(|d| d.code().map(|c| c.to_string()))
             .unwrap_or_else(|| e.to_string())
     });

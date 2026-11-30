@@ -1,5 +1,5 @@
 //! Integration tests for [`ClaimRepository::list_by_labels`] after extension
-//! with `exclude_labels` and `current_only` filters plus labels in the result
+//! with `exclude_labels` and `is_current` filters plus labels in the result
 //! tuple (see plan `docs/superpowers/plans/2026-05-16-backlog-retirement.md`,
 //! Task 1).
 //!
@@ -74,13 +74,13 @@ async fn list_by_labels_returns_labels_is_current_supersedes(pool: PgPool) {
     assert_eq!(filtered.len(), 2);
     assert!(filtered.iter().all(|(c, _)| c.id != backlog_resolved));
 
-    // current_only=true drops the superseded one
+    // is_current=Some(true) drops the superseded one
     let current = ClaimRepository::list_by_labels(
         &pool,
         &viewer,
         epigraph_db::LabelQuery {
             labels: &["backlog".to_string()],
-            current_only: true,
+            is_current: Some(true),
             limit: 50,
             ..Default::default()
         },
@@ -97,7 +97,7 @@ async fn list_by_labels_returns_labels_is_current_supersedes(pool: PgPool) {
         epigraph_db::LabelQuery {
             labels: &["backlog".to_string()],
             exclude_labels: &["resolved".to_string()],
-            current_only: true,
+            is_current: Some(true),
             limit: 50,
             ..Default::default()
         },

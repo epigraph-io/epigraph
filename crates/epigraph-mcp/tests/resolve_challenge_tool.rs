@@ -367,3 +367,49 @@ async fn an_unreadable_challenge_answers_exactly_as_a_nonexistent_one(pool: PgPo
         "nothing written"
     );
 }
+
+/// Migration 166's ROL01 raised under the resolution definer's UPDATE is the
+/// caller's coded denial, `INVALID_REQUEST` naming ROL01 (backlog 9122935f):
+/// `resolve_challenge` answers the codes the definer does not own as every
+/// other write tool does, not as the `INTERNAL_ERROR` that `internal_error`
+/// answers it with. The challenge is left unresolved.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rol01_under_the_resolution_is_the_callers_coded_denial(pool: PgPool) {
+    let (server, server_agent, server_viewer) = app_role_server(&pool).await;
+    let server_group = personal_group_of(&pool, server_agent).await;
+    let (_outsider, out_token, out_viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let claim = public_claim_in(&pool, server_agent, server_group, "server's claim, ROL01").await;
+    let id = outsiders_challenge(&server, &out_viewer, &out_token, claim).await;
+
+    sqlx::query(
+        "CREATE FUNCTION test_force_rol01() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'ROL01: agent forced-5d0b could be attached to a role' \
+         USING ERRCODE = 'ROL01'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("create the forcing function");
+    sqlx::query("GRANT EXECUTE ON FUNCTION test_force_rol01() TO PUBLIC")
+        .execute(&pool)
+        .await
+        .expect("grant execute");
+    sqlx::query(
+        "CREATE TRIGGER test_force_rol01 BEFORE UPDATE ON challenges \
+         FOR EACH ROW EXECUTE FUNCTION test_force_rol01()",
+    )
+    .execute(&pool)
+    .await
+    .expect("create the forcing trigger");
+
+    let e = resolve_challenge(&server, &server_viewer, resolve(id, "accepted", None), None)
+        .await
+        .expect_err("the forced ROL01 refuses the resolution");
+    assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{e:?}");
+    assert!(e.message.contains("ROL01"), "the code is named: {e:?}");
+    let state: String = sqlx::query_scalar("SELECT state::text FROM challenges WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("read the challenge");
+    assert_eq!(state, "pending", "nothing was resolved");
+}

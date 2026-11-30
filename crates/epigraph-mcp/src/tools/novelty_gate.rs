@@ -656,7 +656,8 @@ pub async fn corroborate(
         ev.tool,
         Some(edge_key),
     )
-    .await?;
+    .await
+    .map_err(crate::errors::from_service)?;
     tx.commit().await.map_err(internal_error)?;
     Ok(CorroborationOutcome::Attached {
         evidence_id: Some(evidence_id),
@@ -1036,6 +1037,21 @@ mod tests {
                      `{label}` (STATUS_CLAIM_LABELS changed?): {description}"
                 );
             }
+            // `status` is also an ordinary word of the text ("recurring status
+            // reports"), so the token check cannot see the label go missing
+            // from the list. Pin the list's head instead: the generic labels
+            // first, before the legacy product labels (backlog 093a17b1).
+            let (_, list) = description
+                .split_once(" labelled ")
+                .unwrap_or_else(|| panic!("{tool}: the label list opens with `labelled`"));
+            assert!(
+                list.starts_with(
+                    "status or telemetry, the generic status labels, or with one \
+                                  of the legacy product labels gen-status,"
+                ),
+                "{tool}'s novelty_threshold description lists `status` and `telemetry` first \
+                 and calls the rest legacy: {description}"
+            );
         }
     }
 

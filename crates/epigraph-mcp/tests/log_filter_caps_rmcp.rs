@@ -173,3 +173,20 @@ fn cap_does_not_raise_the_max_level_hint() {
         );
     }
 }
+
+/// The default filter keeps the service crate's warnings. `tools::ds_auto`
+/// moved to `epigraph_service::ds_auto` (backlog 9a826a1a), so its
+/// `tracing::warn!` lines (a failed optional read, a skipped batch entry) log
+/// under the target `epigraph_service::ds_auto`, which `epigraph_mcp=info`
+/// alone does not enable.
+#[test]
+fn default_filter_keeps_the_service_crates_warnings() {
+    let out = captured(None, false, || {
+        tracing::warn!(target: "epigraph_service::ds_auto", "KEEP-SERVICE-WARN");
+        tracing::info!(target: "epigraph_service::ctx", "KEEP-SERVICE-INFO");
+        tracing::debug!(target: "epigraph_service::ds_auto", "HIDDEN-SERVICE-DEBUG");
+    });
+    assert!(out.contains("KEEP-SERVICE-WARN"), "{out}");
+    assert!(out.contains("KEEP-SERVICE-INFO"), "{out}");
+    assert!(!out.contains("HIDDEN-SERVICE-DEBUG"), "{out}");
+}

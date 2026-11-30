@@ -133,6 +133,8 @@ async fn assert_stored_and_verifying(pool: &PgPool, tool: &str, levels: &[i32]) 
 async fn ingest_document_stores_a_verifying_v1_signature_on_every_claim(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     epigraph_mcp::tools::ingestion::do_ingest_document(
         &server,
         &viewer,
@@ -149,6 +151,8 @@ async fn ingest_document_stores_a_verifying_v1_signature_on_every_claim(pool: Pg
 async fn ingest_document_spine_stores_a_verifying_v1_signature_on_every_claim(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     epigraph_mcp::tools::ingestion::do_ingest_document_spine(
         &server,
         &viewer,
@@ -187,6 +191,8 @@ async fn a_converged_atom_is_not_signed_over(pool: PgPool) {
 
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     epigraph_mcp::tools::ingestion::do_ingest_document(
         &server,
         &viewer,

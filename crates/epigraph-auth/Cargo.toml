@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 # base64url of the published Ed25519 public key (JWK `x`).
-base64 = "0.22"
+base64 = { workspace = true }
 chrono = { workspace = true }
 # The kernel's EdDSA JWT key: its public half is derived from the seed.
 ed25519-dalek = { workspace = true }

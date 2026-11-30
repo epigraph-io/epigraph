@@ -10,7 +10,6 @@
 //! This endpoint aggregates operational metrics from all major subsystems:
 //! - Event bus (subscriber count, history size)
 //! - Propagation engine (DAG node/edge counts)
-//! - Caches (idempotency store size)
 //! - Challenge system (total challenges)
 //! - Security audit log (event count)
 //! - Webhook subscriptions (active count)
@@ -37,8 +36,6 @@ pub struct SystemStats {
     pub event_bus: EventBusStats,
     /// Truth propagation engine metrics
     pub propagation: PropagationStats,
-    /// Cache metrics
-    pub caches: CacheStats,
     /// Challenge system metrics
     pub challenges: ChallengeStats,
     /// Security audit log metrics
@@ -67,13 +64,6 @@ pub struct PropagationStats {
     pub dag_node_count: usize,
     /// Number of edges (dependencies) in the reasoning DAG
     pub dag_edge_count: usize,
-}
-
-/// Cache statistics
-#[derive(Debug, Serialize, serde::Deserialize, utoipa::ToSchema)]
-pub struct CacheStats {
-    /// Number of entries in the idempotency store
-    pub idempotency_store_size: usize,
 }
 
 /// Challenge system statistics
@@ -210,14 +200,6 @@ pub async fn system_stats(
         }
     };
 
-    // Gather cache metrics (requires read lock on idempotency store)
-    let caches = {
-        let store = state.idempotency_store.read().await;
-        CacheStats {
-            idempotency_store_size: store.len(),
-        }
-    };
-
     // Gather challenge metrics (no tokio lock - ChallengeService uses std RwLock internally)
     let challenges = ChallengeStats {
         total_challenges: state.challenge_service.total_challenges(),
@@ -248,7 +230,6 @@ pub async fn system_stats(
     Json(SystemStats {
         event_bus,
         propagation,
-        caches,
         challenges,
         security,
         webhooks,
@@ -1204,7 +1185,6 @@ mod tests {
         assert_eq!(stats.event_bus.history_size, 0);
         assert_eq!(stats.propagation.dag_node_count, 0);
         assert_eq!(stats.propagation.dag_edge_count, 0);
-        assert_eq!(stats.caches.idempotency_store_size, 0);
         assert_eq!(stats.challenges.total_challenges, 0);
         assert_eq!(stats.security.audit_log_size, 0);
         assert_eq!(stats.webhooks.webhook_count, 0);
@@ -1265,37 +1245,6 @@ mod tests {
             stats.uptime_secs < 60,
             "Uptime should be less than 60 seconds in test"
         );
-    }
-
-    #[tokio::test]
-    async fn test_system_stats_reflects_idempotency_store() {
-        let state = AppState::new(ApiConfig::default());
-
-        // Insert an entry into the idempotency store
-        {
-            let mut store = state.idempotency_store.write().await;
-            store.insert(
-                (uuid::Uuid::nil(), "test-key".to_string()),
-                crate::state::CachedSubmission {
-                    claim_id: uuid::Uuid::new_v4(),
-                    truth_value: 0.5,
-                    trace_id: Some(uuid::Uuid::new_v4()),
-                    evidence_ids: vec![],
-                    created_at: std::time::Instant::now(),
-                },
-            );
-        }
-
-        let router = test_router_with_state(state);
-        let request = Request::builder()
-            .uri("/api/v1/admin/stats")
-            .body(Body::empty())
-            .unwrap();
-
-        let response = router.oneshot(request).await.unwrap();
-        let stats: SystemStats = parse_body(response).await;
-
-        assert_eq!(stats.caches.idempotency_store_size, 1);
     }
 
     #[tokio::test]
@@ -1400,7 +1349,6 @@ mod tests {
             json.get("propagation").is_some(),
             "Missing 'propagation' key"
         );
-        assert!(json.get("caches").is_some(), "Missing 'caches' key");
         assert!(json.get("challenges").is_some(), "Missing 'challenges' key");
         assert!(json.get("security").is_some(), "Missing 'security' key");
         assert!(json.get("webhooks").is_some(), "Missing 'webhooks' key");
@@ -1478,22 +1426,6 @@ mod tests {
             orchestrator.register_claim(claim).expect("register claim");
         }
 
-        // Also add an entry to the idempotency store and a webhook subscription
-        // to verify multiple subsystem stats update simultaneously
-        {
-            let mut store = state.idempotency_store.write().await;
-            store.insert(
-                (uuid::Uuid::nil(), "mutation-test-key".to_string()),
-                crate::state::CachedSubmission {
-                    claim_id: uuid::Uuid::new_v4(),
-                    truth_value: 0.5,
-                    trace_id: Some(uuid::Uuid::new_v4()),
-                    evidence_ids: vec![],
-                    created_at: std::time::Instant::now(),
-                },
-            );
-        }
-
         let router = test_router_with_state(state);
         let request = Request::builder()
             .uri("/api/v1/admin/stats")
@@ -1507,10 +1439,6 @@ mod tests {
         assert_eq!(
             stats.propagation.dag_node_count, 1,
             "DAG should contain 1 node after registering a claim"
-        );
-        assert_eq!(
-            stats.caches.idempotency_store_size, 1,
-            "Idempotency store should contain 1 entry"
         );
     }
 }

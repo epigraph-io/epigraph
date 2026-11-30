@@ -34,7 +34,7 @@ lives, not which scopes guard it.
 | Crate | Role |
 |---|---|
 | `epigraph-api` | Front end: the HTTP API (`/api/v1/...`, OAuth endpoints) and its server binary. |
-| `epigraph-mcp` | Front end: the MCP server (`#[tool_router]` tools, `SCOPE_MAP`). |
+| `epigraph-mcp` | Front end: the MCP server (`#[tool_router]` tools; `SCOPE_MAP` is re-exported from `epigraph_service::catalog`). |
 | `epigraph-cli` | Front end: the operator binaries under `src/bin/` and the library code only they use. |
 | `epigraph-service` | The service crate. The first steps of the 93e01896 wave create it, with the shared error type (`ServiceError`, `HttpClass`) and the tenancy context (`Ctx`). Later steps move the shared operations into it. |
 
@@ -46,9 +46,12 @@ on `epigraph-service`.
 Today's front-end edges, all due to be removed by the wave:
 
 - `epigraph-api` -> `epigraph-mcp` (optional, the `db` feature);
-- `epigraph-api` -> `epigraph-cli` (optional, the `genai` feature);
 - `epigraph-cli` -> `epigraph-mcp`;
 - `epigraph-cli` -> `epigraph-api` (dev-dependency only).
+
+Removed so far: `epigraph-api` -> `epigraph-cli` (the `genai` feature's LLM
+client factory, now `epigraph_service::llm` behind the service crate's `llm`
+feature; backlog 365f85a4).
 
 ## 3. Composition targets
 

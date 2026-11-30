@@ -910,6 +910,56 @@ async fn recall_post_embed(
         ));
     }
     merged.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    // Temporal-succession re-rank (backlog 3e52ecff), after the RRF order and
+    // before the `limit` cut. A claim hit that is the source of an in-force
+    // `shifted_to` edge to a current claim also on this list moves to just
+    // below that successor, and is marked `deranked_by_shift`. One batched read
+    // over the list's own ids, on the same viewer-stamped connection; a hit
+    // whose successor is not on the list stays where it is. Degrade-not-fail:
+    // a failed read serves the RRF order, and it runs under its own savepoint
+    // (`shifted_pairs_degrading`), so on the transaction-mode read a failure
+    // does not abort the transaction every later read of this page runs on.
+    //
+    // Unlike the dispute pass below, which only annotates, this re-orders:
+    // succession means the source end is STALE, not contested, so the caller
+    // asking for the current value wants the successor first. The moved hit
+    // keeps its own scores. It runs before the `limit` cut, so a source moved
+    // below a successor in the page's last slot falls off the page, as any
+    // hit ranked below the cut does (only possible when workflow hits make
+    // the list longer than `limit`).
+    let deranked_by_shift: std::collections::HashSet<uuid::Uuid> = {
+        let claim_ids: Vec<uuid::Uuid> = merged
+            .iter()
+            .filter_map(|(_, h)| match h {
+                MergedHit::Claim(c) => Some(c.claim_id),
+                MergedHit::Workflow(_) => None,
+            })
+            .collect();
+        match shifted_pairs_degrading(&mut read, viewer, &claim_ids).await {
+            Ok(pairs) => {
+                let pairs: Vec<(uuid::Uuid, uuid::Uuid)> = pairs
+                    .into_iter()
+                    .map(|p| (p.source_id, p.target_id))
+                    .collect();
+                derank_below_successors(
+                    &mut merged,
+                    |(_, h)| match h {
+                        MergedHit::Claim(c) => Some(c.claim_id),
+                        MergedHit::Workflow(_) => None,
+                    },
+                    &pairs,
+                )
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "temporal succession read failed; serving the page in RRF order"
+                );
+                std::collections::HashSet::new()
+            }
+        }
+    };
     merged.truncate(limit as usize);
 
     // Backlog 14b98adc: `min_truth` gates on the DS pignistic probability, not
@@ -996,6 +1046,7 @@ async fn recall_post_embed(
                             dispute_count: 0,
                             is_contested: false,
                             contesting_claim_ids: Vec::new(),
+                            deranked_by_shift: deranked_by_shift.contains(&hit.claim_id),
                             // The claim's real creation instant, straight off
                             // the row `get_by_id` already fetched — no extra
                             // round-trip, and specifically NOT `updated_at`,
@@ -1038,6 +1089,9 @@ async fn recall_post_embed(
                         dispute_count: 0,
                         is_contested: false,
                         contesting_claim_ids: Vec::new(),
+                        // Succession is a claim relation; a workflow hit is
+                        // never moved by it.
+                        deranked_by_shift: false,
                         // The workflow's OWN `workflows.created_at`, selected
                         // by the ANN leg. Not `Utc::now()`: a workflow row is
                         // not a claim, and inventing a timestamp to satisfy
@@ -1180,7 +1234,8 @@ async fn recall_post_embed(
             .collect();
         // `recall`'s claims legs search `claims.embedding`, the 1536d column,
         // on both the hybrid and the lexical-fallback path — there is no
-        // runtime dim choice here, unlike `recall_with_context`.
+        // runtime dim choice here (nor, since backlog c54590e7, in
+        // `recall_with_context`).
         match ClaimRepository::pairwise_cosine_distance_at_dim(
             &mut *read, viewer, &claim_ids, radius, 1536,
         )
@@ -1222,6 +1277,50 @@ async fn recall_post_embed(
             }
         }
     }
+
+    // Historical legs (backlog 3ea542cf), opt-in, after the page is final, on
+    // the same viewer-stamped connection: the retired predecessors of this
+    // page's claims, and the retired claims whose own text matches the query
+    // within the page's scope. `results` is untouched and holds current
+    // claims only; see `assemble_historical` for the merge and the score cap.
+    let include_superseded = params.include_superseded.unwrap_or(false);
+    let historical: Option<Vec<HistoricalHit>> = if include_superseded {
+        let page_ids: Vec<uuid::Uuid> = results
+            .iter()
+            .filter(|r| r.result_type.is_none())
+            .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
+            .collect();
+        let lineage = ClaimRepository::predecessors_of(
+            &mut read,
+            viewer,
+            &page_ids,
+            epigraph_db::repos::MAX_PREDECESSOR_DEPTH,
+            HISTORICAL_LINEAGE_FETCH,
+        )
+        .await
+        .map_err(internal_error)?;
+        let lexical = ClaimRepository::search_retired_lexical_scoped(
+            &mut read,
+            viewer,
+            &params.query,
+            epigraph_db::repos::RetiredLexicalScope {
+                tags: tags_opt,
+                agent_id: agent_filter,
+                since: params.since,
+                theme_id: theme_filter,
+            },
+            HISTORICAL_LEG_FETCH,
+        )
+        .await
+        .map_err(internal_error)?;
+        let floor = results
+            .iter()
+            .map(|r| r.rrf_score)
+            .fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.min(s))));
+        Some(assemble_historical(&page_ids, lineage, lexical, floor))
+    } else {
+        None
+    };
 
     // Id is minted HERE, not read back from the insert: the write is spawned,
     // so the response must be able to cite the event without awaiting it.
@@ -1286,6 +1385,13 @@ async fn recall_post_embed(
             // Same keys and spellings as the engine's routed recall writes.
             "route": route.as_str(),
             "theme_leg": theme_leg.is_some(),
+            // Recorded because it changes what came back. The retired claims
+            // it disclosed are listed here, beside `returned_claim_ids`, which
+            // keeps meaning the current page.
+            "include_superseded": include_superseded,
+            "historical_claim_ids": historical
+                .as_ref()
+                .map(|h| h.iter().map(|x| x.claim_id.clone()).collect::<Vec<_>>()),
         });
         let scoped = server.scoped.clone();
         // Tracked, like `recall_with_context`'s (backlog 8a23217d): the stdio
@@ -1402,6 +1508,7 @@ async fn recall_post_embed(
         candidate_pool_saturated: coverage.map(|c| c.candidate_pool_saturated),
         route_used,
         theme_leg: theme_leg_out,
+        historical,
     })
 }
 
@@ -1409,6 +1516,98 @@ async fn recall_post_embed(
 /// `claims.embedding`, the 1536-d column, so the theme leg reads the 1536-d
 /// centroids and member vectors to rank on the same geometry.
 const RECALL_QUERY_DIM: usize = 1536;
+
+/// [`ClaimRepository::shifted_pairs_among`] under its own savepoint, for the
+/// recall re-rank's degrade-not-fail read. `conn` is the page's one stamped
+/// read; in `SessionGucMode::Transaction` that is a transaction, and a failed
+/// statement inside it would abort it, so every later read of the page (the
+/// belief batch, the per-hit claim fetches) would fail too and the page would
+/// come back empty with no error. The savepoint confines the failure to this
+/// read. In session mode it is a short transaction around one `SELECT`.
+async fn shifted_pairs_degrading(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    ids: &[uuid::Uuid],
+) -> Result<Vec<epigraph_db::repos::ShiftedPair>, epigraph_db::DbError> {
+    use sqlx::Acquire;
+    if ids.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut sp = conn.begin().await?;
+    match ClaimRepository::shifted_pairs_among(&mut sp, viewer, ids).await {
+        Ok(pairs) => {
+            sp.commit().await?;
+            Ok(pairs)
+        }
+        Err(e) => {
+            // Dropping `sp` would roll back too; roll back explicitly so the
+            // page's read is usable before this returns.
+            let _ = sp.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// Move each item that is the SOURCE of a pair in `pairs` (`(source,
+/// successor)`) to just below the lowest-placed of its successors on `items`,
+/// and return the ids of the items moved. An item none of whose successors is
+/// on the list, or that already sits below all of them, is not moved.
+///
+/// Repeated until nothing moves, so a chain `a -> b -> c` ends `c, b, a`: each
+/// value below its successor. Bounded at `items.len() + 1` passes, because the
+/// pair index forbids only 2-cycles and a longer cycle can never settle.
+/// `id_of` answers `None` for an item outside the id-space (a workflow hit),
+/// which is never moved and never a successor. Relative order of every item
+/// that does not move is preserved.
+fn derank_below_successors<T>(
+    items: &mut Vec<T>,
+    id_of: impl Fn(&T) -> Option<uuid::Uuid>,
+    pairs: &[(uuid::Uuid, uuid::Uuid)],
+) -> std::collections::HashSet<uuid::Uuid> {
+    let mut successors: std::collections::BTreeMap<uuid::Uuid, Vec<uuid::Uuid>> =
+        std::collections::BTreeMap::new();
+    for (source, target) in pairs {
+        if source != target {
+            successors.entry(*source).or_default().push(*target);
+        }
+    }
+    let mut moved = std::collections::HashSet::new();
+    if successors.is_empty() {
+        return moved;
+    }
+    for _ in 0..=items.len() {
+        let mut changed = false;
+        // Each source moves at most once per pass, in the order the pass
+        // started with, so one pass is at most `items.len()` moves.
+        let order: Vec<uuid::Uuid> = items.iter().filter_map(&id_of).collect();
+        for id in order {
+            let Some(targets) = successors.get(&id) else {
+                continue;
+            };
+            let Some(at) = items.iter().position(|it| id_of(it) == Some(id)) else {
+                continue;
+            };
+            let lowest = items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| id_of(it).is_some_and(|t| targets.contains(&t)))
+                .map(|(pos, _)| pos)
+                .max();
+            if let Some(pos) = lowest.filter(|pos| *pos > at) {
+                // Removing the item shifts its successor up by one, so
+                // inserting at `pos` lands just below it.
+                let item = items.remove(at);
+                items.insert(pos, item);
+                moved.insert(id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    moved
+}
 
 /// Refuse a theme route beside a scope the theme leg does not filter on
 /// (backlog a47df8ed). The leg reads theme members by centroid, viewer-scoped
@@ -1625,6 +1824,152 @@ struct RecallEnvelope {
     /// Present exactly when the theme leg ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     theme_leg: Option<ThemeLegOut>,
+    /// Present exactly when the caller passed `include_superseded: true`
+    /// (an empty array when nothing retired matched), so a recall without
+    /// it is byte-identical to before the parameter existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    historical: Option<Vec<HistoricalHit>>,
+}
+
+/// The most rows `historical` carries.
+const HISTORICAL_CAP: usize = 10;
+
+/// Rows the lexical historical leg fetches before the two legs are merged and
+/// cut to [`HISTORICAL_CAP`], so a claim both legs reach does not cost a slot.
+/// Its SQL orders by `ts_rank_cd`, the order it is served in, so the cut keeps
+/// the best rows.
+const HISTORICAL_LEG_FETCH: i64 = 2 * HISTORICAL_CAP as i64;
+
+/// Rows the lineage leg fetches: the read's own ceiling, not
+/// [`HISTORICAL_LEG_FETCH`]. `predecessors_of` orders by `(depth, id)`, while
+/// `assemble_historical` ranks by the page position of each row's seed, so a
+/// small cut in SQL kept depth-1 rows by UUID and could drop the top hit's
+/// direct predecessor while serving a lower hit's. At this ceiling a page's
+/// rows are cut only when its predecessors run past 200, and then the deepest
+/// go first (a full page is at most 50 seeds).
+const HISTORICAL_LINEAGE_FETCH: i64 = epigraph_db::repos::MAX_HISTORY_ROWS;
+
+/// The best historical score as a fraction of the lowest current score on the
+/// page: every historical row then scores strictly below every current hit.
+const HISTORICAL_SCORE_CEILING: f64 = 0.5;
+
+/// One retired claim in `recall`'s `historical` array (backlog 3ea542cf).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct HistoricalHit {
+    claim_id: String,
+    content: String,
+    /// Always `true`: both legs read retired rows only.
+    retired: bool,
+    /// The readable claim that replaced it: for the lineage leg the claim the
+    /// walk reached it from, for the lexical leg the earliest readable claim
+    /// naming it as predecessor. Omitted when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    successor_id: Option<String>,
+    /// `"lineage"` or `"lexical"`: the leg that ranked it (lineage when both).
+    leg: &'static str,
+    /// The leg's reciprocal-rank score (`1 / (k + rank)`), scaled so the best
+    /// row sits at [`HISTORICAL_SCORE_CEILING`] of the lowest current score
+    /// when the page has one. Order-preserving.
+    score: f64,
+}
+
+/// Merge the two historical legs into `recall`'s `historical` array.
+///
+/// - Lineage rows rank by the page position of the current claim their walk
+///   started from, then by depth (a direct predecessor of the top hit first);
+///   lexical rows keep `ts_rank_cd` order. Each takes `1 / (k + rank)` within
+///   its leg, `k` = [`HYBRID_RRF_K`].
+/// - A claim both legs reach is kept once, at its better score, as
+///   `lineage` (which names its successor) on a tie.
+/// - A row whose id is on the page is dropped (both legs read retired rows,
+///   so this is defensive), then the rest is cut to [`HISTORICAL_CAP`].
+/// - `floor` is the lowest score in `results`. When present every score is
+///   scaled so the best one is `HISTORICAL_SCORE_CEILING * floor`; with an
+///   empty page the leg scores are reported as they are.
+fn assemble_historical(
+    page_ids: &[uuid::Uuid],
+    lineage: Vec<epigraph_db::repos::PredecessorHit>,
+    lexical: Vec<epigraph_db::repos::RetiredLexicalHit>,
+    floor: Option<f64>,
+) -> Vec<HistoricalHit> {
+    let k = HYBRID_RRF_K as f64;
+    let on_page = |id: &uuid::Uuid| page_ids.contains(id);
+
+    // The page position of the seed each lineage row descends from: follow
+    // `successor_id` up through the returned rows until it names a seed.
+    let successor_of: std::collections::HashMap<uuid::Uuid, uuid::Uuid> =
+        lineage.iter().map(|h| (h.id, h.successor_id)).collect();
+    let hops = lineage.len();
+    let root_position = |mut id: uuid::Uuid| -> usize {
+        for _ in 0..=hops {
+            if let Some(pos) = page_ids.iter().position(|p| *p == id) {
+                return pos;
+            }
+            match successor_of.get(&id) {
+                Some(next) => id = *next,
+                None => break,
+            }
+        }
+        usize::MAX
+    };
+    let mut lineage = lineage;
+    lineage.sort_by_cached_key(|h| (root_position(h.successor_id), h.depth, h.id));
+
+    let mut by_id: std::collections::HashMap<uuid::Uuid, HistoricalHit> =
+        std::collections::HashMap::new();
+    let mut take = |id: uuid::Uuid, hit: HistoricalHit| {
+        if on_page(&id) {
+            return;
+        }
+        match by_id.get(&id) {
+            Some(kept) if kept.score >= hit.score => {}
+            _ => {
+                by_id.insert(id, hit);
+            }
+        }
+    };
+    for (rank, h) in lineage.into_iter().enumerate() {
+        take(
+            h.id,
+            HistoricalHit {
+                claim_id: h.id.to_string(),
+                content: h.content,
+                retired: true,
+                successor_id: Some(h.successor_id.to_string()),
+                leg: "lineage",
+                score: 1.0 / (k + rank as f64 + 1.0),
+            },
+        );
+    }
+    for (rank, h) in lexical.into_iter().enumerate() {
+        take(
+            h.id,
+            HistoricalHit {
+                claim_id: h.id.to_string(),
+                content: h.content,
+                retired: true,
+                successor_id: h.successor_id.map(|s| s.to_string()),
+                leg: "lexical",
+                score: 1.0 / (k + rank as f64 + 1.0),
+            },
+        );
+    }
+
+    let mut out: Vec<HistoricalHit> = by_id.into_values().collect();
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| (a.leg != "lineage").cmp(&(b.leg != "lineage")))
+            .then_with(|| a.claim_id.cmp(&b.claim_id))
+    });
+    out.truncate(HISTORICAL_CAP);
+    if let (Some(floor), Some(best)) = (floor, out.first().map(|h| h.score)) {
+        let factor = HISTORICAL_SCORE_CEILING * floor / best;
+        for h in &mut out {
+            h.score *= factor;
+        }
+    }
+    out
 }
 
 #[doc(hidden)]
@@ -1652,6 +1997,116 @@ pub mod __test_only {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn id(n: u128) -> uuid::Uuid {
+        uuid::Uuid::from_u128(n)
+    }
+
+    /// Every case of the shift re-rank on bare ids (`None` stands for a
+    /// workflow hit): a source moves to just below its successor, a chain ends
+    /// newest first, an off-list successor moves nothing, an already-lower
+    /// source is not marked, and a 3-cycle (which the pair index cannot
+    /// forbid) still terminates.
+    #[test]
+    fn derank_below_successors_moves_each_source_below_its_successor() {
+        let ids = |v: &[Option<uuid::Uuid>]| v.to_vec();
+
+        let mut page = ids(&[Some(id(1)), None, Some(id(2)), Some(id(3))]);
+        let moved = derank_below_successors(&mut page, |x| *x, &[(id(1), id(2))]);
+        assert_eq!(page, ids(&[None, Some(id(2)), Some(id(1)), Some(id(3))]));
+        assert_eq!(moved, [id(1)].into_iter().collect());
+
+        let mut chain = ids(&[Some(id(1)), Some(id(2)), Some(id(3))]);
+        let moved = derank_below_successors(&mut chain, |x| *x, &[(id(1), id(2)), (id(2), id(3))]);
+        assert_eq!(chain, ids(&[Some(id(3)), Some(id(2)), Some(id(1))]));
+        assert_eq!(moved, [id(1), id(2)].into_iter().collect());
+
+        let mut off = ids(&[Some(id(1)), Some(id(2))]);
+        let moved = derank_below_successors(&mut off, |x| *x, &[(id(1), id(9))]);
+        assert_eq!(off, ids(&[Some(id(1)), Some(id(2))]));
+        assert!(moved.is_empty());
+
+        let mut lower = ids(&[Some(id(2)), Some(id(1))]);
+        let moved = derank_below_successors(&mut lower, |x| *x, &[(id(1), id(2))]);
+        assert_eq!(lower, ids(&[Some(id(2)), Some(id(1))]));
+        assert!(moved.is_empty(), "nothing moved, nothing marked");
+
+        let mut cycle = ids(&[Some(id(1)), Some(id(2)), Some(id(3))]);
+        let pairs = [(id(1), id(2)), (id(2), id(3)), (id(3), id(1))];
+        let _ = derank_below_successors(&mut cycle, |x| *x, &pairs);
+        let mut sorted = cycle.clone();
+        sorted.sort();
+        assert_eq!(sorted, ids(&[Some(id(1)), Some(id(2)), Some(id(3))]));
+    }
+
+    fn pred(n: u128, successor: u128, depth: i32) -> epigraph_db::repos::PredecessorHit {
+        epigraph_db::repos::PredecessorHit {
+            id: id(n),
+            successor_id: id(successor),
+            depth,
+            content: format!("p{n}"),
+            is_current: false,
+            created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        }
+    }
+
+    fn lex(n: u128, successor: Option<u128>) -> epigraph_db::repos::RetiredLexicalHit {
+        epigraph_db::repos::RetiredLexicalHit {
+            id: id(n),
+            content: format!("l{n}"),
+            is_current: false,
+            created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            rank: 0.1,
+            successor_id: successor.map(id),
+        }
+    }
+
+    /// The historical merge: lineage rows follow their seed's page position,
+    /// a row both legs reach is kept once as lineage, a page id is never
+    /// served, the cut is ten, and every score sits below the page floor in
+    /// the merged order.
+    #[test]
+    fn assemble_historical_merges_dedups_caps_and_stays_below_the_floor() {
+        let page = [id(100), id(200)];
+        // 21 is a predecessor of the SECOND page hit, 11 of the first, 12 of 11.
+        let lineage = vec![pred(21, 200, 1), pred(12, 11, 2), pred(11, 100, 1)];
+        let mut lexical = vec![lex(11, Some(100)), lex(100, None)];
+        lexical.extend((30..42).map(|n| lex(n, None)));
+        let out = assemble_historical(&page, lineage, lexical, Some(0.016));
+
+        assert_eq!(out.len(), HISTORICAL_CAP);
+        let order: Vec<String> = out.iter().map(|h| h.claim_id.clone()).collect();
+        assert_eq!(order[0], id(11).to_string(), "{order:?}");
+        assert_eq!(out[0].leg, "lineage", "a tie keeps lineage");
+        assert_eq!(
+            out[0].successor_id.as_deref(),
+            Some(id(100).to_string().as_str())
+        );
+        assert!(
+            !order.contains(&id(100).to_string()),
+            "a page id is never historical"
+        );
+        assert_eq!(
+            order.iter().filter(|c| **c == id(11).to_string()).count(),
+            1,
+            "deduplicated"
+        );
+        for w in out.windows(2) {
+            assert!(w[0].score >= w[1].score, "ordered by score");
+        }
+        assert!(out
+            .iter()
+            .all(|h| h.retired && h.score > 0.0 && h.score < 0.016));
+        assert!((out[0].score - HISTORICAL_SCORE_CEILING * 0.016).abs() < 1e-12);
+
+        let unscaled = assemble_historical(&[], Vec::new(), vec![lex(7, None)], None);
+        assert_eq!(unscaled.len(), 1);
+        assert!((unscaled[0].score - 1.0 / (HYBRID_RRF_K as f64 + 1.0)).abs() < 1e-12);
+        assert_eq!(unscaled[0].leg, "lexical");
+        assert!(unscaled[0].successor_id.is_none());
+    }
 
     /// A memorize corroboration (backlog 4f4c6175) records the memory's wording
     /// and confidence as testimony evidence on the existing claim, and drops its

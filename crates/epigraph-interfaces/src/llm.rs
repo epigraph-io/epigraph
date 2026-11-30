@@ -168,7 +168,7 @@ impl LlmProvider for NoOpLlmProvider {
     async fn complete_json(&self, _prompt: &str) -> Result<serde_json::Value, LlmError> {
         Err(LlmError::NotAvailable(
             "no LLM provider registered. Call \
-             `epigraph_cli::enrichment::register_builtin_llm_providers()` \
+             `epigraph_service::llm::register_builtin_llm_providers()` \
              from `main`, or register a private provider via \
              `epigraph_interfaces::register_llm_provider`."
                 .into(),

@@ -205,9 +205,9 @@ async fn resolve_backlog_item_admin_scope_overrides_foreign_agent(pool: PgPool) 
     );
 }
 
-/// Non-admin token whose principal (`owner_id` falling back to
-/// `client_id`) equals the claim's `agent_id` should pass — mirrors
-/// HTTP `require_owner_or_admin` semantics.
+/// Non-admin token whose agent principal (`auth.agent_id`) equals the
+/// claim's `agent_id` should pass: the author arm, the only token-derived
+/// ownership arm (backlog 8d878778 removed the `owner_id`/`client_id` one).
 #[sqlx::test(migrations = "../../migrations")]
 async fn resolve_backlog_item_matching_principal_passes_without_admin(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);

@@ -94,9 +94,20 @@ pub enum DbError {
     #[error("{entity} with ID {id} not found")]
     NotFound { entity: String, id: Uuid },
 
-    /// Duplicate key constraint violation
+    /// Duplicate key constraint violation (SQLSTATE 23505).
+    ///
+    /// `constraint` is the PostgreSQL unique constraint or index name when
+    /// the driver reports one (`None` for a duplicate a repo detects itself),
+    /// so a server log can tell which key a caller collided with (backlog
+    /// 9122935f). It is deliberately NOT in the `Display` text: MCP tools
+    /// answer `internal_error(e)` from `Display`, and the HTTP mapper keeps
+    /// it out of the 4xx body and logs it instead. A schema identifier is not
+    /// what a caller fixes a duplicate with.
     #[error("Duplicate {entity} already exists")]
-    DuplicateKey { entity: String },
+    DuplicateKey {
+        entity: String,
+        constraint: Option<String>,
+    },
 
     /// Foreign-key constraint violation (SQLSTATE 23503).
     ///
@@ -341,9 +352,24 @@ impl From<sqlx::Error> for DbError {
                     message: crate::repos::edge::SHIFTED_TO_PAIR_REFUSAL.to_string(),
                 }
             }
+            // 23505 on migration 372's one-live-unslotted-view index: a
+            // designed refusal of state (the source already has a live
+            // unslotted view of the claim on that frame, possibly one a dedup
+            // repair moved there), with its own text, as 358's arm above.
+            sqlx::Error::Database(db_err)
+                if db_err.is_unique_violation()
+                    && db_err.constraint()
+                        == Some(crate::repos::mass_function::ONE_LIVE_UNSLOTTED_INDEX) =>
+            {
+                Self::Refused {
+                    kind: RefusalKind::State,
+                    message: crate::repos::mass_function::ONE_LIVE_UNSLOTTED_REFUSAL.to_string(),
+                }
+            }
             // Check for unique constraint violations
             sqlx::Error::Database(db_err) if db_err.is_unique_violation() => Self::DuplicateKey {
                 entity: "entity".to_string(),
+                constraint: db_err.constraint().map(str::to_owned),
             },
             // 23503. Kept alongside the unique-violation arm so every repo gets
             // the classification for free; without it a bad FK is a 500.
@@ -400,7 +426,9 @@ impl From<sqlx::Error> for DbError {
             // the explicit un-retract), so every surface answers it as one
             // (HTTP 409, the MCP tool error) rather than as a redacted fault.
             // RT07's text is built here; only the row id is taken from the
-            // database, from DETAIL, parsed as a uuid. Every other code
+            // database, from DETAIL, parsed as a uuid. A guard trigger's
+            // code (`Answer::Guard`, 365's LIC05) is a `Refused` of its kind
+            // with the database's text. Every other code
             // (a repo's own, a route's, a disclosed one) stays QueryFailed.
             sqlx::Error::Database(db_err) => {
                 let message = || db_err.message().to_string();
@@ -430,6 +458,14 @@ impl From<sqlx::Error> for DbError {
                             message: retracted_bba_rewrite_message(id),
                         }
                     }
+                    // A guard trigger's refusal (migration 365's LIC05): any
+                    // statement that writes the guarded row reaches it, so it
+                    // is the caller's refusal on every path, with the
+                    // database's words (row ids stay in DETAIL).
+                    Some(Answer::Guard(kind)) => Self::Refused {
+                        kind,
+                        message: message(),
+                    },
                     _ => Self::QueryFailed {
                         source: sqlx::Error::Database(db_err),
                     },
@@ -462,6 +498,28 @@ impl DbError {
             }
         }
         Self::from(e)
+    }
+
+    /// The driver's database error this carries, when the central conversion
+    /// left it unclassified ([`Self::QueryFailed`]): what a site that answers
+    /// a definer's own SQLSTATE (`42501`, `P0002`, `55000`, ...) reads, as it
+    /// read `sqlx::Error::as_database_error` before its repo returned
+    /// `DbError` (backlog 9122935f). A classified error (`DuplicateKey`,
+    /// `ForeignKeyViolation`, `CheckViolation`, a coded refusal) has none: its
+    /// variant is the answer.
+    ///
+    /// Deliberately NOT named `as_database_error`: a site converted from
+    /// `sqlx::Error` must fail to compile, so its author checks whether any
+    /// SQLSTATE it matches is one the conversion now classifies (and this
+    /// returns `None` for).
+    #[must_use]
+    pub fn unclassified_database_error(
+        &self,
+    ) -> Option<&(dyn sqlx::error::DatabaseError + 'static)> {
+        match self {
+            Self::QueryFailed { source } => source.as_database_error(),
+            _ => None,
+        }
     }
 
     /// `true` for migration 105's two refusals of a personal-group provisioning
@@ -521,6 +579,7 @@ pub(crate) mod fake_db {
     struct FakeDbError {
         code: &'static str,
         message: String,
+        constraint: Option<&'static str>,
     }
     impl std::fmt::Display for FakeDbError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -544,8 +603,17 @@ pub(crate) mod fake_db {
         fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
             self
         }
+        fn constraint(&self) -> Option<&str> {
+            self.constraint
+        }
         fn kind(&self) -> sqlx::error::ErrorKind {
-            sqlx::error::ErrorKind::Other
+            // What the Postgres driver reports for the two classes the
+            // central conversion asks `is_*_violation()` about.
+            match self.code {
+                "23505" => sqlx::error::ErrorKind::UniqueViolation,
+                "23503" => sqlx::error::ErrorKind::ForeignKeyViolation,
+                _ => sqlx::error::ErrorKind::Other,
+            }
         }
     }
 
@@ -554,6 +622,20 @@ pub(crate) mod fake_db {
         sqlx::Error::Database(Box::new(FakeDbError {
             code,
             message: message.to_string(),
+            constraint: None,
+        }))
+    }
+
+    /// A database error with SQLSTATE `code` raised by `constraint`.
+    pub(crate) fn constraint_error(
+        code: &'static str,
+        constraint: &'static str,
+        message: &str,
+    ) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(FakeDbError {
+            code,
+            message: message.to_string(),
+            constraint: Some(constraint),
         }))
     }
 
@@ -582,8 +664,34 @@ pub(crate) mod fake_db {
 
 #[cfg(test)]
 mod tests {
-    use super::fake_db::{error, shape};
+    use super::fake_db::{constraint_error, error, shape};
     use super::*;
+
+    /// A unique violation keeps the name of the constraint it tripped
+    /// (backlog 9122935f), as the foreign-key arm already did; the name is
+    /// for the server log, so the `Display` text every transport may render
+    /// does not carry it.
+    #[test]
+    fn a_unique_violation_keeps_its_constraint_name_out_of_display() {
+        const KEY: &str = "workflows_content_hash_owner_key";
+        let e = DbError::from(constraint_error(
+            "23505",
+            KEY,
+            "duplicate key value violates unique constraint",
+        ));
+        match &e {
+            DbError::DuplicateKey { constraint, .. } => {
+                assert_eq!(constraint.as_deref(), Some(KEY), "{e:?}");
+            }
+            other => panic!("23505 must be DuplicateKey: {other:?}"),
+        }
+        assert!(!e.to_string().contains(KEY), "{e}");
+        // No name reported: still a DuplicateKey, with no constraint.
+        match DbError::from(error("23505", "duplicate key")) {
+            DbError::DuplicateKey { constraint, .. } => assert_eq!(constraint, None),
+            other => panic!("23505 must be DuplicateKey: {other:?}"),
+        }
+    }
 
     /// Every coded refusal `From<sqlx::Error>` answers for all callers, and
     /// the site-answered codes it must leave alone (a repo that calls the
@@ -633,6 +741,18 @@ mod tests {
             (
                 "42501",
                 "RT07 mass function 1 is retracted",
+                "QueryFailed".to_string(),
+            ),
+            // 365's LIC05, a guard trigger's refusal, is the caller's
+            // authority refusal with the database's words, only as 42501.
+            (
+                "42501",
+                "LIC05: a paragraph stays team-scoped",
+                "Refused(Authority): LIC05: a paragraph stays team-scoped".to_string(),
+            ),
+            (
+                "P0001",
+                "LIC05: a paragraph stays team-scoped",
                 "QueryFailed".to_string(),
             ),
             // A site-answered code stays a database error centrally.

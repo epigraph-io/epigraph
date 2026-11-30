@@ -5,7 +5,9 @@
 //! # What it pins
 //!
 //! Over `crates/epigraph-api/src` and `crates/epigraph-mcp/src` (the two crates
-//! that build the request-serving binaries `server` and `epigraph-mcp-full`),
+//! that build the request-serving binaries `server` and `epigraph-mcp-full`)
+//! and `crates/epigraph-service/src` (the request-path logic both of them call,
+//! such as ds_auto, moved out of `epigraph-mcp` by backlog 9a826a1a),
 //! comment-stripped, with `#[cfg(test)]` modules removed:
 //!
 //! * the spellings that ACQUIRE maintenance authority or run the job queue
@@ -26,11 +28,14 @@
 //!     gated `maintenance_viewer`s (each answers "not served" first when no
 //!     maintenance pool is attached) and the embedding job handler, which only
 //!     the drain registers;
-//! * the environment variable is READ only by the two boot refusals (the
-//!   `server` and `epigraph-mcp-full` mains), each of which hands it straight to
-//!   the D9 predicate; and its NAME appears in production code only there and
-//!   in the drain timer's own messages ([`VARIABLE_NAMED`]), which catches a
-//!   read that does not go through `std::env::var` (a clap `env = ...`
+//! * the environment variable is READ only by the two boot refusals, each of
+//!   which hands it straight to the D9 predicate: `epigraph-mcp-full`'s `main`,
+//!   and `epigraph-api`'s `boot::check_env_gates_from` (backlog b2017136 moved
+//!   the `server` main's refusal there), whose only production caller is
+//!   `check_env_gates`, whose only production caller is the `server` main
+//!   ([`BOOT_GATE_CALLS`]); and its NAME appears in production code only there
+//!   and in the drain timer's own messages ([`VARIABLE_NAMED`]), which catches
+//!   a read that does not go through `std::env::var` (a clap `env = ...`
 //!   binding, a scan of `std::env::vars()` that compares names);
 //!
 //! The set is asserted in BOTH directions: a new site fails, and a site that
@@ -49,8 +54,8 @@
 //!
 //! * Only [`ROOTS`] is scanned. A helper in a LINKED crate (epigraph-engine,
 //!   an epigraph-db repo) that leases `maintenance_session` and is called from
-//!   a route is not seen here: the lease happens outside both crates. None
-//!   exists today (the sites outside the two crates are the operator CLIs in
+//!   a route is not seen here: the lease happens outside the scanned crates.
+//!   None exists today (the sites outside them are the operator CLIs in
 //!   epigraph-cli and the drain-only job handlers in epigraph-jobs); a new one
 //!   is a review question, not something this scan can answer.
 //! * A name assembled at run time (`concat!`, `format!` of two halves) or
@@ -145,21 +150,45 @@ const ALLOWED: &[(&str, &str, usize)] = &[
 /// variable's NAME, `MAINTENANCE_DATABASE_URL` (the `epigraph_db` constant's
 /// name is the same text, so a use of the constant counts too).
 const VARIABLE_NAMED: &[(&str, usize)] = &[
-    // The boot refusal's one read.
-    ("crates/epigraph-api/src/bin/server.rs", 1),
+    // The boot refusals' one read each (the `server`'s is in its environment
+    // gates, `boot::check_env_gates_from`).
+    ("crates/epigraph-api/src/boot.rs", 1),
     ("crates/epigraph-mcp/src/main.rs", 1),
     // The drain timer's usage text and its unset-variable refusal.
     ("crates/epigraph-api/src/bin/drain_jobs.rs", 2),
 ];
 
-/// The only files that may read the environment variable, and why: each is a
-/// request-serving `main` that refuses to start when it is set.
+/// The only files that may read the environment variable, and why: each is
+/// a request-serving process's boot refusal, which refuses to start when it is
+/// set. `epigraph-mcp-full`'s is its `main`; the `server`'s is
+/// `boot::check_env_gates_from`, reached from its `main` alone
+/// ([`BOOT_GATE_CALLS`]).
 const ENV_READERS: &[&str] = &[
-    "crates/epigraph-api/src/bin/server.rs",
+    "crates/epigraph-api/src/boot.rs",
     "crates/epigraph-mcp/src/main.rs",
 ];
 
-const ROOTS: &[&str] = &["crates/epigraph-api/src", "crates/epigraph-mcp/src"];
+/// `(repo-relative file, identifier, count)`: every production-code use of the
+/// two functions that hold the `server`'s D9 read, so that read stays a
+/// request-serving `main`'s boot refusal. `check_env_gates_from` is defined
+/// and called once (by `check_env_gates`, with the process environment), and
+/// `check_env_gates` is defined and called once (by the `server` main, before
+/// any connection). A new caller (a route, a second binary) fails here.
+const BOOT_GATE_CALLS: &[(&str, &str, usize)] = &[
+    ("crates/epigraph-api/src/boot.rs", "check_env_gates", 1),
+    ("crates/epigraph-api/src/boot.rs", "check_env_gates_from", 2),
+    (
+        "crates/epigraph-api/src/bin/server.rs",
+        "check_env_gates",
+        1,
+    ),
+];
+
+const ROOTS: &[&str] = &[
+    "crates/epigraph-api/src",
+    "crates/epigraph-mcp/src",
+    "crates/epigraph-service/src",
+];
 
 /// Occurrences of `tok` in `code`.
 ///
@@ -348,6 +377,11 @@ fn only_the_two_boot_refusals_read_the_variable() {
                 .count()
             + code
                 .matches("env::var_os(epigraph_db::MAINTENANCE_DATABASE_URL)")
+                .count()
+            // `boot::check_env_gates_from`'s lookup, which `check_env_gates`
+            // binds to `std::env::var` ([`BOOT_GATE_CALLS`]).
+            + code
+                .matches("get(epigraph_db::MAINTENANCE_DATABASE_URL)")
                 .count();
         if reads == 0 {
             continue;
@@ -372,6 +406,42 @@ fn only_the_two_boot_refusals_read_the_variable() {
     let mut want: Vec<String> = ENV_READERS.iter().map(ToString::to_string).collect();
     want.sort();
     assert_eq!(readers, want);
+}
+
+#[test]
+fn the_servers_d9_read_is_reached_only_from_its_main() {
+    let mut found: BTreeMap<(String, &str), usize> = BTreeMap::new();
+    for (rel, code) in sources() {
+        for (_, ident, _) in BOOT_GATE_CALLS {
+            let n = ident_count(&code, ident);
+            if n > 0 {
+                found.insert((rel.clone(), ident), n);
+            }
+        }
+    }
+    let want: BTreeMap<(String, &str), usize> = BOOT_GATE_CALLS
+        .iter()
+        .map(|(f, i, n)| (((*f).to_string(), *i), *n))
+        .collect();
+    assert_eq!(
+        found, want,
+        "\n\nThe `server`'s D9 read (`boot::check_env_gates_from`) is reached from somewhere \
+         new (or a recorded site went away). It must stay the `server` main's boot refusal: \
+         `check_env_gates` binds it to the process environment and only the `server` main \
+         calls that, before any connection. If the new caller is a request-serving main's own \
+         boot, update BOOT_GATE_CALLS with the reason."
+    );
+    // The one `check_env_gates_from` call outside its definition is
+    // `check_env_gates`'s, with the process environment.
+    let boot = sources()
+        .into_iter()
+        .find(|(rel, _)| rel == "crates/epigraph-api/src/boot.rs")
+        .map(|(_, code)| code)
+        .expect("boot.rs is scanned");
+    assert!(
+        boot.contains("check_env_gates_from(|name| std::env::var(name).ok()"),
+        "`check_env_gates` no longer hands `check_env_gates_from` the process environment"
+    );
 }
 
 #[test]

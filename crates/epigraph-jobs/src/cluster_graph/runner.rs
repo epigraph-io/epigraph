@@ -1,6 +1,12 @@
 //! Orchestrates a single clustering run: load edges + claims, run Louvain,
 //! compute supernode metadata, persist results, GC old runs.
+//!
+//! Every statement is in `epigraph_db::repos::cluster_run::ClusterRunRepository`
+//! (its "nightly Louvain run" section; backlog c6a964f8). This module keeps
+//! the algorithm and the per-cluster aggregates (`mean_betp`, the dominant
+//! frame, the label).
 
+use epigraph_db::repos::cluster_run::{ClusterRunRepository, LouvainClaimNode, NewGraphCluster};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -30,46 +36,17 @@ pub struct RunSummary {
     pub degraded: bool,
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct ClaimRow {
-    id: Uuid,
-    pignistic_prob: Option<f64>,
-    frame_id: Option<Uuid>,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct EdgeRow {
-    source: Uuid, // aliased from edges.source_id in SELECT
-    target: Uuid, // aliased from edges.target_id in SELECT
-}
+type ClaimRow = LouvainClaimNode;
 
 pub async fn run_clustering(pool: &PgPool, cfg: &RunConfig) -> Result<RunSummary, sqlx::Error> {
     // Schema reality (verified against migrations/001_initial_schema.sql, 2026-04-27):
     //   - `claims` has NO `frame_id` column; frame association is via the `claim_frames`
     //     join table (PK: claim_id, frame_id). A claim can belong to multiple frames; for
-    //     clustering "dominant frame" we pick any one — use a LATERAL pick or LEFT JOIN with
-    //     DISTINCT ON. v1 uses LEFT JOIN + DISTINCT ON for determinism.
-    //   - `edges` columns are `source_id` and `target_id` (not `source` / `target`). The
-    //     EdgeRow struct keeps the shorter field names by aliasing in the SELECT.
-    let claims: Vec<ClaimRow> = sqlx::query_as::<_, ClaimRow>(
-        "SELECT DISTINCT ON (c.id)
-                c.id, c.pignistic_prob, cf.frame_id
-         FROM claims c
-         LEFT JOIN claim_frames cf ON cf.claim_id = c.id
-         ORDER BY c.id, cf.frame_id",
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let allow_array: Vec<&str> = EPISTEMIC_RELATIONSHIPS.to_vec();
-    let edges: Vec<EdgeRow> = sqlx::query_as::<_, EdgeRow>(
-        "SELECT source_id AS source, target_id AS target
-         FROM edges
-         WHERE relationship = ANY($1)",
-    )
-    .bind(&allow_array)
-    .fetch_all(pool)
-    .await?;
+    //     clustering "dominant frame" we pick one, the lowest frame id
+    //     (`ClusterRunRepository::louvain_claim_nodes`).
+    let claims: Vec<ClaimRow> = ClusterRunRepository::louvain_claim_nodes(pool).await?;
+    let edges: Vec<(Uuid, Uuid)> =
+        ClusterRunRepository::louvain_edges(pool, EPISTEMIC_RELATIONSHIPS).await?;
 
     // Map claim UUIDs to dense u32 ids.
     let mut id_to_idx: HashMap<Uuid, u32> = HashMap::with_capacity(claims.len());
@@ -77,8 +54,8 @@ pub async fn run_clustering(pool: &PgPool, cfg: &RunConfig) -> Result<RunSummary
         id_to_idx.insert(c.id, i as u32);
     }
     let mut edge_pairs: Vec<(u32, u32, f64)> = Vec::with_capacity(edges.len());
-    for e in &edges {
-        let (Some(&a), Some(&b)) = (id_to_idx.get(&e.source), id_to_idx.get(&e.target)) else {
+    for (source, target) in &edges {
+        let (Some(&a), Some(&b)) = (id_to_idx.get(source), id_to_idx.get(target)) else {
             continue;
         };
         if a == b {
@@ -104,15 +81,7 @@ pub async fn run_clustering(pool: &PgPool, cfg: &RunConfig) -> Result<RunSummary
     }
 
     let cluster_count = unique_count_after_write(pool, run_id).await?;
-    sqlx::query(
-        "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded)
-         VALUES ($1, $2, $3)",
-    )
-    .bind(run_id)
-    .bind(cluster_count as i32)
-    .bind(degraded)
-    .execute(pool)
-    .await?;
+    ClusterRunRepository::insert_louvain_run(pool, run_id, cluster_count as i32, degraded).await?;
 
     // Per-theme neighborhood pass (additive; does not affect community clustering).
     // Uses the production-default skip thresholds; passes None to walk every theme.
@@ -127,7 +96,7 @@ pub async fn run_clustering(pool: &PgPool, cfg: &RunConfig) -> Result<RunSummary
         tracing::warn!(run_id = %run_id, error = ?e, "neighborhood pass failed; communities still persisted");
     }
 
-    gc_old_runs(pool, cfg.retain_runs).await?;
+    ClusterRunRepository::gc_louvain_runs(pool, cfg.retain_runs).await?;
 
     Ok(RunSummary {
         run_id,
@@ -145,12 +114,7 @@ fn unique_count(assignments: &[u32]) -> usize {
 }
 
 async fn unique_count_after_write(pool: &PgPool, run_id: Uuid) -> Result<usize, sqlx::Error> {
-    let row: (i64,) =
-        sqlx::query_as("SELECT COUNT(*)::bigint FROM graph_clusters WHERE run_id = $1")
-            .bind(run_id)
-            .fetch_one(pool)
-            .await?;
-    Ok(row.0 as usize)
+    Ok(ClusterRunRepository::louvain_cluster_count(pool, run_id).await? as usize)
 }
 
 async fn write_clusters(
@@ -166,8 +130,8 @@ async fn write_clusters(
         groups.entry(*comm).or_default().push(idx);
     }
 
-    let mut tx = pool.begin().await?;
     let mut cluster_ids: HashMap<u32, Uuid> = HashMap::new();
+    let mut rows: Vec<NewGraphCluster> = Vec::with_capacity(groups.len());
     for (comm, members) in &groups {
         let cluster_id = Uuid::new_v4();
         cluster_ids.insert(*comm, cluster_id);
@@ -198,79 +162,31 @@ async fn write_clusters(
             .map(|f| f.to_string())
             .unwrap_or_else(|| format!("cluster-{comm}"));
 
-        sqlx::query(
-            "INSERT INTO graph_clusters
-             (id, run_id, label, size, mean_betp, dominant_type, dominant_frame_id, degraded)
-             VALUES ($1, $2, $3, $4, $5, 'claim', $6, FALSE)",
-        )
-        .bind(cluster_id)
-        .bind(run_id)
-        .bind(label)
-        .bind(size)
-        .bind(mean_betp)
-        .bind(dominant_frame_id)
-        .execute(&mut *tx)
-        .await?;
+        rows.push(NewGraphCluster {
+            id: cluster_id,
+            label,
+            size,
+            mean_betp,
+            dominant_frame_id,
+        });
     }
 
-    // Write membership rows in batches of 1000.
-    let chunk = 1000;
-    let mut batch: Vec<(Uuid, Uuid)> = Vec::with_capacity(chunk);
-    for (idx, comm) in assignments.iter().enumerate() {
-        let cluster_id = cluster_ids[comm];
-        batch.push((claims[idx].id, cluster_id));
-        if batch.len() == chunk {
-            flush_membership(&mut tx, &batch, run_id).await?;
-            batch.clear();
-        }
-    }
-    if !batch.is_empty() {
-        flush_membership(&mut tx, &batch, run_id).await?;
-    }
+    let memberships: Vec<(Uuid, Uuid)> = assignments
+        .iter()
+        .enumerate()
+        .map(|(idx, comm)| (claims[idx].id, cluster_ids[comm]))
+        .collect();
 
-    // Inter-cluster edge counts: re-scan edges within transaction.
-    sqlx::query(
-        r#"
-        INSERT INTO cluster_edges (run_id, cluster_a, cluster_b, weight)
-        SELECT $1::uuid AS run_id,
-               LEAST(ma.cluster_id, mb.cluster_id) AS cluster_a,
-               GREATEST(ma.cluster_id, mb.cluster_id) AS cluster_b,
-               COUNT(*)::int AS weight
-        FROM edges e
-        JOIN claim_cluster_membership ma ON ma.claim_id = e.source_id AND ma.run_id = $1
-        JOIN claim_cluster_membership mb ON mb.claim_id = e.target_id AND mb.run_id = $1
-        WHERE e.relationship = ANY($2)
-          AND ma.cluster_id <> mb.cluster_id
-        GROUP BY 1, 2, 3
-        "#,
+    // Inter-cluster edge counts are aggregated in the same transaction.
+    ClusterRunRepository::write_louvain_clusters(
+        pool,
+        run_id,
+        &rows,
+        false,
+        &memberships,
+        Some(EPISTEMIC_RELATIONSHIPS),
     )
-    .bind(run_id)
-    .bind(EPISTEMIC_RELATIONSHIPS)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await
-}
-
-async fn flush_membership(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    batch: &[(Uuid, Uuid)],
-    run_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    let mut q =
-        String::from("INSERT INTO claim_cluster_membership (claim_id, cluster_id, run_id) VALUES ");
-    let mut params: Vec<String> = Vec::with_capacity(batch.len());
-    for i in 0..batch.len() {
-        let base = i * 3;
-        params.push(format!("(${}, ${}, ${})", base + 1, base + 2, base + 3));
-    }
-    q.push_str(&params.join(", "));
-    let mut query = sqlx::query(&q);
-    for (claim_id, cluster_id) in batch {
-        query = query.bind(claim_id).bind(cluster_id).bind(run_id);
-    }
-    query.execute(&mut **tx).await?;
-    Ok(())
+    .await
 }
 
 async fn write_degraded_by_frame(
@@ -287,59 +203,32 @@ async fn write_degraded_by_frame(
             None => orphans.push(i),
         }
     }
-    let mut tx = pool.begin().await?;
+    let mut rows: Vec<NewGraphCluster> = Vec::with_capacity(by_frame.len() + 1);
+    let mut memberships: Vec<(Uuid, Uuid)> = Vec::with_capacity(claims.len());
     for (frame, members) in &by_frame {
         let cluster_id = Uuid::new_v4();
-        let mean_betp = mean_betp_of(claims, members);
-        sqlx::query(
-            "INSERT INTO graph_clusters
-             (id, run_id, label, size, mean_betp, dominant_type, dominant_frame_id, degraded)
-             VALUES ($1, $2, $3, $4, $5, 'claim', $6, TRUE)",
-        )
-        .bind(cluster_id)
-        .bind(run_id)
-        .bind(frame.to_string())
-        .bind(members.len() as i32)
-        .bind(mean_betp)
-        .bind(*frame)
-        .execute(&mut *tx)
-        .await?;
-        for &m in members {
-            sqlx::query(
-                "INSERT INTO claim_cluster_membership (claim_id, cluster_id, run_id) VALUES ($1, $2, $3)",
-            )
-            .bind(claims[m].id)
-            .bind(cluster_id)
-            .bind(run_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        rows.push(NewGraphCluster {
+            id: cluster_id,
+            label: frame.to_string(),
+            size: members.len() as i32,
+            mean_betp: mean_betp_of(claims, members),
+            dominant_frame_id: Some(*frame),
+        });
+        memberships.extend(members.iter().map(|&m| (claims[m].id, cluster_id)));
     }
     if !orphans.is_empty() {
         let cluster_id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO graph_clusters
-             (id, run_id, label, size, mean_betp, dominant_type, dominant_frame_id, degraded)
-             VALUES ($1, $2, 'unframed', $3, $4, 'claim', NULL, TRUE)",
-        )
-        .bind(cluster_id)
-        .bind(run_id)
-        .bind(orphans.len() as i32)
-        .bind(mean_betp_of(claims, &orphans))
-        .execute(&mut *tx)
-        .await?;
-        for &m in &orphans {
-            sqlx::query(
-                "INSERT INTO claim_cluster_membership (claim_id, cluster_id, run_id) VALUES ($1, $2, $3)",
-            )
-            .bind(claims[m].id)
-            .bind(cluster_id)
-            .bind(run_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        rows.push(NewGraphCluster {
+            id: cluster_id,
+            label: "unframed".to_string(),
+            size: orphans.len() as i32,
+            mean_betp: mean_betp_of(claims, &orphans),
+            dominant_frame_id: None,
+        });
+        memberships.extend(orphans.iter().map(|&m| (claims[m].id, cluster_id)));
     }
-    tx.commit().await
+    ClusterRunRepository::write_louvain_clusters(pool, run_id, &rows, true, &memberships, None)
+        .await
 }
 
 fn mean_betp_of(claims: &[ClaimRow], idxs: &[usize]) -> Option<f64> {
@@ -356,43 +245,4 @@ fn mean_betp_of(claims: &[ClaimRow], idxs: &[usize]) -> Option<f64> {
     } else {
         Some(sum / n as f64)
     }
-}
-
-async fn gc_old_runs(pool: &PgPool, retain: u32) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"
-        WITH old AS (
-            SELECT run_id FROM graph_cluster_runs
-            ORDER BY completed_at DESC
-            OFFSET $1
-        )
-        DELETE FROM graph_cluster_runs WHERE run_id IN (SELECT run_id FROM old);
-        "#,
-    )
-    .bind(retain as i64)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "DELETE FROM cluster_edges WHERE run_id NOT IN (SELECT run_id FROM graph_cluster_runs)",
-    )
-    .execute(pool)
-    .await?;
-    // ZERO ROWS IS FINE HERE (W10 sweep): this runs on the job runner's
-    // maintenance pool (the `drain_jobs` timer since operator decision D9,
-    // `MAINTENANCE_DATABASE_URL`; migration 119 grants it this DELETE), which
-    // bypasses row security, so a row it does not delete is a row that does
-    // not exist. It is idempotent cleanup either way: the `graph_clusters`
-    // DELETE below cascades the same memberships through
-    // `claim_cluster_membership_cluster_id_fkey`.
-    sqlx::query(
-        "DELETE FROM claim_cluster_membership WHERE run_id NOT IN (SELECT run_id FROM graph_cluster_runs)",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "DELETE FROM graph_clusters WHERE run_id NOT IN (SELECT run_id FROM graph_cluster_runs)",
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
 }

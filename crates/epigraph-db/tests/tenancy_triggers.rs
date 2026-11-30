@@ -1032,12 +1032,17 @@ async fn every_tenancy_trigger_is_enabled(pool: PgPool) {
     // workflow (or its reporter) at INSERT, and
     // `workflows_workflow_outcome_reports_inherit_tenancy` re-stamps the
     // plan-tenanted reports when the workflow changes its pair.
+    //
+    // 25 SINCE MIGRATION 368 (backlog 67befd57): `workflows_edges_inherit_
+    // tenancy` re-meets a workflow row's own edges when the row changes its
+    // pair.
     assert_eq!(
-        armed, 24,
-        "expected 24 tenancy triggers (3 named + 16 claim-derived inheritors + \
+        armed, 25,
+        "expected 25 tenancy triggers (3 named + 16 claim-derived inheritors + \
          migration 240's three workflow→run inheritors + migration 363's two \
-         workflow→report inheritors); found {armed}. A changed count means arm (c)'s \
-         table set moved, or a 240 or 363 trigger is gone."
+         workflow→report inheritors + migration 368's workflow→edge re-meet); \
+         found {armed}. A changed count means arm (c)'s table set moved, or a \
+         240, 363 or 368 trigger is gone."
     );
 }
 

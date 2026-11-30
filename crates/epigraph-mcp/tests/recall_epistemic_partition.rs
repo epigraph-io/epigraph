@@ -116,6 +116,7 @@ fn params(query: &str, epistemic_partition: bool) -> RecallParams {
         epistemic_partition,
         diversity_radius: None,
         route: None,
+        include_superseded: None,
     }
 }
 

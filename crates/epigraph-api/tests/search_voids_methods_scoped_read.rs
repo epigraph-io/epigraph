@@ -38,12 +38,15 @@
 //! scoped.inner()`, the raw arm is FILTERED and unstamped, and reverting a
 //! converted site is observable.
 //!
-//! # The 11 sites, and which arm drives each
+//! # The sites, and which arm drives each
+//!
+//! PR-29 converted 11; one of them, an inline `frac_3072` read on
+//! `claim_themes`, was deleted with the 3072 auto-detect (backlog c54590e7),
+//! so 10 remain.
 //!
 //! | route | site | driven by |
 //! |---|---|---|
-//! | `search.rs` | inline `frac_3072` on `claim_themes` | [`the_diverse_path_runs_the_centroid_autodetect_on_the_stamped_connection`] |
-//! | `search.rs` | `ClaimThemeRepository::find_similar_themes_at_dim` | the same |
+//! | `search.rs` | `ClaimThemeRepository::find_similar_themes_at_dim` | [`the_diverse_path_runs_the_theme_lookup_on_the_stamped_connection`] |
 //! | `search.rs` | `ClaimThemeRepository::claims_in_themes_at_dim_since` | [`the_diverse_path_serves_the_viewers_own_group_private_claim`] |
 //! | `search.rs` | inline `full_sql` claim fetch | the same |
 //! | `search.rs` | `ClaimRepository::semantic_graph_neighbors` | the same |
@@ -75,13 +78,13 @@
 //! Measured on the throwaway at migration head 91: `claim_themes` and `methods`
 //! both have `relrowsecurity = f` / `relforcerowsecurity = f` and no tenancy
 //! columns, and migration 077 grants `epigraph_app` SELECT on both. So reverting
-//! `search.rs`'s `frac_3072` site, its theme lookup, or `methods.rs`'s
-//! `MethodRepository::get` to `&state.db_pool` changes NOT ONE ROW on this
-//! fixture — no RLS to filter and no `42501` to raise. A mutation proof built
-//! only on row differentials reports a FALSE PASS for those three.
+//! `search.rs`'s theme lookup or `methods.rs`'s `MethodRepository::get` to
+//! `&state.db_pool` changes NOT ONE ROW on this fixture — no RLS to filter and
+//! no `42501` to raise. A mutation proof built only on row differentials
+//! reports a FALSE PASS for those two.
 //!
 //! [`method_lookup_fails_when_the_unstamped_role_cannot_read_methods`] and
-//! [`the_diverse_path_runs_the_centroid_autodetect_on_the_stamped_connection`]
+//! [`the_diverse_path_runs_the_theme_lookup_on_the_stamped_connection`]
 //! close that by REVOKING the grant inside the test's own database — which
 //! `#[sqlx::test]` creates fresh per test and connects to as owner. The scoped
 //! arm is unaffected (`viewer_fixture::scoped_pool` builds its own pool on the
@@ -270,8 +273,8 @@ async fn the_diverse_path_serves_the_viewers_own_group_private_claim(pool: PgPoo
 /// THE FALL-THROUGH — `diverse=true` against a corpus with NO themes.
 ///
 /// This is the shape that catches a per-path acquire. The diverse branch runs
-/// the `frac_3072` auto-detect and the theme lookup, finds nothing, and falls
-/// through to the flat search; an implementation that acquired separately for
+/// the theme lookup (the `frac_3072` auto-detect is gone, backlog c54590e7),
+/// finds nothing, and falls through to the flat search; an implementation that acquired separately for
 /// the two branches would serve this request from two connections and two
 /// transactions, and PR-29's headline claim would be false for exactly this
 /// shape while every other arm stayed green.
@@ -325,14 +328,15 @@ async fn the_diverse_path_falls_through_to_flat_on_the_same_connection(pool: PgP
     );
 }
 
-/// THE TWO `claim_themes` SITES, pinned by a GRANT rather than by rows.
+/// THE `claim_themes` SITE, pinned by a GRANT rather than by rows.
 ///
-/// `claim_themes` has no RLS and no tenancy columns, so reverting either the
-/// inline `frac_3072` auto-detect or the theme lookup to `&state.db_pool`
-/// produces an IDENTICAL response on every other arm in this file. Revoking the
-/// app role's SELECT inside this test's own database gives those two sites the
-/// only differential they can have: on the raw arm they raise `42501` and the
-/// handler answers `InternalError`; on the stamped arm they are untouched,
+/// `claim_themes` has no RLS and no tenancy columns, so reverting the theme
+/// lookup to `&state.db_pool` produces an IDENTICAL response on every other arm
+/// in this file. (A second site, the inline `frac_3072` auto-detect, was
+/// deleted with backlog c54590e7.) Revoking the app role's SELECT inside this
+/// test's own database gives that site the only differential it can have: on
+/// the raw arm it raises `42501` and the
+/// handler answers `InternalError`; on the stamped arm it is untouched,
 /// because `viewer_fixture::scoped_pool` connects with the `DATABASE_URL`
 /// credentials rather than as `epigraph_app`.
 ///
@@ -343,13 +347,13 @@ async fn the_diverse_path_falls_through_to_flat_on_the_same_connection(pool: PgP
 /// No unconverted statement in this request reads `claim_themes`:
 /// `claims_in_themes_at_dim_since` filters `c.theme_id = ANY($1)` on `claims`
 /// with no join back to the theme table, and the `full_sql` fetch reads `claims`
-/// plus the cluster tables. So a pass here is attributable to these two sites.
+/// plus the cluster tables. So a pass here is attributable to this site.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_diverse_path_runs_the_centroid_autodetect_on_the_stamped_connection(pool: PgPool) {
+async fn the_diverse_path_runs_the_theme_lookup_on_the_stamped_connection(pool: PgPool) {
     let (agent, group) = seed_agent_with_group(&pool, "svm-themes-grant").await;
 
     let embedder = mock_embedder();
-    let query = "centroid autodetect probe";
+    let query = "theme lookup grant probe";
     let vec = probe(&embedder, query).await;
 
     let theme = seed_theme(&pool, "svm-grant-theme", &vec).await;
@@ -379,16 +383,16 @@ async fn the_diverse_path_runs_the_centroid_autodetect_on_the_stamped_connection
     let out = search(&pool, state, agent, search_request(query, true))
         .await
         .expect(
-            "both `claim_themes` reads must run on the stamped connection, which the \
-             revoke does not touch. An InternalError here means one of them reached for \
-             the raw pool and was refused by the grant",
+            "the `claim_themes` read must run on the stamped connection, which the \
+             revoke does not touch. An InternalError here means it reached for the raw \
+             pool and was refused by the grant",
         );
 
     assert_eq!(
         out.centroid_dim_used,
         Some(1536),
-        "CALIBRATION: the diverse branch must have run — the auto-detect and the theme \
-         lookup are the two sites under test and both live in it; got {:?}",
+        "CALIBRATION: the diverse branch must have run — the theme lookup is the site \
+         under test and lives in it; got {:?}",
         out.centroid_dim_used
     );
 }

@@ -9,9 +9,12 @@
 //!
 //! The fixture's stale row is the pre-#401 shape of a `supports` (f = 0.80)
 //! edge from a source [Bel 0.20, Pl 0.95, open_world 0.60]: TRUE 0.16,
-//! FALSE 0.04, Θ 0.20, missing 0.60. Re-derived today (Option 1, operator
-//! ruling 2026-10-13: open_world transmitted at ow·f) it is TRUE 0.16,
-//! FALSE 0.04, Θ 0.32, missing 0.48. The stale row is keyed on an agent that
+//! FALSE 0.04, Θ 0.20, missing 0.60. Re-derived today it is TRUE 0.16,
+//! FALSE 0.04 and, while edge restriction reads the source's stored
+//! open-world mass closed-world (`EDGE_RESTRICTION_READS_OPEN_WORLD` false,
+//! backlog 9ad84331), Θ 0.80 and no missing mass; when it reads the stored
+//! value, the existing ow·f discount law gives Θ 0.32, missing 0.48
+//! ([`REWIRED_THETA`], [`REWIRED_MISSING`]). The stale row is keyed on an agent that
 //! is NOT `COALESCE(edge.signer_id, source.agent_id)`, which is what a
 //! re-wire keyed the edge phase's way would bind.
 #![cfg(feature = "db")]
@@ -22,12 +25,26 @@ use epigraph_cli::backfill_factors::{
     rewire_edges, run_rewire_phase, select_rewire_edges, RewireEdge, RewireOptions, RewireSummary,
     EDGE_QUERY,
 };
+use epigraph_engine::edge_factor::EDGE_RESTRICTION_READS_OPEN_WORLD;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 const STALE_PRE_401: &str = r#"{"0": 0.16, "1": 0.04, "0,1": 0.20, "~0,1": 0.60}"#;
 const EVIDENCE_BBA: &str = r#"{"0": 0.75, "0,1": 0.25}"#;
 const SENTINEL: f64 = 0.0123;
+/// The re-derived row's missing mass: ow·f = 0.60 × 0.8 when edge
+/// restriction reads the stored open-world mass, else none.
+const REWIRED_MISSING: f64 = if EDGE_RESTRICTION_READS_OPEN_WORLD {
+    0.48
+} else {
+    0.0
+};
+/// The re-derived row's closed-world Θ mass: 1 − 0.16 − 0.04 − missing.
+const REWIRED_THETA: f64 = if EDGE_RESTRICTION_READS_OPEN_WORLD {
+    0.32
+} else {
+    0.80
+};
 
 async fn seed_agent(pool: &PgPool, name: &str) -> Uuid {
     let pk: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
@@ -271,7 +288,7 @@ async fn rewire_selects_already_wired_edge_factor_and_keeps_one_row_per_edge(poo
     );
 
     // ONE row for the edge, still attributed to the agent that wired it, in
-    // today's shape: open-world transmitted at ow·f = 0.60 × 0.8.
+    // today's shape (REWIRED_MISSING / REWIRED_THETA).
     let rows = edge_rows(&pool, w.edge).await;
     assert_eq!(
         rows.len(),
@@ -283,8 +300,8 @@ async fn rewire_selects_already_wired_edge_factor_and_keeps_one_row_per_edge(poo
         *agent, w.stale_agent,
         "the rewritten row keeps the stored agent"
     );
-    assert_close(mass(masses, "~0,1"), 0.48, "missing mass");
-    assert_close(mass(masses, "0,1"), 0.32, "closed-world Θ mass");
+    assert_close(mass(masses, "~0,1"), REWIRED_MISSING, "missing mass");
+    assert_close(mass(masses, "0,1"), REWIRED_THETA, "closed-world Θ mass");
     assert_close(mass(masses, "0"), 0.16, "TRUE mass");
     assert_close(mass(masses, "1"), 0.04, "FALSE mass");
 
@@ -361,7 +378,7 @@ async fn rewire_skips_retracted_edge(pool: PgPool) {
     let rows = edge_rows(&pool, live.edge).await;
     assert_close(
         mass(&rows[0].1, "~0,1"),
-        0.48,
+        REWIRED_MISSING,
         "the live edge was rewritten",
     );
 }
@@ -492,7 +509,11 @@ async fn rewire_keeps_a_writer_owned_edge_factor_owned_by_its_writer(pool: PgPoo
     // The masses were rewritten (so this is not a no-op pass) ...
     let rows = edge_rows(&pool, w.edge).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_close(mass(&rows[0].1, "~0,1"), 0.48, "rewritten missing mass");
+    assert_close(
+        mass(&rows[0].1, "~0,1"),
+        REWIRED_MISSING,
+        "rewritten missing mass",
+    );
     // ... and the row is still the writer's.
     assert_eq!(
         edge_row_tenancy(&pool, w.edge).await,
@@ -544,7 +565,11 @@ async fn rewire_replacing_a_row_off_the_wire_key_keeps_its_writer_owner(pool: Pg
         rows[0].0, author,
         "keyed on COALESCE(signer, source author)"
     );
-    assert_close(mass(&rows[0].1, "~0,1"), 0.48, "rewritten missing mass");
+    assert_close(
+        mass(&rows[0].1, "~0,1"),
+        REWIRED_MISSING,
+        "rewritten missing mass",
+    );
     assert_eq!(
         edge_row_tenancy(&pool, w.edge).await,
         vec![(writer_group, "public".to_string(), true)],
@@ -583,7 +608,11 @@ async fn rewire_merges_a_double_wired_edge_and_counts_it(pool: PgPool) {
     let rows = edge_rows(&pool, w.edge).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, w.stale_agent, "the earliest row's agent wins");
-    assert_close(mass(&rows[0].1, "~0,1"), 0.48, "rewritten missing mass");
+    assert_close(
+        mass(&rows[0].1, "~0,1"),
+        REWIRED_MISSING,
+        "rewritten missing mass",
+    );
 }
 
 /// The selection is one snapshot and the run can take hours; an edge
@@ -640,7 +669,11 @@ async fn rewire_rechecks_that_the_edge_is_still_in_force(pool: PgPool) {
         );
     }
     let rows = edge_rows(&pool, live.edge).await;
-    assert_close(mass(&rows[0].1, "~0,1"), 0.48, "the live edge was rewired");
+    assert_close(
+        mass(&rows[0].1, "~0,1"),
+        REWIRED_MISSING,
+        "the live edge was rewired",
+    );
 }
 
 /// `--written-before` limits the rewrite to rows last written before an
@@ -688,7 +721,7 @@ async fn rewire_written_before_selects_only_older_rows_and_rewritten_rows_drop_o
     assert_eq!((summary.eligible, summary.rewired), (1, 1), "{summary:?}");
     assert_close(
         mass(&edge_rows(&pool, old.edge).await[0].1, "~0,1"),
-        0.48,
+        REWIRED_MISSING,
         "the old row was rewritten",
     );
     assert_close(
@@ -704,6 +737,149 @@ async fn rewire_written_before_selects_only_older_rows_and_rewritten_rows_drop_o
             .is_empty(),
         "a rewritten row is restamped and drops out of the same cutoff"
     );
+}
+
+/// Backlog d36606ef: the BBA upsert no longer rewrites a row it would store
+/// unchanged, so a re-wire that derives the masses already stored keeps the
+/// row's `created_at` and the row stays inside the same `--written-before`
+/// cutoff. It is counted `unchanged` and PERSISTING, not `rewired`: a page of
+/// such rows makes no progress, and the next `--offset` steps past them
+/// instead of re-selecting them forever.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_identical_rewire_is_counted_unchanged_and_persisting(pool: PgPool) {
+    let old = seed_world(&pool, "identical").await;
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let backdate = |pool: PgPool, edge: Uuid| async move {
+        sqlx::query(
+            "UPDATE mass_functions SET created_at = now() - interval '1 day' \
+              WHERE slot_kind = 'edge' AND slot_id = $1",
+        )
+        .bind(edge)
+        .execute(&pool)
+        .await
+        .expect("backdate the edge row");
+    };
+    backdate(pool.clone(), old.edge).await;
+    let cutoff: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT now() - interval '1 hour'")
+            .fetch_one(&pool)
+            .await
+            .expect("cutoff");
+    let opts = RewireOptions {
+        written_before: Some(cutoff),
+        ..RewireOptions::default()
+    };
+    let first = run_rewire_phase(&pool, &viewer, &opts)
+        .await
+        .expect("first rewire");
+    assert_eq!(
+        (first.rewired, first.unchanged),
+        (1, 0),
+        "CALIBRATION: the stale row is rewritten: {first:?}"
+    );
+
+    // The same row, already holding what a wire derives, written "before"
+    // the cutoff again: the second wire stores nothing new.
+    backdate(pool.clone(), old.edge).await;
+    let second = run_rewire_phase(&pool, &viewer, &opts)
+        .await
+        .expect("second rewire");
+    assert_eq!(
+        (
+            second.eligible,
+            second.rewired,
+            second.unchanged,
+            second.failed
+        ),
+        (1, 0, 1, 0),
+        "an identical re-wire is unchanged, not rewired: {second:?}"
+    );
+    assert_eq!(second.persisting(), 1, "{second:?}");
+    assert!(!second.made_progress(), "{second:?}");
+    assert_eq!(
+        select_rewire_edges(&pool, &opts)
+            .await
+            .expect("re-select")
+            .len(),
+        1,
+        "the unchanged row keeps its created_at, so it is still selected"
+    );
+}
+
+/// Review of backlog d36606ef: with identical re-wires counted `unchanged`
+/// (persisting), a full page can rewrite nothing and still not be the end.
+/// Two edges, `--limit 1`: the first in the selection's order already holds
+/// what a wire derives, the second is stale. Page 1 makes no progress but is
+/// NOT the last page; the next `--offset` reaches the stale edge and rewires
+/// it; the page after that selects nothing and is the last.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_page_of_unchanged_rows_is_not_the_last_page(pool: PgPool) {
+    let a = seed_world(&pool, "page-a").await;
+    let b = seed_world(&pool, "page-b").await;
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let converge = run_rewire_phase(&pool, &viewer, &RewireOptions::default())
+        .await
+        .expect("converge both edges");
+    assert_eq!(converge.rewired, 2, "CALIBRATION: {converge:?}");
+    let (first, second) = if a.edge < b.edge {
+        (a.edge, b.edge)
+    } else {
+        (b.edge, a.edge)
+    };
+    sqlx::query(
+        "UPDATE mass_functions SET created_at = now() - interval '1 day' \
+          WHERE slot_kind = 'edge' AND slot_id = ANY($1)",
+    )
+    .bind(vec![first, second])
+    .execute(&pool)
+    .await
+    .expect("backdate both edge rows");
+    sqlx::query(
+        "UPDATE mass_functions SET masses = $2::jsonb \
+          WHERE slot_kind = 'edge' AND slot_id = $1",
+    )
+    .bind(second)
+    .bind(STALE_PRE_401)
+    .execute(&pool)
+    .await
+    .expect("make the second edge's row stale again");
+    let cutoff: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT now() - interval '1 hour'")
+            .fetch_one(&pool)
+            .await
+            .expect("cutoff");
+    let page = |offset: usize| RewireOptions {
+        limit: 1,
+        offset,
+        written_before: Some(cutoff),
+        ..RewireOptions::default()
+    };
+
+    let p1 = run_rewire_phase(&pool, &viewer, &page(0))
+        .await
+        .expect("page 1");
+    assert_eq!((p1.eligible, p1.unchanged, p1.rewired), (1, 1, 0), "{p1:?}");
+    assert!(!p1.made_progress(), "{p1:?}");
+    assert!(
+        !p1.is_last_page(1),
+        "a full page of unchanged rows is not the end: {p1:?}"
+    );
+
+    let p2 = run_rewire_phase(&pool, &viewer, &page(p1.persisting()))
+        .await
+        .expect("page 2");
+    assert_eq!((p2.eligible, p2.rewired), (1, 1), "{p2:?}");
+    assert_close(
+        mass(&edge_rows(&pool, second).await[0].1, "~0,1"),
+        REWIRED_MISSING,
+        "the stale edge behind the unchanged page is rewired",
+    );
+
+    let p3 = run_rewire_phase(&pool, &viewer, &page(p1.persisting() + p2.persisting()))
+        .await
+        .expect("page 3");
+    assert_eq!(p3.eligible, 0, "{p3:?}");
+    assert!(p3.is_last_page(1), "{p3:?}");
 }
 
 /// A stored edge-factor row whose relationship now maps to no epistemic
@@ -852,7 +1028,7 @@ async fn rewire_runs_on_a_maintenance_login_without_bypassrls(pool: PgPool) {
     for (edge, what) in [(owned.edge, "in place"), (replaced.edge, "replaced")] {
         let rows = edge_rows(&pool, edge).await;
         assert_eq!(rows.len(), 1, "{what}: {rows:?}");
-        assert_close(mass(&rows[0].1, "~0,1"), 0.48, what);
+        assert_close(mass(&rows[0].1, "~0,1"), REWIRED_MISSING, what);
         assert_eq!(
             edge_row_tenancy(&pool, edge).await,
             vec![(writer_group, "public".to_string(), true)],

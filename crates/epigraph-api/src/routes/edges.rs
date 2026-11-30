@@ -173,6 +173,7 @@ const VALID_RELATIONSHIPS: &[&str] = &[
     "cites",           // claim → claim (citation link)
     "qualifies",       // claim → claim (scope caveat; belief-neutral, lower-case only)
     "EQUIVALENT_TO",   // claim → claim (semantic equivalence)
+    "shifted_to",      // claim → claim (temporal succession; belief-neutral)
     "revises",         // claim → claim (concurrent branch from common ancestor)
     "enables",         // claim → claim (enablement)
     "has_method_capability", // method → capability (method graph)
@@ -3285,6 +3286,7 @@ mod tests {
             "cites",
             "qualifies",
             "EQUIVALENT_TO",
+            "shifted_to",
             "revises",
             "enables",
             "has_method_capability",
@@ -3380,6 +3382,17 @@ mod tests {
         assert!(is_valid_relationship("qualifies"));
         assert!(!is_valid_relationship("QUALIFIES"));
         assert!(!is_valid_relationship("Qualifies"));
+    }
+
+    /// `shifted_to` (backlog 3e52ecff, belief-neutral temporal succession) is
+    /// accepted in the one spelling migration 358's pair index and the MCP
+    /// twin use. An upper-case alias would be a second relationship that the
+    /// pair index, the recall re-rank and the merge paths do not cover.
+    #[test]
+    fn shifted_to_is_valid_in_lower_case_only() {
+        assert!(is_valid_relationship("shifted_to"));
+        assert!(!is_valid_relationship("SHIFTED_TO"));
+        assert!(!is_valid_relationship("Shifted_To"));
     }
 
     #[test]

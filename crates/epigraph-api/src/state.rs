@@ -23,29 +23,6 @@ use epigraph_events::EventBus;
 use epigraph_interfaces::PolicyGate;
 use serde::{Deserialize, Serialize};
 
-/// Cached submission for idempotency
-///
-/// Stores the result of a successful packet submission so that
-/// duplicate requests with the same idempotency key return the same result.
-#[derive(Debug, Clone)]
-pub struct CachedSubmission {
-    pub claim_id: Uuid,
-    pub truth_value: f64,
-    /// The trace bound to the canonical claim, or `None` when the deduped claim
-    /// has no trace (`trace_id IS NULL`). Mirrors `SubmitPacketResponse::trace_id`
-    /// so a cache hit replays the exact (non-phantom) response.
-    pub trace_id: Option<Uuid>,
-    pub evidence_ids: Vec<Uuid>,
-    /// Timestamp when this entry was created, used for LRU eviction
-    pub created_at: Instant,
-}
-
-/// Idempotency store type alias.
-///
-/// Keyed by `(authenticated principal, client idempotency key)`: a client key
-/// is only unique within the caller that chose it (backlog 449bc6c1).
-pub type IdempotencyStore = Arc<RwLock<HashMap<(Uuid, String), CachedSubmission>>>;
-
 /// Thread-safe propagation orchestrator type alias
 pub type SharedOrchestrator = Arc<RwLock<PropagationOrchestrator>>;
 
@@ -379,8 +356,6 @@ pub struct AppState {
     pub guest_rate_limiter: Option<AgentRateLimiter>,
     /// API configuration
     pub config: ApiConfig,
-    /// Idempotency store for duplicate request detection
-    pub idempotency_store: IdempotencyStore,
     /// Thread-safe propagation orchestrator for truth propagation
     ///
     /// The orchestrator maintains the in-memory representation of the
@@ -890,6 +865,18 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // that creates them, on the same precedent; privileged policies only. Inert
     // on a database below 356 (the count is over relations that exist).
     "agent_scopes",
+    // Recorded paper ingests (366, backlog b7354adc), FORCEd by the migration
+    // that creates them, on the same precedent; privileged policies only, read
+    // and written through its two definers. Inert on a database below 366.
+    "paper_ingest_records",
+    // Agent identity links (371, backlog 44146638), FORCEd by the migration
+    // that creates them, on the same precedent; privileged policies only. Inert
+    // on a database below 371 (the count is over relations that exist).
+    "agent_identity_links",
+    // Packet-submit idempotency records (380, backlog 7849aac6), FORCEd by the
+    // migration that creates them, on the same precedent; each principal reads
+    // and writes only its own rows. Inert on a database below 380.
+    "submit_idempotency_records",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.
@@ -1343,13 +1330,28 @@ const MIGRATION_363_MARKERS: &[&str] = &[
     "epigraph_workflow_outcome_reports_follow",
 ];
 
+/// The tenancy trigger **migration 368** (backlog 67befd57) adds, as
+/// `(relation, trigger)`: the re-meet of a `workflows` row's own edges when
+/// the row changes its pair. A dropped one is the silent case: a plan moved
+/// to another group, or narrowed from public, keeps edges that name it
+/// readable to its old readers, and nothing errors.
+///
+/// Required **only when [`MIGRATION_368_MARKERS`] exists**, for the reasons
+/// [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_368: &[(&str, &str)] = &[("workflows", "workflows_edges_inherit_tenancy")];
+
+/// The marker that migration 368 has run: its trigger's function. Its
+/// documented undo (`docs/runbooks/368-undo.sql`) drops it with the trigger.
+#[cfg(feature = "db")]
+const MIGRATION_368_MARKERS: &[&str] = &["epigraph_workflow_edges_follow"];
+
 impl AppState {
     /// Create new application state with the given configuration (no database)
     #[cfg(not(feature = "db"))]
     pub fn new(config: ApiConfig) -> Self {
         Self {
             config,
-            idempotency_store: Arc::new(RwLock::new(HashMap::new())),
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),
             propagator: DatabasePropagator::with_defaults(),
             rate_limiter: None,
@@ -1412,7 +1414,6 @@ impl AppState {
             guest_reads: GuestReads::Off,
             guest_rate_limiter: None,
             config,
-            idempotency_store: Arc::new(RwLock::new(HashMap::new())),
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),
             propagator: DatabasePropagator::with_defaults(),
             rate_limiter: None,
@@ -2005,7 +2006,6 @@ impl AppState {
     ) -> Self {
         Self {
             config,
-            idempotency_store: Arc::new(RwLock::new(HashMap::new())),
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),
             propagator: DatabasePropagator::new(propagation_config),
             rate_limiter: None,
@@ -2057,7 +2057,6 @@ impl AppState {
             guest_reads: GuestReads::Off,
             guest_rate_limiter: None,
             config,
-            idempotency_store: Arc::new(RwLock::new(HashMap::new())),
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),
             propagator: DatabasePropagator::new(propagation_config),
             rate_limiter: None,
@@ -2215,6 +2214,8 @@ impl AppState {
     ///   * [`TENANCY_TRIGGERS_363`] is required only once any of
     ///     [`MIGRATION_363_MARKERS`] — 363's report stamp and follow functions
     ///     — is present.
+    ///   * [`TENANCY_TRIGGERS_368`] is required only once
+    ///     [`MIGRATION_368_MARKERS`] — 368's edge re-meet function — is present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2265,6 +2266,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_210.iter())
                 .chain(TENANCY_TRIGGERS_240.iter())
                 .chain(TENANCY_TRIGGERS_363.iter())
+                .chain(TENANCY_TRIGGERS_368.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
         )
@@ -2279,8 +2281,8 @@ impl AppState {
         // can never fire. `pg_proc`, not `_sqlx_migrations`: the catalog is what
         // the trigger actually lives in, and a hand-edited migrations table
         // would otherwise decide a safety check.
-        // One read for every marker-gated tier (210's and 240's), so the boot
-        // check keeps a single catalog probe.
+        // One read for every marker-gated tier (210's, 240's, 363's and
+        // 368's), so the boot check keeps a single catalog probe.
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.proname::text FROM pg_proc p \
                JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -2292,6 +2294,7 @@ impl AppState {
                 .copied()
                 .chain(MIGRATION_240_MARKERS.iter().copied())
                 .chain(MIGRATION_363_MARKERS.iter().copied())
+                .chain(MIGRATION_368_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         )
@@ -2306,6 +2309,9 @@ impl AppState {
         let migration_363_applied = markers
             .iter()
             .any(|m| MIGRATION_363_MARKERS.contains(&m.as_str()));
+        let migration_368_applied = markers
+            .iter()
+            .any(|m| MIGRATION_368_MARKERS.contains(&m.as_str()));
 
         // 074 ran iff `claims_block_widening` is installed. It is created in
         // section 4, ahead of section 5's `DROP DEFAULT`, so this marker cannot
@@ -2324,6 +2330,9 @@ impl AppState {
         }
         if migration_363_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_363);
+        }
+        if migration_368_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_368);
         }
 
         let mut missing: Vec<String> = Vec::new();

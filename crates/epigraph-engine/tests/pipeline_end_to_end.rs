@@ -10,10 +10,24 @@
 use async_trait::async_trait;
 use epigraph_db::repos::match_candidate::MatchCandidateRepo;
 use epigraph_engine::matching::calibration::MatcherConfig;
-use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs};
+use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs, RunReport};
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient, REJECTED_RELATIONSHIP};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
+/// `run_pipeline` the way the sweep runs it: the pair scorer on a maintenance
+/// session (its connection and bypass viewer together).
+async fn run_bypass(pool: &PgPool, inputs: RunInputs) -> anyhow::Result<RunReport> {
+    let scoped = viewer_fixture::scoped_pool(pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
+    run_pipeline(pool, &mut session, inputs).await
+}
 
 async fn insert_agent(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
@@ -192,7 +206,7 @@ async fn high_band_pair_is_verified_not_blindly_corroborated(pool: PgPool) {
         auto_promote: true,
         probe_embedder: None,
     };
-    run_pipeline(&pool, inputs).await.expect("pipeline");
+    run_bypass(&pool, inputs).await.expect("pipeline");
 
     // THE load-bearing assertion: the high-band pair was sent to the verifier.
     assert!(
@@ -284,7 +298,7 @@ async fn high_band_pair_verified_then_promotes_and_corroborates(pool: PgPool) {
         auto_promote: true,
         probe_embedder: None,
     };
-    let report = run_pipeline(&pool, inputs).await.expect("pipeline");
+    let report = run_bypass(&pool, inputs).await.expect("pipeline");
 
     assert!(
         report.promoted >= 1,
@@ -358,7 +372,7 @@ async fn auto_promote_false_stages_pending_for_review_and_skips_edge(pool: PgPoo
         auto_promote: false,
         probe_embedder: None,
     };
-    let report = run_pipeline(&pool, inputs).await.expect("pipeline");
+    let report = run_bypass(&pool, inputs).await.expect("pipeline");
     assert!(
         report.staged >= 1,
         "auto_promote=false must STAGE for human review, got {report:?}"
@@ -449,7 +463,7 @@ async fn auto_promote_false_populates_pending_review_queue(pool: PgPool) {
         auto_promote: false,
         probe_embedder: None,
     };
-    run_pipeline(&pool, inputs).await.expect("pipeline");
+    run_bypass(&pool, inputs).await.expect("pipeline");
 
     let pending = repo.list_pending(50).await.expect("list_pending");
     assert!(
@@ -495,7 +509,7 @@ async fn mid_band_same_verdict_promotes_and_writes_mapped_column(pool: PgPool) {
         auto_promote: true,
         probe_embedder: None,
     };
-    let report = run_pipeline(&pool, inputs).await.expect("pipeline");
+    let report = run_bypass(&pool, inputs).await.expect("pipeline");
     assert!(
         report.mid_band >= 1,
         "expected verifier invocation: {report:?}"
@@ -561,7 +575,7 @@ async fn mid_band_contradicts_writes_contradicts_edge(pool: PgPool) {
         auto_promote: true,
         probe_embedder: None,
     };
-    let report = run_pipeline(&pool, inputs).await.expect("pipeline");
+    let report = run_bypass(&pool, inputs).await.expect("pipeline");
     assert!(report.mid_band >= 1);
     assert!(report.promoted >= 1);
 
@@ -636,7 +650,7 @@ async fn mid_band_distinct_verdict_records_rejected_row_and_no_edge(pool: PgPool
         auto_promote: true,
         probe_embedder: None,
     };
-    let report = run_pipeline(&pool, inputs).await.expect("pipeline");
+    let report = run_bypass(&pool, inputs).await.expect("pipeline");
     assert!(report.mid_band >= 1);
     assert!(report.rejected >= 1);
 
@@ -745,7 +759,7 @@ async fn verifier_no_answer_must_not_overwrite_stored_verdict(pool: PgPool) {
         auto_promote: true,
         probe_embedder: None,
     };
-    let report = run_pipeline(&pool, inputs).await.expect("pipeline");
+    let report = run_bypass(&pool, inputs).await.expect("pipeline");
 
     // Anti-vacuity: the skip path never re-writes score/features either, so an
     // untouched row would ALSO be the result of the pair never reaching the
@@ -815,7 +829,7 @@ async fn verifier_no_answer_writes_nothing_and_is_counted_separately(pool: PgPoo
         auto_promote: true,
         probe_embedder: None,
     };
-    let report = run_pipeline(&pool, inputs).await.expect("pipeline");
+    let report = run_bypass(&pool, inputs).await.expect("pipeline");
 
     assert_eq!(
         report.mid_band, 1,

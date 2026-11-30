@@ -295,27 +295,28 @@ const NOT_ACTUALLY_A_POOL_WRITE: &[(&str, &str, &str)] = &[
     // never "harmless" on the raw pool merely because it writes nothing;
     // `raw_pool_register.rs` registers reads by their tenancy instead.
     (
-    "claim_helper.rs",
+    "epigraph-service/claims.rs",
     "store_embedding_author_stamped_for",
-    "The `&server.pool` here is the helper's READ pool: it resolves the author's viewer through \
-     `epigraph_live_memberships` (SECURITY DEFINER) before the stamp exists. The WRITE inside that \
-     helper runs on `ScopedPool::begin_as`, which is the whole point of it. (The call moved from \
-     `store_embedding_author_stamped` to its grant-taking form with backlog 46902f71; the plain \
-     form now delegates to it and touches no pool itself.)",
+    "`embed_claim_author_stamped_for`'s `&ctx.pool` is the helper's READ pool: it resolves the \
+     author's viewer through `epigraph_live_memberships` (SECURITY DEFINER) before the stamp \
+     exists. The WRITE inside that helper runs on `ScopedPool::begin_as`, which is the whole \
+     point of it. (The call moved from `store_embedding_author_stamped` to its grant-taking form \
+     with backlog 46902f71, and with both helpers from `claim_helper.rs` into the service crate \
+     with backlog 371bd58a; the plain form delegates to it and touches no pool itself.)",
 ),
     (
         "embed.rs",
         "claim_helper::store_embedding_author_stamped",
         "`McpEmbedder::store_vector`'s `StorePath::AuthorStamped` arm, the same helper as the \
-         `claim_helper.rs` entry above: `&self.pool` is its READ pool for resolving the author's \
-         viewer, and the UPDATE runs on `ScopedPool::begin_as` from that author. Surfaced when \
-         `self.pool` joined POOL_NEEDLES.",
+         `epigraph-service/claims.rs` entry above: `&self.pool` is its READ pool for resolving \
+         the author's viewer, and the UPDATE runs on `ScopedPool::begin_as` from that author. \
+         Surfaced when `self.pool` joined POOL_NEEDLES.",
     ),
     (
         "tools/workflow_ingest.rs",
         "claim_helper::store_embedding_author_stamped",
         "`store_ingest_embedding`, the post-commit embed of a declared-tenancy ingest's claims. \
-         The same helper as the `claim_helper.rs` entry above, for the same reason: \
+         The same helper as the `epigraph-service/claims.rs` entry above, for the same reason: \
          `&server.pool` is its READ pool for resolving the author's viewer, and the UPDATE runs \
          on `ScopedPool::begin_as` from that author.",
     ),

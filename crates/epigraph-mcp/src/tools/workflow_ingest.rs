@@ -46,6 +46,14 @@ pub struct IngestWorkflowResponse {
     /// a row the call created.
     #[serde(skip)]
     pub row_created: bool,
+    /// Whether the workflow row has opted out of embedding
+    /// (`workflows.embed_opt_out`, migration 382), read on the ingest's own
+    /// transaction after this call recorded its own opt-out: set by this
+    /// call's `embed: false`, inherited from a parent generation, or already
+    /// stored on the row. Not part of the answer: when `true` the entry point
+    /// sends no text to the embedder at all.
+    #[serde(skip)]
+    pub embed_opt_out: bool,
     /// Present only when the call DECLARED a tenancy: every planned claim the
     /// call did not create whose tenancy differs from the declared one
     /// (`epigraph_ingest_executor::ReusedClaim`). `visibility` and
@@ -142,12 +150,24 @@ pub(crate) async fn caller_viewer(
 /// `epigraph_ingest_executor::owner` decides: a new generation keeps its
 /// lineage's visibility; a new workflow is private to the caller's one team
 /// group, else to its default group.
+///
+/// # The embed opt-out (`opt_out`, migration 382)
+///
+/// `true` (an `ingest_workflow` with `embed: false`) records the opt-out on
+/// the `workflows` row ([`record_ingest_embed_opt_out`]) on THIS transaction,
+/// before it commits, whenever the walk wrote the plan (not on a
+/// short-circuited re-ingest, which writes nothing). A row the stamp cannot
+/// update refuses the whole ingest, nothing written: a plan committed with its
+/// opt-out lost would be embedded by the next `add_step`. The response's
+/// `embed_opt_out` is the row's flag after that, so an inherited opt-out is
+/// honoured by an entry point that passed `false`.
 pub(crate) async fn execute_workflow_ingest_with_inserted(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     extraction: &WorkflowExtraction,
     auth: Option<&epigraph_auth::AuthContext>,
     declared: Option<epigraph_core::TenancyDecl>,
+    opt_out: bool,
 ) -> Result<(IngestWorkflowResponse, Vec<(uuid::Uuid, String)>), McpError> {
     // Supersede SPEC K12a: a `supersedes` relationship is the act's alone.
     epigraph_ingest::common::schema::refuse_lineage_relationships(&extraction.relationships)
@@ -406,6 +426,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
             },
         ));
     }
+    let embed_opt_out = record_ingest_embed_opt_out(&mut tx, &result, opt_out).await?;
     tx.commit().await.map_err(|e| {
         crate::errors::internal_error_logged("workflow ingest: could not commit", e)
     })?;
@@ -462,6 +483,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
         relationships_created: result.relationship_edges_created,
         already_ingested: result.already_ingested,
         row_created: result.row_created,
+        embed_opt_out,
         reused_items: declared.map(|_| {
             result
                 .reused_items
@@ -471,6 +493,54 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
         }),
     };
     Ok((response, inserted))
+}
+
+/// Record a workflow ingest's embed opt-out (migration 382, backlog 58b5433e)
+/// on the ingest's own transaction, and answer whether the row has opted out.
+///
+/// `requested` (`embed: false`) sets `workflows.embed_opt_out` when the walk
+/// wrote the plan (`!already_ingested`): the row this call created, or the
+/// existing row it was admitted to fill. A set that matches no row (the stamp
+/// may not update it: 237's owner-scoped `workflows_update_owner`) is refused
+/// INVALID_REQUEST before the commit, so nothing is written, rather than a
+/// plan landing with its opt-out lost. The answer is then the row's own flag,
+/// read on the same transaction, so an opt-out inherited from a parent
+/// generation (`WorkflowRepository::insert_root`) or already stored counts
+/// too.
+async fn record_ingest_embed_opt_out(
+    conn: &mut sqlx::PgConnection,
+    result: &epigraph_ingest_executor::WorkflowIngestExecutionResult,
+    requested: bool,
+) -> Result<bool, McpError> {
+    if requested && !result.already_ingested {
+        let set =
+            epigraph_db::WorkflowRepository::set_embed_opt_out(&mut *conn, result.workflow_id)
+                .await
+                .map_err(|e| {
+                    crate::errors::internal_error_logged(
+                        "workflow ingest: could not record the embed opt-out",
+                        e,
+                    )
+                })?;
+        if set != 1 {
+            return Err(McpError {
+                code: rmcp::model::ErrorCode::INVALID_REQUEST,
+                message: std::borrow::Cow::from(
+                    "workflow ingest: embed:false could not be recorded on the workflow row \
+                     (this caller does not write the row's owner group). Nothing was written.",
+                ),
+                data: None,
+            });
+        }
+    }
+    epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *conn, &[result.workflow_id])
+        .await
+        .map_err(|e| {
+            crate::errors::internal_error_logged(
+                "workflow ingest: could not read the embed opt-out",
+                e,
+            )
+        })
 }
 
 /// Post-commit DS wiring for a completed workflow ingest: an edge-factor BBA for
@@ -624,6 +694,8 @@ pub async fn do_ingest_workflow_via_pool(
         relationships_created: result.relationship_edges_created,
         already_ingested: result.already_ingested,
         row_created: result.row_created,
+        // The unstamped fixture records no opt-out and embeds nothing.
+        embed_opt_out: false,
         reused_items: None,
     })
 }
@@ -746,27 +818,38 @@ pub(crate) fn goal_embedding_target(response: &IngestWorkflowResponse) -> Option
 /// The embedder's own store path resolves a claim's author by reading it as
 /// PUBLIC, which a group-private claim is not; and every undeclared workflow
 /// write is private to its owner group, so that path would store nothing.
+///
+/// Returns how many vectors it stored (`add_step` and `evolve_step` report
+/// `embedded` from it).
 pub(crate) async fn embed_created_workflow_claims(
     server: &EpiGraphMcpFull,
     caller: crate::write_identity::WriteIdentity,
     inserted: &[(uuid::Uuid, String)],
-) {
+) -> usize {
+    let mut stored = 0;
     for (claim_id, content) in inserted {
         match server.embedder.generate(content).await {
             Ok(v) => {
                 let pgvec = epigraph_db::pgvector_literal(&v);
-                store_ingest_embedding(server, Some(caller.agent_id()), *claim_id, &pgvec).await;
+                if store_ingest_embedding(server, Some(caller.agent_id()), *claim_id, &pgvec).await
+                {
+                    stored += 1;
+                }
             }
             Err(e) => tracing::warn!("embedding failed (claim still stored): {e}"),
         }
     }
+    stored
 }
 
 /// MCP tool: ingest a `WorkflowExtraction` JSON.
 ///
 /// `tenancy`: see [`execute_workflow_ingest_with_inserted`]'s declared group.
 /// `embed = false` skips every embedding call (the claims and the goal), so no
-/// text reaches the embedding provider (OD-6).
+/// text reaches the embedding provider (OD-6), and records the opt-out on the
+/// workflow row (migration 382) so `add_step` and `evolve_step` honour it. A
+/// row that has opted out (inherited from its parent generation, or stored
+/// earlier) is not embedded either, whatever `embed` says.
 pub async fn do_ingest_workflow(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -781,11 +864,12 @@ pub async fn do_ingest_workflow(
         extraction,
         auth,
         tenancy.map(|t| t.decl()),
+        !embed,
     )
     .await?;
     let caller = server.write_identity(auth, viewer).await?;
 
-    if !embed {
+    if !embed || response.embed_opt_out {
         return success_json(&response);
     }
 
@@ -857,6 +941,10 @@ pub struct ImproveWorkflowHierarchyResponse {
     /// As [`IngestWorkflowResponse::row_created`]; not part of the answer.
     #[serde(skip)]
     pub row_created: bool,
+    /// As [`IngestWorkflowResponse::embed_opt_out`]: the new generation
+    /// inherited its parent's opt-out (migration 382). Not part of the answer.
+    #[serde(skip)]
+    pub embed_opt_out: bool,
 }
 
 /// The highest generation of `canonical_name` the CALLER can see, read on its
@@ -916,7 +1004,8 @@ async fn improve_workflow_hierarchy_with_inserted(
     extraction.source.parent_canonical_name = Some(parent_canonical_name.to_string());
 
     let (response, inserted) =
-        execute_workflow_ingest_with_inserted(server, viewer, &extraction, auth, None).await?;
+        execute_workflow_ingest_with_inserted(server, viewer, &extraction, auth, None, false)
+            .await?;
 
     let improve_response = ImproveWorkflowHierarchyResponse {
         parent_canonical_name: parent_canonical_name.to_string(),
@@ -926,6 +1015,7 @@ async fn improve_workflow_hierarchy_with_inserted(
         claims_ingested: response.claims_ingested,
         already_ingested: response.already_ingested,
         row_created: response.row_created,
+        embed_opt_out: response.embed_opt_out,
     };
     Ok((improve_response, inserted))
 }
@@ -977,6 +1067,7 @@ pub async fn improve_workflow_hierarchy_via_pool(
         claims_ingested: response.claims_ingested,
         already_ingested: response.already_ingested,
         row_created: response.row_created,
+        embed_opt_out: response.embed_opt_out,
     })
 }
 
@@ -998,6 +1089,12 @@ pub async fn improve_workflow_hierarchy(
     )
     .await?;
     let caller = server.write_identity(auth, viewer).await?;
+
+    // A lineage that opted out of embedding (migration 382) passes it on to
+    // the new generation, whose ingest then sends no text to the embedder.
+    if response.embed_opt_out {
+        return success_json(&response);
+    }
 
     // Embed inline, best-effort (see `do_ingest_workflow` for rationale).
     embed_created_workflow_claims(server, caller, &inserted).await;

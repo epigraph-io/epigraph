@@ -19,12 +19,26 @@ use epigraph_engine::matching::blocker::{
     canonical, embedding_ann::EmbeddingAnnBlocker, union_block_with_stats, Blocker,
 };
 use epigraph_engine::matching::calibration::MatcherConfig;
-use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs};
+use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs, RunReport};
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
+/// `run_pipeline` the way the sweep runs it: the pair scorer on a maintenance
+/// session (its connection and bypass viewer together).
+async fn run_bypass(pool: &PgPool, inputs: RunInputs) -> anyhow::Result<RunReport> {
+    let scoped = viewer_fixture::scoped_pool(pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
+    run_pipeline(pool, &mut session, inputs).await
+}
 
 const DIM: usize = 1536;
 const TOP_K: usize = 3;
@@ -279,7 +293,7 @@ async fn run_pipeline_routes_probe_found_contradiction_to_verifier(pool: PgPool)
 
     // Control: no probe embedder.
     let seen_without = Arc::new(Mutex::new(Vec::new()));
-    let report = run_pipeline(
+    let report = run_bypass(
         &pool,
         RunInputs {
             seeds: vec![f.seed],
@@ -302,7 +316,7 @@ async fn run_pipeline_routes_probe_found_contradiction_to_verifier(pool: PgPool)
 
     // With the probe stage.
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let report = run_pipeline(
+    let report = run_bypass(
         &pool,
         RunInputs {
             seeds: vec![f.seed],
@@ -341,7 +355,7 @@ async fn embedding_failure_aborts_before_any_write(pool: PgPool) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut embedder = LookupEmbedder::probes_for_seed();
     embedder.fail = true;
-    let err = run_pipeline(
+    let err = run_bypass(
         &pool,
         RunInputs {
             seeds: vec![f.seed],
@@ -408,7 +422,7 @@ async fn probe_only_pair_below_mid_band_is_kept_but_not_routed(pool: PgPool) {
     let mut cfg = test_config();
     cfg.bands.mid = 0.99;
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let report = run_pipeline(
+    let report = run_bypass(
         &pool,
         RunInputs {
             seeds: vec![f.seed],

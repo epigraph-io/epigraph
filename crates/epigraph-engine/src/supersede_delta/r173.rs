@@ -1265,6 +1265,7 @@ mod tests {
             pignistic_prob,
             conflict_k: 0.0,
             missing_mass: 0.0,
+            open_world_mass: 0.0,
             classification: None,
         }
     }

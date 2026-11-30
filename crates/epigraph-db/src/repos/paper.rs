@@ -77,6 +77,27 @@ pub struct PlannedPaper {
     pub exists: bool,
 }
 
+/// What [`PaperRepository::set_source_digest_if_null`] left on the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceDigestSet {
+    /// The row had no digest; it now holds the one given.
+    Set,
+    /// The row already held the one given.
+    Unchanged,
+    /// The row already held another digest, which it keeps (set once).
+    Mismatch {
+        /// The digest the row holds.
+        stored: String,
+    },
+}
+
+/// Whether `s` has the shape `papers.source_digest`'s CHECK admits: 64
+/// lowercase hex characters, as `blake3::Hash::to_hex` writes a digest.
+#[must_use]
+pub fn is_source_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// UUIDv5 namespace for [`public_paper_id`].
 pub const PAPER_NAMESPACE: Uuid = Uuid::from_bytes([
     0x5a, 0x9e, 0x7d, 0x10, 0x3c, 0x2b, 0x4f, 0x61, 0x8e, 0x0d, 0x6a, 0x47, 0xb3, 0x19, 0xc2, 0xf8,
@@ -538,6 +559,84 @@ impl PaperRepository {
                 .fetch_optional(executor)
                 .await?;
         Ok(licence.flatten())
+    }
+
+    /// The paper's recorded source digest (migration 377): the BLAKE3 hex of
+    /// the exact UTF-8 `source_text` of the first Tier-1 ingest that set it,
+    /// `None` when none has, or when the caller's connection reads no row of
+    /// `paper_id`.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor))]
+    pub async fn source_digest<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        paper_id: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        // Runtime-checked, not `query!`: see `get_or_create`.
+        let digest: Option<Option<String>> =
+            sqlx::query_scalar("SELECT source_digest FROM papers WHERE id = $1")
+                .bind(paper_id)
+                .fetch_optional(executor)
+                .await?;
+        Ok(digest.flatten())
+    }
+
+    /// Record `digest` as the paper's source digest when it has none
+    /// (migration 377), and say what the row holds after the call.
+    ///
+    /// The UPDATE is guarded on `source_digest IS NULL`, so it never moves a
+    /// stored digest: a row that already holds one answers
+    /// [`SourceDigestSet::Unchanged`] (the same value) or
+    /// [`SourceDigestSet::Mismatch`] (another value, which is kept). The
+    /// database's own set-once trigger (`PSD01`) is the backstop for every
+    /// other writer; should this statement meet it, it is answered as the
+    /// state refusal it is.
+    ///
+    /// Two statements on one connection: under READ COMMITTED the read after
+    /// a guarded UPDATE that matched nothing takes a fresh snapshot, so it
+    /// sees a concurrent writer's committed digest rather than the NULL the
+    /// UPDATE's snapshot held.
+    ///
+    /// # Errors
+    /// `DbError::InvalidData` if `digest` is not 64 lowercase hex characters
+    /// (the column's CHECK), or if the connection reads no row of
+    /// `paper_id`; `DbError::Refused` (state) for `PSD01`;
+    /// `DbError::QueryFailed` for any other failure, including a row-security
+    /// or column-privilege refusal (42501).
+    #[instrument(skip(conn))]
+    pub async fn set_source_digest_if_null(
+        conn: &mut sqlx::PgConnection,
+        paper_id: Uuid,
+        digest: &str,
+    ) -> Result<SourceDigestSet, DbError> {
+        if !is_source_digest(digest) {
+            return Err(DbError::InvalidData {
+                reason: "papers.source_digest must be 64 lowercase hex characters (a BLAKE3 \
+                         digest)"
+                    .to_string(),
+            });
+        }
+        let written: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE papers SET source_digest = $2 \
+              WHERE id = $1 AND source_digest IS NULL \
+             RETURNING id",
+        )
+        .bind(paper_id)
+        .bind(digest)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| DbError::from_definer(e, crate::refusal_codes::Family::Psd))?;
+        if written.is_some() {
+            return Ok(SourceDigestSet::Set);
+        }
+        match Self::source_digest(&mut *conn, paper_id).await? {
+            Some(stored) if stored == digest => Ok(SourceDigestSet::Unchanged),
+            Some(stored) => Ok(SourceDigestSet::Mismatch { stored }),
+            None => Err(DbError::InvalidData {
+                reason: format!("papers: no row {paper_id} to record a source digest on"),
+            }),
+        }
     }
 
     /// Every claim the paper `paper_id` asserts through an in-force,

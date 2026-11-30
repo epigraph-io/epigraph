@@ -663,7 +663,7 @@ For the others, anything else is off.
 | `EPIGRAPH_MCP_STDIO_DRAIN_SECS` | `120` | stdio, the HTTP listener, and the operator `ingest-document` CLI. After the client disconnects (or, for the CLI, after its walk returns), how long the process waits for work its tools detached (a `queued` document ingest, post-commit embedding) before exiting. On the HTTP listener it bounds the whole stop after SIGTERM or SIGINT, from the signal: the listener stops accepting, gives open requests up to 10 s, ends the MCP sessions still open (which closes a client's open SSE stream), then waits for that work. A connected client's stream therefore holds every restart for about 10 s, during which new connections are refused. Keep the unit's `TimeoutStopSec` above it (plus a few seconds), or systemd kills the process mid-drain. `0` exits at once and abandons that work. |
 | `EPIGRAPH_MCP_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the claim and edge verifiers still admit its signing key (clamped to 1..=300), on every transport. A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within 5 s, logs the reason and exits 1 at once, without draining detached work. In the separate-signing-key mode the key is watched from boot (boot already refused an inadmissible one). With `--agent-key` there is no boot check: a key not admitted at startup is logged (WARN, "do not admit this signing key") and the server keeps serving, and the watch stops it only once a key it saw admitted loses admission, so after such a stop a restart on the same key serves again. To rotate, register the new key and restart onto it before retiring the old one, as for the API. |
 | `EPIGRAPH_MCP_LOG_PAYLOADS` | off | Lifts the INFO cap on `rmcp` logging, which then writes request and result bodies to the log. Local debugging only. |
-| `RUST_LOG` | `epigraph_mcp=info,tenancy=info` | Log filter, to stderr. `rmcp*` is capped at INFO regardless. |
+| `RUST_LOG` | `epigraph_mcp=info,epigraph_service=info,tenancy=info` | Log filter, to stderr. `rmcp*` is capped at INFO regardless. An explicit value should keep `epigraph_service=info`: DS auto-wiring (`epigraph_service::ds_auto`) logs its warnings there. |
 | `CALIBRATION_PATH`, the belief-mode variables | as for the API | |
 
 The MCP server does not read `EPIGRAPH_API_URL`: it talks to the database,
@@ -721,7 +721,7 @@ at a time.
 |---|---|---|---|
 | `RERANK_API_KEY` | the MCP server, for `recall_with_context` called with `rerank: true` | unset | The key for a cross-encoder rerank service. Unset → the call degrades to plain ANN order with a warning. Set → the query and the candidate claims' content are sent to `RERANK_ENDPOINT`. |
 | `RERANK_ENDPOINT`, `RERANK_MODEL` | as above, only when `RERANK_API_KEY` is set | `https://api.cohere.com/v2/rerank`, `rerank-english-v3.0` | The rerank endpoint and the model it is asked for. |
-| `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` | the built-in Anthropic client (`epigraph-cli`, `enrichment::llm_client`): the CLIs that call an LLM (`decompose_claims`, `protocol_gen`, `method_search`, `embed_bridge`, `rerank_bridges`, `ingest_git --enricher llm`) and the API server in a `genai` build | unset | Credentials for the Anthropic API. The OAuth token is used when both are set. With neither, the `epigraph` auto-detect selector finds no active provider and the caller fails. |
+| `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` | the built-in Anthropic client (`epigraph_service::llm`, re-exported as the CLI's `enrichment::llm_client`): the CLIs that call an LLM (`decompose_claims`, `protocol_gen`, `method_search`, `embed_bridge`, `rerank_bridges`, `ingest_git --enricher llm`) and the API server in a `genai` build | unset | Credentials for the Anthropic API. The OAuth token is used when both are set. With neither, the `epigraph` auto-detect selector finds no active provider and the caller fails. |
 | `ENRICHMENT_MODEL` | the same client | `claude-sonnet-4-5-20250929` | The model that client requests. |
 | `EPIGRAPH_LLM_PROVIDER` | the API server, in a build with the `genai` feature | `anthropic` | The provider behind `POST /api/v1/analyze/unconstrained`: `anthropic`, `epigraph` (the first active registered provider), `mock`, or the name of a registered extension. Read once at startup (empty or blank is `anthropic`); a change needs a restart. The request's question is sent to it; the route requires `claims:admin`. A build without `genai` answers that route 503. |
 | `ENRICHMENT_LLM_PROVIDER` | `ingest_git --enricher llm` | `epigraph` | The provider selector for the commit enricher; same values. |
@@ -1880,6 +1880,15 @@ scope: it needs a fresh `client_credentials` grant or, for a human connector,
 a re-authorization. Externally provisioned humans get their scopes from
 `default_scopes` in `providers.toml`. `groups:manage` never existed; the
 scope is `groups:write` (see `providers.toml.example`).
+
+**`client_credentials` issues no refresh token** (RFC 6749 section 4.4.3,
+backlog f78376c5). An agent or service client re-runs `client_credentials`
+for each new access token; the token response carries no `refresh_token`
+key and the grant stores no `refresh_tokens` row. No migration; any deploy
+order. A chain an older binary minted on this grant keeps rotating on the
+refresh grant until it expires or is revoked, so revoking those chains is a
+separate, audited data repair (dry run first). Authorization-code (human
+connector) and external-provider chains are unchanged.
 
 **Retired scopes.** `claims:challenge`, `claims:delete`, `evidence:read`,
 `ingest:write` and `policy:challenge` are checked by no route, middleware or
@@ -3485,6 +3494,22 @@ epigraph-operator reown-reverse --manifest seed-claims-1.jsonl [--apply]
   author has no personal group of its own is HELD (`HELD` line). It is never
   given to the world, the operator or anyone else in the author's place.
   `TARGET` lines give each author's group and claim count.
+- **claims `--carry-non-public-for <claims-file>`** (backlog 6130955b): an
+  audited per-claim opt-in for a seed claim HELD only for NON-PUBLIC EDGES
+  (`HELD ... edges=<n>`, for example an edge to a group-private claim). For
+  exactly the listed ids those edges move with the claim UNCHANGED: a
+  public-to-public owner change does not move a non-public edge's meet, so
+  it keeps its owner, visibility and co-owner and the same readers. They are
+  not re-owned to the author's group. A `CARRY` line names each listed claim
+  and its edge count; a listed id that carries nothing gets a
+  `CARRY-NOT-USED` line. Unlisted claims keep the rule and stay HELD, and so
+  does a listed claim with a non-public row of any other table (the trigger
+  would widen it to public) or a public edge with a non-public endpoint. The
+  manifest header and the audit row name the list and the edges carried, and
+  `reown-reverse` restores them exactly. Take `--confirm-count` from a dry run
+  given the same flag. A batch that ROLLS BACK with "rewrote N edge row(s)"
+  holds an edge that is not at its meet: this verb cannot carry that claim,
+  and under `--apply` the run stops at that batch.
 - **workflows**: this is `reown-workflows --visibility keep` with the seed
   group as the source. The target is required and is never guessed. It must be
   an active `team` or `community` group the operator administers, or the

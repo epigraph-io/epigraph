@@ -89,6 +89,10 @@ const ARMED_REFUSE_ONLY: &[(&str, &str)] = &[
     // ingest's tenancy; an elevated session reads it as its plain viewer does
     // and writes none, as for workflow rows.
     ("papers", "T-PAPER"),
+    // T-SUBMIT (migration 380, backlog 7849aac6): a principal's own
+    // packet-submit idempotency records; an elevated session reads them as its
+    // plain viewer does and writes none.
+    ("submit_idempotency_records", "T-SUBMIT"),
 ];
 
 /// Tables armed by a migration AFTER 126, with the same policy shapes; listed
@@ -98,6 +102,7 @@ const ARMED_AFTER_126: &[&str] = &[
     "workflow_outcome_reports",
     "behavioral_executions",
     "papers",
+    "submit_idempotency_records",
 ];
 
 /// No elevated policy, each for a reason. None grants the application a write
@@ -147,6 +152,13 @@ const EXCLUDED: &[(&str, &str)] = &[
         "agent_scopes",
         "declared agent write scopes (356): maintenance-written through audited definers, \
          read only by maintenance and its definers; a scope only narrows a door, never widens it",
+    ),
+    (
+        "paper_ingest_records",
+        "recorded paper ingest entries (366): no application privilege on the table; written \
+         only by the walk's recorder definer (the walk refuses an elevated request) and read \
+         only through the listing's reader definer, which applies its own paper and snapshot \
+         gates",
     ),
     (
         "group_invitations",
@@ -209,6 +221,12 @@ const EXCLUDED: &[(&str, &str)] = &[
          the maintenance connection, the staleness epochs are written by a maintenance-owned \
          definer trigger), and no elevated read arm is added, so an elevated session reads only \
          what its tenancy admits",
+    ),
+    (
+        "agent_identity_links",
+        "agent identity links (371): written only through the two audited admin verbs, read \
+         only through epigraph_agent_identity_links_of, which shows a link only where its \
+         human is named to the session; a link confers no read and widens nothing",
     ),
 ];
 
@@ -698,7 +716,16 @@ async fn disarm(conn: &mut sqlx::PgConnection) {
 /// 126 names two harvester tables that migration 354 dropped, so its file
 /// re-runs only where they exist: `docs/runbooks/354-undo.sql` recreates them
 /// (in their pre-354 shape, 126's elevated policies included) before a rerun.
+/// 370 re-states two of 354's bodies, so its undo runs first.
 async fn restore_126_tables(pool: &PgPool) {
+    let undo_370 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/370-undo.sql"),
+    )
+    .expect("370-undo.sql");
+    sqlx::raw_sql(&undo_370)
+        .execute(pool)
+        .await
+        .expect("the 370 undo applies at head");
     let undo = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/354-undo.sql"),
     )

@@ -92,6 +92,20 @@ pub struct RetiredLexicalHit {
     pub successor_id: Option<Uuid>,
 }
 
+/// The scope [`ClaimRepository::search_retired_lexical_scoped`] narrows to;
+/// every field `None` (the default) applies no filter.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetiredLexicalScope<'a> {
+    /// The row must carry every one of these labels; empty applies none.
+    pub tags: Option<&'a [String]>,
+    /// The row's author.
+    pub agent_id: Option<Uuid>,
+    /// The row was created at or after this instant.
+    pub since: Option<DateTime<Utc>>,
+    /// The row's `theme_id`.
+    pub theme_id: Option<Uuid>,
+}
+
 impl ClaimRepository {
     /// The retired predecessors of `ids`, walked back along lineage up to
     /// `depth` hops (clamped to `1..=MAX_PREDECESSOR_DEPTH`), at most `cap`
@@ -219,6 +233,9 @@ impl ClaimRepository {
     /// successor it names is looked up under the viewer predicate too, so an
     /// invisible successor reads as `None`.
     ///
+    /// Unscoped: [`Self::search_retired_lexical_scoped`] with
+    /// [`RetiredLexicalScope::default`].
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     pub async fn search_retired_lexical(
@@ -227,7 +244,35 @@ impl ClaimRepository {
         query: &str,
         cap: i64,
     ) -> Result<Vec<RetiredLexicalHit>, DbError> {
+        Self::search_retired_lexical_scoped(
+            conn,
+            viewer,
+            query,
+            RetiredLexicalScope::default(),
+            cap,
+        )
+        .await
+    }
+
+    /// [`Self::search_retired_lexical`] narrowed by `scope`, with the same
+    /// predicates a current-claims recall page applies to its candidates: the
+    /// retired row carries every one of `scope.tags` (array containment), was
+    /// authored by `scope.agent_id`, was created at or after `scope.since`,
+    /// and belongs to `scope.theme_id`; each `None` (or empty `tags`) applies
+    /// no filter.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    pub async fn search_retired_lexical_scoped(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        query: &str,
+        scope: RetiredLexicalScope<'_>,
+        cap: i64,
+    ) -> Result<Vec<RetiredLexicalHit>, DbError> {
         let cap = cap.min(MAX_HISTORY_ROWS);
+        let tags: Option<Vec<String>> =
+            scope.tags.filter(|t| !t.is_empty()).map(<[String]>::to_vec);
         if cap <= 0 || query.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -265,15 +310,23 @@ impl ClaimRepository {
             FROM claims c, websearch_to_tsquery('english', $1) q
             WHERE c.content_tsv @@ q
               AND NOT COALESCE(c.is_current, true)
+              AND ($3::text[] IS NULL OR c.labels @> $3::text[])
+              AND ($4::uuid IS NULL OR c.agent_id = $4::uuid)
+              AND ($5::timestamptz IS NULL OR c.created_at >= $5::timestamptz)
+              AND ($6::uuid IS NULL OR c.theme_id = $6::uuid)
               /* {VISIBILITY:c} */
             ORDER BY ts_rank_cd(c.content_tsv, q) DESC, c.id
             LIMIT $2
             "#,
-            3,
+            7,
         );
         let mut q = sqlx::query_as::<_, RetiredLexicalHit>(&sql)
             .bind(query)
-            .bind(cap);
+            .bind(cap)
+            .bind(tags)
+            .bind(scope.agent_id)
+            .bind(scope.since)
+            .bind(scope.theme_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

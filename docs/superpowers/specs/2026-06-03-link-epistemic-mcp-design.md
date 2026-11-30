@@ -1,7 +1,8 @@
 # `link_epistemic` MCP tool — design
 
 - **Date:** 2026-06-03
-- **Status:** Approved (design); ready for implementation plan
+- **Status:** in-progress (checked against origin/main 3a3b2c2e9, 2026-11-29). #260 landed `link_epistemic` (`tools/link_epistemic.rs`, `claims:write`, the BBA wire and the `edge.added` event). Per-edge provenance recording (§5 step 6) is not in the tree: the module header defers it. It also differs from the text: it accepts the neutral `cites` and `qualifies`, dedups `contradicts` and `corroborates` on the unordered pair, and a re-hit wires an edge that has no BBA yet.
+- **Original status:** Approved (design); ready for implementation plan
 - **Scope:** one new MCP tool in `crates/epigraph-mcp`; no schema change
 - **Owner:** Jeremy Barton
 

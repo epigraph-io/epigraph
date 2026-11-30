@@ -121,6 +121,7 @@ pub async fn retract_bba(
                 field: "reason".to_string(),
                 reason,
             },
+            BbaRetractError::State(reason) => ApiError::Conflict { reason },
             BbaRetractError::Db(e) => ApiError::DatabaseError {
                 message: e.to_string(),
             },
@@ -231,6 +232,7 @@ pub async fn unretract_bba(
                 field: "reason".to_string(),
                 reason,
             },
+            BbaRetractError::State(reason) => ApiError::Conflict { reason },
             BbaRetractError::Db(e) => ApiError::DatabaseError {
                 message: e.to_string(),
             },

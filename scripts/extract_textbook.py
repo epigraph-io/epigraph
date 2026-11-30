@@ -19,13 +19,21 @@ onto the live hierarchical DocumentExtraction (crates/epigraph-ingest/src/docume
   * Each real <para> >=50 chars and each glossary <definition> -> one Paragraph
     (CNXML preserves real paragraph boundaries, unlike arbitrary HTML).
   * atoms/generality LEFT EMPTY — the extract-claims LLM Stage-3 fills them.
-  * <math>/MathML inside a paragraph is replaced by the literal token
-    '[equation]' (V2 _extract_text behaviour); equations are not extracted.
+  * <math>/MathML: by default (--equations=off) each one is replaced by the
+    literal token '[equation]' (V2 _extract_text behaviour), so the default
+    output is byte-identical to the parser's historical output.
+    --equations=tex keeps each equation inline as $<tex>$ (alttext, a TeX
+    annotation, or linearised presentation MathML; '[equation]' when it cannot
+    be linearised; see lib/mathml.py) and records equation_mode: tex in the
+    metadata. The paragraph gates (the 50- and 80-character minimums and the
+    transitional filter) are evaluated on the off-mode text, so both modes
+    keep the same paragraphs; only their text differs.
 
 Usage:
     git clone --depth 1 https://github.com/openstax/osbooks-college-physics.git /tmp/phys
     python3 scripts/extract_textbook.py /tmp/phys --output extractions/
     python3 scripts/extract_textbook.py /tmp/phys --book college-physics --max-modules 5 --output extractions/
+    python3 scripts/extract_textbook.py /tmp/phys --equations=tex --output extractions/
 
 --output (the directory the JSON is written to) is required; there is no
 default location.
@@ -45,6 +53,13 @@ from lib.document_extraction import (  # noqa: E402
     DocumentExtractionOut,
     ParagraphOut,
     SectionOut,
+)
+from lib.mathml import (  # noqa: E402
+    EQUATION_MODES,
+    EQUATION_PLACEHOLDER,
+    EQUATIONS_HELP,
+    check_equation_mode,
+    render_math,
 )
 
 NS = {
@@ -164,7 +179,8 @@ def _parse_chapter(subcoll_el, chapter_num: int) -> Chapter:
 
 # ── Module (CNXML) parser — verbatim V2 structural logic ─────────────────────
 
-def parse_module(module_path: Path) -> Module:
+def parse_module(module_path: Path, equations: str = "off") -> Module:
+    check_equation_mode(equations)
     tree = ET.parse(module_path)
     root = tree.getroot()
     doc_class = root.get("class", "")
@@ -175,7 +191,7 @@ def parse_module(module_path: Path) -> Module:
                     is_introduction=(doc_class == "introduction"))
     content_el = root.find("cnxml:content", NS)
     if content_el is not None:
-        _extract_content_blocks(content_el, module)
+        _extract_content_blocks(content_el, module, equations=equations)
     glossary_el = root.find("cnxml:glossary", NS)
     if glossary_el is not None:
         for defn in glossary_el.findall("cnxml:definition", NS):
@@ -184,13 +200,13 @@ def parse_module(module_path: Path) -> Module:
             if term_el is not None and meaning_el is not None:
                 module.content_blocks.append({
                     "type": "definition",
-                    "term": _extract_text(term_el),
-                    "meaning": _extract_text(meaning_el),
+                    "term": _extract_text(term_el, equations),
+                    "meaning": _extract_text(meaning_el, equations),
                 })
     return module
 
 
-def _extract_content_blocks(element, module: Module, section_title: str = ""):
+def _extract_content_blocks(element, module: Module, section_title: str = "", equations: str = "off"):
     for child in element:
         tag = _local_tag(child)
         if tag == "section":
@@ -198,21 +214,28 @@ def _extract_content_blocks(element, module: Module, section_title: str = ""):
             if sec_class in ("knowledge-check", "references", "learning-objectives"):
                 continue
             sec_title_el = child.find("cnxml:title", NS)
-            sec_title = _extract_text(sec_title_el) if sec_title_el is not None else ""
-            _extract_content_blocks(child, module, section_title=sec_title or section_title)
+            sec_title = _extract_text(sec_title_el, equations) if sec_title_el is not None else ""
+            _extract_content_blocks(child, module, section_title=sec_title or section_title,
+                                    equations=equations)
         elif tag == "para":
-            text = _extract_text(child).strip()
-            if len(text) >= 50:
-                module.content_blocks.append({
+            text = _extract_text(child, equations).strip()
+            # Every length / transitional gate is evaluated on the off-mode
+            # text, so equations="tex" keeps exactly the paragraphs "off" keeps.
+            gate_text = text if equations == "off" else _extract_text(child).strip()
+            if len(gate_text) >= 50:
+                block = {
                     "type": "paragraph",
                     "id": child.get("id", ""),
                     "text": text,
                     "section": section_title,
-                })
+                }
+                if equations != "off":
+                    block["gate_text"] = gate_text
+                module.content_blocks.append(block)
         elif tag == "table":
             caption_el = child.find("cnxml:caption", NS)
-            caption = _extract_text(caption_el) if caption_el is not None else ""
-            rows = _parse_table_rows(child)
+            caption = _extract_text(caption_el, equations) if caption_el is not None else ""
+            rows = _parse_table_rows(child, equations)
             if caption or rows:
                 row_text = "; ".join(" | ".join(c) for c in rows[:6])
                 module.content_blocks.append({
@@ -221,8 +244,9 @@ def _extract_content_blocks(element, module: Module, section_title: str = ""):
                 })
 
 
-def _extract_text(el) -> str:
-    """Recursively extract text; <math> becomes the literal token '[equation]'."""
+def _extract_text(el, equations: str = "off") -> str:
+    """Recursively extract text. <math> becomes the literal token '[equation]'
+    (equations="off", the default) or its render_math text (equations="tex")."""
     if el is None:
         return ""
     parts = []
@@ -231,23 +255,23 @@ def _extract_text(el) -> str:
     for child in el:
         ct = _local_tag(child)
         if ct in ("term", "emphasis", "link", "span", "sup", "sub"):
-            parts.append(_extract_text(child))
+            parts.append(_extract_text(child, equations))
         elif ct == "list":
-            items = [_extract_text(i).strip() for i in child.findall("cnxml:item", NS)]
+            items = [_extract_text(i, equations).strip() for i in child.findall("cnxml:item", NS)]
             if items:
                 parts.append("; ".join(items))
         elif ct in ("cite", "note", "media", "iframe"):
             pass
         elif ct == "math" or ct.endswith("}math"):
-            parts.append("[equation]")
+            parts.append(render_math(child) if equations == "tex" else EQUATION_PLACEHOLDER)
         else:
-            parts.append(_extract_text(child))
+            parts.append(_extract_text(child, equations))
         if child.tail:
             parts.append(child.tail)
     return "".join(parts)
 
 
-def _parse_table_rows(table_el) -> list[list[str]]:
+def _parse_table_rows(table_el, equations: str = "off") -> list[list[str]]:
     rows = []
     for tgroup in table_el.findall("cnxml:tgroup", NS):
         for sect in ("thead", "tbody"):
@@ -255,7 +279,7 @@ def _parse_table_rows(table_el) -> list[list[str]]:
             if section is None:
                 continue
             for row_el in section.findall("cnxml:row", NS):
-                cells = [_extract_text(e).strip() for e in row_el.findall("cnxml:entry", NS)]
+                cells = [_extract_text(e, equations).strip() for e in row_el.findall("cnxml:entry", NS)]
                 if cells:
                     rows.append(cells)
     return rows
@@ -282,7 +306,8 @@ def _module_to_section(module: Module, chapter: Chapter, book_title: str) -> Sec
     for block in module.content_blocks:
         if block["type"] == "paragraph":
             text = block["text"]
-            if len(text) < 80 or _is_transitional(text):
+            gate_text = block.get("gate_text", text)  # off-mode text (see _extract_content_blocks)
+            if len(gate_text) < 80 or _is_transitional(gate_text):
                 continue
             paragraphs.append(ParagraphOut(
                 text=text, confidence=0.85, methodology="textbook_assertion",
@@ -310,7 +335,12 @@ def _module_to_section(module: Module, chapter: Chapter, book_title: str) -> Sec
     return SectionOut(title=sect_title, paragraphs=paragraphs)
 
 
-def book_to_document_extraction(repo_path: Path, book_info: dict, max_modules: int = 0) -> DocumentExtractionOut:
+def book_to_document_extraction(
+    repo_path: Path, book_info: dict, max_modules: int = 0, equations: str = "off"
+) -> DocumentExtractionOut:
+    """equations="tex" keeps <math> as $<tex>$ and adds equation_mode: tex to
+    the metadata; the default "off" output is unchanged."""
+    check_equation_mode(equations)
     collection_path = (repo_path / "META-INF" / book_info["href"]).resolve()
     book = parse_collection_xml(collection_path)
     sections_out: list[SectionOut] = []
@@ -320,7 +350,7 @@ def book_to_document_extraction(repo_path: Path, book_info: dict, max_modules: i
             module_path = repo_path / "modules" / mod_id / "index.cnxml"
             if not module_path.exists():
                 continue
-            sec = _module_to_section(parse_module(module_path), chapter, book.title)
+            sec = _module_to_section(parse_module(module_path, equations=equations), chapter, book.title)
             if sec is not None:
                 sections_out.append(sec)
             seen += 1
@@ -328,6 +358,14 @@ def book_to_document_extraction(repo_path: Path, book_info: dict, max_modules: i
                 break
         if max_modules and seen >= max_modules:
             break
+    metadata = {
+        "extractor": "extract_textbook.py",
+        "extraction_stage": "structure_recovery_only",
+        "book_slug": book.slug,
+        "license": book.license,
+    }
+    if equations == "tex":
+        metadata["equation_mode"] = "tex"
     return DocumentExtractionOut(
         title=book.title or book.slug,
         source_type="Textbook",
@@ -337,12 +375,7 @@ def book_to_document_extraction(repo_path: Path, book_info: dict, max_modules: i
         thesis=book.title if book.title else None,
         thesis_derivation="TopDown",
         sections=sections_out,
-        metadata={
-            "extractor": "extract_textbook.py",
-            "extraction_stage": "structure_recovery_only",
-            "book_slug": book.slug,
-            "license": book.license,
-        },
+        metadata=metadata,
     )
 
 
@@ -355,6 +388,7 @@ def main():
         "--output", required=True,
         help="Directory to write openstax_<book>_extraction.json to (required; no default)",
     )
+    ap.add_argument("--equations", choices=EQUATION_MODES, default="off", help=EQUATIONS_HELP)
     args = ap.parse_args()
 
     repo_path = Path(args.repo_path)
@@ -367,7 +401,9 @@ def main():
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
     for b in books:
-        doc = book_to_document_extraction(repo_path, b, max_modules=args.max_modules).to_dict()
+        doc = book_to_document_extraction(
+            repo_path, b, max_modules=args.max_modules, equations=args.equations
+        ).to_dict()
         out_path = out_dir / f"openstax_{b['slug']}_extraction.json"
         out_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
         print(f"Book:     {doc['source']['title'][:60]}")

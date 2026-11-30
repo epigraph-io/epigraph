@@ -42,11 +42,12 @@ Two things the earlier version of this file got wrong: `claim_clusters` was neve
 "191,891 rows all under one run" — the March run is 9,110 rows — and the corpus is no
 longer the 500-claim `auto-NN` toy sample.
 
-`centroid_3072` being NULL everywhere breaks nothing today: `crates/epigraph-api/src/routes/search.rs`
-auto-detects centroid dimension from the fraction of themes with `centroid_3072`
-populated (>= 50% selects 3072), so it selects the fully-populated 1536-d `centroid`.
-It does mean the 3072 path is unpopulated — using `centroid_dim=3072` requires an
-`epigraph-cli reembed` first (see the note in `crates/epigraph-api/src/routes/crud.rs`).
+`centroid_3072` being NULL everywhere breaks nothing: online recall and search
+(`crates/epigraph-api/src/routes/search.rs`, MCP `recall_with_context`, and the engine's
+theme and diverse reads) read the 1536-d `centroid` / `embedding` only, and refuse
+`centroid_dim=3072` (HTTP 400 / MCP invalid params). The 3072-d columns are
+offline-only (backlog c54590e7): their only writer is `epigraph-cli reembed`, so a
+re-embed fills them for offline comparison and clustering, never for an online read.
 
 The 330,530-vs-330,529 gap is not loss: the run has 210 distinct `cluster_id`s and
 `cluster_id = 0` is a singleton that received no theme row. No cluster row in that run

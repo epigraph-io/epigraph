@@ -121,6 +121,27 @@ pub const AK03: &str = "AK03";
 /// routes answer it as the not-found every other miss gets.
 pub const PROMPT_HISTORY_REFUSED: &str = "AID06";
 
+/// `LIC05: ` as `42501` (migration 365): the write would make a level-2
+/// paragraph claim public, and the paper whose ingest created it has no
+/// licence that permits republishing its text. Answered for every caller as
+/// an authority refusal ([`Answer::Guard`]).
+pub const PARAGRAPH_LICENCE_REFUSED: &str = "LIC05";
+
+/// `AGS01: ` as `42501` (migration 370): once `agent_scope_arming` is armed,
+/// an agent wrote through a door (claims, evidence, edges, labels, share or
+/// publicize) for a group where it holds no live declared scope of that
+/// action class (356's `agent_scopes`), or under another isolation level than
+/// READ COMMITTED. Raised from triggers on every write path, so the REST and
+/// MCP error mappings answer it (403, and a coded caller error), not a route.
+pub const AGENT_SCOPE_REFUSED: &str = "AGS01";
+
+/// `AGS02: ` (migrations 356 and 370, SQLSTATE `55000`): the agent-scope
+/// guard and maintenance verbs refuse a scope row (a human or role node as
+/// the agent, a back-dated `valid_from`, a role attachment that is not live).
+/// Reached only on a maintenance session; the operator CLI's `agent-scopes`
+/// verbs answer it themselves ([`Answer::Route`]).
+pub const AGENT_SCOPE_GUARD_REFUSED: &str = "AGS02";
+
 /// How a refusal carries its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
@@ -159,6 +180,12 @@ pub enum Answer {
     /// any other caller gets the ordinary conversion. HTTP by kind (input
     /// 400, authority 403, state 409), MCP the message as written.
     Refused(RefusalKind),
+    /// `DbError::Refused { kind, message }` with the database's text, for
+    /// every caller (`From<sqlx::Error>`): a guard trigger's refusal, which
+    /// any statement that writes the guarded row can reach, so no one repo
+    /// converts it. HTTP by kind (input 400, authority 403, state 409), MCP
+    /// the message as written.
+    Guard(RefusalKind),
     /// `DbError::NotFound` for the target the calling repo names, so the
     /// refusal reads as a missing row.
     NotFound,
@@ -186,7 +213,7 @@ impl Answer {
             | Self::OperatorScopeRefused
             | Self::RoleHolderRequired => Some(RefusalKind::Authority),
             Self::RetractedBbaRewrite => Some(RefusalKind::State),
-            Self::Refused(kind) => Some(kind),
+            Self::Refused(kind) | Self::Guard(kind) => Some(kind),
             Self::NotFound | Self::Route | Self::Disclosed => None,
         }
     }
@@ -292,6 +319,26 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the registry knows every code a caller answers (the ratchet ties the
     // two: tests/refusal_code_matches_ratchet.rs).
     in_42501("CX03", Answer::Route),
+    // Migration 365: a level-2 paragraph claim of a paper whose licence does
+    // not permit retention is not made public, by any statement (the
+    // publicize act, a public ingest's record). Only as 42501.
+    in_42501(PARAGRAPH_LICENCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
+    // Migration 377: `papers.source_digest` is set once. Answered by
+    // `PaperRepository::set_source_digest_if_null`, whose guarded UPDATE
+    // never meets it unless another writer moves the column.
+    sqlstate("PSD01", STATE),
+    // Migration 370: the declared agent scope arm of the write doors, as
+    // 42501, answered by the REST and MCP error mappings (any write path can
+    // reach it).
+    in_42501(AGENT_SCOPE_REFUSED, Answer::Route),
+    // Migrations 356 and 370: the agent-scope guard's refusal, answered by
+    // the operator CLI that calls the maintenance verbs (`agent-scopes`).
+    prefix(AGENT_SCOPE_GUARD_REFUSED, Answer::Route),
+    // Migration 371: the agent identity link verbs and their table's guard
+    // (AIL09, reached by no application session).
+    prefix("AIL01", AUTHORITY), prefix("AIL02", INPUT), prefix("AIL03", INPUT),
+    prefix("AIL04", INPUT), prefix("AIL05", INPUT), prefix("AIL06", STATE),
+    prefix("AIL07", INPUT), prefix("AIL08", STATE), prefix("AIL09", STATE),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
@@ -310,6 +357,10 @@ pub enum Family {
     Bug,
     /// `TGPnn`, migration 263: person team groups and invitations.
     Tgp,
+    /// `PSDnn`, migration 377: the set-once `papers.source_digest`.
+    Psd,
+    /// `AILnn`, migration 371: the agent identity links.
+    Ail,
 }
 
 impl Family {
@@ -320,6 +371,8 @@ impl Family {
             Self::Csg => "CSG",
             Self::Bug => "BUG",
             Self::Tgp => "TGP",
+            Self::Psd => "PSD",
+            Self::Ail => "AIL",
         }
     }
 
@@ -661,5 +714,15 @@ mod tests {
             assert_eq!(caller_refusal_code(other), None, "{other:?}");
             assert_eq!(supersede_refusal_code(other), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn the_source_digest_refusal_is_a_state_refusal_of_its_own_family() {
+        let psd = db("PSD01", "PSD01: x").expect("PSD01");
+        assert_eq!(psd.answer, Answer::Refused(RefusalKind::State));
+        assert!(Family::Psd.holds("PSD01"));
+        assert!(!Family::Tgp.holds("PSD01"));
+        // Carried by its SQLSTATE only.
+        assert_eq!(db("P0001", "PSD01: x"), None);
     }
 }

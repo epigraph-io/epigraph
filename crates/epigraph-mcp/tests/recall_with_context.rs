@@ -23,7 +23,7 @@ mod viewerfx;
 #[rustfmt::skip]
 use epigraph_mcp::tools::recall::{
     EdgeDirection,
-    __test_only::{assemble_neighbor_paragraphs, embedded_3072_population, fetch_batched_context},
+    __test_only::{assemble_neighbor_paragraphs, fetch_batched_context},
     NeighborPath,
 };
 use sqlx::PgPool;
@@ -651,24 +651,29 @@ async fn fetch_batched_context_counts_lowercase_corroborates(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn explicit_3072_with_no_population_returns_invalid_params(pool: PgPool) {
+async fn explicit_3072_is_refused_even_with_a_populated_column(pool: PgPool) {
     let viewer = viewerfx::public_viewer(&pool).await;
     use epigraph_crypto::AgentSigner;
     use epigraph_mcp::embed::McpEmbedder;
     use epigraph_mcp::tools::recall::{recall_with_context, RecallWithContextParams};
     use epigraph_mcp::EpiGraphMcpFull;
 
-    // Seed: paragraphs with 1536d embeddings only — embedding_3072 untouched.
+    // Backlog c54590e7: `embedding_3072` has no online writer (only
+    // `epigraph-cli reembed` fills it), so recall over it misses every claim
+    // written since the last re-embed. It is offline-only now: an explicit
+    // 3072 is refused as invalid params even when EVERY embedded claim
+    // carries a 3072-d vector. Before, a populated column passed the
+    // population check and the tool went on to embed at 3072.
     let _fx = fixture::build(&pool).await;
-
-    // Sanity: helper reports 0.0 for the unpopulated 3072 column.
-    let frac = embedded_3072_population(&pool, &viewerfx::public_viewer(&pool).await)
-        .await
-        .expect("embedded_3072_population helper");
-    assert_eq!(
-        frac, 0.0,
-        "fixture should leave embedding_3072 unpopulated on every embedded claim"
-    );
+    let v3072 = format!("[{}]", vec!["0.5"; 3072].join(","));
+    let populated =
+        sqlx::query("UPDATE claims SET embedding_3072 = $1::vector WHERE embedding IS NOT NULL")
+            .bind(&v3072)
+            .execute(&pool)
+            .await
+            .expect("populate embedding_3072")
+            .rows_affected();
+    assert!(populated > 0, "calibration: the fixture embeds claims");
 
     let signer = AgentSigner::from_bytes(&[0u8; 32]).expect("signer");
     let embedder = McpEmbedder::new(pool.clone(), None); // mock — no API key
@@ -712,11 +717,16 @@ async fn explicit_3072_with_no_population_returns_invalid_params(pool: PgPool) {
     };
 
     let result = recall_with_context(&server, &viewer, params).await;
-    let err = result.expect_err("expected an error for centroid_dim=3072 with no population");
-    let msg = format!("{err:?}");
+    let err = result.expect_err("centroid_dim=3072 must be refused");
+    assert_eq!(
+        err.code,
+        rmcp::model::ErrorCode::INVALID_PARAMS,
+        "3072 is refused as invalid params, before any embedding call; got {err:?}"
+    );
     assert!(
-        msg.contains("3072") && msg.contains("populated"),
-        "error message should mention 3072 and population; got: {msg}",
+        err.message.contains("offline-only"),
+        "the refusal names why 3072 is not served; got: {}",
+        err.message
     );
 }
 
@@ -3843,52 +3853,92 @@ async fn recall_with_context_diverse_fallback_returns_a_parentless_best_match(po
     );
 }
 
-/// `centroid_dim` auto-detect measures the population the seed searches: every
-/// embedded claim, not only level-2 paragraphs.
+/// Backlog c54590e7: omitting `centroid_dim` reads the 1536-d `embedding`,
+/// whatever share of the corpus also carries a 3072-d vector.
 ///
-/// One paragraph re-embedded at 3072 (both columns) beside two `submit_claim`
-/// style claims that, like every MCP write path, carry only the 1536-d vector.
-/// Paragraph-only, the fraction is 1/1 and auto-detect would pick 3072 — where
-/// the two parentless claims have no vector, so they could never be returned.
-/// Whole-corpus, it is 1/3 and auto-detect stays on 1536, where all three are
-/// candidates.
+/// Two paragraphs re-embedded at 3072 (both columns) beside one claim written
+/// after that re-embed, which, like every MCP write path, carries only the
+/// 1536-d vector. The old auto-detect saw 2 of 3 embedded claims at 3072,
+/// switched the recall to `embedding_3072`, and the newest claim (the query's
+/// exact match) could never be returned. Now the recall stays on 1536 and the
+/// new claim is the top hit.
 #[sqlx::test(migrations = "../../migrations")]
-async fn centroid_auto_detect_counts_every_embedded_claim_not_just_paragraphs(pool: PgPool) {
+async fn omitted_centroid_dim_reads_1536_even_when_most_claims_carry_3072(pool: PgPool) {
     let agent = diverse_fixture::seed_agent(&pool).await;
-    let paper = diverse_fixture::seed_paper(&pool, "10.1/detect", "Detect test").await;
-    let v1536 = diverse_fixture::cluster_pgvec(0, 1.0);
-    let para =
-        diverse_fixture::seed_paragraph(&pool, agent, paper, "re-embedded para", &v1536, None)
-            .await;
+    let paper = diverse_fixture::seed_paper(&pool, "10.1/offline3072", "Offline 3072").await;
     let v3072 = format!("[{}]", vec!["0.5"; 3072].join(","));
-    sqlx::query("UPDATE claims SET embedding_3072 = $2::vector WHERE id = $1")
-        .bind(para)
-        .bind(&v3072)
-        .execute(&pool)
-        .await
-        .expect("set embedding_3072 on the paragraph");
-    for content in ["memorized note one", "memorized note two"] {
-        seed_parentless_claim(&pool, agent, content, "{}", &v1536, None).await;
+    for (i, bucket) in [(0, 1_usize), (1, 2)] {
+        let v1536 = diverse_fixture::cluster_pgvec(bucket, 1.0);
+        let para = diverse_fixture::seed_paragraph(
+            &pool,
+            agent,
+            paper,
+            &format!("re-embedded para {i}"),
+            &v1536,
+            None,
+        )
+        .await;
+        sqlx::query("UPDATE claims SET embedding_3072 = $2::vector WHERE id = $1")
+            .bind(para)
+            .bind(&v3072)
+            .execute(&pool)
+            .await
+            .expect("set embedding_3072 on the paragraph");
     }
+    let query_pgvec = diverse_fixture::cluster_pgvec(0, 1.0);
+    let fresh = seed_parentless_claim(
+        &pool,
+        agent,
+        "written after the last re-embed",
+        "{}",
+        &query_pgvec,
+        None,
+    )
+    .await;
 
-    let frac = embedded_3072_population(&pool, &viewerfx::public_viewer(&pool).await)
-        .await
-        .expect("embedded_3072_population");
-    assert!(
-        (frac - 1.0 / 3.0).abs() < 1e-9,
-        "1 of the 3 embedded claims carries a 3072-d vector; a paragraph-only \
-         denominator reports 1.0 and auto-selects 3072, hiding both parentless claims. \
-         Got {frac}"
-    );
+    // The query embeds to the fresh claim's own vector, through the
+    // embedder's generator seam (no provider, no API key).
+    let query_vec: Vec<f32> = query_pgvec
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .map(|x| x.parse().expect("f32"))
+        .collect();
+    let server = {
+        use epigraph_crypto::AgentSigner;
+        use epigraph_mcp::embed::McpEmbedder;
+        let signer = AgentSigner::from_bytes(&[0u8; 32]).expect("signer");
+        let embedder = McpEmbedder::new(pool.clone(), None)
+            .with_generator(std::sync::Arc::new(move |_| Ok(query_vec.clone())));
+        let scoped = epigraph_db::ScopedPool::connect_lazy_for_tests(
+            (*pool.connect_options()).clone(),
+            epigraph_db::SessionGucMode::Session,
+        );
+        epigraph_mcp::EpiGraphMcpFull::new(pool.clone(), signer, embedder, false)
+            .with_scoped_pool(scoped)
+    };
+    let viewer = viewerfx::public_viewer(&pool).await;
+    let mut params = diverse_params(false, None, None, /*limit=*/ 3);
+    params.centroid_dim = None;
+    params.diverse = None;
 
-    // The decision the caller sees (`centroid_dim_used`), not just its input:
-    // a threshold change or a call site reading the wrong helper flips this.
-    use epigraph_mcp::tools::recall::__test_only::detect_centroid_dim;
-    let dim = detect_centroid_dim(&pool, &viewerfx::public_viewer(&pool).await)
+    let result = epigraph_mcp::tools::recall::recall_with_context(&server, &viewer, params)
         .await
-        .expect("detect_centroid_dim");
+        .expect("an omitted centroid_dim recalls at 1536");
+    let text = result
+        .content
+        .iter()
+        .find_map(|c| c.as_text().map(|t| t.text.clone()))
+        .expect("text content");
+    let json: serde_json::Value = serde_json::from_str(&text).expect("parse JSON");
     assert_eq!(
-        dim, 1536,
-        "auto-detect must stay on 1536, where the two parentless claims have vectors"
+        json["centroid_dim_used"], 1536,
+        "recall must not switch to the offline 3072 column; got {json}"
+    );
+    let results = json["results"].as_array().expect("results array");
+    assert_eq!(
+        results.first().and_then(|r| r["paragraph_id"].as_str()),
+        Some(fresh.to_string().as_str()),
+        "the claim written after the re-embed is the query's exact match and must be \
+         the top hit; got {results:?}"
     );
 }

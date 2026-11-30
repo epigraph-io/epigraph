@@ -192,6 +192,7 @@ fn recall_params(query: &str, min_truth: f64) -> RecallParams {
         epistemic_partition: true,
         diversity_radius: None,
         route: None,
+        include_superseded: None,
     }
 }
 

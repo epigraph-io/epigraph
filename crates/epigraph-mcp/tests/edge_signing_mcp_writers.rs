@@ -34,6 +34,8 @@ fn server_key() -> [u8; 32] {
 }
 
 async fn server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     build_scoped_test_server(pool.clone(), fixture::scoped_pool(pool).await)
 }
 

@@ -64,6 +64,8 @@ const SEED: u8 = 0xC3;
 /// An app-role stdio server whose own agent (the author of every ingest) is
 /// the one keyed by `seed`.
 async fn app_role_server(pool: &PgPool, seed: u8) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -230,6 +232,7 @@ async fn inline(server: &EpiGraphMcpFull, doi: &str) -> Result<serde_json::Value
             extraction: doc(doi),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -308,6 +311,7 @@ async fn inline_wait_ingest_by_a_linked_agent_lands_in_its_operators_group(pool:
             extraction: doc(doi),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -415,6 +419,7 @@ async fn spine_by_a_linked_agent_lands_in_its_operators_group(pool: PgPool) {
             extraction: spine_doc(doi),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -663,6 +668,7 @@ async fn an_allowlist_only_author_is_refused_opl02_synchronously(pool: PgPool) {
             extraction: doc(doi),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         Some(&auth),
     )
@@ -697,6 +703,7 @@ async fn an_allowlist_only_author_is_refused_opl02_in_wait_mode(pool: PgPool) {
             extraction: doc(doi),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         Some(&auth),
     )

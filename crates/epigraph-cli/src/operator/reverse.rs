@@ -55,6 +55,11 @@
 //! the claim never moved — when it is public. A NON-public one, or an edge
 //! with a non-public endpoint, would change visibility under the cascade, so
 //! its claim is HELD in step 2 rather than failing the whole batch.
+//! The one exception is an edge a `reown-seed claims --carry-non-public-for`
+//! run carried (the header's `carry_non_public_for` names its claim, and its
+//! record is non-public): its non-public endpoint is why it was carried, the
+//! claim goes back public-to-public, so its meet does not move, and the
+//! batch's invariants refuse it if it does.
 //!
 //! # Idempotent
 //!
@@ -107,6 +112,10 @@ pub struct Resolved {
     pub row_posts: BTreeMap<RowKey, Record>,
     /// NEIGHBOUR claim id → its recorded state (the last one).
     pub neighbours: BTreeMap<Uuid, Record>,
+    /// The header's `carry_non_public_for` (a `reown-seed claims` run that
+    /// carried listed claims' non-public edges); empty for every other
+    /// manifest.
+    pub carried: BTreeSet<Uuid>,
 }
 
 impl Resolved {
@@ -146,6 +155,18 @@ pub fn resolve(m: &manifest::Manifest, specs: &[TableSpec]) -> anyhow::Result<Re
     let mut rows = BTreeMap::new();
     let mut row_posts = BTreeMap::new();
     let mut neighbours = BTreeMap::new();
+    let mut carried = BTreeSet::new();
+    if let Some(list) = m.header.get("carry_non_public_for") {
+        let list = list
+            .as_array()
+            .ok_or_else(|| anyhow!("manifest header carry_non_public_for is not a list"))?;
+        for v in list {
+            let id = v
+                .as_str()
+                .ok_or_else(|| anyhow!("manifest header carry_non_public_for holds a non-id"))?;
+            carried.insert(Uuid::parse_str(id).context("carry_non_public_for")?);
+        }
+    }
     for r in &m.records {
         let spec = tables::spec(specs, &r.table).ok_or_else(|| {
             anyhow!(
@@ -178,6 +199,7 @@ pub fn resolve(m: &manifest::Manifest, specs: &[TableSpec]) -> anyhow::Result<Re
         rows,
         row_posts,
         neighbours,
+        carried,
     })
 }
 
@@ -368,13 +390,19 @@ pub async fn run_batch(
     // and stop the run (review finding), so every other claim in the manifest
     // would stay moved. Holding the one claim is the per-claim answer.
     for (k, a) in &attached {
+        // A non-public edge a `--carry-non-public-for` run carried with a
+        // listed claim: recorded non-public, so its endpoint was non-public
+        // when it was carried, and restoring the claim's public owner leaves
+        // its meet as it is (the invariants below refuse any change).
+        let carried_edge = res.rows.get(k).is_some_and(|r| r.visibility != "public")
+            && a.claims.iter().any(|c| res.carried.contains(c));
         let why = if !res.rows.contains_key(k) && a.tenancy.visibility != "public" {
             Some(format!(
                 "{} {} is {} and was written after the re-own; restoring the claim would copy \
                  the claim's public visibility onto it, so not reversing",
                 k.0, k.1, a.tenancy.visibility
             ))
-        } else if a.endpoints_public == Some(false) {
+        } else if a.endpoints_public == Some(false) && !carried_edge {
             Some(format!(
                 "edge {} has a non-public endpoint now, so the trigger's meet would change its \
                  visibility; not reversing",

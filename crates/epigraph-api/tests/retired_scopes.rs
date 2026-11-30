@@ -211,8 +211,9 @@ async fn a_refresh_requesting_a_retired_scope_narrows_it_away(pool: PgPool) {
 }
 
 /// Catches: `client_credentials` minting a retired scope a client's grant
-/// still lists, or storing it in the chain it opens. A request naming only a
-/// retired scope mints the client's live grant.
+/// still lists. A request naming only a retired scope mints the client's live
+/// grant. The grant opens no refresh chain at all (RFC 6749 section 4.4.3,
+/// backlog f78376c5), so no retired scope can be stored in one.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_client_granted_retired_scopes_mints_without_them(pool: PgPool) {
     let granted = v(&[
@@ -267,11 +268,10 @@ async fn a_client_granted_retired_scopes_mints_without_them(pool: PgPool) {
             .bind(id)
             .fetch_all(&pool)
             .await
-            .expect("the chain");
-    assert_eq!(stored.len(), 1);
+            .expect("the chains");
     assert!(
-        !stored[0].iter().any(|s| epigraph_auth::is_retired_scope(s)),
-        "the new chain stores no retired scope: {stored:?}"
+        stored.is_empty(),
+        "client_credentials opens no refresh chain (RFC 6749 4.4.3): {stored:?}"
     );
 
     let (status, body) = post_token(&app, grant(Some("ingest:write"))).await;

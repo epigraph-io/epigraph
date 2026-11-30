@@ -3,6 +3,7 @@
 //! Methods represent measurement/analysis techniques with capabilities,
 //! linked to source claims and analyses.
 
+use crate::errors::DbError;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -187,7 +188,7 @@ impl MethodRepository {
     pub async fn insert<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         method: &MethodRecord,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, DbError> {
         let embedding_str = method
             .embedding
             .as_ref()
@@ -248,7 +249,7 @@ impl MethodRepository {
         capability: &str,
         specificity: i16,
         evidence_count: i32,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO method_capabilities (method_id, capability, specificity, evidence_count) \
              VALUES ($1, $2, $3, $4) \
@@ -270,7 +271,7 @@ impl MethodRepository {
         query_embedding: &[f32],
         technique_type: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<MethodSearchResult>, sqlx::Error> {
+    ) -> Result<Vec<MethodSearchResult>, DbError> {
         let vec_str = crate::pgvector_literal(query_embedding);
 
         let rows: Vec<MethodSearchRow> = if let Some(tt) = technique_type {
@@ -328,7 +329,7 @@ impl MethodRepository {
     pub async fn get<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<Option<MethodSearchResult>, sqlx::Error> {
+    ) -> Result<Option<MethodSearchResult>, DbError> {
         let row: Option<MethodDetailRow> = sqlx::query_as(
             "SELECT id, name, canonical_name, technique_type, measures, resolution, \
              sensitivity, limitations, required_equipment, typical_conditions, \
@@ -360,7 +361,7 @@ impl MethodRepository {
     pub async fn get_capabilities<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         method_id: Uuid,
-    ) -> Result<Vec<MethodCapability>, sqlx::Error> {
+    ) -> Result<Vec<MethodCapability>, DbError> {
         let rows: Vec<MethodCapabilityRow> = sqlx::query_as(
             "SELECT method_id, capability, specificity, evidence_count \
              FROM method_capabilities WHERE method_id = $1 \
@@ -405,7 +406,7 @@ impl MethodRepository {
         executor: E,
         capability: &str,
         limit: i64,
-    ) -> Result<Vec<MethodForCapability>, sqlx::Error> {
+    ) -> Result<Vec<MethodForCapability>, DbError> {
         let like = format!("%{}%", escape_like(capability));
         let rows: Vec<MethodForCapabilityRow> = sqlx::query_as(
             "SELECT m.id, m.name, m.canonical_name, m.technique_type, \
@@ -440,7 +441,7 @@ impl MethodRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         method_id: Uuid,
-    ) -> Result<MethodEvidenceStrength, sqlx::Error> {
+    ) -> Result<MethodEvidenceStrength, DbError> {
         // One row per CLAIM, then the papers counted on their own. Joining the
         // asserting edges onto the claims and aggregating the product counted
         // and averaged each claim once per asserting row (backlog 11402482):
@@ -509,7 +510,7 @@ impl MethodRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         method_id: Uuid,
-    ) -> Result<Vec<MethodSourcePaper>, sqlx::Error> {
+    ) -> Result<Vec<MethodSourcePaper>, DbError> {
         let sql = viewer.splice(
             "SELECT DISTINCT p.id, p.doi, p.title, \
                     NULL::int AS pub_year, \
@@ -546,7 +547,7 @@ impl MethodRepository {
         viewer: &crate::visibility::Viewer,
         method_id: Uuid,
         limit: i64,
-    ) -> Result<Vec<MethodUsageExample>, sqlx::Error> {
+    ) -> Result<Vec<MethodUsageExample>, DbError> {
         // LEFT JOIN: the marker belongs in the ON clause. See
         // `get_evidence_strength` for why.
         let sql = viewer.splice(
@@ -592,7 +593,7 @@ impl MethodRepository {
         method_id: Uuid,
         role: &str,
         conditions_used: Option<serde_json::Value>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO analysis_methods (analysis_id, method_id, role, conditions_used) \
              VALUES ($1, $2, $3, $4) \

@@ -32,10 +32,18 @@
 //! # Database Schema
 //!
 //! Requires the `jobs` table. See migration `008_create_jobs.sql`.
+//!
+//! # Where the SQL lives
+//!
+//! Every statement is in `epigraph_db::repos::job::JobRepository` (CLAUDE.md:
+//! all SQL stays in `crates/epigraph-db/src/repos/`; backlog c6a964f8). This
+//! module keeps the policy: the `Job` conversion and its state parsing, the
+//! reaper's bounds and messages, the requeue clamp, and the error text.
 
 use crate::{async_trait, Job, JobError, JobId, JobQueue, JobState};
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use epigraph_db::repos::job::{JobRepository, JobRow, JobTxError};
+use sqlx::PgPool;
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -160,45 +168,16 @@ impl PostgresJobQueue {
 // Helper Functions
 // ============================================================================
 
-/// Convert a database row to a Job struct.
+/// Convert a stored [`JobRow`] to a [`Job`].
 ///
-/// This function handles the mapping from `PostgreSQL` types to Rust types,
-/// including:
-/// - UUID to `JobId`
-/// - TEXT to `JobState` (with validation)
-/// - JSONB to `serde_json::Value`
-/// - TIMESTAMPTZ to `DateTime`<Utc>
+/// The row carries the `state` TEXT column and the `INT4` counters as stored;
+/// this is where the state is validated.
 ///
 /// # Errors
 ///
-/// Returns `JobError::ProcessingFailed` if:
-/// - The state string is invalid
-/// - Required fields are missing
-fn job_from_row(row: &sqlx::postgres::PgRow) -> Result<Job, JobError> {
-    // Extract UUID and convert to JobId
-    let id: Uuid = row.try_get("id").map_err(|e| JobError::ProcessingFailed {
-        message: format!("Failed to get job id: {e}"),
-    })?;
-
-    let job_type: String = row
-        .try_get("job_type")
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to get job_type: {e}"),
-        })?;
-
-    let payload: serde_json::Value =
-        row.try_get("payload")
-            .map_err(|e| JobError::ProcessingFailed {
-                message: format!("Failed to get payload: {e}"),
-            })?;
-
-    let state_str: String = row
-        .try_get("state")
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to get state: {e}"),
-        })?;
-
-    let state = match state_str.as_str() {
+/// Returns `JobError::ProcessingFailed` if the state string is invalid.
+fn job_from_row(row: JobRow) -> Result<Job, JobError> {
+    let state = match row.state.as_str() {
         "pending" => JobState::Pending,
         "running" => JobState::Running,
         "completed" => JobState::Completed,
@@ -211,48 +190,51 @@ fn job_from_row(row: &sqlx::postgres::PgRow) -> Result<Job, JobError> {
         }
     };
 
-    let retry_count: i32 = row
-        .try_get("retry_count")
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to get retry_count: {e}"),
-        })?;
-
-    let max_retries: i32 = row
-        .try_get("max_retries")
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to get max_retries: {e}"),
-        })?;
-
-    let created_at: DateTime<Utc> =
-        row.try_get("created_at")
-            .map_err(|e| JobError::ProcessingFailed {
-                message: format!("Failed to get created_at: {e}"),
-            })?;
-
-    let updated_at: DateTime<Utc> =
-        row.try_get("updated_at")
-            .map_err(|e| JobError::ProcessingFailed {
-                message: format!("Failed to get updated_at: {e}"),
-            })?;
-
-    // Optional fields
-    let started_at: Option<DateTime<Utc>> = row.try_get("started_at").ok();
-    let completed_at: Option<DateTime<Utc>> = row.try_get("completed_at").ok();
-    let error_message: Option<String> = row.try_get("error_message").ok();
-
     Ok(Job {
-        id: JobId::from_uuid(id),
-        job_type,
-        payload,
+        id: JobId::from_uuid(row.id),
+        job_type: row.job_type,
+        payload: row.payload,
         state,
-        retry_count: retry_count as u32,
-        max_retries: max_retries as u32,
-        created_at,
-        updated_at,
-        started_at,
-        completed_at,
-        error_message,
+        retry_count: row.retry_count as u32,
+        max_retries: row.max_retries as u32,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        started_at: row.started_at,
+        completed_at: row.completed_at,
+        error_message: row.error_message,
     })
+}
+
+/// The stored spelling of `job`, for the repository's writes.
+fn job_row(job: &Job) -> JobRow {
+    JobRow {
+        id: job.id.into(),
+        job_type: job.job_type.clone(),
+        payload: job.payload.clone(),
+        state: job_state_to_str(job.state).to_string(),
+        retry_count: job.retry_count as i32,
+        max_retries: job.max_retries as i32,
+        created_at: job.created_at,
+        updated_at: job.updated_at,
+        started_at: job.started_at,
+        completed_at: job.completed_at,
+        error_message: job.error_message.clone(),
+    }
+}
+
+/// Parse every row, logging and skipping one whose state is invalid (the
+/// behaviour of the list reads before the move).
+fn jobs_from_rows(rows: Vec<JobRow>) -> Vec<Job> {
+    let mut jobs = Vec::with_capacity(rows.len());
+    for row in rows {
+        match job_from_row(row) {
+            Ok(job) => jobs.push(job),
+            Err(e) => {
+                tracing::error!("Failed to parse job from row: {e}");
+            }
+        }
+    }
+    jobs
 }
 
 /// Convert `JobState` to its database string representation.
@@ -283,41 +265,11 @@ impl JobQueue for PostgresJobQueue {
     /// of jobs that were previously processed but need retry.
     #[instrument(skip(self, job), fields(job_id = %job.id, job_type = %job.job_type))]
     async fn enqueue(&self, job: Job) -> Result<JobId, JobError> {
-        let id: Uuid = job.id.into();
-        let state_str = job_state_to_str(job.state);
-
-        sqlx::query(
-            r"
-            INSERT INTO jobs (
-                id, job_type, payload, state, retry_count, max_retries,
-                created_at, updated_at, started_at, completed_at, error_message
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-            ON CONFLICT (id) DO UPDATE SET
-                state = EXCLUDED.state,
-                retry_count = EXCLUDED.retry_count,
-                updated_at = EXCLUDED.updated_at,
-                started_at = EXCLUDED.started_at,
-                completed_at = EXCLUDED.completed_at,
-                error_message = EXCLUDED.error_message
-            ",
-        )
-        .bind(id)
-        .bind(&job.job_type)
-        .bind(&job.payload)
-        .bind(state_str)
-        .bind(job.retry_count as i32)
-        .bind(job.max_retries as i32)
-        .bind(job.created_at)
-        .bind(job.updated_at)
-        .bind(job.started_at)
-        .bind(job.completed_at)
-        .bind(&job.error_message)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to enqueue job: {e}"),
-        })?;
+        JobRepository::upsert(&self.pool, &job_row(&job))
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("Failed to enqueue job: {e}"),
+            })?;
 
         tracing::debug!(job_id = %job.id, "Job enqueued successfully");
         Ok(job.id)
@@ -341,36 +293,11 @@ impl JobQueue for PostgresJobQueue {
     /// - `None` if no pending jobs are available
     #[instrument(skip(self))]
     async fn dequeue(&self) -> Option<Job> {
-        // Use a single query with CTE to atomically select and update
-        // This ensures the job is claimed in a single round-trip
-        let result = sqlx::query(
-            r"
-            WITH next_job AS (
-                SELECT id
-                FROM jobs
-                WHERE state = 'pending'
-                  AND (run_after IS NULL OR run_after <= now())
-                ORDER BY created_at ASC
-                LIMIT 1
-                FOR UPDATE SKIP LOCKED
-            )
-            UPDATE jobs
-            SET state = 'running',
-                started_at = NOW(),
-                updated_at = NOW()
-            FROM next_job
-            WHERE jobs.id = next_job.id
-            RETURNING jobs.id, jobs.job_type, jobs.payload, jobs.state,
-                      jobs.retry_count, jobs.max_retries, jobs.created_at,
-                      jobs.updated_at, jobs.started_at, jobs.completed_at,
-                      jobs.error_message
-            ",
-        )
-        .fetch_optional(&self.pool)
-        .await;
+        // One statement claims and flips the row (see the repository).
+        let result = JobRepository::claim_next_pending(&self.pool).await;
 
         match result {
-            Ok(Some(row)) => match job_from_row(&row) {
+            Ok(Some(row)) => match job_from_row(row) {
                 Ok(job) => {
                     tracing::debug!(job_id = %job.id, job_type = %job.job_type, "Job dequeued");
                     Some(job)
@@ -398,35 +325,13 @@ impl JobQueue for PostgresJobQueue {
     /// Returns `JobError::ProcessingFailed` if the database update fails.
     #[instrument(skip(self, job), fields(job_id = %job.id, new_state = %job.state))]
     async fn update(&self, job: &Job) -> Result<(), JobError> {
-        let id: Uuid = job.id.into();
-        let state_str = job_state_to_str(job.state);
+        let written = JobRepository::update(&self.pool, &job_row(job))
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("Failed to update job: {e}"),
+            })?;
 
-        let result = sqlx::query(
-            r"
-            UPDATE jobs
-            SET state = $2,
-                retry_count = $3,
-                updated_at = $4,
-                started_at = $5,
-                completed_at = $6,
-                error_message = $7
-            WHERE id = $1
-            ",
-        )
-        .bind(id)
-        .bind(state_str)
-        .bind(job.retry_count as i32)
-        .bind(job.updated_at)
-        .bind(job.started_at)
-        .bind(job.completed_at)
-        .bind(&job.error_message)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to update job: {e}"),
-        })?;
-
-        if result.rows_affected() == 0 {
+        if written == 0 {
             tracing::warn!(job_id = %job.id, "Job not found for update");
         } else {
             tracing::debug!(job_id = %job.id, "Job updated successfully");
@@ -445,20 +350,10 @@ impl JobQueue for PostgresJobQueue {
     async fn get(&self, id: JobId) -> Option<Job> {
         let uuid: Uuid = id.into();
 
-        let result = sqlx::query(
-            r"
-            SELECT id, job_type, payload, state, retry_count, max_retries,
-                   created_at, updated_at, started_at, completed_at, error_message
-            FROM jobs
-            WHERE id = $1
-            ",
-        )
-        .bind(uuid)
-        .fetch_optional(&self.pool)
-        .await;
+        let result = JobRepository::get(&self.pool, uuid).await;
 
         match result {
-            Ok(Some(row)) => match job_from_row(&row) {
+            Ok(Some(row)) => match job_from_row(row) {
                 Ok(job) => Some(job),
                 Err(e) => {
                     tracing::error!("Failed to parse job from row: {e}");
@@ -483,31 +378,8 @@ impl JobQueue for PostgresJobQueue {
     /// This does NOT lock the jobs. For processing, use `dequeue()` instead.
     #[instrument(skip(self))]
     async fn pending_jobs(&self) -> Vec<Job> {
-        let result = sqlx::query(
-            r"
-            SELECT id, job_type, payload, state, retry_count, max_retries,
-                   created_at, updated_at, started_at, completed_at, error_message
-            FROM jobs
-            WHERE state = 'pending'
-            ORDER BY created_at ASC
-            ",
-        )
-        .fetch_all(&self.pool)
-        .await;
-
-        match result {
-            Ok(rows) => {
-                let mut jobs = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match job_from_row(&row) {
-                        Ok(job) => jobs.push(job),
-                        Err(e) => {
-                            tracing::error!("Failed to parse job from row: {e}");
-                        }
-                    }
-                }
-                jobs
-            }
+        match JobRepository::by_state(&self.pool, job_state_to_str(JobState::Pending)).await {
+            Ok(rows) => jobs_from_rows(rows),
             Err(e) => {
                 tracing::error!("Failed to get pending jobs: {e}");
                 Vec::new()
@@ -566,49 +438,17 @@ impl PostgresJobQueue {
     /// `JobError::ProcessingFailed` if a statement fails.
     #[instrument(skip(self, job), fields(job_id = %job.id, job_type = %job.job_type))]
     pub async fn enqueue_unique_pending(&self, job: Job) -> Result<Option<JobId>, JobError> {
-        let fail = |what: &str, e: sqlx::Error| JobError::ProcessingFailed {
-            message: format!("Failed to enqueue (unique pending): {what}: {e}"),
-        };
-        let id: Uuid = job.id.into();
-        let state_str = job_state_to_str(job.state);
-
-        let mut tx = self.pool.begin().await.map_err(|e| fail("begin", e))?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
-            .bind(ENQUEUE_UNIQUE_LOCK_CLASS)
-            .bind(&job.job_type)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| fail("lock", e))?;
-        let inserted = sqlx::query(
-            r"
-            INSERT INTO jobs (
-                id, job_type, payload, state, retry_count, max_retries,
-                created_at, updated_at, started_at, completed_at, error_message
-            )
-            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
-            WHERE NOT EXISTS (
-                SELECT 1 FROM jobs WHERE job_type = $2 AND state = 'pending'
-            )
-            ",
+        let inserted = JobRepository::insert_unless_pending_of_type(
+            &self.pool,
+            &job_row(&job),
+            ENQUEUE_UNIQUE_LOCK_CLASS,
         )
-        .bind(id)
-        .bind(&job.job_type)
-        .bind(&job.payload)
-        .bind(state_str)
-        .bind(job.retry_count as i32)
-        .bind(job.max_retries as i32)
-        .bind(job.created_at)
-        .bind(job.updated_at)
-        .bind(job.started_at)
-        .bind(job.completed_at)
-        .bind(&job.error_message)
-        .execute(&mut *tx)
         .await
-        .map_err(|e| fail("insert", e))?
-        .rows_affected();
-        tx.commit().await.map_err(|e| fail("commit", e))?;
+        .map_err(|JobTxError { step, source }| JobError::ProcessingFailed {
+            message: format!("Failed to enqueue (unique pending): {step}: {source}"),
+        })?;
 
-        if inserted == 0 {
+        if !inserted {
             tracing::debug!(
                 job_type = %job.job_type,
                 "enqueue_unique_pending: a pending job of this type already exists; skipped"
@@ -625,34 +465,8 @@ impl PostgresJobQueue {
     /// Useful for monitoring dashboards and administrative tasks.
     #[instrument(skip(self))]
     pub async fn jobs_by_state(&self, state: JobState) -> Vec<Job> {
-        let state_str = job_state_to_str(state);
-
-        let result = sqlx::query(
-            r"
-            SELECT id, job_type, payload, state, retry_count, max_retries,
-                   created_at, updated_at, started_at, completed_at, error_message
-            FROM jobs
-            WHERE state = $1
-            ORDER BY created_at ASC
-            ",
-        )
-        .bind(state_str)
-        .fetch_all(&self.pool)
-        .await;
-
-        match result {
-            Ok(rows) => {
-                let mut jobs = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match job_from_row(&row) {
-                        Ok(job) => jobs.push(job),
-                        Err(e) => {
-                            tracing::error!("Failed to parse job from row: {e}");
-                        }
-                    }
-                }
-                jobs
-            }
+        match JobRepository::by_state(&self.pool, job_state_to_str(state)).await {
+            Ok(rows) => jobs_from_rows(rows),
             Err(e) => {
                 tracing::error!("Failed to get jobs by state {state}: {e}");
                 Vec::new()
@@ -665,23 +479,11 @@ impl PostgresJobQueue {
     /// More efficient than loading all jobs when you only need counts.
     #[instrument(skip(self))]
     pub async fn count_by_state(&self, state: JobState) -> Result<i64, JobError> {
-        let state_str = job_state_to_str(state);
-
-        let row = sqlx::query("SELECT COUNT(*) as count FROM jobs WHERE state = $1")
-            .bind(state_str)
-            .fetch_one(&self.pool)
+        JobRepository::count_by_state(&self.pool, job_state_to_str(state))
             .await
             .map_err(|e| JobError::ProcessingFailed {
                 message: format!("Failed to count jobs: {e}"),
-            })?;
-
-        let count: i64 = row
-            .try_get("count")
-            .map_err(|e| JobError::ProcessingFailed {
-                message: format!("Failed to get count: {e}"),
-            })?;
-
-        Ok(count)
+            })
     }
 
     /// Delete completed and failed jobs older than the specified duration.
@@ -702,21 +504,11 @@ impl PostgresJobQueue {
                 message: format!("Invalid duration: {e}"),
             })?;
 
-        let result = sqlx::query(
-            r"
-            DELETE FROM jobs
-            WHERE state IN ('completed', 'failed')
-              AND completed_at < $1
-            ",
-        )
-        .bind(cutoff)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to cleanup old jobs: {e}"),
-        })?;
-
-        let deleted = result.rows_affected();
+        let deleted = JobRepository::delete_finished_before(&self.pool, cutoff)
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("Failed to cleanup old jobs: {e}"),
+            })?;
         tracing::info!(deleted_count = deleted, "Cleaned up old jobs");
         Ok(deleted)
     }
@@ -750,39 +542,12 @@ impl PostgresJobQueue {
         job_types: &[String],
         exclude: &[Uuid],
     ) -> Result<Option<Job>, JobError> {
-        let row = sqlx::query(
-            r"
-            WITH next_job AS (
-                SELECT id
-                FROM jobs
-                WHERE state = 'pending'
-                  AND job_type = ANY($1)
-                  AND NOT (id = ANY($2))
-                  AND (run_after IS NULL OR run_after <= now())
-                ORDER BY created_at ASC
-                LIMIT 1
-                FOR UPDATE SKIP LOCKED
-            )
-            UPDATE jobs
-            SET state = 'running',
-                started_at = NOW(),
-                updated_at = NOW()
-            FROM next_job
-            WHERE jobs.id = next_job.id
-            RETURNING jobs.id, jobs.job_type, jobs.payload, jobs.state,
-                      jobs.retry_count, jobs.max_retries, jobs.created_at,
-                      jobs.updated_at, jobs.started_at, jobs.completed_at,
-                      jobs.error_message
-            ",
-        )
-        .bind(job_types)
-        .bind(exclude)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to dequeue job: {e}"),
-        })?;
-        row.map(|r| job_from_row(&r)).transpose()
+        let row = JobRepository::claim_next_pending_of_types(&self.pool, job_types, exclude)
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("Failed to dequeue job: {e}"),
+            })?;
+        row.map(job_from_row).transpose()
     }
 
     /// How many `pending` jobs have a type in `job_types`, an id not in
@@ -799,18 +564,11 @@ impl PostgresJobQueue {
         job_types: &[String],
         exclude: &[Uuid],
     ) -> Result<i64, JobError> {
-        sqlx::query_scalar(
-            "SELECT count(*) FROM jobs \
-              WHERE state = 'pending' AND job_type = ANY($1) AND NOT (id = ANY($2)) \
-                AND (run_after IS NULL OR run_after <= now())",
-        )
-        .bind(job_types)
-        .bind(exclude)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to count pending jobs: {e}"),
-        })
+        JobRepository::count_due_pending_of_types(&self.pool, job_types, exclude)
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("Failed to count pending jobs: {e}"),
+            })
     }
 
     /// The longest delay [`Self::requeue_after`] stores: 30 days. A handler's
@@ -845,25 +603,13 @@ impl PostgresJobQueue {
         let id: Uuid = job.id.into();
         let micros =
             i64::try_from(delay.min(Self::MAX_REQUEUE_DELAY).as_micros()).unwrap_or(i64::MAX);
-        let run_after: Option<DateTime<Utc>> = sqlx::query_scalar(
-            r"
-            UPDATE jobs
-               SET state = 'pending',
-                   retry_count = $2,
-                   error_message = $3,
-                   started_at = NULL,
-                   completed_at = NULL,
-                   updated_at = now(),
-                   run_after = now() + make_interval(secs => $4::double precision / 1000000)
-             WHERE id = $1
-            RETURNING run_after
-            ",
+        let run_after = JobRepository::requeue_after(
+            &self.pool,
+            id,
+            job.retry_count as i32,
+            job.error_message.as_deref(),
+            micros,
         )
-        .bind(id)
-        .bind(job.retry_count as i32)
-        .bind(&job.error_message)
-        .bind(micros)
-        .fetch_optional(&self.pool)
         .await
         .map_err(|e| JobError::ProcessingFailed {
             message: format!("Failed to requeue job: {e}"),
@@ -884,17 +630,11 @@ impl PostgresJobQueue {
         &self,
         job_types: &[String],
     ) -> Result<std::collections::BTreeMap<String, i64>, JobError> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT job_type, count(*) FROM jobs \
-              WHERE state = 'pending' AND NOT (job_type = ANY($1)) \
-              GROUP BY job_type",
-        )
-        .bind(job_types)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to count pending jobs of unregistered types: {e}"),
-        })?;
+        let rows = JobRepository::count_pending_by_type_outside(&self.pool, job_types)
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("Failed to count pending jobs of unregistered types: {e}"),
+            })?;
         Ok(rows.into_iter().collect())
     }
 
@@ -918,47 +658,24 @@ impl PostgresJobQueue {
     /// `JobError::ProcessingFailed` on a database error.
     #[instrument(skip(self))]
     pub async fn stranded_privatization_plans(&self) -> Result<Vec<StrandedPlan>, JobError> {
-        /// `(plan id, plan state, last job id, its state, its error)`.
-        type Row = (Uuid, String, Option<Uuid>, Option<String>, Option<String>);
-        let rows: Vec<Row> = sqlx::query_as(
-            "WITH named AS ( \
-                    SELECT j.id, j.state, j.error_message, j.created_at, \
-                           COALESCE(j.payload -> 'PrivatizationApply' ->> 'plan_id', \
-                                    j.payload -> 'PrivatizationRevert' ->> 'plan_id') AS plan_id \
-                      FROM jobs j \
-                     WHERE j.job_type IN ($1, $2) \
-                 ) \
-                 SELECT p.id, p.state::text, last.id, last.state, last.error_message \
-                   FROM privatization_plans p \
-                   LEFT JOIN LATERAL ( \
-                        SELECT n.id, n.state, n.error_message FROM named n \
-                         WHERE n.plan_id = p.id::text \
-                         ORDER BY n.created_at DESC, n.id DESC LIMIT 1 \
-                   ) last ON true \
-                  WHERE p.state IN ('applying', 'reverting') \
-                    AND NOT EXISTS (SELECT 1 FROM named n \
-                                     WHERE n.plan_id = p.id::text \
-                                       AND n.state IN ('pending', 'running')) \
-                  ORDER BY p.id",
+        let rows = JobRepository::stranded_privatization_plans(
+            &self.pool,
+            crate::privatization::APPLY_JOB_TYPE,
+            crate::privatization::REVERT_JOB_TYPE,
         )
-        .bind(crate::privatization::APPLY_JOB_TYPE)
-        .bind(crate::privatization::REVERT_JOB_TYPE)
-        .fetch_all(&self.pool)
         .await
         .map_err(|e| JobError::ProcessingFailed {
             message: format!("Failed to read stranded privatization plans: {e}"),
         })?;
         Ok(rows
             .into_iter()
-            .map(
-                |(plan_id, state, last_job_id, last_job_state, last_job_error)| StrandedPlan {
-                    plan_id,
-                    state,
-                    last_job_id,
-                    last_job_state,
-                    last_job_error,
-                },
-            )
+            .map(|r| StrandedPlan {
+                plan_id: r.plan_id,
+                state: r.state,
+                last_job_id: r.last_job_id,
+                last_job_state: r.last_job_state,
+                last_job_error: r.last_job_error,
+            })
             .collect())
     }
 
@@ -980,23 +697,11 @@ impl PostgresJobQueue {
         job_types: &[String],
         message: &str,
     ) -> Result<std::collections::BTreeMap<String, i64>, JobError> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "WITH cancelled AS ( \
-                UPDATE jobs \
-                   SET state = 'cancelled', error_message = $2, \
-                       updated_at = now(), completed_at = now() \
-                 WHERE state = 'pending' AND job_type = ANY($1) \
-                RETURNING job_type \
-             ) \
-             SELECT job_type, count(*) FROM cancelled GROUP BY job_type",
-        )
-        .bind(job_types)
-        .bind(message)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to cancel pending jobs: {e}"),
-        })?;
+        let rows = JobRepository::cancel_pending_of_types(&self.pool, job_types, message)
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("Failed to cancel pending jobs: {e}"),
+            })?;
         Ok(rows.into_iter().collect())
     }
 
@@ -1073,81 +778,36 @@ impl PostgresJobQueue {
                     message: format!("Invalid duration: {e}"),
                 }
             })?;
-        let db_err = |what: &str, e: sqlx::Error| JobError::ProcessingFailed {
-            message: format!("Failed to reap stale jobs ({what}): {e}"),
-        };
-        let mut tx = self.pool.begin().await.map_err(|e| db_err("begin", e))?;
-        let rows: Vec<(Uuid, String, String, bool, i32)> = sqlx::query_as(
-            r"
-            WITH stale AS (
-                SELECT id,
-                       max_retries > 1 AS counted,
-                       CASE WHEN max_retries > 1 THEN retry_count + 1 >= max_retries
-                            ELSE redelivery_count + 1 > $3 END AS spent
-                  FROM jobs
-                 WHERE state = 'running' AND started_at < $1
-                 FOR UPDATE SKIP LOCKED
-            )
-            UPDATE jobs j
-               SET retry_count      = CASE WHEN s.counted THEN j.retry_count + 1
-                                           ELSE j.retry_count END,
-                   redelivery_count = CASE WHEN s.counted OR s.spent THEN j.redelivery_count
-                                           ELSE j.redelivery_count + 1 END,
-                   state            = CASE WHEN s.spent THEN 'failed' ELSE 'pending' END,
-                   started_at       = CASE WHEN s.spent THEN j.started_at ELSE NULL END,
-                   completed_at     = CASE WHEN s.spent THEN NOW() ELSE j.completed_at END,
-                   error_message    = CASE WHEN NOT s.spent THEN j.error_message
-                                           WHEN s.counted THEN $2
-                                           ELSE $4 END,
-                   updated_at       = NOW()
-              FROM stale s
-             WHERE j.id = s.id
-            RETURNING j.id, j.job_type, j.state, NOT s.counted, j.retry_count
-            ",
-        )
-        .bind(cutoff)
-        .bind(REAPED_SPENT_MESSAGE)
-        .bind(MAX_CRASH_REDELIVERIES)
-        .bind(REAPED_REDELIVERIES_SPENT_MESSAGE)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| db_err("reset", e))?;
-
         // The counted resets' not-before times: the retry this reap counted is
-        // number `retry_count - 1` (0 = the first), as in the drain.
-        let (due_ids, due_micros): (Vec<Uuid>, Vec<i64>) = rows
-            .iter()
-            .filter(|(_, _, state, one_attempt, _)| state == "pending" && !one_attempt)
-            .map(|(id, job_type, _, _, retry_count)| {
-                let attempt = u32::try_from(retry_count.saturating_sub(1)).unwrap_or(0);
-                let delay = backoff(job_type, attempt).min(Self::MAX_REQUEUE_DELAY);
-                (*id, i64::try_from(delay.as_micros()).unwrap_or(i64::MAX))
+        // number `retry_count - 1` (0 = the first), as in the drain. An
+        // uncounted re-delivery and a failed row get none.
+        let run_after_micros = |r: &epigraph_db::repos::job::ReapedRow| {
+            (r.state == "pending" && !r.one_attempt).then(|| {
+                let attempt = u32::try_from(r.retry_count.saturating_sub(1)).unwrap_or(0);
+                let delay = backoff(&r.job_type, attempt).min(Self::MAX_REQUEUE_DELAY);
+                i64::try_from(delay.as_micros()).unwrap_or(i64::MAX)
             })
-            .unzip();
-        if !due_ids.is_empty() {
-            sqlx::query(
-                r"
-                UPDATE jobs j
-                   SET run_after = now() + make_interval(secs => d.micros::double precision / 1000000)
-                  FROM unnest($1::uuid[], $2::bigint[]) AS d(id, micros)
-                 WHERE j.id = d.id
-                ",
-            )
-            .bind(&due_ids)
-            .bind(&due_micros)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| db_err("schedule the retries", e))?;
-        }
-        tx.commit().await.map_err(|e| db_err("commit", e))?;
+        };
+        let rows = JobRepository::reap_stale_counting_attempts(
+            &self.pool,
+            cutoff,
+            REAPED_SPENT_MESSAGE,
+            MAX_CRASH_REDELIVERIES,
+            REAPED_REDELIVERIES_SPENT_MESSAGE,
+            &run_after_micros,
+        )
+        .await
+        .map_err(|JobTxError { step, source }| JobError::ProcessingFailed {
+            message: format!("Failed to reap stale jobs ({step}): {source}"),
+        })?;
 
         let reaped: Vec<ReapedJob> = rows
             .into_iter()
-            .map(|(id, job_type, state, one_attempt, _)| ReapedJob {
-                id,
-                job_type,
-                failed: state == "failed",
-                one_attempt,
+            .map(|r| ReapedJob {
+                id: r.id,
+                job_type: r.job_type,
+                failed: r.state == "failed",
+                one_attempt: r.one_attempt,
             })
             .collect();
         if !reaped.is_empty() {
@@ -1184,24 +844,11 @@ impl PostgresJobQueue {
                 }
             })?;
 
-        let result = sqlx::query(
-            r"
-            UPDATE jobs
-            SET state = 'pending',
-                started_at = NULL,
-                updated_at = NOW()
-            WHERE state = 'running'
-              AND started_at < $1
-            ",
-        )
-        .bind(cutoff)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| JobError::ProcessingFailed {
-            message: format!("Failed to recover stale jobs: {e}"),
-        })?;
-
-        let recovered = result.rows_affected();
+        let recovered = JobRepository::recover_stale(&self.pool, cutoff)
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("Failed to recover stale jobs: {e}"),
+            })?;
         if recovered > 0 {
             tracing::warn!(recovered_count = recovered, "Recovered stale running jobs");
         }

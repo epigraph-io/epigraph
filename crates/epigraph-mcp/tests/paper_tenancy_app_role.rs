@@ -40,6 +40,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -301,6 +303,7 @@ async fn the_queued_entry_point_writes_the_paper_with_the_ingests_tenancy(pool: 
                 wait: Some(false),
                 visibility: Some("private".to_string()),
                 group_id: None,
+                workflow_id: None,
             },
             None,
         )

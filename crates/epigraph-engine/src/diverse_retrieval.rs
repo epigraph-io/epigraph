@@ -3,7 +3,9 @@
 //!
 //! Pipeline:
 //! 1. Find the `max_themes` most-similar themes for the query vector at
-//!    the chosen centroid dimension (1536 or 3072).
+//!    the 1536-d centroid. `centroid_dim` 3072 (or any other) is refused:
+//!    the 3072-d columns are offline-only (backlog c54590e7), see
+//!    [`crate::recall::ONLINE_RECALL_DIM`].
 //! 2. Pull up to `candidate_pool` claims from those themes, ranked by
 //!    embedding similarity to the query.
 //! 3. Build a similarity-proximity kNN neighborhood over the candidates.
@@ -284,8 +286,10 @@ pub async fn candidates_in_themes_at_dim_since(
 /// engine boundary so pre-refactor callers keep their error types.
 ///
 /// `DbError::QueryFailed` / `DbError::ConnectionFailed` already wrap an
-/// `sqlx::Error`; unwrap them. `DbError::InvalidData` (raised by the dim
-/// gate for `centroid_dim ≠ 1536|3072`) has no `sqlx` provenance so we
+/// `sqlx::Error`; unwrap them. `DbError::InvalidData` (raised by the
+/// repository's dim gate for `centroid_dim ≠ 1536|3072`, and by the online
+/// guard [`crate::recall::ONLINE_RECALL_DIM`] for any `centroid_dim ≠ 1536`)
+/// has no `sqlx` provenance so we
 /// surface it via `sqlx::Error::Protocol`, which is the same string-typed
 /// variant the engine module used pre-refactor for the same validation
 /// case (engine callers `format!`-stringify the error).
@@ -386,7 +390,9 @@ pub struct DiverseRetrievalConfig {
 /// # Errors
 ///
 /// Returns `sqlx::Error` if the theme lookup or candidate retrieval
-/// query fails. A failure of the theme-coverage probe is NOT an error: it
+/// query fails, and `sqlx::Error::Protocol` before any read when
+/// `config.centroid_dim` is not 1536 (the 3072-d columns are offline-only,
+/// backlog c54590e7). A failure of the theme-coverage probe is NOT an error: it
 /// fails open to `Ok(vec![])` (flat fallback), see
 /// [`theme_coverage_allows_diverse`].
 pub async fn run_diverse_pipeline(
@@ -420,6 +426,11 @@ pub async fn run_diverse_pipeline_conn(
     query_pgvec: &str,
     config: DiverseRetrievalConfig,
 ) -> Result<Vec<(Uuid, String, f64)>, sqlx::Error> {
+    // Online diverse retrieval reads the 1536-d columns only (backlog
+    // c54590e7): refused before the theme lookup, so a 3072 request never
+    // reaches the offline-only `centroid_3072` / `embedding_3072`.
+    crate::recall::refuse_offline_dim(usize::try_from(config.centroid_dim).unwrap_or(usize::MAX))
+        .map_err(db_error_to_sqlx)?;
     let themes = ClaimThemeRepository::find_similar_themes_at_dim(
         &mut *conn,
         query_pgvec,

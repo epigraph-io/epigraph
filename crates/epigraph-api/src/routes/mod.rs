@@ -500,12 +500,12 @@ pub fn create_router(state: AppState) -> Router {
 /// An embedder must run the gates `bin/server.rs::main` runs, in its order,
 /// before it serves the returned router:
 ///
-/// 1. **Environment gates, before any connection:**
-///    [`crate::state::request_unit_may_start`] (no maintenance DSN in a
-///    request-serving process) and [`epigraph_auth::check_kernel_jwt_keys`]
-///    (the JWT key gate). `AppState`'s default JWT config applies the latter
-///    only when `EPIGRAPH_ENV` is set to anything but a known non-production
-///    name; the binary applies it always.
+/// 1. **[`crate::boot::check_env_gates`], before any connection:** no
+///    maintenance DSN in a request-serving process, the JWT key gate, and the
+///    refusal of a rate-limit, proxy, serving, request-pool, passkey or
+///    resource-metadata setting that does not parse. `AppState`'s default JWT
+///    config applies the JWT key gate only when `EPIGRAPH_ENV` is set to
+///    anything but a known non-production name; the binary applies it always.
 /// 2. **The session-GUC probe**, on the `ScopedPool` the state is built from
 ///    (`epigraph_db::ScopedPool::probe_session_gucs`, unless the pool runs in
 ///    transaction GUC mode).
@@ -843,6 +843,17 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/admin/clients/:id/approve",
             post(admin::approve_client),
+        )
+        // Agent identity links (migration 371, backlog 9e24553e): claims:admin,
+        // and the definer requires a live instance admin. MCP twins
+        // `link_agent_identity` / `unlink_agent_identity` (mcp_twins::TWINS).
+        .route(
+            "/api/v1/admin/agents/:id/identity-links",
+            post(agents::link_agent_identity),
+        )
+        .route(
+            "/api/v1/admin/agents/:id/identity-links/:link_id",
+            delete(agents::unlink_agent_identity),
         )
         // entity_types registry: register a non-core type (entity-types:write scope)
         .route(

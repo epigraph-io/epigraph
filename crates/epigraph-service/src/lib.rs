@@ -36,18 +36,40 @@
 //! * [`write_identity`]: [`WriteIdentity`](write_identity::WriteIdentity), the
 //!   agent a write authors and stamps as, constructible only by `Ctx`.
 //! * [`background`]: the detached tasks a `Ctx` tracks.
+//! * [`claims`]: the claim write path's best-effort verb-edge emit and its
+//!   post-commit, author-stamped embedding store (backlog 371bd58a). The
+//!   claim INSERT and `submit_claim`'s write core are still in `epigraph-mcp`.
 //! * [`dedup_sweep`]: the semantic-duplicate sweep the MCP tool and the
 //!   operator CLI of the same name run on a maintenance session (backlog
 //!   ac09c8d7).
 //! * [`operator_link`]: the stdio startup's operator link
 //!   ([`self_link`](operator_link::self_link)) and its refusal texts, which
 //!   the operator CLI's `link` command mirrors (backlog ac09c8d7).
+//! * [`ds_auto`]: the auto-wiring of DS evidence for a claim every
+//!   claim-creating or claim-updating path runs (backlog 9a826a1a), moved
+//!   from `epigraph-mcp`'s `tools::ds_auto`, which re-exports it.
+//! * [`workflow_outcome`]: the warning and log text both transports of a
+//!   hierarchical outcome report give for step rows they could not attribute
+//!   (backlog c30363a8).
+//! * [`catalog`]: the per-operation OAuth scope table
+//!   ([`SCOPE_MAP`](catalog::SCOPE_MAP), [`required_scope`](catalog::required_scope))
+//!   and the listing rule a caller's tool catalog is filtered by
+//!   ([`catalog_for`](catalog::catalog_for)), over a tool list the caller supplies.
+//! * [`llm`] (feature `llm`): the LLM client factory (`create_llm_client`)
+//!   and the built-in providers, which the API's `genai` route and the
+//!   operator CLI share (backlog 365f85a4).
 
 pub mod background;
+pub mod catalog;
+pub mod claims;
 pub mod ctx;
 pub mod dedup_sweep;
+pub mod ds_auto;
 pub mod errors;
+#[cfg(feature = "llm")]
+pub mod llm;
 pub mod operator_link;
+pub mod workflow_outcome;
 pub mod write_identity;
 
 pub use ctx::{Ctx, ServiceHost};

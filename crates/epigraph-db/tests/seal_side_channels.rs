@@ -2047,8 +2047,8 @@ async fn a_sealed_claims_kept_challenge_is_resolved_only_by_the_claims_owner(poo
         "CALIBRATION: the seal kept the outsider's public, writer-owned row"
     );
 
-    let sqlstate = |e: &sqlx::Error| {
-        e.as_database_error()
+    let sqlstate = |e: &epigraph_db::DbError| {
+        e.unclassified_database_error()
             .and_then(|d| d.code())
             .map(|c| c.into_owned())
     };

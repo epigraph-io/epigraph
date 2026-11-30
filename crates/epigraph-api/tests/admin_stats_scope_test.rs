@@ -104,7 +104,6 @@ async fn system_stats_with_claims_admin_returns_the_full_aggregate() {
     for subsystem in [
         "event_bus",
         "propagation",
-        "caches",
         "challenges",
         "security",
         "webhooks",

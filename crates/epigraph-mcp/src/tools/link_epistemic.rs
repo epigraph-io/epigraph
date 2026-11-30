@@ -24,10 +24,11 @@
 //! - `relationship` must be one of [`EPISTEMIC_RELATIONSHIPS`] or
 //!   [`STRUCTURAL_RELATIONSHIPS`] (lowercase canonical strings; `supersedes`
 //!   is intentionally excluded — it has dedicated semantics in
-//!   `supersede_claim`). The structural set (`cites`, `qualifies`) is kept
-//!   separate because its members map to `RestrictionKind::Neutral` by
-//!   design — belief-wiring already no-ops on Neutral, so accepting them
-//!   here just lets citation/provenance links and scope caveats be created
+//!   `supersede_claim`). The structural set (`cites`, `qualifies`,
+//!   `EQUIVALENT_TO`, `shifted_to`) is kept separate because its members map
+//!   to `RestrictionKind::Neutral` by design — belief-wiring already no-ops on
+//!   Neutral, so accepting them here just lets citation/provenance links,
+//!   scope caveats, equivalences and temporal successions be created
 //!   MCP-natively without a doomed detour through the raw HTTP edges route.
 //! - idempotent on `(source, target, relationship)` — and for the SYMMETRIC
 //!   relationships (`contradicts`, `corroborates`, see
@@ -124,7 +125,18 @@ fn is_epistemic_relationship(s: &str) -> bool {
 /// relationships, so this spelling reaches the allow-list unchanged. Whether
 /// the two spellings should become one relationship is an operator ruling and
 /// is not decided here.
-pub const STRUCTURAL_RELATIONSHIPS: &[&str] = &["cites", "qualifies", "EQUIVALENT_TO"];
+///
+/// `shifted_to` (backlog 3e52ecff) is TEMPORAL SUCCESSION: `A shifted_to B`
+/// says B's value replaced A's ("the ceiling shifted from 400/s to 900/s" is
+/// `400/s -shifted_to-> 900/s`). A later value is not evidence that the earlier
+/// one was false, so it moves no belief; what it licenses is a retrieval
+/// preference, which `recall` applies by moving the source end below its
+/// successor. It is directional and keeps the directional writer: migration
+/// 358's `edges_shifted_to_pair_uniq` refuses the reversal as well as a
+/// duplicate (the designed `epigraph_db::SHIFTED_TO_PAIR_REFUSAL`, which
+/// `internal_error` passes through as written).
+pub const STRUCTURAL_RELATIONSHIPS: &[&str] =
+    &["cites", "qualifies", "EQUIVALENT_TO", "shifted_to"];
 
 fn is_structural_relationship(s: &str) -> bool {
     STRUCTURAL_RELATIONSHIPS.contains(&s)
@@ -204,9 +216,9 @@ pub async fn do_link_epistemic(
     let target_id = parse_uuid(&params.target_claim_id)?;
 
     // Tight allow-list — lowercase canonical epistemic relations, plus the
-    // separate structural set (`cites`, `qualifies`; see
-    // STRUCTURAL_RELATIONSHIPS doc comment for why it isn't folded into
-    // EPISTEMIC_RELATIONSHIPS).
+    // separate structural set (`cites`, `qualifies`, `EQUIVALENT_TO`,
+    // `shifted_to`; see STRUCTURAL_RELATIONSHIPS doc comment for why it isn't
+    // folded into EPISTEMIC_RELATIONSHIPS).
     if !is_epistemic_relationship(&params.relationship)
         && !is_structural_relationship(&params.relationship)
     {
@@ -703,6 +715,42 @@ mod tests {
             !is_structural_relationship("QUALIFIES"),
             "lower-case canonical spelling only"
         );
+    }
+
+    /// `shifted_to` is TEMPORAL SUCCESSION (backlog 3e52ecff): the source held
+    /// earlier, the target holds now. It is accepted through the structural,
+    /// belief-neutral set, never the epistemic one, or a later value would be
+    /// wired as a refutation of a correct earlier one. It is directional (not
+    /// symmetric: the reversal is its temporal contradiction, which migration
+    /// 358's pair index refuses), lower-case only, and every merge path treats
+    /// its pair as unique (`epigraph_db::PAIR_UNIQUE_RELATIONSHIPS`).
+    #[test]
+    fn shifted_to_is_structural_directional_and_maps_to_neutral() {
+        let profile = RestrictionProfile::scientific();
+        assert!(
+            is_structural_relationship("shifted_to"),
+            "'shifted_to' must be accepted via STRUCTURAL_RELATIONSHIPS"
+        );
+        assert!(
+            !is_epistemic_relationship("shifted_to"),
+            "'shifted_to' must NOT be in EPISTEMIC_RELATIONSHIPS (it moves no belief)"
+        );
+        assert!(
+            matches!(
+                restriction_kind_with_profile("shifted_to", &profile),
+                RestrictionKind::Neutral
+            ),
+            "'shifted_to' must map to RestrictionKind::Neutral"
+        );
+        assert!(
+            !is_symmetric_relationship("shifted_to"),
+            "'A shifted_to B' is not 'B shifted_to A'"
+        );
+        assert!(
+            !is_structural_relationship("SHIFTED_TO"),
+            "lower-case canonical spelling only"
+        );
+        assert!(epigraph_db::PAIR_UNIQUE_RELATIONSHIPS.contains(&"shifted_to"));
     }
 
     /// Pin the polarity split from the spec §4 table: the five positive

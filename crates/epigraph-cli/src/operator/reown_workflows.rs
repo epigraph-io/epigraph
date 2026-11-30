@@ -285,8 +285,11 @@
 //!     `AUTHORED` from the author agent, `executes` into a LEFT claim) has no
 //!     claim endpoint for the cascade to meet: the cascade fires on a claim's
 //!     change only (since migration 219 it meets a workflow endpoint with the
-//!     workflow's own row, but nothing re-meets an edge when only its
-//!     workflow row changes). Left public, it would publish the existence,
+//!     workflow's own row; since migration 368 a `workflows` trigger
+//!     re-meets a re-tenanted row's edges too, but this tool arms that
+//!     trigger's per-transaction opt-out around its `workflows` UPDATE,
+//!     forward and reverse, because it writes and counts these edges itself).
+//!     Left public, it would publish the existence,
 //!     author and step links of a now private plan. This tool narrows each
 //!     such edge itself to the meet of the
 //!     workflow row's new tuple and its other endpoint (restrict's
@@ -3430,6 +3433,11 @@ pub async fn run_batch(
         .flat_map(|c| c.workflows.iter())
         .map(|w| json!({"id": w.id, "po": w.tenancy.owner, "pv": w.tenancy.visibility}))
         .collect();
+    // Migration 368: this tool re-meets the moved rows' edges itself (the
+    // explicit edges below; the cascade for the claims') and counts every
+    // edge write, so the `workflows` trigger's own re-meet is turned off
+    // around this statement only.
+    caller_remeets_workflow_edges(conn, true).await?;
     let n_wf = sqlx::query(
         "UPDATE workflows w SET owner_group_id = $2, visibility = $3 \
            FROM jsonb_to_recordset($1::jsonb) AS m(id uuid, po uuid, pv text) \
@@ -3442,6 +3450,7 @@ pub async fn run_batch(
     .await
     .context("UPDATE workflows")?
     .rows_affected();
+    caller_remeets_workflow_edges(conn, false).await?;
     let claim_payload: Vec<Value> = comps
         .iter()
         .flat_map(|c| c.claims.iter())
@@ -4758,6 +4767,29 @@ fn read_records(
     Ok(r)
 }
 
+/// Arm (`true`) or clear migration 368's opt-out
+/// (`epigraph.workflow_edges_remeet_xact` = this transaction's id, computed
+/// on the server): while armed, the `workflows_edges_inherit_tenancy` trigger
+/// leaves the re-tenanted rows' edges to this tool, which writes and counts
+/// them itself. The value names this transaction only, so it can never opt a
+/// later one out. Honoured only for a privileged session (`epigraph_bypass()`),
+/// which this tool's maintenance connection is. On a database below 368
+/// nothing reads the setting.
+///
+/// # Errors
+/// When the statement fails.
+async fn caller_remeets_workflow_edges(conn: &mut PgConnection, on: bool) -> anyhow::Result<()> {
+    sqlx::query(
+        "SELECT set_config('epigraph.workflow_edges_remeet_xact', \
+                CASE WHEN $1 THEN pg_current_xact_id()::text ELSE '' END, true)",
+    )
+    .bind(on)
+    .execute(&mut *conn)
+    .await
+    .context("setting epigraph.workflow_edges_remeet_xact")?;
+    Ok(())
+}
+
 /// Restore one reown-workflows manifest, all of it in one transaction, or
 /// nothing. Returns `false` when the caller must stop (an `--apply` that was
 /// refused or failed).
@@ -5274,6 +5306,10 @@ async fn reverse_tx(
         )
     };
     let count = |t: &str| restore.iter().filter(|k| k.0 == t).count();
+    // Migration 368: the recorded edges are put back below, and the census
+    // counts every edge write, so the `workflows` trigger's re-meet is off
+    // around this statement only (as in the apply).
+    caller_remeets_workflow_edges(conn, true).await?;
     let n_wf = sqlx::query(
         "UPDATE workflows w SET owner_group_id = m.o, visibility = m.v \
            FROM jsonb_to_recordset($1::jsonb) AS m(id uuid, o uuid, v text, co uuid) \
@@ -5286,6 +5322,7 @@ async fn reverse_tx(
     .await
     .context("restoring workflows")?
     .rows_affected();
+    caller_remeets_workflow_edges(conn, false).await?;
     // The one widening statement on claims (074's guard), armed around it only.
     // A private move's reversal moves claims group to group: it widens no
     // claim, so the guard stays unarmed.

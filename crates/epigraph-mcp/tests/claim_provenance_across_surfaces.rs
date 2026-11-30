@@ -45,6 +45,8 @@ use uuid::Uuid;
 
 /// An ingesting server whose plain and scoped pools both run as `epigraph_app`.
 async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -115,6 +117,7 @@ async fn ingest_wait(server: &EpiGraphMcpFull, pool: &PgPool, extraction: Docume
             wait: Some(true),
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )
@@ -369,6 +372,7 @@ async fn spine_wait(server: &EpiGraphMcpFull, pool: &PgPool, extraction: Documen
             extraction,
             visibility: Some("public".to_string()),
             group_id: None,
+            workflow_id: None,
         },
         None,
     )

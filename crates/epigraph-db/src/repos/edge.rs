@@ -895,6 +895,59 @@ impl EdgeRepository {
         )
     }
 
+    /// Whether `parent` has an in-force `decomposes_to` edge to `child` (to
+    /// any claim when `child` is `None`), asked through migration 379's
+    /// existence-only definer `public.epigraph_decomposition_exists`, which
+    /// reads `edges` whatever row security lets this connection see.
+    ///
+    /// `None` when the session does not WRITE `parent` (115's
+    /// `epigraph_session_writes_node`): the definer answers nothing about a
+    /// parent the caller can only read, so the caller keeps its own
+    /// row-security-visible probe. Run it on a connection stamped for the
+    /// session whose writable set should decide (`ScopedPool::read_as` /
+    /// `begin_as`). One bit; never an id, a count or an owner.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails (42883 on a database
+    /// without migration 379).
+    pub async fn decomposition_exists<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        parent: Uuid,
+        child: Option<Uuid>,
+    ) -> Result<Option<bool>, DbError> {
+        Ok(sqlx::query_scalar::<_, Option<bool>>(
+            "SELECT public.epigraph_decomposition_exists($1, $2)",
+        )
+        .bind(parent)
+        .bind(child)
+        .fetch_one(executor)
+        .await?)
+    }
+
+    /// The members of `parents` for which [`Self::decomposition_exists`]
+    /// (with no child) answers `true`, in one statement. A parent the session
+    /// does not write (the definer's NULL) and one with no in-force
+    /// decomposition are both absent.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    pub async fn decomposed_parents_by_definer<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        parents: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        if parents.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT p.id FROM unnest($1::uuid[]) AS p(id) \
+              WHERE public.epigraph_decomposition_exists(p.id) IS TRUE",
+        )
+        .bind(parents)
+        .fetch_all(executor)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// The one dedup probe + INSERT behind [`Self::create_if_not_exists_conn`]
     /// and [`Self::create_if_absent_including_retracted_conn`].
     #[allow(clippy::too_many_arguments)]
