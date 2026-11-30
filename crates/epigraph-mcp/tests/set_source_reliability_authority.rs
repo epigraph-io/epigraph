@@ -121,11 +121,14 @@ async fn a_foreign_perspective_is_refused_over_http_and_the_owner_writes(pool: P
 /// stored the map.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_principal_less_listener_does_not_own_an_ownerless_perspective(pool: PgPool) {
-    use epigraph_mcp::auth::{unauthenticated_context, UnauthenticatedWrites};
+    use epigraph_mcp::auth::unauthenticated_context;
 
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let (signer, _token, viewer) = seed_caller(&pool, &["claims:write"]).await;
-    let ctx = unauthenticated_context(Some(signer), UnauthenticatedWrites::AsListenerSigner);
+    // Since backlog 1646c653 the listener's context takes only its principal
+    // (the write opt-in is gone); called directly, past the scope gate, the
+    // tool's ownership check is still the one that must refuse.
+    let ctx = unauthenticated_context(Some(signer));
     assert!(!ctx.has_scope("claims:admin"), "fixture: no admin arm");
     assert_eq!(
         ctx.owner_id.unwrap_or(ctx.client_id),
