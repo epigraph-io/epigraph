@@ -122,9 +122,11 @@ pub const AK03: &str = "AK03";
 pub const PROMPT_HISTORY_REFUSED: &str = "AID06";
 
 /// `DCR01: ` (migration 374, raised as `42501`): a `decomposes_to` edge would
-/// attach above a claim that is the ROOT of its tree (no in-force
-/// `decomposes_to` in-edge from a current claim the session can see), and the
-/// session does not write that claim's group. Answered for every caller as
+/// attach above a claim that is the ROOT of its tree for some reader (no
+/// in-force PUBLIC `decomposes_to` in-edge from a current PUBLIC claim; a
+/// private parent does not count, even one the session can read), and the
+/// session does not write that claim's group. Judged only when the edge is
+/// written, moved or revived. Answered for every caller as
 /// an authority refusal (`From<sqlx::Error>`; HTTP 403), with the database's
 /// words (the ids are in DETAIL).
 pub const DECOMPOSES_TO_ROOT_ATTACH_REFUSED: &str = "DCR01";

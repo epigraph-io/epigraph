@@ -58,9 +58,20 @@
 -- nothing: the refusal is the same for a private parent, a hidden target and
 -- a missing target.
 --
--- WHAT IT DOES NOT GUARD: existing rows. No edge already in the graph is
--- judged or changed; a tree some writer attached above before 374 stays as
--- it is until an operator measures and retracts it.
+-- WHAT IT DOES NOT GUARD. It judges the ATTACH-TIME write only:
+--   * existing rows. No edge already in the graph is judged or changed; a
+--     tree some writer attached above before 374 stays as it is until an
+--     operator measures and retracts it;
+--   * a node that BECOMES a root later. An outsider may attach under a node
+--     that has a public parent when it writes. If the tree's own group then
+--     retires that parent edge, makes the parent or the edge private, or
+--     supersedes the parent, the outsider's claim is the only parent the
+--     node has (or the only one an outsider sees) and the node's subtree
+--     reads procedural. The trigger returns early on a retraction and never
+--     judges a `claims` UPDATE, so it does not see this;
+--   * the role walk's depth cap (`ROLE_MAX_DEPTH`). An attach under a node
+--     deeper than the cap below its ordinary root leaves the outsider's
+--     claim the only root a walk from below reaches.
 --
 -- Shape: plpgsql, SECURITY INVOKER, `SET search_path = pg_catalog, pg_temp`
 -- (271's rule for trigger functions), every relation and function

@@ -191,8 +191,17 @@ macro_rules! procedural_root_stamp {
 /// re-pointed or revived onto a claim with no in-force public in-edge from a
 /// current public claim (this root test over the parents every reader sees)
 /// is refused `DCR01` unless the session writes the claim's group or is
-/// privileged, so only a writer of a tree's own group can put a claim above
-/// its root. Edges written before 374 are not judged.
+/// privileged. That closes the ATTACH-TIME write only: an outsider cannot
+/// write an edge above a node that is a root when it writes. It does not
+/// stop a node from BECOMING a root later. An outsider may still attach
+/// under a node that has a public parent at that moment; if the tree's own
+/// group then retires that parent edge, makes the parent or the edge
+/// private, or supersedes the parent, the outsider's claim is the only
+/// parent the node has (or the only one an outsider sees), and the node's
+/// subtree reads procedural. Nor does it see past [`ROLE_MAX_DEPTH`]: an
+/// attach under a node more than the cap below its ordinary root leaves the
+/// outsider's claim the only root a walk from below can reach. Neither is
+/// judged by 374, and neither are edges written before 374.
 macro_rules! is_procedural {
     () => {
         concat!(

@@ -5665,11 +5665,15 @@ the commit that closes it. No block is open.
   predicate the supersede, dedup and consolidate cascades already require), when the target has no
   in-force PUBLIC `decomposes_to` in-edge from a current PUBLIC claim other than the row itself
   (the role rule's root test over the parents every reader sees) and the session does not write
-  the target's group (115's `epigraph_session_writes_node`). It closes the residual
-  `claim_role.rs`'s `is_procedural!` documented: a stamped workflow root attached above another
-  group's ordinary root made that whole tree procedural for every reader. Decomposing your own
-  claim into atoms you wrote, attaching under a node with a public parent, attaching above a root of
-  a group you write, a retraction and a properties merge stay open. Existing rows are not judged.
+  the target's group (115's `epigraph_session_writes_node`). It closes the ATTACH-TIME write of
+  the residual `claim_role.rs`'s `is_procedural!` documented: a stamped workflow root attached
+  above another group's ordinary root made that whole tree procedural for every reader. Decomposing
+  your own claim into atoms you wrote, attaching under a node with a public parent, attaching above a
+  root of a group you write, a retraction and a properties merge stay open. Not judged: existing
+  rows; a node that BECOMES a root later (its group retires, privatizes or supersedes its only
+  public parent after an outsider attached under it); an attach deeper than the role walk's
+  `ROLE_MAX_DEPTH` below its ordinary root. A world-owned public root can no longer be attached
+  above by any non-privileged session, since no session writes the world group.
   `DCR01` is registered in `epigraph_db::refusal_codes` (`DECOMPOSES_TO_ROOT_ATTACH_REFUSED`) and
   answered by `From<sqlx::Error>` for every caller as the authority refusal (HTTP 403);
   `decompose_claims` skips and reports the refused atom (`REFUSED-ATTACH`) and wires the rest.
