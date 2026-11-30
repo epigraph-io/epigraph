@@ -1153,12 +1153,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // audit: `record_lineage_writes`; maintenance: `supersede::admin_session_or_deferral`; no SQL:
     // `workflow_ingest::embed_created_workflow_claims`. With no ScopedPool the opener refuses
     // (backlog 4cbd4192 removed the `server.pool.begin()` fallback). `require_lineage_authority`
-    // now takes the viewer (its own entry).
+    // now takes the viewer (its own entry). stamped: `WorkflowRepository::embed_opt_out_any`,
+    // one boolean about the workflows the locked authority pass returned (migration 382), on the
+    // write transaction under the `workflows` table's forced row security; a row it cannot read
+    // answers "opted out".
     (
         "evolve_step.rs",
         "evolve_step",
         &[
             "ClaimRepository::evolve_step_conn",
+            "WorkflowRepository::embed_opt_out_any",
             "claim_helper::begin_author_stamped_tx",
             "record_lineage_writes",
             "supersede::admin_session_or_deferral",
@@ -1580,11 +1584,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_caller_workflow_tx`; audit:
     // `workflow_authority::record_workflow_write`; no SQL:
     // `workflow_ingest::embed_created_workflow_claims`. `require_authority_over` now takes the
-    // viewer (its own entry).
+    // viewer (its own entry). stamped: `WorkflowRepository::embed_opt_out_any`, one boolean
+    // about the workflow the step was just written to (migration 382), on the caller's workflow
+    // transaction under the `workflows` table's forced row security.
     (
         "step_ops.rs",
         "add_step",
         &[
+            "WorkflowRepository::embed_opt_out_any",
             "claim_helper::begin_caller_workflow_tx",
             "epigraph_ingest_executor::add_step",
             "epigraph_ingest_executor::record_caller_authorship",
@@ -1866,6 +1873,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // audit: `workflow_authority::audit_admin_workflow_write`,
     // `workflow_authority::record_caller_workflow_write`.
     // `workflow_authority::require_workflow_authority` now takes the viewer (its own entry).
+    // write: `record_ingest_embed_opt_out`, the row's `embed_opt_out` on the ingest's own
+    // transaction (migration 382), returning the row's one flag.
     (
         "workflow_ingest.rs",
         "execute_workflow_ingest_with_inserted",
@@ -1875,6 +1884,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_caller_workflow_tx",
             "claim_helper::begin_caller_workflow_tx",
             "epigraph_ingest_executor::record_caller_authorship",
+            "record_ingest_embed_opt_out",
             "workflow_authority::audit_admin_workflow_write",
             "workflow_authority::record_caller_workflow_write",
         ],

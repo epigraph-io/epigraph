@@ -480,6 +480,15 @@ impl WorkflowRepository {
     /// `claims` and `edges` writes it is atomic with, which leaves no
     /// `workflows` row behind when the claim walk rolls back.
     ///
+    /// A new generation INHERITS its parent's `embed_opt_out` (migration 382,
+    /// backlog 58b5433e): the statement reads the `parent_id` row and copies
+    /// its flag, so every path that creates a child generation (they all come
+    /// through here) keeps a lineage's opt-out without a caller having to
+    /// restate it. The parent read runs under the same stamp as the insert,
+    /// which has just resolved that parent (`resolve_ingest_parent`); a row
+    /// with no parent starts at `false`. Setting the flag on a row is
+    /// [`Self::set_embed_opt_out`]'s.
+    ///
     /// # Errors
     /// Returns `sqlx::Error` if the database query fails for reasons other
     /// than a duplicate-key conflict on the UNIQUE constraint.
@@ -497,8 +506,10 @@ impl WorkflowRepository {
         let inserted: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO workflows \
                     (id, canonical_name, generation, goal, parent_id, metadata, \
-                     visibility, owner_group_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                     visibility, owner_group_id, embed_opt_out) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
+                     COALESCE((SELECT p.embed_opt_out FROM workflows p WHERE p.id = $5), \
+                              false)) \
              ON CONFLICT (canonical_name, generation) DO NOTHING \
              RETURNING id",
         )
@@ -513,6 +524,59 @@ impl WorkflowRepository {
         .fetch_optional(executor)
         .await?;
         Ok(inserted.is_some())
+    }
+
+    /// Record that workflow `id` opted out of embedding (migration 382,
+    /// backlog 58b5433e): an `ingest_workflow` with `embed: false` sets it on
+    /// the row its plan walk wrote, on the ingest's own transaction, so the
+    /// opt-out lands with the plan or not at all. Never cleared: no server path
+    /// sets it back to `false`. Returns the rows it matched; `0` means the
+    /// connection's stamp may not update the row (183's `workflows_update`,
+    /// 237's owner-scoped `workflows_update_owner`) or no row has this id, and
+    /// the caller must not commit the plan as if the opt-out were stored.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` if the statement fails.
+    pub async fn set_embed_opt_out<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<u64, sqlx::Error> {
+        let done = sqlx::query("UPDATE workflows SET embed_opt_out = true WHERE id = $1")
+            .bind(id)
+            .execute(executor)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
+    /// Whether any of `ids` opted out of embedding (migration 382): `add_step`
+    /// asks it of the workflow it extends, `evolve_step` of every workflow
+    /// executing the step's lineage, before either calls an embedder.
+    ///
+    /// FAIL CLOSED: a distinct id the connection's stamp cannot read (183's
+    /// `workflows_read`), or that names no row, answers `true`, as an opted-out
+    /// row does. Embedding is the act that cannot be taken back (the text has
+    /// left for the provider), so a flag the caller cannot see is not read as
+    /// "embed". An empty `ids` answers `false`: no workflow opted out.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` if the query fails.
+    pub async fn embed_opt_out_any<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        ids: &[Uuid],
+    ) -> Result<bool, sqlx::Error> {
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let (any, unseen): (bool, bool) = sqlx::query_as(
+            "WITH asked AS (SELECT DISTINCT unnest($1::uuid[]) AS id) \
+             SELECT COALESCE(bool_or(w.embed_opt_out), false), \
+                    count(w.id) < (SELECT count(*) FROM asked) \
+               FROM asked a LEFT JOIN workflows w ON w.id = a.id",
+        )
+        .bind(ids)
+        .fetch_one(executor)
+        .await?;
+        Ok(any || unseen)
     }
 
     /// The `metadata` key a `workflows` row records its SUBMITTER under (batch

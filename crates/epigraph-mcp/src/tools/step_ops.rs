@@ -41,6 +41,12 @@ pub struct AddStepResponse {
     pub plan_index: Option<u32>,
     pub step_lineage_id: Uuid,
     pub already_present: bool,
+    /// Whether this call stored the step's embedding. `false` when the
+    /// workflow opted out of embedding (`ingest_workflow` with
+    /// `embed: false`, or a parent generation that did; migration 382), in
+    /// which case no text was sent to the embedder; also `false` when the
+    /// step was already present or the best-effort embed stored nothing.
+    pub embedded: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -202,6 +208,17 @@ pub async fn add_step(
             crate::errors::internal_error_logged("add_step: could not record authorship", e)
         })?;
     }
+    // The workflow's embed opt-out (migration 382), read on the act's own
+    // transaction, before anything can reach the embedder.
+    let embed_opt_out =
+        epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *tx, &[r.workflow_id])
+            .await
+            .map_err(|e| {
+                crate::errors::internal_error_logged(
+                    "add_step: could not read the workflow's embed opt-out",
+                    e,
+                )
+            })?;
     // The arm that admitted the caller is recorded with the write: the admin
     // arm's audit row, or the provenance row of any other arm (stdio included,
     // backlog 222289f3).
@@ -232,14 +249,17 @@ pub async fn add_step(
     // policy forbids a failed embed from unwinding a committed claim.
     // Stored through the caller, which authored the step: a step of a group
     // plan is not readable as public, so the embedder's own path (which reads
-    // the author off the row as public) would store nothing for it.
-    if let Some(content) = r.inserted_content.clone() {
-        crate::tools::workflow_ingest::embed_created_workflow_claims(
+    // the author off the row as public) would store nothing for it. A workflow
+    // that opted out of embedding sends no text at all.
+    let mut embedded = false;
+    if let (Some(content), false) = (r.inserted_content.clone(), embed_opt_out) {
+        embedded = crate::tools::workflow_ingest::embed_created_workflow_claims(
             server,
             caller,
             &[(r.step_claim_id, content)],
         )
-        .await;
+        .await
+            > 0;
     }
 
     success_json(&AddStepResponse {
@@ -249,6 +269,7 @@ pub async fn add_step(
         plan_index: r.plan_index,
         step_lineage_id: r.step_lineage_id,
         already_present: r.already_present,
+        embedded,
     })
 }
 
