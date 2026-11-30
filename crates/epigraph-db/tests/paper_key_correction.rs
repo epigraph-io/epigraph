@@ -44,6 +44,8 @@
 //!   `marking_a_key_unresolved_flags_and_audits_it`.
 //! * the placeholder arm of PKC03 removed: fails
 //!   `a_placeholder_key_is_refused`.
+//! * the `doi.correct` audit INSERT recording NULL for the principal: fails
+//!   `a_stamped_principal_is_recorded_on_each_key_audit_row`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -590,6 +592,31 @@ async fn the_key_definers_are_maintenance_owned_definers(pool: PgPool) {
     }
 }
 
+/// A pool whose connections are `SET SESSION AUTHORIZATION
+/// epigraph_maintenance` and stamped with `principal` as the session
+/// principal (`epigraph.principal_id`), as an operator tool that names its
+/// caller would stamp it.
+async fn stamped_maintenance_pool(pool: &PgPool, principal: Uuid) -> PgPool {
+    use sqlx::Executor;
+    let url = fixture::database_url_for(pool).await;
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                conn.execute("SET SESSION AUTHORIZATION epigraph_maintenance")
+                    .await?;
+                sqlx::query("SELECT set_config('epigraph.principal_id', $1, false)")
+                    .bind(principal.to_string())
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("stamped maintenance pool")
+}
+
 /// Every placeholder spelling both transports' writers refuse as "no
 /// identifier" (`is_placeholder_document_key`: `DOI_PLACEHOLDERS`, any case,
 /// any trailing `/`) is refused PKC03, so no paper is keyed on one; a real
@@ -631,4 +658,50 @@ async fn a_placeholder_key_is_refused(pool: PgPool) {
         .await
         .expect("a real key holding a placeholder word is not a placeholder");
     assert_eq!(doi_of(&pool, paper).await, "10.9999/unknown");
+}
+
+/// An operator session that stamps its principal has it recorded on the
+/// `doi.correct` and `key.mark_unresolved` rows (`epigraph_principal_id()`),
+/// next to the session user.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stamped_principal_is_recorded_on_each_key_audit_row(pool: PgPool) {
+    let paper = seed_paper(&pool, "10.9999/pkc-stamped-wrong", None).await;
+    let principal = Uuid::new_v4();
+    let maint = stamped_maintenance_pool(&pool, principal).await;
+
+    mark(&maint, Some(paper), Some("dangling"))
+        .await
+        .expect("a stamped mark");
+    correct(
+        &maint,
+        Some(paper),
+        Some("10.9999/pkc-stamped-right"),
+        Some("publisher page"),
+    )
+    .await
+    .expect("a stamped correction");
+
+    assert_eq!(
+        audit_rows(&pool).await,
+        vec![
+            (
+                "key.mark_unresolved".to_string(),
+                paper,
+                Some("10.9999/pkc-stamped-wrong".to_string()),
+                None,
+                "dangling".to_string(),
+                Some(principal),
+                "epigraph_maintenance".to_string(),
+            ),
+            (
+                "doi.correct".to_string(),
+                paper,
+                Some("10.9999/pkc-stamped-wrong".to_string()),
+                Some("10.9999/pkc-stamped-right".to_string()),
+                "publisher page".to_string(),
+                Some(principal),
+                "epigraph_maintenance".to_string(),
+            ),
+        ]
+    );
 }

@@ -27,6 +27,8 @@
 //!   `each_metadata_refusal_changes_nothing`.
 //! * the blank/padded value refusal (PMC03) removed: fails
 //!   `each_metadata_refusal_changes_nothing`.
+//! * the audit INSERT recording NULL for the principal: fails
+//!   `a_group_papers_metadata_is_corrected_with_the_stamped_principal`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -410,4 +412,101 @@ async fn the_metadata_definer_is_a_maintenance_owned_definer(pool: PgPool) {
     assert!(!public_exec, "PUBLIC may not EXECUTE");
     assert!(!app_exec, "epigraph_app may not EXECUTE");
     assert!(maint_exec, "epigraph_maintenance may EXECUTE");
+}
+
+/// A pool whose connections are `SET SESSION AUTHORIZATION
+/// epigraph_maintenance` and stamped with `principal` as the session
+/// principal (`epigraph.principal_id`).
+async fn stamped_maintenance_pool(pool: &PgPool, principal: Uuid) -> PgPool {
+    use sqlx::Executor;
+    let url = fixture::database_url_for(pool).await;
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                conn.execute("SET SESSION AUTHORIZATION epigraph_maintenance")
+                    .await?;
+                sqlx::query("SELECT set_config('epigraph.principal_id', $1, false)")
+                    .bind(principal.to_string())
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("stamped maintenance pool")
+}
+
+/// A group-private paper (FORCE row security, 246) is corrected too: the
+/// definer reads and updates past the maintenance session's row security.
+/// The stamped principal is recorded on the audit row; an unstamped
+/// session records none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_group_papers_metadata_is_corrected_with_the_stamped_principal(pool: PgPool) {
+    let (_, group) = fixture::seed_agent_with_group(&pool, "pmc-owner").await;
+    let private: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, title, journal, visibility, owner_group_id) \
+         VALUES ('10.9999/pmc-private', 'Old title', 'Old journal', 'group', $1) \
+         RETURNING id",
+    )
+    .bind(group)
+    .fetch_one(&pool)
+    .await
+    .expect("seed group paper");
+    let principal = Uuid::new_v4();
+    let stamped = stamped_maintenance_pool(&pool, principal).await;
+
+    let audit = correct(
+        &stamped,
+        Some(private),
+        Some("Private title"),
+        Some("Private journal"),
+        Some("as printed"),
+    )
+    .await
+    .expect("a group paper's metadata is corrected");
+    assert_eq!(
+        metadata_of(&pool, private).await,
+        (s("Private title"), s("Private journal"))
+    );
+    assert_eq!(
+        audit_rows(&pool).await,
+        vec![(
+            "metadata.correct".to_string(),
+            private,
+            s("Old title"),
+            s("Private title"),
+            s("Old journal"),
+            s("Private journal"),
+            "as printed".to_string(),
+            "epigraph_maintenance".to_string(),
+        )]
+    );
+    let (stamped_principal, old_doi): (Option<Uuid>, Option<String>) =
+        sqlx::query_as("SELECT principal_id, old_doi FROM paper_correction_audit WHERE id = $1")
+            .bind(audit)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stamped_principal, Some(principal), "the stamped principal");
+    assert_eq!(old_doi.as_deref(), Some("10.9999/pmc-private"), "the key");
+
+    let unstamped = maintenance_pool(&pool).await;
+    let second = correct(
+        &unstamped,
+        Some(private),
+        Some("Later title"),
+        None,
+        Some("r"),
+    )
+    .await
+    .expect("an unstamped correction");
+    let none: Option<Uuid> =
+        sqlx::query_scalar("SELECT principal_id FROM paper_correction_audit WHERE id = $1")
+            .bind(second)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(none, None, "an unstamped session records no principal");
 }
