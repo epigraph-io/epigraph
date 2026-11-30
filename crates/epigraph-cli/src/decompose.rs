@@ -173,6 +173,15 @@ pub enum Ineligible {
     /// children. Splitting it again would add a second set of atoms beside
     /// them; its compound CHILDREN are what to re-decompose.
     AlreadySplit { children: i64 },
+    /// The claim already has an in-force `decomposes_to` child edge that row
+    /// security hides from this session (private to a group it is not in),
+    /// so the visible probe read it as undecomposed. Known only for a parent
+    /// the session WRITES (migration 379's definer answers nothing about the
+    /// rest), and only on the `--as-agent` path. Decomposing it again would
+    /// write a second set of atoms beside the hidden one (backlog 7200fafd).
+    /// Not skipped under `--redecompose --include-decomposed`, which adds
+    /// atoms beside existing children on purpose.
+    DecomposedOutOfView,
 }
 
 impl std::fmt::Display for Ineligible {
@@ -207,6 +216,12 @@ impl std::fmt::Display for Ineligible {
                 "already has {children} in-force decomposes_to children (re-decompose its \
                  compound children instead, or pass --include-decomposed to add atoms beside \
                  them)"
+            ),
+            Self::DecomposedOutOfView => write!(
+                f,
+                "already has an in-force decomposes_to child this session cannot see (it \
+                 writes the parent, so the database answered that a decomposition exists; \
+                 decomposing it again would add a second set of atoms)"
             ),
         }
     }
@@ -728,7 +743,13 @@ mod db_writes {
     ///   (`EdgeRepository::create_if_absent_including_retracted_conn`, marked
     ///   VISIBILITY-EXEMPT) is NOT exempt here: on this login row security
     ///   filters it, so an existing edge the agent cannot see does not stop
-    ///   a second identical one.
+    ///   a second identical one by itself. So on this path (see
+    ///   [`DecomposeDb::rls_filtered`]) every "already decomposed" decision
+    ///   and every edge write also asks migration 379's existence-only
+    ///   definer ([`EdgeRepository::decomposition_exists`]), which answers
+    ///   for a parent the agent WRITES whatever the edge's visibility. For a
+    ///   parent it can only read the definer answers NULL and the
+    ///   row-security probe alone decides, as before (backlog 7200fafd).
     ///
     /// The library functions take `&dyn DecomposeDb`, so a caller holding a
     /// `PgPool` passes `&pool` unchanged.
@@ -739,6 +760,32 @@ mod db_writes {
         async fn read<'a>(&'a self, viewer: &Viewer) -> Result<DecomposeRead<'a>, DbError>;
         /// A transaction to write in, as `viewer`.
         async fn write<'a>(&'a self, viewer: &Viewer) -> Result<DecomposeTx<'a>, DbError>;
+        /// Whether row security filters this handle's reads, so an edge the
+        /// viewer cannot see is missing from them: `false` for the privileged
+        /// maintenance pool (it sees every edge, and the hidden-decomposition
+        /// probe is skipped there), `true` for the application login.
+        fn rls_filtered(&self) -> bool;
+    }
+
+    /// Of `parents`, those the database says already have an in-force
+    /// `decomposes_to` edge the session cannot see, asked on `conn` through
+    /// [`EdgeRepository::decomposed_parents_by_definer`] when `filtered` (a
+    /// [`DecomposeDb::rls_filtered`] handle). Only a parent the session WRITES
+    /// can be in the result (the definer answers NULL for the rest, which
+    /// keeps the row-security probe's verdict). Empty when not `filtered`.
+    async fn hidden_decomposed(
+        conn: &mut PgConnection,
+        filtered: bool,
+        parents: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        if !filtered {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut out = std::collections::HashSet::new();
+        for chunk in parents.chunks(1000) {
+            out.extend(EdgeRepository::decomposed_parents_by_definer(&mut *conn, chunk).await?);
+        }
+        Ok(out)
     }
 
     /// A read connection from a [`DecomposeDb`]; derefs to the connection.
@@ -807,6 +854,10 @@ mod db_writes {
         async fn write<'a>(&'a self, _viewer: &Viewer) -> Result<DecomposeTx<'a>, DbError> {
             Ok(DecomposeTx::Pool(self.begin().await?))
         }
+
+        fn rls_filtered(&self) -> bool {
+            false
+        }
     }
 
     #[async_trait::async_trait]
@@ -817,6 +868,10 @@ mod db_writes {
 
         async fn write<'a>(&'a self, viewer: &Viewer) -> Result<DecomposeTx<'a>, DbError> {
             Ok(DecomposeTx::Scoped(self.begin_as(viewer).await?))
+        }
+
+        fn rls_filtered(&self) -> bool {
+            true
         }
     }
 
@@ -1071,9 +1126,25 @@ mod db_writes {
         // "no decomposition" to "all atoms" with nothing in between. On the
         // `--as-agent` path the transaction is stamped for the acting agent,
         // so each edge records it as the writer (see [`DecomposeDb`]).
+        //
+        // There the dedup probe below sees only the edges row security shows
+        // the agent, so a `(parent, atom)` edge hidden from it (private to a
+        // group it is not in) would get a second, visible twin. For a parent
+        // the agent writes, migration 379's definer answers whether such an
+        // edge exists whatever its visibility; a hit is left as it is: no
+        // edge written, the atom still the parent's (backlog 7200fafd). For a
+        // parent it only reads the definer answers NULL and the probe alone
+        // decides, as before.
+        let filtered = db.rls_filtered();
         let mut tx = db.write(viewer).await?;
         let mut edges = 0usize;
         for (&atom_id, &gen) in atom_ids.iter().zip(gens.iter()) {
+            if filtered
+                && EdgeRepository::decomposition_exists(tx.conn(), parent_id, Some(atom_id)).await?
+                    == Some(true)
+            {
+                continue;
+            }
             let (_row, was_created) = EdgeRepository::create_if_absent_including_retracted_conn(
                 tx.conn(),
                 parent_id,
@@ -1469,23 +1540,40 @@ mod db_writes {
             *lines_per_parent.entry(p.claim_id).or_default() += 1;
         }
         let ids: Vec<Uuid> = lines_per_parent.keys().copied().collect();
+        let filtered = db.rls_filtered();
         let mut live = std::collections::HashMap::new();
         for chunk in ids.chunks(1000) {
             let mut read = db.read(viewer).await?;
-            let rows = match population {
+            // A parent whose decomposition is hidden from the session (known
+            // for a parent it writes, see [`DecomposeDb`]) is as decomposed
+            // as one whose edges it sees: the line is `NoLongerUndecomposed`.
+            let rows: Vec<_> = match population {
                 Population::Undecomposed => {
-                    R::list_undecomposed_by_ids(&mut *read, viewer, chunk).await?
+                    let rows = R::list_undecomposed_by_ids(&mut *read, viewer, chunk).await?;
+                    let read_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+                    let hidden = hidden_decomposed(&mut read, filtered, &read_ids).await?;
+                    rows.into_iter()
+                        .filter(|r| !hidden.contains(&r.id))
+                        .collect()
                 }
                 Population::Redecompose { include_decomposed } => {
                     let rows = R::list_redecompose_by_ids(&mut *read, viewer, chunk).await?;
                     let split: std::collections::HashSet<Uuid> = if include_decomposed {
                         std::collections::HashSet::new()
                     } else {
-                        R::count_in_force_children(&mut *read, viewer, chunk)
-                            .await?
-                            .into_iter()
-                            .map(|(id, _)| id)
-                            .collect()
+                        let mut split: std::collections::HashSet<Uuid> =
+                            R::count_in_force_children(&mut *read, viewer, chunk)
+                                .await?
+                                .into_iter()
+                                .map(|(id, _)| id)
+                                .collect();
+                        let unsplit: Vec<Uuid> = rows
+                            .iter()
+                            .map(|r| r.id)
+                            .filter(|id| !split.contains(id))
+                            .collect();
+                        split.extend(hidden_decomposed(&mut read, filtered, &unsplit).await?);
+                        split
                     };
                     rows.into_iter()
                         .filter(|r| !split.contains(&r.id))
@@ -1606,10 +1694,19 @@ mod db_writes {
                 .copied()
                 .filter(|id| !present.contains(id) && seen.insert(*id))
                 .collect();
+            let read_ids: Vec<Uuid> = present.iter().copied().collect();
+            let hidden =
+                hidden_decomposed(&mut *db.read(viewer).await?, db.rls_filtered(), &read_ids)
+                    .await?;
             // A repeated id in the file must not be decomposed twice.
             let mut taken = std::collections::HashSet::new();
             for r in rows {
                 if !taken.insert(r.id) {
+                    continue;
+                }
+                if hidden.contains(&r.id) {
+                    sel.skipped
+                        .push((r.id, super::Ineligible::DecomposedOutOfView));
                     continue;
                 }
                 match verdict(&r) {
@@ -1626,6 +1723,7 @@ mod db_writes {
         let mut offset: i64 = 0;
         // One stamped connection for the whole scan: every page is read as
         // the same viewer.
+        let filtered = db.rls_filtered();
         let mut conn = db.read(viewer).await?;
         loop {
             if sel.chosen.len() >= limit {
@@ -1663,9 +1761,17 @@ mod db_writes {
             let n = page.len();
             sel.scanned += n;
             offset += n as i64;
+            // One definer statement per page, on the scan's own connection.
+            let page_ids: Vec<Uuid> = page.iter().map(|r| r.id).collect();
+            let hidden = hidden_decomposed(&mut conn, filtered, &page_ids).await?;
             for r in page {
                 if sel.chosen.len() >= limit {
                     break;
+                }
+                if hidden.contains(&r.id) {
+                    sel.skipped
+                        .push((r.id, super::Ineligible::DecomposedOutOfView));
+                    continue;
                 }
                 match verdict(&r) {
                     Ok(()) => sel.chosen.push(r),
@@ -1714,10 +1820,28 @@ mod db_writes {
         use epigraph_db::repos::decomposition_priority::DecompositionPriorityRepository as R;
         let mut rows = Vec::new();
         let mut children: std::collections::HashMap<Uuid, i64> = std::collections::HashMap::new();
+        // Claims with no VISIBLE child that the database says have a hidden
+        // one (a parent the session writes; see [`DecomposeDb`]). Not asked
+        // under `include_decomposed`, which adds atoms beside children anyway.
+        let mut hidden = std::collections::HashSet::new();
+        let filtered = db.rls_filtered() && !include_decomposed;
         for chunk in ids.chunks(1000) {
             let mut read = db.read(viewer).await?;
-            rows.extend(R::list_redecompose_by_ids(&mut *read, viewer, chunk).await?);
-            children.extend(R::count_in_force_children(&mut *read, viewer, chunk).await?);
+            let chunk_rows = R::list_redecompose_by_ids(&mut *read, viewer, chunk).await?;
+            let chunk_children = R::count_in_force_children(&mut *read, viewer, chunk).await?;
+            let split: std::collections::HashSet<Uuid> = chunk_children
+                .iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(id, _)| *id)
+                .collect();
+            let unsplit: Vec<Uuid> = chunk_rows
+                .iter()
+                .map(|r| r.id)
+                .filter(|id| !split.contains(id))
+                .collect();
+            hidden.extend(hidden_decomposed(&mut read, filtered, &unsplit).await?);
+            rows.extend(chunk_rows);
+            children.extend(chunk_children);
         }
         let mut sel = Selection {
             scanned: rows.len(),
@@ -1739,6 +1863,9 @@ mod db_writes {
             if !include_decomposed {
                 if let Some(&n) = children.get(&r.id).filter(|n| **n > 0) {
                     return Err(super::Ineligible::AlreadySplit { children: n });
+                }
+                if hidden.contains(&r.id) {
+                    return Err(super::Ineligible::DecomposedOutOfView);
                 }
             }
             let screen = epigraph_core::atomicity::conjunct_screen(&r.content);
