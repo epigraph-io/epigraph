@@ -163,11 +163,15 @@ pub struct RewireSummary {
 /// that starts at 0 and advances by each page's
 /// [`RewireSummary::persisting`] (skipped_non_epistemic + unchanged +
 /// failed), which the
-/// binary prints as the next offset. The run is done when a page makes no
-/// progress ([`RewireSummary::made_progress`] is false), NOT when `eligible`
-/// reaches 0: repeating offset 0 alone stalls once N persisting rows lead the
-/// order. Plain `--offset N, 2N, ...` paging skips rows, because rewritten
-/// rows leave the selection.
+/// binary prints as the next offset. The run is done when a page selects
+/// fewer than N rows ([`RewireSummary::is_last_page`]): every row left in the
+/// selection was on it. A page that rewrote or removed nothing
+/// ([`RewireSummary::made_progress`] is false) is NOT the end: on a mostly
+/// converged corpus a full page can be all `unchanged` rows, and rows later
+/// in the order still wait behind it at the advanced offset. Repeating offset
+/// 0 alone stalls once N persisting rows lead the order, and plain
+/// `--offset N, 2N, ...` paging skips rows, because rewritten rows leave the
+/// selection.
 ///
 /// The `e.signer_id` fallback is reached only when the stored row's
 /// `source_agent_id` is NULL (the column is nullable). It is kept, unlike in
@@ -1537,6 +1541,15 @@ impl RewireSummary {
     #[must_use]
     pub fn persisting(&self) -> usize {
         self.skipped_non_epistemic + self.unchanged + self.failed
+    }
+
+    /// Whether this was the last page of a `--limit limit` run: it selected
+    /// fewer rows than the limit, so nothing in the selection lies past it
+    /// (`limit == 0` is one unlimited page). Not [`Self::made_progress`]: a
+    /// full page of persisting rows has more rows behind it.
+    #[must_use]
+    pub fn is_last_page(&self, limit: usize) -> bool {
+        limit == 0 || self.eligible < limit
     }
 
     /// Whether this page rewrote or removed any edge factor.

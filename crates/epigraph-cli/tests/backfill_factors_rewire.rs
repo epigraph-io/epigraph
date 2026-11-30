@@ -773,6 +773,82 @@ async fn an_identical_rewire_is_counted_unchanged_and_persisting(pool: PgPool) {
     );
 }
 
+/// Review of backlog d36606ef: with identical re-wires counted `unchanged`
+/// (persisting), a full page can rewrite nothing and still not be the end.
+/// Two edges, `--limit 1`: the first in the selection's order already holds
+/// what a wire derives, the second is stale. Page 1 makes no progress but is
+/// NOT the last page; the next `--offset` reaches the stale edge and rewires
+/// it; the page after that selects nothing and is the last.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_page_of_unchanged_rows_is_not_the_last_page(pool: PgPool) {
+    let a = seed_world(&pool, "page-a").await;
+    let b = seed_world(&pool, "page-b").await;
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let converge = run_rewire_phase(&pool, &viewer, &RewireOptions::default())
+        .await
+        .expect("converge both edges");
+    assert_eq!(converge.rewired, 2, "CALIBRATION: {converge:?}");
+    let (first, second) = if a.edge < b.edge {
+        (a.edge, b.edge)
+    } else {
+        (b.edge, a.edge)
+    };
+    sqlx::query(
+        "UPDATE mass_functions SET created_at = now() - interval '1 day' \
+          WHERE slot_kind = 'edge' AND slot_id = ANY($1)",
+    )
+    .bind(vec![first, second])
+    .execute(&pool)
+    .await
+    .expect("backdate both edge rows");
+    sqlx::query(
+        "UPDATE mass_functions SET masses = $2::jsonb \
+          WHERE slot_kind = 'edge' AND slot_id = $1",
+    )
+    .bind(second)
+    .bind(STALE_PRE_401)
+    .execute(&pool)
+    .await
+    .expect("make the second edge's row stale again");
+    let cutoff: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT now() - interval '1 hour'")
+            .fetch_one(&pool)
+            .await
+            .expect("cutoff");
+    let page = |offset: usize| RewireOptions {
+        limit: 1,
+        offset,
+        written_before: Some(cutoff),
+        ..RewireOptions::default()
+    };
+
+    let p1 = run_rewire_phase(&pool, &viewer, &page(0))
+        .await
+        .expect("page 1");
+    assert_eq!((p1.eligible, p1.unchanged, p1.rewired), (1, 1, 0), "{p1:?}");
+    assert!(!p1.made_progress(), "{p1:?}");
+    assert!(
+        !p1.is_last_page(1),
+        "a full page of unchanged rows is not the end: {p1:?}"
+    );
+
+    let p2 = run_rewire_phase(&pool, &viewer, &page(p1.persisting()))
+        .await
+        .expect("page 2");
+    assert_eq!((p2.eligible, p2.rewired), (1, 1), "{p2:?}");
+    assert_close(
+        mass(&edge_rows(&pool, second).await[0].1, "~0,1"),
+        0.48,
+        "the stale edge behind the unchanged page is rewired",
+    );
+
+    let p3 = run_rewire_phase(&pool, &viewer, &page(p1.persisting() + p2.persisting()))
+        .await
+        .expect("page 3");
+    assert_eq!(p3.eligible, 0, "{p3:?}");
+    assert!(p3.is_last_page(1), "{p3:?}");
+}
+
 /// A stored edge-factor row whose relationship now maps to no epistemic
 /// restriction (`cites`) is left untouched and counted, and it PERSISTS in the
 /// selection: paging must step past it (`RewireSummary::persisting`), or a
