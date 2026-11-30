@@ -5960,36 +5960,6 @@ the commit that closes it. No block is open.
   pg_size_pretty(pg_total_relation_size('mass_functions')) FROM mass_functions`, and apply in a
   quiet window. **Applied to throwaway databases only, NOT to any deployed
   database.**
-- **374**: `edges_decomposes_to_root_attach_guard` (backlog bf139ec8). One SECURITY INVOKER
-  `BEFORE INSERT OR UPDATE OF source_id, source_type, target_id, target_type, relationship,
-  valid_to` row trigger on `edges` (`epigraph_edges_decomposes_to_root_attach_guard()`,
-  `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC). It refuses `DCR01` (42501) an in-force
-  `decomposes_to` edge (any spelling) from a claim to a claim, INSERTED by a session that is not
-  `epigraph_bypass()`, or MOVED (an endpoint or the relationship changed) or REVIVED (out of force
-  to in force) by an UPDATE of a session that is not `epigraph_session_is_privileged_writer()` (the
-  predicate the supersede, dedup and consolidate cascades already require), when the target has no
-  in-force PUBLIC `decomposes_to` in-edge from a current PUBLIC claim other than the row itself
-  (the role rule's root test over the parents every reader sees) and the session does not write
-  the target's group (115's `epigraph_session_writes_node`). It closes the ATTACH-TIME write of
-  the residual `claim_role.rs`'s `is_procedural!` documented: a stamped workflow root attached
-  above another group's ordinary root made that whole tree procedural for every reader. Decomposing
-  your own claim into atoms you wrote, attaching under a node with a public parent, attaching above a
-  root of a group you write, a retraction and a properties merge stay open. Not judged: existing
-  rows; a node that BECOMES a root later (its group retires, privatizes or supersedes its only
-  public parent after an outsider attached under it); an attach deeper than the role walk's
-  `ROLE_MAX_DEPTH` below its ordinary root. A world-owned public root can no longer be attached
-  above by any non-privileged session, since no session writes the world group.
-  `DCR01` is registered in `epigraph_db::refusal_codes` (`DECOMPOSES_TO_ROOT_ATTACH_REFUSED`) and
-  answered by `From<sqlx::Error>` for every caller as the authority refusal (HTTP 403);
-  `decompose_claims` skips and reports the refused atom (`REFUSED-ATTACH`) and wires the rest.
-  Pinned by `epigraph-db/tests/claim_role.rs` (the attach, re-point, revival and private-parent
-  cases on the app role) and `epigraph-cli/tests/decompose_claims_as_agent.rs` (the per-atom
-  report). Undo: `docs/runbooks/374-undo.sql`. **Deploy: HOLD** until the pre-deploy breakdown and
-  the expected refusal rate of backlog bf139ec8 are recorded (non-privileged `decomposes_to` writes
-  onto a claim with no public parent in a group the writer does not write: the decompose runner's
-  `if_not_exists` dedup onto an existing standalone claim, a document or workflow ingest reusing an
-  existing claim, a cross-group attach under a privately parented node). **Applied to throwaway
-  databases only, NOT to any deployed database.**
 - **375**: `claims_embedding_outbox` (backlog ccb47d69, split 1/3 of 9a4af27e). A claim's vector
   is written after its insert commits, best-effort, so a lost embed left `is_current AND embedding
   IS NULL` with nothing durable recording the debt. Adds `epigraph_enqueue_claim_embedding()`
