@@ -35,7 +35,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ("crates/epigraph-cli/src/bin/hypothesis.rs", "promote", 1, "SPEC §4.1 W13: CLI copy_to_frame on promotion; PR-W4"),
     // --- epigraph-db --------------------------------------------------------
     ("crates/epigraph-db/src/repos/claim.rs", "const MOVE_BBAS_ONTO_CANONICAL_SQL", 1, "SPEC §4.1 W14: dedup moves a duplicate's BBAs onto its canonical; PR-L1c never moves rows onto a compound"),
-    ("crates/epigraph-db/src/repos/claim.rs", "repair_marked_duplicate", 1, "SPEC §4.1 W14: dedup repair re-points BBAs; PR-L1c"),
+    ("crates/epigraph-db/src/repos/claim.rs", "repair_marked_duplicate", 2, "SPEC §4.1 W14: dedup repair re-points BBAs, and re-keys a duplicate's live unslotted row onto the ('dedup_moved', dup) slot before the shared move when the canonical holds its key only with a retracted row (migration 372, backlog f592b351; never on a compound canonical); PR-L1c"),
     ("crates/epigraph-db/src/repos/claim.rs", "reverse_marked_duplicate", 4, "SPEC §4.1 W14: undoing a dedup moves BBAs back; PR-L1c"),
     ("crates/epigraph-db/src/repos/edge.rs", "remove_withdrawn_edge_bbas_conn", 1, "SPEC §4.2: edge withdrawal deletes the edge's factor BBAs (a lifecycle act on the target atom)"),
     ("crates/epigraph-db/src/repos/edge.rs", "withdraw_edge_bbas_conn", 1, "SPEC §4.2: edge withdrawal deletes the edge's factor BBAs (a lifecycle act on the target atom)"),

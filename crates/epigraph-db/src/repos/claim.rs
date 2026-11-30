@@ -1031,6 +1031,23 @@ pub struct DedupRepair {
     /// retracted row holds its key (ruling R-103), so the copy can neither
     /// move onto it nor be dropped in its favour.
     pub kept_on_duplicate_by_retracted_holder: Vec<Uuid>,
+    /// The duplicate's LIVE non-edge rows (part 3) whose key the canonical
+    /// holds only with a RETRACTED row, moved onto the canonical RE-KEYED on
+    /// the slot `('dedup_moved', <duplicate>)` (migration 372, backlog
+    /// f592b351): the retracted row keeps its key, and the live evidence is
+    /// folded on the canonical instead of on no claim. Each is also in
+    /// [`Self::pooled_bbas`]; the revert record names its original key.
+    pub rekeyed_bbas: Vec<Uuid>,
+    /// The duplicate's LIVE non-edge rows whose key the canonical holds only
+    /// with a RETRACTED row but which cannot be re-keyed, left on the
+    /// duplicate (they are in [`Self::kept_on_duplicate`] too): a row that
+    /// already carries a perspective or a slot (migration 267 allows one of
+    /// the two, never both), an unslotted `edge_factor` row, whose cache
+    /// admissibility is read off its having no perspective and no slot, or a
+    /// row with no source agent. Also every live row ALREADY on a
+    /// `dedup_moved` slot: an earlier repair moved it onto this claim, and no
+    /// later repair moves it again (its own un-mark expects it here).
+    pub live_rows_left_on_duplicate: Vec<Uuid>,
     /// The canonical has an in-force `decomposes_to` out-edge, so nothing was
     /// pooled onto it.
     pub canonical_is_compound: bool,
@@ -1053,6 +1070,26 @@ pub struct MovedBba {
     pub visibility: String,
     /// Its `writer_owned` on the duplicate.
     pub writer_owned: bool,
+    /// Set when the repair RE-KEYED the row onto the canonical's
+    /// `('dedup_moved', <duplicate>)` slot (migration 372, backlog f592b351):
+    /// the key columns it had on the duplicate, which an un-mark restores.
+    /// Absent from a record written before 372 and for every row moved at
+    /// its own key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(skip)]
+    pub rekeyed_from: Option<BbaKeyColumns>,
+}
+
+/// The key columns of a BBA besides (claim, frame, source agent): what a
+/// re-keyed row had on the duplicate ([`MovedBba::rekeyed_from`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BbaKeyColumns {
+    /// `perspective_id`.
+    pub perspective_id: Option<Uuid>,
+    /// `slot_kind`.
+    pub slot_kind: Option<String>,
+    /// `slot_id`.
+    pub slot_id: Option<Uuid>,
 }
 
 /// An edge the dedup repair re-pointed, with its tenancy before the move (the
@@ -9393,7 +9430,9 @@ impl ClaimRepository {
     ///   row of `update_with_evidence` or `report_workflow_outcome`. An
     ///   `auto_wire` row with neither is a creation BBA (`submit_claim`,
     ///   `memorize`, batch ingest), the claim's prior, which no live writer
-    ///   counts.
+    ///   counts. A `dedup_moved` slot (migration 372) is not a slot here: it
+    ///   is a creation row a dedup repair re-keyed onto its canonical past a
+    ///   retracted row, still the prior it was.
     ///
     /// The hypothesis index is the claim's CURRENT `claim_frames` index on the
     /// row's frame (`None` when it has none; such a row counts nothing).
@@ -9423,7 +9462,9 @@ impl ClaimRepository {
                     AND {not_retracted} AND NOT {cached} \
                     AND (mf.combination_method = ANY($2::text[]) \
                          OR (mf.combination_method = 'auto_wire' \
-                             AND (mf.perspective_id IS NOT NULL OR mf.slot_id IS NOT NULL))) \
+                             AND (mf.perspective_id IS NOT NULL \
+                                  OR (mf.slot_id IS NOT NULL \
+                                      AND mf.slot_kind IS DISTINCT FROM 'dedup_moved')))) \
                     /* {{VISIBILITY:mf}} */ \
                   ORDER BY mf.created_at, mf.id"
             ),
@@ -14650,6 +14691,8 @@ async fn repair_marked_duplicate(
              SELECT mf.id FROM mass_functions mf
               WHERE mf.claim_id = $2 AND {poolable_sql}
                 AND NOT EXISTS ({CANONICAL_HOLDS_KEY_SQL})
+                AND NOT EXISTS ({CANONICAL_HOLDS_LIVE_TWIN_SQL})
+                AND mf.slot_kind IS DISTINCT FROM 'dedup_moved'
               ORDER BY mf.id"#
         ))
         .bind(canon_uuid)
@@ -14657,8 +14700,55 @@ async fn repair_marked_duplicate(
         .fetch_all(&mut *conn)
         .await?
     };
+    // Backlog f592b351: the duplicate's LIVE poolable rows whose key the
+    // canonical holds only with a RETRACTED row, and of whose view the
+    // canonical holds no live twin (`CANONICAL_HOLDS_LIVE_TWIN_SQL`: a live
+    // row at the key, or, for an unslotted row, a live `dedup_moved` row of
+    // the same source and frame an earlier repair moved there). The retracted
+    // row keeps its key (ruling R-103); a row with no perspective, no slot and
+    // a source agent moves anyway, re-keyed onto the slot ('dedup_moved',
+    // dup) (part 3), and every other such row stays on the duplicate and is
+    // reported. An unslotted `edge_factor` row stays too: the cache
+    // admissibility rule (`derivation_scope::cache_admissible_predicate`,
+    // mirrored by migration 267's foreign-cache definer) admits it for having
+    // no perspective and no slot, so a slot would change how it is folded.
+    // A live row already on a `dedup_moved` slot is reported here as well: it
+    // never moves again (part 3), so the chain D -> C -> E cannot give E a
+    // second view of its source, and D's un-mark still finds it on C.
+    let (rekeyable, live_rows_left_on_duplicate): (Vec<Uuid>, Vec<Uuid>) = if canonical_is_compound
+    {
+        (Vec::new(), Vec::new())
+    } else {
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+             SELECT mf.id,
+                    (mf.perspective_id IS NULL AND mf.slot_kind IS NULL
+                     AND mf.source_agent_id IS NOT NULL
+                     AND mf.combination_method IS DISTINCT FROM 'edge_factor')
+               FROM mass_functions mf
+              WHERE mf.claim_id = $2 AND {poolable_sql} AND mf.retracted_at IS NULL
+                AND ((EXISTS ({CANONICAL_HOLDS_KEY_SQL})
+                      AND NOT EXISTS ({CANONICAL_HOLDS_LIVE_TWIN_SQL}))
+                     OR mf.slot_kind = 'dedup_moved')
+              ORDER BY mf.id"#
+        ))
+        .bind(canon_uuid)
+        .bind(dup_uuid)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut rekeyable = Vec::new();
+        let mut left = Vec::new();
+        for (id, can_rekey) in rows {
+            if can_rekey {
+                rekeyable.push(id);
+            } else {
+                left.push(id);
+            }
+        }
+        (rekeyable, left)
+    };
 
-    if !retargeted_ids.is_empty() || !poolable.is_empty() {
+    if !retargeted_ids.is_empty() || !poolable.is_empty() || !rekeyable.is_empty() {
         // `canonical` must be assigned to every frame whose BBAs it is about
         // to inherit, or the frame-scoped read paths
         // (`claim_frames.hypothesis_index`) would not see them. The copy is
@@ -14825,10 +14915,18 @@ async fn repair_marked_duplicate(
     // (migration 114). Three kinds stay on the duplicate, and are reported:
     //
     // * a row whose (frame, source agent, perspective, slot) key the canonical
-    //   already holds: the same source's view of the same proposition, which
-    //   pooling would count twice; the canonical keeps its own and the
-    //   duplicate's copy is KEPT (not dropped, unlike part 2's edge rule), so
-    //   nothing is destroyed and an un-mark has nothing to restore;
+    //   already holds with a LIVE row: the same source's view of the same
+    //   proposition, which pooling would count twice; the canonical keeps its
+    //   own and the duplicate's copy is KEPT (not dropped, unlike part 2's
+    //   edge rule), so nothing is destroyed and an un-mark has nothing to
+    //   restore. The same holds where the canonical's live row with that
+    //   view sits on a `dedup_moved` slot (an earlier repair moved it there).
+    //   Where the canonical's row at the key is RETRACTED and no live twin
+    //   exists, a row with no perspective and no slot moves re-keyed on
+    //   ('dedup_moved', dup) (`rekeyable` above, migration 372); any other
+    //   stays, reported in `live_rows_left_on_duplicate`;
+    // * a row already on a `dedup_moved` slot: never moved again (a chain
+    //   D -> C -> E leaves D's row on C, where D's un-mark looks for it);
     // * an `attributed_v1` row: under atom-level belief those are re-derived
     //   by the attributor for the canonical, never moved;
     // * every row, when the canonical is a compound (above).
@@ -14837,8 +14935,36 @@ async fn repair_marked_duplicate(
     // moved BBA keeps citing its row through `evidence_id`, and the canonical
     // reaches them through the identity edge.
     let mut pooled_bbas: Vec<Uuid> = Vec::new();
-    if !poolable.is_empty() {
-        let pooled: Vec<MovedBba> = sqlx::query_as(&format!(
+    // The re-key happens on the duplicate first (its key there, (dup, frame,
+    // agent, -, 'dedup_moved', dup), is free: the row had no slot), so the
+    // shared move below carries it to the canonical without colliding with
+    // the retracted holder.
+    let mut rekeyed_bbas: Vec<Uuid> = if rekeyable.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+             UPDATE mass_functions mf
+                SET slot_kind = 'dedup_moved', slot_id = $1
+              WHERE mf.claim_id = $1 AND mf.id = ANY($2)
+                AND mf.perspective_id IS NULL AND mf.slot_kind IS NULL
+                AND mf.source_agent_id IS NOT NULL
+                AND mf.retracted_at IS NULL
+             RETURNING mf.id"#,
+        )
+        .bind(dup_uuid)
+        .bind(&rekeyable)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    rekeyed_bbas.sort_unstable();
+    let to_pool: Vec<Uuid> = poolable
+        .iter()
+        .chain(rekeyed_bbas.iter())
+        .copied()
+        .collect();
+    if !to_pool.is_empty() {
+        let mut pooled: Vec<MovedBba> = sqlx::query_as(&format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
              WITH before AS (
                  SELECT b.id, b.owner_group_id, b.visibility::text AS visibility, b.writer_owned
@@ -14848,9 +14974,18 @@ async fn repair_marked_duplicate(
         ))
         .bind(canon_uuid)
         .bind(dup_uuid)
-        .bind(&poolable)
+        .bind(&to_pool)
         .fetch_all(&mut *conn)
         .await?;
+        for m in &mut pooled {
+            if rekeyed_bbas.binary_search(&m.id).is_ok() {
+                m.rekeyed_from = Some(BbaKeyColumns {
+                    perspective_id: None,
+                    slot_kind: None,
+                    slot_id: None,
+                });
+            }
+        }
         pooled_bbas = pooled.iter().map(|m| m.id).collect();
         pooled_bbas.sort_unstable();
         moved_rows.extend(pooled);
@@ -14861,7 +14996,9 @@ async fn repair_marked_duplicate(
           WHERE mf.claim_id = $2
             AND (mf.slot_kind IS DISTINCT FROM 'edge'
                  OR NOT EXISTS (SELECT 1 FROM edges e WHERE e.id = mf.slot_id))
-            AND ($3 OR NOT {poolable_sql} OR EXISTS ({CANONICAL_HOLDS_KEY_SQL}))
+            AND ($3 OR NOT {poolable_sql} OR EXISTS ({CANONICAL_HOLDS_KEY_SQL})
+                 OR EXISTS ({CANONICAL_HOLDS_LIVE_TWIN_SQL})
+                 OR mf.slot_kind = 'dedup_moved')
           ORDER BY mf.id"#
     ))
     .bind(canon_uuid)
@@ -14996,6 +15133,8 @@ async fn repair_marked_duplicate(
         pooled_bbas,
         kept_on_duplicate,
         kept_on_duplicate_by_retracted_holder,
+        rekeyed_bbas,
+        live_rows_left_on_duplicate,
         canonical_is_compound,
         revert: DedupRevert {
             identity_edge,
@@ -15216,6 +15355,11 @@ async fn reverse_marked_duplicate(
     // the slot is a later write: the row stays where it is (drifted). So is a
     // RETRACTED cached row (migration 184): it is kept for audit and holds its
     // key (rulings R-79, R-103), so the input it blocks is reported drifted.
+    //
+    // A row the repair RE-KEYED onto the canonical's ('dedup_moved', dup)
+    // slot (`MovedBba::rekeyed_from`, migration 372, backlog f592b351) goes
+    // back to the key it had on the duplicate, and both tests above read
+    // that key; it returns only while it is still on that dedup slot.
     let moved_ids: Vec<Uuid> = record.moved_bbas.iter().map(|m| m.id).collect();
     let moved_json =
         serde_json::to_value(&record.moved_bbas).map_err(|e| DbError::InvalidData {
@@ -15225,19 +15369,24 @@ async fn reverse_marked_duplicate(
         out.cleared_cached_rows = sqlx::query(&format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
              DELETE FROM mass_functions k
-              USING mass_functions m
+              USING mass_functions m,
+                    jsonb_to_recordset($3) AS r(id uuid, rekeyed_from jsonb)
               WHERE k.claim_id = $2 AND {} AND k.retracted_at IS NULL
-                AND m.id = ANY($3) AND m.claim_id = ANY($1)
+                AND m.id = r.id AND m.claim_id = ANY($1)
                 AND m.frame_id = k.frame_id
                 AND m.source_agent_id IS NOT DISTINCT FROM k.source_agent_id
-                AND m.perspective_id IS NOT DISTINCT FROM k.perspective_id
-                AND m.slot_kind IS NOT DISTINCT FROM k.slot_kind
-                AND m.slot_id IS NOT DISTINCT FROM k.slot_id"#,
+                AND (CASE WHEN r.rekeyed_from IS NULL THEN m.perspective_id
+                          ELSE (r.rekeyed_from->>'perspective_id')::uuid END,
+                     CASE WHEN r.rekeyed_from IS NULL THEN m.slot_kind
+                          ELSE r.rekeyed_from->>'slot_kind' END,
+                     CASE WHEN r.rekeyed_from IS NULL THEN m.slot_id
+                          ELSE (r.rekeyed_from->>'slot_id')::uuid END)
+                    IS NOT DISTINCT FROM (k.perspective_id, k.slot_kind, k.slot_id)"#,
             crate::repos::mass_function::cached_combination_predicate("k.")
         ))
         .bind(&chain)
         .bind(dup_uuid)
-        .bind(&moved_ids)
+        .bind(&moved_json)
         .execute(&mut *conn)
         .await?
         .rows_affected();
@@ -15250,17 +15399,31 @@ async fn reverse_marked_duplicate(
                     visibility = CASE WHEN d.visibility::text = 'public'
                                       THEN r.visibility ELSE d.visibility END,
                     writer_owned = CASE WHEN d.visibility::text = 'public'
-                                        THEN r.writer_owned ELSE false END
+                                        THEN r.writer_owned ELSE false END,
+                    perspective_id = CASE WHEN r.rekeyed_from IS NULL THEN mf.perspective_id
+                                          ELSE (r.rekeyed_from->>'perspective_id')::uuid END,
+                    slot_kind = CASE WHEN r.rekeyed_from IS NULL THEN mf.slot_kind
+                                     ELSE r.rekeyed_from->>'slot_kind' END,
+                    slot_id = CASE WHEN r.rekeyed_from IS NULL THEN mf.slot_id
+                                   ELSE (r.rekeyed_from->>'slot_id')::uuid END
                FROM jsonb_to_recordset($3)
-                    AS r(id uuid, owner_group_id uuid, visibility text, writer_owned boolean),
+                    AS r(id uuid, owner_group_id uuid, visibility text, writer_owned boolean,
+                         rekeyed_from jsonb),
                     claims d
               WHERE d.id = $2 AND mf.id = r.id AND mf.claim_id = ANY($1)
+                AND (r.rekeyed_from IS NULL
+                     OR (mf.slot_kind = 'dedup_moved' AND mf.slot_id = $2))
                 AND NOT EXISTS (SELECT 1 FROM mass_functions k
                                  WHERE k.claim_id = $2 AND k.frame_id = mf.frame_id
                                    AND k.source_agent_id IS NOT DISTINCT FROM mf.source_agent_id
-                                   AND k.perspective_id IS NOT DISTINCT FROM mf.perspective_id
-                                   AND k.slot_kind IS NOT DISTINCT FROM mf.slot_kind
-                                   AND k.slot_id IS NOT DISTINCT FROM mf.slot_id)
+                                   AND (k.perspective_id, k.slot_kind, k.slot_id)
+                                       IS NOT DISTINCT FROM
+                                       (CASE WHEN r.rekeyed_from IS NULL THEN mf.perspective_id
+                                             ELSE (r.rekeyed_from->>'perspective_id')::uuid END,
+                                        CASE WHEN r.rekeyed_from IS NULL THEN mf.slot_kind
+                                             ELSE r.rekeyed_from->>'slot_kind' END,
+                                        CASE WHEN r.rekeyed_from IS NULL THEN mf.slot_id
+                                             ELSE (r.rekeyed_from->>'slot_id')::uuid END))
              RETURNING mf.id"#,
         )
         .bind(&chain)
@@ -15571,14 +15734,35 @@ fn poolable_bba_sql() -> String {
     )
 }
 
-/// The canonical (`$1`) already holds a row under the duplicate row `mf`'s
-/// `mass_functions_unique_per_key` key (migrations 034, 267).
+/// The canonical (`$1`) already holds a row, LIVE or RETRACTED, under the
+/// duplicate row `mf`'s `mass_functions_unique_per_key` key (migrations 034,
+/// 267): the key is taken, so `mf` cannot move there at its own key.
 const CANONICAL_HOLDS_KEY_SQL: &str = "SELECT 1 FROM mass_functions k \
       WHERE k.claim_id = $1 AND k.frame_id = mf.frame_id \
         AND k.source_agent_id IS NOT DISTINCT FROM mf.source_agent_id \
         AND k.perspective_id IS NOT DISTINCT FROM mf.perspective_id \
         AND k.slot_kind IS NOT DISTINCT FROM mf.slot_kind \
         AND k.slot_id IS NOT DISTINCT FROM mf.slot_id";
+
+/// The canonical (`$1`) already holds a LIVE row with the duplicate row
+/// `mf`'s view (backlog f592b351): the canonical already counts that source's
+/// view, so `mf` stays. Either a live row at `mf`'s own key, or, when `mf` is
+/// an unslotted row with no perspective (or one on a `dedup_moved` slot,
+/// which every reader folds as unslotted), a live row of the same source and
+/// frame with no perspective whose slot is none or `dedup_moved`: the set
+/// migration 372's `mass_functions_one_live_unslotted_per_source` keeps to
+/// one row. A key the canonical holds only with a retracted row counts
+/// nothing there, and the repair re-keys the duplicate's row past it.
+const CANONICAL_HOLDS_LIVE_TWIN_SQL: &str = "SELECT 1 FROM mass_functions k \
+      WHERE k.claim_id = $1 AND k.frame_id = mf.frame_id \
+        AND k.source_agent_id IS NOT DISTINCT FROM mf.source_agent_id \
+        AND k.retracted_at IS NULL \
+        AND ((k.perspective_id IS NOT DISTINCT FROM mf.perspective_id \
+              AND k.slot_kind IS NOT DISTINCT FROM mf.slot_kind \
+              AND k.slot_id IS NOT DISTINCT FROM mf.slot_id) \
+             OR (mf.perspective_id IS NULL AND k.perspective_id IS NULL \
+                 AND (mf.slot_kind IS NULL OR mf.slot_kind = 'dedup_moved') \
+                 AND (k.slot_kind IS NULL OR k.slot_kind = 'dedup_moved')))";
 
 #[cfg(test)]
 mod hybrid_candidates_tests {

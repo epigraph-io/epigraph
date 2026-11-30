@@ -22,7 +22,8 @@
 //! rewritten. A full refresh of every edge factor it selects; see
 //! `epigraph_cli::backfill_factors` for the selection rules and the paging
 //! idiom (fixed `--written-before`, `--limit N`, `--offset` advanced by the
-//! printed `next --offset`, done when a page makes no progress).
+//! printed `next --offset`, done when a page selects fewer than `--limit`
+//! rows, which it prints as the last page).
 //!
 //! Targeted rewire (`--phase rewire-edges --sources-from-waves <wave files>`,
 //! R-176(2) / R-177(4) class E): only the edges sourced at the claims the
@@ -351,8 +352,10 @@ async fn run(
         };
         let summary = run_rewire_phase(&pool, viewer, &opts).await?;
         println!("rewire-edges phase: {summary}");
-        if !cli.dry_run && summary.eligible > 0 {
-            // Skipped-non-epistemic and failed rows stay selected; the next
+        if !cli.dry_run && summary.is_last_page(limit) {
+            println!("rewire-edges paging: last page (fewer than --limit rows selected)");
+        } else if !cli.dry_run && summary.eligible > 0 {
+            // Skipped-non-epistemic, unchanged and failed rows stay selected; the next
             // page must step past them or it reselects them forever.
             println!(
                 "rewire-edges paging: next --offset {} (same --written-before)",

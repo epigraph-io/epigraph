@@ -352,6 +352,20 @@ impl From<sqlx::Error> for DbError {
                     message: crate::repos::edge::SHIFTED_TO_PAIR_REFUSAL.to_string(),
                 }
             }
+            // 23505 on migration 372's one-live-unslotted-view index: a
+            // designed refusal of state (the source already has a live
+            // unslotted view of the claim on that frame, possibly one a dedup
+            // repair moved there), with its own text, as 358's arm above.
+            sqlx::Error::Database(db_err)
+                if db_err.is_unique_violation()
+                    && db_err.constraint()
+                        == Some(crate::repos::mass_function::ONE_LIVE_UNSLOTTED_INDEX) =>
+            {
+                Self::Refused {
+                    kind: RefusalKind::State,
+                    message: crate::repos::mass_function::ONE_LIVE_UNSLOTTED_REFUSAL.to_string(),
+                }
+            }
             // Check for unique constraint violations
             sqlx::Error::Database(db_err) if db_err.is_unique_violation() => Self::DuplicateKey {
                 entity: "entity".to_string(),

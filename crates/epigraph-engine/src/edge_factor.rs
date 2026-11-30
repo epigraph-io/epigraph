@@ -1280,11 +1280,18 @@ pub fn is_known_evidence_type_key_in(key: &str, profile: &BeliefProfile) -> bool
 /// does. Every known tag is lowercase, so a known tag folds the same way in
 /// both.
 ///
-/// `intra_methodological_overlap` is left out on purpose: no write path emits
-/// it yet, and it is 28 characters against the column's `varchar(20)`
-/// (migration 045; `epigraph-mcp`'s `LOCALITY_TAG_MAX_CHARS`), so storing it
-/// fails.
-pub const KNOWN_LOCALITY_TAGS: &[&str] = &["cross", "intra", "intra_self_cite", "unknown"];
+/// `intra_methodological_overlap` (28 characters) is the tag a non-DOI intra
+/// heuristic is to write (backlog 14c03c71). Migration 228 widened the column
+/// from 045's `varchar(20)` to `varchar(64)` (`epigraph-mcp`'s
+/// `LOCALITY_TAG_MAX_CHARS`), so it is stored as given, and the fold treats it
+/// as intra because it begins with `intra`.
+pub const KNOWN_LOCALITY_TAGS: &[&str] = &[
+    "cross",
+    "intra",
+    "intra_methodological_overlap",
+    "intra_self_cite",
+    "unknown",
+];
 
 /// Whether `tag` is in [`KNOWN_LOCALITY_TAGS`]. A tag outside it is stored
 /// as given and never refused: a misspelt intra tag (`self-cite`) just

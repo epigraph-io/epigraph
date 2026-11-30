@@ -208,17 +208,19 @@ async fn each_rest_write_reports_whether_it_inserted_deduplicated_or_replaced(
         "an unchanged write says so: {again}"
     );
     assert_eq!(stored(&w.pool, &again["mass_function_id"]).await, first_row);
-    // What the warning promises about the row: the upsert still rewrites it,
-    // so its created_at (which latest-row readers order by) moves forward.
-    assert!(
-        created_at(&w.pool, &again["mass_function_id"]).await > first_created,
-        "an unchanged write still refreshes the row's created_at, as its warning says"
+    // What the warning promises about the row (backlog d36606ef): an
+    // identical write leaves it as stored, so its created_at (which
+    // latest-row readers and the cache-owner election order by) stays.
+    assert_eq!(
+        created_at(&w.pool, &again["mass_function_id"]).await,
+        first_created,
+        "an unchanged write keeps the row's created_at, as its warning says"
     );
     assert!(
         warnings(&again)
             .iter()
-            .any(|x| x.contains("created_at is refreshed")),
-        "the warning says the row's created_at moved: {again}"
+            .any(|x| x.contains("created_at is kept")),
+        "the warning says the row's created_at stayed: {again}"
     );
 
     // The same raw masses at another reliability store other masses: a

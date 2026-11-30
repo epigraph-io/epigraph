@@ -753,3 +753,135 @@ async fn an_unmark_does_not_reinsert_a_snapshot_row_over_a_retracted_key(pool: P
         "calibration: the un-mark itself landed (the duplicate is current again)"
     );
 }
+
+/// `(claim_id, slot_kind, slot_id)` of one row.
+async fn key_of(pool: &PgPool, id: Uuid) -> (Uuid, Option<String>, Option<Uuid>) {
+    sqlx::query_as("SELECT claim_id, slot_kind, slot_id FROM mass_functions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|e| panic!("read the key of mass function {id}: {e}"))
+}
+
+async fn cached_belief(pool: &PgPool, id: Uuid) -> Option<f64> {
+    sqlx::query_scalar("SELECT belief FROM claims WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("read the claim's cached belief")
+}
+
+/// Backlog f592b351 through the administrative cascade, on the maintenance
+/// session: the canonical holds the author's unscoped key on the frame only
+/// with a RETRACTED row, and the duplicate holds a LIVE row at that key. The
+/// repair re-keys the live row onto the canonical's `('dedup_moved', dup)`
+/// slot, so the canonical's RECOMPUTED belief counts it (before, it was left
+/// on the duplicate and the canonical folded nothing); the retracted row
+/// stays retracted. The un-mark puts the row back on the duplicate at its
+/// original key (no slot).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dedup_re_keys_a_live_row_past_a_retracted_holder_and_the_unmark_restores_its_key(
+    pool: PgPool,
+) {
+    let maint = maintenance(&pool).await;
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let (author, g) = fixture::seed_agent_with_group(&pool, "f592b351").await;
+    let canonical = claim(&pool, author, g, "f592b351 canonical").await;
+    let dup = claim(&pool, author, g, "f592b351 duplicate").await;
+    let f = FrameRepository::create(
+        &pool,
+        "binary_truth",
+        Some("f592b351"),
+        &["TRUE".to_string(), "FALSE".to_string()],
+    )
+    .await
+    .expect("frame")
+    .id;
+    for c in [canonical, dup] {
+        sqlx::query(
+            "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0)",
+        )
+        .bind(c)
+        .bind(f)
+        .execute(&pool)
+        .await
+        .expect("bind the claim to the frame");
+    }
+    let held = bba(&pool, canonical, f, Some(author), None, None).await;
+    retract_through_definer(&pool, held).await;
+    let input = bba(&pool, dup, f, Some(author), None, None).await;
+
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        ClaimRepository::mark_duplicate_act_conn(
+            &mut conn,
+            ClaimId::from_uuid(dup),
+            ClaimId::from_uuid(canonical),
+        )
+        .await
+        .expect("the dedup act");
+    }
+    let mut conn = maint.acquire().await.expect("acquire maintenance");
+    let mark = CascadeTrigger::new(
+        CascadeCause::Dedup,
+        Some(author),
+        None,
+        dup,
+        Some(canonical),
+    );
+    let (status, report) =
+        apply_after_dedup(&mut conn, &viewer, &viewer, &mark, dup, canonical).await;
+    assert!(
+        status.audit_event_id.is_some(),
+        "calibration: the mark's repair applied: {status:?}"
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let belief = cached_belief(&pool, canonical)
+        .await
+        .expect("the canonical's recomputed belief counts the moved row");
+    assert!(
+        (belief - 0.6).abs() < 1e-9,
+        "the canonical's belief is the moved row's TRUE mass: {belief}"
+    );
+    assert_eq!(
+        key_of(&pool, input).await,
+        (canonical, Some("dedup_moved".to_string()), Some(dup)),
+        "the live row moved onto the canonical's dedup slot"
+    );
+    assert_eq!(
+        row_state(&pool, held).await,
+        Some((canonical, true)),
+        "the retracted holder stays retracted on the canonical"
+    );
+    let touched = status.touched.clone().expect("the mark's counts");
+    assert_eq!(
+        (
+            &touched["bbas_rekeyed_onto_dedup_slot"],
+            &touched["bbas_live_left_on_duplicate"]
+        ),
+        (&serde_json::json!(1), &serde_json::json!(0)),
+        "{touched}"
+    );
+
+    let unmark = CascadeTrigger::new(CascadeCause::Undedup, Some(author), None, dup, None);
+    let (outcome, report) = apply_unmark(&mut conn, &viewer, &viewer, &unmark, dup, canonical)
+        .await
+        .expect("the un-mark completes");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let touched = outcome
+        .cascade
+        .touched
+        .clone()
+        .expect("the un-mark's counts");
+    assert_eq!(
+        (&touched["bbas_returned"], &touched["drifted"]),
+        (&serde_json::json!(1), &serde_json::json!(0)),
+        "{touched}"
+    );
+    assert_eq!(
+        key_of(&pool, input).await,
+        (dup, None, None),
+        "the un-mark restores the row to its original key on the duplicate"
+    );
+    assert_eq!(row_state(&pool, held).await, Some((canonical, true)));
+}

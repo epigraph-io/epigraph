@@ -1859,8 +1859,10 @@ pub async fn submit_evidence(
     match write_outcome {
         epigraph_db::bba_write_outcome::BbaWriteOutcome::Unchanged => warnings.push(
             "this BBA is identical to the one this agent already stored for this claim, frame \
-             and perspective_id; its stored values are unchanged (the row's created_at is \
-             refreshed), so the claim's Dempster-Shafer belief did not move on its account, \
+             and perspective_id (every mass within 1e-12); when its values are exactly equal the \
+             stored row is left as it was (its created_at is kept), and a difference below \
+             1e-12 rewrites the row with the new values and a new created_at. Either way the \
+             claim's Dempster-Shafer belief did not move on its account, \
              and bayesian_posterior did not move either (the Beta update counts a stored BBA \
              once)."
                 .to_string(),
