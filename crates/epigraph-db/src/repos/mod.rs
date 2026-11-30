@@ -274,7 +274,7 @@ pub use method::{
 };
 pub use paper::{
     AssertedClaimRow, IngestAssertedClaimRow, PaperAuthorEdge, PaperAuthorListing,
-    PaperIngestPrincipal, PaperRepository, PaperRow, AUTHORED_EXPLICIT_KEY,
+    PaperIngestPrincipal, PaperRepository, PaperRow, SourceDigestSet, AUTHORED_EXPLICIT_KEY,
     AUTHORED_INGESTED_BY_KEY, AUTHORED_NAME_KEY, AUTHORED_PENDING_KEY, AUTHORED_REPLACES_KEY,
     AUTHORED_REPLACES_KEY_RESERVED,
 };

@@ -1695,6 +1695,7 @@ async fn ingest_document_walk_reporting(
         converged_claims_unlabelled: walk.converged_unlabelled,
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
+        source_digest_mismatch: walk.source_digest_mismatch,
     })?;
     Ok((result, tenancy))
 }
@@ -1758,6 +1759,66 @@ struct DocumentWalk {
     embeds_queued: usize,
     claims_ds_wired: Option<usize>,
     ds_frame_id: Option<String>,
+    /// The paper already recorded another source digest
+    /// ([`record_source_digest`]).
+    source_digest_mismatch: Option<SourceDigestMismatch>,
+}
+
+/// The BLAKE3 (plain, unkeyed, lowercase hex) of a Tier-1 extraction's exact
+/// UTF-8 `source_text`: what `papers.source_digest` records (migration 377).
+/// `None` for a Tier-2 extraction (no `source_text`) and for a chunked one
+/// (`source.metadata.chapter_index`): many chunks share one paper row, and a
+/// chunk's text is not the document's, so recording the first chunk's would
+/// make every later chunk read as a different source.
+fn source_digest_of(extraction: &DocumentExtraction) -> Option<String> {
+    // The same test as `effective_pipeline_version`'s per-chapter stamp.
+    if extraction
+        .source
+        .metadata
+        .get("chapter_index")
+        .and_then(serde_json::Value::as_u64)
+        .is_some()
+    {
+        return None;
+    }
+    extraction
+        .source_text
+        .as_deref()
+        .map(|text| blake3::hash(text.as_bytes()).to_hex().to_string())
+}
+
+/// Record a Tier-1 ingest's [`source_digest_of`] on its paper row, on the
+/// walk's transaction, when the row has none
+/// (`PaperRepository::set_source_digest_if_null`). A row that already records
+/// ANOTHER digest keeps it (set once) and the ingest goes on: the answer is
+/// the mismatch, for the response, and a WARN for the detached walk whose
+/// response nobody reads.
+async fn record_source_digest(
+    conn: &mut sqlx::PgConnection,
+    extraction: &DocumentExtraction,
+    paper_id: Uuid,
+    tool_name: &str,
+) -> Result<Option<SourceDigestMismatch>, McpError> {
+    let Some(computed) = source_digest_of(extraction) else {
+        return Ok(None);
+    };
+    match PaperRepository::set_source_digest_if_null(conn, paper_id, &computed)
+        .await
+        .map_err(internal_error)?
+    {
+        epigraph_db::repos::SourceDigestSet::Set
+        | epigraph_db::repos::SourceDigestSet::Unchanged => Ok(None),
+        epigraph_db::repos::SourceDigestSet::Mismatch { stored } => {
+            tracing::warn!(
+                paper = %paper_id,
+                stored = %stored,
+                computed = %computed,
+                "{tool_name}: the paper records another source digest; it keeps the first, \
+                 and this ingest's text is not the one its digest commits to"
+            );
+            Ok(Some(SourceDigestMismatch { stored, computed }))
+        }
+    }
 }
 
 /// The document walk, at `levels`. `group_copy_id` is the id a NEW group copy
@@ -1888,6 +1949,10 @@ async fn walk_document(
     .await
     .map_err(internal_error)?;
     let paper_id = paper.id;
+    // The source digest (migration 377), on this transaction, so a walk that
+    // fails records none.
+    let source_digest_mismatch =
+        record_source_digest(&mut tx, extraction, paper_id, tool_name).await?;
     // The title the row HOLDS, for the response only (backlog 288801f8): the
     // upsert is fill-only, so a re-ingest under another title keeps the stored
     // one. Evidence text and provenance keep the extraction's.
@@ -2545,6 +2610,7 @@ async fn walk_document(
         embeds_queued: queued,
         claims_ds_wired,
         ds_frame_id,
+        source_digest_mismatch,
     })
 }
 
@@ -3062,6 +3128,7 @@ async fn spine_walk(
         converged_claims_unlabelled: walk.converged_unlabelled,
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.paragraphs_new == 0 && walk.paragraphs_converged > 0,
+        source_digest_mismatch: walk.source_digest_mismatch,
     })
 }
 
