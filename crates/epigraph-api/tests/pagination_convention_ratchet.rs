@@ -3,8 +3,8 @@
 //!
 //! Backlog 763974af (split 3/4 of 98d54f97). New list endpoints page with an
 //! opaque keyset cursor: the request carries `after` (or `cursor`) and the
-//! response returns `next_cursor` (`routes/search.rs` is the model today; a
-//! shared `routes/pagination.rs` is planned). OFFSET pagination re-scans the
+//! response returns `next_cursor` (`routes/pagination.rs` holds the shared
+//! `PageParams` and `Page<T>`). OFFSET pagination re-scans the
 //! skipped rows on every page and skips or repeats rows when the list changes
 //! between pages.
 //!
@@ -293,8 +293,8 @@ fn offset_pagination_params_do_not_grow() {
         sites.len() <= BASELINE,
         "{} offset/page pagination parameters under src/routes, above the baseline of \
          {BASELINE}:\n{}\n\nPage a new list endpoint with an opaque keyset cursor: take \
-         `after` (or `cursor`) in the query and return `next_cursor` in the response, as \
-         routes/search.rs does (routes/pagination.rs once it exists). If the field is not \
+         `after` (or `cursor`) in the query and return `next_cursor` in the response, with \
+         routes/pagination.rs's PageParams and Page<T>. If the field is not \
          pagination, add it to NOT_PAGINATION with its reason; raising BASELINE needs an \
          edit to this test with a reason.",
         sites.len(),
