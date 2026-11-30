@@ -21,8 +21,9 @@ CNXML) behind their `--equations` option (backlog 3b8df970):
      msub a_{b}; msubsup a_{b}^{c}; mfrac (a)/(b); msqrt sqrt(a); mrow, mstyle
      and the presentation branch of <semantics> concatenate. A compound base of
      a script is braced ({x_{i}}^{2}) so the result stays unambiguous.
-If the tree holds any other element (mtable, mroot, mover, ...), or nothing
-renders, the whole equation falls back to '[equation]'.
+If the tree holds any other element (mtable, mroot, mover, ...), nothing
+renders, or it is nested too deep to recurse over, the whole equation falls
+back to '[equation]'.
 
 Works on xml.etree elements, namespaced (CNXML's m:math) or not (an HTML
 <math> rebuilt by HTMLTextExtractor); tags are compared by local name.
@@ -123,6 +124,9 @@ def render_math(math_el: ET.Element) -> str:
         return f"${tex}$"
     try:
         body = _squash(_linearise(math_el))
-    except _Unlinearisable:
+    except (_Unlinearisable, RecursionError):
+        # RecursionError: a pathologically deep tree (an untrusted page can
+        # nest thousands of <mrow>). One equation degrades to the placeholder
+        # instead of aborting the whole extraction.
         return EQUATION_PLACEHOLDER
     return f"${body}$" if body else EQUATION_PLACEHOLDER

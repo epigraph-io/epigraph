@@ -414,6 +414,17 @@ class TestRenderMath(unittest.TestCase):
             with self.subTest(xml=xml):
                 self.assertEqual(self._render(xml), "[equation]")
 
+    def test_a_too_deep_tree_degrades_to_the_placeholder(self):
+        depth = 3000  # well past the default recursion limit of 1000
+        html = (
+            "<html><body><h1>T</h1><section><h2>Deep</h2><p>This paragraph carries well over "
+            "fifty characters of prose before the equation "
+            + "<math>" + "<mrow>" * depth + "<mi>x</mi>" + "</mrow>" * depth + "</math>"
+            + " and after it.</p></section></body></html>"
+        )
+        doc = extract_html.html_to_document_extraction(html, ARXIV_URL, equations="tex").to_dict()
+        self.assertIn("the equation [equation] and after it.", _paragraph_text(doc))
+
 
 if __name__ == "__main__":
     unittest.main()
