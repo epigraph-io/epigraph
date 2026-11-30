@@ -23,7 +23,7 @@ No `CLAUDE.md` section states this rule. The code states it:
 
 - `crates/epigraph-engine/src/edge_factor.rs`:
   `effective_source_strength` / `effective_source_strength_profiled`;
-- the comments in `crates/epigraph-mcp/src/tools/ds_auto.rs` on the
+- the comments in `crates/epigraph-service/src/ds_auto.rs` on the
   initial-cache writers: "Unify onto the SAME discount authority
   (`effective_source_strength`)", "the same discount authority every other
   writer uses" and "The shared invariant is the discount AUTHORITY";

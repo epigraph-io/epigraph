@@ -84,8 +84,8 @@ struct Edge {
 /// The edges among the front ends as they are today (backlog e08daaec). Each
 /// is removed by a step of the 93e01896 wave; none may be added.
 const ALLOWED_EDGES: &[(&str, &str, &str, bool)] = &[
-    // The `db` feature (`dep:epigraph-mcp`): the MCP twins, the tool catalog
-    // route and the workflow warnings. Removed by 2c0d2ea9.
+    // The `db` feature (`dep:epigraph-mcp`): the MCP twins and the tool
+    // catalog route. Removed by 2c0d2ea9.
     ("epigraph-api", "epigraph-mcp", "dependencies", true),
     // The `genai` feature (`dep:epigraph-cli`): the LLM client factory.
     // Removed by 365f85a4.
@@ -107,15 +107,11 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     ("crates/epigraph-api/src/routes/claims.rs", 1),
     ("crates/epigraph-api/src/routes/mcp_tools.rs", 3),
     ("crates/epigraph-api/src/routes/mcp_twins.rs", 17),
-    ("crates/epigraph-api/src/routes/workflows.rs", 3),
-    ("crates/epigraph-cli/src/beta_replay.rs", 2),
-    ("crates/epigraph-cli/src/bin/backfill_factors.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_document.rs", 5),
     ("crates/epigraph-cli/src/bin/ingest_git/tests.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_literature.rs", 1),
     ("crates/epigraph-cli/src/bin/privatize.rs", 1),
     ("crates/epigraph-cli/src/cache_owner_audit.rs", 1),
-    ("crates/epigraph-cli/src/evidence_type_backfill.rs", 1),
     ("crates/epigraph-cli/src/lib.rs", 1),
     ("crates/epigraph-cli/src/operator/privatization.rs", 1),
     ("crates/epigraph-mcp/src/server.rs", 2),

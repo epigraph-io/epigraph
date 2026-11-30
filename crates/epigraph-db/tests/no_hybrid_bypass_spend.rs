@@ -169,6 +169,9 @@ const SCAN_ROOTS: &[&str] = &[
     "../epigraph-ingest-executor/src",
     "../epigraph-jobs/src",
     "../epigraph-mcp/src",
+    // The request-path logic both front ends call (ds_auto, moved out of
+    // `epigraph-mcp/src` by backlog 9a826a1a).
+    "../epigraph-service/src",
 ];
 
 /// The hybrids that exist today, as `(path suffix, function name)`.

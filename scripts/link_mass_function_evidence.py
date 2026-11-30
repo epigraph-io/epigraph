@@ -2,7 +2,7 @@
 """Backfill `mass_functions.evidence_id` on historical BBAs, exact links only.
 
 Phase 3 of issue #197 (migration 046 added the column). The forward write
-path (`auto_wire_ds_update` in `crates/epigraph-mcp/src/tools/ds_auto.rs`)
+path (`auto_wire_ds_update` in `crates/epigraph-service/src/ds_auto.rs`)
 sets it on every new evidence-derived BBA; this script handles the ~279 894
 historical rows where the FK was missing at write time.
 

@@ -42,12 +42,20 @@
 //! * [`operator_link`]: the stdio startup's operator link
 //!   ([`self_link`](operator_link::self_link)) and its refusal texts, which
 //!   the operator CLI's `link` command mirrors (backlog ac09c8d7).
+//! * [`ds_auto`]: the auto-wiring of DS evidence for a claim every
+//!   claim-creating or claim-updating path runs (backlog 9a826a1a), moved
+//!   from `epigraph-mcp`'s `tools::ds_auto`, which re-exports it.
+//! * [`workflow_outcome`]: the warning and log text both transports of a
+//!   hierarchical outcome report give for step rows they could not attribute
+//!   (backlog c30363a8).
 
 pub mod background;
 pub mod ctx;
 pub mod dedup_sweep;
+pub mod ds_auto;
 pub mod errors;
 pub mod operator_link;
+pub mod workflow_outcome;
 pub mod write_identity;
 
 pub use ctx::{Ctx, ServiceHost};

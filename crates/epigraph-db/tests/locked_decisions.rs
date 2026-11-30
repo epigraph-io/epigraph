@@ -1366,11 +1366,14 @@ fn d4_the_request_path_reaches_privatization_only_through_the_composed_entry_poi
         ".into_selected(",
         ".from_selected(",
     ];
-    // The two REQUEST-PATH crates. `epigraph-mcp/src/tools` has no privatization
+    // The REQUEST-PATH code. `epigraph-mcp/src/tools` has no privatization
     // tool today and is scanned ANYWAY: the six MCP tools FINAL-PLAN §6.5.7 names
     // are the next slice's, they answer the same requests over a different
     // transport, and a rule that arrived with them would be a rule written by the
-    // code it is meant to constrain.
+    // code it is meant to constrain. `epigraph-service/src` holds the logic both
+    // front ends call on a request (ds_auto moved there from
+    // `epigraph-mcp/src/tools`, backlog 9a826a1a), so a selection call there is a
+    // handler's call one hop down.
     //
     // `epigraph-jobs/src` is deliberately absent for the opposite reason: 18c is
     // chartered to add an apply handler there, it runs on the maintenance pool,
@@ -1380,6 +1383,7 @@ fn d4_the_request_path_reaches_privatization_only_through_the_composed_entry_poi
     let roots = [
         concat!(env!("CARGO_MANIFEST_DIR"), "/../epigraph-api/src/routes"),
         concat!(env!("CARGO_MANIFEST_DIR"), "/../epigraph-mcp/src/tools"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../epigraph-service/src"),
     ];
 
     let mut offenders: Vec<String> = Vec::new();
@@ -1406,8 +1410,8 @@ fn d4_the_request_path_reaches_privatization_only_through_the_composed_entry_poi
     assert!(
         offenders.is_empty(),
         "a handler or MCP tool reaches the D4 SELECTION pass directly. WHAT THIS MEASURES: exact \
-         substrings after whitespace collapse over epigraph-api/src/routes and \
-         epigraph-mcp/src/tools — an aliased import walks past it, and the real control is that \
+         substrings after whitespace collapse over epigraph-api/src/routes, \
+         epigraph-mcp/src/tools and epigraph-service/src — an aliased import walks past it, and the real control is that \
          `UnfilteredSelection`'s field is private and its id-bearing exits take the actor's own \
          Viewer. WHY THE RULE: the selection pass runs unfiltered by necessity, so a value it \
          produced is not safe to serialise; `PrivatizationRepository::select` returns it wrapped \
@@ -1580,12 +1584,12 @@ fn d4_no_request_path_writes_the_instance_admin_table() {
     // against, so enumerating it is a target-selection read even though it
     // mutates nothing.
     //
-    // Only the two REQUEST-PATH crates are scanned. `epigraph-cli/src/bin` is
+    // Only the three REQUEST-PATH crates are scanned. `epigraph-cli/src/bin` is
     // forced onto the maintenance pool by `no_unmaintained_dsn.rs` and reading
     // the roster there IS the operator CLI's job, and `epigraph-jobs/src` is
     // 18c's chartered surface — banning a read it may legitimately need would be
     // a rule written ahead of the decision that owns it. The write half scans
-    // all four because a grant is never legitimate outside the operator CLI.
+    // all five because a grant is never legitimate outside the operator CLI.
     const BANNED_READS: &[&str] = &[
         "InstanceAdminRepository::list",
         "FROM instance_admins",
@@ -1628,7 +1632,7 @@ fn d4_no_request_path_writes_the_instance_admin_table() {
         // memberships only through the principal-bound read.
         "epigraph_live_memberships_unbound",
     ];
-    const READ_ROOTS: usize = 2;
+    const READ_ROOTS: usize = 3;
     // THE ROOT SET IS THE FINDING, NOT THE NEEDLE LIST. An earlier revision
     // scanned `epigraph-api/src` and `epigraph-mcp/src` only — the two APP-POOL
     // crates, where 083's REVOKE and its `epigraph_bypass()`-only write policies
@@ -1647,6 +1651,10 @@ fn d4_no_request_path_writes_the_instance_admin_table() {
     let roots = [
         concat!(env!("CARGO_MANIFEST_DIR"), "/../epigraph-api/src"),
         concat!(env!("CARGO_MANIFEST_DIR"), "/../epigraph-mcp/src"),
+        // The request-path logic both front ends call (ds_auto, the server
+        // context), moved out of `epigraph-mcp/src` (backlog 9a826a1a): the
+        // same app-pool request path, one crate down.
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../epigraph-service/src"),
         concat!(env!("CARGO_MANIFEST_DIR"), "/../epigraph-jobs/src"),
         concat!(env!("CARGO_MANIFEST_DIR"), "/../epigraph-cli/src"),
     ];
@@ -1675,8 +1683,8 @@ fn d4_no_request_path_writes_the_instance_admin_table() {
 
     let mut offenders: Vec<String> = Vec::new();
     for (idx, root) in roots.into_iter().enumerate() {
-        // `roots` is ordered api, mcp, jobs, cli; the first `READ_ROOTS` are the
-        // request-path crates that the read half applies to. Pinned rather than
+        // `roots` is ordered api, mcp, service, jobs, cli; the first `READ_ROOTS`
+        // are the request-path crates that the read half applies to. Pinned rather than
         // matched on the path string so reordering `roots` cannot silently move
         // the read ban onto the operator CLI.
         let reads_banned = idx < READ_ROOTS;
@@ -1717,8 +1725,8 @@ fn d4_no_request_path_writes_the_instance_admin_table() {
     }
     assert!(
         offenders.is_empty(),
-        "a literal-source scan over epigraph-api/src, epigraph-mcp/src, epigraph-jobs/src and \
-         epigraph-cli/src found a banned instance_admins reference. WHAT THIS MEASURES: exact \
+        "a literal-source scan over epigraph-api/src, epigraph-mcp/src, epigraph-service/src, \
+         epigraph-jobs/src and epigraph-cli/src found a banned instance_admins reference. WHAT THIS MEASURES: exact \
          substrings, after whitespace collapse, with one path allowance for the operator CLI — \
          so an aliased import (`use … as Admins; Admins::grant`) or a `format!`-built table name \
          walks past it, and the DATABASE controls are the real boundary (083's REVOKE plus \
@@ -1727,7 +1735,7 @@ fn d4_no_request_path_writes_the_instance_admin_table() {
          taken out of band, over epigraph_maintenance, through the epigraph-instance-admin CLI — \
          a route that could grant it would let a token escalate itself into the authority the \
          token is checked against, and a job handler on the maintenance pool is the same \
-         escalation with one hop of indirection. The read ban covers the two request-path crates \
+         escalation with one hop of indirection. The read ban covers the three request-path crates \
          only: on the maintenance pool `list` returns the entire roster, which is the authority \
          list every privatization is checked against. Offenders: {offenders:?}"
     );

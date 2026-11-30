@@ -618,7 +618,8 @@ epigraph-interfaces = { workspace = true }
 epigraph-ds = { workspace = true }
 epigraph-mcp = { workspace = true }
 # The operations shared with the MCP server and the API (the semantic-duplicate
-# sweep so far, backlog ac09c8d7). Links epigraph-db, so only behind `db`.
+# sweep, backlog ac09c8d7; ds_auto, backlog 9a826a1a, which the db-only
+# binaries call without the MCP crate). Links epigraph-db, so only behind `db`.
 epigraph-service = { workspace = true, optional = true }
 epigraph-ingest = { workspace = true }
 # v5: the Atlas "by meaning" group ids (atlas_meaning::tree). Already enabled

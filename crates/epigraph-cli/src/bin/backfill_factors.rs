@@ -79,7 +79,7 @@ use epigraph_cli::edge_rewire::{
     running_binary_sha256, seed_from_waves, TargetedRunOptions, DEFAULT_EPSILON,
     DEFAULT_MAX_PASSES,
 };
-use epigraph_mcp::tools::ds_auto::{self, EdgeFactorOutcome};
+use epigraph_service::ds_auto::{self, EdgeFactorOutcome};
 use sqlx::PgPool;
 use uuid::Uuid;
 

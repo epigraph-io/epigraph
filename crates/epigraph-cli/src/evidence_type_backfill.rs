@@ -149,7 +149,7 @@ pub enum Decision {
 const UNTYPED_BY_DESIGN: [&str; 3] = [
     "error_derived",
     "prior",
-    epigraph_mcp::tools::ds_auto::TRUTH_VALUE_SEED_METHOD,
+    epigraph_service::ds_auto::TRUTH_VALUE_SEED_METHOD,
 ];
 
 /// Whether `frame` is one `routes/assess.rs::assess_claim` auto-creates:

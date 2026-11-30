@@ -162,7 +162,7 @@ MIRRORS = [
     ),
     (
         "migrate_provenance_bba.py",
-        "crates/epigraph-mcp/src/tools/ds_auto.rs",
+        "crates/epigraph-service/src/ds_auto.rs",
         "auto_wire_ds_update",
     ),
 ]

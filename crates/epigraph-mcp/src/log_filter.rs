@@ -73,8 +73,11 @@ use tracing_subscriber::EnvFilter;
 ///
 /// `tenancy=info` so the default filter carries the D9 boot line (target
 /// `tenancy.maintenance`), which is what an operator greps the journal for
-/// after a deploy.
-pub const DEFAULT_DIRECTIVES: &str = "epigraph_mcp=info,tenancy=info";
+/// after a deploy. `epigraph_service=info` because the operations this server
+/// shares with the other front ends run in the service crate and log under
+/// its targets (`epigraph_service::ds_auto`'s warnings, backlog 9a826a1a;
+/// `epigraph_service::ctx`'s write-identity lines).
+pub const DEFAULT_DIRECTIVES: &str = "epigraph_mcp=info,epigraph_service=info,tenancy=info";
 
 /// Target prefix capped at INFO (covers `rmcp::service`, `rmcp::transport::*`).
 pub const RMCP_TARGET: &str = "rmcp";

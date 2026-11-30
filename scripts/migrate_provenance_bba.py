@@ -6,7 +6,7 @@ Spec context: backlogs 14b98adc (recall ranks on a column no DS path refreshes),
 0183a294 (BetP bounds), 696d3a1c (one frame owns the cached scalars).
 
 Mirrors: `MassFunction::from_pignistic_prior` in crates/epigraph-ds/src/mass.rs,
-the seed `ds_auto::auto_wire_ds_update` (crates/epigraph-mcp/src/tools/ds_auto.rs)
+the seed `ds_auto::auto_wire_ds_update` (crates/epigraph-service/src/ds_auto.rs)
 gives a BBA-less claim on its first evidence update. This script re-implements
 that shape in Python; a change to either Rust function must be made here too.
 
@@ -113,7 +113,7 @@ from maintenance_dsn import maintenance_dsn  # noqa: E402
 
 # The migration's name, recorded in every manifest line.
 MIGRATION = "provenance_migration_v1"
-# The runtime seed's tag (crates/epigraph-mcp/src/tools/ds_auto.rs
+# The runtime seed's tag (crates/epigraph-service/src/ds_auto.rs
 # TRUTH_VALUE_SEED_METHOD): one convention, one tag.
 SEED_METHOD = "truth_value_seed"
 # What tells this migration's rows apart from runtime seeds ('unknown').

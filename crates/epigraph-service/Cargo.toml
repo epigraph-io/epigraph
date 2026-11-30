@@ -17,8 +17,11 @@ chrono = { workspace = true }  # dedup_sweep: a candidate's creation time breaks
 epigraph-core = { workspace = true }
 epigraph-crypto = { workspace = true }  # AgentSigner
 epigraph-db = { workspace = true }
-epigraph-engine = { workspace = true }  # dedup_sweep: the administrative cascade (admin_cascade)
+epigraph-ds = { workspace = true }  # ds_auto: frames, mass functions, combination
+epigraph-engine = { workspace = true }  # dedup_sweep: the administrative cascade (admin_cascade); ds_auto: belief profiles, calibration, edge factors
+epigraph-ingest = { workspace = true }  # ds_auto: document axis declarations
 serde = { workspace = true }  # dedup_sweep: the report both front ends print as JSON
+serde_json = { workspace = true }  # ds_auto: stored BBA masses
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

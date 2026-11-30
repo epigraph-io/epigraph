@@ -294,7 +294,7 @@ pub struct EdgeFactorParams {
 }
 
 /// Write-time BBA construction bounds of the DS write path
-/// (`epigraph_mcp::tools::ds_auto`).
+/// (`epigraph_service::ds_auto`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConstructionParams {
