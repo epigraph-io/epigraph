@@ -142,6 +142,14 @@ async fn jobs_for(pool: &PgPool, claim: Uuid) -> Vec<(Uuid, String, Value)> {
     .expect("read embedding jobs")
 }
 
+/// Every `embedding_generation` job in the queue.
+async fn embedding_job_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM jobs WHERE job_type = 'embedding_generation'")
+        .fetch_one(pool)
+        .await
+        .expect("count embedding jobs")
+}
+
 async fn committed(pool: &PgPool, claim: Uuid) -> bool {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1)")
         .bind(claim)
@@ -241,56 +249,60 @@ async fn team_group(pool: &PgPool, admin: Uuid, seed: &str) -> Uuid {
     id
 }
 
-/// A `fully_private` `POST /api/v1/claims` seals its claim INSIDE the insert
-/// transaction (the claim, then its `claim_encryption` row, then COMMIT), and
-/// the claim passes the trigger's WHEN, which cannot see the seal. The body's
-/// re-check at COMMIT carries `EMBEDDABLE_POPULATION`'s seal clause, so no
-/// job is queued: one would be refused by the handler three times and turn
-/// each of those drain runs red. A public claim posted on the same router gets
-/// its job (the calibration). Fails with the seal clause dropped from 375's
-/// function body (the sealed claim gets one job).
+/// The `fully_private` create tier is retired (main, #1216): `POST
+/// /api/v1/claims` refuses it with 400 before any write, so the tier can
+/// neither seal a claim inside its insert transaction nor queue an embedding
+/// job. A public claim posted on the same router gets its job (the
+/// calibration). With that tier gone no HTTP path seals a claim in its insert
+/// transaction; 375's seal clause is still pinned at the handler by
+/// `a_sealed_claims_job_is_refused_without_writing_a_vector`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn post_claims_fully_private_enqueues_no_job(pool: PgPool) {
+async fn post_claims_fully_private_is_refused_and_enqueues_no_job(pool: PgPool) {
     let (addr, _stop) = spawn_app_shaped(&pool, true).await;
     let (agent, _home) = fixture::seed_agent_with_group(&pool, "outbox-http-private").await;
     let group = team_group(&pool, agent, "outbox-http-private-group").await;
+    let before = embedding_job_count(&pool).await;
 
-    let sealed = post_claim(
-        addr,
-        agent,
-        json!({
+    let content = format!("outbox http sealed claim {}", Uuid::new_v4());
+    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/claims"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "content": content,
+            "agent_id": agent,
             "if_not_exists": false,
             "privacy_tier": "fully_private",
             "group_id": group,
             "encrypted_content": "AAAA",
             "encryption_epoch": 0,
-        }),
-    )
-    .await;
-    let public = post_claim(addr, agent, json!({})).await;
-
-    let (claims, seals): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM claims WHERE id = $1), \
-                (SELECT count(*) FROM claim_encryption WHERE claim_id = $1)",
-    )
-    .bind(sealed)
-    .fetch_one(&pool)
-    .await
-    .expect("read the sealed claim's rows");
+        }))
+        .send()
+        .await
+        .expect("request");
+    let status = resp.status().as_u16();
+    let text = resp.text().await.expect("body");
     assert_eq!(
-        (claims, seals),
-        (1, 1),
-        "fixture: the fully_private claim and its seal both committed"
+        status, 400,
+        "the retired fully_private tier is refused: {text}"
     );
+    let written: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE content = $1")
+        .bind(&content)
+        .fetch_one(&pool)
+        .await
+        .expect("count the refused claim");
+    assert_eq!(written, 0, "the refused create writes no claim");
+
+    let public = post_claim(addr, agent, json!({})).await;
     assert_eq!(
         jobs_for(&pool, public).await.len(),
         1,
         "CALIBRATION: a public claim on the same router gets its job"
     );
     assert_eq!(
-        jobs_for(&pool, sealed).await,
-        Vec::new(),
-        "a claim sealed in its insert transaction must enqueue no embedding job"
+        embedding_job_count(&pool).await - before,
+        1,
+        "only the public claim queued an embedding job"
     );
 }
 
