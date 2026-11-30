@@ -68,6 +68,22 @@ async fn step_claim(pool: &PgPool, workflow: Uuid, content: &str) -> Uuid {
     .unwrap_or_else(|e| panic!("executes edge for {content:?}: {e}"))
 }
 
+/// `(visibility, owner_group_id)` of THE in-force `relationship` edge between
+/// `a` and `b`, in either direction.
+async fn pair_tenancy(pool: &PgPool, a: Uuid, b: Uuid, relationship: &str) -> (String, Uuid) {
+    sqlx::query_as(
+        "SELECT visibility::text, owner_group_id FROM edges \
+          WHERE ((source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1)) \
+            AND relationship = $3 AND (valid_to IS NULL OR valid_to > now())",
+    )
+    .bind(a)
+    .bind(b)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .expect("the pair's edge")
+}
+
 /// In-force `relationship` edges between `a` and `b`, in EITHER direction.
 async fn pair_edges(pool: &PgPool, a: Uuid, b: Uuid, relationship: &str) -> i64 {
     sqlx::query_scalar(
@@ -138,8 +154,9 @@ async fn make_private(pool: &PgPool, workflow: Uuid) -> Uuid {
 
 /// `related_to` is a loose, symmetric see-also between two workflows: one
 /// edge per unordered pair, so naming the pair the other way round returns
-/// the same edge. It links workflows only, refuses a group-private workflow
-/// (it would be stored public), and takes the workflow-source authority gate.
+/// the same edge. It links workflows only, takes a group-private workflow's
+/// tenancy (migration 219's meet), and takes the workflow-source authority
+/// gate.
 #[sqlx::test(migrations = "../../migrations")]
 async fn related_to_is_one_symmetric_reference_between_public_workflows(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -215,21 +232,33 @@ async fn related_to_is_one_symmetric_reference_between_public_workflows(pool: Pg
     );
     assert_eq!(pair_edges(&pool, a, b, "related_to").await, 0);
 
-    // A group-private workflow, either end.
+    // A group-private workflow of the caller's own group, either end: one
+    // edge, the private workflow's group's (migration 219's meet).
     let private = store(&server, &["private step"]).await;
-    make_private(&pool, private).await;
+    let group = make_private(&pool, private).await;
+    let mut ids = Vec::new();
     for (s, t) in [(w1, private), (private, w1)] {
-        let err = do_link_hierarchical(
+        let linked = do_link_hierarchical(
             &server,
             &viewer,
             link(s, "workflow", t, "workflow", "related_to"),
             None,
         )
         .await
-        .expect_err("a related_to touching a private workflow is refused");
-        assert!(err.message.contains("is not public"), "{}", err.message);
+        .unwrap_or_else(|e| {
+            panic!(
+                "a related_to touching an own private workflow: {}",
+                e.message
+            )
+        });
+        ids.push(first_text(&linked)["edge_id"].clone());
     }
-    assert_eq!(pair_edges(&pool, w1, private, "related_to").await, 0);
+    assert_eq!(ids[0], ids[1], "the reverse order is the same pair");
+    assert_eq!(pair_edges(&pool, w1, private, "related_to").await, 1);
+    assert_eq!(
+        pair_tenancy(&pool, w1, private, "related_to").await,
+        ("group".to_string(), group)
+    );
 
     // Another agent with no authority over the source workflow.
     let outsider = outsider_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -249,9 +278,10 @@ async fn related_to_is_one_symmetric_reference_between_public_workflows(pool: Pg
 
 /// Two rival workflows reaching the same goal are an `alternative_of` pair,
 /// written by `link_alternative` with both endpoint types `workflow`: one edge
-/// per unordered pair, typed workflow -> workflow. A mixed pair, a private
-/// workflow and a caller without authority over `claim_a`'s workflow are each
-/// refused with nothing written; the claim pair (the default) is unchanged.
+/// per unordered pair, typed workflow -> workflow. A mixed pair and a caller
+/// without authority over `claim_a`'s workflow are each refused with nothing
+/// written; an own-group private workflow gives the edge its group; the claim
+/// pair (the default) is unchanged.
 #[sqlx::test(migrations = "../../migrations")]
 async fn link_alternative_marks_two_rival_workflows(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -303,16 +333,25 @@ async fn link_alternative_marks_two_rival_workflows(pool: PgPool) {
         .expect_err("a claim id is no workflow");
     assert!(err.message.contains("not found"), "{}", err.message);
 
-    // A group-private workflow, either end.
+    // A group-private workflow of the caller's own group, either end: one
+    // edge, the private workflow's group's (migration 219's meet).
     let private = store(&server, &["private route"]).await;
-    make_private(&pool, private).await;
+    let group = make_private(&pool, private).await;
     for (a, b) in [(w1, private), (private, w1)] {
-        let err = do_link_alternative(&server, &viewer, rivals(a, b), None)
+        do_link_alternative(&server, &viewer, rivals(a, b), None)
             .await
-            .expect_err("an alternative touching a private workflow is refused");
-        assert!(err.message.contains("is not public"), "{}", err.message);
+            .unwrap_or_else(|e| {
+                panic!(
+                    "an alternative touching an own private workflow: {}",
+                    e.message
+                )
+            });
     }
-    assert_eq!(pair_edges(&pool, w1, private, "alternative_of").await, 0);
+    assert_eq!(pair_edges(&pool, w1, private, "alternative_of").await, 1);
+    assert_eq!(
+        pair_tenancy(&pool, w1, private, "alternative_of").await,
+        ("group".to_string(), group)
+    );
 
     // Another agent with no authority over claim_a's workflow.
     let outsider = outsider_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -796,8 +835,8 @@ async fn a_reference_to_a_workflow_gone_private_is_named_to_members_only(pool: P
     }
 }
 
-/// A rival pair of workflows is stored public, so a `target_claim_id` it
-/// carries must be a public claim: a group-private claim id is refused with
+/// A rival pair of public workflows is stored public, so a `target_claim_id`
+/// it carries must be a public claim: a group-private claim id is refused with
 /// nothing written, a public one is kept.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_rival_workflow_pair_names_only_a_public_target_claim(pool: PgPool) {
