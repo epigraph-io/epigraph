@@ -326,6 +326,10 @@ struct World {
     unbound_claim: Uuid,
     /// A retired claim of the operated agent's in `g`, for the re-open door.
     retired_claim: Uuid,
+    /// The human's own private draft in `g` and a team it writes, for the
+    /// share and publicize acts on the human's behalf.
+    human_draft: Uuid,
+    human_team: Uuid,
 }
 
 async fn world(pool: &PgPool) -> World {
@@ -381,6 +385,8 @@ async fn world(pool: &PgPool) -> World {
         .execute(pool)
         .await
         .expect("retire the re-open door's claim");
+    let human_draft = fixture::seed_group_claim(pool, human, g, "scope door human draft").await;
+    let human_team = team_with_writer(pool, human).await;
     World {
         human,
         g,
@@ -396,6 +402,8 @@ async fn world(pool: &PgPool) -> World {
         team,
         unbound_claim,
         retired_claim,
+        human_draft,
+        human_team,
     }
 }
 
@@ -542,31 +550,33 @@ async fn run(
         .await?
         .rows_affected(),
         Door::Publicize => {
+            let draft = draft_of(w, principal);
             let out: Vec<(Uuid, String)> = sqlx::query_as(
                 "SELECT claim_id, outcome FROM public.epigraph_publicize_claims($1, 'scope test')",
             )
-            .bind(vec![w.unbound_claim])
+            .bind(vec![draft])
             .fetch_all(&mut *conn)
             .await?;
             assert_eq!(
                 out,
-                vec![(w.unbound_claim, "publicized".to_string())],
+                vec![(draft, "publicized".to_string())],
                 "a publicize that returned is the act's own outcome"
             );
             1
         }
         Door::Share => {
+            let (draft, team) = (draft_of(w, principal), team_of(w, principal));
             let out: Vec<(Uuid, String)> = sqlx::query_as(
                 "SELECT claim_id, outcome \
                    FROM public.epigraph_share_claims_with_team($1, $2, 'scope test')",
             )
-            .bind(vec![w.unbound_claim])
-            .bind(w.team)
+            .bind(vec![draft])
+            .bind(team)
             .fetch_all(&mut *conn)
             .await?;
             assert_eq!(
                 out,
-                vec![(w.unbound_claim, "shared".to_string())],
+                vec![(draft, "shared".to_string())],
                 "a share that returned is the act's own outcome"
             );
             1
@@ -574,6 +584,24 @@ async fn run(
     };
     assert_eq!(rows, 1, "PREMISE: {door:?} reached exactly one row");
     Ok(())
+}
+
+/// The private draft the share and publicize acts move for `principal`.
+fn draft_of(w: &World, principal: Uuid) -> Uuid {
+    if principal == w.human {
+        w.human_draft
+    } else {
+        w.unbound_claim
+    }
+}
+
+/// The team the share act shares into for `principal`.
+fn team_of(w: &World, principal: Uuid) -> Uuid {
+    if principal == w.human {
+        w.human_team
+    } else {
+        w.team
+    }
 }
 
 /// The agent each door is measured with, its stamped groups, and the group
@@ -916,7 +944,11 @@ async fn armed_a_human_and_an_admin_session_are_unaffected(pool: PgPool) {
     let w = world(&pool).await;
     arm_binding(&pool).await;
     set_armed(&pool, true).await;
+    // The two acts first: each calls the check itself, so a regression in
+    // the human arm reports there before the row doors.
     for door in [
+        Door::Publicize,
+        Door::Share,
         Door::Claim,
         Door::Evidence,
         Door::EvidenceDelete,
@@ -926,7 +958,16 @@ async fn armed_a_human_and_an_admin_session_are_unaffected(pool: PgPool) {
         Door::WorldEdge,
         Door::Label,
     ] {
-        let r = write(&pool, &w, "epigraph_app", w.human, &[w.g], RC, door).await;
+        let r = write(
+            &pool,
+            &w,
+            "epigraph_app",
+            w.human,
+            &[w.g, w.human_team],
+            RC,
+            door,
+        )
+        .await;
         assert_written(&r, &format!("human, {door:?}"));
     }
     let member: bool =
