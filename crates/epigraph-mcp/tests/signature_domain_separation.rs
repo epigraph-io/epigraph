@@ -359,6 +359,8 @@ const CLAIMS_SIGNED_EVIDENCE: &str =
 async fn ingest_document_signs_its_evidence_under_v1(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     epigraph_mcp::tools::ingestion::do_ingest_document(
         &server,
         &viewer,
@@ -377,6 +379,8 @@ async fn ingest_document_signs_its_evidence_under_v1(pool: PgPool) {
 async fn ingest_document_spine_signs_its_evidence_under_v1(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     epigraph_mcp::tools::ingestion::do_ingest_document_spine(
         &server,
         &viewer,

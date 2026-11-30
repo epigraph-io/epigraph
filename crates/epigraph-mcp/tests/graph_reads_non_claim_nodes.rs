@@ -97,6 +97,8 @@ fn edges_with(n: &serde_json::Value, relationship: &str) -> usize {
 async fn a_paper_node_has_a_neighborhood_and_a_walk(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let extraction: DocumentExtraction = serde_json::from_str(PAPER).unwrap();
     let out = tools::ingestion::do_ingest_document(
         &server,
@@ -222,6 +224,8 @@ async fn a_workflow_nodes_executes_edge_is_visible_with_direction_both(pool: PgP
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_private_edge_is_not_returned_to_a_stranger(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let public = fixture::public_viewer(&pool).await;
     let extraction: DocumentExtraction = serde_json::from_str(PAPER).unwrap();
     let out = tools::ingestion::do_ingest_document(
@@ -367,6 +371,8 @@ fn node_ids(t: &serde_json::Value) -> std::collections::HashSet<String> {
 async fn a_high_degree_paper_walk_returns_only_edges_between_returned_nodes(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let paper = ingest_high_degree_paper(&server, &viewer).await;
 
     let asserts = paper_asserts_targets(&pool, paper).await.len();
@@ -416,6 +422,8 @@ async fn a_high_degree_paper_walk_returns_only_edges_between_returned_nodes(pool
 async fn a_min_truth_filtered_node_leaves_no_dangling_edge(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let paper = ingest_high_degree_paper(&server, &viewer).await;
 
     let targets = paper_asserts_targets(&pool, paper).await;
@@ -505,6 +513,8 @@ async fn edges_among_asserted_claims(pool: &PgPool, paper: Uuid) -> Vec<(Uuid, U
 async fn an_unclipped_depth_two_walk_keeps_edges_between_already_visited_nodes(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
     let paper = ingest_high_degree_paper(&server, &viewer).await;
 
     let cross = edges_among_asserted_claims(&pool, paper).await;

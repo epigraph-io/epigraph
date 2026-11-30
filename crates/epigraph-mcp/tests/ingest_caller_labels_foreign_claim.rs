@@ -47,6 +47,8 @@ const DOI_B: &str = "10.9999/u035-foreign-b";
 
 /// An ingesting server whose plain and scoped pools both run as `epigraph_app`.
 async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)

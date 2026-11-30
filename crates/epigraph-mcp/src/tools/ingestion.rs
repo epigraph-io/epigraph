@@ -860,9 +860,12 @@ pub use epigraph_ingest::common::licence::passage_retention_permitted;
 /// `epigraph_ingest::document::builder::passage_locator`).
 ///
 /// This removes the passage from the evidence row only. A level-2 paragraph
-/// claim's own `content` is still the paragraph text (see
-/// `epigraph_ingest::document::builder::build_ingest_plan`), which is a
-/// separate decision.
+/// claim's own `content` stays the paragraph text, verbatim (see
+/// `epigraph_ingest::document::builder::build_ingest_plan`; Tier-1 extraction
+/// is verbatim by design), and stays team-scoped: migration 365 refuses
+/// (`LIC05`) every write that would make such a claim public while the paper
+/// whose ingest created it has no licence that permits retention, a
+/// public-visibility ingest of that paper included.
 ///
 /// The evidence row's `content_hash` is the hash of THIS string, so two
 /// different passages on one claim still produce two different rows.

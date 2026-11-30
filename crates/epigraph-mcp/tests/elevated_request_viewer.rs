@@ -179,6 +179,8 @@ async fn session(
 /// `make_holder`'s open gate, for a build that records elevated accesses
 /// (review cp3: COR-1).
 async fn app_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let scoped = app_scoped(pool).await;
     build_scoped_test_server(pool.clone(), scoped)
 }

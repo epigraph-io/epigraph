@@ -64,6 +64,8 @@ const SEED: u8 = 0xC3;
 /// An app-role stdio server whose own agent (the author of every ingest) is
 /// the one keyed by `seed`.
 async fn app_role_server(pool: &PgPool, seed: u8) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")

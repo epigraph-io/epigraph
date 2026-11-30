@@ -58,6 +58,8 @@ use uuid::Uuid;
 
 /// The factory exactly as `main` builds it for the HTTP listener.
 async fn factory_like_main(pool: &PgPool) -> SessionFactory {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
     let scoped = fixture::scoped_pool(pool).await;
     let signer = Arc::new(AgentSigner::from_bytes(&[0x5Eu8; 32]).expect("signer"));
     let embedder = Arc::new(McpEmbedder::new(pool.clone(), None).with_scoped_pool(scoped.clone()));

@@ -121,6 +121,12 @@ pub const AK03: &str = "AK03";
 /// routes answer it as the not-found every other miss gets.
 pub const PROMPT_HISTORY_REFUSED: &str = "AID06";
 
+/// `LIC05: ` as `42501` (migration 365): the write would make a level-2
+/// paragraph claim public, and the paper whose ingest created it has no
+/// licence that permits republishing its text. Answered for every caller as
+/// an authority refusal ([`Answer::Guard`]).
+pub const PARAGRAPH_LICENCE_REFUSED: &str = "LIC05";
+
 /// How a refusal carries its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
@@ -159,6 +165,12 @@ pub enum Answer {
     /// any other caller gets the ordinary conversion. HTTP by kind (input
     /// 400, authority 403, state 409), MCP the message as written.
     Refused(RefusalKind),
+    /// `DbError::Refused { kind, message }` with the database's text, for
+    /// every caller (`From<sqlx::Error>`): a guard trigger's refusal, which
+    /// any statement that writes the guarded row can reach, so no one repo
+    /// converts it. HTTP by kind (input 400, authority 403, state 409), MCP
+    /// the message as written.
+    Guard(RefusalKind),
     /// `DbError::NotFound` for the target the calling repo names, so the
     /// refusal reads as a missing row.
     NotFound,
@@ -186,7 +198,7 @@ impl Answer {
             | Self::OperatorScopeRefused
             | Self::RoleHolderRequired => Some(RefusalKind::Authority),
             Self::RetractedBbaRewrite => Some(RefusalKind::State),
-            Self::Refused(kind) => Some(kind),
+            Self::Refused(kind) | Self::Guard(kind) => Some(kind),
             Self::NotFound | Self::Route | Self::Disclosed => None,
         }
     }
@@ -292,6 +304,10 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the registry knows every code a caller answers (the ratchet ties the
     // two: tests/refusal_code_matches_ratchet.rs).
     in_42501("CX03", Answer::Route),
+    // Migration 365: a level-2 paragraph claim of a paper whose licence does
+    // not permit retention is not made public, by any statement (the
+    // publicize act, a public ingest's record). Only as 42501.
+    in_42501(PARAGRAPH_LICENCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
