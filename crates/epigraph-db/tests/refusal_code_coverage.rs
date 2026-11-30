@@ -228,10 +228,11 @@ const REDACTED: &[(&[&str], &str)] = &[
     ),
     (&["EVP01"], "the evidence passage licence guard"),
     (
-        &["FA01", "FA02", "FA03", "FA04", "FA05", "FA06", "FA07", "FA08"],
+        &["FA01", "FA02", "FA03", "FA04", "FA05", "FA06", "FA07", "FA08", "FA09"],
         "the foreign aggregate, belief cache, claim frame and dedup BBA-move guards \
-         (FA06 is a DETAIL); repos/claim.rs authors its own FA04/FA07 pre-check \
-         refusals, but no arm maps the database's",
+         (FA06 is a DETAIL), and the belief cache's open-world mass range check (FA09, \
+         367); repos/claim.rs authors its own FA04/FA07 pre-check refusals, but no arm \
+         maps the database's",
     ),
     (&["FCT01"], "the factor triggers on edges"),
     (
