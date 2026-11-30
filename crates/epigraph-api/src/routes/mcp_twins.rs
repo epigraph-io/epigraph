@@ -49,8 +49,9 @@ use crate::middleware::bearer::{AuthContext, ViewerExtractor};
 use crate::state::AppState;
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::errors::{http_class, HttpClass, McpError};
-use epigraph_mcp::tools::alternative_sets::{
-    SuggestAlternativeSetsParams, SuggestAlternativeSetsResponse,
+use epigraph_mcp::tools::{
+    alternative_sets::{SuggestAlternativeSetsParams, SuggestAlternativeSetsResponse},
+    claims::VerifyClaimReport,
 };
 use epigraph_mcp::types::{
     CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, QueryUndecomposedClaimsParams,
@@ -179,7 +180,7 @@ pub async fn verify_claim(
     State(state): State<AppState>,
     auth_ctx: Option<Extension<AuthContext>>,
     Path(claim_id): Path<String>,
-) -> Result<Json<epigraph_mcp::tools::claims::VerifyClaimReport>, ApiError> {
+) -> Result<Json<VerifyClaimReport>, ApiError> {
     require_claims_read(auth_ctx, "verify_claim")?;
     let id = epigraph_mcp::errors::parse_uuid(&claim_id).map_err(from_tool)?;
     let mut read = super::open_scoped_read(&state, &viewer, "verify_claim").await?;
