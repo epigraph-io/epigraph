@@ -4991,6 +4991,27 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `papers` has row security (246), so the row is admitted only because that session may \
          read it, and the answer is one BLAKE3 hex string, never claim content.",
     ),
+    (
+        "workflow.rs",
+        "set_embed_opt_out",
+        "UPDATE `workflows` SET `embed_opt_out = true` by primary key (migration 382, backlog \
+         58b5433e), for an `ingest_workflow` with `embed: false` (REST and MCP) on the row its \
+         plan walk just wrote, on the ingest's own caller-stamped transaction. A write, so the \
+         control is 183's `workflows_update` and 237's owner-scoped `workflows_update_owner` \
+         against the connection's GUCs; `rows_affected` tells the caller a refused set, which \
+         refuses the ingest. No read for a viewer to filter; no content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "embed_opt_out_any",
+        "READ of `workflows` only: whether any of the given ids has `embed_opt_out` set, or is \
+         not readable (fail closed), by primary key (migration 382). Asked by `add_step` and \
+         `evolve_step` (REST and MCP) and by the ingest entry points, each on the act's own \
+         caller-stamped transaction, so 183's `workflows_read` row security bounds it; a hidden \
+         row answers `true`, the same answer as an opted-out one, so it is no oracle beyond the \
+         one boolean the act already decides on. A viewer predicate would restate the policy; \
+         no content leaves.",
+    ),
 ];
 
 /// A generic-executor repo fn must spend a viewer, or say in writing why it has

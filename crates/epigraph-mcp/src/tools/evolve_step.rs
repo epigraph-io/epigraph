@@ -63,6 +63,11 @@ pub struct EvolveStepResponse {
     /// `supersedes` only: the belief re-derivation that cascade ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub belief_cascade: Option<CascadeReport>,
+    /// Whether this call stored the new step's embedding. `false` when a
+    /// workflow executing the step's lineage opted out of embedding
+    /// (migration 382), in which case no text was sent to the embedder; also
+    /// `false` when the best-effort embed stored nothing.
+    pub embedded: bool,
 }
 
 /// The answer for a parent step that does not exist, shared by the act's
@@ -179,12 +184,26 @@ pub async fn evolve_step(
     // session with no principal, which is what the raw pool is. A server built
     // without a ScopedPool is refused by `begin_author_stamped_tx` with nothing
     // written (backlog 4cbd4192); it used to write on `server.pool.begin()`.
-    let (result, cascade, belief_cascade) = {
+    let (result, cascade, belief_cascade, embed_opt_out) = {
         let mut tx =
             crate::claim_helper::begin_author_stamped_tx(server, identity, "evolve_step").await?;
         let grants =
             require_lineage_authority_locked(server, &mut tx, auth, identity, viewer, parent_uuid)
                 .await?;
+        // The embed opt-out (migration 382) of every workflow executing the
+        // lineage, the set the second (locked) authority pass decided on:
+        // any one of them opted out, or one this stamp cannot read, and the
+        // new step is not embedded.
+        let executing: Vec<Uuid> = grants.iter().map(|(w, _)| *w).collect();
+        let embed_opt_out =
+            epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *tx, &executing)
+                .await
+                .map_err(|e| {
+                    crate::errors::internal_error_logged(
+                        "evolve_step: could not read the embed opt-out",
+                        e,
+                    )
+                })?;
         let r = epigraph_db::ClaimRepository::evolve_step_conn(
             &mut tx,
             Some(edge_key),
@@ -200,7 +219,7 @@ pub async fn evolve_step(
         record_lineage_writes(&mut tx, auth, identity, &grants, write_details(&r)).await?;
         if params.edge_type != "supersedes" {
             tx.commit().await.map_err(internal_error)?;
-            (r, None, None)
+            (r, None, None, embed_opt_out)
         } else {
             // A `supersedes` step is a supersession (`claims.supersedes` names
             // the parent), so it runs `supersede_claim`'s cascade: the act
@@ -241,7 +260,7 @@ pub async fn evolve_step(
                 }
                 (None, status) => (status, CascadeReport::default()),
             };
-            (r, Some(cascade), Some(belief))
+            (r, Some(cascade), Some(belief), embed_opt_out)
         }
     };
 
@@ -249,13 +268,16 @@ pub async fn evolve_step(
     // best-effort, as `add_step` does (CLAUDE.md "Embedding policy"; backlog
     // 7628ab2c). Stored through the caller, which authored it: a step of a
     // group plan is not readable as public, so the embedder's own store path
-    // would store nothing for it.
-    crate::tools::workflow_ingest::embed_created_workflow_claims(
-        server,
-        identity,
-        &[(result.new_claim_id, params.content.clone())],
-    )
-    .await;
+    // would store nothing for it. A lineage a workflow that opted out of
+    // embedding executes sends no text at all.
+    let embedded = !embed_opt_out
+        && crate::tools::workflow_ingest::embed_created_workflow_claims(
+            server,
+            identity,
+            &[(result.new_claim_id, params.content.clone())],
+        )
+        .await
+            > 0;
 
     success_json(&EvolveStepResponse {
         claim_id: result.new_claim_id,
@@ -263,6 +285,7 @@ pub async fn evolve_step(
         edge_id: result.edge_id,
         cascade,
         belief_cascade,
+        embedded,
     })
 }
 

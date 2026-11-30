@@ -1493,11 +1493,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // database's lineage-authority check for the caller. The lineage lock
     // (backlog bf2e9aa6) locks the parent's row and takes an advisory lock on
     // the same stamped transaction; it returns nothing to the caller.
+    // stamped: `WorkflowRepository::embed_opt_out_any`, one boolean about the
+    // workflows the locked authority pass returned (migration 382), under the
+    // `workflows` table's row security on that transaction; a row it cannot
+    // read answers "opted out".
     (
         "workflows.rs",
         "evolve_step",
         &[
             "ClaimRepository::evolve_step_conn",
+            "WorkflowRepository::embed_opt_out_any",
             "WorkflowRepository::lock_step_lineage_for_evolve",
             "record_api_lineage_writes",
             "versioning::admin_session_or_deferral",
@@ -1517,10 +1522,12 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // write: the ingest runs AS THE CALLER, on a transaction stamped from the
     // handler's viewer (`begin_caller_workflow_tx`, viewed), as do the
     // post-commit embeds; the authorship edges name that principal.
+    // write: `record_api_embed_opt_out` sets the row's `embed_opt_out` on that
+    // transaction (migration 382) and returns the row's one flag.
     (
         "workflows.rs",
         "ingest_workflow",
-        &["record_api_authorship"],
+        &["record_api_authorship", "record_api_embed_opt_out"],
     ),
     // The `workflows` row lock, the plan check and the counter UPDATE are
     // one viewed call, `WorkflowRepository::record_hierarchical_outcome`
@@ -1571,11 +1578,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write: as ingest_workflow (the caller's own stamp, viewed; authorship
-    // edges), plus the `workflow.created` event.
+    // edges, `record_api_embed_opt_out`'s read of the row's flag), plus the
+    // `workflow.created` event.
     (
         "workflows.rs",
         "store_workflow",
-        &["EventRepository::insert", "record_api_authorship"],
+        &[
+            "EventRepository::insert",
+            "record_api_authorship",
+            "record_api_embed_opt_out",
+        ],
     ),
     // ── route helpers a handler hands its viewer to ──────────────────────
     //
@@ -1763,10 +1775,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     //   (`api_owner_group_arm`, given the viewed read's owner group; asked of
     //   the live-membership definer and the caller-stamped session, not of a
     //   viewer) and the admin grant.
+    // stamped: `WorkflowRepository::embed_opt_out_any`, one boolean about the
+    // workflow the step was just written to and every workflow executing the
+    // step claim's lineage (migration 382), under the `workflows` table's row
+    // security on the caller's transaction; a row it cannot read answers
+    // "opted out". definer: `WorkflowRepository::step_lineage_executors`
+    // (migration 219), that set's workflow ids, unfiltered, kept server-side:
+    // they reach the caller only as that one boolean.
     (
         "workflows.rs",
         "add_step",
         &[
+            "WorkflowRepository::embed_opt_out_any",
+            "WorkflowRepository::step_lineage_executors",
             "audit_api_admin_workflow_write",
             "epigraph_ingest_executor::add_step",
             "record_api_authorship",

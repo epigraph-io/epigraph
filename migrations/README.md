@@ -6073,6 +6073,24 @@ the commit that closes it. No block is open.
   in SQL). **Deploy order:** measure `SELECT count(*) FROM webhook_subscriptions` (must be 0, or
   re-encrypt first), set both variables, migrate, then deploy the binary. **Applied to throwaway
   databases only, NOT to any deployed database.**
+- **382**: `workflow_embed_opt_out` (backlog 58b5433e). A workflow remembers that its ingest opted
+  out of embedding. (1) `workflows.embed_opt_out boolean NOT NULL DEFAULT false` (a constant
+  default: catalog-only, no rewrite; every existing row reads `false`). (2) An `ingest_workflow`
+  (MCP and HTTP) with `embed: false` that writes the plan sets it on the ingest's own stamped
+  transaction (`WorkflowRepository::set_embed_opt_out`; a row it cannot set refuses the ingest,
+  nothing written). (3) A new generation inherits its parent's value at insert
+  (`WorkflowRepository::insert_root`, the one writer of a `workflows` row, reads the parent on the
+  same statement), so `improve_workflow_hierarchy` and a generation > 0 ingest of an opted-out
+  lineage embed nothing either. (4) `add_step` reads the flag of the workflow it extends and
+  `evolve_step` the flags of every workflow executing the step's lineage (fail closed: a workflow
+  in that set the caller's stamp cannot read counts as opted out); when set, neither calls the
+  embedder, and both report `embedded: false`. The flag is sticky: no server path clears it. No new
+  function, trigger, policy or grant. Pinned by `epigraph-db/tests/workflow_embed_opt_out_382.rs`
+  (the column's shape, a pre-382 row reads `false`, the undo twice against the catalog below 382,
+  382 re-applies) and `epigraph-api/tests/workflow_embed_opt_out.rs` (a counting embedder on both
+  transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
+  every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
+  names the column. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

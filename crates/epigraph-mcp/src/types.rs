@@ -1432,7 +1432,7 @@ pub struct IngestWorkflowParams {
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
 
     #[schemars(
-        description = "Whether to embed the created claims and the workflow goal (default true). false sends no text to the embedding provider and stores no vector, so the claims stay out of semantic recall and semantic dedup."
+        description = "Whether to embed the created claims and the workflow goal (default true). false sends no text to the embedding provider and stores no vector, so the claims stay out of semantic recall and semantic dedup. false is stored on the workflow: later generations, add_step and evolve_step embed nothing either."
     )]
     #[serde(default)]
     pub embed: Option<bool>,

@@ -516,6 +516,7 @@ pub async fn store_workflow(
     )
     .await?;
     refuse_unreadable_reingest(&mut tx, &viewer, &extraction, &result).await?;
+    let embed_opt_out = record_api_embed_opt_out(&mut tx, &result, false).await?;
     tx.commit().await.map_err(|e| ApiError::InternalError {
         message: format!("workflow ingest: could not commit: {e}"),
     })?;
@@ -529,7 +530,9 @@ pub async fn store_workflow(
 
     // Embed inline, best-effort. Satisfies the is_current=true → has-embedding
     // invariant (CLAUDE.md "Embedding policy"). Failures warn and continue.
-    let embedder = if result.already_ingested {
+    // A row that opted out of embedding (migration 382: a scaffold an
+    // `embed: false` ingest filled earlier) gets no vector from this call.
+    let embedder = if result.already_ingested || embed_opt_out {
         None
     } else {
         state.storing_embedding_service()
@@ -597,6 +600,46 @@ pub async fn store_workflow(
     }
 
     Ok(Json(body))
+}
+
+/// Record a workflow ingest's embed opt-out (migration 382, backlog 58b5433e)
+/// on the ingest's own transaction, and answer whether the row has opted out.
+/// The REST twin of `epigraph-mcp`'s `workflow_ingest::record_ingest_embed_opt_out`.
+///
+/// `requested` (`embed: false`) sets `workflows.embed_opt_out` when the walk
+/// wrote the plan (`!already_ingested`): the row this call created, or the
+/// existing row it was admitted to fill. A set that matches no row (the stamp
+/// may not update it: 237's owner-scoped `workflows_update_owner`) is a 403
+/// before the commit, so nothing is written, rather than a plan landing with
+/// its opt-out lost. The answer is then the row's own flag, read on the same
+/// transaction, so an opt-out inherited from a parent generation
+/// (`WorkflowRepository::insert_root`) or already stored counts too.
+#[cfg(feature = "db")]
+async fn record_api_embed_opt_out(
+    conn: &mut sqlx::PgConnection,
+    result: &epigraph_ingest_executor::WorkflowIngestExecutionResult,
+    requested: bool,
+) -> Result<bool, ApiError> {
+    if requested && !result.already_ingested {
+        let set =
+            epigraph_db::WorkflowRepository::set_embed_opt_out(&mut *conn, result.workflow_id)
+                .await
+                .map_err(|e| ApiError::InternalError {
+                    message: format!("workflow ingest: could not record the embed opt-out: {e}"),
+                })?;
+        if set != 1 {
+            return Err(ApiError::Forbidden {
+                reason: "workflow ingest: embed:false could not be recorded on the workflow row \
+                         (this caller does not write the row's owner group). Nothing was written."
+                    .to_string(),
+            });
+        }
+    }
+    epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *conn, &[result.workflow_id])
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("workflow ingest: could not read the embed opt-out: {e}"),
+        })
 }
 
 /// Refuse a re-ingest that reports a row the caller cannot read (backlog
@@ -1927,6 +1970,12 @@ pub struct EvolveStepResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Object)]
     pub belief_cascade: Option<epigraph_engine::retraction_cascade::CascadeReport>,
+    /// Whether this call stored the new step's embedding. `false` when a
+    /// workflow executing the step's lineage opted out of embedding
+    /// (migration 382), in which case no text was sent to the embedder; also
+    /// `false` with no embedder configured or when the best-effort embed
+    /// stored nothing.
+    pub embedded: bool,
 }
 
 /// POST /api/v1/workflows/steps/{id}/evolve - Evolve a versioned step.
@@ -2045,6 +2094,15 @@ pub async fn evolve_step(
             message: format!("evolve_step: could not lock the step's lineage: {e}"),
         })?;
     let grants = require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
+    // The embed opt-out (migration 382) of every workflow executing the
+    // lineage, the set the locked pass above decided on: any one of them opted
+    // out, or one this stamp cannot read, and the new step is not embedded.
+    let executing: Vec<Uuid> = grants.iter().map(|(w, _)| *w).collect();
+    let embed_opt_out = epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *tx, &executing)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("evolve_step: could not read the embed opt-out: {e}"),
+        })?;
     // The step edge is attested at INSERT with the API's own key (backlog
     // dae795f8), `None` when this API has none configured.
     let result = epigraph_db::ClaimRepository::evolve_step_conn(
@@ -2162,16 +2220,19 @@ pub async fn evolve_step(
 
     // The new step is a current claim with no vector: embed it post-commit,
     // best-effort, on the caller's stamp, as the ingest routes above embed
-    // theirs (CLAUDE.md "Embedding policy"; backlog 7628ab2c).
-    if let Some(embedder) = state.embedding_service() {
-        embed_inserted_workflow_claims(
+    // theirs (CLAUDE.md "Embedding policy"; backlog 7628ab2c). A lineage a
+    // workflow that opted out of embedding executes sends no text at all.
+    let mut embedded = false;
+    if let (Some(embedder), false) = (state.embedding_service(), embed_opt_out) {
+        embedded = embed_inserted_workflow_claims(
             &state,
             &viewer,
             embedder.as_ref(),
             "workflows/steps/evolve",
             &[(result.new_claim_id, req.content.clone())],
         )
-        .await;
+        .await
+            > 0;
     }
 
     Ok(Json(EvolveStepResponse {
@@ -2181,6 +2242,7 @@ pub async fn evolve_step(
         edge_id: result.edge_id,
         cascade,
         belief_cascade,
+        embedded,
     }))
 }
 
@@ -2534,7 +2596,11 @@ pub async fn record_behavioral_execution(
 ///   write G either way. Absent: a new workflow is private to the caller's
 ///   owner group (its one team group, else its default group), and a new
 ///   generation keeps its lineage's visibility.
-/// * `embed`: `false` embeds nothing (default `true`).
+/// * `embed`: `false` embeds nothing (default `true`). It is stored on the
+///   workflow row (`embed_opt_out`, migration 382): a new generation inherits
+///   it, and `add_step` / `evolve_step` on the workflow embed nothing either.
+///   When it cannot be recorded on the row the ingest is refused (403) with
+///   nothing written.
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
 pub struct IngestWorkflowRequest {
@@ -2684,6 +2750,10 @@ pub async fn ingest_workflow(
     )
     .await?;
     refuse_unreadable_reingest(&mut tx, &viewer, &extraction, &result).await?;
+    // `embed: false` is recorded on the row with the plan (migration 382), so
+    // `add_step` and `evolve_step` honour it; the answer is the row's flag,
+    // which a new generation inherits from its parent.
+    let embed_opt_out = record_api_embed_opt_out(&mut tx, &result, embed == Some(false)).await?;
     tx.commit().await.map_err(|e| ApiError::InternalError {
         message: format!("workflow ingest: could not commit: {e}"),
     })?;
@@ -2697,8 +2767,9 @@ pub async fn ingest_workflow(
 
     // Embed inline, best-effort. Satisfies the is_current=true → has-embedding
     // invariant (CLAUDE.md "Embedding policy"). Failures warn and continue.
-    // `embed: false` (OD-6) sends no text to the embedder at all.
-    let embedder = if embed.unwrap_or(true) && !result.already_ingested {
+    // `embed: false` (OD-6), or a row that has opted out (inherited from its
+    // parent generation, or stored earlier), sends no text to the embedder.
+    let embedder = if embed.unwrap_or(true) && !embed_opt_out && !result.already_ingested {
         state.storing_embedding_service()
     } else {
         None
@@ -2892,6 +2963,9 @@ pub(crate) fn system_agent_unregistered(role: &'static str) -> ApiError {
 ///   and the embedding policy forbids a failed embed from unwinding them. A
 ///   missing `ScopedPool` or system authority is logged at ERROR on
 ///   `tenancy.scoped_write`. There is never a fallback to `state.db_pool`.
+///
+/// Returns how many vectors it stored and committed (`add_step` and
+/// `evolve_step` report `embedded` from it).
 #[cfg(feature = "db")]
 async fn embed_inserted_workflow_claims(
     state: &AppState,
@@ -2899,9 +2973,9 @@ async fn embed_inserted_workflow_claims(
     embedder: &dyn epigraph_embeddings::EmbeddingService,
     route: &'static str,
     inserted: &[(Uuid, String)],
-) {
+) -> usize {
     if inserted.is_empty() {
-        return;
+        return 0;
     }
 
     let mut vectors: Vec<(Uuid, String)> = Vec::with_capacity(inserted.len());
@@ -2914,7 +2988,7 @@ async fn embed_inserted_workflow_claims(
         }
     }
     if vectors.is_empty() {
-        return;
+        return 0;
     }
 
     let mut tx = match begin_caller_workflow_tx(state, viewer, route).await {
@@ -2928,7 +3002,7 @@ async fn embed_inserted_workflow_claims(
                 "workflow claim embeddings not stored: could not begin a caller-stamped \
                  transaction. The claims are stored but carry no vector."
             );
-            return;
+            return 0;
         }
     };
 
@@ -2950,7 +3024,9 @@ async fn embed_inserted_workflow_claims(
     }
     if let Err(e) = tx.commit().await {
         tracing::warn!(route = route, claims = stored, error = %e, "workflow claim embeddings could not commit; the claims are stored but carry no vector");
+        return 0;
     }
+    stored
 }
 
 /// Store a workflow's goal embedding on a transaction stamped from the
@@ -4116,6 +4192,26 @@ pub async fn add_step(
     )
     .await
     .map_err(map_step_err)?;
+    // The embed opt-out (migration 382), read on the act's own transaction,
+    // before anything can reach the embedder, of the workflow the step was
+    // added to AND of every workflow executing the step claim's lineage. A
+    // step claim is content-addressed per canonical name, so an earlier
+    // generation of the name may already execute the claim this call reused;
+    // when that generation opted out, the claim is not embedded either, even
+    // if this head did not inherit the flag. The executors come from 219's
+    // definer (the unfiltered set); one this stamp cannot read fails closed.
+    let mut executing =
+        epigraph_db::WorkflowRepository::step_lineage_executors(&mut tx, r.step_claim_id)
+            .await
+            .map_err(|e| ApiError::InternalError {
+                message: format!("add_step: could not read the step's executing workflows: {e}"),
+            })?;
+    executing.push(r.workflow_id);
+    let embed_opt_out = epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *tx, &executing)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("add_step: could not read the workflow's embed opt-out: {e}"),
+        })?;
     if r.claim_created {
         record_api_authorship(
             &mut tx,
@@ -4165,19 +4261,23 @@ pub async fn add_step(
     // Post-commit, best-effort, on the caller's stamp (CLAUDE.md "Embedding
     // policy"), as the MCP twin does: the step this call put into the plan,
     // new or revived from a workflow deprecation (backlog 1767f2ae), is a
-    // current claim with no vector.
-    if let (Some(content), Some(embedder)) = (
+    // current claim with no vector. A workflow that opted out of embedding
+    // (migration 382) sends no text at all.
+    let mut embedded = false;
+    if let (Some(content), Some(embedder), false) = (
         r.inserted_content.clone(),
         state.storing_embedding_service(),
+        embed_opt_out,
     ) {
-        embed_inserted_workflow_claims(
+        embedded = embed_inserted_workflow_claims(
             &state,
             &viewer,
             embedder.as_ref(),
             "workflows/steps",
             &[(r.step_claim_id, content)],
         )
-        .await;
+        .await
+            > 0;
     }
 
     Ok(Json(serde_json::json!({
@@ -4187,6 +4287,7 @@ pub async fn add_step(
         "plan_index": r.plan_index,
         "step_lineage_id": r.step_lineage_id,
         "already_present": r.already_present,
+        "embedded": embedded,
     })))
 }
 

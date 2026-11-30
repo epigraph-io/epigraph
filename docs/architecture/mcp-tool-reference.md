@@ -357,6 +357,13 @@ their `executes` edges take one tenancy.
 **Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
 text is sent to the embedding provider.
 
+- The opt-out is stored on the workflow row and outlives the call. A new
+  generation inherits its parent's opt-out (an explicit `embed=true` does not
+  clear it), and `add_step` and `evolve_step` on an opted-out workflow embed
+  nothing either.
+- If the opt-out cannot be recorded on the row (the calling agent may not
+  update it), the ingest is refused and nothing is written.
+
 **Authors.** Workflow authors are resolved by name only.
 `source.authors[].agent_id`, which the shared author schema lists for
 document ingest, is refused here (invalid params, nothing written).
@@ -391,6 +398,13 @@ inserts at the 0-indexed slot i of the `step_follows` chain, and the returned
 
 **Idempotence and atomicity.** Idempotent on `(canonical_name, step_text)`
 via a deterministic claim id. All-or-nothing.
+
+**Embedding.** The new step is embedded after the write, best-effort, and the
+response's `embedded` is true only when this call stored its vector. Nothing
+is embedded when the workflow, or any workflow that already executes the step
+claim (an earlier generation of the same `canonical_name`), opted out with
+`ingest_workflow`'s `embed=false`. `evolve_step` follows the same rule for
+every workflow executing the step's lineage, and also answers `embedded`.
 
 **Tenancy.** A step added to a group-private workflow takes the workflow
 row's group, and so do its `executes` and chain edges. A step added to a

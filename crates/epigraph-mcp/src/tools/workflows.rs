@@ -481,27 +481,36 @@ pub async fn store_workflow(
             &extraction,
             auth,
             params.tenancy.map(|t| t.decl()),
+            false,
         )
         .await?;
     let caller = server.write_identity(auth, viewer).await?;
 
-    // Embed inline, best-effort. Satisfies the is_current=true → has-embedding
-    // invariant (CLAUDE.md "Embedding policy"). Mirrors `do_ingest_workflow` —
-    // without this, step claims created via `store_workflow` land without
-    // embeddings and break semantic search. Stored through the caller, which
-    // authored them (an undeclared store is private to its owner group).
-    crate::tools::workflow_ingest::embed_created_workflow_claims(server, caller, &inserted).await;
-
-    // Also embed the workflow goal into workflows.goal_embedding for
-    // embedding-first find_workflow_hierarchical (and the matching above).
-    // The vector computed before the ingest is reused; an embedder failure
-    // there was already logged.
-    if let (Some(wf_id), Some(qvec)) = (
-        crate::tools::workflow_ingest::goal_embedding_target(&response),
-        goal_vec.as_deref(),
-    ) {
-        crate::tools::workflow_ingest::store_workflow_goal_embedding(server, caller, wf_id, qvec)
+    // A workflow row that opted out of embedding (migration 382: a scaffold an
+    // `embed: false` ingest filled earlier) gets no vector from this call.
+    if !response.embed_opt_out {
+        // Embed inline, best-effort. Satisfies the is_current=true →
+        // has-embedding invariant (CLAUDE.md "Embedding policy"). Mirrors
+        // `do_ingest_workflow` — without this, step claims created via
+        // `store_workflow` land without embeddings and break semantic search.
+        // Stored through the caller, which authored them (an undeclared store
+        // is private to its owner group).
+        crate::tools::workflow_ingest::embed_created_workflow_claims(server, caller, &inserted)
             .await;
+
+        // Also embed the workflow goal into workflows.goal_embedding for
+        // embedding-first find_workflow_hierarchical (and the matching above).
+        // The vector computed before the ingest is reused; an embedder failure
+        // there was already logged.
+        if let (Some(wf_id), Some(qvec)) = (
+            crate::tools::workflow_ingest::goal_embedding_target(&response),
+            goal_vec.as_deref(),
+        ) {
+            crate::tools::workflow_ingest::store_workflow_goal_embedding(
+                server, caller, wf_id, qvec,
+            )
+            .await;
+        }
     }
 
     success_json(&StoreWorkflowResponse {
