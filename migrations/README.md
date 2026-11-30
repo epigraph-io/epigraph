@@ -5891,6 +5891,39 @@ the commit that closes it. No block is open.
   run exit 1, up to 3 runs. The queue takes jobs oldest-first across types, so after a bulk ingest
   privatization jobs wait behind its embedding jobs.
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **376**: `paper_metadata_correction` (backlogs 8173292a and 3be6b9f1). Audited operator
+  corrections of a `papers` row. Two definer-only tables, no privilege for PUBLIC or `epigraph_app`:
+  `paper_correction_audit` (one row per correction: `act`, the paper, `old_doi`/`new_doi`, the
+  reason, the stamped principal if any, `session_user` as `actor`, `at`; SELECT and INSERT for
+  `epigraph_maintenance`) and `paper_key_unresolved` (the unresolved flag, one row per paper,
+  naming its audit row; cascades with the paper). Two SECURITY DEFINER verbs on `pg_catalog,
+  pg_temp`, owned by `epigraph_maintenance`, EXECUTE for it only:
+  `epigraph_correct_paper_doi(paper, new_doi, reason)` refuses a NULL paper (PKC01), a blank
+  reason (PKC02), a blank, padded, placeholder (`unknown`, `n/a`, ...) or resolver-prefixed key
+  (PKC03), an unknown paper (PKC04), the
+  key it already has (PKC05), a licensed paper (PKC06: clear the licence with
+  `epigraph_set_paper_licence` first, 255's rule that a licensed row never moves key), and a key
+  another row of the SAME scope holds, matched folded and with a stored resolver prefix removed
+  (PKC07; since 246 a key is unique per scope, so a group copy may take a public row's key);
+  otherwise it sets the key, clears the flag and writes one `doi.correct` row.
+  `epigraph_mark_paper_key_unresolved(paper, reason)` refuses PKC01/02/04 and an already-marked
+  paper (PKC09) and otherwise writes one `key.mark_unresolved` row and the flag; the key is kept
+  (`papers.doi` is NOT NULL). `epigraph_correct_paper_metadata(paper, title, journal, reason)`
+  (backlog 3be6b9f1; NULL leaves a field as it is) refuses a NULL paper (PMC01), a blank reason
+  (PMC02), a blank or padded value (PMC03), an unknown paper (PMC04) and a call that changes
+  nothing (PMC05), and otherwise writes one `metadata.correct` row with both fields before and
+  after. It records into `paper_correction_audit`, not `epigraph_record_custodial_act`, which
+  admits only a live custodian assignment's allowlisted acts. Registered in `tenancy_backfill`
+  (deferred definers, the grant register). Pinned by
+  `epigraph-db/tests/paper_key_correction.rs` (each refusal with nothing written, the audit rows,
+  the per-scope holder rule, the flag, the app role denied 42501, the catalog shape),
+  `paper_metadata_correction.rs` (the same for the metadata definer) and
+  `paper_correction_undo.rs`. A corrected public row keeps the id derived from its OLD key
+  (`public_paper_id`), so a later public ingest under the old key creates a new row; only
+  `papers.doi` changes (claim `doi:` labels and evidence keep the old key). Undo:
+  `docs/runbooks/376-undo.sql` (refuses
+  while an audit row exists; export and delete them first). **Deploy order:** none; no binary
+  depends on it. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

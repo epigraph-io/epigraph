@@ -2178,6 +2178,18 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          the 164 groups guards; REVOKE ALL from epigraph_app, so it cannot grant itself a \
          roster row, written and read only by the 263 definers",
     ),
+    (
+        "paper_correction_audit",
+        "migration 376 (backlog 8173292a): the operator's paper key corrections; REVOKE ALL \
+         from epigraph_app, so it cannot forge or read the trail, written by the 376 \
+         maintenance definers and read on the maintenance DSN",
+    ),
+    (
+        "paper_key_unresolved",
+        "migration 376 (backlog 8173292a): the papers whose key an operator marked \
+         unresolved; REVOKE ALL from epigraph_app, written and cleared by the 376 \
+         maintenance definers only",
+    ),
 ];
 
 /// Every relation in `public` is reachable by `epigraph_app` on a FRESH migrate.

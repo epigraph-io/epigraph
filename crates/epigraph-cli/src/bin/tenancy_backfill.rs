@@ -2894,6 +2894,20 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // 42501 at COMMIT, so every claim write fails (loud, an outage of every
     // write path), which this entry reports before it happens.
     ("epigraph_enqueue_claim_embedding", 375),
+    // 376 (backlog 8173292a), the operator's audited paper key correction and
+    // unresolved mark. Their reads and UPDATE of the FORCEd `papers` are
+    // admitted by `epigraph_definer_bypass()` (the owner) or by the caller's
+    // maintenance SESSION (`epigraph_bypass()` reads session_user). What a
+    // non-member owner costs is privileges: an owner without INSERT on
+    // `paper_correction_audit` refuses every call 42501 and the key UPDATE
+    // rolls back with it (loud, fail-closed). Under the migration runner's
+    // superuser both keep working with more authority than intended.
+    ("epigraph_correct_paper_doi", 376),
+    ("epigraph_mark_paper_key_unresolved", 376),
+    // 376 (backlog 3be6b9f1), the operator's audited title and journal
+    // correction: the same reads, the same audit INSERT, the same stake
+    // (fail-closed under a non-member owner).
+    ("epigraph_correct_paper_metadata", 376),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4315,6 +4329,27 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_enqueue_claim_embedding",
         "public.epigraph_enqueue_claim_embedding()",
+        false,
+    ),
+    // 376: correcting a paper's document key, or marking it unresolved, is a
+    // maintenance act; an app grant would let the request DSN move any
+    // paper's key (the lookup ingest finds a paper and its licence by).
+    (
+        "epigraph_correct_paper_doi",
+        "public.epigraph_correct_paper_doi(uuid, text, text)",
+        false,
+    ),
+    (
+        "epigraph_mark_paper_key_unresolved",
+        "public.epigraph_mark_paper_key_unresolved(uuid, text)",
+        false,
+    ),
+    // 376: the audited title and journal correction is a maintenance act
+    // too; an app grant would let the request DSN write an operator's audit
+    // row for its own edit.
+    (
+        "epigraph_correct_paper_metadata",
+        "public.epigraph_correct_paper_metadata(uuid, text, text, text)",
         false,
     ),
 ];
