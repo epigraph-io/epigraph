@@ -549,8 +549,10 @@ impl WorkflowRepository {
     }
 
     /// Whether any of `ids` opted out of embedding (migration 382): `add_step`
-    /// asks it of the workflow it extends, `evolve_step` of every workflow
-    /// executing the step's lineage, before either calls an embedder.
+    /// asks it of the workflow it extends plus every workflow executing the
+    /// step claim's lineage (an earlier generation of the name may already run
+    /// the claim it reused), `evolve_step` of every workflow executing the
+    /// step's lineage, before either calls an embedder.
     ///
     /// FAIL CLOSED: a distinct id the connection's stamp cannot read (183's
     /// `workflows_read`), or that names no row, answers `true`, as an opted-out

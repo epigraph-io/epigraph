@@ -683,3 +683,168 @@ async fn mcp_add_step_evolve_step_and_improve_honour_the_ingest_opt_out(pool: Pg
         "no vector stored"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A step claim an opted-out generation runs, re-added under a head that did not
+// inherit the flag
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The step claim workflow `wf` executes (the one level-2 step of
+/// [`extraction`]).
+async fn step_of(pool: &PgPool, wf: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT c.id FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_id = $1 AND e.relationship = 'executes' \
+            AND btrim(c.properties->>'level') = '2'",
+    )
+    .bind(wf)
+    .fetch_one(pool)
+    .await
+    .expect("the workflow's step claim")
+}
+
+/// REST: a step claim is content-addressed per canonical name, so every
+/// generation of a name shares it. Generation 1 of an opted-out name, linked to
+/// a DIFFERENT lineage's row as its parent (the documented cross-lineage fork
+/// shape), inherits that parent's `false` and becomes the head. `add_step` of
+/// generation 0's step text on that head reuses generation 0's claim; the
+/// opted-out generation 0 executes it, so it is not embedded. Calibrated on the
+/// same head by a step no opted-out workflow runs, which embeds once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn rest_add_step_does_not_embed_a_step_an_opted_out_generation_runs(pool: PgPool) {
+    let (h, _og) = fixture::seed_human_operator(&pool, "embed-opt-out-rest-shared").await;
+    let api = Api::prod_shaped(&pool).await;
+    let token = common::mint_token_with_agent(WRITE_SCOPES, h);
+
+    let mut body = extraction("acme-rest-shared", 0, None);
+    body["embed"] = json!(false);
+    let gen0 = uuid_of(&api.ingest(&token, &body).await["workflow_id"]);
+    let shared = step_of(&pool, gen0).await;
+    assert!(opt_out_of(&pool, gen0).await, "generation 0 opted out");
+    api.ingest(&token, &extraction("acme-rest-fork-parent", 0, None))
+        .await;
+    let gen1 = uuid_of(
+        &api.ingest(
+            &token,
+            &extraction("acme-rest-shared", 1, Some("acme-rest-fork-parent")),
+        )
+        .await["workflow_id"],
+    );
+    assert!(
+        !opt_out_of(&pool, gen1).await,
+        "SETUP: generation 1 inherits its cross-lineage parent's flag"
+    );
+
+    // Calibration: the head is not opted out, so a step no opted-out workflow
+    // runs embeds.
+    let start = calls(&api.calls);
+    let fresh = api
+        .add_step(&token, "acme-rest-shared", "acme-rest-shared fresh step")
+        .await;
+    assert_eq!(
+        (
+            calls(&api.calls) - start,
+            fresh["embedded"].clone(),
+            has_embedding(&pool, uuid_of(&fresh["step_claim_id"])).await
+        ),
+        (1, json!(true), true),
+        "CALIBRATION: {fresh}"
+    );
+
+    let start = calls(&api.calls);
+    let added = api
+        .add_step(&token, "acme-rest-shared", "acme-rest-shared step gen 0")
+        .await;
+    assert_eq!(
+        uuid_of(&added["workflow_id"]),
+        gen1,
+        "SETUP: the head: {added}"
+    );
+    assert_eq!(
+        uuid_of(&added["step_claim_id"]),
+        shared,
+        "SETUP: the claim generation 0 runs is reused: {added}"
+    );
+    assert_eq!(
+        (
+            calls(&api.calls) - start,
+            added["embedded"].clone(),
+            has_embedding(&pool, shared).await
+        ),
+        (0, json!(false), false),
+        "a step claim an opted-out generation runs is not embedded: {added}"
+    );
+}
+
+/// stdio MCP: the twin of
+/// [`rest_add_step_does_not_embed_a_step_an_opted_out_generation_runs`].
+#[sqlx::test(migrations = "../../migrations")]
+async fn mcp_add_step_does_not_embed_a_step_an_opted_out_generation_runs(pool: PgPool) {
+    let (h, _og) = fixture::seed_human_operator(&pool, "embed-opt-out-mcp-shared").await;
+    let (server, embeds) = mcp_server(&pool, 0xE6).await;
+    let c = stdio_agent(&pool, &server, 0xE6).await;
+    fixture::as_role(&pool, "epigraph_maintenance", move |mut conn| async move {
+        sqlx::query("SELECT * FROM public.epigraph_link_operator($1, $2)")
+            .bind(c)
+            .bind(h)
+            .execute(&mut *conn)
+            .await
+            .expect("link the stdio agent to its human");
+        (conn, ())
+    })
+    .await;
+
+    let gen0 = uuid_of(
+        &mcp_ingest(&server, extraction("acme-mcp-shared", 0, None), Some(false)).await
+            ["workflow_id"],
+    );
+    let shared = step_of(&pool, gen0).await;
+    assert!(opt_out_of(&pool, gen0).await, "generation 0 opted out");
+    mcp_ingest(&server, extraction("acme-mcp-fork-parent", 0, None), None).await;
+    let gen1 = uuid_of(
+        &mcp_ingest(
+            &server,
+            extraction("acme-mcp-shared", 1, Some("acme-mcp-fork-parent")),
+            None,
+        )
+        .await["workflow_id"],
+    );
+    assert!(
+        !opt_out_of(&pool, gen1).await,
+        "SETUP: generation 1 inherits its cross-lineage parent's flag"
+    );
+
+    let start = calls(&embeds);
+    let fresh = mcp_add_step(&server, "acme-mcp-shared", "acme-mcp-shared fresh step").await;
+    assert_eq!(
+        (
+            calls(&embeds) - start,
+            fresh["embedded"].clone(),
+            has_embedding(&pool, uuid_of(&fresh["step_claim_id"])).await
+        ),
+        (1, json!(true), true),
+        "CALIBRATION: {fresh}"
+    );
+
+    let start = calls(&embeds);
+    let added = mcp_add_step(&server, "acme-mcp-shared", "acme-mcp-shared step gen 0").await;
+    assert_eq!(
+        uuid_of(&added["workflow_id"]),
+        gen1,
+        "SETUP: the head: {added}"
+    );
+    assert_eq!(
+        uuid_of(&added["step_claim_id"]),
+        shared,
+        "SETUP: the claim generation 0 runs is reused: {added}"
+    );
+    assert_eq!(
+        (
+            calls(&embeds) - start,
+            added["embedded"].clone(),
+            has_embedding(&pool, shared).await
+        ),
+        (0, json!(false), false),
+        "a step claim an opted-out generation runs is not embedded: {added}"
+    );
+}

@@ -1585,13 +1585,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `workflow_authority::record_workflow_write`; no SQL:
     // `workflow_ingest::embed_created_workflow_claims`. `require_authority_over` now takes the
     // viewer (its own entry). stamped: `WorkflowRepository::embed_opt_out_any`, one boolean
-    // about the workflow the step was just written to (migration 382), on the caller's workflow
-    // transaction under the `workflows` table's forced row security.
+    // about the workflow the step was just written to and every workflow executing the step
+    // claim's lineage (migration 382), on the caller's workflow transaction under the
+    // `workflows` table's forced row security; a row it cannot read answers "opted out".
+    // definer: `WorkflowRepository::step_lineage_executors` (migration 219), that set's workflow
+    // ids, unfiltered, kept server-side: they reach the caller only as that one boolean.
     (
         "step_ops.rs",
         "add_step",
         &[
             "WorkflowRepository::embed_opt_out_any",
+            "WorkflowRepository::step_lineage_executors",
             "claim_helper::begin_caller_workflow_tx",
             "epigraph_ingest_executor::add_step",
             "epigraph_ingest_executor::record_caller_authorship",

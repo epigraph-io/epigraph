@@ -1777,13 +1777,18 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     //   the live-membership definer and the caller-stamped session, not of a
     //   viewer) and the admin grant.
     // stamped: `WorkflowRepository::embed_opt_out_any`, one boolean about the
-    // workflow the step was just written to (migration 382), under the
-    // `workflows` table's row security on the caller's transaction.
+    // workflow the step was just written to and every workflow executing the
+    // step claim's lineage (migration 382), under the `workflows` table's row
+    // security on the caller's transaction; a row it cannot read answers
+    // "opted out". definer: `WorkflowRepository::step_lineage_executors`
+    // (migration 219), that set's workflow ids, unfiltered, kept server-side:
+    // they reach the caller only as that one boolean.
     (
         "workflows.rs",
         "add_step",
         &[
             "WorkflowRepository::embed_opt_out_any",
+            "WorkflowRepository::step_lineage_executors",
             "audit_api_admin_workflow_write",
             "epigraph_ingest_executor::add_step",
             "record_api_authorship",

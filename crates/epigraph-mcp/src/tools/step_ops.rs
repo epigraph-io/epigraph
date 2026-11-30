@@ -208,17 +208,32 @@ pub async fn add_step(
             crate::errors::internal_error_logged("add_step: could not record authorship", e)
         })?;
     }
-    // The workflow's embed opt-out (migration 382), read on the act's own
-    // transaction, before anything can reach the embedder.
-    let embed_opt_out =
-        epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *tx, &[r.workflow_id])
+    // The embed opt-out (migration 382), read on the act's own transaction,
+    // before anything can reach the embedder, of the workflow the step was
+    // added to AND of every workflow executing the step claim's lineage. A
+    // step claim is content-addressed per canonical name, so an earlier
+    // generation of the name may already execute the claim this call reused;
+    // when that generation opted out, the claim is not embedded either, even
+    // if this head did not inherit the flag. The executors come from 219's
+    // definer (the unfiltered set); one this stamp cannot read fails closed.
+    let mut executing =
+        epigraph_db::WorkflowRepository::step_lineage_executors(&mut tx, r.step_claim_id)
             .await
             .map_err(|e| {
                 crate::errors::internal_error_logged(
-                    "add_step: could not read the workflow's embed opt-out",
+                    "add_step: could not read the step's executing workflows",
                     e,
                 )
             })?;
+    executing.push(r.workflow_id);
+    let embed_opt_out = epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *tx, &executing)
+        .await
+        .map_err(|e| {
+            crate::errors::internal_error_logged(
+                "add_step: could not read the workflow's embed opt-out",
+                e,
+            )
+        })?;
     // The arm that admitted the caller is recorded with the write: the admin
     // arm's audit row, or the provenance row of any other arm (stdio included,
     // backlog 222289f3).
