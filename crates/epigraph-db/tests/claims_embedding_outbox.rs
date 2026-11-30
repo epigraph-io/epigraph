@@ -22,10 +22,13 @@
 //! * the application role's own `INSERT INTO jobs` is still refused 42501 by
 //!   119's `jobs_app` (the admission is the definer's, not a wider policy);
 //! * the catalog shape (definer, owner, path, ACL, deferred constraint trigger);
-//! * KEEP IN STEP (2b3db4d1's skip rule): the trigger's WHEN and its body's
-//!   predicate are `ClaimRepository`'s private `EMBEDDABLE_POPULATION` behind
+//! * KEEP IN STEP (2b3db4d1's skip rule): the trigger's WHEN is
+//!   `ClaimRepository`'s private `EMBEDDABLE_POPULATION` behind
 //!   `embedding IS NULL`, less its `claim_encryption` clause (a WHEN cannot
-//!   hold a subquery; the handler refuses a sealed row).
+//!   hold a subquery), and its body's predicate is the whole const, the seal
+//!   clause included (a `fully_private` create seals its claim inside the
+//!   insert transaction; `epigraph-api`'s `claims_embedding_outbox_http.rs`
+//!   holds that path).
 //!   [`the_trigger_when_is_the_embeddable_population_less_the_seal`] reads the
 //!   const from `src/repos/claim.rs` and fails when they diverge; change the
 //!   const and the trigger (a new migration) together.
@@ -683,12 +686,13 @@ async fn deparsed_when(pool: &PgPool, when: &str) -> Result<String, sqlx::Error>
 /// **The divergence pin** (2b3db4d1's skip rule). Migration 375's WHEN must be
 /// `embedding IS NULL` followed by `EMBEDDABLE_POPULATION`'s clauses in the
 /// const's order, less exactly one clause, the `claim_encryption` subquery (a
-/// WHEN cannot hold a subquery; the handler refuses a sealed row). The
-/// comparison is PostgreSQL's own deparse of both expressions, so whitespace,
-/// parentheses and casing do not matter and any change of meaning does. The
-/// function body re-checks the same clauses at COMMIT on the re-read row (`c.`)
-/// and must carry each of them verbatim; the in-transaction UPDATE test is what
-/// holds the body's behaviour.
+/// WHEN cannot hold a subquery). The comparison is PostgreSQL's own deparse
+/// of both expressions, so whitespace, parentheses and casing do not matter and
+/// any change of meaning does. The function body re-checks EVERY const clause
+/// at COMMIT on the re-read row (`c.`), the seal clause included (on
+/// `public.claim_encryption`, keyed on `c.id`), and must carry each of them
+/// verbatim up to whitespace; the in-transaction UPDATE test and the API
+/// crate's `fully_private` HTTP test are what hold the body's behaviour.
 ///
 /// When this fails: the const and the trigger have drifted. Re-state the
 /// trigger and its function in a NEW migration with the const's clauses
@@ -769,7 +773,13 @@ async fn the_trigger_when_is_the_embeddable_population_less_the_seal(pool: PgPoo
     .fetch_one(&pool)
     .await
     .expect("the outbox function exists");
-    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let squash = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace("( ", "(")
+            .replace(" )", ")")
+    };
     let body = squash(&body);
     for clause in &kept {
         let on_row = squash(&qualify(clause, &columns, "c."));
@@ -779,6 +789,26 @@ async fn the_trigger_when_is_the_embeddable_population_less_the_seal(pool: PgPoo
              `{on_row}`; keep it in step (2b3db4d1)"
         );
     }
+    // The seal clause, which the WHEN cannot hold, is the body's to check: a
+    // `fully_private` create seals its claim before COMMIT. The const names
+    // the outer row `claims` and the table unqualified; the body names the
+    // re-read row `c` and qualifies the table (its path is `pg_catalog,
+    // pg_temp`).
+    let seal_on_row = squash(
+        &qualify(&sealed[0], &columns, "c.")
+            .replace("claims.id", "c.id")
+            .replace("FROM claim_encryption", "FROM public.claim_encryption"),
+    );
+    assert!(
+        seal_on_row.contains("public.claim_encryption") && seal_on_row.contains("= c.id"),
+        "fixture: the seal clause maps onto the re-read row: {seal_on_row}"
+    );
+    assert!(
+        body.contains(&seal_on_row),
+        "the outbox function's re-check does not carry EMBEDDABLE_POPULATION's seal clause \
+         `{seal_on_row}`: a claim sealed in its insert transaction would queue a job the \
+         handler always refuses; keep it in step (2b3db4d1)"
+    );
     assert!(
         body.contains("c.embedding IS NULL"),
         "the re-check must skip a row that gained a vector in its transaction"

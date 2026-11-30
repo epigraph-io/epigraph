@@ -11,9 +11,12 @@
 //!   a `properties.event` is decided at COMMIT and enqueues nothing. Verified
 //!   to fail with 375's trigger made non-deferred (a plain AFTER INSERT
 //!   trigger sees the row as INSERTed and enqueues for both).
-//! * A sealed claim's job, the very row the trigger wrote, is refused by the
-//!   production `ConfigurableEmbeddingHandler` over `ClaimEmbeddingJobService`
-//!   without a provider call and without writing a vector; its unsealed
+//! * A `fully_private` claim, sealed inside its insert transaction, enqueues
+//!   nothing: the trigger's body re-checks the seal at COMMIT.
+//! * A claim sealed AFTER its commit keeps the job the trigger wrote; that job
+//!   is refused by the production `ConfigurableEmbeddingHandler` over
+//!   `ClaimEmbeddingJobService` without a provider call and without writing a
+//!   vector; its unsealed
 //!   sibling's job, run the same way, writes one (the calibration that the
 //!   handler and provider are wired).
 //!
@@ -44,6 +47,18 @@ use uuid::Uuid;
 
 /// Serve the router on the application role, as `bin/server.rs` builds it.
 async fn spawn_app(pool: &PgPool) -> (SocketAddr, oneshot::Sender<()>) {
+    spawn_app_shaped(pool, false).await
+}
+
+/// [`spawn_app`], or (`raw_superuser`) the same router with its stamped pool on
+/// the application role but its raw `db_pool` on the harness superuser. A
+/// `fully_private` create reads the group's current key epoch on the raw pool,
+/// which on the application role sees no `group_key_epochs` row and answers 400
+/// before the write (a separate, older defect `group_routes_app_role.rs`
+/// documents). The claim and its `claim_encryption` row are still written on
+/// the stamped application-role transaction, so the trigger is exercised as in
+/// production.
+async fn spawn_app_shaped(pool: &PgPool, raw_superuser: bool) -> (SocketAddr, oneshot::Sender<()>) {
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)
@@ -58,7 +73,13 @@ async fn spawn_app(pool: &PgPool) -> (SocketAddr, oneshot::Sender<()>) {
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("app-role ScopedPool");
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = if raw_superuser {
+        let mut st = AppState::with_db(pool.clone(), ApiConfig::default());
+        st.scoped = Some(scoped);
+        st
+    } else {
+        AppState::with_scoped_pool(scoped, ApiConfig::default())
+    };
     state
         .load_entity_type_cache()
         .await
@@ -196,6 +217,81 @@ async fn post_claims_with_telemetry_or_an_event_enqueues_no_job(pool: PgPool) {
     );
     assert_eq!(jobs_for(&pool, telemetry).await.len(), 0, "telemetry label");
     assert_eq!(jobs_for(&pool, event).await.len(), 0, "properties.event");
+}
+
+/// A keyed team group with `admin` as its admin and an active epoch 0, as
+/// `POST /api/v1/groups` creates it.
+async fn team_group(pool: &PgPool, admin: Uuid, seed: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let key = blake3::hash(seed.as_bytes());
+    let did = epigraph_crypto::DidKey::from_public_key(key.as_bytes())
+        .as_str()
+        .to_string();
+    epigraph_db::GroupRepository::create_with_admin(
+        pool,
+        id,
+        Some(seed),
+        &did,
+        key.as_bytes(),
+        None,
+        admin,
+    )
+    .await
+    .expect("seed a team group");
+    id
+}
+
+/// A `fully_private` `POST /api/v1/claims` seals its claim INSIDE the insert
+/// transaction (the claim, then its `claim_encryption` row, then COMMIT), and
+/// the claim passes the trigger's WHEN, which cannot see the seal. The body's
+/// re-check at COMMIT carries `EMBEDDABLE_POPULATION`'s seal clause, so no
+/// job is queued: one would be refused by the handler three times and turn
+/// each of those drain runs red. A public claim posted on the same router gets
+/// its job (the calibration). Fails with the seal clause dropped from 375's
+/// function body (the sealed claim gets one job).
+#[sqlx::test(migrations = "../../migrations")]
+async fn post_claims_fully_private_enqueues_no_job(pool: PgPool) {
+    let (addr, _stop) = spawn_app_shaped(&pool, true).await;
+    let (agent, _home) = fixture::seed_agent_with_group(&pool, "outbox-http-private").await;
+    let group = team_group(&pool, agent, "outbox-http-private-group").await;
+
+    let sealed = post_claim(
+        addr,
+        agent,
+        json!({
+            "if_not_exists": false,
+            "privacy_tier": "fully_private",
+            "group_id": group,
+            "encrypted_content": "AAAA",
+            "encryption_epoch": 0,
+        }),
+    )
+    .await;
+    let public = post_claim(addr, agent, json!({})).await;
+
+    let (claims, seals): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM claims WHERE id = $1), \
+                (SELECT count(*) FROM claim_encryption WHERE claim_id = $1)",
+    )
+    .bind(sealed)
+    .fetch_one(&pool)
+    .await
+    .expect("read the sealed claim's rows");
+    assert_eq!(
+        (claims, seals),
+        (1, 1),
+        "fixture: the fully_private claim and its seal both committed"
+    );
+    assert_eq!(
+        jobs_for(&pool, public).await.len(),
+        1,
+        "CALIBRATION: a public claim on the same router gets its job"
+    );
+    assert_eq!(
+        jobs_for(&pool, sealed).await,
+        Vec::new(),
+        "a claim sealed in its insert transaction must enqueue no embedding job"
+    );
 }
 
 /// A real `EmbeddingService` over `MockProvider` that counts `generate` calls.

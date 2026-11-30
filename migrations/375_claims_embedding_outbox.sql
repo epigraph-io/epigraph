@@ -7,8 +7,9 @@
 -- 1. WHY
 --
 -- A claim's vector is written AFTER its insert commits, best-effort: the MCP
--- submission path embeds post-commit, `POST /api/v1/claims` does not embed at
--- all, and document ingest runs a post-commit loop. A process that dies, a
+-- submission path and `POST /api/v1/claims` (a newly created public claim,
+-- when a storing embedder is configured) embed post-commit, and document
+-- ingest runs a post-commit loop. A process that dies, a
 -- provider that times out, or a store refused on an unstamped session leaves
 -- `is_current = true AND embedding IS NULL` (CLAUDE.md's `live_missing`), and
 -- only the maintenance backfill's next sweep notices. Nothing durable records
@@ -35,7 +36,9 @@
 --
 -- `claims_enqueue_embedding`, a CONSTRAINT trigger, AFTER INSERT ON
 -- public.claims, DEFERRABLE INITIALLY DEFERRED, FOR EACH ROW, WHEN the row
--- is in the embedded population and has no vector.
+-- has no vector and passes the embedded population's column clauses; the
+-- body enqueues only if, at COMMIT, the row is still in the WHOLE population
+-- (the seal clause included) and still has no vector.
 --
 -- DEFERRED, NOT A PLAIN AFTER INSERT TRIGGER (a deviation from the item's
 -- sketch, for this reason). `POST /api/v1/claims`
@@ -54,18 +57,26 @@
 -- WHEN is a pre-filter (a row INSERTed telemetry-labelled, or with a vector,
 -- queues no event at all) and the body's predicate is the decision.
 --
--- KEEP IN STEP (2b3db4d1's skip rule). The WHEN and the body's predicate are
+-- KEEP IN STEP (2b3db4d1's skip rule). The body's predicate is
 -- `crates/epigraph-db/src/repos/claim.rs::EMBEDDABLE_POPULATION`, clause for
--- clause and in its order, behind `embedding IS NULL`, LESS its
--- `claim_encryption` clause: a WHEN cannot hold a subquery, a row cannot be
--- sealed inside its own insert transaction, and the handler already refuses a
--- sealed row (`claim_text_for_embedding` and
--- `store_embedding_if_unsealed_and_missing` both re-check the seal). A change
--- to the const must re-state this trigger and its function in a new migration.
--- `crates/epigraph-db/tests/claims_embedding_outbox.rs` fails when they
--- diverge: `the_trigger_when_is_the_embeddable_population_less_the_seal`
+-- clause and in its order, behind `embedding IS NULL`, its `claim_encryption`
+-- clause included. The WHEN is the same LESS that clause, because a WHEN
+-- cannot hold a subquery. The seal clause must be in the body: a row CAN be
+-- sealed inside its own insert transaction. `POST /api/v1/claims` with
+-- `privacy_tier = "fully_private"` inserts the claim and then its
+-- `claim_encryption` row before it commits, and that row passes the WHEN.
+-- Without the body's seal clause it would queue a job the handler always
+-- refuses (`claim_text_for_embedding` answers nothing for a sealed row), which
+-- fails three times into `failed` and turns each drain run red. The handler
+-- still re-checks the seal (`claim_text_for_embedding` and
+-- `store_embedding_if_unsealed_and_missing`) for a row sealed after COMMIT.
+-- A change to the const must re-state this trigger and its function in a new
+-- migration. `crates/epigraph-db/tests/claims_embedding_outbox.rs` fails when
+-- they diverge: `the_trigger_when_is_the_embeddable_population_less_the_seal`
 -- compares PostgreSQL's own deparse of the WHEN against one built from the
--- const's source text, and the in-transaction UPDATE tests hold the body.
+-- const's source text and requires every const clause in the body; the
+-- in-transaction UPDATE tests and the `fully_private` HTTP test hold the
+-- body's behaviour.
 --
 -- ===================================================================
 -- 3. WHY THIS DOES NOT REOPEN 119
@@ -85,8 +96,9 @@
 --
 -- OWNER. The insert into `jobs` is admitted by `jobs_app`'s
 -- `epigraph_definer_bypass()` arm (the frame's `current_user` is a member of
--- `epigraph_maintenance`), and the re-read of `claims` by
--- `claims_tenancy`'s. Under any other non-superuser owner the job insert is
+-- `epigraph_maintenance`), and the re-reads of `claims` and
+-- `claim_encryption` by `claims_tenancy`'s and `claim_encryption_tenancy`'s
+-- (077; 070 granted the owner SELECT on both). Under any other non-superuser owner the job insert is
 -- refused 42501 at COMMIT, so every claim write would fail: loud, and
 -- `tenancy_backfill verify` reports the owner (registered at 375).
 --
@@ -95,8 +107,8 @@
 -- the item's sketch named (271 requires `pg_temp` last, and a definer whose
 -- path names `public` is a register entry that may only shrink).
 --
--- COST. One indexed read of `claims` by primary key and one `jobs` insert per
--- qualifying claim, paid at COMMIT (bulk ingests pay it for every row they
+-- COST. One indexed read of `claims` by primary key, one probe of
+-- `claim_encryption` by its key, and one `jobs` insert per qualifying claim, paid at COMMIT (bulk ingests pay it for every row they
 -- create). `jobs` is not pruned on a schedule (220's header), so it grows by
 -- one row per new claim; a job whose claim the inline path already embedded
 -- completes as an `already_embedded` skip (backlog 1b83b2a1) without a
@@ -133,8 +145,11 @@ SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     -- Deferred to COMMIT: re-read the row by id, so the labels and properties
     -- a route wrote by UPDATE after its INSERT, and a vector a batch path
-    -- wrote in the same transaction, are what decide. `NEW` is the row as it
-    -- was INSERTed. KEEP IN STEP with `EMBEDDABLE_POPULATION` (header, 2).
+    -- wrote in the same transaction, are what decide, and so does a
+    -- `claim_encryption` row the same transaction wrote (a `fully_private`
+    -- create seals its claim before COMMIT). `NEW` is the row as it was
+    -- INSERTed. KEEP IN STEP with `EMBEDDABLE_POPULATION`, every clause
+    -- (header, 2).
     INSERT INTO public.jobs (id, job_type, payload, state, retry_count, max_retries,
                              created_at, updated_at)
     SELECT pg_catalog.gen_random_uuid(),
@@ -147,7 +162,8 @@ BEGIN
        AND c.embedding IS NULL
        AND COALESCE(c.is_current, true) = true
        AND NOT ('telemetry' = ANY(c.labels))
-       AND (c.properties->>'event') IS NULL;
+       AND (c.properties->>'event') IS NULL
+       AND NOT EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = c.id);
     RETURN NULL;
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_enqueue_claim_embedding() FROM PUBLIC;
@@ -160,7 +176,8 @@ DO $$ BEGIN
 END $$;
 
 -- KEEP IN STEP with `EMBEDDABLE_POPULATION` (header, 2): its clauses, in its
--- order, behind `embedding IS NULL`, less the `claim_encryption` clause.
+-- order, behind `embedding IS NULL`, less the `claim_encryption` clause (a
+-- WHEN cannot hold a subquery; the body checks it at COMMIT).
 CREATE CONSTRAINT TRIGGER claims_enqueue_embedding
     AFTER INSERT ON public.claims
     DEFERRABLE INITIALLY DEFERRED
