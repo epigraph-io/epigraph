@@ -23,29 +23,6 @@ use epigraph_events::EventBus;
 use epigraph_interfaces::PolicyGate;
 use serde::{Deserialize, Serialize};
 
-/// Cached submission for idempotency
-///
-/// Stores the result of a successful packet submission so that
-/// duplicate requests with the same idempotency key return the same result.
-#[derive(Debug, Clone)]
-pub struct CachedSubmission {
-    pub claim_id: Uuid,
-    pub truth_value: f64,
-    /// The trace bound to the canonical claim, or `None` when the deduped claim
-    /// has no trace (`trace_id IS NULL`). Mirrors `SubmitPacketResponse::trace_id`
-    /// so a cache hit replays the exact (non-phantom) response.
-    pub trace_id: Option<Uuid>,
-    pub evidence_ids: Vec<Uuid>,
-    /// Timestamp when this entry was created, used for LRU eviction
-    pub created_at: Instant,
-}
-
-/// Idempotency store type alias.
-///
-/// Keyed by `(authenticated principal, client idempotency key)`: a client key
-/// is only unique within the caller that chose it (backlog 449bc6c1).
-pub type IdempotencyStore = Arc<RwLock<HashMap<(Uuid, String), CachedSubmission>>>;
-
 /// Thread-safe propagation orchestrator type alias
 pub type SharedOrchestrator = Arc<RwLock<PropagationOrchestrator>>;
 
@@ -379,8 +356,6 @@ pub struct AppState {
     pub guest_rate_limiter: Option<AgentRateLimiter>,
     /// API configuration
     pub config: ApiConfig,
-    /// Idempotency store for duplicate request detection
-    pub idempotency_store: IdempotencyStore,
     /// Thread-safe propagation orchestrator for truth propagation
     ///
     /// The orchestrator maintains the in-memory representation of the
@@ -1353,7 +1328,6 @@ impl AppState {
     pub fn new(config: ApiConfig) -> Self {
         Self {
             config,
-            idempotency_store: Arc::new(RwLock::new(HashMap::new())),
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),
             propagator: DatabasePropagator::with_defaults(),
             rate_limiter: None,
@@ -1416,7 +1390,6 @@ impl AppState {
             guest_reads: GuestReads::Off,
             guest_rate_limiter: None,
             config,
-            idempotency_store: Arc::new(RwLock::new(HashMap::new())),
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),
             propagator: DatabasePropagator::with_defaults(),
             rate_limiter: None,
@@ -2009,7 +1982,6 @@ impl AppState {
     ) -> Self {
         Self {
             config,
-            idempotency_store: Arc::new(RwLock::new(HashMap::new())),
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),
             propagator: DatabasePropagator::new(propagation_config),
             rate_limiter: None,
@@ -2061,7 +2033,6 @@ impl AppState {
             guest_reads: GuestReads::Off,
             guest_rate_limiter: None,
             config,
-            idempotency_store: Arc::new(RwLock::new(HashMap::new())),
             propagation_orchestrator: Arc::new(RwLock::new(PropagationOrchestrator::new())),
             propagator: DatabasePropagator::new(propagation_config),
             rate_limiter: None,

@@ -24,12 +24,11 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
 use uuid::Uuid;
 
 use crate::errors::{ApiError, RefusalStatus};
 use crate::services::SubmissionService;
-use crate::state::{AppState, CachedSubmission};
+use crate::state::AppState;
 use epigraph_core::{AgentId, Claim, ClaimId, TraceId, TruthValue};
 use epigraph_crypto::ContentHasher;
 use epigraph_events::EpiGraphEvent;
@@ -39,16 +38,13 @@ use crate::middleware::bearer::ViewerExtractor;
 #[cfg(feature = "db")]
 use epigraph_core::{EvidenceId, EvidenceType, TraceInput};
 #[cfg(feature = "db")]
+use epigraph_db::repos::SubmitIdempotencyRepository;
+#[cfg(feature = "db")]
 use epigraph_db::AgentRepository;
 
 // =============================================================================
 // SECURITY CONSTANTS
 // =============================================================================
-
-/// Maximum number of entries in the idempotency cache.
-/// Once exceeded, oldest entries are evicted (LRU-style by insertion time).
-/// Prevents unbounded memory growth from idempotency key accumulation.
-const MAX_IDEMPOTENCY_CACHE_SIZE: usize = 10_000;
 
 /// Maximum number of evidence items per submission packet.
 /// Prevents DoS attacks via memory exhaustion from oversized payloads.
@@ -64,7 +60,8 @@ const MAX_CLAIM_CONTENT_LENGTH: usize = 65_536;
 const MAX_EXPLANATION_LENGTH: usize = 32_768;
 
 /// Maximum length of idempotency key in bytes.
-/// Prevents DoS via oversized keys consuming memory in the cache.
+/// Prevents DoS via oversized keys; migration 380's CHECK on
+/// `submit_idempotency_records.idempotency_key` holds the same bound.
 const MAX_IDEMPOTENCY_KEY_LENGTH: usize = 256;
 
 /// Maximum length of raw evidence content in bytes.
@@ -370,11 +367,11 @@ pub struct SubmitPacketResponse {
     pub was_duplicate: bool,
 
     /// Where the claim is: `team`, `private` or `public`. Absent on an
-    /// idempotency-cache replay.
+    /// idempotency replay: the claim may have moved since the first submit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
 
-    /// The claim's owner group. Absent on an idempotency-cache replay.
+    /// The claim's owner group. Absent on an idempotency replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_group_id: Option<Uuid>,
 
@@ -1016,7 +1013,7 @@ fn parse_signature_hex(hex: &str) -> Option<[u8; 64]> {
 /// On any failure, the transaction is rolled back automatically.
 ///
 /// The canonical ids the caller must use downstream (response body, in-memory
-/// claim, event, idempotency cache, embedding loops). On the create path these
+/// claim, event, idempotency record, embedding loops). On the create path these
 /// are the freshly inserted trace + evidence ids; on the dedup path the trace
 /// id of the existing claim and an **empty** evidence list — the existing
 /// claim's evidence already lives in the graph and the caller must not echo
@@ -1034,6 +1031,78 @@ struct PersistOutcome {
     evidence_ids: Vec<EvidenceId>,
     /// Where the claim is (docs/tenancy/claim-visibility-controls.md).
     tenancy: epigraph_db::WriteTenancyReport,
+}
+
+/// What [`persist_packet`] did: wrote the packet, or found that this caller's
+/// idempotency key already has a committed submit and wrote nothing.
+#[cfg(feature = "db")]
+enum Persisted {
+    /// The packet's writes committed, with its idempotency record if keyed.
+    Written(PersistOutcome),
+    /// The key's stored response, as [`replay_of`] renders it.
+    Replayed(SubmitPacketResponse),
+}
+
+/// The response for a committed submit: the body the caller receives, and on
+/// a keyed submit the body stored in its idempotency record (migration 380).
+#[cfg(feature = "db")]
+fn response_for(outcome: &PersistOutcome, truth_value: f64) -> SubmitPacketResponse {
+    SubmitPacketResponse {
+        claim_id: outcome.claim_id.as_uuid(),
+        truth_value,
+        trace_id: outcome.trace_id.map(|tid| tid.as_uuid()),
+        evidence_ids: outcome
+            .evidence_ids
+            .iter()
+            .map(EvidenceId::as_uuid)
+            .collect(),
+        was_duplicate: outcome.was_duplicate,
+        visibility: Some(outcome.tenancy.visibility.to_string()),
+        owner_group_id: Some(outcome.tenancy.owner_group_id),
+        visibility_note: outcome.tenancy.note.clone(),
+    }
+}
+
+/// The answer to a repeat of an idempotency key: the stored response's ids and
+/// truth value, marked a duplicate. The placement fields are dropped: they
+/// described the claim when it was first submitted, and it may have moved
+/// since (a privatization, a share).
+#[cfg(feature = "db")]
+fn replay_of(stored: serde_json::Value) -> Result<SubmitPacketResponse, ApiError> {
+    let stored: SubmitPacketResponse =
+        serde_json::from_value(stored).map_err(|e| ApiError::InternalError {
+            message: format!("submit/packet: unreadable idempotency record: {e}"),
+        })?;
+    Ok(SubmitPacketResponse {
+        was_duplicate: true,
+        visibility: None,
+        owner_group_id: None,
+        visibility_note: None,
+        ..stored
+    })
+}
+
+/// The stored response of this caller's `key`, read on a transaction stamped
+/// with the request's viewer (row security admits only the caller's own
+/// records) and rolled back. Unlocked: a hit answers the request; a miss
+/// decides nothing, and [`persist_packet`] asks again under the key's lock.
+#[cfg(feature = "db")]
+async fn stored_submission(
+    state: &AppState,
+    viewer: &epigraph_db::visibility::Viewer,
+    principal: Uuid,
+    key: &str,
+) -> Result<Option<SubmitPacketResponse>, ApiError> {
+    let mut tx = state
+        .begin_claim_write(viewer, "submit_packet.idempotency")
+        .await?;
+    let stored = SubmitIdempotencyRepository::find(&mut tx, principal, key)
+        .await
+        .map_err(|e| ApiError::DatabaseError {
+            message: format!("submit/packet: Failed to read the idempotency record: {e}"),
+        })?;
+    drop(tx);
+    stored.map(replay_of).transpose()
 }
 
 /// Map a visibility refusal (`ClaimRepository::resolve_write_decl`) for the
@@ -1113,7 +1182,11 @@ fn author_tenancy_error(e: epigraph_db::DbError) -> ApiError {
     }
 }
 
+// The packet's pre-generated ids, its truth value and its idempotency key are
+// each a separate input the handler computed; bundling them would only move
+// the list into a one-use struct.
 #[cfg(feature = "db")]
+#[allow(clippy::too_many_arguments)]
 async fn persist_packet(
     state: &AppState,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1122,7 +1195,8 @@ async fn persist_packet(
     trace_id: TraceId,
     evidence_ids: &[EvidenceId],
     truth_value: f64,
-) -> Result<PersistOutcome, ApiError> {
+    idempotency: Option<(Uuid, &str)>,
+) -> Result<Persisted, ApiError> {
     let agent_id = AgentId::from_uuid(packet.claim.agent_id);
     let pool = &state.db_pool;
 
@@ -1258,6 +1332,29 @@ async fn persist_packet(
         .map_err(|e| ApiError::DatabaseError {
             message: format!("submit/packet: Failed to begin transaction: {e:?}"),
         })?;
+
+    // 2a. A keyed submit (backlog 7849aac6): take the key's lock, so a
+    // concurrent submit of the same key waits for this transaction, then ask
+    // for a committed record of it. Under READ COMMITTED the find runs after
+    // the lock is granted, so it sees a record the other submit committed
+    // while this one waited. A hit writes nothing: the transaction is dropped
+    // (rolled back) and the stored response answers.
+    if let Some((principal, key)) = idempotency {
+        SubmitIdempotencyRepository::lock(&mut tx, principal, key)
+            .await
+            .map_err(|e| ApiError::DatabaseError {
+                message: format!("submit/packet: Failed to lock the idempotency key: {e}"),
+            })?;
+        let stored = SubmitIdempotencyRepository::find(&mut tx, principal, key)
+            .await
+            .map_err(|e| ApiError::DatabaseError {
+                message: format!("submit/packet: Failed to read the idempotency record: {e}"),
+            })?;
+        if let Some(stored) = stored {
+            drop(tx);
+            return Ok(Persisted::Replayed(replay_of(stored)?));
+        }
+    }
 
     // 3. Find-or-create the claim keyed on (content_hash, agent_id).
     //
@@ -1605,17 +1702,12 @@ async fn persist_packet(
         existing.trace_id
     };
 
-    // 7. Commit transaction
-    tx.commit().await.map_err(|e| ApiError::DatabaseError {
-        message: format!("submit/packet: Failed to commit transaction: {}", e),
-    })?;
-
     // Carry the canonical ids for the response (B2). On the create path the
     // freshly inserted trace + evidence ids; on the dedup path the existing
     // claim's trace and an empty evidence list (its evidence is already in the
     // graph — echoing the pre-generated ids would make the caller embed against
     // non-existent rows).
-    Ok(PersistOutcome {
+    let outcome = PersistOutcome {
         claim_id: canonical_id,
         was_duplicate: !was_created,
         trace_id: if was_created {
@@ -1629,25 +1721,51 @@ async fn persist_packet(
             Vec::new()
         },
         tenancy,
-    })
+    };
+
+    // 6a. A keyed submit stores its response on this transaction, so the
+    // record and the writes it describes commit together or not at all. The
+    // primary key is the guarantee behind step 2a's lock: a record that
+    // exists anyway (written by a path that did not take the lock) answers
+    // this request instead, and this transaction's writes are rolled back.
+    if let Some((principal, key)) = idempotency {
+        let response = serde_json::to_value(response_for(&outcome, truth_value)).map_err(|e| {
+            ApiError::InternalError {
+                message: format!("submit/packet: Failed to serialize the response: {e}"),
+            }
+        })?;
+        let wrote = SubmitIdempotencyRepository::record(&mut tx, principal, key, &response)
+            .await
+            .map_err(|e| ApiError::DatabaseError {
+                message: format!("submit/packet: Failed to store the idempotency record: {e}"),
+            })?;
+        if !wrote {
+            let stored = SubmitIdempotencyRepository::find(&mut tx, principal, key)
+                .await
+                .map_err(|e| ApiError::DatabaseError {
+                    message: format!("submit/packet: Failed to read the idempotency record: {e}"),
+                })?
+                .ok_or_else(|| ApiError::DatabaseError {
+                    message: "submit/packet: the idempotency key conflicted but no record of it \
+                              is readable"
+                        .to_string(),
+                })?;
+            drop(tx);
+            return Ok(Persisted::Replayed(replay_of(stored)?));
+        }
+    }
+
+    // 7. Commit transaction
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("submit/packet: Failed to commit transaction: {}", e),
+    })?;
+
+    Ok(Persisted::Written(outcome))
 }
 
 // =============================================================================
 // HANDLER
 // =============================================================================
-
-/// The principal the in-process idempotency cache files an entry under
-/// (backlog 449bc6c1). `None` (a viewer with no principal, or the build
-/// without a database, which persists nothing) bypasses the cache.
-#[cfg(feature = "db")]
-fn idempotency_principal(viewer: &epigraph_db::visibility::Viewer) -> Option<Uuid> {
-    viewer.principal()
-}
-
-#[cfg(not(feature = "db"))]
-fn idempotency_principal(_viewer: &crate::middleware::bearer::NoDbViewer) -> Option<Uuid> {
-    None
-}
 
 /// Submit a complete epistemic packet
 ///
@@ -1688,32 +1806,26 @@ pub async fn submit_packet(
         return e.into_response();
     }
 
-    // 2. Check for idempotent duplicate, AFTER validation and only among this
-    //    caller's own entries (backlog 449bc6c1): the key is the client's, so
-    //    it is namespaced by the authenticated principal, and a packet that
-    //    fails validation never reads the cache.
-    let cache_key: Option<(Uuid, String)> = packet
+    // 2. Check for an idempotent duplicate, AFTER validation and only among
+    //    this caller's own records (backlog 449bc6c1): the key is the
+    //    client's, so it is namespaced by the authenticated principal, and a
+    //    packet that fails validation never reads a record. The record is
+    //    durable (migration 380, backlog 7849aac6): a retry after a restart,
+    //    or on another process, is answered with the first submit's response.
+    //    A viewer with no principal uses no record. Without a database
+    //    nothing is persisted and there is nothing to replay.
+    #[cfg(feature = "db")]
+    let idempotency: Option<(Uuid, &str)> = packet
         .claim
         .idempotency_key
-        .as_ref()
-        .and_then(|key| idempotency_principal(&viewer).map(|p| (p, key.clone())));
-    if let Some(ref key) = cache_key {
-        let idempotency_store = state.idempotency_store.read().await;
-        if let Some(cached_response) = idempotency_store.get(key) {
-            return (
-                StatusCode::CREATED,
-                Json(SubmitPacketResponse {
-                    claim_id: cached_response.claim_id,
-                    truth_value: cached_response.truth_value,
-                    trace_id: cached_response.trace_id,
-                    evidence_ids: cached_response.evidence_ids.clone(),
-                    was_duplicate: true,
-                    visibility: None,
-                    owner_group_id: None,
-                    visibility_note: None,
-                }),
-            )
-                .into_response();
+        .as_deref()
+        .and_then(|key| viewer.principal().map(|p| (p, key)));
+    #[cfg(feature = "db")]
+    if let Some((principal, key)) = idempotency {
+        match stored_submission(&state, &viewer, principal, key).await {
+            Ok(Some(replay)) => return (StatusCode::CREATED, Json(replay)).into_response(),
+            Ok(None) => {}
+            Err(e) => return e.into_response(),
         }
     }
 
@@ -1743,7 +1855,7 @@ pub async fn submit_packet(
     //
     // Persist and resolve the *canonical* ids the response and downstream
     // bookkeeping must carry. On a duplicate submit the find-or-create resolves
-    // to an existing row, so the response/idempotency-cache must report that
+    // to an existing row, so the response/idempotency record must report that
     // claim's id, its trace, an empty evidence list (B2 — no phantom ids), and
     // `was_duplicate = true`. The pre-generated `trace_id` / `evidence_ids`
     // locals are kept intact for the in-memory propagation claim and the
@@ -1769,10 +1881,17 @@ pub async fn submit_packet(
             domain_trace_id,
             &domain_evidence_ids,
             truth_value,
+            idempotency,
         )
         .await
         {
-            Ok(outcome) => {
+            // A committed submit of this caller's key, found under the key's
+            // lock: its stored response answers, and nothing was written, so
+            // there is nothing to embed or announce.
+            Ok(Persisted::Replayed(replay)) => {
+                return (StatusCode::CREATED, Json(replay)).into_response();
+            }
+            Ok(Persisted::Written(outcome)) => {
                 // Carry the canonical claim's *actual* trace, faithfully `None`
                 // when the deduped claim has no trace. No fallback to the
                 // pre-generated `trace_id`: it was never inserted into
@@ -1995,7 +2114,7 @@ pub async fn submit_packet(
         claim_id,
         truth_value,
         trace_id: response_trace_id,
-        evidence_ids: response_evidence_ids.clone(),
+        evidence_ids: response_evidence_ids,
         was_duplicate,
         visibility: packet_tenancy.as_ref().map(|t| t.0.clone()),
         owner_group_id: packet_tenancy.as_ref().map(|t| t.1),
@@ -2014,36 +2133,6 @@ pub async fn submit_packet(
             initial_truth: TruthValue::new(truth_value).unwrap_or_else(|_| TruthValue::uncertain()),
         })
         .await;
-
-    // 10. Store in idempotency cache (if key provided), under this caller
-    if let Some(key) = cache_key {
-        let mut idempotency_store = state.idempotency_store.write().await;
-
-        // Evict oldest entries if cache is at capacity (DoS prevention)
-        // This prevents unbounded memory growth from accumulating idempotency keys
-        if idempotency_store.len() >= MAX_IDEMPOTENCY_CACHE_SIZE {
-            // Find and remove the oldest entry (LRU eviction)
-            // In production, consider using a proper LRU cache like `lru` crate
-            if let Some(oldest_key) = idempotency_store
-                .iter()
-                .min_by_key(|(_, v)| v.created_at)
-                .map(|(k, _)| k.clone())
-            {
-                idempotency_store.remove(&oldest_key);
-            }
-        }
-
-        idempotency_store.insert(
-            key,
-            CachedSubmission {
-                claim_id,
-                truth_value,
-                trace_id: response_trace_id,
-                evidence_ids: response_evidence_ids,
-                created_at: Instant::now(),
-            },
-        );
-    }
 
     (StatusCode::CREATED, Json(response)).into_response()
 }
