@@ -2303,6 +2303,15 @@ pub struct RecallResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contesting_claim_ids: Vec<uuid::Uuid>,
 
+    /// `true` when `recall` moved this hit below a claim on the same page that
+    /// replaced its value: it is the source of an in-force `shifted_to` edge
+    /// to that current claim (backlog 3e52ecff). The hit keeps its own
+    /// `rrf_score`, so on a page with a moved hit the order is not the score
+    /// order. Omitted (not `false`) when unmoved, so a page with no succession
+    /// edge is byte-identical to before. Always omitted on workflow hits.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deranked_by_shift: bool,
+
     /// When this result was created — `claims.created_at` for a claim hit,
     /// `workflows.created_at` for a workflow hit. Never `updated_at`, never
     /// the request time.

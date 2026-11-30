@@ -910,6 +910,51 @@ async fn recall_post_embed(
         ));
     }
     merged.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    // Temporal-succession re-rank (backlog 3e52ecff), after the RRF order and
+    // before the `limit` cut. A claim hit that is the source of an in-force
+    // `shifted_to` edge to a current claim also on this list moves to just
+    // below that successor, and is marked `deranked_by_shift`. One batched read
+    // over the list's own ids, on the same viewer-stamped connection; a hit
+    // whose successor is not on the list stays where it is. Degrade-not-fail:
+    // a failed read serves the RRF order.
+    //
+    // Unlike the dispute pass below, which only annotates, this re-orders:
+    // succession means the source end is STALE, not contested, so the caller
+    // asking for the current value wants the successor first. The moved hit
+    // keeps its own scores and is never dropped here.
+    let deranked_by_shift: std::collections::HashSet<uuid::Uuid> = {
+        let claim_ids: Vec<uuid::Uuid> = merged
+            .iter()
+            .filter_map(|(_, h)| match h {
+                MergedHit::Claim(c) => Some(c.claim_id),
+                MergedHit::Workflow(_) => None,
+            })
+            .collect();
+        match ClaimRepository::shifted_pairs_among(&mut read, viewer, &claim_ids).await {
+            Ok(pairs) => {
+                let pairs: Vec<(uuid::Uuid, uuid::Uuid)> = pairs
+                    .into_iter()
+                    .map(|p| (p.source_id, p.target_id))
+                    .collect();
+                derank_below_successors(
+                    &mut merged,
+                    |(_, h)| match h {
+                        MergedHit::Claim(c) => Some(c.claim_id),
+                        MergedHit::Workflow(_) => None,
+                    },
+                    &pairs,
+                )
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "temporal succession read failed; serving the page in RRF order"
+                );
+                std::collections::HashSet::new()
+            }
+        }
+    };
     merged.truncate(limit as usize);
 
     // Backlog 14b98adc: `min_truth` gates on the DS pignistic probability, not
@@ -996,6 +1041,7 @@ async fn recall_post_embed(
                             dispute_count: 0,
                             is_contested: false,
                             contesting_claim_ids: Vec::new(),
+                            deranked_by_shift: deranked_by_shift.contains(&hit.claim_id),
                             // The claim's real creation instant, straight off
                             // the row `get_by_id` already fetched — no extra
                             // round-trip, and specifically NOT `updated_at`,
@@ -1038,6 +1084,9 @@ async fn recall_post_embed(
                         dispute_count: 0,
                         is_contested: false,
                         contesting_claim_ids: Vec::new(),
+                        // Succession is a claim relation; a workflow hit is
+                        // never moved by it.
+                        deranked_by_shift: false,
                         // The workflow's OWN `workflows.created_at`, selected
                         // by the ANN leg. Not `Utc::now()`: a workflow row is
                         // not a claim, and inventing a timestamp to satisfy
@@ -1410,6 +1459,67 @@ async fn recall_post_embed(
 /// centroids and member vectors to rank on the same geometry.
 const RECALL_QUERY_DIM: usize = 1536;
 
+/// Move each item that is the SOURCE of a pair in `pairs` (`(source,
+/// successor)`) to just below the lowest-placed of its successors on `items`,
+/// and return the ids of the items moved. An item none of whose successors is
+/// on the list, or that already sits below all of them, is not moved.
+///
+/// Repeated until nothing moves, so a chain `a -> b -> c` ends `c, b, a`: each
+/// value below its successor. Bounded at `items.len() + 1` passes, because the
+/// pair index forbids only 2-cycles and a longer cycle can never settle.
+/// `id_of` answers `None` for an item outside the id-space (a workflow hit),
+/// which is never moved and never a successor. Relative order of every item
+/// that does not move is preserved.
+fn derank_below_successors<T>(
+    items: &mut Vec<T>,
+    id_of: impl Fn(&T) -> Option<uuid::Uuid>,
+    pairs: &[(uuid::Uuid, uuid::Uuid)],
+) -> std::collections::HashSet<uuid::Uuid> {
+    let mut successors: std::collections::BTreeMap<uuid::Uuid, Vec<uuid::Uuid>> =
+        std::collections::BTreeMap::new();
+    for (source, target) in pairs {
+        if source != target {
+            successors.entry(*source).or_default().push(*target);
+        }
+    }
+    let mut moved = std::collections::HashSet::new();
+    if successors.is_empty() {
+        return moved;
+    }
+    for _ in 0..=items.len() {
+        let mut changed = false;
+        // Each source moves at most once per pass, in the order the pass
+        // started with, so one pass is at most `items.len()` moves.
+        let order: Vec<uuid::Uuid> = items.iter().filter_map(&id_of).collect();
+        for id in order {
+            let Some(targets) = successors.get(&id) else {
+                continue;
+            };
+            let Some(at) = items.iter().position(|it| id_of(it) == Some(id)) else {
+                continue;
+            };
+            let lowest = items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| id_of(it).is_some_and(|t| targets.contains(&t)))
+                .map(|(pos, _)| pos)
+                .max();
+            if let Some(pos) = lowest.filter(|pos| *pos > at) {
+                // Removing the item shifts its successor up by one, so
+                // inserting at `pos` lands just below it.
+                let item = items.remove(at);
+                items.insert(pos, item);
+                moved.insert(id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    moved
+}
+
 /// Refuse a theme route beside a scope the theme leg does not filter on
 /// (backlog a47df8ed). The leg reads theme members by centroid, viewer-scoped
 /// and `since`-windowed, but it has no tag, author, offset or pinned-theme
@@ -1652,6 +1762,48 @@ pub mod __test_only {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn id(n: u128) -> uuid::Uuid {
+        uuid::Uuid::from_u128(n)
+    }
+
+    /// Every case of the shift re-rank on bare ids (`None` stands for a
+    /// workflow hit): a source moves to just below its successor, a chain ends
+    /// newest first, an off-list successor moves nothing, an already-lower
+    /// source is not marked, and a 3-cycle (which the pair index cannot
+    /// forbid) still terminates.
+    #[test]
+    fn derank_below_successors_moves_each_source_below_its_successor() {
+        let ids = |v: &[Option<uuid::Uuid>]| v.to_vec();
+
+        let mut page = ids(&[Some(id(1)), None, Some(id(2)), Some(id(3))]);
+        let moved = derank_below_successors(&mut page, |x| *x, &[(id(1), id(2))]);
+        assert_eq!(page, ids(&[None, Some(id(2)), Some(id(1)), Some(id(3))]));
+        assert_eq!(moved, [id(1)].into_iter().collect());
+
+        let mut chain = ids(&[Some(id(1)), Some(id(2)), Some(id(3))]);
+        let moved = derank_below_successors(&mut chain, |x| *x, &[(id(1), id(2)), (id(2), id(3))]);
+        assert_eq!(chain, ids(&[Some(id(3)), Some(id(2)), Some(id(1))]));
+        assert_eq!(moved, [id(1), id(2)].into_iter().collect());
+
+        let mut off = ids(&[Some(id(1)), Some(id(2))]);
+        let moved = derank_below_successors(&mut off, |x| *x, &[(id(1), id(9))]);
+        assert_eq!(off, ids(&[Some(id(1)), Some(id(2))]));
+        assert!(moved.is_empty());
+
+        let mut lower = ids(&[Some(id(2)), Some(id(1))]);
+        let moved = derank_below_successors(&mut lower, |x| *x, &[(id(1), id(2))]);
+        assert_eq!(lower, ids(&[Some(id(2)), Some(id(1))]));
+        assert!(moved.is_empty(), "nothing moved, nothing marked");
+
+        let mut cycle = ids(&[Some(id(1)), Some(id(2)), Some(id(3))]);
+        let pairs = [(id(1), id(2)), (id(2), id(3)), (id(3), id(1))];
+        let _ = derank_below_successors(&mut cycle, |x| *x, &pairs);
+        let mut sorted = cycle.clone();
+        sorted.sort();
+        assert_eq!(sorted, ids(&[Some(id(1)), Some(id(2)), Some(id(3))]));
+    }
+
 
     /// A memorize corroboration (backlog 4f4c6175) records the memory's wording
     /// and confidence as testimony evidence on the existing claim, and drops its
