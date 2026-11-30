@@ -29,7 +29,8 @@
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
 //!   `split-paper` / `reverse-split-paper`,
 //!   `factor-audit` / `factor-audit-reverse`,
-//!   `link-legacy-authors`, `link-retired`.
+//!   `link-legacy-authors`, `link-retired`;
+//! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
 //! migration 107 left out of scope (`link-retired`, `reown-claims` and
@@ -206,8 +207,20 @@
 //!     epigraph-operator privatization revert --plan <uuid> --actor <uuid> --assignment <uuid> \
 //!         --reason TEXT [--apply --plan-digest b3:<hex>]
 //!     epigraph-operator privatization purge-sealed-centroids --reason TEXT [--apply]
+//!     epigraph-operator agent-scopes list --agent <uuid> [--include-revoked]
+//!     epigraph-operator agent-scopes grant --agent <uuid> --group <uuid> --class C [--class C ...] \
+//!         --reason TEXT [--valid-from <RFC3339>] [--valid-to <RFC3339>] \
+//!         [--role-attachment <uuid>] [--apply --manifest-out ags-1.jsonl]
+//!     epigraph-operator agent-scopes revoke --scope <uuid> [--scope <uuid> ...] --reason TEXT \
+//!         [--apply --manifest-out ags-2.jsonl]
+//!     epigraph-operator agent-scopes seed --from-memberships --reason TEXT \
+//!         [--apply --confirm-count N --manifest-out ags-seed-1.jsonl]
+//!     epigraph-operator agent-scopes reverse --manifest ags-1.jsonl --reason TEXT \
+//!         [--apply --manifest-out ags-1-undo.jsonl]
+//!         (exit 3: a line was HELD, changed since the run, or MISSING)
 
 use clap::{Parser, Subcommand};
+use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
@@ -1729,6 +1742,15 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// The declared per-agent write scopes (migration 356): list an agent's
+    /// declared rows beside its effective grants, grant, revoke, seed them
+    /// from live memberships, and reverse an applied run from its manifest.
+    /// Every write is a dry run unless `--apply`, and every apply writes a
+    /// manifest.
+    AgentScopes {
+        #[command(subcommand)]
+        act: AgentScopesAct,
+    },
 }
 
 /// The two acts of `reown-seed`.
@@ -1954,6 +1976,242 @@ struct MemberTarget {
     /// Commit. Without it, the change and its audit row roll back.
     #[arg(long)]
     apply: bool,
+}
+
+/// The `agent-scopes` verbs.
+#[derive(Subcommand)]
+enum AgentScopesAct {
+    /// Print an agent's declared scope rows beside its effective door grants
+    /// (its live memberships, and the classes each role implies). Read-only.
+    List {
+        #[arg(long)]
+        agent: Uuid,
+        /// Also print revoked rows.
+        #[arg(long)]
+        include_revoked: bool,
+    },
+    /// Grant one or more action classes to an agent in one group, through
+    /// `epigraph_agent_scope_grant` (one audited row each). Refused for a key
+    /// that already has an un-revoked row. Dry run rolls back.
+    Grant {
+        #[arg(long)]
+        agent: Uuid,
+        #[arg(long)]
+        group: Uuid,
+        /// claim_write, evidence_write, edge_write, label_write,
+        /// share_publicize or group_admin. Repeatable.
+        #[arg(long = "class", required = true)]
+        classes: Vec<String>,
+        /// Recorded on each row; the agent can read it in its own audit rows.
+        #[arg(long)]
+        reason: String,
+        /// When the scope opens (default now; never back-dated).
+        #[arg(long)]
+        valid_from: Option<chrono::DateTime<chrono::Utc>>,
+        /// When it closes (default open-ended).
+        #[arg(long)]
+        valid_to: Option<chrono::DateTime<chrono::Utc>>,
+        /// A live role attachment of the agent the scope rides on.
+        #[arg(long)]
+        role_attachment: Option<Uuid>,
+        /// Commit; needs `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the reversal manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
+    /// Revoke declared scope rows by id, through
+    /// `epigraph_agent_scope_revoke` (one audited row each; a revoke is
+    /// final). Dry run rolls back.
+    Revoke {
+        /// Repeatable.
+        #[arg(long = "scope", required = true)]
+        scopes: Vec<Uuid>,
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the reversal manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
+    /// Declare today's effective grants: for every agent with an active
+    /// OAuth client or a live operator link (registered human operators
+    /// skipped; an agent the live scope guard refuses as a human or role node
+    /// is skipped and counted), each live membership's classes (writer: claim_write, evidence_write,
+    /// edge_write, label_write; admin: those plus share_publicize and
+    /// group_admin; reader: none), skipping keys already declared. Prints
+    /// per-role and per-group-kind counts. Dry run rolls back.
+    Seed {
+        /// Required: the only source a seed reads.
+        #[arg(long, required = true)]
+        from_memberships: bool,
+        /// Recorded on each row (with the membership role appended).
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--confirm-count` and `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's row count, repeated back.
+        #[arg(long)]
+        confirm_count: Option<usize>,
+        /// Under `--apply`, the reversal manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
+    /// Undo an applied `agent-scopes` run from its manifest: revoke what it
+    /// granted, grant again (from now) what it revoked. Exit 3 when a line
+    /// was HELD or MISSING. Dry run rolls back.
+    Reverse {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--manifest-out` (this run's own manifest).
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
+}
+
+impl AgentScopesAct {
+    /// Refuse incomplete options before any connection is made.
+    fn validate(&self) -> anyhow::Result<()> {
+        match self {
+            Self::List { .. } => Ok(()),
+            Self::Grant { .. } => agent_scopes::validate_grant(&self.grant_options()),
+            Self::Revoke { .. } => agent_scopes::validate_revoke(&self.revoke_options()),
+            Self::Seed { .. } => agent_scopes::validate_seed(&self.seed_options()),
+            Self::Reverse {
+                reason,
+                apply,
+                manifest_out,
+                ..
+            } => {
+                agent_scopes::validate_reason(reason)?;
+                agent_scopes::validate_manifest_out(*apply, manifest_out.as_deref())
+            }
+        }
+    }
+
+    fn grant_options(&self) -> agent_scopes::GrantOptions {
+        let Self::Grant {
+            agent,
+            group,
+            classes,
+            reason,
+            valid_from,
+            valid_to,
+            role_attachment,
+            apply,
+            manifest_out,
+        } = self
+        else {
+            unreachable!("grant_options of a grant")
+        };
+        agent_scopes::GrantOptions {
+            agent: *agent,
+            group: *group,
+            classes: classes.clone(),
+            reason: reason.clone(),
+            valid_from: *valid_from,
+            valid_to: *valid_to,
+            role_attachment: *role_attachment,
+            apply: *apply,
+            manifest_out: manifest_out.clone(),
+        }
+    }
+
+    fn revoke_options(&self) -> agent_scopes::RevokeOptions {
+        let Self::Revoke {
+            scopes,
+            reason,
+            apply,
+            manifest_out,
+        } = self
+        else {
+            unreachable!("revoke_options of a revoke")
+        };
+        agent_scopes::RevokeOptions {
+            scopes: scopes.clone(),
+            reason: reason.clone(),
+            apply: *apply,
+            manifest_out: manifest_out.clone(),
+        }
+    }
+
+    fn seed_options(&self) -> agent_scopes::SeedOptions {
+        let Self::Seed {
+            reason,
+            apply,
+            confirm_count,
+            manifest_out,
+            ..
+        } = self
+        else {
+            unreachable!("seed_options of a seed")
+        };
+        agent_scopes::SeedOptions {
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+        }
+    }
+
+    /// Run the verb on the maintenance connection; returns the exit code.
+    async fn run(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        who: &client_scope::Operator,
+    ) -> anyhow::Result<i32> {
+        let (lines, code) = match self {
+            Self::List {
+                agent,
+                include_revoked,
+            } => {
+                let l = agent_scopes::list(conn, *agent, *include_revoked).await?;
+                (agent_scopes::describe_list(&l), 0)
+            }
+            Self::Grant { .. } => {
+                let o = agent_scopes::grant(conn, &self.grant_options(), who).await?;
+                (agent_scopes::describe("grant", &o), 0)
+            }
+            Self::Revoke { .. } => {
+                let o = agent_scopes::revoke(conn, &self.revoke_options(), who).await?;
+                (agent_scopes::describe("revoke", &o), 0)
+            }
+            Self::Seed { .. } => {
+                let o = agent_scopes::seed(conn, &self.seed_options(), who).await?;
+                (agent_scopes::describe_seed(&o), 0)
+            }
+            Self::Reverse {
+                manifest,
+                reason,
+                apply,
+                manifest_out,
+            } => {
+                let o = agent_scopes::reverse(
+                    conn,
+                    manifest,
+                    reason,
+                    *apply,
+                    manifest_out.as_deref(),
+                    who,
+                )
+                .await?;
+                let code = if o.incomplete() { 3 } else { 0 };
+                (agent_scopes::describe_reverse(&o), code)
+            }
+        };
+        for line in lines {
+            println!("{line}");
+        }
+        Ok(code)
+    }
 }
 
 async fn main_inner() -> anyhow::Result<i32> {
@@ -2456,6 +2714,9 @@ async fn main_inner() -> anyhow::Result<i32> {
             role_agent::validate(role, reason, None, None)?;
         }
         _ => {}
+    }
+    if let Command::AgentScopes { act } = &cli.command {
+        act.validate()?;
     }
     let db = operator::connect().await?;
     eprintln!(
@@ -3944,6 +4205,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             )
             .await?;
             Ok(0)
+        }
+        Command::AgentScopes { act } => {
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            act.run(&mut conn, &who).await
         }
     }
 }

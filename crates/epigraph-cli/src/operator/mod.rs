@@ -194,6 +194,17 @@
 //!   ingest provenance), re-pointing each work's `asserts` edges and ingest
 //!   records with their markers kept; `reverse-split-paper` undoes it.
 //!
+//! And the declared per-agent write scopes (migration 356, backlog 4331effc;
+//! see [`agent_scopes`]):
+//!
+//! * `agent-scopes list --agent A` — the agent's declared scope rows beside
+//!   its effective door grants (live memberships); read-only.
+//! * `agent-scopes grant` / `revoke` / `seed --from-memberships` — through
+//!   356's audited definers, dry run unless `--apply`, every apply writing a
+//!   manifest; `seed` declares today's effective grants of every agent with
+//!   an active OAuth client or a live operator link; `agent-scopes reverse
+//!   --manifest F` undoes an applied run.
+//!
 //! It follows the `retire_match_candidates` precedent: production graph writes
 //! go through reviewed code, not ad-hoc SQL, and the operator runs it, never an
 //! agent.
@@ -223,6 +234,7 @@
 //! conditioned on row security being active): it is unconditional.
 
 pub mod admin_scopes;
+pub mod agent_scopes;
 pub mod approve_client;
 pub mod arm;
 pub mod backfill_markers;
