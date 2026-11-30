@@ -239,11 +239,16 @@ async fn grant_list_revoke_and_reverse_write_audited_rows_only_under_apply(pool:
         v.into_iter().map(str::to_string).collect::<Vec<String>>()
     };
 
-    // Dry run: nothing.
-    let dry = run_dsn(&grant(&[]), &dsn);
+    // Dry run: nothing, not even the manifest it was given.
+    let m_dry = tmp("grant-dry");
+    let dry = run_dsn(
+        &grant(&["--manifest-out", m_dry.to_str().expect("utf-8")]),
+        &dsn,
+    );
     assert_eq!(dry.code, 0, "{}", dry.show());
     assert!(dry.stdout.contains("DRY RUN"), "{}", dry.show());
     assert_eq!(totals(&pool).await, (0, 0, 0), "a dry run writes nothing");
+    assert!(!m_dry.exists(), "a dry run writes no manifest");
 
     // --apply without a manifest: refused before connecting.
     let bare = run_dsn(&grant(&["--apply"]), &dsn);
@@ -670,8 +675,13 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
         v.into_iter().map(str::to_string).collect::<Vec<String>>()
     };
 
-    // Dry run: the plan and its counts, nothing written.
-    let dry = run_dsn(&with(&[]), &dsn);
+    // Dry run: the plan and its counts, nothing written (not even the
+    // manifest it was given).
+    let m_dry = tmp("seed-dry");
+    let dry = run_dsn(
+        &with(&["--manifest-out", m_dry.to_str().expect("utf-8")]),
+        &dsn,
+    );
     assert_eq!(dry.code, 0, "{}", dry.show());
     assert_eq!(
         totals(&pool).await,
@@ -679,6 +689,7 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
         "a dry run writes nothing\n{}",
         dry.show()
     );
+    assert!(!m_dry.exists(), "a dry run writes no manifest");
     assert!(
         dry.stdout
             .contains(&format!("{rows} scope row(s) to grant")),
@@ -807,7 +818,7 @@ async fn seed_declares_todays_effective_grants_of_eligible_agents_only(pool: PgP
     );
     assert_eq!(totals(&pool).await, (n, n, n), "one audit row per revoke");
 
-    for p in [&m, &m_undo] {
+    for p in [&m, &m_undo, &m_dry] {
         let _ = std::fs::remove_file(p);
     }
     sqlx::query(&format!("DROP ROLE {role}"))
