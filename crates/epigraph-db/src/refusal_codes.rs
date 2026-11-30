@@ -127,6 +127,16 @@ pub const PROMPT_HISTORY_REFUSED: &str = "AID06";
 /// an authority refusal ([`Answer::Guard`]).
 pub const PARAGRAPH_LICENCE_REFUSED: &str = "LIC05";
 
+/// `DCR01: ` (migration 374, raised as `42501`): a `decomposes_to` edge would
+/// attach above a claim that is the ROOT of its tree for some reader (no
+/// in-force PUBLIC `decomposes_to` in-edge from a current PUBLIC claim; a
+/// private parent does not count, even one the session can read), and the
+/// session does not write that claim's group. Judged only when the edge is
+/// written, moved or revived. Answered for every caller as
+/// an authority refusal (`From<sqlx::Error>`; HTTP 403), with the database's
+/// words (the ids are in DETAIL).
+pub const DECOMPOSES_TO_ROOT_ATTACH_REFUSED: &str = "DCR01";
+
 /// How a refusal carries its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
@@ -308,6 +318,10 @@ pub const REGISTRY: &[RefusalCode] = &[
     // not permit retention is not made public, by any statement (the
     // publicize act, a public ingest's record). Only as 42501.
     in_42501(PARAGRAPH_LICENCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
+    // Migration 374: a decomposes_to edge onto another group's root claim.
+    // Converted for every caller by `From<sqlx::Error>` (the one code of
+    // this table it answers by name), since any edge writer reaches it.
+    prefix(DECOMPOSES_TO_ROOT_ATTACH_REFUSED, AUTHORITY),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
