@@ -17,6 +17,7 @@ use crate::matching::policy::{Policy, PolicyAction};
 use crate::matching::scorer::{score_pair, MatchFeatures};
 use crate::matching::verifier::{map_relationship, MatchVerdict, VerifierClient};
 use epigraph_db::repos::match_candidate::MatchCandidateRepo;
+use epigraph_db::Viewer;
 use epigraph_embeddings::EmbeddingService;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -90,7 +91,14 @@ pub struct RunReport {
     pub probe_only_routed: usize,
 }
 
-pub async fn run_pipeline(pool: &PgPool, inputs: RunInputs) -> anyhow::Result<RunReport> {
+/// Run the matcher over `inputs.seeds`. `viewer` is the authority the pair
+/// scorer reads with (`score_pair`); the corpus-wide sweep passes the bypass
+/// viewer of its maintenance session.
+pub async fn run_pipeline(
+    pool: &PgPool,
+    viewer: &Viewer,
+    inputs: RunInputs,
+) -> anyhow::Result<RunReport> {
     let run_id = Uuid::new_v4();
     let fan_out = inputs.cfg.fan_out.max_per_claim;
     let mut blockers: Vec<Box<dyn Blocker>> = vec![
@@ -136,7 +144,7 @@ pub async fn run_pipeline(pool: &PgPool, inputs: RunInputs) -> anyhow::Result<Ru
     let mut mid_pairs: Vec<(Uuid, Uuid)> = Vec::new();
     let mut mid_features: Vec<MatchFeatures> = Vec::new();
     for (a, b) in &pairs {
-        let f = score_pair(pool, *a, *b, &inputs.cfg.weights).await?;
+        let f = score_pair(pool, viewer, *a, *b, &inputs.cfg.weights).await?;
         // Route BOTH high- and mid-band pairs through the verifier. The former
         // high-band fast path (`score >= bands.high`) auto-promoted to
         // CORROBORATES with NO verification, which silently corroborated

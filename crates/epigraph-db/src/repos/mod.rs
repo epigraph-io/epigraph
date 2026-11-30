@@ -76,11 +76,13 @@ pub mod group_key_epoch;
 pub mod group_membership;
 pub mod ingest_written;
 pub mod instance_admin;
+pub mod job;
 pub mod learning_event;
 pub mod lineage;
 pub mod maintenance_lock;
 pub mod mass_function;
 pub mod match_candidate;
+pub mod match_features;
 pub mod method;
 pub mod oauth_client;
 pub mod paper;
@@ -105,6 +107,7 @@ pub mod sources;
 pub mod span;
 pub mod structural;
 pub mod submit_idempotency;
+pub mod supersede_delta;
 pub mod system_agent;
 pub mod task;
 pub mod trace;
@@ -224,7 +227,8 @@ pub use claim_visibility::{
     VisibilityActOutcome, WriteTenancyReport,
 };
 pub use cluster_run::{
-    BridgeEdgeRow, ClaimPlacement, ClusterRunRepository, ClusterRunRow, ALGO_LOUVAIN_BRIDGE,
+    BridgeEdgeRow, ClaimPlacement, ClusterRunRepository, ClusterRunRow, LouvainClaimNode,
+    NewGraphCluster, ALGO_LOUVAIN_BRIDGE,
 };
 pub use community::{CommunityRepository, MembershipOutcome};
 pub use conflict_density::{ConflictDensityRepository, FrameConflictDensity, HighConflictClaim};
@@ -329,6 +333,8 @@ pub use group::{GroupRepository, GroupRow};
 pub use group_key_epoch::{GroupKeyEpochRepository, KeyEpochRow, RotateOutcome};
 pub use group_membership::{GroupMembershipRepository, MembershipRow, RevokeOutcome};
 pub use instance_admin::{InstanceAdminRepository, InstanceAdminRow};
+pub use job::{JobRepository, JobRow, JobTxError, ReapedRow, StrandedPlanRow};
+pub use match_features::{MatchFeatureRepository, PairFeatureRow};
 pub use oauth_client::{OAuthClientRepository, OAuthClientRow};
 pub use passkey::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use passkey_ceremony::{
@@ -343,6 +349,7 @@ pub use revoked_access_token::RevokedAccessTokenRepository;
 pub use role_assignment::{RoleAssignmentRepository, RoleAssignmentRow};
 pub use security_event::{SecurityEventFilter, SecurityEventRepository, SecurityEventRow};
 pub use span::{SpanRepository, SpanRow};
+pub use supersede_delta::{EdgeKeyedBba, FactorlessEdge, SupersedeDeltaRepository};
 pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use task::{TaskRepository, TaskRow};
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};

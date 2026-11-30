@@ -85,10 +85,8 @@ pub async fn auto_wire_ds_for_edge(
         return Ok(EdgeFactorOutcome::NonEpistemic);
     }
 
-    let source_row: Option<(Option<f64>, Option<f64>, Option<f64>)> =
-        sqlx::query_as("SELECT belief, plausibility, open_world_mass FROM claims WHERE id = $1")
-            .bind(source_id)
-            .fetch_optional(&mut *conn)
+    let source_row =
+        epigraph_db::ClaimRepository::edge_source_interval(&mut *conn, viewer, source_id)
             .await
             .map_err(|e| format!("fetch source interval: {e}"))?;
     let Some((Some(bel), Some(pl), ow_opt)) = source_row else {
@@ -2475,9 +2473,7 @@ pub async fn vacate_refusal(
     let Some(role) = roles.get(&claim_id).copied() else {
         return Ok(Some(VacateOutcome::NotVisible));
     };
-    let current: Option<bool> = sqlx::query_scalar("SELECT is_current FROM claims WHERE id = $1")
-        .bind(claim_id)
-        .fetch_optional(&mut *conn)
+    let current = epigraph_db::ClaimRepository::is_current_conn(&mut *conn, viewer, claim_id)
         .await
         .map_err(|e| format!("is_current: {e}"))?;
     match current {

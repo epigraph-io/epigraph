@@ -13,6 +13,10 @@ use sqlx::PgPool;
 use tracing::instrument;
 use uuid::Uuid;
 
+/// A claim's cached `(belief, plausibility, open_world_mass)`, each NULL when
+/// never combined: what [`ClaimRepository::edge_source_interval`] returns.
+pub type EdgeSourceInterval = (Option<f64>, Option<f64>, Option<f64>);
+
 /// Repository for Claim operations
 pub struct ClaimRepository;
 
@@ -2995,6 +2999,61 @@ impl ClaimRepository {
         }
         let row: Option<ClaimBeliefColumns> = q.fetch_optional(executor).await?;
         Ok(row)
+    }
+
+    /// The cached interval an epistemic edge's BBA is built from: the source
+    /// claim's `(belief, plausibility, open_world_mass)`, each NULL when never
+    /// combined. `None` when the claim does not exist or the viewer cannot
+    /// read it.
+    ///
+    /// `edge_factor::auto_wire_ds_for_edge` ran this inline on its caller's
+    /// connection until backlog c6a964f8. Its callers hand it the viewer their
+    /// connection is stamped with (or the maintenance bypass viewer), so the
+    /// spliced predicate agrees with row security and filters nothing the
+    /// connection could see.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn edge_source_interval(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<EdgeSourceInterval>, DbError> {
+        let sql = viewer.splice(
+            "SELECT belief, plausibility, open_world_mass FROM claims \
+             WHERE id = $1 /* {VISIBILITY:claims} */",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, EdgeSourceInterval>(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(&mut *conn).await?)
+    }
+
+    /// The claim's `is_current`, or `None` when it does not exist or the
+    /// viewer cannot read it. `edge_factor::vacate_refusal` ran this inline
+    /// until backlog c6a964f8, right after a viewer-filtered role read of the
+    /// same claim.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn is_current_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<bool>, DbError> {
+        let sql = viewer.splice(
+            "SELECT is_current FROM claims WHERE id = $1 /* {VISIBILITY:claims} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(&mut *conn).await?)
     }
 
     /// The scalar an epistemic quality gate (`min_truth`) should compare

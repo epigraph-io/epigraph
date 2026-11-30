@@ -31,6 +31,9 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
 const DAY: Duration = Duration::from_secs(86_400);
 
 async fn insert_agent(pool: &PgPool) -> Uuid {
@@ -181,8 +184,11 @@ async fn recent_drain_finds_a_fresh_contradiction_then_stamps_it(pool: PgPool) {
         .expect("select");
     assert_eq!(seeds, vec![fresh], "only the fresh, unscanned claim is due");
 
+    // The sweep's own authority: a bypass viewer (backlog c6a964f8).
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
     let report = sweep_seeds(
         &pool,
+        &viewer,
         &seeds,
         SweepInputs {
             cfg: mid_band_config(),

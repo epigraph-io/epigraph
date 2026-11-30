@@ -83,7 +83,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ("crates/epigraph-db/src/repos/mass_function.rs", "slot_holds_masses", 1, "assess write path (migration 250): locks and compares the slot row the upsert is about to write, at its upsert key, which a retracted row holds too; answers only whether the masses are identical, so the route files no claim.assessed record for a write of no masses; no fold"),
     ("crates/epigraph-db/src/repos/mass_function.rs", "untyped_provenance_page", 2, "evidence-type backfill of a metadata tag; masses untouched and no fold"),
     // --- epigraph-engine ----------------------------------------------------
-    ("crates/epigraph-engine/src/supersede_delta.rs", "const RETIRED_SOURCE_RETRACTED_BBAS_SQL", 1, "dry-run delta count of the RETRACTED rows a K10 invalidation keeps (retracted_key_kept); a count, no fold"),
+    ("crates/epigraph-db/src/repos/supersede_delta.rs", "const RETIRED_SOURCE_RETRACTED_BBAS_SQL", 1, "dry-run delta count of the RETRACTED rows a K10 invalidation keeps (retracted_key_kept); a count, no fold"),
 ];
 
 /// Read sites of `mass_functions` in one comment-free SQL text.
@@ -307,8 +307,8 @@ fn the_named_readers_are_scanned() {
             "compound_own_rows",
         ),
         (
-            "crates/epigraph-engine/src/matching/scorer.rs",
-            "score_pair",
+            "crates/epigraph-db/src/repos/match_features.rs",
+            "pair_features",
         ),
         ("crates/epigraph-cli/src/recompute_betp.rs", "select_cohort"),
     ] {
