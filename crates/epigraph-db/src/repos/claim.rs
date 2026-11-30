@@ -15655,14 +15655,29 @@ mod keyset_position_tests {
 
     #[test]
     fn non_numeric_micros_are_refused() {
+        // Each token carries a well-formed id, so only the micros parse
+        // refuses it.
         for bad in [
             format!("k1.notanumber.{ID}"),
             format!("k1..{ID}"),
-            format!("k1.1.5.{ID}"),
             format!("k1.0x10.{ID}"),
+            format!("k1.1e6.{ID}"),
             format!("k1.99999999999999999999.{ID}"),
+        ] {
+            assert_eq!(KeysetPosition::decode(&bad), None, "must refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_malformed_id_is_refused() {
+        // Each token carries valid micros, so the id parse or the missing
+        // separator refuses it.
+        for bad in [
             "k1.1790000000123456".to_string(),
+            "k1.1790000000123456.".to_string(),
             "k1.1790000000123456.not-a-uuid".to_string(),
+            // Splits at the first dot: micros `1`, id `5.<id>`.
+            format!("k1.1.5.{ID}"),
         ] {
             assert_eq!(KeysetPosition::decode(&bad), None, "must refuse {bad:?}");
         }
