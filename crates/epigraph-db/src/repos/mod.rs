@@ -39,6 +39,7 @@ pub mod claim_history;
 pub mod claim_id_prefix;
 pub mod claim_ingest;
 pub mod claim_role;
+pub mod claim_shift;
 pub mod claim_theme;
 pub mod claim_version;
 pub mod claim_visibility;
@@ -196,7 +197,7 @@ pub use claim_context::{
     ContextPaperRow, CONTEXT_EPISTEMIC_RELATIONSHIPS,
 };
 pub use claim_history::{
-    PredecessorHit, RetiredLexicalHit, MAX_HISTORY_ROWS, MAX_PREDECESSOR_DEPTH,
+    PredecessorHit, RetiredLexicalHit, RetiredLexicalScope, MAX_HISTORY_ROWS, MAX_PREDECESSOR_DEPTH,
 };
 pub use claim_id_prefix::{
     id_prefix_bounds, ClaimIdPrefixMatch, ClaimIdPrefixRepository, ID_PREFIX_CONTENT_CHARS,
@@ -210,6 +211,7 @@ pub use claim_ingest::{
     INGEST_RECORD_RELATIONSHIP, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
 pub use claim_ingest::{INGEST_AUTHORS_PROPERTY, MAX_RECORDED_AUTHORS};
+pub use claim_shift::ShiftedPair;
 pub use claim_theme::{
     centroid_columns_for_dim, BoundaryClaimRow, ClaimThemeRepository, ClaimThemeRow,
     DistantClaimsRow, NeighbourhoodThemeCoverage, RecomputedThemeRow, SplitCandidateRow,

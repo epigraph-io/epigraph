@@ -1105,6 +1105,19 @@ pub struct RecallParams {
     )]
     #[serde(default)]
     pub route: Option<RecallRouteParam>,
+
+    #[schemars(
+        description = "When true, also return `historical`: up to 10 RETIRED claims \
+                       (superseded, merged or withdrawn) you may read, each {claim_id, content, \
+                       retired: true, successor_id (when a readable claim replaced it), leg: \
+                       \"lineage\" (a predecessor of a claim on this page) or \"lexical\" (its \
+                       own text matches the query, within tags/agent_id/since/theme scope), \
+                       score}. Every historical score is below the lowest score in `results`, \
+                       which still holds current claims only. Not gated by min_truth. Default \
+                       false: no `historical` key, byte-identical to recall without it."
+    )]
+    #[serde(default)]
+    pub include_superseded: Option<bool>,
 }
 
 /// The spelling of `recall`'s `route` parameter (backlog a47df8ed); see
@@ -2419,6 +2432,17 @@ pub struct RecallResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contesting_claim_ids: Vec<uuid::Uuid>,
 
+    /// `true` when `recall` moved this hit below a candidate for the same page
+    /// that replaced its value: it is the source of an in-force `shifted_to`
+    /// edge to that current claim (backlog 3e52ecff). The move runs before
+    /// `min_truth`, `exclude_contested` and `diversity_radius`, so one of those
+    /// can still drop the successor from `results`. The hit keeps its own
+    /// `rrf_score`, so on a page with a moved hit the order is not the score
+    /// order. Omitted (not `false`) when unmoved, so a page with no succession
+    /// edge is byte-identical to before. Always omitted on workflow hits.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deranked_by_shift: bool,
+
     /// When this result was created — `claims.created_at` for a claim hit,
     /// `workflows.created_at` for a workflow hit. Never `updated_at`, never
     /// the request time.
@@ -3205,7 +3229,7 @@ pub struct LinkEpistemicParams {
     pub target_claim_id: String,
 
     #[schemars(
-        description = "Epistemic relationship type. One of: supports, corroborates, elaborates, generalizes, specializes, contradicts, refutes; or the structural relations that move no belief: cites, qualifies (a scope caveat: the source bounds the conditions under which the target applies; moves no belief), and EQUIVALENT_TO (the two claims say the same thing and both stay current; moves no belief), in that exact upper-case spelling. Use qualifies, not contradicts, for a caveat that limits where the target holds without saying it is false. (supersedes is intentionally NOT accepted — use supersede_claim.)"
+        description = "Epistemic relationship type. One of: supports, corroborates, elaborates, generalizes, specializes, contradicts, refutes; or the structural relations that move no belief: cites, qualifies (a scope caveat: the source bounds the conditions under which the target applies; moves no belief), EQUIVALENT_TO (the two claims say the same thing and both stay current; moves no belief), in that exact upper-case spelling, and shifted_to (temporal succession: the target's value replaced the source's; moves no belief, and recall ranks the source below the target; a pair carries at most one, so the reversal is refused). Use qualifies, not contradicts, for a caveat that limits where the target holds without saying it is false. (supersedes is intentionally NOT accepted — use supersede_claim.)"
     )]
     pub relationship: String,
 
