@@ -608,11 +608,13 @@ pub async fn register_webhook(
             "Refusing webhook registration: no webhook secret key is configured \
              ({WEBHOOK_SECRET_KEY_ENV} / {WEBHOOK_SECRET_KEY_ID_ENV})"
         );
+        // A literal (the two variable names, never a value): a 503's text is
+        // rendered verbatim (`error_text_ratchet.rs`).
         return Err(ApiError::ServiceUnavailable {
-            service: format!(
-                "webhook registration: the server has no webhook secret key \
-                 ({WEBHOOK_SECRET_KEY_ENV} and {WEBHOOK_SECRET_KEY_ID_ENV} are not configured)"
-            ),
+            service: "webhook registration: the server has no webhook secret key \
+                      (EPIGRAPH_WEBHOOK_SECRET_KEY and EPIGRAPH_WEBHOOK_SECRET_KEY_ID are not \
+                      configured)"
+                .to_string(),
         });
     };
 
@@ -3995,20 +3997,27 @@ mod ssrf_registration_tests {
             Json(registration("https://example.com/webhook")),
         )
         .await;
-        match result {
-            Err(ApiError::ServiceUnavailable { service }) => {
-                assert!(
-                    service.contains(super::WEBHOOK_SECRET_KEY_ENV)
-                        && service.contains(super::WEBHOOK_SECRET_KEY_ID_ENV),
-                    "the 503 names both variables: {service}"
-                );
-                assert!(
-                    !service.contains("Xk9mP2qL7vN8wBjH5cT0yDrF3gU6eA1s"),
-                    "the 503 never echoes the secret: {service}"
-                );
-            }
+        // Unwrapped in two steps so the variant is matched as a bare pattern:
+        // `error_text_ratchet.rs` reads `ServiceUnavailable { .. }` followed by
+        // anything but `=>` as a construction, and does not skip this
+        // `cfg(all(test, ..))` module.
+        let err = match result {
+            Ok(ok) => panic!("expected 503 ServiceUnavailable without a key, got {ok:?}"),
+            Err(err) => err,
+        };
+        let service = match err {
+            ApiError::ServiceUnavailable { service } => service,
             other => panic!("expected 503 ServiceUnavailable without a key, got {other:?}"),
-        }
+        };
+        assert!(
+            service.contains(super::WEBHOOK_SECRET_KEY_ENV)
+                && service.contains(super::WEBHOOK_SECRET_KEY_ID_ENV),
+            "the 503 names both variables: {service}"
+        );
+        assert!(
+            !service.contains("Xk9mP2qL7vN8wBjH5cT0yDrF3gU6eA1s"),
+            "the 503 never echoes the secret: {service}"
+        );
         assert!(state.webhook_store.read().await.is_empty());
     }
 }
