@@ -1477,6 +1477,198 @@ async fn a_dedup_keeps_a_live_row_whose_key_a_live_canonical_row_holds(pool: PgP
     assert_eq!(key_of(&pool, on_dup).await, (dup, None, None, None));
 }
 
+/// The other writer's LIVE row on a fresh duplicate of `w.claim`, on
+/// `frame_b`, with no perspective and no slot: exactly the key of
+/// `w.other_bba` on the canonical. Stored on the harness connection.
+async fn other_row_on_new_duplicate(pool: &PgPool, w: &World, tag: &str) -> (Uuid, Uuid) {
+    let owner_group: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+        .bind(w.claim)
+        .fetch_one(pool)
+        .await
+        .expect("the claim's group");
+    let dup = public_claim_owned_by(pool, w.owner, owner_group, tag).await;
+    let row = MassFunctionRepository::store_with_perspective(
+        pool,
+        dup,
+        w.frame_b,
+        Some(w.other),
+        None,
+        &serde_json::json!({"0": 0.7, "0,1": 0.3}),
+        None,
+        None,
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("the duplicate's live row at the canonical's key");
+    (dup, row)
+}
+
+async fn dedup(pool: &PgPool, dup: Uuid, canonical: Uuid) -> epigraph_db::DedupRepair {
+    epigraph_db::ClaimRepository::mark_duplicate_with_repair(
+        pool,
+        epigraph_core::ClaimId::from_uuid(dup),
+        epigraph_core::ClaimId::from_uuid(canonical),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("dedup {dup} onto {canonical}: {e}"))
+}
+
+/// The LIVE rows of `agent` on (claim, frame), as the owner's stamped app
+/// session folds them (`get_for_claim_frame`).
+async fn folded_rows_of(
+    pool: &PgPool,
+    viewer: Uuid,
+    claim: Uuid,
+    frame: Uuid,
+    agent: Uuid,
+) -> Vec<Uuid> {
+    let p = pool.clone();
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        let v = stamp(&mut conn, &p, viewer).await;
+        let mut ids: Vec<Uuid> =
+            MassFunctionRepository::get_for_claim_frame(&mut *conn, &v, claim, frame)
+                .await
+                .expect("get_for_claim_frame")
+                .into_iter()
+                .filter(|r| r.source_agent_id == Some(agent))
+                .map(|r| r.id)
+                .collect();
+        ids.sort();
+        (conn, ids)
+    })
+    .await
+}
+
+/// Backlog f592b351, review: a SECOND duplicate whose live row sits at the
+/// same retracted canonical key is not re-keyed too. The first dedup moved
+/// the source's view onto the canonical (`('dedup_moved', dup1)`), so the
+/// canonical holds a live twin of the second row's view, and that row stays
+/// on its duplicate like any row whose view the canonical already counts.
+/// The canonical folds the source once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_duplicate_at_a_retracted_key_the_first_dedup_moved_past_stays_put(pool: PgPool) {
+    let w = world(&pool).await;
+    let (dup1, on_dup1) = other_row_on_new_duplicate(&pool, &w, "first duplicate").await;
+    let (dup2, on_dup2) = other_row_on_new_duplicate(&pool, &w, "second duplicate").await;
+    mark_retracted_directly(&pool, w.other_bba, w.other).await;
+
+    let first = dedup(&pool, dup1, w.claim).await;
+    assert_eq!(
+        first.rekeyed_bbas,
+        vec![on_dup1],
+        "CALIBRATION: the first dedup re-keys its row: {first:?}"
+    );
+    let second = dedup(&pool, dup2, w.claim).await;
+    assert!(second.rekeyed_bbas.is_empty(), "{second:?}");
+    assert!(!second.pooled_bbas.contains(&on_dup2), "{second:?}");
+    assert_eq!(second.kept_on_duplicate, vec![on_dup2], "{second:?}");
+    assert!(second.live_rows_left_on_duplicate.is_empty(), "{second:?}");
+    assert_eq!(key_of(&pool, on_dup2).await, (dup2, None, None, None));
+    assert_eq!(
+        folded_rows_of(&pool, w.owner, w.claim, w.frame_b, w.other).await,
+        vec![on_dup1],
+        "the canonical folds ONE view of the other writer on frame_b"
+    );
+}
+
+/// Backlog f592b351, review: once a dedup moved a source's live row past its
+/// retracted row on the canonical, un-retracting that retracted row would
+/// give the canonical two live views of the source. Migration 372's
+/// `mass_functions_one_live_unslotted_per_source` refuses it, and the
+/// un-retract answers a refusal of state that names the way out; the row
+/// stays retracted and the canonical still folds the source once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unretract_of_the_holder_a_dedup_moved_past_is_refused(pool: PgPool) {
+    let w = world(&pool).await;
+    let (dup, on_dup) = other_row_on_new_duplicate(&pool, &w, "duplicate").await;
+    mark_retracted_directly(&pool, w.other_bba, w.other).await;
+    let repair = dedup(&pool, dup, w.claim).await;
+    assert_eq!(repair.rekeyed_bbas, vec![on_dup], "CALIBRATION: {repair:?}");
+
+    let p = pool.clone();
+    let (other, holder) = (w.other, w.other_bba);
+    let out = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        stamp(&mut conn, &p, other).await;
+        let out = MassFunctionRepository::unretract_conn(&mut conn, holder, "back", None).await;
+        (conn, out)
+    })
+    .await;
+    match out {
+        Err(BbaRetractError::State(reason)) => assert!(
+            reason.contains("un-mark the dedup"),
+            "the refusal names the way out: {reason}"
+        ),
+        other => panic!("the un-retract is refused as a state conflict, got {other:?}"),
+    }
+    assert!(
+        retract_columns(&pool, w.other_bba).await.0,
+        "the holder stays retracted"
+    );
+    assert_eq!(
+        folded_rows_of(&pool, w.owner, w.claim, w.frame_b, w.other).await,
+        vec![on_dup],
+        "the canonical folds ONE view of the other writer on frame_b"
+    );
+}
+
+/// Backlog f592b351, review: a row already on a `dedup_moved` slot is never
+/// moved again. When the canonical C that received it is itself marked a
+/// duplicate of E, and E holds the source's own live unslotted row, the moved
+/// row would otherwise reach E at its own (free) key and E would fold the
+/// source twice. It stays on C, reported in `live_rows_left_on_duplicate`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_on_a_dedup_slot_is_not_moved_again_by_a_later_dedup(pool: PgPool) {
+    let w = world(&pool).await;
+    let (dup, on_dup) = other_row_on_new_duplicate(&pool, &w, "duplicate").await;
+    mark_retracted_directly(&pool, w.other_bba, w.other).await;
+    let repair = dedup(&pool, dup, w.claim).await;
+    assert_eq!(repair.rekeyed_bbas, vec![on_dup], "CALIBRATION: {repair:?}");
+
+    let owner_group: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+        .bind(w.claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim's group");
+    let outer = public_claim_owned_by(&pool, w.owner, owner_group, "outer canonical").await;
+    let on_outer = MassFunctionRepository::store_with_perspective(
+        &pool,
+        outer,
+        w.frame_b,
+        Some(w.other),
+        None,
+        &serde_json::json!({"0": 0.2, "0,1": 0.8}),
+        None,
+        None,
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("the outer canonical's own live row of the other writer");
+
+    let chain = dedup(&pool, w.claim, outer).await;
+    assert!(!chain.pooled_bbas.contains(&on_dup), "{chain:?}");
+    assert!(
+        chain.live_rows_left_on_duplicate.contains(&on_dup),
+        "{chain:?}"
+    );
+    assert!(chain.kept_on_duplicate.contains(&on_dup), "{chain:?}");
+    assert_eq!(
+        key_of(&pool, on_dup).await,
+        (w.claim, None, Some("dedup_moved".to_string()), Some(dup)),
+        "the moved row stays on the claim it was moved to"
+    );
+    assert_eq!(
+        folded_rows_of(&pool, w.owner, outer, w.frame_b, w.other).await,
+        vec![on_outer],
+        "the outer canonical folds ONE view of the other writer on frame_b"
+    );
+}
+
 /// Operator ruling R-103's way back: the owner un-retracts its retracted BBA
 /// through `epigraph_unretract_mass_function`, with a reason. The row is live
 /// again with the masses and `created_at` it was retracted with, every fold

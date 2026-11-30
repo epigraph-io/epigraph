@@ -17,9 +17,11 @@
 -- Run it BEFORE `267-undo.sql` (267's undo would read a `dedup_moved` row as
 -- an evidence slot).
 --
--- WHAT IT DOES: re-creates `mass_functions_slot_shape` with 267's kind list
+-- WHAT IT DOES: drops 372's `mass_functions_one_live_unslotted_per_source`
+-- index, re-creates `mass_functions_slot_shape` with 267's kind list
 -- ('edge', 'evidence', 'assessment') and puts back 267's `slot_kind` column
--- comment.
+-- comment. Like 372 it holds ACCESS EXCLUSIVE on `mass_functions` through
+-- the check's full-table scan.
 --
 -- WHAT IT LEAVES: 372's `_sqlx_migrations` row; delete it as well if 372 is
 -- to be re-applied by `epigraph-migrate`:
@@ -40,6 +42,8 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
 END $$;
+
+DROP INDEX IF EXISTS public.mass_functions_one_live_unslotted_per_source;
 
 ALTER TABLE public.mass_functions
     DROP CONSTRAINT IF EXISTS mass_functions_slot_shape,

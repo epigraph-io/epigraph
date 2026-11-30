@@ -392,6 +392,23 @@ pub struct BbaUnretraction {
     pub scoped_beliefs_cleared: i64,
 }
 
+/// Migration 372's partial unique index: per (claim, frame, source agent) at
+/// most ONE live row with no perspective whose slot is none or `dedup_moved`
+/// (backlog f592b351). Every reader folds a `dedup_moved` row as the
+/// unslotted row it was, so a second such live row would count the source
+/// twice; a write that would store one fails 23505 on this index, which
+/// [`crate::DbError`] answers as [`ONE_LIVE_UNSLOTTED_REFUSAL`] (a refusal of
+/// state) and [`MassFunctionRepository::unretract_conn`] as
+/// [`BbaRetractError::State`].
+pub const ONE_LIVE_UNSLOTTED_INDEX: &str = "mass_functions_one_live_unslotted_per_source";
+
+/// The caller-facing text of a [`ONE_LIVE_UNSLOTTED_INDEX`] refusal. It names
+/// no row: the other view may be one the caller cannot read.
+pub const ONE_LIVE_UNSLOTTED_REFUSAL: &str =
+    "this source already has a live unslotted BBA on this claim and frame (a dedup repair may \
+     have moved its view of a duplicate claim here), and a claim folds one such view per source; \
+     nothing was written. Retract the other view first, or un-mark the dedup that moved it";
+
 /// Why [`MassFunctionRepository::retract_conn`] or
 /// [`MassFunctionRepository::unretract_conn`] refused.
 #[derive(Debug, thiserror::Error)]
@@ -406,6 +423,11 @@ pub enum BbaRetractError {
     /// RT04: the reason is empty or too long.
     #[error("invalid reason: {0}")]
     InvalidReason(String),
+    /// The row's current state does not admit the change: un-retracting it
+    /// would give its source a second live unslotted view of the claim on
+    /// that frame ([`ONE_LIVE_UNSLOTTED_INDEX`], migration 372).
+    #[error("refused: {0}")]
+    State(String),
     /// Anything else.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -427,6 +449,12 @@ fn bba_definer_error(e: sqlx::Error, id: Uuid, act: &str) -> BbaRetractError {
              {act} it; nothing was written"
         )),
         Some("22023") => BbaRetractError::InvalidReason(message),
+        Some("23505")
+            if matches!(&e, sqlx::Error::Database(d)
+                if d.constraint() == Some(ONE_LIVE_UNSLOTTED_INDEX)) =>
+        {
+            BbaRetractError::State(ONE_LIVE_UNSLOTTED_REFUSAL.to_string())
+        }
         _ => BbaRetractError::Db(DbError::from(e)),
     }
 }

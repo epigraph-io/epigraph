@@ -5658,8 +5658,15 @@ the commit that closes it. No block is open.
 - **372**: `mass_functions_dedup_moved_slot` (backlog f592b351). Re-creates 267's
   `mass_functions_slot_shape` under the same name with a fourth slot kind, `dedup_moved`
   (`slot_id` = a duplicate claim's id); 267's other two clauses (kind and id together; never a
-  perspective and a slot) are unchanged. Added `NOT VALID`, then validated; the `slot_kind`
-  column comment names the new kind. No function, trigger, grant, policy, index or table change.
+  perspective and a slot) are unchanged; the `slot_kind` column comment names the new kind. Adds
+  the partial unique index `mass_functions_one_live_unslotted_per_source` on `(claim_id,
+  frame_id, source_agent_id) WHERE retracted_at IS NULL AND source_agent_id IS NOT NULL AND
+  perspective_id IS NULL AND (slot_kind IS NULL OR slot_kind = 'dedup_moved')`: one LIVE unslotted
+  view of a source per claim and frame, since every reader folds a `dedup_moved` row as unslotted
+  (a second duplicate, an un-retract of the holder or a write after a purge would otherwise fold
+  the source twice). A write that would break it is refused as a state conflict (HTTP 409,
+  `epigraph_db::repos::mass_function::ONE_LIVE_UNSLOTTED_INDEX`). No function, trigger, grant,
+  policy or table change.
   Used by the dedup repair (`ClaimRepository::repair_marked_duplicate_conn`): a duplicate's LIVE
   row with no perspective and no slot whose key the canonical holds only with a RETRACTED row
   moves onto the canonical re-keyed on `('dedup_moved', <duplicate>)` (`DedupRepair::rekeyed_bbas`;
@@ -5668,16 +5675,24 @@ the commit that closes it. No block is open.
   `edge_factor` row, stays on the duplicate and is reported
   (`DedupRepair::live_rows_left_on_duplicate`). Readers treat a `dedup_moved` row as the
   unslotted row it was (`BbaSlot::from_columns` answers `None`; the Beta track and its replay
-  still read an `auto_wire` row there as a creation row). Pinned by
-  `epigraph-db/tests/mass_functions_dedup_moved_slot.rs` (the check, the undo and its refusal),
+  still read an `auto_wire` row there as a creation row). A `dedup_moved` row is never moved again
+  by a later repair, and a row whose unslotted view the canonical already holds live (on its own
+  key or on a `dedup_moved` slot) stays on the duplicate. Pinned by
+  `epigraph-db/tests/mass_functions_dedup_moved_slot.rs` (the check, the index, the undo and its
+  refusal), `bba_retract.rs::a_second_duplicate_at_a_retracted_key_the_first_dedup_moved_past_stays_put`,
+  `bba_retract.rs::an_unretract_of_the_holder_a_dedup_moved_past_is_refused`,
+  `bba_retract.rs::a_row_on_a_dedup_slot_is_not_moved_again_by_a_later_dedup`,
   `bba_retract.rs::a_dedup_moves_a_live_row_whose_key_a_retracted_canonical_row_holds_onto_a_dedup_slot`,
   `bba_retract.rs::a_dedup_leaves_a_live_perspective_row_at_a_retracted_canonical_key_and_reports_it`
   and `epigraph-engine/tests/retracted_bba_cascade.rs::a_dedup_re_keys_a_live_row_past_a_retracted_holder_and_the_unmark_restores_its_key`.
   Undo: `docs/runbooks/372-undo.sql`, run before `267-undo.sql` (refuses 55000 while a
   `dedup_moved` row exists: un-mark those dedups and roll the binaries back first). **Deploy order:** migrate before deploying a
   binary with the re-key (an older schema refuses the re-key with 23514 and the dedup repair
-  rolls back). **Measure** before applying: `SELECT count(*) FROM mass_functions` (the
-  validation scans it once). **Applied to throwaway databases only, NOT to any deployed
+  rolls back). **Locks:** one transaction, so the constraint swap's ACCESS EXCLUSIVE lock on
+  `mass_functions` is held through the check's full scan and the index build; every read and
+  write of the table waits. **Measure** before applying: `SELECT count(*),
+  pg_size_pretty(pg_total_relation_size('mass_functions')) FROM mass_functions`, and apply in a
+  quiet window. **Applied to throwaway databases only, NOT to any deployed
   database.**
 
 ## `-- no-transaction` migrations

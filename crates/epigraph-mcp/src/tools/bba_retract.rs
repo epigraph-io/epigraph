@@ -99,6 +99,9 @@ pub async fn retract_bba(
                 invalid_params(format!("mass function {id}: {reason}"))
             }
             BbaRetractError::InvalidReason(reason) => invalid_params(reason),
+            BbaRetractError::State(reason) => {
+                invalid_params(format!("mass function {id}: {reason}"))
+            }
             BbaRetractError::Db(e) => internal_error(e),
         })?;
     let cache = if out.status == BbaRetractStatus::Retracted {
@@ -202,6 +205,9 @@ pub async fn unretract_bba(
                 invalid_params(format!("mass function {id}: {reason}"))
             }
             BbaRetractError::InvalidReason(reason) => invalid_params(reason),
+            BbaRetractError::State(reason) => {
+                invalid_params(format!("mass function {id}: {reason}"))
+            }
             BbaRetractError::Db(e) => internal_error(e),
         })?;
     let belief_recomputed = if out.status == BbaUnretractStatus::Unretracted {
