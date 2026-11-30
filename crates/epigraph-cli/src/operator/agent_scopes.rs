@@ -1350,7 +1350,7 @@ pub async fn reverse(
                 "held",
                 "the scope is not revoked (the manifest does not match the record)".to_string(),
             ),
-            (Op::Revoked, Some(_)) => regrant(&mut tx, &l, reason, &mut lines).await?,
+            (Op::Revoked, Some(r)) => regrant(&mut tx, &r, reason, &mut lines).await?,
         };
         results.push(ReversedLine {
             line: l,
@@ -1377,34 +1377,38 @@ pub async fn reverse(
     })
 }
 
-/// Grant a revoked line's key again from now, or say why it is held.
+/// Grant a revoked row's key again from now, or say why it is held. Every
+/// field comes from the locked, revoked ROW (its window and role
+/// attachment), never from the manifest line, which only names it.
 async fn regrant(
     conn: &mut PgConnection,
-    l: &Line,
+    r: &ScopeRow,
     reason: &str,
     lines: &mut Vec<Line>,
 ) -> anyhow::Result<(&'static str, String)> {
+    let (agent, group, class, valid_from, valid_to, attachment) =
+        (r.1, r.2, r.3.as_str(), r.4, r.5, r.6);
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
         .fetch_one(&mut *conn)
         .await?;
-    if let Some(to) = l.valid_to {
+    if let Some(to) = valid_to {
         if to <= now {
             return Ok(("held", format!("its window ended at {}", to.to_rfc3339())));
         }
     }
-    if let Some(existing) = unrevoked_of(conn, l.agent, l.group, &l.action_class).await? {
+    if let Some(existing) = unrevoked_of(conn, agent, group, class).await? {
         return Ok((
             "held",
             format!("the key has an un-revoked scope again ({existing})"),
         ));
     }
-    if let Some(att) = l.role_attachment_id {
+    if let Some(att) = attachment {
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM public.role_agents r \
                              WHERE r.id = $1 AND r.agent_id = $2 AND r.detached_at IS NULL)",
         )
         .bind(att)
-        .bind(l.agent)
+        .bind(agent)
         .fetch_one(&mut *conn)
         .await?;
         if !live {
@@ -1415,17 +1419,17 @@ async fn regrant(
         }
     }
     // A scope is never back-dated: one that opened in the past opens again now.
-    let from = (l.valid_from > now).then_some(l.valid_from);
+    let from = (valid_from > now).then_some(valid_from);
     let row = call_grant(
         conn,
         &NewScope {
-            agent: l.agent,
-            group: l.group,
-            class: &l.action_class,
+            agent,
+            group,
+            class,
             reason,
             valid_from: from,
-            valid_to: l.valid_to,
-            role_attachment: l.role_attachment_id,
+            valid_to,
+            role_attachment: attachment,
         },
     )
     .await?;

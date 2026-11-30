@@ -25,7 +25,10 @@
 //!   call: an agent left at 001's default `agent_type` 'human' with an active
 //!   client is skipped (SKIPPED-GUARD, the run goes on, every count leaves it
 //!   out) under 356's guard, and granted its rows under a guard that, like
-//!   370's, reads only registered operators and catalogued role nodes.
+//!   370's, reads only registered operators and catalogued role nodes;
+//! * `reverse` re-grants a revoked row from the RECORD's window, not the
+//!   manifest line's (a manifest with its `valid_to` dropped still re-grants
+//!   the row's end date).
 
 mod viewer_fixture;
 
@@ -479,7 +482,102 @@ async fn grant_list_revoke_and_reverse_write_audited_rows_only_under_apply(pool:
     assert_eq!(totals(&pool).await, (4, 4, 3));
     assert_eq!(manifest_ops(&m5), vec!["revoked"]);
 
-    for m in [&m1, &m2, &m3, &m4, &m5] {
+    // A windowed scope, revoked, then reversed from a manifest whose line
+    // lost its `valid_to`: the re-grant takes the RECORD's window end.
+    let until = (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339();
+    let m6 = tmp("windowed");
+    let windowed = run_dsn(
+        &[
+            "agent-scopes",
+            "grant",
+            "--agent",
+            &a,
+            "--group",
+            &g,
+            "--class",
+            "claim_write",
+            "--valid-to",
+            &until,
+            "--reason",
+            "windowed",
+            "--apply",
+            "--manifest-out",
+            m6.to_str().expect("utf-8"),
+        ],
+        &dsn,
+    );
+    assert_eq!(windowed.code, 0, "{}", windowed.show());
+    let (wid, wto): (Uuid, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        "SELECT id, valid_to FROM agent_scopes WHERE agent_id = $1 \
+            AND action_class = 'claim_write' AND revoked_at IS NULL",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("the windowed scope");
+    assert!(wto.is_some());
+    let m7 = tmp("windowed-revoke");
+    let wrv = run_dsn(
+        &[
+            "agent-scopes",
+            "revoke",
+            "--scope",
+            &wid.to_string(),
+            "--reason",
+            "pause",
+            "--apply",
+            "--manifest-out",
+            m7.to_str().expect("utf-8"),
+        ],
+        &dsn,
+    );
+    assert_eq!(wrv.code, 0, "{}", wrv.show());
+    let text = std::fs::read_to_string(&m7).expect("manifest");
+    let mut out_lines: Vec<String> = Vec::new();
+    for (i, l) in text.lines().enumerate() {
+        if i == 0 {
+            out_lines.push(l.to_string());
+            continue;
+        }
+        let mut v: serde_json::Value = serde_json::from_str(l).expect("line");
+        assert!(v["valid_to"].is_string(), "{l}");
+        v["valid_to"] = serde_json::Value::Null;
+        out_lines.push(v.to_string());
+    }
+    let m7_edited = tmp("windowed-revoke-edited");
+    std::fs::write(&m7_edited, out_lines.join("\n") + "\n").expect("write edited manifest");
+    let m8 = tmp("windowed-regrant");
+    let wre = run_dsn(
+        &[
+            "agent-scopes",
+            "reverse",
+            "--manifest",
+            m7_edited.to_str().expect("utf-8"),
+            "--reason",
+            "resume",
+            "--apply",
+            "--manifest-out",
+            m8.to_str().expect("utf-8"),
+        ],
+        &dsn,
+    );
+    assert_eq!(wre.code, 0, "{}", wre.show());
+    assert_eq!(wre.stdout.matches("REGRANTED").count(), 1, "{}", wre.show());
+    let regranted: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT valid_to FROM agent_scopes WHERE agent_id = $1 \
+            AND action_class = 'claim_write' AND revoked_at IS NULL",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("the re-granted scope");
+    assert_eq!(
+        regranted, wto,
+        "the re-grant keeps the record's window end, not the manifest's"
+    );
+    assert_eq!(totals(&pool).await, (6, 6, 4));
+
+    for m in [&m1, &m2, &m3, &m4, &m5, &m6, &m7, &m7_edited, &m8] {
         let _ = std::fs::remove_file(m);
     }
     sqlx::query(&format!("DROP ROLE {role}"))
