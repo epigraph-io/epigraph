@@ -3070,7 +3070,8 @@ impl EpiGraphMcpFull {
         // has already stamped the switch and the elevation on the
         // `AuthContext`; stdio has none.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let tools = self.manifest_for(auth.is_some(), auth).await;
+        let http = crate::caller_authority::CallerAuthority::of(auth).is_http();
+        let tools = self.manifest_for(http, auth).await;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&tools).map_err(crate::errors::internal_error)?,
         )]))

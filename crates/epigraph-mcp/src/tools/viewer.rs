@@ -108,6 +108,7 @@
 use epigraph_db::visibility::Viewer;
 use rmcp::model::ErrorData as McpError;
 
+use crate::caller_authority::CallerAuthority;
 use crate::server::EpiGraphMcpFull;
 
 /// The HTTP arm's resolution: ELEVATED when the database answers for a live
@@ -194,7 +195,7 @@ pub async fn request_viewer(
         // module doc's "why there is no HTTP-with-no-context arm".
         None => server.agent_id().await?,
     };
-    if auth.is_none() {
+    if CallerAuthority::of(auth).is_stdio() {
         return Viewer::resolve(&server.pool, principal)
             .await
             .map_err(|e| crate::errors::internal_error_logged("viewer resolution failed", e));

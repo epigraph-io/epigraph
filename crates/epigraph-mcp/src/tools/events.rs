@@ -2,6 +2,7 @@
 
 use rmcp::model::*;
 
+use crate::caller_authority::CallerAuthority;
 use crate::errors::{internal_error, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
@@ -106,7 +107,7 @@ pub async fn publish_event(
                 .map_err(|_| invalid_params(format!("Invalid actor_id UUID: {s}")))
         })
         .transpose()?;
-    let actor_id = if auth.is_some() {
+    let actor_id = if CallerAuthority::of(auth).is_http() {
         let me = server.write_identity(auth, viewer).await?.agent_id();
         if let Some(other) = requested.filter(|a| *a != me) {
             return Err(invalid_params(format!(

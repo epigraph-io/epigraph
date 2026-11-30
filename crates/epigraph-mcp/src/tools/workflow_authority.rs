@@ -196,6 +196,7 @@
 //! never update an existing row on a path these arms did not admit (a
 //! re-ingest stores no goal embedding).
 
+use crate::caller_authority::CallerAuthority;
 use crate::errors::{internal_error_logged, internal_error_text, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::write_identity::WriteIdentity;
@@ -977,16 +978,15 @@ pub(crate) async fn record_caller_workflow_write(
         WorkflowArm::OwnerGroupWriter { group } => ("owner_group_writer", None, Some(group)),
         WorkflowArm::StdioUndeclaredSigner => ("undeclared_signer", None, None),
     };
-    let (transport, client_id, token_jti, delegated_by) = match auth {
-        Some(token) => (
-            "http",
-            Some(token.client_id),
-            Some(token.jti),
-            token.delegated_by,
-        ),
-        None => ("stdio", None, None, None),
+    let authority = CallerAuthority::of(auth);
+    let transport = authority.transport_label();
+    let (client_id, token_jti, delegated_by) = match authority {
+        CallerAuthority::Http(token) => {
+            (Some(token.client_id), Some(token.jti), token.delegated_by)
+        }
+        CallerAuthority::Stdio => (None, None, None),
     };
-    if auth.is_some() && matches!(grant.arm, WorkflowArm::StdioUndeclaredSigner) {
+    if authority.is_http() && matches!(grant.arm, WorkflowArm::StdioUndeclaredSigner) {
         return Err(internal_error_text(format!(
             "{tool_name}: a stdio-only {arm} grant on an authenticated call. Nothing was written."
         )));

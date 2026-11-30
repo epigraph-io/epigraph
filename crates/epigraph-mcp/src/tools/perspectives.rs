@@ -2,6 +2,7 @@
 
 use rmcp::model::*;
 
+use crate::caller_authority::CallerAuthority;
 use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
@@ -37,7 +38,7 @@ pub async fn create_perspective(
     let me = server.write_identity(auth, viewer).await?.agent_id();
     let owner_agent_id = if let Some(ref id) = params.owner_agent_id {
         let requested = parse_uuid(id)?;
-        if auth.is_some() && requested != me {
+        if CallerAuthority::of(auth).is_http() && requested != me {
             return Err(invalid_params(format!(
                 "owner_agent_id {requested} is not the calling agent ({me}); over an \
                  authenticated connection a perspective is owned by its caller. Omit \
@@ -164,22 +165,22 @@ pub async fn set_source_reliability(
         .await
         .map_err(internal_error)?
         .ok_or_else(|| invalid_params(format!("perspective {id} not found")))?;
-    if auth.is_some() {
-        // A perspective with no owner has no author arm; only claims:admin
-        // passes (the nil id matches no agent and no operator link).
-        let owner = row.owner_agent_id.unwrap_or_else(uuid::Uuid::nil);
-        crate::tools::claims::require_owner_or_admin(server, &mut tx, auth, caller, owner)
-            .await
-            .map_err(|e| {
-                invalid_params(format!(
-                    "perspective {id} is owned by agent {owner}; setting its source \
-                     reliability over HTTP requires that owner, its operator, an agent acting \
-                     for it through a live delegated run token, or claims:admin ({}). Nothing \
-                     was written.",
-                    e.message
-                ))
-            })?;
-    }
+    // Over HTTP the caller must own the perspective; stdio is ungated. A
+    // perspective with no owner has no author arm; only claims:admin passes
+    // (the nil id matches no agent and no operator link).
+    let owner = row.owner_agent_id.unwrap_or_else(uuid::Uuid::nil);
+    CallerAuthority::of(auth)
+        .must_own(server, &mut tx, caller, owner)
+        .await
+        .map_err(|e| {
+            invalid_params(format!(
+                "perspective {id} is owned by agent {owner}; setting its source \
+                 reliability over HTTP requires that owner, its operator, an agent acting \
+                 for it through a live delegated run token, or claims:admin ({}). Nothing \
+                 was written.",
+                e.message
+            ))
+        })?;
     let changed =
         PerspectiveRepository::set_source_reliability_conn(&mut tx, id, &params.source_reliability)
             .await

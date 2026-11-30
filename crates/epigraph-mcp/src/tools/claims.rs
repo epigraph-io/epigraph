@@ -2,6 +2,7 @@
 
 use rmcp::model::*;
 
+use crate::caller_authority::CallerAuthority;
 use crate::errors::{db_caller_error, internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::tools::ds_auto;
@@ -1958,8 +1959,10 @@ pub async fn update_with_evidence(
     // question, drain U004 part 1). On stdio free labels stay ungated, the
     // batch H-b bar; the retirement label is gated on every transport below.
     // `claim` was read on THIS stamped tx; a refusal drops `tx` and rolls back.
-    if auth.is_some() && !params.labels.is_empty() {
-        require_owner_or_admin(server, &mut tx, auth, author, claim.agent_id.as_uuid()).await?;
+    if !params.labels.is_empty() {
+        CallerAuthority::of(auth)
+            .must_own(server, &mut tx, author, claim.agent_id.as_uuid())
+            .await?;
     }
 
     // ── THE RETIREMENT LABEL TAKES #374's GATE HERE TOO (drain U004, I253) ──
@@ -2268,9 +2271,10 @@ pub async fn update_with_evidence(
 /// The MCP counterpart of `epigraph_api::middleware::scopes::require_owner_or_admin`
 /// (the HTTP layer's check on PATCH `/api/v1/claims/:id/labels`), but it no
 /// longer mirrors it: since backlog a2d3e945 the REST gate admits only
-/// `claims:admin` or `auth.agent_id` authorship, while the arms below keep the
-/// `owner_id`/`client_id` comparison (backlog 8d878778) and the operator and
-/// delegate arms (whose reach is an open ruling). Two callers, two policies:
+/// `claims:admin` or `auth.agent_id` authorship, and since backlog 8d878778
+/// this gate's token arms are the same two, while the arms below keep the
+/// operator and delegate arms (whose reach is an open ruling). Two callers,
+/// two policies:
 ///
 /// `caller` is the request's [`crate::write_identity::WriteIdentity`] — the
 /// same principal the write that follows authors and stamps as (batch H-b,
@@ -2278,8 +2282,8 @@ pub async fn update_with_evidence(
 ///
 /// - **HTTP (`auth = Some(_)`):** allow if the token carries
 ///   `claims:admin`, OR `caller` (= `auth.agent_id`) authored the claim, OR
-///   (legacy, hand-minted tokens only) the token's `owner_id`/`client_id`
-///   equals `target_agent_id`, OR the operator arm below admits `caller`.
+///   the operator arm below admits `caller`. The token's `owner_id` and
+///   `client_id` are `oauth_clients.id` values and decide nothing here.
 ///   The `claims:admin` arm is the path that unblocks cross-agent backlog
 ///   retirement for admin-scope holders (backlog item `a4cc08a6`).
 /// - **stdio (`auth = None`):** the MCP server has no per-request
@@ -2424,29 +2428,35 @@ pub(crate) async fn require_owner_or_admin(
     target_agent_id: uuid::Uuid,
 ) -> Result<OwnershipGrant, McpError> {
     let caller_agent = caller.agent_id();
-    if let Some(auth) = auth {
+    if let CallerAuthority::Http(auth) = CallerAuthority::of(auth) {
         if auth.has_scope("claims:admin") {
             return Ok(OwnershipGrant::Admin);
         }
         // THE AUTHOR ARM, keyed on `agents.id` (batch H-b, D1). Since D1 an
         // authenticated caller's claims are authored as `auth.agent_id`, which
         // `caller` carries (it is the request viewer's principal). Before, this
-        // branch compared only `owner_id` / `client_id` below, which are
+        // branch compared only `owner_id` / `client_id`, which are
         // `oauth_clients.id` values (`tools::viewer`'s module doc), so a caller
         // could not own the claims it had just written.
+        //
+        // The ONLY token-derived author arm (backlog 8d878778). The token's
+        // `sub` (`client_id`) and `owner_id` are `oauth_clients.id` values
+        // (`oauth_clients.owner_id` references `oauth_clients(id)`), so they
+        // name no claim author. The arm that compared them here matched an
+        // issued token only by collision, but it admitted two callers it
+        // should not have: a token whose `owner_id` or `sub` was hand-set to
+        // another agent's id, and the principal-less context
+        // (`auth::unauthenticated_context`: nil `client_id`, no `owner_id`)
+        // against a nil target, which is how `set_source_reliability` sends an
+        // OWNERLESS perspective (tests/set_source_reliability_authority.rs).
+        // The e2e probes' hand-minted tokens carry their agent in `agent_id`
+        // too, and pass above.
         if caller_agent == target_agent_id {
             return Ok(OwnershipGrant::Author);
         }
-        // LEGACY, kept so no existing grant is withdrawn: a hand-minted token
-        // whose `sub`/`owner_id` is itself an `agents.id` (the e2e probes mint
-        // exactly that). It compares an `oauth_clients.id` to an `agents.id`,
-        // so on a real OAuth token it can only ever match by collision.
-        let principal = auth.owner_id.unwrap_or(auth.client_id);
-        if principal == target_agent_id {
-            return Ok(OwnershipGrant::Author);
-        }
-        // Between the principal check and the denial, deliberately: every
-        // ALLOW above is unchanged. One visible difference on the DENY path: a
+        // Between the author check and the denial, deliberately: the operator
+        // and delegate arms below are consulted only once the admin and
+        // author arms above have not admitted the caller. On the DENY path, a
         // failed operator lookup (e.g. a database without migration 107) now
         // returns an internal error instead of the ownership denial text — the
         // gate does not decide on an answer it did not get.
@@ -2466,10 +2476,11 @@ pub(crate) async fn require_owner_or_admin(
             code: rmcp::model::ErrorCode::INVALID_PARAMS,
             message: format!(
                 "claim is owned by agent {target_agent_id}; \
-                 caller agent {caller_agent} (principal {principal}) cannot retire it \
+                 caller agent {caller_agent} (client {client}) cannot retire it \
                  (requires claims:admin scope or ownership: authorship, being the author's \
                  operator, or, through a live delegated run token, acting for the author or \
-                 its operator through a live operator link)"
+                 its operator through a live operator link)",
+                client = auth.client_id,
             )
             .into(),
             data: None,
@@ -2710,8 +2721,8 @@ pub async fn resolve_backlog_item(
     // `require_owner_or_admin` middleware. With an HTTP `AuthContext`
     // available (propagated into rmcp's `RequestContext::extensions` by
     // `server::call_tool`), allow when the caller has `claims:admin` or
-    // when their principal (`owner_id` falling back to `client_id`)
-    // matches the claim's `agent_id`. With no auth (stdio transport),
+    // when their agent principal (`auth.agent_id`, the write identity)
+    // authored the claim. With no auth (stdio transport),
     // fall back to the legacy agent-equality check against the server's
     // own signer agent — preserves backward compat for non-HTTP callers.
     let target_agent = original.agent_id.as_uuid();
@@ -3421,15 +3432,15 @@ pub(crate) async fn relabel_claim(
     // gated on every transport below. The read is on the SAME stamped
     // transaction; a refusal drops `tx`, which rolls back, so nothing is
     // written.
-    let grant = if auth.is_some() {
+    let authority = CallerAuthority::of(auth);
+    let grant = if authority.is_http() {
         let target = ClaimRepository::get_by_id(&mut *tx, viewer, ClaimId::from_uuid(id))
             .await
             .map_err(internal_error)?
             .ok_or_else(|| invalid_params(format!("claim {id} not found")))?;
-        Some(
-            require_owner_or_admin(server, &mut *tx, auth, caller, target.agent_id.as_uuid())
-                .await?,
-        )
+        authority
+            .must_own(server, &mut *tx, caller, target.agent_id.as_uuid())
+            .await?
     } else {
         None
     };
@@ -3534,14 +3545,9 @@ pub async fn patch_claim(
     // there stays ungated (batch H-b left stdio unchanged except for the
     // retirement label, which `gate_retirement_label` below now gates on every
     // transport, #374).
-    let grant = if auth.is_some() {
-        Some(
-            require_owner_or_admin(server, &mut tx, auth, caller, target.agent_id.as_uuid())
-                .await?,
-        )
-    } else {
-        None
-    };
+    let grant = CallerAuthority::of(auth)
+        .must_own(server, &mut tx, caller, target.agent_id.as_uuid())
+        .await?;
 
     // Same gate as `update_labels`: `patch_claim` also accepts
     // `add_labels`/`remove_labels`, so leaving it ungated would just move the
