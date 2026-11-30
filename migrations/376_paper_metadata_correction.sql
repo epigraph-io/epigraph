@@ -103,6 +103,13 @@
 --     records only a live `role:platform-custodian` assignment's acts, from
 --     an allowlist of three claim and privatization acts, and needs the
 --     assignment and actor, which a maintenance correction does not carry.
+--   * A public row's id. A public row's id is derived from its key
+--     (`public_paper_id`, UUIDv5); a correction keeps the id, so the id of a
+--     corrected public row derives from its OLD key. A later public ingest
+--     under the old key finds no row and creates a new one, and a detached
+--     (`wait: false`) public ingest under the old key plans the corrected
+--     row's id (`PaperRepository::planned`) while its walk inserts under a
+--     random id. Re-keying the row would orphan every foreign key onto it.
 --   * Other copies of the key. A correction rewrites `papers.doi` only: the
 --     `doi:` labels a document ingest put on its claims, and evidence rows
 --     that name the old DOI, keep it. Evidence for the old key now finds no

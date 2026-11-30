@@ -5682,7 +5682,10 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/paper_key_correction.rs` (each refusal with nothing written, the audit rows,
   the per-scope holder rule, the flag, the app role denied 42501, the catalog shape),
   `paper_metadata_correction.rs` (the same for the metadata definer) and
-  `paper_correction_undo.rs`. Undo: `docs/runbooks/376-undo.sql` (refuses
+  `paper_correction_undo.rs`. A corrected public row keeps the id derived from its OLD key
+  (`public_paper_id`), so a later public ingest under the old key creates a new row; only
+  `papers.doi` changes (claim `doi:` labels and evidence keep the old key). Undo:
+  `docs/runbooks/376-undo.sql` (refuses
   while an audit row exists; export and delete them first). **Deploy order:** none; no binary
   depends on it. **Applied to throwaway databases only, NOT to any deployed database.**
 
