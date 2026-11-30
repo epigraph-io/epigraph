@@ -956,13 +956,16 @@ async fn a_dlg_write_outside_the_operators_groups_is_refused_opl02(pool: PgPool)
 const SECRET: &str = "Xk9mP2qL7vN8wBjH5cT0yDrF3gU6eA1s"; // 32 chars
 
 fn unreachable_sub(agent_id: Uuid) -> epigraph_api::state::WebhookSubscription {
+    let id = Uuid::new_v4();
     epigraph_api::state::WebhookSubscription {
-        id: Uuid::new_v4(),
+        id,
         url: "http://127.0.0.1:1/nonexistent".to_string(),
         event_types: vec![],
         created_at: chrono::Utc::now(),
         active: true,
-        secret: SECRET.to_string(),
+        sealed_secret: epigraph_api::test_webhook_secret_key()
+            .seal(id, SECRET)
+            .expect("seal the test secret"),
         agent_id: Some(agent_id),
     }
 }
@@ -1006,6 +1009,7 @@ async fn a_webhook_subscription_for_a_dlg_principal_is_still_refused(pool: PgPoo
         &epigraph_api::routes::webhooks::WebhookDeliveryConfig {
             timeout: std::time::Duration::from_millis(100),
             max_retries: 0,
+            secret_key: Some(epigraph_api::test_webhook_secret_key()),
         },
     )
     .await

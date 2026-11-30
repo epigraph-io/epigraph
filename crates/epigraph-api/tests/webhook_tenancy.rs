@@ -67,13 +67,16 @@ async fn test_pool() -> sqlx::PgPool {
 /// and "the POST was never owed" are different facts, and a test that only
 /// looked at delivery success could not tell them apart.
 fn unreachable_sub(agent_id: Option<Uuid>) -> WebhookSubscription {
+    let id = Uuid::new_v4();
     WebhookSubscription {
-        id: Uuid::new_v4(),
+        id,
         url: "http://127.0.0.1:1/nonexistent".to_string(),
         event_types: vec![],
         created_at: chrono::Utc::now(),
         active: true,
-        secret: SECRET.to_string(),
+        sealed_secret: epigraph_api::test_webhook_secret_key()
+            .seal(id, SECRET)
+            .expect("seal the test secret"),
         agent_id,
     }
 }
@@ -97,6 +100,7 @@ fn fast_config() -> WebhookDeliveryConfig {
     WebhookDeliveryConfig {
         timeout: std::time::Duration::from_millis(100),
         max_retries: 0,
+        secret_key: Some(epigraph_api::test_webhook_secret_key()),
     }
 }
 

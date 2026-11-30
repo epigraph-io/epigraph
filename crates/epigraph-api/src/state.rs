@@ -76,11 +76,43 @@ pub type ClaimStore = Arc<RwLock<HashMap<Uuid, Claim>>>;
 /// and internal event-driven communication between components.
 pub type SharedEventBus = Arc<EventBus>;
 
+/// A webhook signing secret as it is held at rest AND in [`WebhookStore`]:
+/// sealed with AES-256-GCM under the server's `EPIGRAPH_WEBHOOK_SECRET_KEY`
+/// (migration 378, backlog ec302794).
+///
+/// The plaintext exists only twice: in the registration request, which seals
+/// it before anything is stored, and for the duration of one delivery's
+/// signature, opened by `routes/webhooks.rs::WebhookSecretKey::open`. Neither
+/// the table nor the per-process cache ever holds it, so a memory or database
+/// dump without the key does not let anyone forge `X-EpiGraph-Signature`.
+///
+/// `Debug` is written by hand and prints lengths and the key id only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SealedWebhookSecret {
+    /// AES-256-GCM ciphertext with the 16-byte tag appended.
+    pub ciphertext: Vec<u8>,
+    /// The 12-byte nonce it was sealed with.
+    pub nonce: Vec<u8>,
+    /// `EPIGRAPH_WEBHOOK_SECRET_KEY_ID` of the key that sealed it.
+    pub key_id: String,
+}
+
+impl std::fmt::Debug for SealedWebhookSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedWebhookSecret")
+            .field("ciphertext_len", &self.ciphertext.len())
+            .field("nonce_len", &self.nonce.len())
+            .field("key_id", &self.key_id)
+            .finish()
+    }
+}
+
 /// A registered webhook subscription
 ///
 /// Held in [`WebhookStore`], a per-process cache of `webhook_subscriptions`
-/// (migration 085). The `secret` field is excluded from JSON serialization to
-/// prevent accidental exposure in API responses.
+/// (migration 085). The signing secret is held SEALED
+/// ([`SealedWebhookSecret`], migration 378) and is excluded from JSON in both
+/// directions, so it can never appear in an API response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookSubscription {
     /// Unique identifier for this subscription
@@ -93,9 +125,10 @@ pub struct WebhookSubscription {
     pub created_at: DateTime<Utc>,
     /// Whether this subscription is currently active
     pub active: bool,
-    /// HMAC-SHA256 secret for payload signing (redacted in API responses)
-    #[serde(skip_serializing, default)]
-    pub secret: String,
+    /// HMAC-SHA256 secret for payload signing, sealed (never the plaintext;
+    /// never serialised).
+    #[serde(skip)]
+    pub sealed_secret: SealedWebhookSecret,
     /// The `agents.id` that registered this subscription.
     ///
     /// **PR-10 re-pointed this field.** It was `owner_id`, set to
@@ -213,7 +246,14 @@ pub async fn hydrate_webhook_store(
                 event_types: row.event_types.clone(),
                 created_at: row.created_at,
                 active: row.active,
-                secret: row.secret.clone(),
+                // Sealed in, sealed out: hydration copies the ciphertext and
+                // never needs (or sees) the key. A row sealed under another
+                // key id still hydrates; delivery refuses it.
+                sealed_secret: SealedWebhookSecret {
+                    ciphertext: row.secret_ciphertext.clone(),
+                    nonce: row.secret_nonce.clone(),
+                    key_id: row.secret_key_id.clone(),
+                },
                 agent_id: Some(row.agent_id),
             },
         );
