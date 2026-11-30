@@ -793,3 +793,224 @@ async fn the_371_undo_removes_every_object(pool: PgPool) {
     .expect("pg_proc");
     assert!(left.is_empty(), "371 functions left behind: {left:?}");
 }
+
+// ===========================================================================
+// The agent card and find_agent (backlog 22e299fa, split 3/3 of a53ac5ca)
+// ===========================================================================
+
+/// The case's shape: an ingest record with a name-derived key, ONE paper it
+/// authored, and three claims that paper asserts and the record is attributed,
+/// all written by one ingester's document ingest. Two claims are public; the
+/// third is private to the ingester's own group. Returns `(record, ingester,
+/// paper)`.
+async fn ingested_author(pool: &PgPool, name: &str) -> (Uuid, Uuid, Uuid) {
+    let record = author_record(pool, name).await;
+    let (ing, ing_group) = fixture::seed_agent_with_group(pool, "ingester").await;
+    let p = paper(pool, &format!("10.9999/ail.card.{}", Uuid::new_v4())).await;
+    ingest_edge(
+        pool,
+        ing,
+        (record, "agent"),
+        (p, "paper"),
+        "authored",
+        Some(serde_json::json!({"position": 0, "role": "author"})),
+    )
+    .await;
+    let claims = [
+        fixture::seed_public_claim(pool, ing, "a first public finding").await,
+        fixture::seed_public_claim(pool, ing, "a second public finding").await,
+        fixture::seed_group_claim(pool, ing, ing_group, "a private finding").await,
+    ];
+    for c in claims {
+        ingest_edge(pool, ing, (p, "paper"), (c, "claim"), "asserts", None).await;
+        ingest_edge(
+            pool,
+            ing,
+            (record, "agent"),
+            (c, "claim"),
+            "asserts",
+            Some(serde_json::json!({"role": "author", "source": "document_attribution"})),
+        )
+        .await;
+    }
+    (record, ing, p)
+}
+
+/// The human `name`, with its profile opted in to `'public'` (migration 320's
+/// consent stamp), so it is named to every reader.
+async fn public_human(pool: &PgPool, name: &str) -> Uuid {
+    let h = human(pool, name).await;
+    sqlx::query(
+        "UPDATE agents SET profile_visibility = 'public', profile_public_consented_at = now() \
+          WHERE id = $1",
+    )
+    .bind(h)
+    .execute(pool)
+    .await
+    .expect("opt in");
+    h
+}
+
+async fn card_as(pool: &PgPool, who: Uuid, id: Uuid) -> epigraph_db::AgentCard {
+    let scoped = app_pool(pool).await;
+    let v = viewer(pool, who).await;
+    let mut read = scoped.read_as(&v).await.expect("read_as");
+    epigraph_db::AgentLookupRepository::card(&mut read, &v, id)
+        .await
+        .expect("card")
+        .expect("an existing agent")
+}
+
+async fn find_as(pool: &PgPool, who: Uuid, name: &str) -> Vec<epigraph_db::AgentCard> {
+    let scoped = app_pool(pool).await;
+    let v = viewer(pool, who).await;
+    let mut read = scoped.read_as(&v).await.expect("read_as");
+    let q = epigraph_db::FindAgentQuery::new(name, None, None, None).expect("query");
+    epigraph_db::AgentLookupRepository::find(&mut read, &v, &q)
+        .await
+        .expect("find")
+        .results
+        .into_iter()
+        .map(|h| h.card)
+        .collect()
+}
+
+fn ids_of(cards: &[epigraph_db::AgentCard]) -> Vec<Uuid> {
+    cards.iter().map(|c| c.id).collect()
+}
+
+/// The human card lists the linked record and counts its paper and asserted
+/// claims, each reader only what it can read (the ingester, a member of the
+/// private claim's group, sees three; an outsider two, never the hidden one);
+/// `find_agent` answers one person listing the record, and the record is
+/// still its own card by id. After unlink the cards split again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_linked_records_rows_count_on_the_human_card_and_find_folds_it(pool: PgPool) {
+    let adm = admin(&pool).await;
+    let person = public_human(&pool, "Wren Halloway").await;
+    let (record, ing, _paper) = ingested_author(&pool, "Wren Halloway").await;
+    let (outsider, _) = fixture::seed_agent_with_group(&pool, "outsider").await;
+
+    // CALIBRATION, before the link: two people, the record carrying the rows.
+    let before = find_as(&pool, outsider, "Wren Halloway").await;
+    assert_eq!(
+        ids_of(&before).len(),
+        2,
+        "unlinked, the person and the record are two cards"
+    );
+    let rec = card_as(&pool, ing, record).await;
+    assert_eq!(
+        (rec.counts.authored_papers, rec.counts.asserted_claims),
+        (1, 3)
+    );
+    let h = card_as(&pool, outsider, person).await;
+    assert_eq!((h.counts.authored_papers, h.counts.asserted_claims), (0, 0));
+    assert!(h.linked_identities.is_empty());
+
+    let link = link_as(&pool, Some(adm), record, person, "same ORCID")
+        .await
+        .expect("link");
+
+    // The human's card, for a reader who can read the private claim and one
+    // who cannot.
+    let inside = card_as(&pool, ing, person).await;
+    assert_eq!(inside.linked_identities.len(), 1, "{inside:?}");
+    assert_eq!(inside.linked_identities[0].agent_id, record);
+    assert_eq!(inside.linked_identities[0].link_id, link.link_id);
+    assert_eq!(
+        inside.linked_identities[0].display_name.as_deref(),
+        Some("Wren Halloway")
+    );
+    assert_eq!(
+        (inside.counts.authored_papers, inside.counts.asserted_claims),
+        (1, 3),
+        "a member of the private claim's group counts all three"
+    );
+    let outside = card_as(&pool, outsider, person).await;
+    assert_eq!(outside.linked_identities.len(), 1);
+    assert_eq!(
+        (
+            outside.counts.authored_papers,
+            outside.counts.asserted_claims
+        ),
+        (1, 2),
+        "an outsider counts only what it can read, never the hidden claim"
+    );
+
+    // find_agent: one person, listing the record.
+    let found = find_as(&pool, outsider, "Wren Halloway").await;
+    assert_eq!(
+        ids_of(&found),
+        vec![person],
+        "the record folds into its human"
+    );
+    assert_eq!(found[0].linked_identities[0].agent_id, record);
+    assert_eq!(found[0].counts.asserted_claims, 2);
+
+    // The record by id is still its own card, naming its human.
+    let rec = card_as(&pool, outsider, record).await;
+    assert_eq!(rec.id, record);
+    assert_eq!(rec.linked_to.as_ref().map(|l| l.agent_id), Some(person));
+    assert_eq!(
+        (rec.counts.authored_papers, rec.counts.asserted_claims),
+        (1, 2)
+    );
+
+    // Unlink: the cards split again.
+    unlink_as(&pool, adm, link.link_id, "done")
+        .await
+        .expect("unlink");
+    let h = card_as(&pool, ing, person).await;
+    assert!(h.linked_identities.is_empty());
+    assert_eq!((h.counts.authored_papers, h.counts.asserted_claims), (0, 0));
+    assert!(card_as(&pool, outsider, record).await.linked_to.is_none());
+    let mut after = ids_of(&find_as(&pool, outsider, "Wren Halloway").await);
+    after.sort();
+    let mut both = vec![person, record];
+    both.sort();
+    assert_eq!(
+        after, both,
+        "after unlink find_agent answers two cards again"
+    );
+}
+
+/// A link is display for readers the human is NAMED to. To an outsider an
+/// unnamed human is a nameless principal: the link is withheld, nothing
+/// folds, and both cards read exactly as without it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unnamed_humans_link_moves_nothing_an_outsider_reads(pool: PgPool) {
+    let adm = admin(&pool).await;
+    let person = human(&pool, "Yara Stell").await; // profile 'group': unnamed to outsiders
+    let (record, _ing, _paper) = ingested_author(&pool, "Yara Stell").await;
+    let (outsider, _) = fixture::seed_agent_with_group(&pool, "outsider").await;
+    let before_rec = card_as(&pool, outsider, record).await;
+    let before_human = card_as(&pool, outsider, person).await;
+    let before_find = ids_of(&find_as(&pool, outsider, "Yara Stell").await);
+
+    link_as(&pool, Some(adm), record, person, "fixture")
+        .await
+        .expect("link");
+
+    let rec = card_as(&pool, outsider, record).await;
+    let h = card_as(&pool, outsider, person).await;
+    assert!(rec.linked_to.is_none() && h.linked_identities.is_empty());
+    assert_eq!(
+        serde_json::to_value(&rec).unwrap(),
+        serde_json::to_value(&before_rec).unwrap(),
+        "the record's card is unchanged for an outsider"
+    );
+    assert_eq!(
+        serde_json::to_value(h.counts).unwrap(),
+        serde_json::to_value(before_human.counts).unwrap(),
+        "the unnamed human's counts are unchanged for an outsider"
+    );
+    assert_eq!(
+        ids_of(&find_as(&pool, outsider, "Yara Stell").await),
+        before_find
+    );
+    // The human itself sees its link.
+    assert_eq!(
+        card_as(&pool, person, person).await.linked_identities.len(),
+        1
+    );
+}

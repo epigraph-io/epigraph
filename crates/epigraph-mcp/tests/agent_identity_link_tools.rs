@@ -1,10 +1,12 @@
-//! MCP `link_agent_identity` / `unlink_agent_identity` (backlog 9e24553e).
+//! MCP `link_agent_identity` / `unlink_agent_identity` (backlog 9e24553e) and
+//! the agent card they change (`get_agent`, `find_agent`; backlog 22e299fa).
 //!
 //! The definer's rules are pinned in `epigraph-db/tests/agent_identity_links.rs`;
 //! these tests pin what is the tools' own: the `claims:admin` dispatch gate (a
 //! `claims:write` token is refused), an admin's link then unlink round trip on
 //! an application-role connection, the definer's AIL05 for two humans as
-//! `invalid_params` (HTTP 400 on the twin). All names are invented.
+//! `invalid_params` (HTTP 400 on the twin), and the card and `find_agent` of
+//! the linked pair before, during and after the link. All names are invented.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -16,6 +18,7 @@ use epigraph_auth::{AuthContext, ClientType};
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_mcp::tools;
 use epigraph_mcp::tools::agent_lookup::{LinkAgentIdentityParams, UnlinkAgentIdentityParams};
+use epigraph_mcp::types::{FindAgentParams, GetAgentParams};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -195,6 +198,50 @@ async fn unlink(
     .map(|r| first_text(&r))
 }
 
+async fn get(server: &epigraph_mcp::EpiGraphMcpFull, pool: &PgPool, who: Uuid, id: Uuid) -> Value {
+    let r = tools::agent_lookup::get_agent(
+        server,
+        &viewer(pool, who).await,
+        GetAgentParams {
+            agent_id: id.to_string(),
+        },
+    )
+    .await
+    .expect("get_agent");
+    first_text(&r)
+}
+
+async fn find(
+    server: &epigraph_mcp::EpiGraphMcpFull,
+    pool: &PgPool,
+    who: Uuid,
+    name: &str,
+) -> Vec<Value> {
+    let r = tools::agent_lookup::find_agent(
+        server,
+        &viewer(pool, who).await,
+        FindAgentParams {
+            name: name.to_string(),
+            kind: None,
+            role: None,
+            limit: None,
+        },
+    )
+    .await
+    .expect("find_agent");
+    first_text(&r)["results"]
+        .as_array()
+        .expect("results")
+        .clone()
+}
+
+fn counts(card: &Value) -> (i64, i64) {
+    (
+        card["counts"]["authored_papers"].as_i64().expect("papers"),
+        card["counts"]["asserted_claims"].as_i64().expect("claims"),
+    )
+}
+
 /// Both tools are `claims:admin` at dispatch: a `claims:write` token is
 /// refused (the twin answers it 403), a `claims:admin` one passes the gate.
 #[test]
@@ -274,4 +321,72 @@ async fn an_admin_link_and_unlink_round_trip_and_two_humans_are_refused(pool: Pg
         .expect_err("a second unlink is refused");
     assert_eq!(again.code, rmcp::model::ErrorCode::INVALID_REQUEST);
     assert!(again.message.starts_with("AIL08"), "{}", again.message);
+}
+
+/// `get_agent` on the human lists the record and counts its rows under the
+/// caller's viewer (the ingester three claims, an outsider two); `find_agent`
+/// answers one card; the record is still its own card by id; unlink splits.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_card_and_find_agent_fold_a_linked_record(pool: PgPool) {
+    let server = app_server(&pool).await;
+    let adm = admin(&pool).await;
+    let person = public_human(&pool, "Bryn Calloway").await;
+    let (record, ing) = ingested_author(&pool, "Bryn Calloway").await;
+    let (outsider, _) = fixture::seed_agent_with_group(&pool, "outsider").await;
+
+    assert_eq!(counts(&get(&server, &pool, outsider, person).await), (0, 0));
+    assert_eq!(
+        find(&server, &pool, outsider, "Bryn Calloway").await.len(),
+        2
+    );
+
+    let linked = link(&server, &pool, adm, record, person)
+        .await
+        .expect("link");
+
+    let inside = get(&server, &pool, ing, person).await;
+    assert_eq!(
+        inside["linked_identities"][0]["agent_id"],
+        record.to_string()
+    );
+    assert_eq!(inside["linked_identities"][0]["link_id"], linked["link_id"]);
+    assert_eq!(
+        counts(&inside),
+        (1, 3),
+        "the ingester reads all three claims"
+    );
+    let outside = get(&server, &pool, outsider, person).await;
+    assert_eq!(
+        counts(&outside),
+        (1, 2),
+        "an outsider counts only what it can read"
+    );
+
+    let found = find(&server, &pool, outsider, "Bryn Calloway").await;
+    assert_eq!(found.len(), 1, "one person: {found:?}");
+    assert_eq!(found[0]["id"], person.to_string());
+    assert_eq!(
+        found[0]["linked_identities"][0]["agent_id"],
+        record.to_string()
+    );
+
+    let rec = get(&server, &pool, outsider, record).await;
+    assert_eq!(rec["id"], record.to_string(), "the record by id");
+    assert_eq!(rec["linked_to"]["agent_id"], person.to_string());
+
+    unlink(
+        &server,
+        &pool,
+        adm,
+        linked["link_id"].as_str().expect("link_id"),
+    )
+    .await
+    .expect("unlink");
+    let split = get(&server, &pool, ing, person).await;
+    assert_eq!(counts(&split), (0, 0));
+    assert_eq!(split["linked_identities"], serde_json::json!([]));
+    assert_eq!(
+        find(&server, &pool, outsider, "Bryn Calloway").await.len(),
+        2
+    );
 }

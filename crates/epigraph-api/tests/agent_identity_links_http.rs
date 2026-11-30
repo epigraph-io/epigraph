@@ -1,6 +1,8 @@
 #![cfg(feature = "db")]
 //! `POST /api/v1/admin/agents/:id/identity-links` and `DELETE
-//! .../identity-links/:link_id` (backlog 9e24553e).
+//! .../identity-links/:link_id` (backlog 9e24553e), and the REST card surfaces
+//! they change, `GET /api/v1/agents/:id` and `GET /api/v1/agents/search`
+//! (backlog 22e299fa).
 //!
 //! Through the full router (bearer middleware, viewer extractor, stamped
 //! transactions) with both pools on the APPLICATION ROLE, as in
@@ -9,7 +11,9 @@
 //! refused 403; an admin's link then unlink round-trips (201, 200, then 409);
 //! linking two humans is 400 with the definer's AIL05; a `claims:admin` token
 //! whose principal is no instance admin is 403 AIL01; a link of another human
-//! is 404 and stays live. All names are invented.
+//! is 404 and stays live; the human's profile lists the record, and the search
+//! folds the record into one card, under the caller's viewer. All names are
+//! invented.
 
 mod common;
 mod viewer_fixture;
@@ -110,6 +114,10 @@ async fn delete_link(
         None,
     )
     .await
+}
+
+async fn get(state: &AppState, caller: Uuid, uri: &str) -> (StatusCode, Value) {
+    call(state, caller, &["claims:read"], Method::GET, uri, None).await
 }
 
 /// A registered human named `name`, its profile opted in to `'public'`.
@@ -287,4 +295,61 @@ async fn the_admin_routes_gate_round_trip_and_refuse_by_kind(pool: PgPool) {
     let (status, body) = delete_link(&state, adm, &[ADMIN], person, &link).await;
     assert_eq!(status, StatusCode::CONFLICT, "already unlinked: {body}");
     assert!(body.to_string().contains("AIL08"), "{body}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_profile_and_search_show_a_linked_record_under_its_human(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let adm = admin(&pool).await;
+    let person = public_human(&pool, "Elio Sarne").await;
+    let (record, ing) = ingested_author(&pool, "Elio Sarne").await;
+    let (outsider, _) = viewer_fixture::seed_agent_with_group(&pool, "outsider").await;
+    let search = "/api/v1/agents/search?name=Elio%20Sarne";
+    let results = |body: &Value| body["results"].as_array().expect("results").clone();
+
+    let (status, body) = get(&state, outsider, search).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(results(&body).len(), 2, "unlinked: two cards");
+    let (_, body) = get(&state, outsider, &format!("/api/v1/agents/{person}")).await;
+    assert!(
+        body.get("linked_identities").is_none(),
+        "no links, no field: {body}"
+    );
+
+    let (status, linked) = post_link(&state, adm, &[ADMIN], person, record).await;
+    assert_eq!(status, StatusCode::CREATED, "{linked}");
+
+    let (status, body) = get(&state, outsider, &format!("/api/v1/agents/{person}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["linked_identities"][0]["agent_id"], record.to_string());
+    assert_eq!(body["linked_identities"][0]["link_id"], linked["link_id"]);
+
+    // The search: one card, its counts under the caller's viewer.
+    for (who, claims) in [(ing, 3), (outsider, 2)] {
+        let (status, body) = get(&state, who, search).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let r = results(&body);
+        assert_eq!(r.len(), 1, "one person: {body}");
+        assert_eq!(r[0]["id"], person.to_string());
+        assert_eq!(r[0]["linked_identities"][0]["agent_id"], record.to_string());
+        assert_eq!(r[0]["counts"]["authored_papers"], 1);
+        assert_eq!(
+            r[0]["counts"]["asserted_claims"], claims,
+            "each reader counts only what it can read"
+        );
+    }
+
+    let (status, _) = delete_link(
+        &state,
+        adm,
+        &[ADMIN],
+        person,
+        linked["link_id"].as_str().expect("link_id"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = get(&state, outsider, search).await;
+    assert_eq!(results(&body).len(), 2, "after unlink the cards split");
+    let (_, body) = get(&state, outsider, &format!("/api/v1/agents/{person}")).await;
+    assert!(body.get("linked_identities").is_none(), "{body}");
 }

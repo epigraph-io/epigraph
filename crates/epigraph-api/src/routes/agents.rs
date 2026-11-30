@@ -134,6 +134,21 @@ pub struct AgentResponse {
     pub labels: Vec<String>,
     pub orcid: Option<String>,
     pub ror_id: Option<String>,
+    /// On `GET /api/v1/agents/:id` of a registered human: the document ingest
+    /// author records an admin linked to it (migration 371), each
+    /// `{agent_id, display_name, link_id}`, shown only to a reader the human
+    /// is named to. Omitted when empty, and on every other route.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub linked_identities: Vec<LinkedIdentityResponse>,
+}
+
+/// One author record linked to a human (migration 371), as
+/// [`AgentResponse::linked_identities`] lists it.
+#[derive(Serialize, Debug, Clone)]
+pub struct LinkedIdentityResponse {
+    pub agent_id: Uuid,
+    pub display_name: Option<String>,
+    pub link_id: Uuid,
 }
 
 /// Agent reputation response
@@ -157,6 +172,7 @@ impl From<Agent> for AgentResponse {
             labels: agent.labels,
             orcid: agent.orcid,
             ror_id: agent.ror_id,
+            linked_identities: Vec::new(),
         }
     }
 }
@@ -446,6 +462,7 @@ pub async fn create_agent(
         labels: vec![],
         orcid: None,
         ror_id: None,
+        linked_identities: Vec::new(),
     };
 
     Ok(Json(response))
@@ -482,8 +499,20 @@ pub async fn get_agent(
             id: id.to_string(),
         })?;
     let d = AgentDisclosureRepository::disclosure(&mut read, &[id]).await?;
+    // Migration 371's links, on the same stamped connection: empty unless the
+    // agent is a human named to this caller with a live link.
+    let linked = epigraph_db::AgentLookupRepository::linked_identities(&mut read, id).await?;
 
-    Ok(Json(redact_profile(agent, &d)))
+    let mut response = redact_profile(agent, &d);
+    response.linked_identities = linked
+        .into_iter()
+        .map(|l| LinkedIdentityResponse {
+            agent_id: l.agent_id,
+            display_name: l.display_name,
+            link_id: l.link_id,
+        })
+        .collect();
+    Ok(Json(response))
 }
 
 /// A viewer-stamped connection for `handler`, or the 500 every scoped read in
@@ -540,6 +569,7 @@ pub async fn get_agent(
         labels: vec![],
         orcid: None,
         ror_id: None,
+        linked_identities: Vec::new(),
     };
 
     Ok(Json(response))
