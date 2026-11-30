@@ -3440,6 +3440,52 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          does not write the claim's owner group (BPF01) or a claim not yet promoted (BPF02). \
          It returns a count, no row. The viewer is spent on the stamp, which the definer reads.",
     ),
+    (
+        "agent.rs",
+        "link_conn",
+        "WRITE through migration 371's SECURITY DEFINER `epigraph_link_agent_identity` on the \
+         caller's STAMPED transaction: the definer admits only a live instance admin read from \
+         the stamped principal (AIL01), writes one `agent_identity_links` row (no `visibility` / \
+         `owner_group_id`; FORCEd, no application privilege) and its audit row, and returns the \
+         link it wrote. The viewer is spent on the stamp, which the definer reads.",
+    ),
+    (
+        "agent.rs",
+        "unlink_conn",
+        "WRITE through migration 371's SECURITY DEFINER `epigraph_unlink_agent_identity` on the \
+         caller's STAMPED transaction, gated as `link_conn`; returns the link it ended.",
+    ),
+    (
+        "agent.rs",
+        "author_key_refusal",
+        "READ of one `agents` row's public key, name and ORCID (`agents_identity` is USING \
+         (true), no tenancy columns) to recompute the ingest's derived author key for 371's \
+         AIL03 key arms; it returns only a refusal naming the agent's id, never a row.",
+    ),
+    (
+        "agent.rs",
+        "live_links_conn",
+        "READ through migration 371's SECURITY DEFINER `epigraph_agent_identity_links_of` on the \
+         caller's STAMPED connection: the definer returns a live link only when the stamped \
+         session may see its human named (309's `epigraph_human_named_to_viewer`), so the \
+         audience is the definer's, decided on the stamp; `agent_identity_links` has no \
+         `visibility` / `owner_group_id` and no application privilege.",
+    ),
+    (
+        "agent_lookup.rs",
+        "linked_identities",
+        "READ of one human's live identity links through `live_links_conn` (371's \
+         session-audienced definer) and their names through `AgentDisclosureRepository::names` \
+         (309's disclosure), both on the caller's STAMPED connection.",
+    ),
+    (
+        "agent_lookup.rs",
+        "read",
+        "`IdentityLinks::read`: the card's identity links through `live_links_conn` (371's \
+         session-audienced definer) and both sides' names through \
+         `AgentDisclosureRepository::names` (309's disclosure), on the caller's STAMPED \
+         connection; no tenancy columns to splice.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
@@ -5508,16 +5554,22 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // a definer that applies its own audience), `disclosed_roles` (the role-assignment
     // definer), `disclosed_attachments` (269's role-attachment definer, which decides on the
     // session in its body) and the operator humans' names through the one disclosure reader.
+    // stamped: the identity links (migration 371) through their session-audienced definer.
     (
         "agent_lookup.rs",
         "cards_inner",
         &[
             "AgentDisclosureRepository::names",
+            "IdentityLinks::read",
             "Self::disclosed_attachments",
             "Self::disclosed_roles",
             "sqlx::query_as(SELECT).fetch_all",
         ],
     ),
+    // stamped: the identity links (migration 371) whose linked records' rows a human's card
+    // counts, read through the session-audienced definer on the STAMPED connection; every
+    // counted row is then spliced by the viewer.
+    ("agent_lookup.rs", "counts", &["IdentityLinks::read"]),
     // untenanted: `atlas_layout_regions` and the region bundle rows; each is kept only where
     // `visible_themes` (spliced) admits a theme.
     (
