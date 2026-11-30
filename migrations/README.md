@@ -5584,12 +5584,14 @@ the commit that closes it. No block is open.
   admin-scope switch is armed). Refusals (code first in the message, standard SQLSTATE): `AIL01`
   42501 not an admin; `AIL02` 22023 a missing argument, blank reason, the same agent twice or an
   unknown ingest id; `AIL03` 22023 the ingest side is not a person author record from document
-  ingest (a role node, a system identity, an OAuth principal or its `derived` placeholder, a
-  host-registered identity, an LLM agent, an agent bound to a human, or no in-force,
-  ingest-written, name-attached `authored -> paper` edge; the key arms, a name- or ORCID-derived
-  key and never the legacy system constant, an `org:` key or the unkeyed LLM identity, are
-  decided by `AgentIdentityLinkRepository::link_conn` with the same code, since PostgreSQL cannot
-  compute BLAKE3); `AIL04` 22023 the human side is not a registered human; `AIL05` 22023 the
+  ingest (a role node, a system identity, an organization node (`org:` display name or
+  `organization` label), a `derived` key (the unkeyed LLM identity, an OAuth placeholder), an
+  OAuth principal, a host-registered identity, an LLM agent (`llm_model` or the legacy
+  `mcp-llm-agent` source), an agent bound to a human, or no in-force, ingest-written,
+  name-attached `authored -> paper` edge; the key arms, a name- or ORCID-derived key of the
+  STORED name or ORCID and never the legacy system constant, are decided by
+  `AgentIdentityLinkRepository::link_conn` with the same code, since PostgreSQL cannot compute
+  BLAKE3); `AIL04` 22023 the human side is not a registered human; `AIL05` 22023 the
   ingest side is itself a human principal (two humans); `AIL06` 55000 the record is already
   live-linked; `AIL07` 22023 no such link; `AIL08` 55000 already unlinked. Each act writes one
   `platform.custodial_act` row (act `agent.identity_link` / `agent.identity_unlink`, naming the
