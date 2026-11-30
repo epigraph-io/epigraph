@@ -35,7 +35,7 @@ fn recall_with_context_description_states_the_whole_corpus_seed_and_optional_pap
         "submit_claim / memorize claims",
         "a hit with no paper attribution omits `paper` and has `section: null`",
         "`paragraph_id` is the hit's claim id whatever its level",
-        "from all embedded claims",
+        "Always searches the 1536-d embedding every write path fills",
     ] {
         assert!(d.contains(needle), "description lacks {needle:?}: {d}");
     }
