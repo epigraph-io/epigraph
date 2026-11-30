@@ -320,7 +320,8 @@ async fn call_grant(conn: &mut PgConnection, n: &NewScope<'_>) -> anyhow::Result
 #[must_use]
 pub fn is_human_or_role_refusal(code: Option<&str>, message: &str) -> bool {
     code == Some("55000")
-        && message.starts_with("AGS02:")
+        && epigraph_db::refusal_codes::lookup_message(message)
+            .is_some_and(|c| c.code == epigraph_db::refusal_codes::AGENT_SCOPE_GUARD_REFUSED)
         && message.contains("is a human or a role node")
 }
 

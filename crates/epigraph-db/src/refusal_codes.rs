@@ -145,6 +145,13 @@ pub const DECOMPOSES_TO_ROOT_ATTACH_REFUSED: &str = "DCR01";
 /// MCP error mappings answer it (403, and a coded caller error), not a route.
 pub const AGENT_SCOPE_REFUSED: &str = "AGS01";
 
+/// `AGS02: ` (migrations 356 and 370, SQLSTATE `55000`): the agent-scope
+/// guard and maintenance verbs refuse a scope row (a human or role node as
+/// the agent, a back-dated `valid_from`, a role attachment that is not live).
+/// Reached only on a maintenance session; the operator CLI's `agent-scopes`
+/// verbs answer it themselves ([`Answer::Route`]).
+pub const AGENT_SCOPE_GUARD_REFUSED: &str = "AGS02";
+
 /// How a refusal carries its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
@@ -338,6 +345,9 @@ pub const REGISTRY: &[RefusalCode] = &[
     // 42501, answered by the REST and MCP error mappings (any write path can
     // reach it).
     in_42501(AGENT_SCOPE_REFUSED, Answer::Route),
+    // Migrations 356 and 370: the agent-scope guard's refusal, answered by
+    // the operator CLI that calls the maintenance verbs (`agent-scopes`).
+    prefix(AGENT_SCOPE_GUARD_REFUSED, Answer::Route),
     // Migration 371: the agent identity link verbs and their table's guard
     // (AIL09, reached by no application session).
     prefix("AIL01", AUTHORITY), prefix("AIL02", INPUT), prefix("AIL03", INPUT),
