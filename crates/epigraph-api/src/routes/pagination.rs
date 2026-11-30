@@ -27,6 +27,7 @@
 //! adopter of [`Page`].
 
 use serde::{Deserialize, Serialize};
+use serde_with::{serde_as, DisplayFromStr, PickFirst};
 
 #[cfg(feature = "db")]
 use crate::errors::ApiError;
@@ -43,13 +44,18 @@ pub const MAX_LIMIT: i64 = 100;
 /// The query parameters of a new list endpoint: `?after=<cursor>&limit=<n>`.
 ///
 /// Flatten it into the endpoint's own query struct (`#[serde(flatten)]`) or
-/// take it as the whole `Query<PageParams>`.
+/// take it as the whole `Query<PageParams>`. Both parse `limit=7`: under
+/// `flatten` serde hands the query string's values on as strings, which a
+/// plain `Option<i64>` refuses, so `limit` also accepts its decimal string.
+#[serde_as]
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PageParams {
     /// The previous page's `next_cursor`, passed back unchanged; absent for
     /// the first page.
     pub after: Option<String>,
     /// The requested page size, clamped by [`Self::limit`].
+    #[serde(default)]
+    #[serde_as(as = "Option<PickFirst<(_, DisplayFromStr)>>")]
     pub limit: Option<i64>,
 }
 
@@ -161,6 +167,33 @@ mod tests {
         assert_eq!(p.limit, Some(7));
         let empty: PageParams = serde_urlencoded::from_str("").unwrap();
         assert_eq!((empty.after, empty.limit), (None, None));
+        assert!(serde_urlencoded::from_str::<PageParams>("limit=seven").is_err());
+        // A JSON number still parses (the first arm of `limit`'s PickFirst).
+        let json: PageParams = serde_json::from_str(r#"{"limit": 7}"#).unwrap();
+        assert_eq!(json.limit, Some(7));
+    }
+
+    /// An endpoint with filters flattens `PageParams` into its own query
+    /// struct, as the type's doc advises; `limit` must still parse there.
+    #[derive(Debug, serde::Deserialize)]
+    struct FilteredQuery {
+        claim_id: Option<String>,
+        #[serde(flatten)]
+        paging: PageParams,
+    }
+
+    #[test]
+    fn page_params_parse_when_flattened_into_an_endpoint_query() {
+        let q: FilteredQuery =
+            serde_urlencoded::from_str("claim_id=x&after=k1.5.abc&limit=7").unwrap();
+        assert_eq!(q.claim_id.as_deref(), Some("x"));
+        assert_eq!(q.paging.after.as_deref(), Some("k1.5.abc"));
+        assert_eq!(q.paging.limit, Some(7));
+        let negative: FilteredQuery = serde_urlencoded::from_str("limit=-5").unwrap();
+        assert_eq!(negative.paging.limit(DEFAULT_LIMIT, MAX_LIMIT), 1);
+        let bare: FilteredQuery = serde_urlencoded::from_str("claim_id=x").unwrap();
+        assert_eq!((bare.paging.after, bare.paging.limit), (None, None));
+        assert!(serde_urlencoded::from_str::<FilteredQuery>("limit=seven").is_err());
     }
 
     #[cfg(feature = "db")]
