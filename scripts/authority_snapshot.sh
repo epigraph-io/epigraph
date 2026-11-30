@@ -14,15 +14,22 @@
 #     epigraph-migrate (for example the one `cargo test` uses in CI), never at
 #     a production database: the file records what the migrations produce;
 #   * run it in the same pull request as any migration that changes a
-#     SECURITY DEFINER function, an RLS policy or flag, a grant to an
-#     epigraph_* role, one of those roles' attributes or memberships, or a
-#     trigger on claims, edges, papers or mass_functions, and commit the file.
+#     function (definer or invoker), a view's options or definition, an RLS
+#     policy or flag, a grant, a role's attributes, settings or memberships,
+#     or a trigger on claims, edges, papers or mass_functions, and commit the
+#     file;
+#   * a branch that merges after another authority-changing migration lands
+#     regenerates the file at merge, on a database migrated from the merged
+#     tree.
 #
 #   DATABASE_URL=postgres://user@host:5432/<fresh db> scripts/authority_snapshot.sh
 #
-# The login's name never appears in the output (an object owned by the
-# database owner prints as <migrator>), so any login that ran the migrations
-# gives the same file.
+# The migrating login's name never appears in the output: an object owned by
+# (or a privilege held by) the database owner prints as <migrator>. So any
+# login that both owns the database and ran the migrations gives the same
+# file, as CI's and `cargo test`'s databases do. A database created by one
+# login and migrated by another prints the migrating login's objects under its
+# real name, and the file then differs.
 set -euo pipefail
 
 if [ -z "${DATABASE_URL:-}" ]; then

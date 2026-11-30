@@ -6,17 +6,29 @@
 //! `scripts/authority_snapshot.sql` prints, one sorted text line per item and
 //! with no OIDs, database name or timestamps:
 //!
-//! * every SECURITY DEFINER function in `public`: signature, owner, md5 of the
-//!   body, pinned settings (`proconfig`), and whether PUBLIC may EXECUTE it;
+//! * every function in `public`, SECURITY INVOKER as well as DEFINER (the RLS
+//!   policy helpers such as `epigraph_bypass()` and the trigger functions are
+//!   invokers, and re-bodying one changes what a policy or a guard allows):
+//!   signature, owner, security, language, LEAKPROOF, md5 of the body, pinned
+//!   settings (`proconfig`), and whether PUBLIC may EXECUTE it;
+//! * every view's owner, options (`security_invoker`, `security_barrier`,
+//!   `check_option`) and an md5 of its deparsed definition;
 //! * every table's owner and ROW LEVEL SECURITY / FORCE ROW LEVEL SECURITY;
 //! * every RLS policy (`pg_policies`: table, name, permissive, command, roles,
 //!   USING, WITH CHECK);
-//! * schema, table, sequence, view, column and function grants held by the
-//!   roles the migrations create (`epigraph_app`, `epigraph_maintenance`,
-//!   `epigraph_seed`, `epigraph_identity_attestor`, `epigraph_bba_guard_owner`,
-//!   `epigraph_operator_link_retirer`) and by PUBLIC, plus default privileges;
-//! * those roles' SUPERUSER, BYPASSRLS, CREATEROLE, CREATEDB and REPLICATION
-//!   attributes and their memberships in each other;
+//! * database, schema, table, sequence, view, column and function grants held
+//!   by ANY grantee except the login that ran the migrations, plus default
+//!   privileges;
+//! * the SUPERUSER, BYPASSRLS, CREATEROLE, CREATEDB, REPLICATION and INHERIT
+//!   attributes, the `ALTER ROLE ... SET` settings that apply to this database,
+//!   and the memberships of every reported role: the six roles the migrations
+//!   create (`epigraph_app`, `epigraph_maintenance`, `epigraph_seed`,
+//!   `epigraph_identity_attestor`, `epigraph_bba_guard_owner`,
+//!   `epigraph_operator_link_retirer`; an absent one prints as `missing`) and
+//!   any other role that holds a privilege, owns an object, is named by a
+//!   policy or appears in a default-privilege entry in this database, so a
+//!   migration that creates a new role and grants to it shows both;
+//! * `ALTER DATABASE ... SET` settings of this database;
 //! * the user triggers on `claims`, `edges`, `papers` and `mass_functions`.
 //!
 //! The committed result is `docs/tenancy/authority-snapshot.txt`.
@@ -41,12 +53,18 @@
 //!
 //! * There is no migration-created "migrate" role: the login that runs the
 //!   migrations is provisioned by the deployment and owns most objects, so an
-//!   owner equal to the database owner prints as `<migrator>`, and that
-//!   login's own attributes and memberships are not reported.
+//!   owner or grantee equal to the database owner prints as `<migrator>`, and
+//!   that login's own grants, attributes and memberships are not reported.
+//!   The file is the same for any login that both owns and migrated the
+//!   database (as `cargo test`'s and CI's databases are).
 //! * LOGIN is not reported. It is deployment state, and `app_role_nologin.rs`
 //!   flips `epigraph_app`'s LOGIN on the shared test cluster while this test
-//!   may be running. Memberships are reported only between the migration
-//!   roles, because other tests create cluster-wide roles inside them.
+//!   may be running.
+//! * Roles are cluster-wide but privileges, ownership and policies are per
+//!   database, so the reported set is drawn from this database only: a role
+//!   another test creates on the shared cluster (often a member of a migration
+//!   role) holds nothing here and is not reported. Only the memberships a
+//!   reported role holds are printed, never the members other tests add.
 //! * Function EXECUTE for PUBLIC is the default on every function, so it is
 //!   reported for definers only, on the definer's own line.
 //! * Every ordering is `COLLATE "C"`; deparsed newlines print as `\n`.
@@ -67,11 +85,14 @@
 //! [`every_authority_change_fails_the_snapshot_with_a_readable_diff`] applies
 //! one change per covered section (a new policy, an altered policy, a grant to
 //! the application role, a flipped FORCE ROW LEVEL SECURITY, a new definer, a
-//! disabled trigger, a role attribute) on a fresh database, each in its own
-//! rolled-back transaction, and asserts the diff against that database's own
-//! unchanged snapshot is non-empty, names the changed row with `-`/`+`, and
-//! that the failure report carries the regeneration command. No scratch
-//! migration is committed.
+//! re-bodied invoker policy helper, a no-op'd trigger function, a new role
+//! with a grant, a view's `security_invoker` reset, a role setting, a database
+//! grant, a disabled trigger, a role attribute) on a fresh database, each in
+//! its own rolled-back transaction, and asserts the diff against that
+//! database's own unchanged snapshot is non-empty, names the changed row with
+//! `-`/`+`, and that the failure report carries the regeneration command. It
+//! reports every probe that fails, not only the first. No scratch migration is
+//! committed.
 
 use sqlx::{PgPool, Postgres, Transaction};
 
@@ -317,11 +338,62 @@ async fn the_committed_snapshot_matches_a_fresh_migrated_database(pool: PgPool) 
 /// snapshot's rolled-back transaction, with the text the diff must show.
 struct Mutation {
     what: &'static str,
+    /// Run with the simple protocol, so it may hold several statements.
     sql: String,
-    /// One `+` line must contain every one of these.
-    added: Vec<String>,
-    /// When the change alters an existing row, a `-` line must contain this.
-    removed: Option<String>,
+    /// For each entry, one `+` line must contain every one of its strings.
+    added: Vec<Vec<String>>,
+    /// When the change alters an existing row, one `-` line must contain
+    /// every one of these.
+    removed: Option<Vec<String>>,
+}
+
+fn strs(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| (*x).to_string()).collect()
+}
+
+/// Why the snapshot of a database changed by `m` does not show `m`, if it
+/// does not.
+fn probe_failure(m: &Mutation, baseline: &str, changed: &str) -> Option<String> {
+    let Some(diff) = line_diff(baseline, changed) else {
+        return Some(format!("{} left the snapshot unchanged", m.what));
+    };
+    let report = failure_report(&diff);
+    for needles in &m.added {
+        if !diff
+            .lines()
+            .any(|l| l.starts_with("+ ") && needles.iter().all(|n| l.contains(n.as_str())))
+        {
+            return Some(format!(
+                "{}: no + line names the changed row (all of {needles:?}):\n{report}",
+                m.what
+            ));
+        }
+    }
+    if let Some(removed) = &m.removed {
+        if !diff
+            .lines()
+            .any(|l| l.starts_with("- ") && removed.iter().all(|n| l.contains(n.as_str())))
+        {
+            return Some(format!(
+                "{}: no - line shows the row as it was (all of {removed:?}):\n{report}",
+                m.what
+            ));
+        }
+    }
+    if !diff.lines().any(|l| l.starts_with("@@ -")) {
+        return Some(format!(
+            "{}: the diff has no hunk header:\n{report}",
+            m.what
+        ));
+    }
+    if !report.contains(REGENERATE) {
+        return Some(format!(
+            "{}: the failure report omits the regeneration command:\n{report}",
+            m.what
+        ));
+    }
+    eprintln!("--- {} ---\n{report}", m.what);
+    None
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -329,7 +401,7 @@ async fn every_authority_change_fails_the_snapshot_with_a_readable_diff(pool: Pg
     let baseline = snapshot(&pool).await;
     assert!(
         baseline.lines().count() > 100,
-        "the snapshot of a migrated database has the migrations' definers, policies and \
+        "the snapshot of a migrated database has the migrations' functions, policies and \
          grants; got:\n{baseline}"
     );
     assert_eq!(
@@ -361,39 +433,80 @@ async fn every_authority_change_fails_the_snapshot_with_a_readable_diff(pool: Pg
     .fetch_one(&pool)
     .await
     .expect("claims has an enabled user trigger");
+    // An invoker plpgsql trigger function behind an enabled claims trigger:
+    // the guards that refuse a cross-tenant write are of this shape.
+    let guard_fn: String = sqlx::query_scalar(
+        "SELECT p.proname::text FROM pg_trigger t \
+         JOIN pg_proc p ON p.oid = t.tgfoid \
+         JOIN pg_language l ON l.oid = p.prolang \
+         WHERE t.tgrelid = 'public.claims'::regclass AND NOT t.tgisinternal \
+           AND t.tgenabled <> 'D' AND l.lanname = 'plpgsql' AND p.pronargs = 0 \
+           AND NOT p.prosecdef \
+         ORDER BY p.proname COLLATE \"C\" LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("claims has an invoker plpgsql trigger function");
+    // A view kept under its base tables' RLS only by security_invoker.
+    let (invoker_view, invoker_option): (String, String) = sqlx::query_as(
+        "SELECT c.relname::text, o FROM pg_class c CROSS JOIN LATERAL unnest(c.reloptions) o \
+         WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'v' \
+           AND o IN ('security_invoker=true', 'security_invoker=on') \
+         ORDER BY c.relname COLLATE \"C\" LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("a public view carries security_invoker");
+    // epigraph_bypass() is an INVOKER helper that the policies call: its body
+    // decides who bypasses them, so the invoker function rows must pin it.
+    assert!(
+        baseline
+            .lines()
+            .any(|l| l.starts_with("function | epigraph_bypass() | ")
+                && l.contains("security=invoker")),
+        "the snapshot has no invoker row for epigraph_bypass():\n{baseline}"
+    );
+    assert!(
+        baseline
+            .lines()
+            .any(|l| l.starts_with("policy | ") && l.contains("epigraph_bypass()")),
+        "no policy calls epigraph_bypass(), so its probe no longer shows a policy helper"
+    );
     // The application role's claims grant row, if the migrations give it one,
     // is the row the GRANT probe must show changing.
     let app_claims_grant = "grant | table | claims | epigraph_app | ";
     let had_app_claims_grant = baseline.lines().any(|l| l.starts_with(app_claims_grant));
+    // Roles are cluster-wide: a per-process name keeps two concurrent runs of
+    // this test from contending (the role is rolled back with its probe).
+    let new_role = format!("authority_snapshot_probe_{}", std::process::id());
 
-    let strs = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
     let mutations = [
         Mutation {
             what: "a new RLS policy",
             sql: "CREATE POLICY authority_snapshot_probe ON public.claims \
                   FOR SELECT TO epigraph_app USING (true)"
                 .into(),
-            added: strs(&[
+            added: vec![strs(&[
                 "policy | claims | authority_snapshot_probe | PERMISSIVE | SELECT",
                 "roles=epigraph_app",
                 "using=true",
-            ]),
+            ])],
             removed: None,
         },
         Mutation {
             what: "an altered RLS policy (its roles)",
             sql: format!("ALTER POLICY {claims_policy} ON public.claims TO epigraph_seed"),
-            added: vec![
+            added: vec![vec![
                 format!("policy | claims | {claims_policy} | "),
                 "roles=epigraph_seed".into(),
-            ],
-            removed: Some(format!("policy | claims | {claims_policy} | ")),
+            ]],
+            removed: Some(vec![format!("policy | claims | {claims_policy} | ")]),
         },
         Mutation {
             what: "a grant to the application role",
             sql: "GRANT ALL ON public.claims TO epigraph_app".into(),
-            added: strs(&[app_claims_grant, "TRUNCATE"]),
-            removed: had_app_claims_grant.then(|| app_claims_grant.to_string()),
+            added: vec![strs(&[app_claims_grant, "TRUNCATE"])],
+            removed: had_app_claims_grant.then(|| vec![app_claims_grant.to_string()]),
         },
         Mutation {
             what: "a flipped FORCE ROW LEVEL SECURITY",
@@ -401,8 +514,14 @@ async fn every_authority_change_fails_the_snapshot_with_a_readable_diff(pool: Pg
                 "ALTER TABLE public.claims {}FORCE ROW LEVEL SECURITY",
                 if force { "NO " } else { "" }
             ),
-            added: vec!["table | claims | ".into(), format!("force_rls={}", !force)],
-            removed: Some(format!("force_rls={force}")),
+            added: vec![vec![
+                "table | claims | ".into(),
+                format!("force_rls={}", !force),
+            ]],
+            removed: Some(vec![
+                "table | claims | ".into(),
+                format!("force_rls={force}"),
+            ]),
         },
         Mutation {
             what: "a new SECURITY DEFINER function",
@@ -410,70 +529,115 @@ async fn every_authority_change_fails_the_snapshot_with_a_readable_diff(pool: Pg
                   LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
                   AS 'SELECT 1'"
                 .into(),
-            added: strs(&[
-                "definer | authority_snapshot_probe() | owner=<migrator> | md5=",
+            added: vec![strs(&[
+                "function | authority_snapshot_probe() | owner=<migrator> | security=definer \
+                 | lang=sql | leakproof=false | md5=",
                 "config=search_path=pg_catalog, pg_temp",
                 "public_execute=true",
+            ])],
+            removed: None,
+        },
+        Mutation {
+            what: "a re-bodied INVOKER policy helper (epigraph_bypass() always true)",
+            sql: "CREATE OR REPLACE FUNCTION public.epigraph_bypass() RETURNS boolean \
+                  LANGUAGE sql STABLE PARALLEL SAFE AS $$ SELECT true $$"
+                .into(),
+            added: vec![strs(&[
+                "function | epigraph_bypass() | ",
+                "security=invoker",
+            ])],
+            removed: Some(strs(&[
+                "function | epigraph_bypass() | ",
+                "security=invoker",
+            ])),
+        },
+        Mutation {
+            what: "a no-op'd INVOKER trigger function on claims",
+            sql: format!(
+                "CREATE OR REPLACE FUNCTION public.{guard_fn}() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$"
+            ),
+            added: vec![vec![format!("function | {guard_fn}() | "), "md5=".into()]],
+            removed: Some(vec![format!("function | {guard_fn}() | ")]),
+        },
+        Mutation {
+            what: "a new role with BYPASSRLS and a grant",
+            sql: format!(
+                "CREATE ROLE {new_role} NOLOGIN BYPASSRLS; \
+                 GRANT SELECT ON public.claims TO {new_role}"
+            ),
+            added: vec![
+                vec![format!("role | {new_role} | "), "bypassrls=true".into()],
+                vec![format!("grant | table | claims | {new_role} | SELECT")],
+            ],
+            removed: None,
+        },
+        Mutation {
+            what: "a view's security_invoker reset",
+            sql: format!("ALTER VIEW public.{invoker_view} RESET (security_invoker)"),
+            added: vec![vec![format!("view | {invoker_view} | view | ")]],
+            removed: Some(vec![
+                format!("view | {invoker_view} | view | "),
+                invoker_option,
             ]),
+        },
+        Mutation {
+            what: "a role setting for this database",
+            sql: "DO $$ BEGIN EXECUTE format(\
+                  'ALTER ROLE epigraph_app IN DATABASE %I SET row_security = off', \
+                  current_database()); END $$"
+                .into(),
+            added: vec![strs(&[
+                "setting | epigraph_app | this database | row_security=off",
+            ])],
+            removed: None,
+        },
+        Mutation {
+            what: "a database privilege for the application role",
+            sql: "DO $$ BEGIN EXECUTE format(\
+                  'GRANT CREATE ON DATABASE %I TO epigraph_app', current_database()); END $$"
+                .into(),
+            added: vec![strs(&[
+                "grant | database | (this database) | epigraph_app | CREATE",
+            ])],
             removed: None,
         },
         Mutation {
             what: "a disabled trigger on claims",
             sql: format!("ALTER TABLE public.claims DISABLE TRIGGER {claims_trigger}"),
-            added: vec![format!(
+            added: vec![vec![format!(
                 "trigger | claims | {claims_trigger} | enabled=D | "
-            )],
-            removed: Some(format!(
+            )]],
+            removed: Some(vec![format!(
                 "trigger | claims | {claims_trigger} | enabled=O | "
-            )),
+            )]),
         },
         Mutation {
             what: "a role attribute (rolled back, so no other test sees it)",
             sql: "ALTER ROLE epigraph_seed CREATEDB".into(),
-            added: strs(&["role | epigraph_seed | ", "createdb=true"]),
-            removed: Some("role | epigraph_seed | ".into()),
+            added: vec![strs(&["role | epigraph_seed | ", "createdb=true"])],
+            removed: Some(strs(&["role | epigraph_seed | ", "createdb=false"])),
         },
     ];
 
+    let mut failures = Vec::new();
     for m in &mutations {
         let mut tx = pool.begin().await.expect("begin");
-        sqlx::query(&m.sql)
+        sqlx::raw_sql(&m.sql)
             .execute(&mut *tx)
             .await
             .unwrap_or_else(|e| panic!("{}: {}: {e}", m.what, m.sql));
         let changed = snapshot_in(&mut tx).await;
         tx.rollback().await.expect("rollback");
-
-        let diff = line_diff(&baseline, &changed)
-            .unwrap_or_else(|| panic!("{} left the snapshot unchanged", m.what));
-        let report = failure_report(&diff);
-        assert!(
-            diff.lines()
-                .any(|l| l.starts_with("+ ") && m.added.iter().all(|n| l.contains(n.as_str()))),
-            "{}: no + line names the changed row (all of {:?}):\n{report}",
-            m.what,
-            m.added
-        );
-        if let Some(removed) = &m.removed {
-            assert!(
-                diff.lines()
-                    .any(|l| l.starts_with("- ") && l.contains(removed.as_str())),
-                "{}: no - line shows the row as it was ({removed:?}):\n{report}",
-                m.what
-            );
-        }
-        assert!(
-            diff.lines().any(|l| l.starts_with("@@ -")),
-            "{}: the diff has no hunk header:\n{report}",
-            m.what
-        );
-        assert!(
-            report.contains(REGENERATE),
-            "{}: the failure report omits the regeneration command:\n{report}",
-            m.what
-        );
-        eprintln!("--- {} ---\n{report}", m.what);
+        failures.extend(probe_failure(m, &baseline, &changed));
     }
+    assert!(
+        failures.is_empty(),
+        "{} of {} authority changes are not shown by the snapshot:\n\n{}",
+        failures.len(),
+        mutations.len(),
+        failures.join("\n\n")
+    );
 
     // The mutations were rolled back: the database is as migrated again.
     assert_eq!(
