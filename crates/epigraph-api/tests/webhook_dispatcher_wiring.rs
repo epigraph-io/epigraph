@@ -128,16 +128,13 @@ async fn test_pool() -> sqlx::PgPool {
 }
 
 fn sub_to(url: String, agent_id: Uuid) -> WebhookSubscription {
-    let id = Uuid::new_v4();
     WebhookSubscription {
-        id,
+        id: Uuid::new_v4(),
         url,
         event_types: vec![],
         created_at: chrono::Utc::now(),
         active: true,
-        sealed_secret: epigraph_api::test_webhook_secret_key()
-            .seal(id, SECRET)
-            .expect("seal the test secret"),
+        secret: SECRET.to_string(),
         agent_id: Some(agent_id),
     }
 }
@@ -151,7 +148,6 @@ fn fast_config() -> WebhookDeliveryConfig {
     WebhookDeliveryConfig {
         timeout: std::time::Duration::from_millis(500),
         max_retries: 0,
-        secret_key: Some(epigraph_api::test_webhook_secret_key()),
     }
 }
 

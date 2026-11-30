@@ -1263,7 +1263,7 @@ mod tests {
                     event_types: vec![],
                     created_at: chrono::Utc::now(),
                     active: true,
-                    sealed_secret: crate::state::SealedWebhookSecret::default(),
+                    secret: "x".repeat(32),
                     agent_id: Some(uuid::Uuid::new_v4()),
                 },
             );

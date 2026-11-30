@@ -111,7 +111,7 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::errors::ApiError;
-use crate::state::{AppState, SealedWebhookSecret, WebhookSubscription};
+use crate::state::{AppState, WebhookSubscription};
 
 // =============================================================================
 // REQUEST TYPES
@@ -211,250 +211,6 @@ pub fn sign_webhook_payload(secret: &str, payload: &[u8]) -> String {
 }
 
 // =============================================================================
-// SIGNING SECRETS AT REST (migration 378, backlog ec302794)
-// =============================================================================
-
-/// Environment variable holding the AES-256 key that seals webhook signing
-/// secrets: exactly 32 bytes, standard base64 (`openssl rand -base64 32`).
-pub const WEBHOOK_SECRET_KEY_ENV: &str = "EPIGRAPH_WEBHOOK_SECRET_KEY";
-
-/// Environment variable naming that key. Stored beside every ciphertext
-/// (`webhook_subscriptions.secret_key_id`) and bound into its AAD.
-pub const WEBHOOK_SECRET_KEY_ID_ENV: &str = "EPIGRAPH_WEBHOOK_SECRET_KEY_ID";
-
-/// Domain separator for the AES-GCM additional authenticated data.
-const SECRET_AAD_DOMAIN: &[u8] = b"epigraph.webhook_subscriptions.secret.v1\0";
-
-/// The server key that seals webhook signing secrets before they are stored
-/// and opens them for the duration of one delivery's signature.
-///
-/// # Where it comes from and where it goes
-///
-/// `bin/server.rs` builds it once with [`Self::from_env`] and hands it to
-/// `register_webhook` (an `axum::Extension`, read as an `Option` so its
-/// absence is a 503 and never a 500) and to the dispatcher
-/// ([`WebhookDeliveryConfig::secret_key`]). Nothing reads the environment at
-/// request time.
-///
-/// # What it binds
-///
-/// The AAD is a domain tag, the subscription id and the key id, so a
-/// ciphertext copied onto another row, or relabelled with another key id,
-/// does not open. [`Self::open`] also compares the stored key id with this
-/// key's before decrypting, so a key-id mismatch is reported as one rather
-/// than as a generic decryption failure.
-///
-/// One key at a time. There is no keyring: changing the key bytes or the key
-/// id makes every stored subscription undeliverable until it is re-registered
-/// (`docs/deploy.md`).
-///
-/// `Debug` is written by hand and prints the key id only. No error this type
-/// produces carries key material, a secret, or a variable's value.
-#[derive(Clone)]
-pub struct WebhookSecretKey {
-    key: [u8; 32],
-    key_id: String,
-}
-
-impl std::fmt::Debug for WebhookSecretKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WebhookSecretKey")
-            .field("key", &"<redacted>")
-            .field("key_id", &self.key_id)
-            .finish()
-    }
-}
-
-/// Why the webhook secret key could not be configured. Names the variable,
-/// never its value.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum WebhookSecretKeyError {
-    /// One of the two variables is set and the other is not.
-    #[error("{missing} is not set but {present} is; set both or neither")]
-    Partial {
-        missing: &'static str,
-        present: &'static str,
-    },
-    /// The key is not standard base64.
-    #[error("{WEBHOOK_SECRET_KEY_ENV} is not valid base64")]
-    NotBase64,
-    /// The key decodes to the wrong number of bytes.
-    #[error("{WEBHOOK_SECRET_KEY_ENV} must decode to 32 bytes, got {len}")]
-    WrongLength { len: usize },
-    /// The key id is empty or whitespace.
-    #[error("{WEBHOOK_SECRET_KEY_ID_ENV} must not be blank")]
-    BlankKeyId,
-}
-
-/// Why a signing secret could not be sealed or opened. Carries no secret and
-/// no key bytes, only the class of failure (and key ids, which are names).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum WebhookSecretError {
-    /// The secret was sealed under a different key id than the one configured.
-    #[error("sealed under key id `{stored}`, but the configured key id is `{configured}`")]
-    KeyIdMismatch { stored: String, configured: String },
-    /// The stored nonce is not 12 bytes.
-    #[error("stored nonce is {len} bytes, not 12")]
-    MalformedNonce { len: usize },
-    /// AES-GCM refused: wrong key bytes, or a tampered ciphertext or AAD.
-    #[error("the sealed secret did not open under the configured key")]
-    DecryptFailed,
-    /// The opened bytes are not UTF-8 (the registration secret is a string).
-    #[error("the opened secret is not UTF-8")]
-    NotUtf8,
-    /// AES-GCM could not seal.
-    #[error("the secret could not be sealed")]
-    EncryptFailed,
-}
-
-impl WebhookSecretKey {
-    /// A key from its 32 bytes and its id.
-    ///
-    /// # Errors
-    /// [`WebhookSecretKeyError::BlankKeyId`] when `key_id` is blank.
-    pub fn new(key: [u8; 32], key_id: &str) -> Result<Self, WebhookSecretKeyError> {
-        let key_id = key_id.trim();
-        if key_id.is_empty() {
-            return Err(WebhookSecretKeyError::BlankKeyId);
-        }
-        Ok(Self {
-            key,
-            key_id: key_id.to_string(),
-        })
-    }
-
-    /// A key from the two variables' values.
-    ///
-    /// # Errors
-    /// The key is not standard base64, does not decode to 32 bytes, or the id
-    /// is blank.
-    pub fn from_base64(key_b64: &str, key_id: &str) -> Result<Self, WebhookSecretKeyError> {
-        use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(key_b64.trim())
-            .map_err(|_| WebhookSecretKeyError::NotBase64)?;
-        let key: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| WebhookSecretKeyError::WrongLength { len: bytes.len() })?;
-        Self::new(key, key_id)
-    }
-
-    /// The key from [`WEBHOOK_SECRET_KEY_ENV`] and [`WEBHOOK_SECRET_KEY_ID_ENV`].
-    ///
-    /// `Ok(None)` when neither is set (or both are empty): webhooks are then
-    /// unavailable, which the caller logs.
-    ///
-    /// # Errors
-    /// One is set without the other, or [`Self::from_base64`] refuses them.
-    pub fn from_env() -> Result<Option<Self>, WebhookSecretKeyError> {
-        let read = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
-        Self::from_values(
-            read(WEBHOOK_SECRET_KEY_ENV).as_deref(),
-            read(WEBHOOK_SECRET_KEY_ID_ENV).as_deref(),
-        )
-    }
-
-    /// [`Self::from_env`] over given values, so the rule is testable without
-    /// touching the process environment.
-    ///
-    /// # Errors
-    /// As [`Self::from_env`].
-    pub fn from_values(
-        key_b64: Option<&str>,
-        key_id: Option<&str>,
-    ) -> Result<Option<Self>, WebhookSecretKeyError> {
-        match (key_b64, key_id) {
-            (None, None) => Ok(None),
-            (Some(_), None) => Err(WebhookSecretKeyError::Partial {
-                missing: WEBHOOK_SECRET_KEY_ID_ENV,
-                present: WEBHOOK_SECRET_KEY_ENV,
-            }),
-            (None, Some(_)) => Err(WebhookSecretKeyError::Partial {
-                missing: WEBHOOK_SECRET_KEY_ENV,
-                present: WEBHOOK_SECRET_KEY_ID_ENV,
-            }),
-            (Some(k), Some(id)) => Self::from_base64(k, id).map(Some),
-        }
-    }
-
-    /// This key's id, as stored beside every ciphertext it seals.
-    #[must_use]
-    pub fn key_id(&self) -> &str {
-        &self.key_id
-    }
-
-    fn aad(subscription_id: Uuid, key_id: &str) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(SECRET_AAD_DOMAIN.len() + 16 + key_id.len());
-        aad.extend_from_slice(SECRET_AAD_DOMAIN);
-        aad.extend_from_slice(subscription_id.as_bytes());
-        aad.extend_from_slice(key_id.as_bytes());
-        aad
-    }
-
-    /// Seal `secret` for the subscription `subscription_id`.
-    ///
-    /// # Errors
-    /// [`WebhookSecretError::EncryptFailed`] if AES-GCM refuses.
-    pub fn seal(
-        &self,
-        subscription_id: Uuid,
-        secret: &str,
-    ) -> Result<SealedWebhookSecret, WebhookSecretError> {
-        let payload = epigraph_crypto::encryption::encrypt(
-            secret.as_bytes(),
-            &self.key,
-            &Self::aad(subscription_id, &self.key_id),
-        )
-        .map_err(|_| WebhookSecretError::EncryptFailed)?;
-        Ok(SealedWebhookSecret {
-            ciphertext: payload.ciphertext,
-            nonce: payload.nonce.to_vec(),
-            key_id: self.key_id.clone(),
-        })
-    }
-
-    /// Open the secret sealed for `subscription_id`. Fails closed: any
-    /// mismatch is an error, never a fallback.
-    ///
-    /// # Errors
-    /// The key id differs, the nonce is malformed, AES-GCM refuses (wrong key
-    /// bytes, tampering, another row's ciphertext), or the plaintext is not
-    /// UTF-8.
-    pub fn open(
-        &self,
-        subscription_id: Uuid,
-        sealed: &SealedWebhookSecret,
-    ) -> Result<String, WebhookSecretError> {
-        if sealed.key_id != self.key_id {
-            return Err(WebhookSecretError::KeyIdMismatch {
-                stored: sealed.key_id.clone(),
-                configured: self.key_id.clone(),
-            });
-        }
-        let nonce: [u8; 12] =
-            sealed
-                .nonce
-                .as_slice()
-                .try_into()
-                .map_err(|_| WebhookSecretError::MalformedNonce {
-                    len: sealed.nonce.len(),
-                })?;
-        let payload = epigraph_crypto::encryption::EncryptedPayload {
-            nonce,
-            ciphertext: sealed.ciphertext.clone(),
-        };
-        let bytes = epigraph_crypto::encryption::decrypt(
-            &payload,
-            &self.key,
-            &Self::aad(subscription_id, &sealed.key_id),
-        )
-        .map_err(|_| WebhookSecretError::DecryptFailed)?;
-        String::from_utf8(bytes).map_err(|_| WebhookSecretError::NotUtf8)
-    }
-}
-
-// =============================================================================
 // HANDLERS
 // =============================================================================
 
@@ -524,24 +280,10 @@ impl WebhookSecretKey {
 /// - 403 Forbidden: Missing `webhooks:write` scope
 /// - 500 Internal: the subscription could not be persisted (including a token
 ///   naming an agent that no longer exists — an FK violation)
-/// - 503 Service Unavailable: the server has no webhook secret key
-///   (`EPIGRAPH_WEBHOOK_SECRET_KEY` / `EPIGRAPH_WEBHOOK_SECRET_KEY_ID`), so it
-///   cannot store a signing secret without storing it in plaintext
 /// - 201 Created: Webhook subscription registered successfully
-///
-/// # The secret is sealed before anything is stored (migration 378)
-///
-/// The registered secret is sealed with [`WebhookSecretKey::seal`] under the
-/// server's key, bound to the new subscription's id, and only the sealed form
-/// reaches the table and the in-process store. With no key configured the
-/// handler refuses (503) rather than store plaintext. The key arrives as an
-/// `Option<Extension<_>>`: an absent layer is that same 503, never a 500, and
-/// the extractor reads no body and touches no pool, so the scope gate still
-/// runs first (403 before 422).
 pub async fn register_webhook(
     State(state): State<AppState>,
     scope: crate::middleware::bearer::RequireScopeWebhooksWrite,
-    secret_key: Option<axum::Extension<std::sync::Arc<WebhookSecretKey>>>,
     Json(registration): Json<WebhookRegistration>,
 ) -> Result<(StatusCode, Json<WebhookSubscription>), ApiError> {
     // Scope gate ran in the extractor; if we reach the body, the caller has
@@ -592,32 +334,6 @@ pub async fn register_webhook(
         });
     };
 
-    // 3a. No key, no registration. Storing the secret needs the key that
-    //     seals it (migration 378 has no plaintext column, and the in-process
-    //     store holds only the sealed form), so without one this server cannot
-    //     accept any subscription. 503 and not 500: it is a configuration the
-    //     operator supplies, named in the body (the variable NAMES only).
-    //     After the cheap 400s and the principal check, so a caller still
-    //     learns about its own mistakes; before the DNS lookup and the write.
-    //     (Unwrapped with `.map`, not a destructuring `Some(Extension(..))`:
-    //     `viewer_route_table_lint.rs` censuses that spelling as the AuthContext
-    //     idiom, and this extension is not one.)
-    let Some(secret_key) = secret_key.map(|axum::Extension(key)| key) else {
-        tracing::warn!(
-            agent_id = %agent_id,
-            "Refusing webhook registration: no webhook secret key is configured \
-             ({WEBHOOK_SECRET_KEY_ENV} / {WEBHOOK_SECRET_KEY_ID_ENV})"
-        );
-        // A literal (the two variable names, never a value): a 503's text is
-        // rendered verbatim (`error_text_ratchet.rs`).
-        return Err(ApiError::ServiceUnavailable {
-            service: "webhook registration: the server has no webhook secret key \
-                      (EPIGRAPH_WEBHOOK_SECRET_KEY and EPIGRAPH_WEBHOOK_SECRET_KEY_ID are not \
-                      configured)"
-                .to_string(),
-        });
-    };
-
     // 3b. Resolve the host ONCE and refuse it if ANY answer is internal, or if
     //     it does not resolve (backlog c89b65b0: a public name with a record
     //     pointing at loopback or the metadata address passed step 1b on its
@@ -655,24 +371,13 @@ pub async fn register_webhook(
     // at delivery time, so this is not a bypass being closed — it is the
     // validated-versus-persisted divergence being removed before it can become
     // one.
-    //
-    // THE SECRET IS SEALED HERE, after the id exists (the AAD binds it), and
-    // the plaintext goes no further than this function: the row and the store
-    // entry both carry only `sealed_secret`.
-    let id = Uuid::new_v4();
-    let sealed_secret = secret_key.seal(id, &registration.secret).map_err(|e| {
-        tracing::error!(agent_id = %agent_id, error = %e, "webhook secret sealing failed");
-        ApiError::InternalError {
-            message: "Failed to seal webhook secret".to_string(),
-        }
-    })?;
     let subscription = WebhookSubscription {
-        id,
+        id: Uuid::new_v4(),
         url: registration.url.trim().to_string(),
         event_types: registration.event_types,
         created_at: Utc::now(),
         active: true,
-        sealed_secret,
+        secret: registration.secret,
         agent_id: Some(agent_id),
     };
 
@@ -697,9 +402,7 @@ pub async fn register_webhook(
             agent_id,
             url: subscription.url.clone(),
             event_types: subscription.event_types.clone(),
-            secret_ciphertext: subscription.sealed_secret.ciphertext.clone(),
-            secret_nonce: subscription.sealed_secret.nonce.clone(),
-            secret_key_id: subscription.sealed_secret.key_id.clone(),
+            secret: subscription.secret.clone(),
             active: subscription.active,
             created_at: subscription.created_at,
         };
@@ -737,9 +440,8 @@ pub async fn register_webhook(
 /// **Changed in PR-10.** This used to take `State` alone and return every
 /// active subscription in the process to any authenticated caller. That is a
 /// cross-tenant disclosure of the instance's delivery topology — every
-/// subscriber's endpoint URL and event-type filter. (The signing secret, sealed
-/// since migration 378, and `agent_id` are skipped by serde, so neither ever
-/// left the process.)
+/// subscriber's endpoint URL and event-type filter. (`secret` and `agent_id`
+/// are `#[serde(skip_serializing)]`, so neither ever left the process.)
 ///
 /// It now requires a principal and returns only that principal's rows.
 /// Operator tooling that enumerated all subscriptions through this endpoint
@@ -1014,11 +716,6 @@ pub struct WebhookDeliveryConfig {
     pub timeout: std::time::Duration,
     /// Maximum number of retry attempts for failed deliveries
     pub max_retries: u32,
-    /// The key that opens each subscription's sealed signing secret
-    /// (migration 378). `None` (the default) delivers NOTHING: a secret that
-    /// cannot be opened cannot sign, and an unsigned or wrongly signed POST is
-    /// not a delivery. `bin/server.rs` sets it from the environment.
-    pub secret_key: Option<std::sync::Arc<WebhookSecretKey>>,
 }
 
 impl Default for WebhookDeliveryConfig {
@@ -1026,45 +723,8 @@ impl Default for WebhookDeliveryConfig {
         Self {
             timeout: std::time::Duration::from_secs(10),
             max_retries: 3,
-            secret_key: None,
         }
     }
-}
-
-/// Open `sub`'s signing secret for one delivery, or say why not.
-///
-/// Fails closed. On any failure (no key configured, a key-id mismatch, a key
-/// that does not open the ciphertext, a malformed row) it returns the
-/// delivery result to record instead (`attempts: 0`, nothing dialled) and
-/// logs the subscription id and the failure class. Never the secret, never
-/// the key: [`WebhookSecretError`]'s messages carry key ids and lengths only.
-#[cfg(feature = "db")]
-fn open_signing_secret(
-    key: Option<&WebhookSecretKey>,
-    sub: &WebhookSubscription,
-) -> Result<String, WebhookDeliveryResult> {
-    let refused = |reason: String| {
-        tracing::error!(
-            target: "webhook.delivery.secret",
-            subscription_id = %sub.id,
-            reason = %reason,
-            "webhook delivery refused: the signing secret could not be opened"
-        );
-        WebhookDeliveryResult {
-            subscription_id: sub.id,
-            success: false,
-            status_code: None,
-            attempts: 0,
-            error: Some(format!("signing secret unavailable: {reason}")),
-        }
-    };
-    let Some(key) = key else {
-        return Err(refused(format!(
-            "no webhook secret key is configured ({WEBHOOK_SECRET_KEY_ENV})"
-        )));
-    };
-    key.open(sub.id, &sub.sealed_secret)
-        .map_err(|e| refused(e.to_string()))
 }
 
 /// The subscriptions an event's TYPE selects, before any tenancy decision.
@@ -1462,20 +1122,14 @@ async fn agent_may_receive(pool: &sqlx::PgPool, agent_id: Uuid, ids: &[Uuid]) ->
 /// whose owning principal can read every claim the payload names, this
 /// function:
 /// 1. Serializes the event payload as JSON
-/// 2. Opens the subscription's sealed secret with
-///    [`WebhookDeliveryConfig::secret_key`] and signs the payload with it
-///    (HMAC-SHA256). If it does not open (no key, another key id, another
-///    key's bytes), that subscription gets a failed result with
-///    `attempts: 0` and nothing is sent
+/// 2. Signs the payload with the subscription's HMAC-SHA256 secret
 /// 3. POSTs the payload to the subscription's URL
 ///
 /// Delivery failures are logged but do not block the caller. Each
 /// subscription is attempted independently.
 ///
-/// The returned `Vec` contains one entry per delivery OWED: every attempted
-/// delivery, plus one with `attempts: 0` for each owed delivery refused
-/// before dialling (an egress refusal, or a signing secret that does not
-/// open). A subscription suppressed on tenancy grounds produces no entry — it is not a
+/// The returned `Vec` contains one entry per **attempted** delivery. A
+/// subscription suppressed on tenancy grounds produces no entry — it is not a
 /// failed delivery, it is a delivery that was never owed. The suppression is
 /// visible only in the `webhook.delivery.suppressed` tracing target.
 ///
@@ -1517,15 +1171,7 @@ pub async fn deliver_event(
     let mut results = Vec::with_capacity(subscriptions.len());
 
     for sub in &subscriptions {
-        // Opened only now: after the tenancy filter (a suppressed subscription
-        // never decrypts) and only for as long as one signature takes.
-        let signature = match open_signing_secret(config.secret_key.as_deref(), sub) {
-            Ok(secret) => sign_webhook_payload(&secret, &payload_bytes),
-            Err(refused) => {
-                results.push(refused);
-                continue;
-            }
-        };
+        let signature = sign_webhook_payload(&sub.secret, &payload_bytes);
         let result = deliver_to_subscription(egress, sub, &payload_bytes, &signature, config).await;
         results.push(result);
     }
@@ -1943,14 +1589,8 @@ mod tests {
             event_types: vec!["ClaimSubmitted".to_string()],
             created_at: Utc::now(),
             active: true,
-            sealed_secret: crate::state::SealedWebhookSecret::default(),
+            secret: "this-should-not-appear-in-json-output-ever".to_string(),
             agent_id: None,
-        };
-        let sub = WebhookSubscription {
-            sealed_secret: crate::test_webhook_secret_key()
-                .seal(sub.id, "this-should-not-appear-in-json-output-ever")
-                .unwrap(),
-            ..sub
         };
 
         let json = serde_json::to_string(&sub).unwrap();
@@ -1958,134 +1598,6 @@ mod tests {
             !json.contains("this-should-not-appear"),
             "Secret must not appear in serialized JSON output"
         );
-        assert!(
-            !json.contains("sealed_secret") && !json.contains(crate::TEST_WEBHOOK_SECRET_KEY_ID),
-            "Neither the sealed secret nor its key id is serialized: {json}"
-        );
-    }
-
-    // ---- Signing secrets at rest (migration 378, backlog ec302794) ----
-
-    /// The standard-base64 spelling of the bytes 0..32: a fixed test vector,
-    /// built at run time so no key-shaped literal sits in the source.
-    fn key_b64() -> String {
-        use base64::Engine as _;
-        base64::engine::general_purpose::STANDARD.encode((0u8..32).collect::<Vec<u8>>())
-    }
-
-    #[test]
-    fn a_sealed_secret_opens_under_its_key_and_holds_no_plaintext() {
-        let key = WebhookSecretKey::from_base64(&key_b64(), "k1").unwrap();
-        let id = Uuid::new_v4();
-        let secret = "Xk9mP2qL7vN8wBjH5cT0yDrF3gU6eA1s";
-        let sealed = key.seal(id, secret).unwrap();
-        assert_eq!(sealed.key_id, "k1");
-        assert_eq!(sealed.nonce.len(), 12);
-        assert_eq!(
-            sealed.ciphertext.len(),
-            secret.len() + 16,
-            "ciphertext plus tag"
-        );
-        assert!(
-            !sealed
-                .ciphertext
-                .windows(secret.len())
-                .any(|w| w == secret.as_bytes()),
-            "the ciphertext does not contain the plaintext"
-        );
-        assert_eq!(key.open(id, &sealed).unwrap(), secret);
-    }
-
-    #[test]
-    fn a_sealed_secret_does_not_open_under_another_key_id_key_or_row() {
-        let key = WebhookSecretKey::from_base64(&key_b64(), "k1").unwrap();
-        let id = Uuid::new_v4();
-        let sealed = key.seal(id, &"s".repeat(32)).unwrap();
-
-        let other_id = WebhookSecretKey::from_base64(&key_b64(), "k2").unwrap();
-        assert!(matches!(
-            other_id.open(id, &sealed),
-            Err(WebhookSecretError::KeyIdMismatch { .. })
-        ));
-        let other_bytes = WebhookSecretKey::new([7u8; 32], "k1").unwrap();
-        assert_eq!(
-            other_bytes.open(id, &sealed),
-            Err(WebhookSecretError::DecryptFailed)
-        );
-        assert_eq!(
-            key.open(Uuid::new_v4(), &sealed),
-            Err(WebhookSecretError::DecryptFailed),
-            "a ciphertext copied onto another subscription does not open"
-        );
-        let relabelled = SealedWebhookSecret {
-            key_id: "k2".into(),
-            ..sealed.clone()
-        };
-        assert_eq!(
-            other_id.open(id, &relabelled),
-            Err(WebhookSecretError::DecryptFailed),
-            "relabelling the key id does not open it either: the AAD binds it"
-        );
-        let short_nonce = SealedWebhookSecret {
-            nonce: vec![0u8; 11],
-            ..sealed
-        };
-        assert_eq!(
-            key.open(id, &short_nonce),
-            Err(WebhookSecretError::MalformedNonce { len: 11 })
-        );
-    }
-
-    #[test]
-    fn the_key_configuration_rule() {
-        assert!(matches!(
-            WebhookSecretKey::from_values(None, None),
-            Ok(None)
-        ));
-        assert!(matches!(
-            WebhookSecretKey::from_values(Some(key_b64().as_str()), None),
-            Err(WebhookSecretKeyError::Partial { .. })
-        ));
-        assert!(matches!(
-            WebhookSecretKey::from_values(None, Some("k1")),
-            Err(WebhookSecretKeyError::Partial { .. })
-        ));
-        assert_eq!(
-            WebhookSecretKey::from_values(Some("not base64!"), Some("k1")).unwrap_err(),
-            WebhookSecretKeyError::NotBase64
-        );
-        assert_eq!(
-            WebhookSecretKey::from_values(Some("AAECAw=="), Some("k1")).unwrap_err(),
-            WebhookSecretKeyError::WrongLength { len: 4 }
-        );
-        assert_eq!(
-            WebhookSecretKey::from_values(Some(key_b64().as_str()), Some("  ")).unwrap_err(),
-            WebhookSecretKeyError::BlankKeyId
-        );
-        let key = WebhookSecretKey::from_values(Some(key_b64().as_str()), Some(" k1 "))
-            .unwrap()
-            .unwrap();
-        assert_eq!(key.key_id(), "k1");
-    }
-
-    #[test]
-    fn neither_the_key_nor_a_sealed_secret_debug_prints_bytes() {
-        let key = WebhookSecretKey::new([0xAB; 32], "k1").unwrap();
-        let shown = format!("{key:?}");
-        assert!(
-            shown.contains("k1") && shown.contains("redacted"),
-            "{shown}"
-        );
-        assert!(
-            !shown.contains("171") && !shown.to_lowercase().contains("ab, "),
-            "{shown}"
-        );
-        let sealed = key.seal(Uuid::new_v4(), &"s".repeat(32)).unwrap();
-        let shown = format!("{sealed:?}");
-        assert!(shown.contains("ciphertext_len: 48"), "{shown}");
-        assert!(!shown.contains('['), "no byte arrays: {shown}");
-        let err = WebhookSecretKey::from_values(Some("not base64!"), Some("k1")).unwrap_err();
-        assert!(!err.to_string().contains("not base64!"), "{err}");
     }
 
     #[test]
@@ -2131,7 +1643,7 @@ mod tests {
             event_types: vec![],
             created_at: Utc::now(),
             active: true,
-            sealed_secret: crate::state::SealedWebhookSecret::default(),
+            secret: "x".repeat(32),
             agent_id: None,
         };
 
@@ -2141,7 +1653,7 @@ mod tests {
             event_types: vec!["ClaimSubmitted".to_string()],
             created_at: Utc::now(),
             active: true,
-            sealed_secret: crate::state::SealedWebhookSecret::default(),
+            secret: "x".repeat(32),
             agent_id: None,
         };
 
@@ -2229,7 +1741,7 @@ mod tests {
             event_types: event_types.iter().map(|s| (*s).to_string()).collect(),
             created_at: Utc::now(),
             active,
-            sealed_secret: crate::state::SealedWebhookSecret::default(),
+            secret: "x".repeat(32),
             agent_id: Some(Uuid::new_v4()),
         }
     }
@@ -2361,7 +1873,7 @@ mod tests {
             event_types: vec![],
             created_at: Utc::now(),
             active: true,
-            sealed_secret: crate::state::SealedWebhookSecret::default(),
+            secret: "x".repeat(32),
             agent_id: None,
         }
     }
@@ -2414,7 +1926,6 @@ mod tests {
         let config = WebhookDeliveryConfig {
             timeout: std::time::Duration::from_millis(500),
             max_retries: 0,
-            secret_key: None,
         };
 
         let results =
@@ -2480,7 +1991,6 @@ mod tests {
         let config = WebhookDeliveryConfig {
             timeout: std::time::Duration::from_millis(500),
             max_retries: 0,
-            secret_key: None,
         };
 
         let results =
@@ -2583,7 +2093,6 @@ mod tests {
         let config = WebhookDeliveryConfig {
             timeout: std::time::Duration::from_millis(1000),
             max_retries: 0,
-            secret_key: None,
         };
         let egress = stub_egress(StubResolver::new().with(entry_host, [entry_addr.ip()]))
             .exempt_socket_for_tests(entry_addr);
@@ -2648,7 +2157,6 @@ mod tests {
         let config = WebhookDeliveryConfig {
             timeout: std::time::Duration::from_millis(500),
             max_retries: 1,
-            secret_key: None,
         };
 
         let result =
@@ -2709,7 +2217,6 @@ mod tests {
         let config = WebhookDeliveryConfig {
             timeout: std::time::Duration::from_millis(1000),
             max_retries: 2,
-            secret_key: None,
         };
 
         let result =
@@ -2759,7 +2266,6 @@ mod tests {
         let config = WebhookDeliveryConfig {
             timeout: std::time::Duration::from_millis(1000),
             max_retries: 1,
-            secret_key: None,
         };
 
         let result =
@@ -2829,7 +2335,6 @@ mod tests {
         let config = WebhookDeliveryConfig {
             timeout: std::time::Duration::from_millis(1000),
             max_retries: 0,
-            secret_key: None,
         };
 
         let result =
@@ -2981,7 +2486,6 @@ mod tests {
                 .layer(axum::Extension(
                     crate::middleware::bearer::test_auth_with_scopes(&["webhooks:write"]),
                 ))
-                .layer(axum::Extension(crate::test_webhook_secret_key()))
                 .with_state(state);
             (router, stub)
         }
@@ -3812,7 +3316,6 @@ mod ssrf_registration_tests {
         let result = register_webhook(
             State(state.clone()),
             RequireScopeWebhooksWrite(webhooks_write_auth()),
-            axum::Extension(crate::test_webhook_secret_key()).into(),
             Json(registration("https://example.com/webhook")),
         )
         .await;
@@ -3845,7 +3348,6 @@ mod ssrf_registration_tests {
         let result = register_webhook(
             State(state.clone()),
             RequireScopeWebhooksWrite(webhooks_write_auth()),
-            axum::Extension(crate::test_webhook_secret_key()).into(),
             Json(registration("http://169.254.169.254/latest/meta-data/")),
         )
         .await;
@@ -3883,7 +3385,6 @@ mod ssrf_registration_tests {
             let result = register_webhook(
                 State(state.clone()),
                 RequireScopeWebhooksWrite(webhooks_write_auth()),
-                axum::Extension(crate::test_webhook_secret_key()).into(),
                 Json(registration(url)),
             )
             .await;
@@ -3942,7 +3443,6 @@ mod ssrf_registration_tests {
             let result = register_webhook(
                 State(state.clone()),
                 RequireScopeWebhooksWrite(auth.clone()),
-                axum::Extension(crate::test_webhook_secret_key()).into(),
                 Json(registration(&format!("https://{host}/hook"))),
             )
             .await;
@@ -3976,47 +3476,6 @@ mod ssrf_registration_tests {
         assert!(
             normalised.windows(2).all(|w| w[0] == w[1]),
             "internal and nonexistent names must be refused with the same text: {normalised:?}"
-        );
-        assert!(state.webhook_store.read().await.is_empty());
-    }
-
-    /// No key configured: registration is refused with 503, names both
-    /// variables (never a value), and stores nothing. The fixture carries an
-    /// `agent_id` and a URL that passes every cheap check, so the refusal can
-    /// only be the missing key; it comes before the DNS lookup and the write,
-    /// so the lazy pool never connects.
-    #[tokio::test]
-    async fn register_webhook_without_a_secret_key_is_refused_503_and_stores_nothing() {
-        let state = test_state();
-        let mut auth = webhooks_write_auth();
-        auth.agent_id = Some(Uuid::new_v4());
-        let result = register_webhook(
-            State(state.clone()),
-            RequireScopeWebhooksWrite(auth),
-            None,
-            Json(registration("https://example.com/webhook")),
-        )
-        .await;
-        // Unwrapped in two steps so the variant is matched as a bare pattern:
-        // `error_text_ratchet.rs` reads `ServiceUnavailable { .. }` followed by
-        // anything but `=>` as a construction, and does not skip this
-        // `cfg(all(test, ..))` module.
-        let err = match result {
-            Ok(ok) => panic!("expected 503 ServiceUnavailable without a key, got {ok:?}"),
-            Err(err) => err,
-        };
-        let service = match err {
-            ApiError::ServiceUnavailable { service } => service,
-            other => panic!("expected 503 ServiceUnavailable without a key, got {other:?}"),
-        };
-        assert!(
-            service.contains(super::WEBHOOK_SECRET_KEY_ENV)
-                && service.contains(super::WEBHOOK_SECRET_KEY_ID_ENV),
-            "the 503 names both variables: {service}"
-        );
-        assert!(
-            !service.contains("Xk9mP2qL7vN8wBjH5cT0yDrF3gU6eA1s"),
-            "the 503 never echoes the secret: {service}"
         );
         assert!(state.webhook_store.read().await.is_empty());
     }

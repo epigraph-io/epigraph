@@ -57,16 +57,13 @@ async fn test_pool() -> sqlx::PgPool {
 /// Unreachable on purpose: this file asserts what is LOGGED, and a delivery
 /// that is owed must not depend on a live HTTP sink to be counted.
 fn unreachable_sub(agent_id: Uuid) -> WebhookSubscription {
-    let id = Uuid::new_v4();
     WebhookSubscription {
-        id,
+        id: Uuid::new_v4(),
         url: "http://127.0.0.1:1/nonexistent".to_string(),
         event_types: vec![],
         created_at: chrono::Utc::now(),
         active: true,
-        sealed_secret: epigraph_api::test_webhook_secret_key()
-            .seal(id, SECRET)
-            .expect("seal the test secret"),
+        secret: SECRET.to_string(),
         agent_id: Some(agent_id),
     }
 }
@@ -116,7 +113,6 @@ async fn suppressing_a_subscriber_emits_the_suppression_target() {
         &WebhookDeliveryConfig {
             timeout: std::time::Duration::from_millis(100),
             max_retries: 0,
-            secret_key: Some(epigraph_api::test_webhook_secret_key()),
         },
     )
     .await;

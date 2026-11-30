@@ -79,18 +79,12 @@ fn empty_store() -> WebhookStore {
 /// deliberately not a loopback address, so nothing in this fixture depends on a
 /// URL that `validate_webhook_url` would refuse at registration.
 fn row_for(agent_id: Uuid, active: bool, tag: &str) -> WebhookSubscriptionRow {
-    let id = Uuid::new_v4();
-    let sealed = epigraph_api::test_webhook_secret_key()
-        .seal(id, SECRET)
-        .expect("seal the test secret");
     WebhookSubscriptionRow {
-        id,
+        id: Uuid::new_v4(),
         agent_id,
         url: format!("https://hydration-{tag}.invalid/sink"),
         event_types: vec!["claim.submitted".to_string()],
-        secret_ciphertext: sealed.ciphertext,
-        secret_nonce: sealed.nonce,
-        secret_key_id: sealed.key_id,
+        secret: SECRET.to_string(),
         active,
         created_at: chrono::Utc::now(),
     }
@@ -147,29 +141,10 @@ async fn boot_hydration_loads_active_subscriptions_with_their_principal() {
         loaded.event_types, active.event_types,
         "hydrated subscription changed its event-type filter"
     );
-    // The secret hydrates SEALED (migration 378): the same ciphertext, nonce
-    // and key id as the row, and it opens to the registered secret under the
-    // key that sealed it.
     assert_eq!(
-        (
-            &loaded.sealed_secret.ciphertext,
-            &loaded.sealed_secret.nonce,
-            &loaded.sealed_secret.key_id
-        ),
-        (
-            &active.secret_ciphertext,
-            &active.secret_nonce,
-            &active.secret_key_id
-        ),
-        "hydrated subscription lost its sealed signing secret: deliveries would \
-         be refused or signed with the wrong key"
-    );
-    assert_eq!(
-        epigraph_api::test_webhook_secret_key()
-            .open(loaded.id, &loaded.sealed_secret)
-            .expect("the hydrated secret opens under its key"),
-        SECRET,
-        "the hydrated secret opens to the registered one"
+        loaded.secret, active.secret,
+        "hydrated subscription lost its signing secret: deliveries would be \
+         signed with the wrong key"
     );
     assert!(loaded.active, "an active row hydrated as inactive");
 
@@ -188,11 +163,7 @@ fn cached(row: &WebhookSubscriptionRow) -> epigraph_api::state::WebhookSubscript
         event_types: row.event_types.clone(),
         created_at: row.created_at,
         active: true,
-        sealed_secret: epigraph_api::state::SealedWebhookSecret {
-            ciphertext: row.secret_ciphertext.clone(),
-            nonce: row.secret_nonce.clone(),
-            key_id: row.secret_key_id.clone(),
-        },
+        secret: row.secret.clone(),
         agent_id: Some(row.agent_id),
     }
 }
