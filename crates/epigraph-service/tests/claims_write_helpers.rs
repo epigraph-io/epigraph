@@ -300,6 +300,41 @@ async fn a_provider_failure_is_not_embedded_and_writes_nothing(pool: PgPool) {
     assert!(!has_embedding(&pool, claim).await);
 }
 
+/// The store is gated by the author's WRITABLE groups, not by authorship: a
+/// claim the author wrote but that another agent's group owns is refused
+/// (the statement's spliced `{WRITABLE:c}` qual matches no row), while the
+/// same host still embeds the author's own claim. `#[sqlx::test]` is a
+/// BYPASSRLS superuser, so this is the in-query half of the tenancy argument;
+/// the app-role MCP suites carry the `WITH CHECK` half.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_in_a_group_the_author_cannot_write_is_not_embedded(pool: PgPool) {
+    let (author, own_group) = seed_author(&pool).await;
+    let (_other, other_group) = seed_author(&pool).await;
+    let foreign = seed_claim(&pool, author, other_group, "group").await;
+    let own = seed_claim(&pool, author, own_group, "group").await;
+    let host = scoped_host(&pool, false).await;
+
+    // CALIBRATION: the same host and author do embed a claim they may write,
+    // so the refusal below is the group gate's, not a broken stamp's.
+    assert!(
+        embed_claim_author_stamped(&host, author, own, "own", None, "probe_tool").await,
+        "CALIBRATION: the author's own claim must embed"
+    );
+    assert!(has_embedding(&pool, own).await);
+
+    let embedded =
+        embed_claim_author_stamped(&host, author, foreign, "foreign", None, "probe_tool").await;
+
+    assert!(
+        !embedded,
+        "a claim in a group the author does not write must not be embedded"
+    );
+    assert!(
+        !has_embedding(&pool, foreign).await,
+        "no vector may land on a claim the author's viewer cannot write"
+    );
+}
+
 /// With no `ScopedPool` the store refuses rather than falling back to the
 /// plain pool: the vector is not stored even though one was in hand.
 #[sqlx::test(migrations = "../../migrations")]
