@@ -957,8 +957,9 @@ async fn the_371_undo_removes_every_object(pool: PgPool) {
 /// The case's shape: an ingest record with a name-derived key, ONE paper it
 /// authored, and three claims that paper asserts and the record is attributed,
 /// all written by one ingester's document ingest. Two claims are public; the
-/// third is private to the ingester's own group. Returns `(record, ingester,
-/// paper)`.
+/// third is private to the ingester's own group. A second paper's authorship
+/// is private to that group too, so a viewer outside it counts one paper, not
+/// two. Returns `(record, ingester, paper)`.
 async fn ingested_author(pool: &PgPool, name: &str) -> (Uuid, Uuid, Uuid) {
     let record = author_record(pool, name).await;
     let (ing, ing_group) = fixture::seed_agent_with_group(pool, "ingester").await;
@@ -989,7 +990,32 @@ async fn ingested_author(pool: &PgPool, name: &str) -> (Uuid, Uuid, Uuid) {
         )
         .await;
     }
+    let hidden = paper(pool, &format!("10.9999/ail.card.hidden.{}", Uuid::new_v4())).await;
+    let e = ingest_edge(
+        pool,
+        ing,
+        (record, "agent"),
+        (hidden, "paper"),
+        "authored",
+        Some(serde_json::json!({"position": 0, "role": "author"})),
+    )
+    .await;
+    fixture_private_edge(pool, e, ing_group).await;
     (record, ing, p)
+}
+
+/// Force an edge private to `group` (070's trigger stamps an INSERT from its
+/// endpoints, as `fixture::seed_edge_owned_by` explains).
+async fn fixture_private_edge(pool: &PgPool, edge: Uuid, group: Uuid) {
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(edge)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("force the edge private");
 }
 
 /// The human `name`, with its profile opted in to `'public'` (migration 320's
@@ -1037,7 +1063,8 @@ fn ids_of(cards: &[epigraph_db::AgentCard]) -> Vec<Uuid> {
 
 /// The human card lists the linked record and counts its paper and asserted
 /// claims, each reader only what it can read (the ingester, a member of the
-/// private claim's group, sees three; an outsider two, never the hidden one);
+/// private group, counts two papers and three claims; an outsider one paper
+/// and two claims, never the hidden ones);
 /// `find_agent` answers one person listing the record, and the record is
 /// still its own card by id. After unlink the cards split again.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1057,7 +1084,7 @@ async fn a_linked_records_rows_count_on_the_human_card_and_find_folds_it(pool: P
     let rec = card_as(&pool, ing, record).await;
     assert_eq!(
         (rec.counts.authored_papers, rec.counts.asserted_claims),
-        (1, 3)
+        (2, 3)
     );
     let h = card_as(&pool, outsider, person).await;
     assert_eq!((h.counts.authored_papers, h.counts.asserted_claims), (0, 0));
@@ -1079,8 +1106,8 @@ async fn a_linked_records_rows_count_on_the_human_card_and_find_folds_it(pool: P
     );
     assert_eq!(
         (inside.counts.authored_papers, inside.counts.asserted_claims),
-        (1, 3),
-        "a member of the private claim's group counts all three"
+        (2, 3),
+        "a member of the private group counts both papers and all three claims"
     );
     let outside = card_as(&pool, outsider, person).await;
     assert_eq!(outside.linked_identities.len(), 1);
@@ -1090,7 +1117,8 @@ async fn a_linked_records_rows_count_on_the_human_card_and_find_folds_it(pool: P
             outside.counts.asserted_claims
         ),
         (1, 2),
-        "an outsider counts only what it can read, never the hidden claim"
+        "an outsider counts only what it can read: never the paper or claim of a group \
+         it cannot see"
     );
 
     // find_agent: one person, listing the record.

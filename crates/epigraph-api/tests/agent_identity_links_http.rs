@@ -174,7 +174,8 @@ async fn ingest_edge(
 
 /// An author record with a name-derived key, ONE paper, and three claims the
 /// paper asserts and the record is attributed (two public, one private to
-/// the ingester's group). Returns `(record, ingester)`.
+/// the ingester's group), plus a second paper whose authorship is private to
+/// that group. Returns `(record, ingester)`.
 async fn ingested_author(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
     let record = Uuid::new_v4();
     let (_, key) = epigraph_crypto::did_key::did_key_for_author(None, name);
@@ -222,6 +223,35 @@ async fn ingested_author(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
         )
         .await;
     }
+    // A second paper whose authorship is private to the ingester's group: a
+    // viewer outside it counts one paper, not two.
+    let hidden = Uuid::new_v4();
+    sqlx::query("INSERT INTO papers (id, doi, title) VALUES ($1, $2, 'A Hidden Paper')")
+        .bind(hidden)
+        .bind(format!("10.9999/ail.http.hidden.{hidden}"))
+        .execute(pool)
+        .await
+        .expect("hidden paper");
+    ingest_edge(
+        pool,
+        ing,
+        (record, "agent"),
+        (hidden, "paper"),
+        "authored",
+        Some(serde_json::json!({"position": 0, "role": "author"})),
+    )
+    .await;
+    // 070's trigger stamps an INSERT from its endpoints; force it private.
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $3, co_owner_group_id = NULL \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'authored'",
+    )
+    .bind(record)
+    .bind(hidden)
+    .bind(ing_group)
+    .execute(pool)
+    .await
+    .expect("force the authorship private");
     (record, ing)
 }
 
@@ -325,14 +355,17 @@ async fn the_profile_and_search_show_a_linked_record_under_its_human(pool: PgPoo
     assert_eq!(body["linked_identities"][0]["link_id"], linked["link_id"]);
 
     // The search: one card, its counts under the caller's viewer.
-    for (who, claims) in [(ing, 3), (outsider, 2)] {
+    for (who, papers, claims) in [(ing, 2, 3), (outsider, 1, 2)] {
         let (status, body) = get(&state, who, search).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let r = results(&body);
         assert_eq!(r.len(), 1, "one person: {body}");
         assert_eq!(r[0]["id"], person.to_string());
         assert_eq!(r[0]["linked_identities"][0]["agent_id"], record.to_string());
-        assert_eq!(r[0]["counts"]["authored_papers"], 1);
+        assert_eq!(
+            r[0]["counts"]["authored_papers"], papers,
+            "each reader counts only the papers it can read"
+        );
         assert_eq!(
             r[0]["counts"]["asserted_claims"], claims,
             "each reader counts only what it can read"

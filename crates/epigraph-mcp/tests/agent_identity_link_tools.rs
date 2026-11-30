@@ -109,7 +109,8 @@ async fn ingest_edge(
 
 /// The case's shape: an author record with a name-derived key, ONE paper, and
 /// three claims the paper asserts and the record is attributed (two public,
-/// one private to the ingester's group). Returns `(record, ingester)`.
+/// one private to the ingester's group), plus a second paper whose authorship
+/// is private to that group. Returns `(record, ingester)`.
 async fn ingested_author(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
     let record = Uuid::new_v4();
     let (_, key) = epigraph_crypto::did_key::did_key_for_author(None, name);
@@ -157,6 +158,35 @@ async fn ingested_author(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
         )
         .await;
     }
+    // A second paper whose authorship is private to the ingester's group: a
+    // viewer outside it counts one paper, not two.
+    let hidden = Uuid::new_v4();
+    sqlx::query("INSERT INTO papers (id, doi, title) VALUES ($1, $2, 'A Hidden Paper')")
+        .bind(hidden)
+        .bind(format!("10.9999/ail.mcp.hidden.{hidden}"))
+        .execute(pool)
+        .await
+        .expect("hidden paper");
+    ingest_edge(
+        pool,
+        ing,
+        (record, "agent"),
+        (hidden, "paper"),
+        "authored",
+        Some(serde_json::json!({"position": 0, "role": "author"})),
+    )
+    .await;
+    // 070's trigger stamps an INSERT from its endpoints; force it private.
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $3, co_owner_group_id = NULL \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'authored'",
+    )
+    .bind(record)
+    .bind(hidden)
+    .bind(ing_group)
+    .execute(pool)
+    .await
+    .expect("force the authorship private");
     (record, ing)
 }
 
@@ -352,14 +382,14 @@ async fn the_card_and_find_agent_fold_a_linked_record(pool: PgPool) {
     assert_eq!(inside["linked_identities"][0]["link_id"], linked["link_id"]);
     assert_eq!(
         counts(&inside),
-        (1, 3),
-        "the ingester reads all three claims"
+        (2, 3),
+        "the ingester reads both papers and all three claims"
     );
     let outside = get(&server, &pool, outsider, person).await;
     assert_eq!(
         counts(&outside),
         (1, 2),
-        "an outsider counts only what it can read"
+        "an outsider counts only what it can read: not the hidden paper or claim"
     );
 
     let found = find(&server, &pool, outsider, "Bryn Calloway").await;
