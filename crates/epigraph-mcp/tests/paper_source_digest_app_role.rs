@@ -391,3 +391,74 @@ async fn query_paper_serves_the_digest_of_a_tier1_paper_and_null_for_a_tier2_one
         }
     }
 }
+
+/// The digest is per paper ROW, and a private row is per scope: two agents in
+/// separate groups each privately ingest the same DOI with different text.
+/// Each lands on its own row with its own digest, the second is answered NO
+/// `source_digest_mismatch` (which would hand it the first group's digest),
+/// and `query_paper` shows each agent only its own digest and an agent in
+/// neither group `null`. Fails before 49a93883 (nothing is recorded, so the
+/// second agent's digest is NULL); fails if a change ever shares a paper row
+/// across scopes (the second ingest then answers the first group's digest
+/// as `stored`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_groups_private_ingest_neither_sees_nor_collides_with_the_first_digest(
+    pool: PgPool,
+) {
+    let server = app_role_server(&pool).await;
+    let (alice, _) = fixture::seed_agent_with_group(&pool, "digest-scope-a").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "digest-scope-b").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "digest-scope-c").await;
+    let doi = "10.9999/digest-two-scopes";
+
+    let a = ingest(
+        &pool,
+        &server,
+        alice,
+        &tier1(doi, TEXT_A, serde_json::json!({})),
+    )
+    .await;
+    let b = ingest(
+        &pool,
+        &server,
+        bob,
+        &tier1(doi, TEXT_B, serde_json::json!({})),
+    )
+    .await;
+    assert_ne!(
+        a["paper_id"], b["paper_id"],
+        "CALIBRATION: each group's private ingest has its own paper row"
+    );
+    assert!(
+        b.get("source_digest_mismatch").is_none(),
+        "the second group is not answered the first group's digest: {b}"
+    );
+    assert_eq!(
+        stored(&pool, &a).await.as_deref(),
+        Some(digest_of(TEXT_A).as_str())
+    );
+    assert_eq!(
+        stored(&pool, &b).await.as_deref(),
+        Some(digest_of(TEXT_B).as_str()),
+        "the second group's row records its own text: {b}"
+    );
+
+    let qa = queried(&pool, &server, alice, doi).await;
+    assert_eq!(
+        qa["source_digest"],
+        serde_json::json!(digest_of(TEXT_A)),
+        "{qa}"
+    );
+    let qb = queried(&pool, &server, bob, doi).await;
+    assert_eq!(
+        qb["source_digest"],
+        serde_json::json!(digest_of(TEXT_B)),
+        "{qb}"
+    );
+    let qc = queried(&pool, &server, carol, doi).await;
+    assert_eq!(
+        qc.get("source_digest"),
+        Some(&serde_json::Value::Null),
+        "an agent in neither group sees no digest: {qc}"
+    );
+}
