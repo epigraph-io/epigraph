@@ -156,3 +156,75 @@ fn openstax_cnxml_maps_to_valid_document_extraction_hierarchy() {
         1
     );
 }
+
+// `--equations=tex` fixtures (backlog 3b8df970), also the verbatim Python output:
+//   sample_arxiv_equations_extraction.json    <- extract_html.py --equations=tex on sample_arxiv_equations.html
+//   sample_openstax_equations_extraction.json <- extract_textbook.py --equations=tex on sample_openstax_equations_module.cnxml
+// The TeX ($, ^, _, {}, \) must reach the planned paragraph claims verbatim,
+// and the mode must be recorded in the source metadata so a later pipeline
+// version can key on it.
+
+fn paragraph_contents(plan: &epigraph_ingest::common::plan::IngestPlan) -> Vec<&str> {
+    plan.claims
+        .iter()
+        .filter(|c| c.level == 2)
+        .map(|c| c.content.as_str())
+        .collect()
+}
+
+#[test]
+fn arxiv_html_equations_tex_mode_reaches_the_plan_verbatim() {
+    let json = include_str!("fixtures/sample_arxiv_equations_extraction.json");
+    let doc: DocumentExtraction = serde_json::from_str(json)
+        .expect("arXiv --equations=tex fixture must be a valid DocumentExtraction");
+    assert_eq!(doc.source.metadata["equation_mode"], "tex");
+
+    let plan = build_ingest_plan(&doc);
+    assert_no_collisions(&plan);
+    let paras = paragraph_contents(&plan);
+    assert_eq!(
+        paras.len(),
+        2,
+        "one paragraph per HTML section, as in off mode"
+    );
+    assert!(
+        paras[0].contains("given by $E=mc^2$ where")
+            && paras[0].contains("photon is $p=(E)/(c)$ in"),
+        "alttext and linearised MathML must survive into the paragraph claim: {}",
+        paras[0]
+    );
+    assert!(
+        paras[1].contains("such as [equation] has no linear form"),
+        "an unlinearisable element stays the placeholder: {}",
+        paras[1]
+    );
+}
+
+#[test]
+fn openstax_cnxml_equations_tex_mode_reaches_the_plan_verbatim() {
+    let json = include_str!("fixtures/sample_openstax_equations_extraction.json");
+    let doc: DocumentExtraction = serde_json::from_str(json)
+        .expect("OpenStax --equations=tex fixture must be a valid DocumentExtraction");
+    assert_eq!(doc.source.metadata["equation_mode"], "tex");
+
+    let plan = build_ingest_plan(&doc);
+    assert_no_collisions(&plan);
+    let paras = paragraph_contents(&plan);
+    assert_eq!(paras.len(), 7, "5 paras + 1 table + 1 definition");
+    for expected in [
+        "$F=(kq_{1}q_{2})/(r^{2})$",
+        "$r=sqrt(kq^{2}/F)$",
+        r"$k = \frac{1}{4\pi\varepsilon_0}$",
+        "$F_{net}$",
+        "$(kqQ)/(r^{2})$",
+    ] {
+        assert!(
+            paras.iter().any(|p| p.contains(expected)),
+            "{expected} must survive into a paragraph claim"
+        );
+    }
+    assert!(
+        paras.iter().any(|p| p.contains("such as [equation] when")),
+        "an unlinearisable element stays the placeholder"
+    );
+}
