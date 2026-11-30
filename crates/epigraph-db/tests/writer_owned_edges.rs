@@ -1919,12 +1919,8 @@ fn the_privatization_revert_reads_the_scope_and_the_author_record() {
     }
 }
 
-/// 120's scope, widened by 381 (backlog 0239f852): a WORKFLOW end counts as
-/// a tenancy-bearing endpoint since 219 gave `epigraph_node_tenancy` its
-/// workflow arm, so a both-public workflow reference or `executes` edge is
-/// its writer's. An agent end (AUTHORED) still is not.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_scope_is_two_epistemic_or_workflow_endpoints_or_a_synthesis_source(pool: PgPool) {
+async fn the_scope_is_two_epistemic_endpoints_or_a_synthesis_source(pool: PgPool) {
     let cases = [
         ("claim", "claim", true),
         ("claim", "evidence", true),
@@ -1936,14 +1932,7 @@ async fn the_scope_is_two_epistemic_or_workflow_endpoints_or_a_synthesis_source(
         ("agent", "claim", false),
         ("claim", "agent", false),
         ("paper", "claim", false),
-        ("workflow", "claim", true),
-        ("claim", "workflow", true),
-        ("workflow", "workflow", true),
-        ("evidence", "workflow", true),
-        ("agent", "workflow", false),
-        ("workflow", "agent", false),
-        ("workflow", "synthesis", false),
-        ("workflow", "paper", false),
+        ("workflow", "claim", false),
         ("trace", "claim", false),
         ("claim", "trace", false),
         ("analysis", "claim", false),

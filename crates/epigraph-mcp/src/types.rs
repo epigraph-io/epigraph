@@ -3171,7 +3171,7 @@ pub struct LinkAlternativeParams {
     pub claim_b: String,
 
     #[schemars(
-        description = "Entity type of claim_a: \"claim\" (default) or \"workflow\". It must equal target_type: two rival claims, or two rival workflows reaching the same goal (backlog 41d7b27a). A workflow pair needs both workflows readable, any group-private one in a group your agent can write (the edge takes that group's tenancy), and authority over claim_a's workflow, as add_step needs (its submitter, the submitter's operator or delegate, or a writer of its owner group); a refusal writes nothing."
+        description = "Entity type of claim_a: \"claim\" (default) or \"workflow\". It must equal target_type: two rival claims, or two rival workflows reaching the same goal (backlog 41d7b27a). A workflow pair needs both workflows readable and PUBLIC (the edge takes no tenancy from a workflow end, so it would be stored public), and authority over claim_a's workflow, as add_step needs (its submitter, the submitter's operator or delegate, or a writer of its owner group); a refusal writes nothing."
     )]
     #[serde(default)]
     pub source_type: Option<String>,

@@ -13,17 +13,15 @@
 //!   with `source_type`/`target_type` both `"workflow"`, two rival workflows
 //!   (backlog 41d7b27a). Any other pair is refused,
 //! - a workflow pair is held to `link_hierarchical`'s workflow-reference
-//!   rules: both workflows readable, each group-private one in a group the
-//!   write identity can write (the edge takes the meet of the two rows'
-//!   tenancies, migration 219, so it is that group's; a pair of public
-//!   workflows is the writer's, migration 381), and authority over BOTH
-//!   workflows (`require_workflow_authority`, the gate `add_step` and a
+//!   rules: both workflows readable and PUBLIC (the edges trigger takes no
+//!   tenancy from a workflow end, so the edge would be stored public and name
+//!   a private workflow to every reader), and authority over BOTH workflows
+//!   (`require_workflow_authority`, the gate `add_step` and a
 //!   `link_hierarchical` workflow source take), recorded as that gate's writes
 //!   are: the pair is listed as `mutual` on each workflow's readers, so it is
 //!   a statement about both, and neither owner's workflow is marked a rival by
 //!   someone without a say over it. A `target_claim_id` on a workflow pair
-//!   must be a PUBLIC claim: the edge may be stored public, and the rule stays
-//!   the narrow one for a private pair too (fail-closed).
+//!   must be a PUBLIC claim, since the edge carrying it is stored public.
 //!   CDST BP's alternative sets read claim-to-claim edges only
 //!   (`FactorRepository::bp_alternative_sets`), so a workflow pair moves no
 //!   belief,
@@ -146,10 +144,9 @@ pub async fn do_link_alternative(
         {
             return Err(invalid_params(format!("target_claim_id {tid} not found")));
         }
-        // A pair of public workflows is stored public, so the claim id it
-        // carries must be public too, or the edge would hand a private
-        // claim's id to every reader. A private pair is held to the same
-        // rule (fail-closed; its meet may be co-owned).
+        // A workflow pair's edge is stored public (no claim endpoint gives it
+        // tenancy), so the claim id it carries must be public too, or the
+        // edge would hand a private claim's id to every reader.
         if endpoint_type == "workflow" {
             let tenancy = ClaimRepository::tenancy_of_conn(&mut tx, viewer, &[tid])
                 .await
@@ -157,7 +154,8 @@ pub async fn do_link_alternative(
             if !tenancy.iter().any(|(_, v, _)| v == "public") {
                 return Err(invalid_params(format!(
                     "refused: target_claim_id {tid} is not public. An alternative_of edge \
-                     between two workflows names only a public claim. Nothing was written."
+                     between two workflows is stored public, so the claim it names must be \
+                     public too. Nothing was written."
                 )));
             }
         }
@@ -211,10 +209,9 @@ pub async fn do_link_alternative(
 
 /// The workflow pair's gate, on the write transaction, before anything is
 /// written: both workflows readable (an unreadable one reports not found),
-/// each group-private one in a group this transaction's stamp can write, and
-/// authority over BOTH workflows, the rules `link_hierarchical` applies to a
-/// symmetric `related_to`. Returns each workflow's grant, for the write
-/// record.
+/// both PUBLIC, and authority over BOTH workflows, the rule
+/// `link_hierarchical` applies to a symmetric `related_to`. Returns each
+/// workflow's grant, for the write record.
 async fn rival_workflows_gate(
     server: &EpiGraphMcpFull,
     tx: &mut sqlx::PgConnection,
@@ -238,19 +235,12 @@ async fn rival_workflows_gate(
         let tenancy = epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut *tx, viewer, id)
             .await
             .map_err(internal_error)?;
-        if let Some((_, owner)) = tenancy.filter(|(v, _)| v != "public") {
-            if !epigraph_db::GroupMembershipRepository::session_can_write_group_conn(
-                &mut *tx, owner,
-            )
-            .await
-            .map_err(internal_error)?
-            {
-                return Err(invalid_params(format!(
-                    "refused: the {side} workflow {id} is private to a group this caller cannot \
-                     write. An alternative_of edge takes that group's tenancy, so only a writer \
-                     of it may add one. Nothing was written."
-                )));
-            }
+        if !matches!(tenancy.as_ref().map(|(v, _)| v.as_str()), Some("public")) {
+            return Err(invalid_params(format!(
+                "refused: the {side} workflow {id} is not public. An alternative_of edge takes \
+                 its tenancy from claim endpoints only, so it would be stored public; rival \
+                 workflows must both be public. Nothing was written."
+            )));
         }
     }
     let mut grants = Vec::with_capacity(2);

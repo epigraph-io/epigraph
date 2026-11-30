@@ -28,20 +28,10 @@
 //!   its target is a claim of the plan's own lineage (any level: the repair
 //!   path), or a workflow STEP the caller or the submitter wrote
 //!   (`WorkflowRepository::is_step_shaped`, backlog 298317a7),
-//! - the edge takes the MEET of its endpoints' tenancies, a workflow end met
-//!   with its own row (migration 219): a reference touching a group-private
-//!   workflow is that group's, readable only where the workflow is. So every
-//!   group-private end of a workflow reference (a workflow, or the step claim
-//!   of an `executes` or an `invokes`) must be a group the write identity can
-//!   write (`GroupMembershipRepository::session_can_write_group_conn`, the
-//!   question `edges_tenancy`'s WITH CHECK asks), refused by name otherwise
-//!   with nothing written; this also refuses the co-owned meet row security
-//!   would admit (an own-group end with an end of a group the caller only
-//!   reads). An edge a stamped session newly writes between two PUBLIC ends
-//!   is the writer's (migration 381: `epigraph_edge_writer_scope` admits a
-//!   workflow end), so `owned_by_caller` is true and its writer may patch or
-//!   retract it; the field is read from the row, so a re-run that returns an
-//!   edge written before 381 (still world-owned) reports false,
+//! - `invokes`, `depends_on` and `related_to` refuse a NON-PUBLIC workflow
+//!   endpoint: the edges trigger derives an edge's tenancy from its claim
+//!   endpoints only (a workflow endpoint counts as public), so such an edge
+//!   would be stored public and name the private workflow to every reader,
 //! - `asserts` credits its source agent with the claim, so only that agent or
 //!   the human operating it through a live binding may write it
 //!   (`AgentRepository::speaks_for`, the HTTP route's rule, no admin arm); an
@@ -65,9 +55,12 @@
 //! edges carry no evidential semantics and the matching `ingest_document`
 //! flow treats them the same way.
 //!
-//! Residual, stated: references written before migration 381 between two
-//! public ends stay world-owned (administrative) until the maintenance re-own
-//! moves them to their writers.
+//! Residual, stated: a reference between two public workflows (or from a
+//! public step claim to one) is outside `epigraph_edge_writer_scope`, so it is
+//! world-owned like the `executes` edges `store_workflow` writes, and
+//! `owned_by_caller` is false: its writer cannot patch or retract it, which
+//! takes maintenance. Widening that scope to workflow endpoints is a
+//! migration.
 
 use rmcp::model::*;
 
@@ -135,6 +128,15 @@ pub fn cycle_walk_for(relationship: &str) -> Option<&'static [&'static str]> {
         "depends_on" => Some(&["depends_on"]),
         _ => None,
     }
+}
+
+/// Whether `relationship`'s edges must not touch a non-public workflow: the
+/// workflow-to-workflow and claim-to-workflow references, whose tenancy the
+/// edges trigger cannot derive from the workflow end (`executes` takes its
+/// step claim's tenancy, as `add_step`'s edges do).
+#[must_use]
+pub fn requires_public_workflow_endpoints(relationship: &str) -> bool {
+    matches!(relationship, "invokes" | "depends_on" | "related_to")
 }
 
 /// Whether `relationship` is symmetric: `{a, b}` is one edge whichever end is
@@ -348,50 +350,26 @@ pub async fn do_link_hierarchical(
         }
     }
 
-    // The edge takes the MEET of its endpoints' tenancies (migration 219 meets
-    // a workflow end with its own row), so a workflow reference touching a
-    // group-private end (a workflow, or the step claim of an `executes` or an
-    // `invokes`) is owned by that end's group, or co-owned with it. Every
-    // group-private end must therefore be one the write identity's stamp can
-    // write: the co-owned meet (an own-group end with an end of a group the
-    // caller only reads) is admitted by row security, and is refused here so
-    // a reference never lands in a group without a writer's say. A public end
-    // needs nothing (a both-public edge is the writer's, migration 381). Both
-    // endpoints were read through the caller's viewer above, so this names
-    // nothing it cannot read. The claim-to-claim structural relationships
-    // keep row security's rule alone.
-    if WORKFLOW_REFERENCE_RELATIONSHIPS.contains(&params.relationship.as_str()) {
+    // A reference touching a non-public workflow would be stored public
+    // (`epigraph_node_tenancy` treats a workflow endpoint as tenancy-less), so
+    // it is refused before anything is written. Both endpoints were read
+    // through the caller's viewer above, so this names nothing it cannot read.
+    if requires_public_workflow_endpoints(&params.relationship) {
         for (side, id, ty) in [
             ("source", source_id, source_type),
             ("target", target_id, target_type),
         ] {
-            let private_owner = match ty {
-                "workflow" => {
-                    epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut tx, viewer, id)
-                        .await
-                        .map_err(internal_error)?
-                        .filter(|(v, _)| v != "public")
-                        .map(|(_, owner)| owner)
-                }
-                "claim" => ClaimRepository::tenancy_of_conn(&mut tx, viewer, &[id])
-                    .await
-                    .map_err(internal_error)?
-                    .into_iter()
-                    .find(|(_, v, _)| v != "public")
-                    .map(|(_, _, owner)| owner),
-                _ => None,
-            };
-            let Some(owner) = private_owner else {
+            if ty != "workflow" {
                 continue;
-            };
-            if !epigraph_db::GroupMembershipRepository::session_can_write_group_conn(&mut tx, owner)
+            }
+            let tenancy = epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut tx, viewer, id)
                 .await
-                .map_err(internal_error)?
-            {
+                .map_err(internal_error)?;
+            if !matches!(tenancy.as_ref().map(|(v, _)| v.as_str()), Some("public")) {
                 return Err(invalid_params(format!(
-                    "refused: the {side} {ty} {id} is private to a group this caller cannot \
-                     write. A '{}' edge takes that group's tenancy, so only a writer of it may \
-                     add one. Nothing was written.",
+                    "refused: the {side} workflow {id} is not public. A '{}' edge takes its \
+                     tenancy from claim endpoints only, so it would be stored public; references \
+                     to a non-public workflow are not supported yet. Nothing was written.",
                     params.relationship
                 )));
             }
@@ -517,6 +495,30 @@ pub async fn do_link_hierarchical(
                      is not a workflow step (a plan level-2 claim with a step lineage, as \
                      store_workflow, add_step and evolve_step write). executes adopts only a \
                      step; add_step writes a new one. Nothing was written."
+                )));
+            }
+        }
+
+        // A workflow endpoint has no tenancy of its own in the edges trigger
+        // (070), so the edge takes the claim's. From a non-public workflow
+        // that would name the plan in an edge readable more widely than the
+        // plan itself: the target claim must carry the plan's own tenancy,
+        // as the steps `add_step` writes do.
+        let plan = epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut tx, viewer, source_id)
+            .await
+            .map_err(internal_error)?;
+        if let Some((plan_vis, plan_owner)) = plan.filter(|(v, _)| v != "public") {
+            let claim = ClaimRepository::tenancy_of_conn(&mut tx, viewer, &[target_id])
+                .await
+                .map_err(internal_error)?;
+            let matches = claim
+                .first()
+                .is_some_and(|(_, v, g)| *v == plan_vis && *g == plan_owner);
+            if !matches {
+                return Err(invalid_params(format!(
+                    "refused: workflow {source_id} is not public, and claim {target_id} does not \
+                     carry its tenancy. The executes edge would take the claim's tenancy and name \
+                     the plan more widely than the plan itself is readable. Nothing was written."
                 )));
             }
         }
