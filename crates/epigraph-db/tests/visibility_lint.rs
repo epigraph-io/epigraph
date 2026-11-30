@@ -3463,6 +3463,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          does not write the claim's owner group (BPF01) or a claim not yet promoted (BPF02). \
          It returns a count, no row. The viewer is spent on the stamp, which the definer reads.",
     ),
+    (
+        "paper.rs",
+        "set_source_digest_if_null",
+        "WRITE of one `papers.source_digest` (migration 377) on the document ingest's own \
+         author-stamped transaction, for the paper row that transaction just got or created in \
+         its declared scope: an UPDATE guarded on `source_digest IS NULL` (row security admits \
+         only a row the session reads; 377's trigger refuses moving a set value), then a \
+         read-back of that one row's digest, which the caller compares with the one it \
+         computed. A digest, never claim content.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
@@ -4939,6 +4949,15 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          caller's stamped transaction, where that check sees the caller's writable set; on the \
          unstamped application pool it refused every group-owned hypothesis. SCOPE: executor \
          only; the SQL is unchanged.",
+    ),
+    (
+        "paper.rs",
+        "source_digest",
+        "READ of `papers.source_digest` for one paper id (migration 377), on the caller's \
+         stamped read (`query_paper`) or the ingest's own transaction, for the paper row that \
+         session just found through the viewer-spliced document-key lookup or got-or-created: \
+         `papers` has row security (246), so the row is admitted only because that session may \
+         read it, and the answer is one BLAKE3 hex string, never claim content.",
     ),
 ];
 
