@@ -5576,7 +5576,9 @@ the commit that closes it. No block is open.
   `agent_type` 'human' / 'role'); otherwise it admits only a live `agent_scopes` row (agent, group,
   class) at `clock_timestamp()` under READ COMMITTED, and refuses `AGS01` (42501) naming the
   agent, the class and the group. Doors: `claim_write` in `epigraph_require_writer_scope` (361's
-  body plus one first statement; reached only while the operator binding is armed);
+  body plus one first statement; reached only while the operator binding is armed) and, so the
+  scope switch alone enforces it, as the row doors `claims_agent_scope_claim_door` (AFTER INSERT)
+  and `claims_agent_scope_reopen_door` (AFTER UPDATE OF is_current, on a re-open);
   `evidence_write`, `edge_write` and `label_write` as AFTER ROW triggers
   (`evidence_agent_scope_door` and `edges_agent_scope_door` INSERT/UPDATE/DELETE,
   `claims_agent_scope_label_door` UPDATE OF labels when changed) on the INVOKER body
@@ -5592,7 +5594,7 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/agent_scope_write_doors.rs`. Undo: `docs/runbooks/370-undo.sql` (run BEFORE
   361's, 356's and 354's). **Arming** (operator, not done here): superuser `UPDATE
   agent_scope_arming SET armed = true, ...` after every writing agent holds its rows; evidence
-  writes also write an edge (edge_write), and claim_write needs the operator binding armed.
+  writes also write an edge (edge_write).
   **Deploy order:** either; the binary's 403 mapping is needed only before arming. **Applied to
   throwaway databases only, NOT to any deployed database.**
 

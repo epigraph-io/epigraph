@@ -6,7 +6,8 @@
 //!
 //! * `claim_write`: `epigraph_require_writer_scope`, the claims path's
 //!   writer scope (called by the claims trigger while the operator binding
-//!   is armed);
+//!   is armed), and the claim row doors (a claim INSERT, and a re-open of a
+//!   retired claim) on the scope switch alone;
 //! * `evidence_write`: an INSERT, UPDATE or DELETE of an `evidence` row;
 //! * `edge_write`: an INSERT, UPDATE or DELETE of an `edges` row (a
 //!   `('public', world)` edge is charged to the writer's own group);
@@ -23,8 +24,9 @@
 //! * `armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with`:
 //!   per class, an armed agent holding EVERY other class's row in the group
 //!   but not this one is refused `AGS01` (SQLSTATE 42501); with the row it
-//!   writes. The `claim_write` agent is operated: its operator writes the
-//!   group, so the writer scope's own check admits it.
+//!   writes, first with the operator binding disarmed, then armed. The
+//!   `claim_write` agent is operated: its operator writes the group, so the
+//!   writer scope's own check admits it.
 //! * `armed_a_world_edge_is_charged_to_the_writers_group`: an edge written
 //!   `('public', world)` needs `edge_write` in the writer's own group.
 //! * `armed_a_cascade_delete_is_not_charged`: deleting an evidence row also
@@ -45,7 +47,7 @@
 //!   names no operator.
 //! * `the_370_undo_restores_the_bodies_and_drops_the_doors`: the undo
 //!   restores 361's and 354's bodies byte for byte (owner and ACL kept),
-//!   drops the three triggers and three functions, and a second run changes
+//!   drops the five triggers and three functions, and a second run changes
 //!   nothing.
 //!
 //! # Verified to fail
@@ -54,10 +56,11 @@
 //!   test fails (no refusal is raised armed; the functions and runbook are
 //!   absent).
 //! * Each inserted statement removed alone from 370 (the writer scope's
-//!   `PERFORM`, publicize's, share's) and each of the three `CREATE
+//!   `PERFORM`, publicize's, share's) and each of the five `CREATE
 //!   TRIGGER`s removed alone: the matching class in
 //!   `armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with`
-//!   writes where it must be refused.
+//!   writes where it must be refused (the claim row doors: in the
+//!   binding-disarmed pass).
 //! * The UPDATE event, or the DELETE event, dropped from the evidence or the
 //!   edge trigger: the matching `EdgeUpdate` / `EvidenceDelete` /
 //!   `EdgeDelete` arm of the same test writes where it must be refused.
@@ -112,10 +115,12 @@ const NEW_FUNCTIONS: [&str; 3] = [
     "public.epigraph_agent_scope_row_door()",
 ];
 
-const NEW_TRIGGERS: [(&str, &str); 3] = [
+const NEW_TRIGGERS: [(&str, &str); 5] = [
     ("evidence", "evidence_agent_scope_door"),
     ("edges", "edges_agent_scope_door"),
     ("claims", "claims_agent_scope_label_door"),
+    ("claims", "claims_agent_scope_claim_door"),
+    ("claims", "claims_agent_scope_reopen_door"),
 ];
 
 // ===========================================================================
@@ -296,6 +301,8 @@ struct World {
     ug: Uuid,
     team: Uuid,
     unbound_claim: Uuid,
+    /// A retired claim of the operated agent's in `g`, for the re-open door.
+    retired_claim: Uuid,
 }
 
 async fn world(pool: &PgPool) -> World {
@@ -345,6 +352,12 @@ async fn world(pool: &PgPool) -> World {
         .await
         .expect("edge owner");
     assert_eq!(edge_owner, g, "PREMISE: the seeded edge is owned by g");
+    let retired_claim = fixture::seed_group_claim(pool, operated, g, "scope door retired").await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(retired_claim)
+        .execute(pool)
+        .await
+        .expect("retire the re-open door's claim");
     World {
         human,
         g,
@@ -359,6 +372,7 @@ async fn world(pool: &PgPool) -> World {
         ug,
         team,
         unbound_claim,
+        retired_claim,
     }
 }
 
@@ -367,6 +381,8 @@ async fn world(pool: &PgPool) -> World {
 enum Door {
     /// INSERT a `('group', g)` claim authored by the principal.
     Claim,
+    /// UPDATE the operated agent's retired claim back to current.
+    Reopen,
     /// INSERT an evidence row on `claim`.
     Evidence,
     /// INSERT an edge `claim -> claim2`.
@@ -390,7 +406,7 @@ enum Door {
 impl Door {
     const fn class(self) -> &'static str {
         match self {
-            Self::Claim => "claim_write",
+            Self::Claim | Self::Reopen => "claim_write",
             Self::Evidence | Self::EvidenceDelete => "evidence_write",
             Self::EdgeInsert | Self::EdgeUpdate | Self::EdgeDelete | Self::WorldEdge => {
                 "edge_write"
@@ -445,6 +461,11 @@ async fn run(
         .execute(&mut *conn)
         .await?
         .rows_affected(),
+        Door::Reopen => sqlx::query("UPDATE claims SET is_current = true WHERE id = $1")
+            .bind(w.retired_claim)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected(),
         Door::Evidence => sqlx::query(
             "INSERT INTO evidence (claim_id, evidence_type, content_hash) \
                  VALUES ($1, 'document', $2)",
@@ -541,8 +562,9 @@ fn subject(w: &World, door: Door) -> (Uuid, Vec<Uuid>, Uuid) {
     }
 }
 
-const ALL_DOORS: [Door; 10] = [
+const ALL_DOORS: [Door; 11] = [
     Door::Claim,
+    Door::Reopen,
     Door::Evidence,
     Door::EvidenceDelete,
     Door::EdgeInsert,
@@ -560,44 +582,56 @@ const RC: &str = "READ COMMITTED";
 // Armed
 // ===========================================================================
 
-/// THE DEFECT, per class. Armed (both switches), an agent that holds every
-/// OTHER class's row in the door's group, but not this door's class, is
-/// refused AGS01; once granted the class it writes. Before 370 each of these
-/// writes lands with no row at all.
+/// THE DEFECT, per class. Armed, an agent that holds every OTHER class's row
+/// in the door's group, but not this door's class, is refused AGS01; once
+/// granted the class it writes. Before 370 each of these writes lands with
+/// no row at all. Measured first with the scope switch ALONE armed (the
+/// operator binding disarmed: the claims trigger then never reaches the
+/// writer scope, so `claim_write` rests on the claim row doors), then with
+/// both switches armed.
 #[sqlx::test(migrations = "../../migrations")]
 async fn armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with(pool: PgPool) {
     let w = world(&pool).await;
-    arm_binding(&pool).await;
     set_armed(&pool, true).await;
-    for door in [
-        Door::Claim,
-        Door::Evidence,
-        Door::EvidenceDelete,
-        Door::EdgeInsert,
-        Door::EdgeUpdate,
-        Door::EdgeDelete,
-        Door::Label,
-        Door::Publicize,
-        Door::Share,
-    ] {
-        // A fresh pair of agents per door would hide a leak between doors;
-        // instead each door's agent starts with exactly the other classes.
-        let (agent, groups, scope_group) = subject(&w, door);
-        let mut granted = Vec::new();
-        for class in CLASSES.iter().filter(|c| **c != door.class()) {
-            granted.push(grant(&pool, agent, scope_group, class).await);
+    for binding in ["disarmed", "armed"] {
+        if binding == "armed" {
+            arm_binding(&pool).await;
         }
-        let refused = write(&pool, &w, "epigraph_app", agent, &groups, RC, door).await;
-        assert_ags01(
-            &refused,
-            door.class(),
-            &format!("{door:?} without its class"),
-        );
-        let own = grant(&pool, agent, scope_group, door.class()).await;
-        let admitted = write(&pool, &w, "epigraph_app", agent, &groups, RC, door).await;
-        assert_written(&admitted, &format!("{door:?} with its class"));
-        for scope in granted.into_iter().chain(std::iter::once(own)) {
-            revoke(&pool, scope).await;
+        for door in [
+            Door::Claim,
+            Door::Reopen,
+            Door::Evidence,
+            Door::EvidenceDelete,
+            Door::EdgeInsert,
+            Door::EdgeUpdate,
+            Door::EdgeDelete,
+            Door::Label,
+            Door::Publicize,
+            Door::Share,
+        ] {
+            // A fresh pair of agents per door would hide a leak between
+            // doors; instead each door's agent starts with exactly the
+            // other classes.
+            let (agent, groups, scope_group) = subject(&w, door);
+            let mut granted = Vec::new();
+            for class in CLASSES.iter().filter(|c| **c != door.class()) {
+                granted.push(grant(&pool, agent, scope_group, class).await);
+            }
+            let refused = write(&pool, &w, "epigraph_app", agent, &groups, RC, door).await;
+            assert_ags01(
+                &refused,
+                door.class(),
+                &format!("binding {binding}, {door:?} without its class"),
+            );
+            let own = grant(&pool, agent, scope_group, door.class()).await;
+            let admitted = write(&pool, &w, "epigraph_app", agent, &groups, RC, door).await;
+            assert_written(
+                &admitted,
+                &format!("binding {binding}, {door:?} with its class"),
+            );
+            for scope in granted.into_iter().chain(std::iter::once(own)) {
+                revoke(&pool, scope).await;
+            }
         }
     }
 }
@@ -1022,7 +1056,7 @@ async fn trigger_exists(pool: &PgPool, table: &str, name: &str) -> bool {
 }
 
 /// `docs/runbooks/370-undo.sql` restores 361's writer scope and 354's two
-/// acts byte for byte (owner and ACL kept), drops the three triggers and the
+/// acts byte for byte (owner and ACL kept), drops the five triggers and the
 /// three functions, and a second run changes nothing. Afterwards an armed
 /// switch is read by no door.
 #[sqlx::test(migrations = "../../migrations")]

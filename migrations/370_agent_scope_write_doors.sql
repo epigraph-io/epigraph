@@ -67,12 +67,25 @@
 -- p_agent, p_group, 'claim_write')`. Its callers (the claims trigger since
 -- 185, with 153's lineage rule) pass the writing principal (or the author on
 -- a privileged session's write, which section 2 exempts) and the claim's
--- owner group. NOTE: the claims trigger calls the writer scope only while the
--- OPERATOR BINDING is armed (122's `operator_binding_arming`), so claim_write
--- is enforced only with both switches armed (section 5).
+-- owner group. The claims trigger calls the writer scope only while the
+-- OPERATOR BINDING is armed (122's `operator_binding_arming`: its
+-- `ELSIF NOT epigraph_operator_binding_armed() THEN RETURN NEW`), so on its
+-- own that statement would enforce claim_write only with BOTH switches
+-- armed. claim_write is therefore ALSO a row door (below):
+-- `claims_agent_scope_claim_door` (AFTER INSERT ON claims) and
+-- `claims_agent_scope_reopen_door` (AFTER UPDATE OF is_current, WHEN a
+-- retired claim is re-opened: the writer scope checks a re-open as an
+-- INSERT), so arming `agent_scope_arming` alone enforces it. With the binding
+-- armed too, both ask the same question of the same writer and group (the
+-- stamped principal) and the writer scope, a BEFORE trigger's, answers
+-- first. One difference, by the row doors' rule below: a claim written
+-- inside a maintenance-owned definer frame on an application session (the
+-- bug-report intake) is charged by the writer scope (binding armed) but not
+-- by the row door (binding disarmed).
 --
--- evidence_write, edge_write, label_write: there is no definer door for
--- these. They are admitted by 077's row security (WITH CHECK
+-- evidence_write, edge_write, label_write (and claim_write's row doors):
+-- there is no definer door for these. They are admitted by 077's row
+-- security (WITH CHECK
 -- `owner_group_id = ANY (epigraph_writable_groups())`, the session's stamped
 -- write set), which a maintenance-owned definer frame passes by
 -- `epigraph_definer_bypass()`. (The spec named 123's
@@ -86,7 +99,10 @@
 --   * `edges_agent_scope_door`: AFTER INSERT OR UPDATE OR DELETE ON edges,
 --     edge_write;
 --   * `claims_agent_scope_label_door`: AFTER UPDATE OF labels ON claims, WHEN
---     the label set changed, label_write.
+--     the label set changed, label_write;
+--   * `claims_agent_scope_claim_door`: AFTER INSERT ON claims, claim_write;
+--   * `claims_agent_scope_reopen_door`: AFTER UPDATE OF is_current ON claims,
+--     WHEN a retired claim is made current again, claim_write.
 --
 -- The group is the row's `owner_group_id` as the INSERT or UPDATE wrote it
 -- (after every BEFORE trigger: the declaration, 359's derived default, 114's
@@ -148,8 +164,14 @@
 -- `442935f9779c1ab905d1e5618384fabc`), which
 -- `agent_scope_write_doors.rs::disarmed_the_restated_bodies_are_their_predecessors`
 -- measures. The inserted statement returns at its first line while
--- disarmed, and the three row triggers return before calling anything. The
+-- disarmed, and the five row triggers return before calling anything. The
 -- same file measures every door's outcome disarmed against the same writes.
+-- Byte for byte holds for OUTCOMES, not cost: the row triggers carry no
+-- WHEN on the switch, so while disarmed each edge, evidence and claim row
+-- still queues an AFTER event and runs a short plpgsql call (two catalog
+-- reads). A WHEN needs a function every writing role may EXECUTE (each
+-- definer owner included), so it is left for a later change; measure a bulk
+-- maintenance edge rewrite before relying on it.
 --
 -- ===================================================================
 -- 5. ARMING (an operator step; NOT done here)
@@ -174,8 +196,8 @@
 --     need edge_write too;
 --   * system and service agents (an ingester, an intake's filer) are agents:
 --     they need rows like any other;
---   * claim_write is enforced only while the operator binding is armed
---     (section 3); measure `epigraph_operator_binding_armed()` first.
+--   * claim_write is enforced with this switch alone (section 3's claim
+--     row doors), whether or not the operator binding is armed;
 --
 -- Record today's effective grants as declared rows first (backlog 4331effc's
 -- `seed --from-memberships`), measure the refusals on a staging copy, then arm.
@@ -198,7 +220,7 @@
 -- No binary depends on it; apply it whenever (disarmed it changes nothing).
 -- A binary that answers AGS01 as 403 is only needed before ARMING.
 --
--- UNDO: `docs/runbooks/370-undo.sql` drops the three triggers and the three
+-- UNDO: `docs/runbooks/370-undo.sql` drops the five triggers and the three
 -- new functions and restates 361's writer scope and 354's two acts byte for
 -- byte; run it BEFORE `361-undo.sql`, `356-undo.sql` and `354-undo.sql`.
 -- **Applied to throwaway databases only, NOT to any deployed database.**
@@ -886,6 +908,21 @@ CREATE TRIGGER claims_agent_scope_label_door
     AFTER UPDATE OF labels ON public.claims
     FOR EACH ROW WHEN (OLD.labels IS DISTINCT FROM NEW.labels)
     EXECUTE FUNCTION public.epigraph_agent_scope_row_door('label_write');
+
+-- claim_write's row doors (section 3): the writer scope's statement is only
+-- reached while the operator binding is armed; these enforce claim_write on
+-- the scope switch alone. A re-open is checked as an INSERT, as the claims
+-- trigger checks it.
+DROP TRIGGER IF EXISTS claims_agent_scope_claim_door ON public.claims;
+CREATE TRIGGER claims_agent_scope_claim_door
+    AFTER INSERT ON public.claims
+    FOR EACH ROW EXECUTE FUNCTION public.epigraph_agent_scope_row_door('claim_write');
+
+DROP TRIGGER IF EXISTS claims_agent_scope_reopen_door ON public.claims;
+CREATE TRIGGER claims_agent_scope_reopen_door
+    AFTER UPDATE OF is_current ON public.claims
+    FOR EACH ROW WHEN (NOT COALESCE(OLD.is_current, true) AND COALESCE(NEW.is_current, true))
+    EXECUTE FUNCTION public.epigraph_agent_scope_row_door('claim_write');
 
 -- ===================================================================
 -- OWNERSHIP AND GRANTS, guarded as every such block since 060 is. The

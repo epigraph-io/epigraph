@@ -9,8 +9,9 @@
 -- table) over 370's objects.
 --
 -- WHAT IT DOES:
---   * drops the three row-door triggers (`evidence_agent_scope_door`,
---     `edges_agent_scope_door`, `claims_agent_scope_label_door`) and the
+--   * drops the five row-door triggers (`evidence_agent_scope_door`,
+--     `edges_agent_scope_door`, `claims_agent_scope_label_door`,
+--     `claims_agent_scope_claim_door`, `claims_agent_scope_reopen_door`) and the
 --     three functions 370 added (`epigraph_agent_scope_row_door()`,
 --     `epigraph_require_session_agent_scope(uuid, text)`,
 --     `epigraph_require_agent_scope(uuid, uuid, text)`);
@@ -71,6 +72,8 @@ END $$;
 DROP TRIGGER IF EXISTS evidence_agent_scope_door ON public.evidence;
 DROP TRIGGER IF EXISTS edges_agent_scope_door ON public.edges;
 DROP TRIGGER IF EXISTS claims_agent_scope_label_door ON public.claims;
+DROP TRIGGER IF EXISTS claims_agent_scope_claim_door ON public.claims;
+DROP TRIGGER IF EXISTS claims_agent_scope_reopen_door ON public.claims;
 DROP FUNCTION IF EXISTS public.epigraph_agent_scope_row_door();
 DROP FUNCTION IF EXISTS public.epigraph_require_session_agent_scope(uuid, text);
 DROP FUNCTION IF EXISTS public.epigraph_require_agent_scope(uuid, uuid, text);
