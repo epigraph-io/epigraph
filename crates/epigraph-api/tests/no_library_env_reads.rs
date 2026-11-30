@@ -54,6 +54,9 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("llm_provider.rs", "from_env", "settings pattern"),
     // AssertionV1Policy::from_env.
     ("oauth/assertion.rs", "from_env", "settings pattern"),
+    // WebhookSecretKey::from_env (migration 378, backlog ec302794): read once by
+    // bin/server.rs and handed to registration and the dispatcher.
+    ("routes/webhooks.rs", "from_env", "settings pattern"),
     // The migrate-on-boot settings, read by the binary and epigraph-migrate.
     ("migrate.rs", "migration_dsn_from_env", "settings pattern"),
     (
