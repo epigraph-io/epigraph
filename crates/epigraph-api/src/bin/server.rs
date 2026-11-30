@@ -170,6 +170,39 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // The key that seals webhook signing secrets at rest (migration 378). Read
+    // ONCE here and handed to registration (a router `Extension`) and to the
+    // dispatcher; nothing reads the environment per request. Both unset is
+    // not fatal (the server is useful without webhooks) but it is loud:
+    // registration answers 503 and no stored subscription is delivered to.
+    // Configured WRONGLY (one variable without the other, a key that is not
+    // 32 bytes of standard base64, a blank key id) refuses the boot, like the
+    // sibling key variables: a typo must not become a silent outage of every
+    // stored subscription. Read here, before any connection, so the refusal
+    // does not wait on the database (the rate-limit block's precedent). Only
+    // variable NAMES and the key id are ever logged, never the key.
+    let webhook_secret_key = match WebhookSecretKey::from_env() {
+        Ok(Some(key)) => {
+            tracing::info!(key_id = key.key_id(), "webhook secret key loaded");
+            Some(Arc::new(key))
+        }
+        Ok(None) => {
+            tracing::warn!(
+                "{WEBHOOK_SECRET_KEY_ENV} / {WEBHOOK_SECRET_KEY_ID_ENV} are not set: \
+                 POST /api/v1/webhooks answers 503 and stored subscriptions are not delivered"
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!(
+                "ERROR: the webhook secret key ({WEBHOOK_SECRET_KEY_ENV} / \
+                 {WEBHOOK_SECRET_KEY_ID_ENV}) is misconfigured: {e}. Set both correctly, \
+                 or unset both to run without webhooks."
+            );
+            std::process::exit(1);
+        }
+    };
+
     // Rate limiting (backlog 966164c8), read once. Until this block the
     // limiter the router layers (`middleware::rate_limit`) was never built in
     // this binary, so every request, including the anonymous `/oauth/token`,
@@ -810,34 +843,6 @@ async fn main() {
         }
     }
 
-    // The key that seals webhook signing secrets at rest (migration 378). Read
-    // ONCE here and handed to registration (a router `Extension`) and to the
-    // dispatcher; nothing reads the environment per request. Not configured,
-    // or configured wrongly, is not fatal (the server is useful without
-    // webhooks) but it is loud: registration answers 503 and no stored
-    // subscription is delivered to. Only variable NAMES and the key id are
-    // ever logged, never the key.
-    let webhook_secret_key = match WebhookSecretKey::from_env() {
-        Ok(Some(key)) => {
-            tracing::info!(key_id = key.key_id(), "webhook secret key loaded");
-            Some(Arc::new(key))
-        }
-        Ok(None) => {
-            tracing::warn!(
-                "{WEBHOOK_SECRET_KEY_ENV} / {WEBHOOK_SECRET_KEY_ID_ENV} are not set: \
-                 POST /api/v1/webhooks answers 503 and stored subscriptions are not delivered"
-            );
-            None
-        }
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                "webhook secret key is misconfigured and is ignored: \
-                 POST /api/v1/webhooks answers 503 and stored subscriptions are not delivered"
-            );
-            None
-        }
-    };
     let webhook_delivery_config = WebhookDeliveryConfig {
         secret_key: webhook_secret_key.clone(),
         ..WebhookDeliveryConfig::default()

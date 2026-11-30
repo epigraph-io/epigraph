@@ -1470,8 +1470,10 @@ async fn agent_may_receive(pool: &sqlx::PgPool, agent_id: Uuid, ids: &[Uuid]) ->
 /// Delivery failures are logged but do not block the caller. Each
 /// subscription is attempted independently.
 ///
-/// The returned `Vec` contains one entry per **attempted** delivery. A
-/// subscription suppressed on tenancy grounds produces no entry — it is not a
+/// The returned `Vec` contains one entry per delivery OWED: every attempted
+/// delivery, plus one with `attempts: 0` for each owed delivery refused
+/// before dialling (an egress refusal, or a signing secret that does not
+/// open). A subscription suppressed on tenancy grounds produces no entry — it is not a
 /// failed delivery, it is a delivery that was never owed. The suppression is
 /// visible only in the `webhook.delivery.suppressed` tracing target.
 ///
