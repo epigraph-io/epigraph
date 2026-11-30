@@ -85,9 +85,16 @@
 --          AND e.target_type IN ('claim', 'evidence', 'workflow')
 --        GROUP BY 1, 2 ORDER BY 1, 2;
 --   * `epigraph_edges_tenancy`, `epigraph_node_tenancy`, the propagation and
---     every policy. A caller who cannot write the meet's group is still
---     refused by `edges_tenancy`'s WITH CHECK (or, for a co-owned meet, by
---     RETURNING's intersection read), with nothing written.
+--     every policy. A caller who cannot write a SINGLE-group meet's group is
+--     still refused by `edges_tenancy`'s WITH CHECK, with nothing written.
+--     Row security does NOT refuse every co-owned meet: a writer of the
+--     owner group who only READS the co-owner group passes both the WITH
+--     CHECK and RETURNING's intersection read, so such an edge is admitted
+--     (owner, co-owner). The MCP reference tools (`link_hierarchical`,
+--     `link_alternative`) refuse that case themselves, by requiring every
+--     group-private workflow or step-claim end to be a group the caller
+--     writes; the HTTP edges route does not (a gap since 219, not widened
+--     here: this file changes only who owns a BOTH-PUBLIC edge).
 --
 -- ===================================================================
 -- 3. DEPLOY AND UNDO

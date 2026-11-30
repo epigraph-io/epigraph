@@ -5670,7 +5670,8 @@ the commit that closes it. No block is open.
   `link_hierarchical` and `link_alternative` no longer refuse a reference touching a non-public
   workflow (219's meet gives that edge the workflow's group); they refuse a group-private workflow
   end in a group the caller's stamp cannot write, the co-owned meet row security would admit
-  included. Stated, not changed: existing world-owned workflow-end edges stay world-owned (re-owning
+  included (the HTTP edges route has no such check, a gap since 219 that this file does not
+  widen). Stated, not changed: existing world-owned workflow-end edges stay world-owned (re-owning
   them with a before-image is a separate maintenance step); and such an edge written by a stamped
   session after 120 carries a `writer_group_id`, so a publicize or privatization revert that re-meets
   it to both-public now gives it to that writer rather than back to world (never a widening).
@@ -5684,7 +5685,8 @@ the commit that closes it. No block is open.
   and `store_workflow`'s `executes` edges are the writer's, patched and retracted by it, refused
   `not_owner` to a bystander; a private-to-private reference admitted and invisible to a
   non-member; a reference into a group the caller only reads refused with nothing written, then
-  admitted once it writes). Undo: `docs/runbooks/381-undo.sql` (roll the binary back first;
+  admitted once it writes; the generic `patch_edge` / `delete_edge` stay relationship-blind, so a
+  public plan's writer rewrites and retracts its own `executes` edges). Undo: `docs/runbooks/381-undo.sql` (roll the binary back first;
   re-states 120's body; writer-owned edges written in between stay their writers'). **Deploy
   order:** either. **Applied to throwaway databases only, NOT to any deployed database.**
 

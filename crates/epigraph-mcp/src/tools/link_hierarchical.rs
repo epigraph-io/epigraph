@@ -37,9 +37,11 @@
 //!   question `edges_tenancy`'s WITH CHECK asks), refused by name otherwise
 //!   with nothing written; this also refuses the co-owned meet row security
 //!   would admit (an own-group end with an end of a group the caller only
-//!   reads). An edge between two PUBLIC ends is the writer's (migration 381:
-//!   `epigraph_edge_writer_scope` admits a workflow end), so
-//!   `owned_by_caller` is true and its writer may patch or retract it,
+//!   reads). An edge a stamped session newly writes between two PUBLIC ends
+//!   is the writer's (migration 381: `epigraph_edge_writer_scope` admits a
+//!   workflow end), so `owned_by_caller` is true and its writer may patch or
+//!   retract it; the field is read from the row, so a re-run that returns an
+//!   edge written before 381 (still world-owned) reports false,
 //! - `asserts` credits its source agent with the claim, so only that agent or
 //!   the human operating it through a live binding may write it
 //!   (`AgentRepository::speaks_for`, the HTTP route's rule, no admin arm); an
