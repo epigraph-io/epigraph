@@ -102,7 +102,8 @@
 //!         --reason TEXT]
 //!     epigraph-operator reown-reverse --manifest reown-wf-1.jsonl [--apply]
 //!     epigraph-operator reown-seed claims --operator <uuid> --manifest-out seed-claims-1.jsonl \
-//!         [--apply --confirm-count N --ruling TEXT --reason TEXT]
+//!         [--carry-non-public-for claims.txt] [--apply --confirm-count N --ruling TEXT \
+//!         --reason TEXT]
 //!     epigraph-operator reown-seed workflows --target-group <uuid> --operator <uuid> \
 //!         --manifest-out seed-wf-1.jsonl [--apply --confirm-count N --ruling TEXT --reason TEXT]
 //!         (claims first: the workflows act refuses while a plan claim is seed-owned)
@@ -1409,7 +1410,9 @@ enum Command {
     /// (backlog 2d60f619), through the same writer every evidence insert
     /// calls: `supports`, or `refutes` where the row's BBAs argue against its
     /// claim. Rows with any edge to their claim (any relationship, any state)
-    /// and SEALED rows are left alone and counted. Dry run (default) is
+    /// are left alone and counted; a SEALED row is written like any other (the
+    /// edge has no content and takes its endpoints' meet) and counted on its
+    /// own line. Dry run (default) is
     /// read-only. Reversed by `reverse-evidence-edges --manifest`.
     BackfillEvidenceEdges {
         /// Perform the writes. Without it, the census only (read-only).
@@ -1734,13 +1737,23 @@ enum ReownSeedAct {
     /// Move every claim the seed group owns, and every row that follows it,
     /// to the claim's AUTHOR's own personal group, keeping visibility. A
     /// claim whose author has no personal group of its own, or that carries a
-    /// non-public row, is HELD (an `--apply` then exits 3).
+    /// non-public row, is HELD (an `--apply` then exits 3), except as
+    /// `--carry-non-public-for` allows.
     Claims {
         #[command(flatten)]
         common: SeedCommon,
         /// Claims per transaction (one author per batch).
         #[arg(long, default_value_t = 200)]
         batch_size: usize,
+        /// A file of claim ids (one per line, `#` comments) for which rule 3
+        /// is waived for NON-PUBLIC EDGES only: such an edge moves with its
+        /// claim unchanged (its readers are the same before and after), and
+        /// the manifest records it so `reown-reverse` restores it exactly. An
+        /// unlisted claim with a non-public edge stays HELD, and a listed one
+        /// with a non-public row of any other table stays HELD. The ids go
+        /// into the manifest header and the audit row.
+        #[arg(long)]
+        carry_non_public_for: Option<PathBuf>,
     },
     /// Move every workflow lineage with a seed-owned generation (its rows,
     /// its plan edges) into `--target-group`, keeping visibility, as
@@ -2108,8 +2121,23 @@ async fn main_inner() -> anyhow::Result<i32> {
     // reown-seed's options, likewise refused before any connection.
     let seed_opts = match &cli.command {
         Command::ReownSeed {
-            act: ReownSeedAct::Claims { common, batch_size },
+            act:
+                ReownSeedAct::Claims {
+                    common,
+                    batch_size,
+                    carry_non_public_for,
+                },
         } => {
+            let carry = match carry_non_public_for {
+                Some(path) => {
+                    let ids = operator::read_ids_file(path)?;
+                    if ids.is_empty() {
+                        anyhow::bail!("no claim ids in {}", path.display());
+                    }
+                    ids.into_iter().collect()
+                }
+                None => std::collections::BTreeSet::new(),
+            };
             let o = reown_seed::ClaimsOptions {
                 operator: common.operator,
                 manifest_out: common.manifest_out.clone(),
@@ -2119,6 +2147,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 reason: common.reason.clone(),
                 batch_size: *batch_size,
                 lock_timeout: common.lock_timeout.clone(),
+                carry,
             };
             reown_seed::validate_claims(&o)?;
             Some((Some(o), None))

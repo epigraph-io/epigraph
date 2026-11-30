@@ -3494,6 +3494,22 @@ epigraph-operator reown-reverse --manifest seed-claims-1.jsonl [--apply]
   author has no personal group of its own is HELD (`HELD` line). It is never
   given to the world, the operator or anyone else in the author's place.
   `TARGET` lines give each author's group and claim count.
+- **claims `--carry-non-public-for <claims-file>`** (backlog 6130955b): an
+  audited per-claim opt-in for a seed claim HELD only for NON-PUBLIC EDGES
+  (`HELD ... edges=<n>`, for example an edge to a group-private claim). For
+  exactly the listed ids those edges move with the claim UNCHANGED: a
+  public-to-public owner change does not move a non-public edge's meet, so
+  it keeps its owner, visibility and co-owner and the same readers. They are
+  not re-owned to the author's group. A `CARRY` line names each listed claim
+  and its edge count; a listed id that carries nothing gets a
+  `CARRY-NOT-USED` line. Unlisted claims keep the rule and stay HELD, and so
+  does a listed claim with a non-public row of any other table (the trigger
+  would widen it to public) or a public edge with a non-public endpoint. The
+  manifest header and the audit row name the list and the edges carried, and
+  `reown-reverse` restores them exactly. Take `--confirm-count` from a dry run
+  given the same flag. A batch that ROLLS BACK with "rewrote N edge row(s)"
+  holds an edge that is not at its meet: this verb cannot carry that claim,
+  and under `--apply` the run stops at that batch.
 - **workflows**: this is `reown-workflows --visibility keep` with the seed
   group as the source. The target is required and is never guessed. It must be
   an active `team` or `community` group the operator administers, or the
