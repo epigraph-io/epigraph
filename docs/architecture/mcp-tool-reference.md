@@ -614,3 +614,14 @@ resolved  ->  scan-pending  ->  observed:yes | observed:partial | observed:no
   removed or reconciles it with an existing `observed:*` label (resolving an
   already-observed item again adds `scan-pending` beside that label). The
   check that consumes this label owns those cases.
+
+## query_claims
+
+Queries claims by belief-score range, newest first. The served description
+carries the contract; the paging caveat below was moved out of it in the
+2026-11-30 staging trim (backlog 52ede4f1), verbatim, and the `created_before`
+parameter's own schema text states it too.
+
+**Paging under writes.** Offsets are positional: a claim created or
+back-dated into the window mid-walk shifts later pages, repeating or skipping
+one row; narrow created_before to a past instant for a stable walk.
