@@ -383,20 +383,37 @@ async fn hierarchical_and_relate_are_the_callers_and_a_mixed_edge_is_decided_by_
     let a = seed_public_claim(&pool, author, "w12b http public a").await;
     let b = seed_public_claim(&pool, author, "w12b http public b").await;
     let private = seed_group_claim(&pool, owner, g, "w12b http G-private").await;
+    let link = |pool: PgPool, state: AppState| async move {
+        create_hierarchical_edge(
+            ViewerExtractor(viewer(&pool, w).await),
+            State(state),
+            auth(w),
+            Json(LinkHierarchicalRequest {
+                source_claim_id: a,
+                target_claim_id: b,
+                relationship: "decomposes_to".to_string(),
+                properties: None,
+            }),
+        )
+        .await
+    };
 
-    let (_, Json(h)) = create_hierarchical_edge(
-        ViewerExtractor(viewer(&pool, w).await),
-        State(state.clone()),
-        auth(w),
-        Json(LinkHierarchicalRequest {
-            source_claim_id: a,
-            target_claim_id: b,
-            relationship: "decomposes_to".to_string(),
-            properties: None,
-        }),
-    )
-    .await
-    .expect("hierarchical link");
+    // Migration 374: `b` is a world-owned ROOT and W does not write the world
+    // group, so W may not attach above it. The route answers the refusal as
+    // 403 with the database's DCR01 text, and writes nothing.
+    let refused = link(pool.clone(), state.clone())
+        .await
+        .expect_err("W may not attach above a root of a group it does not write");
+    let (status, body) = rendered(refused).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.to_string().contains("DCR01"), "{body}");
+    assert_eq!(edges_between(&pool, a, b).await, 0, "nothing written");
+
+    // Once `b` has a public parent it is no root, and the link is W's.
+    seed_public_parent(&pool, author, b).await;
+    let (_, Json(h)) = link(pool.clone(), state.clone())
+        .await
+        .expect("hierarchical link");
     assert!(h.created && h.owned_by_caller);
     assert_eq!(row(&pool, h.edge_id).await.0, w_g);
 
@@ -774,6 +791,25 @@ fn write_scope() -> epigraph_api::middleware::bearer::RequireScopeWrite {
     )
 }
 
+/// Give `child` a public `decomposes_to` parent, written on the owner pool
+/// (a bypass session), so `child` is no ROOT. Migration 374 refuses a
+/// non-privileged `decomposes_to` edge onto a root claim whose group the
+/// writer does not write, and `seed_public_claim` claims are world-owned,
+/// which no session writes.
+async fn seed_public_parent(pool: &PgPool, agent: Uuid, child: Uuid) -> Uuid {
+    let parent = seed_public_claim(pool, agent, &format!("public parent of {child}")).await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
+    )
+    .bind(parent)
+    .bind(child)
+    .execute(pool)
+    .await
+    .expect("seed a public parent edge");
+    parent
+}
+
 /// Edges between `a` and `b` in either direction, in force or not.
 async fn edges_between(pool: &PgPool, a: Uuid, b: Uuid) -> i64 {
     sqlx::query_scalar(
@@ -856,6 +892,9 @@ async fn hierarchical_and_relate_refuse_every_reserved_edge_property(pool: PgPoo
     let ordinary = serde_json::json!({"tool": "supersede_claim"});
     let a = seed_public_claim(&pool, w, "reserved keys calibration a").await;
     let b = seed_public_claim(&pool, w, "reserved keys calibration b").await;
+    // `b` must not be a world-owned ROOT, or migration 374 refuses the
+    // calibration for a reason that is not about the property.
+    seed_public_parent(&pool, w, b).await;
     hierarchical(a, b, ordinary.clone())
         .await
         .expect("CALIBRATION: hierarchical writes an ordinary property");
