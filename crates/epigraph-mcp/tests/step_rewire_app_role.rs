@@ -571,9 +571,10 @@ async fn a_retracted_prev_to_next_alone_also_refuses_the_rewire(pool: PgPool) {
 /// Operator default W12-OD2, revised when workflow writes moved to the
 /// caller: `add_step` writes AS ITS CALLER, so after migration 120 the chain
 /// edges a caller writes between two step claims (`step_follows`,
-/// `decomposes_to`) are owned by THAT caller's writer group, and `executes`
-/// (workflow -> claim) and `AUTHORED` (agent -> claim) stay outside D8's
-/// scope, so world-owned. (Before, every caller wrote under the one shared
+/// `decomposes_to`) are owned by THAT caller's writer group, and so, since
+/// migration 381 (backlog 0239f852), is the public plan's `executes` edge
+/// (workflow -> claim) onto its public step; `AUTHORED` (agent -> claim) stays
+/// outside the writer scope, so world-owned. (Before, every caller wrote under the one shared
 /// `workflow-ingest-system` principal, so its group owned every caller's chain
 /// edges.) The caller's AUTHORITY over the workflow is the app-layer check
 /// (`tools::workflow_authority`); this pins the database half only.
@@ -643,14 +644,10 @@ async fn two_callers_chain_edges_are_owned_by_whichever_caller_wrote_them(pool: 
                 Some(group),
                 "{rel}: the author record is the writing caller's own group"
             );
-            // `executes` (a workflow endpoint) and `AUTHORED` (an agent
-            // endpoint) are outside migration 120's writer scope, so the
-            // trigger owns them by the world.
-            let want = if rel == "executes" || rel == "AUTHORED" {
-                world
-            } else {
-                group
-            };
+            // `AUTHORED` (an agent endpoint) is outside the writer scope, so
+            // the trigger owns it by the world; a workflow endpoint is in it
+            // since migration 381, so `executes` is the writer's.
+            let want = if rel == "AUTHORED" { world } else { group };
             assert_eq!(*owner, want, "{rel}: {owners:?}");
         }
     }
