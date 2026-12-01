@@ -197,6 +197,24 @@ async fn seed_decomposes_to(pool: &PgPool, parent: Uuid, atom: Uuid) {
     .expect("seed decomposes_to edge");
 }
 
+/// A PUBLIC claim authored by `author` and owned by `group`: what the claim
+/// create gives a fresh public claim (owned by the AUTHENTICATED principal's
+/// group, whatever the body's `agent_id`), and what an existing claim the
+/// atom POST's `if_not_exists` dedups onto can be.
+async fn seed_public_claim_owned(pool: &PgPool, author: Uuid, group: Uuid, content: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, sha256($1::bytea), 0.5, $2, true, 'public', $3) RETURNING id",
+    )
+    .bind(content)
+    .bind(author)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("seed a group-owned public claim")
+}
+
 /// The selection a fleet login makes is NOT refused, reads what RLS shows it,
 /// and the coverage difference against the maintenance view is exactly the
 /// two classes the design names:
@@ -708,6 +726,10 @@ async fn a_write_run_refuses_an_agent_whose_edges_would_have_no_writer_group(poo
 ///
 /// Atoms go through the API, which is mocked here: it answers each atom POST
 /// with the id of a pre-seeded public atom and requires the bearer token.
+/// The atoms are owned by the acting agent's group, as the API owns a fresh
+/// atom it creates for that token (an atom in a group the agent does not
+/// write is refused, migration 374:
+/// `an_atom_deduped_onto_a_claim_the_runner_cannot_write_is_skipped_and_reported`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_fleet_run_writes_decomposes_to_edges_as_the_acting_agent(pool: PgPool) {
     let (app_role, app_url) = create_login(&pool, "epigraph_app").await;
@@ -720,8 +742,10 @@ async fn a_fleet_run_writes_decomposes_to_edges_as_the_acting_agent(pool: PgPool
     let atom1_text = "Writer parent W turns freely.";
     let atom2_text = "Writer parent W has a friction coefficient of 4e-22.";
     let w = viewer_fixture::seed_public_claim(&pool, author, parent_text).await;
-    let a1 = viewer_fixture::seed_public_claim(&pool, author, atom1_text).await;
-    let a2 = viewer_fixture::seed_public_claim(&pool, author, atom2_text).await;
+    // Owned by the acting agent's group, as the API owns the fresh atoms it
+    // creates for the acting agent's token.
+    let a1 = seed_public_claim_owned(&pool, author, acting_group, atom1_text).await;
+    let a2 = seed_public_claim_owned(&pool, author, acting_group, atom2_text).await;
 
     let api = MockServer::start().await;
     mount_whoami(&api, acting).await;
@@ -818,6 +842,109 @@ async fn a_fleet_run_writes_decomposes_to_edges_as_the_acting_agent(pool: PgPool
     )
     .ok();
     assert!(!next.listed().contains(&w), "{}", next.stderr);
+
+    for p in [&fixture, &ids] {
+        std::fs::remove_file(p).ok();
+    }
+    drop_login(&pool, &app_role).await;
+}
+
+/// An atom POST with `if_not_exists` that dedups onto an EXISTING standalone
+/// claim of the parent's author, owned by a group the acting agent does not
+/// write, gets its `decomposes_to` edge refused by the database (DCR01,
+/// migration 374: the claim is the root of its own tree). The run reports
+/// that ONE atom (`REFUSED-ATTACH`), wires the parent's other atom, and
+/// exits 0: without the per-atom skip the refusal failed the parent's whole
+/// line and a normal run aborted on it. The mocked API answers the first
+/// atom with a claim in the acting agent's group (the fresh-atom shape) and
+/// the second with the author's existing claim in the author's own group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_atom_deduped_onto_a_claim_the_runner_cannot_write_is_skipped_and_reported(
+    pool: PgPool,
+) {
+    let (app_role, app_url) = create_login(&pool, "epigraph_app").await;
+    let (acting, acting_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-refused-writer").await;
+    let (author, author_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "decomp-refused-author").await;
+
+    let parent_text = "Refused parent R spins slowly. Refused parent R was cast in bronze.";
+    let fresh_text = "Refused parent R spins slowly.";
+    let existing_text = "Refused parent R was cast in bronze.";
+    let w = viewer_fixture::seed_public_claim(&pool, author, parent_text).await;
+    let fresh = seed_public_claim_owned(&pool, author, acting_group, fresh_text).await;
+    let existing = seed_public_claim_owned(&pool, author, author_group, existing_text).await;
+
+    let api = MockServer::start().await;
+    mount_whoami(&api, acting).await;
+    for (text, id) in [(fresh_text, fresh), (existing_text, existing)] {
+        Mock::given(method("POST"))
+            .and(path("/api/v1/claims"))
+            .and(header("authorization", "Bearer decomp-test-token"))
+            .and(body_string_contains(text))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": id})))
+            .expect(1)
+            .mount(&api)
+            .await;
+    }
+
+    let fixture = temp_path("fixture", "json");
+    std::fs::write(
+        &fixture,
+        serde_json::json!({
+            parent_text: {"atoms": [fresh_text, existing_text], "generality": [0, 1]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ids = temp_path("ids", "txt");
+    std::fs::write(&ids, format!("{w}\n")).unwrap();
+
+    let acting_s = acting.to_string();
+    let api_uri = api.uri();
+    let r = run(
+        &app_url,
+        &[
+            "--as-agent",
+            acting_s.as_str(),
+            "--provider",
+            "fixture",
+            "--ids-file",
+            s(&ids),
+        ],
+        &[
+            ("EPIGRAPH_API", api_uri.as_str()),
+            ("EPIGRAPH_TOKEN", "decomp-test-token"),
+            ("DECOMPOSE_FIXTURE_PATH", s(&fixture)),
+        ],
+    )
+    .ok();
+    assert!(
+        r.stderr
+            .contains(&format!("REFUSED-ATTACH {w}: atom {existing} ")),
+        "the refused atom is reported by parent and atom:\n{}",
+        r.stderr
+    );
+    assert!(
+        !r.stderr.contains(&format!("atom {fresh} ")),
+        "the writable atom is not reported:\n{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains("decompose complete: 1 atoms, 1 decomposes_to edges"),
+        "{}",
+        r.stderr
+    );
+
+    let wired: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT target_id FROM edges WHERE source_id = $1 AND relationship = 'decomposes_to'",
+    )
+    .bind(w)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(wired, vec![fresh], "only the writable atom is wired");
 
     for p in [&fixture, &ids] {
         std::fs::remove_file(p).ok();
@@ -943,8 +1070,10 @@ async fn the_scheduled_command_runs_on_the_fleet_login(pool: PgPool) {
     let atom2_text = "Scheduled parent W has a friction coefficient of 4e-22.";
     let j = viewer_fixture::seed_public_claim(&pool, author, j_text).await;
     let w = viewer_fixture::seed_public_claim(&pool, author, parent_text).await;
-    let a1 = viewer_fixture::seed_public_claim(&pool, author, atom1_text).await;
-    let a2 = viewer_fixture::seed_public_claim(&pool, author, atom2_text).await;
+    // Owned by the acting agent's group, as the API owns the fresh atoms it
+    // creates for the acting agent's token.
+    let a1 = seed_public_claim_owned(&pool, author, acting_group, atom1_text).await;
+    let a2 = seed_public_claim_owned(&pool, author, acting_group, atom2_text).await;
 
     let ledger = temp_path("ledger", "jsonl");
     let j_line = serde_json::json!({

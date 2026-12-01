@@ -184,8 +184,24 @@ macro_rules! procedural_root_stamp {
 /// DAG and the stamp is a caller-set property: were one stamped root enough,
 /// a single edge from a stamped claim onto a node of an ordinary tree would
 /// make that node and its subtree procedural for every reader. What this
-/// cannot tell apart is a stamped claim attached above an ordinary ROOT: that
-/// root then has an in-edge, and the stamped claim is the only root left.
+/// cannot tell apart by itself is a stamped claim attached above an ordinary
+/// ROOT: that root then has an in-edge, and the stamped claim is the only
+/// root left. The database closes that write (migration 374,
+/// `edges_decomposes_to_root_attach_guard`): a `decomposes_to` edge INSERTED,
+/// re-pointed or revived onto a claim with no in-force public in-edge from a
+/// current public claim (this root test over the parents every reader sees)
+/// is refused `DCR01` unless the session writes the claim's group or is
+/// privileged. That closes the ATTACH-TIME write only: an outsider cannot
+/// write an edge above a node that is a root when it writes. It does not
+/// stop a node from BECOMING a root later. An outsider may still attach
+/// under a node that has a public parent at that moment; if the tree's own
+/// group then retires that parent edge, makes the parent or the edge
+/// private, or supersedes the parent, the outsider's claim is the only
+/// parent the node has (or the only one an outsider sees), and the node's
+/// subtree reads procedural. Nor does it see past [`ROLE_MAX_DEPTH`]: an
+/// attach under a node more than the cap below its ordinary root leaves the
+/// outsider's claim the only root a walk from below can reach. Neither is
+/// judged by 374, and neither are edges written before 374.
 macro_rules! is_procedural {
     () => {
         concat!(
