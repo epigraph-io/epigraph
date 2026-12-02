@@ -7,8 +7,9 @@
 //! BBA-combining path. Their BBAs are therefore reduced by Denoeux's cautious
 //! rule (`epigraph_engine::source_dependence::cautious_reduce`, built on
 //! `epigraph_ds::combination::cautious_rule`) before standard combination.
-//! The older min-commonality `combination::cautious_combine` is not used: it
-//! drops open-world mass, which every default-shaped assessment carries.
+//! The older min-commonality reduction is gone: it dropped open-world mass,
+//! which every default-shaped assessment carries, and the minimum of two
+//! commonality functions is not in general a commonality function.
 //!
 //! The owner of an agent is the live human it resolves to (migration 149's
 //! `epigraph_human_of(agent, true)`), else the agent itself, exactly as
