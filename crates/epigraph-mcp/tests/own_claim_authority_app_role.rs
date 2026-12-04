@@ -952,6 +952,150 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
     assert_landed_for(&pool, &r, c, x, admin).await;
 }
 
+/// `duplicate` is retired onto `canonical`, and the act's deferral names
+/// `stamp` (the principal the act's transaction was stamped as) with cause
+/// `dedup`.
+async fn assert_dedup_landed(
+    pool: &PgPool,
+    r: &rmcp::model::CallToolResult,
+    duplicate: Uuid,
+    canonical: Uuid,
+    stamp: Uuid,
+    what: &str,
+) {
+    let (current, supersedes): (bool, Option<Uuid>) =
+        sqlx::query_as("SELECT is_current, supersedes FROM claims WHERE id = $1")
+            .bind(duplicate)
+            .fetch_one(pool)
+            .await
+            .expect("the duplicate");
+    assert!(!current, "{what}: the duplicate is retired");
+    assert_eq!(
+        supersedes,
+        Some(canonical),
+        "{what}: it points at the canonical"
+    );
+    let (who, cause) = deferral(pool, &first_text(r)).await;
+    assert_eq!(
+        (who, cause.as_str()),
+        (Some(stamp), "dedup"),
+        "{what}: the act's stamp"
+    );
+}
+
+/// The `claims:admin` borrow also carries `mark_duplicate`, so the borrowed
+/// dedup act runs with the caller named on its transaction too. A dedup
+/// RETIRES a row, and an application session's retire is bound on no writer
+/// (the claims trigger returns before its writer checks, armed or not), so
+/// the named caller changes nothing there: with the binding ARMED, a borrowed
+/// dedup lands for a caller bound to no human and for a caller whose human
+/// writes the group alike, exactly as an unbound writer's own dedup lands off
+/// the borrow (the CONTROL).
+///
+/// A regression guard, not red before migration 389 (the borrow's dedup
+/// landed then too). It is red as soon as the borrowed dedup reaches a
+/// writer check bound on the caller (checked by mutation: 389's trigger made
+/// to bind the borrow's caller ahead of its retire return refuses the first
+/// step `OPL01`), so such a change has to be made, and this test changed,
+/// on purpose.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_armed_admin_borrowed_dedup_is_bound_as_an_unborrowed_dedup_is(pool: PgPool) {
+    let (server, server_agent) = app_role_server(&pool).await;
+    let server_group = personal_group_of(&pool, server_agent).await;
+    let (a, _) = fixture::seed_human_operator(&pool, "dedup-borrow-human-a").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "dedup-borrow-caller-human-h").await;
+    let (x, _) = fixture::seed_agent_with_group(&pool, "dedup-borrow-a-agent-x").await;
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "dedup-borrow-admin").await;
+    let (u, ug) = fixture::seed_agent_with_group(&pool, "dedup-unbound-u").await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, x, a)
+            .await
+            .expect("X's live link");
+    }
+    let canonical = claim_of(&pool, x, server_group, "public", "X's canonical").await;
+    let first = claim_of(&pool, x, server_group, "public", "X's first duplicate").await;
+    let second = claim_of(&pool, x, server_group, "public", "X's second duplicate").await;
+    let u_canonical = claim_of(&pool, u, ug, "public", "U's canonical").await;
+    let u_duplicate = claim_of(&pool, u, ug, "public", "U's duplicate").await;
+    let token = human(admin, &["claims:write", "claims:admin"]);
+    seed_admin_grant(&pool, &token).await;
+    arm_for_test(&pool).await;
+
+    let caller_viewer = viewer(&pool, admin).await;
+    assert!(
+        !caller_viewer.writable_groups().contains(&server_group),
+        "CALIBRATION: the caller does not write the group, so the act borrows"
+    );
+    let r = mark_duplicate(
+        &server,
+        &caller_viewer,
+        dedup_params(first, canonical),
+        Some(&token),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("a borrowed dedup by an unbound caller: {e:?}"));
+    assert_dedup_landed(
+        &pool,
+        &r,
+        first,
+        canonical,
+        server_agent,
+        "an unbound caller",
+    )
+    .await;
+
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, admin, h)
+            .await
+            .expect("the caller's live link to H");
+    }
+    add_member(&pool, server_group, h, "writer").await;
+    let caller_viewer = viewer(&pool, admin).await;
+    assert!(
+        !caller_viewer.writable_groups().contains(&server_group),
+        "CALIBRATION: the caller itself still does not write the group"
+    );
+    let r = mark_duplicate(
+        &server,
+        &caller_viewer,
+        dedup_params(second, canonical),
+        Some(&token),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("a borrowed dedup by a caller in scope: {e:?}"));
+    assert_dedup_landed(
+        &pool,
+        &r,
+        second,
+        canonical,
+        server_agent,
+        "a caller in scope",
+    )
+    .await;
+
+    // CONTROL: off the borrow, armed, an unbound writer's own dedup lands on
+    // its own stamp.
+    let r = mark_duplicate(
+        &server,
+        &viewer(&pool, u).await,
+        dedup_params(u_duplicate, u_canonical),
+        Some(&human(u, &["claims:write"])),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CONTROL: an unbound writer's own dedup: {e:?}"));
+    assert_dedup_landed(
+        &pool,
+        &r,
+        u_duplicate,
+        u_canonical,
+        u,
+        "the unborrowed control",
+    )
+    .await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // A bystander
 // ─────────────────────────────────────────────────────────────────────────────
