@@ -319,12 +319,16 @@ impl PasskeyCeremony {
     /// `platform.passkey_anchor_confirmed` row keeps `evidence` (the anchor's
     /// assertion) and `anchor_state` (the anchor ceremony's state the
     /// assertion was verified against: its nonce, so the challenge can be
-    /// recomputed later). Returns the passkey's id.
+    /// recomputed later). Returns the passkey's id, or `None` when the
+    /// anchor's counter did not advance past its stored one: that refusal is
+    /// RETURNED (and audited, `platform.passkey_counter_regressed`, in the
+    /// same transaction), not raised, so the audit row is kept; nothing else
+    /// changes and the credential stays pending.
     ///
     /// # Errors
     /// `DbError::QueryFailed` carrying `ELV04` (not live, nothing pending, no
-    /// anchor ceremony, or the anchor revoked), `ELV05` (the anchor's counter
-    /// did not advance), `ELV01` / `ELV03` (124's guards).
+    /// anchor ceremony, or the anchor revoked), `ELV01` / `ELV03` (124's
+    /// guards).
     #[instrument(skip(conn, evidence, anchor_state))]
     pub async fn admit(
         conn: &mut sqlx::PgConnection,
@@ -332,8 +336,8 @@ impl PasskeyCeremony {
         anchor_counter: i64,
         evidence: &serde_json::Value,
         anchor_state: &serde_json::Value,
-    ) -> Result<Uuid, DbError> {
-        let id: Uuid = sqlx::query_scalar(
+    ) -> Result<Option<Uuid>, DbError> {
+        let id: Option<Uuid> = sqlx::query_scalar(
             "SELECT public.epigraph_admit_pending_passkey_enrollment($1, $2, $3, $4)",
         )
         .bind(enrollment)

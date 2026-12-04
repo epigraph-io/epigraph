@@ -4091,10 +4091,11 @@ manager's synced passkey. It is anchored by a passkey they already hold:
   `/anchor/finish`, over a challenge that commits to the enrollment id, the
   pending credential's id and public key, and a server nonce. The API
   recomputes that challenge from the database rows, re-runs every anchor
-  check above, requires the anchor's signature counter to advance, and only
-  then admits the pending credential (recorded from its stored columns). The
-  admission writes a `platform.passkey_anchor_confirmed` row holding the
-  anchor's assertion. The same 15-minute enrollment covers both ceremonies.
+  check above, and only then hands the assertion to the admission, which
+  requires the anchor's signature counter to advance (under the anchor's row
+  lock) and admits the pending credential (recorded from its stored
+  columns). The admission writes a `platform.passkey_anchor_confirmed` row
+  holding the anchor's assertion and the nonce it was verified against. The same 15-minute enrollment covers both ceremonies.
   - **The page.** The registering device's page shows the fingerprint and a
     "Confirm with my existing passkey" button (a security key, or a phone
     through the browser's cross-device prompt). The same link opened on the
@@ -4107,7 +4108,10 @@ manager's synced passkey. It is anchored by a passkey they already hold:
     credential or another enrollment does not verify. Another passkey of the
     same person cannot confirm. An anchor revoked, or no longer trusted,
     after the registration leaves the credential pending and unadmittable
-    (`409 anchor_refused`).
+    (`409 anchor_refused`). An anchor whose signature counter did not advance
+    (a cloned anchor) is refused `403 counter_regressed` and audited as
+    `platform.passkey_counter_regressed` with the enrollment id; the
+    credential stays pending.
   - **Deploy order.** Apply 387 before the API binary that calls it. An older
     binary runs on 387 unchanged: it never holds a credential pending, so its
     anchored enrollments still complete in one ceremony until the new binary

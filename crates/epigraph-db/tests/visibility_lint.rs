@@ -1044,8 +1044,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE through 387's app-callable definer `epigraph_admit_pending_passkey_enrollment`: \
          the pending credential of one live enrollment, by id, recorded from its stored \
          columns after the API verified the anchor's assertion, consuming the enrollment. \
-         Every rule is the definer's and the tables' (ELV04 / ELV05 / 124's guards) and the \
-         audit row its own; nothing for a viewer to filter.",
+         Every rule is the definer's and the tables' (ELV04 / 124's guards; a counter that \
+         did not advance is returned as NULL and audited) and the audit rows its own; \
+         nothing for a viewer to filter.",
     ),
     (
         "ego.rs",

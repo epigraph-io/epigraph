@@ -4046,6 +4046,74 @@ async fn the_anchor_confirmation_is_bound_to_its_pending_credential(pool: PgPool
     assert_eq!(body["error"], "anchor_refused", "{body}");
 }
 
+/// An anchor confirmation that replays the anchor's signature counter (a
+/// cloned anchor) is refused AND AUDITED, as the ticket and act
+/// confirmations are: 403 `counter_regressed`, one
+/// `platform.passkey_counter_regressed` row naming the enrollment, nothing
+/// admitted and the credential still pending. CALIBRATION: the anchor's next
+/// confirmation, its counter advancing, admits it.
+///
+/// Fails on the code before this change at the audit row: the library
+/// refused the counter itself (403 `counter_regressed` too), so no row was
+/// written. Mutation: the finish refusing a counter that did not advance
+/// itself, before the admit (the old library check, as a route check) ->
+/// 403 and no row. 387's admit RAISING the refusal (500, no row) is pinned
+/// by `anchored_enrollment_pending_387.rs`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replayed_anchor_counter_is_refused_and_audited(pool: PgPool) {
+    let att = TestAttestation::new("Allowlisted");
+    let s = spawn(&pool, Some(anchored_rp(&att, true))).await;
+    let (p, hw) = attested_holder(&pool, &s, &att, "replay").await;
+    let mut hw = hw.counting();
+    let token = elevated_token_device_bound(&s, &pool, &p).await;
+    let act = register_act(&s, &p, &token, &mut hw).await;
+    let id = act_enrollment(&pool, p.person, act).await;
+    let mut synced = SoftAuthenticator::new(SYNCED_MODEL);
+    let (_, (status, body)) = enroll_on(&s, id, &mut synced, Value::clone).await;
+    assert_held_pending(status, &body);
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT k.sign_count FROM pending_admin_acts a \
+           JOIN person_authenticators k ON k.id = a.authenticator_id WHERE a.id = $1",
+    )
+    .bind(act)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        stored > 0,
+        "CALIBRATION: the act stored a counter: {stored}"
+    );
+
+    hw.set_counter(u32::try_from(stored - 1).unwrap()); // replays `stored`
+    let (status, body) = confirm_pending(&s, id, &mut hw).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "counter_regressed", "{body}");
+    assert_eq!(
+        events(
+            &pool,
+            "platform.passkey_counter_regressed",
+            "enrollment_id",
+            id
+        )
+        .await,
+        1,
+        "the refusal is audited"
+    );
+    assert_eq!(
+        passkey_rows(&pool, p.person).await.len(),
+        1,
+        "nothing admitted"
+    );
+
+    let (status, body) = confirm_pending(&s, id, &mut hw).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "CALIBRATION: the counter advances: {body}"
+    );
+    assert_eq!(passkey_rows(&pool, p.person).await.len(), 2);
+}
+
 /// A synced passkey anchors nothing THROUGH A CHAIN OF ACTS (P779-7): the
 /// synced passkey confirms an act on which a genuine attested hardware key is
 /// then registered (the attested ceremony admits it: it is real hardware);

@@ -17,8 +17,11 @@
 //!   the evidence and the anchor state the CALLER verified against (not the
 //!   stored one, which a later anchor challenge replaces); nothing is
 //!   admitted twice.
-//! * `the_admit_needs_a_live_anchor_whose_counter_advances`: ELV05 for a
-//!   counter that did not advance, ELV04 for a revoked anchor.
+//! * `the_admit_needs_a_live_anchor_whose_counter_advances`: a counter that
+//!   did not advance is refused by RETURNING NULL with one committed
+//!   `platform.passkey_counter_regressed` row each (nothing admitted, the
+//!   credential still pending, then admitted once the counter advances);
+//!   ELV04 for a revoked anchor.
 //! * `the_reader_serves_a_live_pending_credential_only`: on the application
 //!   role, with the anchor's counter.
 //! * `the_387_definers_are_owned_and_granted`.
@@ -258,7 +261,7 @@ async fn set_anchor_state(pool: &PgPool, enrollment: Uuid) -> Result<u64, sqlx::
     .await
 }
 
-async fn admit(pool: &PgPool, enrollment: Uuid, counter: i64) -> Result<Uuid, sqlx::Error> {
+async fn admit(pool: &PgPool, enrollment: Uuid, counter: i64) -> Result<Option<Uuid>, sqlx::Error> {
     admit_verified_against(pool, enrollment, counter, "n").await
 }
 
@@ -269,7 +272,7 @@ async fn admit_verified_against(
     enrollment: Uuid,
     counter: i64,
     nonce: &str,
-) -> Result<Uuid, sqlx::Error> {
+) -> Result<Option<Uuid>, sqlx::Error> {
     let nonce = nonce.to_string();
     as_app(pool, None, "", "", |mut conn| async move {
         let r = sqlx::query_scalar(
@@ -649,6 +652,7 @@ async fn a_pending_enrollment_admits_only_its_credential_through_the_admit(pool:
     // new anchor challenge has since replaced the stored state (nonce `n`).
     let admitted = admit_verified_against(&pool, en, 0, "verified")
         .await
+        .expect("the admit")
         .expect("CALIBRATION: the pending credential is admitted");
     let row: (Vec<u8>, String, bool, Option<Uuid>, Option<String>) = sqlx::query_as(
         "SELECT k.credential_id, k.attestation_format, k.backup_eligible, \
@@ -715,8 +719,13 @@ async fn a_pending_enrollment_admits_only_its_credential_through_the_admit(pool:
 }
 
 /// The admit refuses a counter that did not advance past the anchor's
-/// stored one (ELV05) and a revoked anchor (ELV04).
+/// stored one, and AUDITS it: it returns NULL (a RAISE would roll the audit
+/// row back) with one `platform.passkey_counter_regressed` row per refusal,
+/// committed, the anchor's counter unchanged and the credential still
+/// pending (CALIBRATION: admitted once the counter advances). It refuses a
+/// revoked anchor (ELV04).
 /// Mutations: the counter test removed -> the replayed counter is admitted;
+/// the refusal RAISED (as before) -> an error and no audit row;
 /// the revoked test removed -> 200's act-confirmer guard still refuses it,
 /// but as its own ELV04 (same code: the message differs; the revoke
 /// assertion holds either way, so this half pins the outcome, not the line).
@@ -728,15 +737,15 @@ async fn the_admit_needs_a_live_anchor_whose_counter_advances(pool: PgPool) {
     set_anchor_state(&pool, en)
         .await
         .expect("the anchor ceremony");
-    assert_code(
-        &admit(&pool, en, 5).await,
-        "ELV05",
-        "a counter that did not advance",
+    assert_eq!(
+        admit(&pool, en, 5).await.expect("refused, not raised"),
+        None,
+        "a counter that did not advance"
     );
-    assert_code(
-        &admit(&pool, en, 0).await,
-        "ELV05",
-        "a counter of 0 over a stored 5",
+    assert_eq!(
+        admit(&pool, en, 0).await.expect("refused, not raised"),
+        None,
+        "a counter of 0 over a stored 5"
     );
     let count: i64 =
         sqlx::query_scalar("SELECT sign_count FROM person_authenticators WHERE id = $1")
@@ -745,8 +754,42 @@ async fn the_admit_needs_a_live_anchor_whose_counter_advances(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(count, 5, "nothing changed");
+    assert_eq!(passkeys_of(&pool, e.person).await, vec![credential(1)]);
+    let audited: Vec<(Uuid, bool, serde_json::Value)> = sqlx::query_as(
+        "SELECT agent_id, success, details FROM security_events \
+          WHERE event_type = 'platform.passkey_counter_regressed' \
+            AND details->>'enrollment_id' = $1 \
+          ORDER BY (details->>'asserted_counter')::bigint DESC",
+    )
+    .bind(en.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited.len(),
+        2,
+        "one committed audit row per refusal: {audited:?}"
+    );
+    let (agent, success, details) = &audited[0];
+    assert_eq!((*agent, *success), (e.person, false));
+    assert_eq!(details["authenticator_id"], e.passkey.to_string());
+    assert_eq!(details["stored_counter"], 5);
+    assert_eq!(details["asserted_counter"], 5);
+    let still_pending: bool = sqlx::query_scalar(
+        "SELECT pending_at IS NOT NULL AND consumed_at IS NULL \
+           FROM passkey_enrollments WHERE id = $1",
+    )
+    .bind(en)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(still_pending, "the credential stays pending");
+    admit(&pool, en, 6)
+        .await
+        .expect("the admit")
+        .expect("CALIBRATION: an advancing counter admits it");
 
-    let en2 = act_enrollment(&pool, &e, 6).await;
+    let en2 = act_enrollment(&pool, &e, 7).await;
     set_pending(&pool, en2, 3).await.expect("pending");
     set_anchor_state(&pool, en2)
         .await
@@ -758,13 +801,11 @@ async fn the_admit_needs_a_live_anchor_whose_counter_advances(pool: PgPool) {
     )
     .await
     .expect("revoke the anchor");
-    assert_code(&admit(&pool, en2, 7).await, "ELV04", "a revoked anchor");
-    assert_code(
-        &admit(&pool, en, 6).await,
-        "ELV04",
-        "a revoked anchor, the first enrollment",
+    assert_code(&admit(&pool, en2, 8).await, "ELV04", "a revoked anchor");
+    assert_eq!(
+        passkeys_of(&pool, e.person).await,
+        vec![credential(1), credential(2)]
     );
-    assert_eq!(passkeys_of(&pool, e.person).await, vec![credential(1)]);
 }
 
 /// `(credential_id, attestation_format, anchor_challenge_state,
@@ -804,7 +845,10 @@ async fn the_reader_serves_a_live_pending_credential_only(pool: PgPool) {
         Some((credential(2), "none".to_string(), None, Some(4)))
     );
     set_anchor_state(&pool, en).await.unwrap();
-    admit(&pool, en, 5).await.expect("admitted");
+    admit(&pool, en, 5)
+        .await
+        .expect("the admit")
+        .expect("admitted");
     assert_eq!(read(en).await, None, "consumed");
     assert_eq!(read(Uuid::new_v4()).await, None, "unknown");
 }

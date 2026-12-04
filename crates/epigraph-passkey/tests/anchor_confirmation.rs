@@ -7,8 +7,10 @@
 //!   computed independently), and the public key enters in a pinned byte form;
 //! * an assertion made for one pending credential, or one enrollment, or one
 //!   nonce, admits nothing for another;
-//! * only the anchor's key verifies it, its counter must advance, and the
-//!   anchor must still anchor (`check_anchor` re-run).
+//! * only the anchor's key verifies it, and the anchor must still anchor
+//!   (`check_anchor` re-run); its signature counter is left to the caller
+//!   (the database compares it under the anchor's row lock and audits a
+//!   regression, migration 387).
 //!
 //! Every test names the mutation of `src/` it was run against.
 
@@ -251,11 +253,11 @@ async fn the_confirmation_admits_only_the_credential_and_enrollment_it_names() {
         );
     };
     refused(
-        rp.finish_anchor_confirmation(enrollment, &anchor, 0, &theirs, &state, &response),
+        rp.finish_anchor_confirmation(enrollment, &anchor, &theirs, &state, &response),
         "another pending credential",
     );
     refused(
-        rp.finish_anchor_confirmation(Uuid::new_v4(), &anchor, 0, &mine, &state, &response),
+        rp.finish_anchor_confirmation(Uuid::new_v4(), &anchor, &mine, &state, &response),
         "another enrollment",
     );
     let other_nonce = json!({
@@ -264,12 +266,12 @@ async fn the_confirmation_admits_only_the_credential_and_enrollment_it_names() {
         "nonce": URL_SAFE_NO_PAD.encode([0x43_u8; ANCHOR_NONCE_LEN]),
     });
     refused(
-        rp.finish_anchor_confirmation(enrollment, &anchor, 0, &mine, &other_nonce, &response),
+        rp.finish_anchor_confirmation(enrollment, &anchor, &mine, &other_nonce, &response),
         "a stored state with another nonce",
     );
 
     let a = rp
-        .finish_anchor_confirmation(enrollment, &anchor, 0, &mine, &state, &response)
+        .finish_anchor_confirmation(enrollment, &anchor, &mine, &state, &response)
         .expect("CALIBRATION: the anchor's confirmation of its own credential verifies");
     assert_eq!(a.credential_id, reg.credential_id);
     let (credential, key) = mine.commitment().unwrap();
@@ -283,16 +285,14 @@ async fn the_confirmation_admits_only_the_credential_and_enrollment_it_names() {
 /// Only the ANCHOR's key confirms: another hardware passkey of the same
 /// person (its own valid assertion over the very same challenge) is refused,
 /// because the challenge is verified against the anchor's stored credential
-/// only. Its counter must advance past the stored one. A state of another
-/// kind is unusable. With the anchored path off, or an anchor that no
-/// longer anchors (revoked), nothing is confirmed.
+/// only. A state of another kind is unusable. With the anchored path off, or
+/// an anchor that no longer anchors (revoked), nothing is confirmed. The
+/// counter is reported, not judged: the database compares it.
 /// Mutations: `finish_anchor_confirmation` building the library state from
 /// the served credentials of the stored state -> the other key verifies;
-/// `start_authentication_inner(.., false)` -> `true` at the finish -> the
-/// replayed counter verifies; the `check_anchor` re-run removed -> the
-/// revoked anchor confirms.
+/// the `check_anchor` re-run removed -> the revoked anchor confirms.
 #[tokio::test]
-async fn only_a_live_anchor_with_an_advancing_counter_confirms() {
+async fn only_a_live_anchor_confirms() {
     let att = TestAttestation::new("Allowlisted");
     let rp_on = rp(&att, true);
     let (hw, reg) = hardware(&rp_on, &att).await;
@@ -311,7 +311,7 @@ async fn only_a_live_anchor_with_an_advancing_counter_confirms() {
         .start_anchor_confirmation(enrollment, &other_anchor, &p, &nonce)
         .unwrap();
     let by_other = other.authenticate(ORIGIN, options).await;
-    let r = rp_on.finish_anchor_confirmation(enrollment, &anchor, 0, &p, &state, &by_other);
+    let r = rp_on.finish_anchor_confirmation(enrollment, &anchor, &p, &state, &by_other);
     assert!(matches!(r, Err(PasskeyError::Refused(_))), "{r:?}");
 
     let (options, state) = rp_on
@@ -319,32 +319,27 @@ async fn only_a_live_anchor_with_an_advancing_counter_confirms() {
         .unwrap();
     let response = hw.authenticate(ORIGIN, options).await;
     let counter = 2; // the act confirmation asserted 1
-    let r = rp_on.finish_anchor_confirmation(enrollment, &anchor, counter, &p, &state, &response);
-    assert!(
-        matches!(r, Err(PasskeyError::CounterRegressed)),
-        "a counter that did not advance: {r:?}"
-    );
     let wrong_kind = json!({"v": 1, "kind": "anchored", "nonce": state["nonce"]});
-    let r = rp_on.finish_anchor_confirmation(enrollment, &anchor, 1, &p, &wrong_kind, &response);
+    let r = rp_on.finish_anchor_confirmation(enrollment, &anchor, &p, &wrong_kind, &response);
     assert!(matches!(r, Err(PasskeyError::State(_))), "{r:?}");
 
     let revoked = ActAnchor {
         anchor_revoked: true,
         ..anchor.clone()
     };
-    let r = rp_on.finish_anchor_confirmation(enrollment, &revoked, 1, &p, &state, &response);
+    let r = rp_on.finish_anchor_confirmation(enrollment, &revoked, &p, &state, &response);
     assert!(matches!(r, Err(PasskeyError::Anchor(_))), "{r:?}");
     let rp_off = rp(&att, false);
-    let r = rp_off.finish_anchor_confirmation(enrollment, &anchor, 1, &p, &state, &response);
+    let r = rp_off.finish_anchor_confirmation(enrollment, &anchor, &p, &state, &response);
     assert!(matches!(r, Err(PasskeyError::Config(_))), "{r:?}");
     assert!(rp_off
         .start_anchor_confirmation(enrollment, &anchor, &p, &nonce)
         .is_err());
 
     let a = rp_on
-        .finish_anchor_confirmation(enrollment, &anchor, 1, &p, &state, &response)
-        .expect("CALIBRATION: the live anchor, its counter past the stored one");
-    assert_eq!(a.counter, counter);
+        .finish_anchor_confirmation(enrollment, &anchor, &p, &state, &response)
+        .expect("CALIBRATION: the live anchor");
+    assert_eq!(a.counter, counter, "the asserted counter, for the database");
 }
 
 fn hex(b: &[u8]) -> String {

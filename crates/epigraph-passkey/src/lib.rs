@@ -911,9 +911,14 @@ impl Passkeys {
     /// `response` must be an assertion, with user verification, BY THE ANCHOR
     /// (its credential id and the backup-eligible flag it registered with),
     /// over [`anchor_challenge`] recomputed from the enrollment id, `pending`
-    /// (as the database holds it) and the nonce in `state`, with the
-    /// signature counter past `anchor_sign_count` (the anchor's stored one).
+    /// (as the database holds it) and the nonce in `state`.
     /// [`Self::check_anchor`] is re-run first.
+    ///
+    /// The signature counter is left to the CALLER, as
+    /// [`Self::start_authentication_deferring_counter`] leaves it: the
+    /// returned [`Assertion::counter`] is compared with the anchor's stored
+    /// counter by the database under the anchor's row lock (migration 387's
+    /// admit), which audits a regression; a refusal here could not.
     ///
     /// A `state` stored for another pending credential, or a response signed
     /// over any other challenge, does not verify: the challenge the library
@@ -922,14 +927,12 @@ impl Passkeys {
     /// # Errors
     /// [`PasskeyError::Config`], [`PasskeyError::Anchor`],
     /// [`PasskeyError::State`] (no usable nonce), the library's refusal
-    /// ([`PasskeyError::Refused`], [`PasskeyError::UserNotVerified`],
-    /// [`PasskeyError::CounterRegressed`]), or
+    /// ([`PasskeyError::Refused`], [`PasskeyError::UserNotVerified`]), or
     /// [`PasskeyError::NotTheAnchor`].
     pub fn finish_anchor_confirmation(
         &self,
         enrollment: Uuid,
         anchor: &ActAnchor,
-        anchor_sign_count: u32,
         pending: &PendingCredential,
         state: &Value,
         response: &Value,
@@ -954,10 +957,10 @@ impl Passkeys {
         let (_, library) = self.start_authentication_inner(
             &[StoredPasskey {
                 passkey: anchor.anchor_passkey.clone(),
-                sign_count: anchor_sign_count,
+                sign_count: 0,
             }],
             Some(&challenge),
-            false,
+            true,
         )?;
         let a = self.finish_authentication(response, &library)?;
         if a.credential_id != anchor.anchor_credential_id {

@@ -72,8 +72,9 @@
 --     keyed by the enrollment id like 124's `epigraph_enrollment_for_ceremony`.
 --     One row only while the enrollment is live and holds a pending
 --     credential: that credential, the anchor state, and the ANCHOR's stored
---     signature counter (so the API can refuse a counter that did not
---     advance; 200's reader serves no counter). It enumerates nothing.
+--     signature counter (informational: (h) is what compares it, under the
+--     anchor's row lock; 200's reader serves no counter). It enumerates
+--     nothing.
 -- (g) `epigraph_set_passkey_enrollment_pending(enrollment, credential id,
 --     credential, aaguid, format, backup-eligible)` and
 --     `epigraph_set_enrollment_anchor_challenge(enrollment, state)`:
@@ -81,12 +82,19 @@
 --     already registered is refused at the pending write (23505, as the
 --     completion's unique key would refuse it later).
 -- (h) `epigraph_admit_pending_passkey_enrollment(enrollment, anchor counter,
---     evidence, anchor state) -> uuid`: app-callable. Under the enrollment's row lock, and
---     the anchor's (the act's confirming passkey, which must be live:
---     ELV04): the anchor's counter must advance past its stored one unless
---     both are 0 (ELV05, as 125's and 130's confirmations refuse it); the
---     anchor's use is recorded (`last_used_at`, `sign_count`, through 124's
---     update guard); the passkey is INSERTED FROM THE PENDING COLUMNS (never
+--     evidence, anchor state) -> uuid`: app-callable. Under the
+--     enrollment's row lock, and the anchor's (the act's confirming passkey,
+--     which must be live: ELV04): the anchor's counter must advance past its
+--     stored one unless both are 0. The counter is this function's to judge,
+--     not the API library's (which reports it, as for 125's and 130's
+--     confirmations): a counter that did not advance (a cloned anchor, or a
+--     race with another use of it) is REFUSED AND AUDITED: one
+--     `platform.passkey_counter_regressed` row (125's and 130's shape, with
+--     the enrollment and the act), nothing else changes (the credential
+--     stays pending, the enrollment live), and the function RETURNS NULL, so
+--     the audit row commits with the refusal (a RAISE would roll it back).
+--     Otherwise the anchor's use is recorded (`last_used_at`, `sign_count`,
+--     through 124's update guard); the passkey is INSERTED FROM THE PENDING COLUMNS (never
 --     from the caller), which consumes the enrollment (124's audit trigger,
 --     `platform.passkey_registered`) and passes 200's and 285's triggers as
 --     any act enrollment does; and ONE `platform.passkey_anchor_confirmed`
@@ -99,7 +107,7 @@
 --     not the stored one: a new anchor challenge stored between the API's
 --     read and this admit replaces the stored nonce, and the undo drops the
 --     column, so only the event keeps the nonce the signature is over.
---     Returns the passkey's id.
+--     Returns the passkey's id (NULL: the counter refusal above).
 --
 -- WHAT THE DATABASE DOES NOT DECIDE: it cannot verify a signature. The API
 -- verifies the anchor's assertion before (h); a holder of the REQUEST DSN and
@@ -491,10 +499,19 @@ BEGIN
     END IF;
     IF (p_anchor_counter <> 0 OR v_anchor.sign_count <> 0)
        AND p_anchor_counter <= v_anchor.sign_count THEN
-        RAISE EXCEPTION 'ELV05: enrollment %: the anchor''s signature counter did not advance '
-                        '(% -> %); the credential may be cloned', p_enrollment,
-                        v_anchor.sign_count, p_anchor_counter
-            USING ERRCODE = 'ELV05';
+        -- Refused and audited, not raised: a RAISE would roll the audit row
+        -- back (125's and 130's confirmations return their refusal the same
+        -- way). The credential stays pending and the enrollment live.
+        INSERT INTO public.security_events (event_type, agent_id, success, details)
+        VALUES ('platform.passkey_counter_regressed', v_anchor.person_agent_id, false,
+                pg_catalog.jsonb_build_object(
+                    'authenticator_id', v_anchor.id,
+                    'person', v_anchor.person_agent_id,
+                    'stored_counter', v_anchor.sign_count,
+                    'asserted_counter', p_anchor_counter,
+                    'enrollment_id', v_en.id,
+                    'act_id', v_en.act_id));
+        RETURN NULL;
     END IF;
     UPDATE public.person_authenticators
        SET last_used_at = pg_catalog.now(), sign_count = p_anchor_counter

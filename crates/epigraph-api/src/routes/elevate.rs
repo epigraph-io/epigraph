@@ -41,7 +41,11 @@
 //! is recomputed from the rows at the finish, the anchor must still anchor
 //! the enrollment, and only then does migration 387's admit definer record
 //! the pending credential (from its stored columns) with the assertion as
-//! evidence. A pending credential is in no `person_authenticators` row, so it
+//! evidence. As for the ticket and act confirmations below, the anchor's
+//! signature counter is the definer's to check (under the anchor's row
+//! lock): a counter that did not advance is refused (403
+//! `counter_regressed`) with a `platform.passkey_counter_regressed` row, and
+//! the credential stays pending. A pending credential is in no `person_authenticators` row, so it
 //! elevates and confirms nothing. The page shows the pending credential's
 //! fingerprint on both devices.
 //!
@@ -899,9 +903,11 @@ fn no_pending_passkey() -> Response {
 /// over the challenge RECOMPUTED from the enrollment id, the credential
 /// pending on it NOW and the stored nonce
 /// (`Passkeys::finish_anchor_confirmation`: by the anchor, with user
-/// verification, its counter past the stored one), then admit the pending
-/// credential through migration 387's definer, which records it from the
-/// pending columns and keeps the assertion, and the anchor state (nonce) it
+/// verification), then admit the pending credential through migration 387's
+/// definer, which checks the anchor's counter under its row lock (a counter
+/// that did not advance: 403 `counter_regressed`, audited, nothing
+/// admitted), records the credential from the pending columns and keeps the
+/// assertion, and the anchor state (nonce) it
 /// was verified against, as evidence. Answers as the
 /// one-ceremony finish did (`passkey_id`, `aaguid`, `attestation_format`,
 /// `anchored_by`).
@@ -944,16 +950,9 @@ pub async fn enroll_anchor_finish(
     }) else {
         return anchor_unavailable();
     };
-    let Some(sign_count) = pending
-        .anchor_sign_count
-        .and_then(|c| u32::try_from(c).ok())
-    else {
-        return internal("read the anchor's counter", &"absent or out of range");
-    };
     let a = match rp.finish_anchor_confirmation(
         id,
         &anchor,
-        sign_count,
         &pending_credential(&pending),
         &stored,
         &response,
@@ -972,7 +971,6 @@ pub async fn enroll_anchor_finish(
                     return anchor_unavailable();
                 }
                 PasskeyError::NotTheAnchor(_) => (StatusCode::FORBIDDEN, "not_the_anchor"),
-                PasskeyError::CounterRegressed => (StatusCode::FORBIDDEN, "counter_regressed"),
                 PasskeyError::UserNotVerified => (StatusCode::BAD_REQUEST, "user_not_verified"),
                 PasskeyError::State(_) => (StatusCode::BAD_REQUEST, "ceremony_state_unusable"),
                 PasskeyError::Malformed { .. } => (StatusCode::BAD_REQUEST, "malformed_response"),
@@ -989,7 +987,23 @@ pub async fn enroll_anchor_finish(
     // recomputes the challenge): the stored one may be replaced by a new
     // anchor challenge before the admit, and the undo drops it.
     match PasskeyCeremony::admit(&mut conn, id, i64::from(a.counter), &a.evidence, &stored).await {
-        Ok(passkey_id) => {
+        Ok(None) => {
+            // The definer refused the anchor's counter (it did not advance:
+            // a cloned anchor, or a race with another use) and audited it.
+            tracing::warn!(
+                target: "elevate.enroll",
+                enrollment = %id,
+                act = %anchor.act_id,
+                counter = a.counter,
+                "anchor confirmation refused: the anchor's signature counter did not advance"
+            );
+            json_error(
+                StatusCode::FORBIDDEN,
+                "counter_regressed",
+                "the anchor's signature counter did not advance; the passkey stays pending",
+            )
+        }
+        Ok(Some(passkey_id)) => {
             // As the one-ceremony finish answered: the act a `none` passkey
             // holds through; one recorded attested stands on its own.
             let anchored_by = (pending.attestation_format == "none").then_some(anchor.act_id);
