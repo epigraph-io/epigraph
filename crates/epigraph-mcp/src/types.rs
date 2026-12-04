@@ -3348,11 +3348,10 @@ pub struct IngestDocumentResponse {
     pub claims_missing_bba: Option<usize>,
     /// Atoms this ingest converged on that carried no BBA of their own,
     /// typically because an earlier ingest's DS half was lost, and that this
-    /// ingest queued for one. Only the ingesting agent's own atoms qualify,
-    /// and in a private or team ingest only its non-public atoms in the
-    /// ingest's own group: a public atom, or another agent's, is never given
-    /// a BBA by a document converging onto it. Such a retry still reports
-    /// `already_ingested`.
+    /// ingest queued for one. No ingest gives another agent's atom one. A
+    /// private or team ingest gives one only to the agent's non-public atoms
+    /// in the ingest's own group, never to a public atom. Such a retry still
+    /// reports `already_ingested`.
     pub atom_bbas_backfilled: usize,
     /// Claims this ingest RESOLVED TO (content-addressed convergence onto a row
     /// that already existed) but could not tag with the document's labels (its

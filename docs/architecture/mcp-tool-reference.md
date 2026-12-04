@@ -34,10 +34,10 @@ dropped connection, a failed commit), the atoms are stored without a mass
 function and `claims_missing_bba` counts them. Re-ingesting the same document
 as the same agent, into the same scope, gives each such atom its mass
 function: `atom_bbas_backfilled` counts them, and the retry still reports
-`already_ingested: true`. Only the ingesting agent's own atoms are repaired,
-and in a private or team ingest only its non-public atoms in the ingest's own
-group: a public atom, or another agent's, never gets a mass function from a
-document converging onto it, and a retracted one is never re-added. The
+`already_ingested: true`. No ingest repairs another agent's atom. A private or
+team ingest repairs only the agent's non-public atoms in the ingest's own
+group, never a public atom (its mass function would be public). A retracted
+mass function is never re-added. The
 repair covers atom mass functions only. An epistemic edge (`supports`,
 `contradicts`, ...) whose source atom had no belief when it was written stays
 unwired after the retry, and `claims_missing_bba` does not count it.
@@ -298,8 +298,8 @@ author identities.
 **Atomicity and idempotence.** All-or-nothing: on any error nothing is
 written, and a refusal writes nothing. A `relationships[]` path that names no
 node of the extraction is refused with INVALID_PARAMS, listing each such path,
-rather than skipped (the same rule, and the same refusal, on
-`POST /api/v1/workflows/ingest`). Re-ingesting the same
+rather than skipped. `POST /api/v1/workflows/ingest` applies the same rule and
+answers 400 with the same message. Re-ingesting the same
 `canonical_name` + `generation` is a no-op: it writes nothing at all, not
 even the goal embedding.
 
