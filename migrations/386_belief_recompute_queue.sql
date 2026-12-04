@@ -16,11 +16,21 @@
 -- inadmissible) leaves the cache as it was until an operator lists the claim
 -- for `recompute_claim_belief`. There was no list to give it.
 --
--- This file makes the debt durable: every write that can move a claim's fold
--- leaves the claim in `belief_recompute_queue`, in the writer's own
--- transaction, and `recompute_claim_belief --from-queue` (the maintenance
+-- This file makes the debt durable for the two inputs that move a fold most
+-- often: a write of a claim's BBAs (`mass_functions`) or of a belief-moving
+-- edge into it leaves the claim in `belief_recompute_queue`, in the writer's
+-- own transaction, and `recompute_claim_belief --from-queue` (the maintenance
 -- timer, deploy/systemd/epigraph-recompute-belief.*) refolds and dequeues it.
--- Triggers, not writer code, so no write path can forget.
+-- Triggers, not writer code, so no writer of THOSE two tables can forget.
+--
+-- NOT COVERED (no trigger here): the other inputs of the cache-admissibility
+-- predicate (`derivation_scope::cache_admissible_predicate`): the claim's own
+-- `visibility` and `owner_group_id`, an edge source claim's, an evidence
+-- row's, `frames.properties` and the belief profile overrides. A write that
+-- changes only one of those (a re-tenant of claims or evidence, say) can move
+-- what a fold admits and queues nothing. Harmless while the request path still
+-- refolds the claims it writes; it must be closed before the queue becomes the
+-- only refresh path (backlog d67397eb's follow-up PRs).
 --
 -- ===================================================================
 -- 2. WHAT

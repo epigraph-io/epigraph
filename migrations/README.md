@@ -6136,7 +6136,9 @@ the commit that closes it. No block is open.
   never fails 40001 on the queue and writers never wait on each other there. The drain (one
   transaction per claim: one row `FOR UPDATE SKIP LOCKED`, then every visible row of that claim, the
   claim `FOR UPDATE NOWAIT`, recompute, delete BY ID exactly the rows it took) therefore never
-  deletes the row of a writer that commits after the take. Registered in `tenancy_backfill`'s deferred-definer and EXECUTE
+  deletes the row of a writer that commits after the take. NOT covered: a write that changes only
+  another cache-admissibility input (the claim's, an edge source's or an evidence row's tenancy,
+  `frames.properties`, the profile overrides) queues nothing. Registered in `tenancy_backfill`'s deferred-definer and EXECUTE
   registers. Pinned by `epigraph-db/tests/belief_recompute_queue.rs` (the application-role write
   and refusals, every trigger arm, the repository on the maintenance role) and the drain suite
   above (the BBA and edge writer races, `busy`, `gone`, `--limit`, the wave file); the
