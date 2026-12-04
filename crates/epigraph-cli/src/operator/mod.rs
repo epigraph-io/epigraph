@@ -194,6 +194,12 @@
 //!   ingest provenance), re-pointing each work's `asserts` edges and ingest
 //!   records with their markers kept; `reverse-split-paper` undoes it.
 //!
+//! And a paper's title and journal (backlog 75b37199; see [`paper_correct`]):
+//!
+//! * `paper-correct --paper <id> [--title T] [--journal J] --reason R` — call
+//!   migration 376's audited definer `epigraph_correct_paper_metadata`; the
+//!   dry run calls it and rolls back.
+//!
 //! And the declared per-agent write scopes (migration 356, backlog 4331effc;
 //! see [`agent_scopes`]):
 //!
@@ -256,6 +262,7 @@ pub mod human;
 pub mod legacy;
 pub mod link;
 pub mod manifest;
+pub mod paper_correct;
 pub mod passkey;
 pub mod privatization;
 pub mod reciprocal_edges;
