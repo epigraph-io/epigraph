@@ -59,7 +59,11 @@ pub enum EdgeFactorOutcome {
     Vacuous,
     /// BBA materialized. The target's cache is refolded on `binary_truth`
     /// when that frame owns it (`cache_owner_frame_for_claim`); a compound,
-    /// or a claim whose cache another frame owns, keeps its cache.
+    /// or a claim whose cache another frame owns, keeps its cache. So does
+    /// a target whose FIRST wire stored a BBA the derivation scope rule keeps
+    /// out of its cache (a source or edge narrower than the target): that
+    /// row cannot be in the cache, so the wire refolds nothing (backlog
+    /// d96bf019).
     Wired,
 }
 
@@ -118,6 +122,12 @@ pub async fn auto_wire_ds_for_edge(
     FrameRepository::assign_claim(&mut *conn, target_id, frame_id, Some(0))
         .await
         .map_err(|e| format!("assign_claim: {e}"))?;
+    // Whether the edge carried a BBA before this store (a re-wire, e.g. the
+    // factor backfill rewriting its row in place). Read before the store, so
+    // the refold gate below can tell a re-wire from a first wire.
+    let rewire = MassFunctionRepository::exists_for_edge(&mut *conn, viewer, edge_id)
+        .await
+        .map_err(|e| format!("exists_for_edge: {e}"))?;
     // Phase 1a (issue #197): the locality classification [`finish_edge_bba`]
     // computed is persisted into a dedicated column. The current combine path
     // still reads `source_strength` (already composed with the locality
@@ -126,7 +136,7 @@ pub async fn auto_wire_ds_for_edge(
     //
     // Keyed on the edge's own slot (migration 267, backlog 1777638e), not on a
     // pseudo-perspective row: one BBA per (target, frame, signer, edge).
-    MassFunctionRepository::store_in_slot(
+    let stored_id = MassFunctionRepository::store_in_slot(
         &mut *conn,
         target_id,
         frame_id,
@@ -142,6 +152,37 @@ pub async fn auto_wire_ds_for_edge(
     )
     .await
     .map_err(|e| format!("store BBA: {e}"))?;
+
+    // A FIRST wire whose BBA may not enter the target's cache refolds nothing
+    // (backlog d96bf019). The derivation scope rule (R-22) keeps the row out
+    // of every fold of the cache: here its source claim or its edge is
+    // narrower than the target (a group-private source wired onto a public
+    // claim). The cache cannot have been folded from a row that did not exist
+    // before this call, so the row changes nothing in it. A refold here could
+    // only do harm: when the target had no other admissible input, ruling
+    // R-80's vacate (`VacateGate::ClaimWide`) read the new row as the cache's
+    // only input and replaced the cache with full ignorance (Bel 0, Pl 1,
+    // BetP 0.5). That dropped a believed claim to vacuous on one edge, and
+    // told every reader of the claim that a hidden edge had just been wired.
+    // A RE-wire still refolds below: the row it rewrote may have been folded
+    // while it was admissible, so the cache must drop it now.
+    if !rewire
+        && epigraph_db::repos::derivation_scope::DerivationScopeRepository::cache_admissible(
+            &mut *conn,
+            &[stored_id],
+        )
+        .await
+        .map_err(|e| format!("derivation scope read: {e}"))?
+        .is_empty()
+    {
+        tracing::debug!(
+            edge = %edge_id,
+            target = %target_id,
+            "edge BBA stored; it may not enter the target's cache (derivation scope), \
+             so the cache is left as it was"
+        );
+        return Ok(EdgeFactorOutcome::Wired);
+    }
 
     // Refold the target's cache ONLY WHEN `binary_truth` OWNS IT (backlog
     // d33a5c9f). The cache is ONE frame's fold, the one

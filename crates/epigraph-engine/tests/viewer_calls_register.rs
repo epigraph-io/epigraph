@@ -255,11 +255,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["record_divergence"],
     ),
     // derive (the source interval and its locality) + write (the frame
-    // assignment and the BBA in the edge's slot) + calibration.
+    // assignment and the BBA in the edge's slot) + calibration + keyed (the
+    // stored row's cache admissibility, R-22's viewer-free rule).
     (
         "edge_factor.rs",
         "auto_wire_ds_for_edge",
         &[
+            "DerivationScopeRepository::cache_admissible",
             "FrameRepository::assign_claim",
             "MassFunctionRepository::store_in_slot",
             "edge_intra_locality_factor",
