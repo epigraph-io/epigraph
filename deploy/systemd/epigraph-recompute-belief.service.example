@@ -1,0 +1,57 @@
+# EpiGraph belief recompute queue drain (recompute_claim_belief --from-queue,
+# epigraph-cli).
+#
+# A TEMPLATE: nothing in this repository installs it. Copy it, replace the
+# placeholders (the binary path, the service user, the environment file, the
+# disk gate's data-volume path and backup check) and install it by hand,
+# without the `.example` suffix, as
+# /etc/systemd/system/epigraph-recompute-belief.service (docs/deploy.md,
+# step 10).
+#
+# Triggers on mass_functions and on belief-moving edges queue every claim whose
+# cached belief a write may have moved (migration 386); each run recomputes the
+# claims queued before it started, oldest first, and dequeues them. A claim
+# whose row a writer holds is left queued for the next run (`busy:`, not a
+# failure). No request-serving process runs this.
+#
+# The environment file (0600, owned by root) holds MAINTENANCE_DATABASE_URL and
+# DATABASE_URL (the same database), and EPIGRAPH_API_URL: a writing run first
+# compares its belief modes with the API's /health and refuses (exit 3) when
+# they differ or cannot be read. Run it with the API's belief-mode variables.
+#
+# --disk-path must be a path on the database's data volume that this user can
+# stat, and --disk-check-cmd the backup and archive health check (exit 0 =
+# healthy); the gate runs before every batch and stops the run (exit 4) when
+# either fails. Each run with work writes its wave file to the state directory
+# (`restore_belief_cache --from <file>` undoes that run); nothing prunes those
+# files, so add a retention (systemd-tmpfiles, say).
+
+[Unit]
+Description=EpiGraph belief recompute queue drain
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=epigraph-maintenance
+Group=epigraph-maintenance
+EnvironmentFile=/etc/epigraph/maintenance.env
+Environment=RUST_LOG=info
+StateDirectory=epigraph-belief-waves
+ExecStart=/usr/local/bin/recompute_claim_belief --from-queue --limit 20000 --disk-path /var/lib/postgresql --disk-check-cmd /usr/local/bin/epigraph-backup-check --snapshot-dir /var/lib/epigraph-belief-waves --wave belief-recompute-queue
+# Exit 2 (a claim's recompute failed; it stays queued), 3 (the mode check
+# refused, or a wave record could not be written) and 4 (the disk gate) are
+# failures: never add them to SuccessExitStatus=.
+TimeoutStartSec=30min
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077

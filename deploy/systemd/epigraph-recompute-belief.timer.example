@@ -1,0 +1,22 @@
+# Runs epigraph-recompute-belief.service every five minutes. A TEMPLATE: see
+# the service file and docs/deploy.md step 10. Install it without the
+# `.example` suffix, as /etc/systemd/system/epigraph-recompute-belief.timer.
+#
+# A calendar timer, not the OnUnitInactiveSec= of the other drains: a cached
+# belief is stale for at most one interval plus the drain's own time, and the
+# interval is the bound that matters here. systemd does not start the oneshot
+# again while a run is still active, so a long drain is never overlapped by
+# the timer; the queue's row locks (FOR UPDATE SKIP LOCKED) keep a
+# hand-started run beside it from taking the same claim.
+
+[Unit]
+Description=Run the EpiGraph belief recompute queue drain every five minutes
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+AccuracySec=30s
+Unit=epigraph-recompute-belief.service
+
+[Install]
+WantedBy=timers.target
