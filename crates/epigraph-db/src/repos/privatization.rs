@@ -3598,6 +3598,18 @@ impl PrivatizationRepository {
     /// completeness check refuses loudly, rather than one that is too large,
     /// which nothing would catch.
     ///
+    /// # Only the items the plan's target group still owns
+    ///
+    /// The item set is frozen when the plan is created, but a claim's owner
+    /// can change after the plan is applied (an operator re-own, or another
+    /// group's restrict plan whose frozen set overlaps: its apply moves a row
+    /// whatever group holds it). The disclosure is authorised for the TARGET
+    /// group's admins, over the TARGET group's rows, so a frozen item another
+    /// group owns now is not served: its plaintext is that group's, and a seal
+    /// of it would put it under the wrong group's key, which
+    /// [`Self::seal_claims_conn`] refuses. Its version and evidence rows are
+    /// read for the served heads only, so they are not served either.
+    ///
     /// # Paging is keyset, on `claims.id`
     ///
     /// `after` is exclusive. An OFFSET page over a set that a concurrent seal is
@@ -3620,8 +3632,10 @@ impl PrivatizationRepository {
               FROM public.claims c
               JOIN public.privatization_plan_items i
                 ON i.entity_id = c.id AND i.kind = 'claim'
+              JOIN public.privatization_plans p ON p.id = i.plan_id
              WHERE i.plan_id = $1
                AND ($2::uuid IS NULL OR c.id > $2)
+               AND c.owner_group_id = p.target_group_id
                /* {VISIBILITY:c} */
              ORDER BY c.id
              LIMIT $3
@@ -3928,6 +3942,18 @@ impl PrivatizationRepository {
     /// digest becomes an id-derived sentinel, which a signature would not
     /// describe. [`Self::unseal_claims_conn`] restores the originals.
     ///
+    /// # Owner: only the sealing group's own claims (backlog e06b0444)
+    ///
+    /// Every claim of `items` must be owned by `group_id`, checked after the
+    /// row locks below, or the whole call is refused (`DbError::Conflict`) and
+    /// nothing is written. This connection passes row security, so migration
+    /// 232's binding of a `claim_encryption` row to its claim's owner admits
+    /// anything here; without the check a claim another group came to own
+    /// after the plan was applied would be sealed under the plan's group key
+    /// (one the owner's members hold no share of), its plaintext served to the
+    /// plan group's admins first by the manifest
+    /// ([`Self::seal_manifest_page_conn`], which leaves such a claim out).
+    ///
     /// # Ordering: restrict first, then seal
     ///
     /// Statement 1 fires `claim_encryption_no_public_sealed` (migration 081,
@@ -3993,6 +4019,32 @@ impl PrivatizationRepository {
         let items = ordered;
         let claim_ids: Vec<Uuid> = items.iter().map(|i| i.claim_id).collect();
         Self::lock_claims_in_id_order_conn(conn, &claim_ids).await?;
+        // Every claim is `group_id`'s, read under the lock just taken, so no
+        // re-own can land between this check and the writes (see "Owner"
+        // above). An id with no row is left to the foreign key, as before.
+        let foreign: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
+            r"
+            SELECT c.id FROM public.claims c
+             WHERE c.id = ANY($1) AND c.owner_group_id IS DISTINCT FROM $2
+             ORDER BY c.id
+            ",
+        )
+        .bind(&claim_ids)
+        .bind(group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        if !foreign.is_empty() {
+            return Err(DbError::Conflict {
+                reason: format!(
+                    "{} of the claims in this seal are not owned by the sealing group (first: \
+                     {}); a claim is sealed only under its owner group's key, so nothing was \
+                     sealed",
+                    foreign.len(),
+                    foreign[0]
+                ),
+            });
+        }
         let content_cts: Vec<Vec<u8>> = items.iter().map(|i| i.content_ct.clone()).collect();
         let labels_cts: Vec<Vec<u8>> = items.iter().map(|i| i.labels_ct.clone()).collect();
         let props_cts: Vec<Vec<u8>> = items.iter().map(|i| i.properties_ct.clone()).collect();

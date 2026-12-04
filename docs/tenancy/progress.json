@@ -2377,18 +2377,6 @@
       "disposition_date": "2026-09-12"
     },
     {
-      "id": "F-PR21-A",
-      "raised_by": "PR-21 review",
-      "owner": "UNASSIGNED. Whichever slice next touches the seal manifest read path; NOT a PR-21 residual.",
-      "where": "crates/epigraph-db/src/repos/privatization.rs::seal_manifest_page_conn",
-      "what": "A hardening question on one read path in the privatization module. Analysis held outside this repository.",
-      "detail": "Registered as an id, a location and an owner only, per this repository's disclosure rule. Not a defect in the shipped code and it blocks nothing; raised during the PR-21 review round and filed rather than fixed because the fix is a predicate change on a read path this PR does not otherwise touch.",
-      "status": "open",
-      "disposition": "EMPTY-NEEDS-RE-DERIVATION",
-      "disposition_note": "EMPTY POINTER. This finding's public text says its detail is held outside this repository. Audited 2026-09-12: no such private record exists. The redaction was applied and the private record was never written, so the analysis is not held anywhere -- the finding names a location and a shape and carries no content. It cannot be accepted (there is no reasoning to accept), fixed (there is nothing to fix against) or deferred (nothing to defer). It must be re-derived from the code, and the re-derivation written to the operator's private record BEFORE this entry is disposed. This is the same failure already hit once in this series and it is systemic, not a one-off: redacting a finding without writing the private half destroys it.",
-      "disposition_date": "2026-09-12"
-    },
-    {
       "id": "F-PR22-A",
       "where": "migrations/076_validate_tenancy_remaining.sql, the second DO block",
       "what": "A catalog guard in 076 does not hold at head, so a MANUAL re-application of 076 against a database at head fails. Analysis held outside this repository.",
@@ -3209,6 +3197,22 @@
       "closing_measurement": "CLOSED BY THE CHEAPER OF THE TWO REPAIRS THIS ENTRY NAMED: migration 218 revokes UPDATE on public.harvester_claim_provenance from epigraph_app (a table-level REVOKE, which also removes any column-level grant), so the AFTER INSERT stamp is again the only way a link appears. No writer used the privilege: the only Rust references to the table are reads, the external harvester INSERTs, and arm (d) re-stamps the rows' own tenancy as a maintenance-owned definer under epigraph_maintenance's own UPDATE (070). No second trigger, so none of the four pinned trigger counts moves. Measured on fresh databases: below 218 has_table_privilege('epigraph_app', ..., 'UPDATE') is true; at 218 it and has_any_column_privilege are false, an epigraph_app UPDATE of a provenance row's fragment_id is refused with 42501, and INSERT, SELECT and DELETE are kept. Pinned by crates/epigraph-db/tests/fragment_tenancy_most_restrictive.rs::the_app_role_cannot_update_provenance, which fails with 218 removed.",
       "closed_date": "2026-11-14",
       "closed_by": "migration 218 (backlog 77fbf3f9)"
+    },
+    {
+      "id": "F-PR21-A",
+      "raised_by": "PR-21 review",
+      "owner": "UNASSIGNED. Whichever slice next touches the seal manifest read path; NOT a PR-21 residual.",
+      "where": "crates/epigraph-db/src/repos/privatization.rs::seal_manifest_page_conn",
+      "what": "A hardening question on one read path in the privatization module. Analysis held outside this repository.",
+      "detail": "Registered as an id, a location and an owner only, per this repository's disclosure rule. Not a defect in the shipped code and it blocks nothing; raised during the PR-21 review round and filed rather than fixed because the fix is a predicate change on a read path this PR does not otherwise touch.",
+      "status": "CLOSED 2026-12-04 by fix/triage-d1204-11 (backlog burndown D1204-11, backlog e06b0444). Re-derived from the code; the re-derivation is in the operator's private record.",
+      "disposition": "CLOSED",
+      "disposition_note": "RE-DERIVED, NO LONGER EMPTY. The original analysis was never written, so whether this is the predicate the PR-21 reviewer meant is unknowable; the re-derivation audited both read-path predicates of the seal manifest and its commit. (1) The version-history read carries no owner predicate, unlike the evidence read; none is needed, because a version's tenancy is its claim's on every shipped path, and one would leave a diverged version unsealed (the partial seal FINAL-PLAN 6.5.4 forbids). (2) The head read was not bound to the plan's target group, so a frozen item whose owner changed after the plan was applied was served and could be sealed under the plan group's key; fixed. Detail stays in the operator's private record.",
+      "disposition_date": "2026-12-04",
+      "prior_disposition": "EMPTY-NEEDS-RE-DERIVATION",
+      "closing_measurement": "crates/epigraph-api/tests/privatization_seal.rs::a_frozen_item_another_group_now_owns_is_neither_served_nor_sealed fails on the prior tree and passes after the fix; its calibrations are that both items are served while the plan group owns both, and that the plan group's own item still seals.",
+      "closed_date": "2026-12-04",
+      "closed_by": "fix/triage-d1204-11 (backlog burndown D1204-11)"
     }
   ],
   "halted": null,
