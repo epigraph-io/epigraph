@@ -31,6 +31,7 @@
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
+//! * report-only screens: `hallucination-screen orphans`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -221,6 +222,7 @@
 //!     epigraph-operator agent-scopes reverse --manifest ags-1.jsonl --reason TEXT \
 //!         [--apply --manifest-out ags-1-undo.jsonl]
 //!         (exit 3: a line was HELD, changed since the run, or MISSING)
+//!     epigraph-operator hallucination-screen orphans --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
 //!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
@@ -232,10 +234,10 @@ use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, factor_audit, group_role, hide, human, legacy, link, merge_papers,
-    paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
-    reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    split_paper, system_agent, team_group, workflow_submitter, write_scopes,
+    evidence_edges, factor_audit, group_role, hallucination_screen, hide, human, legacy, link,
+    merge_papers, paper_correct, passkey, privatization, reciprocal_edges, regroup, reown,
+    reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
+    role_restore, split_paper, system_agent, team_group, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1833,6 +1835,30 @@ enum Command {
     AgentScopes {
         #[command(subcommand)]
         act: AgentScopesAct,
+    },
+    /// Report-only data-quality screens of stored claims for likely
+    /// hallucinations (backlog a784836c). No mode writes anything: each
+    /// check reads in one READ ONLY transaction and prints JSON to stdout.
+    HallucinationScreen {
+        #[command(subcommand)]
+        check: HallucinationCheck,
+    },
+}
+
+/// The checks of `hallucination-screen`.
+#[derive(Subcommand)]
+enum HallucinationCheck {
+    /// Check 5, corroboration orphans: the current claims with BetP
+    /// (`pignistic_prob`) above 0.8 and no in-force `corroborates` edge,
+    /// both as the VIEWER may read them. Deterministic JSON keyed by the run
+    /// date (two runs on an unchanged corpus on one date are byte-identical).
+    Orphans {
+        /// The agent whose read scope the screen applies (its live groups).
+        #[arg(long)]
+        viewer: Uuid,
+        /// The run date the report is keyed by (YYYY-MM-DD; default today, UTC).
+        #[arg(long)]
+        run_date: Option<chrono::NaiveDate>,
     },
 }
 
@@ -4333,6 +4359,13 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &mut stdout,
             )
             .await?;
+            Ok(0)
+        }
+        Command::HallucinationScreen {
+            check: HallucinationCheck::Orphans { viewer, run_date },
+        } => {
+            let date = run_date.unwrap_or_else(|| chrono::Utc::now().date_naive());
+            hallucination_screen::print_orphans(db.pool(), viewer, date, &mut stdout).await?;
             Ok(0)
         }
         Command::MergePapers { .. } => {
