@@ -194,6 +194,14 @@
 //!   ingest provenance), re-pointing each work's `asserts` edges and ingest
 //!   records with their markers kept; `reverse-split-paper` undoes it.
 //!
+//! And a duplicate paper row (backlog ab6aa8f4; see [`merge_papers`]):
+//!
+//! * `merge-papers --duplicate <id> --canonical <id>` — fold a second row of
+//!   one document in one scope into its canonical row: every edge naming it
+//!   re-pointed, its ingest records copied, the duplicate re-keyed to a
+//!   retired key through 376's audited definer, with a manifest and an audit
+//!   row; `reverse-merge-papers` undoes it.
+//!
 //! And a paper's title and journal (backlog 75b37199; see [`paper_correct`]):
 //!
 //! * `paper-correct --paper <id> [--title T] [--journal J] --reason R` — call
@@ -262,6 +270,7 @@ pub mod human;
 pub mod legacy;
 pub mod link;
 pub mod manifest;
+pub mod merge_papers;
 pub mod paper_correct;
 pub mod passkey;
 pub mod privatization;

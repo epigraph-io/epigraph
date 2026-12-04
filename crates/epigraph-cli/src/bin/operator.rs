@@ -27,7 +27,8 @@
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
-//!   `split-paper` / `reverse-split-paper`, `paper-correct`,
+//!   `split-paper` / `reverse-split-paper`,
+//!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
@@ -71,6 +72,8 @@
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
 //! is changed for any listed agent then.
+//! `merge-papers` exits 1 when its dry run reports a REFUSED line (the pair may
+//! not be merged; nothing is written).
 //!
 //! Usage:
 //!     epigraph-operator link-retired --agents-file retired.txt --operator <uuid> \
@@ -218,6 +221,9 @@
 //!     epigraph-operator agent-scopes reverse --manifest ags-1.jsonl --reason TEXT \
 //!         [--apply --manifest-out ags-1-undo.jsonl]
 //!         (exit 3: a line was HELD, changed since the run, or MISSING)
+//!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
+//!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
+//!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
 //!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
 
@@ -226,11 +232,10 @@ use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, factor_audit, group_role, hide, human, legacy, link, paper_correct, passkey,
-    privatization,
-    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
-    retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
-    workflow_submitter, write_scopes,
+    evidence_edges, factor_audit, group_role, hide, human, legacy, link, merge_papers,
+    paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
+    reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
+    split_paper, system_agent, team_group, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1745,6 +1750,54 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Fold a DUPLICATE paper row into the CANONICAL row of the same
+    /// document and scope (backlog ab6aa8f4): every edge naming the duplicate
+    /// (asserts, ingested_claim, authored, any other; retracted ones too) is
+    /// re-pointed with its ingest marker kept, its ingest records are copied
+    /// onto the canonical row, and the duplicate is re-keyed to
+    /// `urn:epigraph:merged:<id>` through `epigraph_correct_paper_doi`
+    /// (audited), in one transaction with a manifest and a `paper.merge`
+    /// audit row. Refused (REFUSED lines in the dry run) for two scopes, two
+    /// documents, a licensed duplicate or an already retired row. The dry run
+    /// (default) is read-only. Reversed by `reverse-merge-papers --manifest`.
+    MergePapers {
+        /// The duplicate row (retired).
+        #[arg(long)]
+        duplicate: Uuid,
+        /// The canonical row (kept).
+        #[arg(long)]
+        canonical: Uuid,
+        /// Merge. Without it, the plan only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_move`.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest, audit rows). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the merge's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `merge-papers` run from its manifest: re-point every
+    /// recorded edge back to the duplicate (only while it is where the run
+    /// left it) and restore the duplicate's key (only while it holds the
+    /// retired key), audited. Copied ingest records stay. Dry run rolls back.
+    ReverseMergePapers {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the reversal's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
     /// Correct a paper's title or journal through migration 376's audited
     /// definer `epigraph_correct_paper_metadata` (backlog 75b37199).
     /// MAINTENANCE-ONLY: it connects on EPIGRAPH_OPERATOR_MAINTENANCE_DSN
@@ -2632,6 +2685,31 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout: lock_timeout.clone(),
         };
         split_paper::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // merge-papers' options, likewise refused before any connection.
+    let merge_opts = if let Command::MergePapers {
+        duplicate,
+        canonical,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = merge_papers::Options {
+            duplicate: *duplicate,
+            canonical: *canonical,
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            lock_timeout: lock_timeout.clone(),
+        };
+        merge_papers::validate(&o)?;
         Some(o)
     } else {
         None
@@ -4247,6 +4325,27 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout,
         } => {
             split_paper::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(0)
+        }
+        Command::MergePapers { .. } => {
+            let opts = merge_opts.expect("built above");
+            let report = merge_papers::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(i32::from(report.refused))
+        }
+        Command::ReverseMergePapers {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            merge_papers::reverse(
                 &mut conn,
                 &manifest,
                 apply,
