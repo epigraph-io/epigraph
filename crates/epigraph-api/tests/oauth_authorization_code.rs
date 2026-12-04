@@ -2271,6 +2271,80 @@ async fn public_pkce_sign_in(pool: &PgPool, origins: RedirectOrigins, c: &SignIn
     assert_eq!(refreshed["scope"], "claims:read", "{refreshed}");
 }
 
+// ── b0c053df: Google Antigravity as a hosted MCP client ─────────────────
+
+/// Antigravity's one documented OAuth callback (it has no loopback fallback).
+const ANTIGRAVITY_REDIRECT: &str = "https://antigravity.google/oauth-callback";
+
+/// Antigravity's whole sign-in with NO configured redirect origin: the
+/// built-in exact callback alone lets it register, and the consent page
+/// names it.
+///
+/// Catches: the callback refused at registration (400) without an operator
+/// origin, which is how Antigravity's dynamic registration failed before.
+#[sqlx::test(migrations = "../../migrations")]
+async fn antigravity_signs_in_as_a_public_pkce_client(pool: PgPool) {
+    antigravity_sign_in(&pool, RedirectOrigins::default()).await;
+}
+
+/// The same sign-in on a server whose operator ALSO lists
+/// `https://antigravity.google` (the interim whole-origin setting): the
+/// hosted entry wins, so the page still names Antigravity rather than "the
+/// application at" an origin.
+#[sqlx::test(migrations = "../../migrations")]
+async fn antigravity_signs_in_with_its_origin_also_configured(pool: PgPool) {
+    let origins =
+        RedirectOrigins::parse(Some("https://antigravity.google")).expect("a valid origin");
+    antigravity_sign_in(&pool, origins).await;
+}
+
+async fn antigravity_sign_in(pool: &PgPool, origins: RedirectOrigins) {
+    public_pkce_sign_in(
+        pool,
+        origins,
+        &SignIn {
+            client_name: "Antigravity",
+            registered: ANTIGRAVITY_REDIRECT,
+            requested: ANTIGRAVITY_REDIRECT,
+            heading: "Authorize Google Antigravity",
+            not_named: &["Claude", "ChatGPT", "Authorize an application"],
+        },
+    )
+    .await;
+}
+
+/// Only the exact Antigravity callback is hosted. Each look-alike is refused
+/// by the allowlist before any database access (dummy-DB app).
+///
+/// Catches: an Antigravity entry matched by host, prefix or parsed URL
+/// instead of the exact string.
+#[tokio::test]
+async fn dcr_rejects_antigravity_lookalikes() {
+    for uri in [
+        "https://antigravity.google.evil.example/oauth-callback",
+        "https://evil.antigravity.google/oauth-callback",
+        "https://antigravity.google:443/oauth-callback",
+        "https://antigravity.google:8443/oauth-callback",
+        "http://antigravity.google/oauth-callback",
+        "https://ANTIGRAVITY.google/oauth-callback",
+        "https://user@antigravity.google/oauth-callback",
+        "https://antigravity.google@evil.example/oauth-callback",
+        "https://antigravity.google/oauth-callback#frag",
+        "https://antigravity.google/oauth-callback?x=1",
+        "https://antigravity.google/oauth-callback/",
+        "https://antigravity.google/oauth-callback-evil",
+        "https://antigravity.google/other/callback",
+        "https://antigravity.google/",
+    ] {
+        let (status, _body) = post_json2(app(), "/oauth/register", chatgpt_dcr_body(uri)).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{uri} is not Antigravity's callback and must be refused, got {status}"
+        );
+    }
+}
+
 // ── 5c98da7a: Claude Code's direct HTTP MCP login on http://localhost ─────
 
 /// Claude Code registers `http://localhost:<port>/callback` and, on a later

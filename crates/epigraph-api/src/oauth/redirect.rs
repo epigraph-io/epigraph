@@ -13,6 +13,10 @@
 //!     9207). Matched on the raw string, so no port (not even `:443`), no
 //!     userinfo, query, fragment, percent-encoding, upper-case host, trailing
 //!     slash or further segment.
+//!   - Google Antigravity: exactly `https://antigravity.google/oauth-callback`,
+//!     the one callback it documents (it has no loopback fallback). Matched on
+//!     the raw string, like ChatGPT's: any other path on that host is not
+//!     Antigravity's.
 //!
 //!   Registration and `/authorize` then match the registered URI exactly.
 //! - **Configured**: a redirect on an HTTPS origin the operator listed in
@@ -49,6 +53,9 @@ const CHATGPT_REDIRECT: &str = "https://chatgpt.com/connector_platform_oauth_red
 /// ChatGPT's per-connector callback, followed by exactly one id segment.
 const CHATGPT_CALLBACK_PREFIX: &str = "https://chatgpt.com/connector/oauth/";
 
+/// Google Antigravity's one documented callback. Matched exactly.
+const ANTIGRAVITY_REDIRECT: &str = "https://antigravity.google/oauth-callback";
+
 /// A hosted MCP client whose callbacks are built in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostedClient {
@@ -56,6 +63,8 @@ pub enum HostedClient {
     Claude,
     /// OpenAI's ChatGPT (chatgpt.com connectors).
     ChatGpt,
+    /// Google Antigravity (antigravity.google).
+    Antigravity,
 }
 
 impl HostedClient {
@@ -65,6 +74,7 @@ impl HostedClient {
         match self {
             Self::Claude => "Claude",
             Self::ChatGpt => "ChatGPT",
+            Self::Antigravity => "Google Antigravity",
         }
     }
 }
@@ -192,6 +202,9 @@ pub fn classify(uri: &str, extra: &RedirectOrigins) -> Option<RedirectClass> {
 fn hosted(uri: &str) -> Option<HostedClient> {
     if CLAUDE_PREFIXES.iter().any(|p| uri.starts_with(p)) {
         return Some(HostedClient::Claude);
+    }
+    if uri == ANTIGRAVITY_REDIRECT {
+        return Some(HostedClient::Antigravity);
     }
     let chatgpt = uri == CHATGPT_REDIRECT
         || uri
@@ -474,6 +487,67 @@ mod tests {
             "https://chatgpt.com/connector/oauth/..",
             "https://chatgpt.com:8443/connector/oauth/a",
             "https://chatgpt.com/",
+        ] {
+            assert_eq!(classify(uri, &none()), None, "{uri}");
+        }
+    }
+
+    /// Antigravity's one documented callback is hosted and named Antigravity
+    /// (backlog b0c053df), with and without `https://antigravity.google` also
+    /// configured; any other path on that host is only the operator's
+    /// configured origin.
+    #[test]
+    fn the_antigravity_callback_is_hosted() {
+        let antigravity_origin =
+            RedirectOrigins::parse(Some("https://antigravity.google")).expect("valid");
+        for extra in [none(), antigravity_origin.clone()] {
+            assert_eq!(
+                classify("https://antigravity.google/oauth-callback", &extra),
+                Some(RedirectClass::Hosted(HostedClient::Antigravity))
+            );
+            assert_eq!(
+                classify("https://claude.ai/api/mcp/auth_callback", &extra),
+                Some(RedirectClass::Hosted(HostedClient::Claude))
+            );
+        }
+        assert_eq!(
+            classify(
+                "https://antigravity.google/other/callback",
+                &antigravity_origin
+            ),
+            Some(RedirectClass::Configured)
+        );
+        assert_eq!(
+            classify("https://antigravity.google/other/callback", &none()),
+            None
+        );
+        assert_eq!(
+            HostedClient::Antigravity.display_name(),
+            "Google Antigravity"
+        );
+    }
+
+    /// Only the exact callback string: no look-alike host, port, scheme,
+    /// userinfo, case, query, fragment, encoding, trailing slash or suffix.
+    #[test]
+    fn antigravity_lookalikes_are_not_hosted() {
+        for uri in [
+            "https://antigravity.google.evil.example/oauth-callback",
+            "https://evil.antigravity.google/oauth-callback",
+            "https://antigravity.google:443/oauth-callback",
+            "https://antigravity.google:8443/oauth-callback",
+            "http://antigravity.google/oauth-callback",
+            "https://ANTIGRAVITY.google/oauth-callback",
+            "https://antigravity.google/OAUTH-CALLBACK",
+            "https://user@antigravity.google/oauth-callback",
+            "https://antigravity.google@evil.example/oauth-callback",
+            "https://antigravity.google/oauth-callback#frag",
+            "https://antigravity.google/oauth-callback?x=1",
+            "https://antigravity.google/oauth-callback/",
+            "https://antigravity.google/oauth-callback-evil",
+            "https://antigravity.google/oauth-callback%2F",
+            "https://antigravity.google/other/callback",
+            "https://antigravity.google/",
         ] {
             assert_eq!(classify(uri, &none()), None, "{uri}");
         }
