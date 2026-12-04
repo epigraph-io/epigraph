@@ -2175,7 +2175,7 @@ async fn walk_document(
     let mut ds_entries: Vec<BatchDsEntry> = Vec::new();
     // Level-3 atoms the walk converged on whose BBA it may repair
     // ([`atoms_missing_a_bba`]).
-    let mut converged_atoms: Vec<BatchDsEntry> = Vec::new();
+    let mut converged_atoms: Vec<ConvergedAtom> = Vec::new();
 
     // `decl` was resolved above, before the paper row (see there).
     // Every NEW atom's `(content_hash, agent)` dedup lock, taken here at once
@@ -2300,19 +2300,23 @@ async fn walk_document(
                 para_dedup_count += 1;
             }
             // An atom this agent wrote earlier may have lost its BBA with an
-            // earlier walk's DS half; it is checked after the loop. A row
-            // found by id (`writes_by_id`: a scope-derived atom, or one
-            // `adopt_recorded_ids` re-used, which another agent may have
-            // written) reports no author, so it is admitted here and only the
-            // "no BBA of its own, from anyone" check guards it. An atom found
-            // by content hash that another agent authored is never given one.
+            // earlier walk's DS half; it is checked after the loop
+            // ([`atoms_missing_a_bba`]). An atom found by content hash reports
+            // its author here, and one another agent authored is never given
+            // one. A row found by id (`writes_by_id`: a scope-derived atom, or
+            // one `adopt_recorded_ids` re-used, which may be another agent's
+            // PUBLIC row) reports no author: it is queued as unverified, and
+            // the check after the loop reads its author and scope.
             if planned.level == 3 && known_author.is_none_or(|a| a == agent_id) {
-                converged_atoms.push(BatchDsEntry {
-                    claim_id: persisted_id,
-                    confidence,
-                    weight,
-                    evidence_type: planned.evidence_type.clone(),
-                    axis: planned.axis.clone(),
+                converged_atoms.push(ConvergedAtom {
+                    entry: BatchDsEntry {
+                        claim_id: persisted_id,
+                        confidence,
+                        weight,
+                        evidence_type: planned.evidence_type.clone(),
+                        axis: planned.axis.clone(),
+                    },
+                    author_verified: known_author.is_some(),
                 });
             }
             continue;
@@ -2439,7 +2443,15 @@ async fn walk_document(
     // Backlog 411124c3: an atom an earlier walk stored but whose post-commit DS
     // half was lost has no BBA, and a retry converges on it, so it is wired
     // here with the walk's new atoms.
-    let backfill = atoms_missing_a_bba(&mut tx, viewer, converged_atoms, &ds_entries).await?;
+    let backfill = atoms_missing_a_bba(
+        &mut tx,
+        viewer,
+        agent_id,
+        decl,
+        converged_atoms,
+        &ds_entries,
+    )
+    .await?;
     let atom_bbas_backfilled = backfill.len();
     ds_entries.extend(backfill);
 
@@ -3130,31 +3142,82 @@ async fn persist_planned_claim(
     ))
 }
 
-/// The entries of `converged` (level-3 atoms a walk converged on) that carry
-/// no BBA of their own, deduplicated and minus any atom already in
-/// `queued`: what the walk's DS half must wire so that a retry repairs an
-/// earlier walk whose post-commit DS half was lost (backlog 411124c3).
+/// A level-3 atom a walk converged on, queued for [`atoms_missing_a_bba`].
+struct ConvergedAtom {
+    entry: BatchDsEntry,
+    /// The walk already knows the row is the ingesting agent's own: found by
+    /// content hash, which reports its author. `false` for a row found by id,
+    /// whose author and scope [`atoms_missing_a_bba`] reads.
+    author_verified: bool,
+}
+
+/// The entries of `converged` (level-3 atoms a walk converged on) that the
+/// walk may give the BBA an earlier walk's lost post-commit DS half left
+/// missing (backlog 411124c3), deduplicated and minus any atom already in
+/// `queued`.
 ///
-/// "Of their own" is a row with no perspective and no slot, from any agent:
-/// an edge factor or an evidence BBA on the atom (slot-keyed) does not count,
-/// so an atom carrying only those is still repaired. A RETRACTED own row
-/// counts, so a deliberate retraction is never undone. A concurrent walk of
-/// the same agent wiring the same atom writes the same
-/// `(claim, frame, agent)` key, which the BBA upsert keeps as one row.
+/// An atom qualifies only when it is the ingesting agent's own and carries no
+/// BBA of its own:
+///
+/// * **Own.** A row found by content hash is admitted by the walk only when
+///   its author is `agent_id` (`author_verified`). A row found by id carries
+///   no author, so it is read here, on the walk's transaction through
+///   `viewer`, and admitted only when its author is `agent_id`, it is NOT
+///   public, and its owner group is the one `decl` writes into. A public row
+///   is never admitted: a BBA attached to a public claim the writer cannot
+///   write is public, and its recompute would move that claim's public
+///   belief, so a private ingest would publish its confidence. An id the read
+///   does not return is not admitted. When `decl` names no owner group, no
+///   by-id row is admitted.
+/// * **No BBA of its own** is no row with no perspective and no slot, from
+///   any agent: an edge factor or an evidence BBA on the atom (slot-keyed)
+///   does not count, so an atom carrying only those still qualifies. A
+///   RETRACTED own row counts, so a deliberate retraction is never undone. A
+///   concurrent walk of the same agent wiring the same atom writes the same
+///   `(claim, frame, agent)` key, which the BBA upsert keeps as one row.
 ///
 /// # Errors
-/// An internal error when the read fails (the walk's transaction is then
+/// An internal error when a read fails (the walk's transaction is then
 /// unusable and nothing commits).
 async fn atoms_missing_a_bba(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
-    converged: Vec<BatchDsEntry>,
+    agent_id: Uuid,
+    decl: epigraph_core::TenancyDecl,
+    converged: Vec<ConvergedAtom>,
     queued: &[BatchDsEntry],
 ) -> Result<Vec<BatchDsEntry>, McpError> {
     if converged.is_empty() {
         return Ok(Vec::new());
     }
-    let ids: Vec<Uuid> = converged.iter().map(|e| e.claim_id).collect();
+    let by_id: Vec<Uuid> = converged
+        .iter()
+        .filter(|c| !c.author_verified)
+        .map(|c| c.entry.claim_id)
+        .collect();
+    let own_by_id: HashSet<Uuid> = match decl.owner_group_bind() {
+        Some(group) if !by_id.is_empty() => {
+            ClaimRepository::tenancy_and_author_of_conn(&mut *conn, viewer, &by_id)
+                .await
+                .map_err(internal_error)?
+                .into_iter()
+                .filter(|(_, visibility, owner_group, author)| {
+                    visibility != "public" && *owner_group == group && *author == agent_id
+                })
+                .map(|(id, ..)| id)
+                .collect()
+        }
+        _ => HashSet::new(),
+    };
+    let own: Vec<BatchDsEntry> = converged
+        .into_iter()
+        .filter(|c| c.author_verified || own_by_id.contains(&c.entry.claim_id))
+        .map(|c| c.entry)
+        .collect();
+    if own.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = own.iter().map(|e| e.claim_id).collect();
     let wired: HashSet<Uuid> =
         epigraph_db::MassFunctionRepository::get_for_claims(&mut *conn, viewer, &ids)
             .await
@@ -3164,7 +3227,7 @@ async fn atoms_missing_a_bba(
             .map(|row| row.claim_id)
             .collect();
     let mut seen: HashSet<Uuid> = queued.iter().map(|e| e.claim_id).collect();
-    Ok(converged
+    Ok(own
         .into_iter()
         .filter(|e| !wired.contains(&e.claim_id) && seen.insert(e.claim_id))
         .collect())

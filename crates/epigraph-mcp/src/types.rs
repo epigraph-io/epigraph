@@ -3337,16 +3337,22 @@ pub struct IngestDocumentResponse {
     pub claims_ds_wired: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ds_frame_id: Option<String>,
-    /// Atoms this ingest created, or converged on and repaired, that still
-    /// carry no BBA of their own after it: 0 when every one was wired. Non-zero
-    /// when the post-commit DS half failed for some or all of them; a re-ingest
-    /// of the same document wires them (see `atom_bbas_backfilled`).
+    /// Atoms this ingest queued for a BBA of their own (the atoms it created,
+    /// and those counted in `atom_bbas_backfilled`) that still carry none
+    /// after it: 0 when every one was wired. Non-zero when the post-commit DS
+    /// half failed for some or all of them; a re-ingest of the same document
+    /// by the same agent, into the same scope, wires them. It counts atom BBAs
+    /// only: an epistemic edge factor whose source atom had no belief when
+    /// the edge was wired is not counted, and a re-ingest does not rewire it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claims_missing_bba: Option<usize>,
-    /// Atoms this ingest converged on (they already existed, written by this
-    /// agent or in this ingest's own scope) that carried no BBA of their own,
+    /// Atoms this ingest converged on that carried no BBA of their own,
     /// typically because an earlier ingest's DS half was lost, and that this
-    /// ingest queued for one. Such a retry still reports `already_ingested`.
+    /// ingest queued for one. Only the ingesting agent's own atoms qualify,
+    /// and in a private or team ingest only its non-public atoms in the
+    /// ingest's own group: a public atom, or another agent's, is never given
+    /// a BBA by a document converging onto it. Such a retry still reports
+    /// `already_ingested`.
     pub atom_bbas_backfilled: usize,
     /// Claims this ingest RESOLVED TO (content-addressed convergence onto a row
     /// that already existed) but could not tag with the document's labels (its

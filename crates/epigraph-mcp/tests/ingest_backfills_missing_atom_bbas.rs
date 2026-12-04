@@ -10,14 +10,20 @@
 //! row), and reports it (`atom_bbas_backfilled`, `claims_missing_bba`). An
 //! atom another agent authored is left as it is.
 //!
-//! The lost DS half is simulated by deleting the atoms' BBAs after the first
-//! ingest, which leaves the database exactly as a lost second transaction
-//! does: claims, edges and evidence committed, no `mass_functions` row.
+//! The lost DS half is simulated after the first ingest by removing what that
+//! half writes: the atoms' `mass_functions` rows, their `claim_frames` rows,
+//! and their DS cache columns (reset to what a freshly inserted claim
+//! carries). Claims, edges and evidence stay committed, as after a lost
+//! second transaction. The retry must then set the cache again.
 //!
 //! Public ingests converge on atoms by content hash, which reports the row's
 //! author; a private or team ingest writes its atoms by their scope-derived
-//! id, which does not. Both arms are covered, the second on the application
-//! role (row security enforced).
+//! id, or by an id it re-used from an earlier ingest, which does not. Both
+//! arms are covered, the second on the application role (row security
+//! enforced). A by-id row is repaired only when it is the agent's own,
+//! non-public, and in the ingest's own group: a PUBLIC atom another agent
+//! wrote, which a private re-ingest re-uses by id, never gets the private
+//! document's BBA.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -25,6 +31,7 @@ mod fixture;
 mod common;
 
 use epigraph_auth::{AuthContext, ClientType};
+use epigraph_core::{TenancyDecl, TruthValue};
 use epigraph_crypto::AgentSigner;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
@@ -103,16 +110,49 @@ async fn own_bbas(pool: &PgPool, atom: Uuid) -> i64 {
     .expect("count BBAs")
 }
 
-/// Lose the DS half: the atoms keep their rows, edges and evidence, and no BBA.
+/// Lose the DS half: the atoms keep their rows, edges and evidence, and lose
+/// everything that half writes: their BBAs, their frame assignments, and the
+/// DS cache on the claim row (back to a fresh row's values: NULL measures and
+/// frame, the column defaults for the masses).
 async fn lose_the_ds_half(pool: &PgPool, atoms: &[Uuid]) {
     sqlx::query("DELETE FROM mass_functions WHERE claim_id = ANY($1)")
         .bind(atoms)
         .execute(pool)
         .await
         .expect("delete the atoms' BBAs");
+    sqlx::query("DELETE FROM claim_frames WHERE claim_id = ANY($1)")
+        .bind(atoms)
+        .execute(pool)
+        .await
+        .expect("delete the atoms' frame assignments");
+    sqlx::query(
+        "UPDATE claims SET belief = NULL, plausibility = NULL, pignistic_prob = NULL, \
+                belief_frame_id = NULL, classification = NULL, \
+                mass_on_empty = DEFAULT, mass_on_missing = DEFAULT, open_world_mass = DEFAULT \
+          WHERE id = ANY($1)",
+    )
+    .bind(atoms)
+    .execute(pool)
+    .await
+    .expect("reset the atoms' DS cache");
     for &a in atoms {
         assert_eq!(own_bbas(pool, a).await, 0, "the DS half is lost for {a}");
+        assert!(!ds_cached(pool, a).await, "the DS cache is lost for {a}");
     }
+}
+
+/// Whether the DS half's work on `atom` is in place: a cached pignistic
+/// probability and belief frame on the claim row, and a frame assignment.
+async fn ds_cached(pool: &PgPool, atom: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT c.pignistic_prob IS NOT NULL AND c.belief_frame_id IS NOT NULL \
+                AND EXISTS (SELECT 1 FROM claim_frames cf WHERE cf.claim_id = c.id) \
+           FROM claims c WHERE c.id = $1",
+    )
+    .bind(atom)
+    .fetch_one(pool)
+    .await
+    .expect("read the DS cache")
 }
 
 async fn ingest(
@@ -160,6 +200,10 @@ async fn a_reingest_backfills_the_bbas_a_lost_ds_half_left_missing(pool: PgPool)
             own_bbas(&pool, a).await,
             1,
             "the retry gives {a} its BBA back: {retry}"
+        );
+        assert!(
+            ds_cached(&pool, a).await,
+            "the retry sets {a}'s DS cache again: {retry}"
         );
     }
     assert_eq!(retry["atom_bbas_backfilled"], 3, "{retry}");
@@ -210,6 +254,10 @@ async fn an_atom_another_agent_authored_is_left_alone(pool: PgPool) {
         assert_eq!(
             own_bbas(&pool, a).await,
             0,
+            "{a} is not this agent's: {other}"
+        );
+        assert!(
+            !ds_cached(&pool, a).await,
             "{a} is not this agent's: {other}"
         );
     }
@@ -305,7 +353,188 @@ async fn a_private_reingest_backfills_its_scoped_atoms_on_the_app_role(pool: PgP
             1,
             "the private retry gives {a} its BBA back: {retry}"
         );
+        assert!(
+            ds_cached(&pool, a).await,
+            "the private retry sets {a}'s DS cache again: {retry}"
+        );
     }
     assert_eq!(retry["atom_bbas_backfilled"], 3, "{retry}");
     assert_eq!(retry["claims_missing_bba"], 0, "{retry}");
+}
+
+/// The state a group's private ingest from before migration 246 is in: its
+/// claims under the GLOBAL plan's ids, owned by `group` (not public), asserted
+/// through a paper row that migration made public. One atom converged then
+/// onto a PUBLIC row `public_author` wrote (`public_atom`), which only that
+/// public paper row records. No row has a BBA.
+async fn seed_pre_246_ingest_onto_a_public_atom(
+    pool: &PgPool,
+    doc: &DocumentExtraction,
+    agent: Uuid,
+    group: Uuid,
+    public_author: Uuid,
+    public_group: Uuid,
+) -> (Uuid, Vec<Uuid>) {
+    let doi = doc.source.doi.clone().expect("fixture doi");
+    let plan = epigraph_ingest::document::build_ingest_plan(doc);
+    let mut conn = pool.acquire().await.expect("conn");
+    let atoms: Vec<_> = plan.claims.iter().filter(|c| c.level == 3).collect();
+    let public_atom = atoms[0];
+    let created = epigraph_db::ClaimRepository::create_with_id_if_absent_conn(
+        &mut conn,
+        public_atom.id,
+        &public_atom.content,
+        &public_atom.content_hash,
+        public_author,
+        TruthValue::clamped(0.5),
+        &[],
+        TenancyDecl::public(public_group),
+    )
+    .await
+    .expect("public atom");
+    assert!(created, "fixture: the public atom");
+    let paper = epigraph_db::PaperRepository::get_or_create_stored(
+        &mut conn,
+        &doi,
+        Some(doc.source.title.as_str()),
+        None,
+        TenancyDecl::public(Uuid::nil()),
+        None,
+    )
+    .await
+    .expect("paper");
+    for c in &plan.claims {
+        epigraph_db::ClaimRepository::create_with_id_if_absent_conn(
+            &mut conn,
+            c.id,
+            &c.content,
+            &c.content_hash,
+            agent,
+            TruthValue::clamped(0.5),
+            &[],
+            TenancyDecl::group(group),
+        )
+        .await
+        .expect("claim");
+        epigraph_db::create_ingest_written_edge_if_absent_conn(
+            &mut conn,
+            None,
+            "ingest_document",
+            agent,
+            paper.id,
+            "paper",
+            c.id,
+            "claim",
+            "asserts",
+            Some(c.properties.clone()),
+        )
+        .await
+        .expect("asserts edge");
+    }
+    let own_atoms = atoms[1..].iter().map(|c| c.id).collect();
+    (public_atom.id, own_atoms)
+}
+
+/// A private re-ingest re-uses, by id, a PUBLIC atom (the atom a pre-246
+/// ingest of the group converged onto) that has no BBA. A BBA attached to it
+/// would be public, so the private document's confidence would be
+/// published, and its recompute would move the public claim's belief: it
+/// gets no BBA and its belief cache is not written. CONTROL: the group's own
+/// non-public atoms, adopted in the same walk, are repaired.
+///
+/// `public_author` writes the public atom in `public_group`.
+async fn a_private_reingest_leaves_a_reused_public_atom_alone(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    public_author: Uuid,
+    public_group: Uuid,
+    doc: &DocumentExtraction,
+) {
+    fixture::papers_default_to_an_open_licence(pool).await;
+    let server = app_role_server(pool).await;
+    let (public_atom, own_atoms) = seed_pre_246_ingest_onto_a_public_atom(
+        pool,
+        doc,
+        agent,
+        group,
+        public_author,
+        public_group,
+    )
+    .await;
+    assert_eq!(own_atoms.len(), 2, "fixture: two own atoms");
+    let public_vis: String =
+        sqlx::query_scalar("SELECT visibility::text FROM claims WHERE id = $1")
+            .bind(public_atom)
+            .fetch_one(pool)
+            .await
+            .expect("visibility");
+    assert_eq!(public_vis, "public", "fixture: the re-used atom is public");
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM claims")
+        .fetch_one(pool)
+        .await
+        .expect("count");
+
+    let retry = private_ingest(pool, &server, agent, doc).await;
+
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM claims")
+        .fetch_one(pool)
+        .await
+        .expect("count");
+    assert_eq!(
+        after, before,
+        "fixture: the re-ingest re-uses every row it recorded: {retry}"
+    );
+    let public_bbas: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE claim_id = $1")
+            .bind(public_atom)
+            .fetch_one(pool)
+            .await
+            .expect("count the public atom's BBAs");
+    assert_eq!(
+        public_bbas, 0,
+        "the public atom got a BBA from a private ingest: {retry}"
+    );
+    assert!(
+        !ds_cached(pool, public_atom).await,
+        "the public atom's belief cache was written by a private ingest: {retry}"
+    );
+    for &a in &own_atoms {
+        assert_eq!(
+            own_bbas(pool, a).await,
+            1,
+            "CONTROL: the group's own atom {a} is repaired: {retry}"
+        );
+        assert!(ds_cached(pool, a).await, "CONTROL {a}: {retry}");
+    }
+    assert_eq!(retry["atom_bbas_backfilled"], 2, "{retry}");
+    assert_eq!(retry["claims_missing_bba"], 0, "{retry}");
+}
+
+/// The re-used public atom is another agent's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_reingest_never_gives_another_agents_public_atom_a_bba(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "411124c3-pre246").await;
+    let (other, other_group) = fixture::seed_agent_with_group(&pool, "411124c3-pre246-other").await;
+    let doc = chunk("411124c3 pre-246 paper", "10.9999/411124c3-pre246");
+    a_private_reingest_leaves_a_reused_public_atom_alone(
+        &pool,
+        agent,
+        group,
+        other,
+        other_group,
+        &doc,
+    )
+    .await;
+}
+
+/// The re-used public atom is the ingesting agent's OWN, in its own personal
+/// group, which is also the private ingest's owner group: only its being
+/// public keeps the private document's BBA off it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_reingest_never_gives_its_own_public_atom_a_bba(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "411124c3-pre246-own").await;
+    let doc = chunk("411124c3 pre-246 own paper", "10.9999/411124c3-pre246-own");
+    a_private_reingest_leaves_a_reused_public_atom_alone(&pool, agent, group, agent, group, &doc)
+        .await;
 }
