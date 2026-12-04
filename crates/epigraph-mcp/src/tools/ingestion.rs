@@ -2299,10 +2299,13 @@ async fn walk_document(
             if planned.level == 2 {
                 para_dedup_count += 1;
             }
-            // An atom this agent wrote earlier (or this scope's own row, found
-            // by id, whose author the walk does not read) may have lost its
-            // BBA with an earlier walk's DS half; it is checked after the loop.
-            // An atom another agent authored is never given one here.
+            // An atom this agent wrote earlier may have lost its BBA with an
+            // earlier walk's DS half; it is checked after the loop. A row
+            // found by id (`writes_by_id`: a scope-derived atom, or one
+            // `adopt_recorded_ids` re-used, which another agent may have
+            // written) reports no author, so it is admitted here and only the
+            // "no BBA of its own, from anyone" check guards it. An atom found
+            // by content hash that another agent authored is never given one.
             if planned.level == 3 && known_author.is_none_or(|a| a == agent_id) {
                 converged_atoms.push(BatchDsEntry {
                     claim_id: persisted_id,

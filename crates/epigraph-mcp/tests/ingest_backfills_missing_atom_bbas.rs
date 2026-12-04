@@ -13,13 +13,21 @@
 //! The lost DS half is simulated by deleting the atoms' BBAs after the first
 //! ingest, which leaves the database exactly as a lost second transaction
 //! does: claims, edges and evidence committed, no `mass_functions` row.
+//!
+//! Public ingests converge on atoms by content hash, which reports the row's
+//! author; a private or team ingest writes its atoms by their scope-derived
+//! id, which does not. Both arms are covered, the second on the application
+//! role (row security enforced).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
 mod common;
 
+use epigraph_auth::{AuthContext, ClientType};
 use epigraph_crypto::AgentSigner;
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::embed::McpEmbedder;
 use epigraph_mcp::server::EpiGraphMcpFull;
@@ -217,4 +225,87 @@ async fn an_atom_another_agent_authored_is_left_alone(pool: PgPool) {
     for &a in &atoms {
         assert_eq!(own_bbas(&pool, a).await, 1, "CONTROL {a}: {repaired}");
     }
+}
+
+async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let embedder = McpEmbedder::new(plain.clone(), None).with_scoped_pool(scoped.clone());
+    EpiGraphMcpFull::new(plain, AgentSigner::generate(), embedder, false).with_scoped_pool(scoped)
+}
+
+fn caller_token(agent: Uuid) -> AuthContext {
+    AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: ClientType::Agent,
+        scopes: vec!["claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+async fn private_ingest(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    agent: Uuid,
+    doc: &DocumentExtraction,
+) -> serde_json::Value {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    let out = do_ingest_document(
+        server,
+        &viewer,
+        doc,
+        Some(&caller_token(agent)),
+        epigraph_core::VisibilityChoice::Private,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("private ingest: {e:?}"));
+    common::first_text(&out)
+}
+
+/// A PRIVATE ingest writes its atoms by their scope-derived id, so the walk
+/// does not learn who wrote a row it converges on. Its own lost BBAs are
+/// repaired all the same, on the application role.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_reingest_backfills_its_scoped_atoms_on_the_app_role(pool: PgPool) {
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "411124c3-private").await;
+    let server = app_role_server(&pool).await;
+    let doc = chunk("411124c3 private paper", "10.9999/411124c3-private");
+    let first = private_ingest(&pool, &server, agent, &doc).await;
+    let atoms = atom_ids(&pool).await;
+    for &a in &atoms {
+        assert_eq!(
+            own_bbas(&pool, a).await,
+            1,
+            "first ingest wires {a}: {first}"
+        );
+    }
+
+    lose_the_ds_half(&pool, &atoms).await;
+
+    let retry = private_ingest(&pool, &server, agent, &doc).await;
+    assert_eq!(
+        atom_ids(&pool).await,
+        atoms,
+        "the retry converges on the scoped atoms: {retry}"
+    );
+    for &a in &atoms {
+        assert_eq!(
+            own_bbas(&pool, a).await,
+            1,
+            "the private retry gives {a} its BBA back: {retry}"
+        );
+    }
+    assert_eq!(retry["atom_bbas_backfilled"], 3, "{retry}");
+    assert_eq!(retry["claims_missing_bba"], 0, "{retry}");
 }
