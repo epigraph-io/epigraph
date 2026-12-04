@@ -162,7 +162,7 @@ pub struct SubmitClaimParams {
     pub evidence_data: String,
 
     #[schemars(
-        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial"
+        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial. Types the evidence row; it does not weight the belief (the number you supply is wired once as an agent assessment, at the testimonial weight)"
     )]
     pub evidence_type: String,
 
@@ -203,7 +203,7 @@ pub struct SubmitClaimParams {
     #[serde(default)]
     pub group_id: Option<String>,
     #[schemars(
-        description = "Structured dataset evidence (optional): the evidence commits to a multi-file dataset by its manifest's digest, so a reader can resolve and verify the data without parsing evidence_data. When given, the evidence row is stored as type \"dataset\" with these fields plus an attestation: this server's Ed25519 signature over them, bound to the evidence and claim ids (returned by get_claim's datasets and get_provenance); evidence_type still sets the evidence weight as usual, and evidence_data is still required (a one-line description of the run is enough). Evidence on one claim is de-duplicated on evidence_data, so two datasets on the same claim need different evidence_data. An invalid dataset refuses the call and writes nothing."
+        description = "Structured dataset evidence (optional): the evidence commits to a multi-file dataset by its manifest's digest, so a reader can resolve and verify the data without parsing evidence_data. When given, the evidence row is stored as type \"dataset\" with these fields plus an attestation: this server's Ed25519 signature over them, bound to the evidence and claim ids (returned by get_claim's datasets and get_provenance); evidence_type still types the evidence row as usual (it does not weight the belief; confidence is wired as an agent assessment), and evidence_data is still required (a one-line description of the run is enough). Evidence on one claim is de-duplicated on evidence_data, so two datasets on the same claim need different evidence_data. An invalid dataset refuses the call and writes nothing."
     )]
     #[serde(default)]
     pub dataset: Option<DatasetEvidenceParams>,
@@ -597,7 +597,7 @@ pub struct UpdateWithEvidenceParams {
     pub evidence_data: String,
 
     #[schemars(
-        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial"
+        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial. Types the evidence row; it does not weight the belief (the number you supply is wired once as an agent assessment, at the testimonial weight)"
     )]
     pub evidence_type: String,
 
@@ -4375,7 +4375,7 @@ pub struct BatchClaimEntry {
     pub evidence_data: String,
 
     #[schemars(
-        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial"
+        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial. Types the evidence row; it does not weight the belief (the number you supply is wired once as an agent assessment, at the testimonial weight)"
     )]
     pub evidence_type: String,
 
