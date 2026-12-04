@@ -284,14 +284,17 @@ pub async fn ingest_document(
     // Tracked, so a stdio process waits for the walk before it exits
     // (`crate::background`, backlog b928ccc1).
     server.background.spawn(async move {
-        if let Err(e) = ingest_document_walk(
-            &bg,
-            &viewer,
-            &extraction,
-            auth.as_ref(),
-            choice,
-            Some(paper_id),
-            workflow_id,
+        if let Err(e) = crate::errors::with_correlation_id(
+            "ingest_document",
+            ingest_document_walk(
+                &bg,
+                &viewer,
+                &extraction,
+                auth.as_ref(),
+                choice,
+                Some(paper_id),
+                workflow_id,
+            ),
         )
         .await
         {
@@ -466,14 +469,17 @@ pub async fn ingest_document_inline(
     // Tracked, so a stdio process waits for the walk before it exits
     // (`crate::background`, backlog b928ccc1).
     server.background.spawn(async move {
-        if let Err(e) = ingest_document_walk(
-            &bg,
-            &viewer,
-            &extraction,
-            auth.as_ref(),
-            choice,
-            Some(paper_id),
-            workflow_id,
+        if let Err(e) = crate::errors::with_correlation_id(
+            "ingest_document",
+            ingest_document_walk(
+                &bg,
+                &viewer,
+                &extraction,
+                auth.as_ref(),
+                choice,
+                Some(paper_id),
+                workflow_id,
+            ),
         )
         .await
         {
@@ -518,18 +524,21 @@ async fn ingest_in_request(
     choice: epigraph_core::VisibilityChoice,
     workflow_id: Option<Uuid>,
 ) -> Result<CallToolResult, McpError> {
-    ingest_document_walk(server, viewer, extraction, auth, choice, None, workflow_id)
-        .await
-        .map_err(|e| McpError {
-            code: e.code,
-            message: std::borrow::Cow::from(format!(
-                "{}. The ingest walk is one transaction, so no papers row, claims or edges \
+    crate::errors::with_correlation_id(
+        "ingest_document",
+        ingest_document_walk(server, viewer, extraction, auth, choice, None, workflow_id),
+    )
+    .await
+    .map_err(|e| McpError {
+        code: e.code,
+        message: std::borrow::Cow::from(format!(
+            "{}. The ingest walk is one transaction, so no papers row, claims or edges \
                  were written for document_key {doi:?}. Fix the cause and retry: a retry is \
                  safe and converges on existing nodes.",
-                e.message
-            )),
-            data: e.data,
-        })
+            e.message
+        )),
+        data: e.data,
+    })
 }
 
 /// Refuse a document whose `relationships` name `supersedes` in any spelling
@@ -873,13 +882,16 @@ pub async fn ingest_document_spine(
 ) -> Result<CallToolResult, McpError> {
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
     let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
-    spine_walk(
-        server,
-        viewer,
-        &params.extraction,
-        auth,
-        choice,
-        workflow_id,
+    crate::errors::with_correlation_id(
+        "ingest_document_spine",
+        spine_walk(
+            server,
+            viewer,
+            &params.extraction,
+            auth,
+            choice,
+            workflow_id,
+        ),
     )
     .await
 }

@@ -54,6 +54,53 @@ pub fn internal_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
     }
 }
 
+/// Run `fut` under an `error`-level tracing span carrying a fresh correlation
+/// id, and name that id on the INTERNAL error it returns.
+///
+/// Every line `fut` logs carries the span, so the redacted cause an
+/// [`internal_error`] logs inside it shares the id with the reply: the
+/// caller quotes the id, the operator finds the cause. The span is
+/// `error`-level so it is enabled wherever the cause's own `error` line is
+/// (a production `RUST_LOG=warn` included).
+///
+/// An INTERNAL error gets the id appended to its message and set as
+/// `data.correlation_id` (`data`, when already an object, keeps its other
+/// keys; a non-object `data` is left as it is and only the message names the
+/// id). Every other result is returned unchanged: a caller error is the
+/// caller's to fix and names its own cause.
+pub async fn with_correlation_id<T, F>(operation: &'static str, fut: F) -> Result<T, McpError>
+where
+    F: std::future::Future<Output = Result<T, McpError>>,
+{
+    use tracing::Instrument;
+    let id = uuid::Uuid::new_v4();
+    let span = tracing::error_span!("mcp_call", operation, correlation_id = %id);
+    match fut.instrument(span).await {
+        Err(mut e) if e.code == ErrorCode::INTERNAL_ERROR => {
+            e.message = Cow::from(format!(
+                "{} (correlation id {id}: quote it to the operator; the server log records the \
+                 cause under it)",
+                e.message
+            ));
+            match e.data.take() {
+                None => {
+                    e.data = Some(serde_json::json!({ "correlation_id": id.to_string() }));
+                }
+                Some(serde_json::Value::Object(mut map)) => {
+                    map.insert(
+                        "correlation_id".to_string(),
+                        serde_json::Value::String(id.to_string()),
+                    );
+                    e.data = Some(serde_json::Value::Object(map));
+                }
+                Some(other) => e.data = Some(other),
+            }
+            Err(e)
+        }
+        other => other,
+    }
+}
+
 /// The caller's answer when a federated `tools/call` fails (backlog 7ea4bd74).
 ///
 /// `extension` is the configured extension name and `tool` the name the
