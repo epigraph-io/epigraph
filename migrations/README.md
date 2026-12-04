@@ -6118,6 +6118,33 @@ the commit that closes it. No block is open.
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
   names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+- **389**: public `supersede_borrow_binds_the_caller` (backlog 199f9c76). The MCP server's
+  `claims:admin` borrow (`supersede_claim` on a claim whose owning group the caller does not write)
+  runs the act on a transaction stamped as the server's own agent, so 185's claims trigger bound
+  the SERVER agent's operator binding and scope, never the caller's. The borrowed transaction now
+  names its caller in the transaction-local setting `epigraph.borrow_actor_id`
+  (`epigraph_db::stamp_borrow_actor`, called only on that path, and failing closed outside a
+  transaction), and the trigger binds that agent in place of the principal when it is set on a
+  stamped session: bound (`OPL01`), a writer of the owner group through its own human (`OPL02`),
+  attributed as before. Row security still evaluates the stamp, so the borrow still needs the
+  server agent to write the group; the stamp's own binding is not checked on a borrow (in place of,
+  not in addition to). With no setting the trigger behaves as 185; an unstamped session
+  is still the no-principal `OPL01` whatever the setting; malformed text fails the cast (`22P02`).
+  The exemption inside `epigraph_require_writer_scope` (an instance-admin principal) still reads
+  the stamp. Re-bodies 185's `epigraph_claims_require_operator_binding` (`CREATE OR REPLACE`, same
+  signature, owner re-asserted; still registered at 122 in `tenancy_backfill.rs`) behind an md5
+  precondition on 185's body (`55000` over any other body, nothing changed). Sets `lock_timeout =
+  '3s'`. Pinned by `epigraph-db/tests/supersede_borrow_binds_the_caller.rs` (the refusals, the
+  in-scope caller, in place of the stamp, no setting, no stamp, a malformed setting, the setter, the precondition and the
+  undo twice) and MCP `own_claim_authority_app_role.rs` (the borrow end to end on the application
+  role). Undo: `docs/runbooks/389-undo.sql` (restores 185's body; run it before `185-undo.sql`; no
+  binary rollback needed). **Deploy order:** either order. A 389 binary on an older database sets a
+  setting nothing reads (the borrow is bound on the server agent, as before); an older binary on
+  389 never sets it (the same). **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
+  to_regprocedure('public.epigraph_claims_require_operator_binding()')` must print
+  `d020b941751e59019c46a284e6ff6d98` (185's body); any other value means 389 refuses (`55000`,
+  nothing changed) and the migration run stops there. **Applied to throwaway databases only, NOT to
+  any deployed database.**
 
 ## `-- no-transaction` migrations
 
