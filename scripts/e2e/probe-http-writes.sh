@@ -211,7 +211,13 @@ if want propagate; then
   P1="$(claim "$OWNER" public "$OWNER_G" bp-own-1)"
   P2="$(claim "$OWNER" public "$OWNER_G" bp-own-2)"
   q "UPDATE claims SET pignistic_prob = 0.9 WHERE id = '$P1'; UPDATE claims SET pignistic_prob = 0.2 WHERE id = '$P2'" >/dev/null
-  q "INSERT INTO factors (factor_type, variable_ids, potential) VALUES ('evidential_support', ARRAY['$P1','$P2']::uuid[], '{\"strength\":0.9}')" >/dev/null
+  # Every factor the loader reads names a readable edge (backlog afc304eb:
+  # a row with no `source_edge_id` is never loaded). `elaborates` mints no
+  # factor of its own.
+  keyed_factor() {  # $1 $2 the two claims
+    q "WITH e AS (INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) VALUES ('$1', 'claim', '$2', 'claim', 'elaborates') RETURNING id) INSERT INTO factors (factor_type, variable_ids, potential, properties) SELECT 'evidential_support', ARRAY['$1','$2']::uuid[], '{\"strength\":0.9}', jsonb_build_object('source_edge_id', e.id) FROM e" >/dev/null
+  }
+  keyed_factor "$P1" "$P2"
   bp() {  # $1 case, $2 token, $3 claim to watch
     local before; before="$(q "SELECT round(pignistic_prob::numeric,4) FROM claims WHERE id='$3'")"
     # A request names its scope (backlog b02347c6): the two owner claims, one
@@ -221,15 +227,15 @@ if want propagate; then
   }
   bp owner/own-factor "$T_OWNER" "$P2"
   # A factor naming an id that is not a claim (`factors.variable_ids` has no
-  # foreign key): it is not loaded (backlog 073d24a3), and the apply still
-  # writes the real claims.
+  # foreign key): it is not loaded (backlog 073d24a3; it names no edge either,
+  # backlog afc304eb), and the apply still writes the real claims.
   q "UPDATE claims SET pignistic_prob = 0.9 WHERE id = '$P1'; UPDATE claims SET pignistic_prob = 0.2 WHERE id = '$P2'" >/dev/null
   q "INSERT INTO factors (factor_type, variable_ids, potential) VALUES ('evidential_support', ARRAY['$P2', gen_random_uuid()]::uuid[], '{\"strength\":0.9}')" >/dev/null
   bp owner/own+stale-factor "$T_OWNER" "$P2"
   # A second factor into a STRANGER's claim: the owner cannot write it.
   S1="$(claim "$STRANGER" public "$STRANGER_G" bp-stranger)"
   q "UPDATE claims SET pignistic_prob = 0.9 WHERE id = '$P1'; UPDATE claims SET pignistic_prob = 0.2 WHERE id IN ('$P2', '$S1')" >/dev/null
-  q "INSERT INTO factors (factor_type, variable_ids, potential) VALUES ('evidential_support', ARRAY['$P1','$S1']::uuid[], '{\"strength\":0.9}')" >/dev/null
+  keyed_factor "$P1" "$S1"
   bp owner/own+stranger-factor "$T_OWNER" "$P2"
   echo "   (stranger claim betp after: $(q "SELECT round(pignistic_prob::numeric,4) FROM claims WHERE id='$S1'"))"
 fi

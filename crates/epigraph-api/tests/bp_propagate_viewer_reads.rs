@@ -105,7 +105,49 @@ async fn stored(pool: &PgPool, claim: Uuid) -> (Option<f64>, Option<f64>, Option
         .expect("read the stored belief")
 }
 
+/// The readable edge a seeded factor row is keyed to
+/// (`properties.source_edge_id`): since backlog afc304eb the BP loader
+/// (`FactorRepository::load_bp_scope`) loads no factor row that names no edge.
+/// `elaborates` mints no factor of its own, and the edge takes the tenancy the
+/// edge trigger derives from its two claims, so it is readable exactly where
+/// both claims are. One edge per ordered pair, reused by a second factor.
+async fn factor_key_edge(pool: &PgPool, a: Uuid, b: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "WITH ins AS (INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                         relationship) \
+                      VALUES ($1, 'claim', $2, 'claim', 'elaborates') \
+                      ON CONFLICT DO NOTHING RETURNING id) \
+         SELECT id FROM ins \
+         UNION ALL \
+         SELECT id FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'elaborates' \
+         LIMIT 1",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("seed the edge a factor is keyed to")
+}
+
+/// A factor over `a` and `b`, keyed to a readable edge between them.
 async fn factor(pool: &PgPool, a: Uuid, b: Uuid) {
+    let edge = factor_key_edge(pool, a, b).await;
+    sqlx::query(
+        "INSERT INTO factors (factor_type, variable_ids, potential, properties) \
+         VALUES ('evidential_support', $1, '{\"strength\": 0.8}', \
+                 jsonb_build_object('source_edge_id', $2::uuid))",
+    )
+    .bind(vec![a, b])
+    .bind(edge)
+    .execute(pool)
+    .await
+    .expect("seed a factor");
+}
+
+/// A factor over `a` and `b` that names no edge: the shape an application
+/// session could write before migration 217 (backlog afc304eb).
+async fn unkeyed_factor(pool: &PgPool, a: Uuid, b: Uuid) {
     sqlx::query(
         "INSERT INTO factors (factor_type, variable_ids, potential) \
          VALUES ('evidential_support', $1, '{\"strength\": 0.8}')",
@@ -113,7 +155,7 @@ async fn factor(pool: &PgPool, a: Uuid, b: Uuid) {
     .bind(vec![a, b])
     .execute(pool)
     .await
-    .expect("seed a factor");
+    .expect("seed an unkeyed factor");
 }
 
 async fn binary_frame(pool: &PgPool) -> Uuid {
@@ -430,4 +472,98 @@ async fn a_strangers_run_does_not_load_a_factor_minted_from_a_private_edge(pool:
         "a factor minted from an edge the caller cannot read is not loaded: {theirs}"
     );
     assert_eq!(theirs["variables_count"].as_u64(), Some(0), "{theirs}");
+}
+
+/// Backlog afc304eb, on the application role as in production: a factor row
+/// that names no edge (`properties.source_edge_id` absent) is not loaded,
+/// for a caller who cannot read a group's private edge on the row's claim
+/// pair (the reported shape), and for a member who can (the stamped
+/// connection cannot tell the two apart, so the rule is the same for both).
+///
+/// `a` and `b` are public. A group-private `supports` edge `b -> a` gets its
+/// keyed factor from the edge trigger; next to it sits an unkeyed
+/// `evidential_support` row on the same pair. `c` is public with a public
+/// `supports` edge `c -> a`, so every run loads one keyed factor: the
+/// calibration that the stranger's run is not simply empty.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unkeyed_factor_is_not_loaded_even_where_its_pair_has_a_private_edge(pool: PgPool) {
+    let (member, group) = seed_agent_with_group(&pool, "afc3-member").await;
+    let (stranger, _) = seed_agent_with_group(&pool, "afc3-stranger").await;
+    let a = seed_public_claim(&pool, member, "afc3 public a").await;
+    let b = seed_public_claim(&pool, member, "afc3 public b").await;
+    let c = seed_public_claim(&pool, member, "afc3 public c").await;
+    for (claim, p) in [(a, 0.5), (b, 0.9), (c, 0.8)] {
+        set_betp(&pool, claim, p).await;
+    }
+    let private_edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports', 'group', $3) RETURNING id",
+    )
+    .bind(b)
+    .bind(a)
+    .bind(group)
+    .fetch_one(&pool)
+    .await
+    .expect("seed a group-private supports edge between two public claims");
+    let public_edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(c)
+    .bind(a)
+    .fetch_one(&pool)
+    .await
+    .expect("seed a public supports edge");
+    // The unkeyed row: what an application session could write before
+    // migration 217, with no `source_edge_id`.
+    unkeyed_factor(&pool, a, b).await;
+    let (private_vis, public_vis, keyed, unkeyed): (String, String, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT visibility::text FROM edges WHERE id = $1), \
+                (SELECT visibility::text FROM edges WHERE id = $2), \
+                (SELECT count(*) FROM factors \
+                  WHERE properties->>'source_edge_id' IN ($1::text, $2::text)), \
+                (SELECT count(*) FROM factors \
+                  WHERE NOT (properties ? 'source_edge_id') AND variable_ids @> ARRAY[$3, $4])",
+    )
+    .bind(private_edge)
+    .bind(public_edge)
+    .bind(a)
+    .bind(b)
+    .fetch_one(&pool)
+    .await
+    .expect("read the fixture");
+    assert_eq!(
+        (private_vis.as_str(), public_vis.as_str(), keyed, unkeyed),
+        ("group", "public", 2, 1),
+        "CALIBRATION: one private and one public edge, each with its keyed factor, and one \
+         unkeyed row on the private edge's pair"
+    );
+
+    let state = app_role_state(&pool).await;
+    let body = json!({"claim_ids": [a], "max_hops": 1, "mode": "scalar", "max_iterations": 30});
+
+    let theirs = run(&pool, &state, stranger, body.clone()).await;
+    assert_eq!(
+        theirs["factors_count"].as_u64(),
+        Some(1),
+        "a stranger loads the public edge's factor and neither the private edge's factor nor \
+         the unkeyed row on that edge's pair: {theirs}"
+    );
+    assert_eq!(
+        betps(&theirs)
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [a, c].into_iter().collect(),
+        "only the public edge's claims are variables of a stranger's run: {theirs}"
+    );
+
+    let mine = run(&pool, &state, member, body).await;
+    assert_eq!(
+        mine["factors_count"].as_u64(),
+        Some(2),
+        "CONTROL: the member loads both keyed factors (it reads the private edge), and not the \
+         unkeyed row: {mine}"
+    );
 }
