@@ -82,7 +82,7 @@ const STORES: &[Store] = &[
         file: "routes/versioning.rs",
         call: "store_embedding_if_unsealed(",
         gate: Some("storing_embedding_service()"),
-        why: "supersede_claim's replacement",
+        why: "unmark_duplicate's re-embed of the claim it makes current again",
     },
     Store {
         file: "routes/workflows.rs",
