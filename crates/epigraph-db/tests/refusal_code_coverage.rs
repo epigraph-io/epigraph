@@ -223,6 +223,12 @@ const REDACTED: &[(&[&str], &str)] = &[
          first (RESERVED_EDGE_PROPERTIES), so only a writer that skipped that check reaches it",
     ),
     (
+        &["ELV05"],
+        "the anchored enrollment admission's signature-counter refusal (387). The API's \
+         library check refuses a counter that did not advance first, so only a race with \
+         another use of the anchor reaches it; the enrollment page answers it 500, refused",
+    ),
+    (
         &["ELV09", "ELV10"],
         "the custodial act, admin act consume and role assignment elevation checks",
     ),
