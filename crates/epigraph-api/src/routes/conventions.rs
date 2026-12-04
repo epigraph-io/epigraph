@@ -139,6 +139,10 @@ pub struct SkillResponse {
 /// predicate every claim-vector writer needs. (`learn_convention` writes on
 /// the caller's stamped transaction and embeds through
 /// `AppState::embed_claim_as` instead.)
+///
+/// The embedder is `storing_embedding_service`, never the query accessor: a
+/// process whose provider does not own `claims.embedding` (a mock or Jina
+/// fallback) stores nothing and makes no provider call (backlog 211bd623).
 async fn embed_created_claim(
     state: &AppState,
     pool: &epigraph_db::PgPool,
@@ -146,8 +150,8 @@ async fn embed_created_claim(
     content: &str,
     route: &'static str,
 ) {
-    let Some(embedder) = state.embedding_service() else {
-        tracing::debug!(claim_id = %claim_id, route, "no embedding service; not embedded");
+    let Some(embedder) = state.storing_embedding_service() else {
+        tracing::debug!(claim_id = %claim_id, route, "no embedding service that may store claim vectors; not embedded");
         return;
     };
     let embedding = match embedder.generate(content).await {

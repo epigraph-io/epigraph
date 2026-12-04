@@ -156,7 +156,16 @@ pub async fn create_hypothesis(
         "research_question": request.research_question,
         "search_radius": search_radius,
     }))
-    .bind(epigraph_db::pgvector_literal(&embedding))
+    // Stored only from the provider that owns `claims.embedding` (backlog
+    // 211bd623). The vector itself is still used below to rank the
+    // neighbourhood, a query any provider may serve; for a mock or Jina
+    // fallback the claim is written with no vector, as every other write path
+    // leaves it.
+    .bind(
+        state
+            .may_store_embeddings()
+            .then(|| epigraph_db::pgvector_literal(&embedding)),
+    )
     .bind(decl.visibility_bind())
     .bind(decl.owner_group_bind())
     .fetch_one(&mut *tx)

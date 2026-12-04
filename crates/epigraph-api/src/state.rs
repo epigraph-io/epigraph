@@ -1922,7 +1922,8 @@ impl AppState {
     /// policy"): every failure is warned and reported as `false`, never
     /// returned, because a failed embed must not unwind a committed claim.
     ///
-    /// `false` also when no embedding service is configured.
+    /// `false` also when no embedding service is configured, or when its
+    /// provider does not own `claims.embedding`.
     #[cfg(feature = "db")]
     pub async fn embed_claim_as(
         &self,
@@ -1931,8 +1932,11 @@ impl AppState {
         text: &str,
         handler: &'static str,
     ) -> bool {
-        let Some(embedder) = self.embedding_service() else {
-            tracing::debug!(claim_id = %claim_id, handler, "embedding_service not configured; skipping embed");
+        // The storing accessor (backlog 211bd623): a non-owning provider makes
+        // no provider call, where `store_claim_embedding_as` would refuse its
+        // vector anyway.
+        let Some(embedder) = self.storing_embedding_service() else {
+            tracing::debug!(claim_id = %claim_id, handler, "no embedding service that may store claim vectors; skipping embed");
             return false;
         };
         let embedding = match embedder.generate(text).await {
