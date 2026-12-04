@@ -371,6 +371,24 @@ async fn the_registration_records_the_group_once(pool: PgPool) {
             "kept ({again:?})"
         );
     }
+    // The host naming ANOTHER group is audited once per such registration,
+    // with the STORED group as `group_id` and the named one as `group_sent`;
+    // naming none is no mismatch.
+    let mismatches: Vec<(Option<String>, Option<String>, Option<bool>)> = sqlx::query_as(
+        "SELECT details ->> 'group_id', details ->> 'group_sent', \
+                (details ->> 'group_recorded')::boolean \
+           FROM security_events WHERE event_type = 'agent.identity_registered' \
+            AND agent_id = $1 AND (details ->> 'group_mismatch')::boolean",
+    )
+    .bind(first.agent_id)
+    .fetch_all(&pool)
+    .await
+    .expect("the mismatch audit");
+    assert_eq!(
+        mismatches,
+        vec![(Some(a.to_string()), Some(b.to_string()), Some(false))],
+        "the mismatch is audited with the stored group"
+    );
 
     // Recorded with no group, then the host names one: filled, once.
     let key2 = random32();

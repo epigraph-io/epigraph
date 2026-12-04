@@ -32,8 +32,10 @@
 --     or null = unknown; otherwise a uuid string naming a group, else
 --     22023 and nothing written). A new snapshot records it; an existing
 --     snapshot of the same state with no group takes it (once); a recorded
---     group is kept. Recording a group writes the audit row
---     (`group_id`, `group_recorded`).
+--     group is kept. Recording a group writes the audit row; so does a
+--     host naming a group other than the recorded one (the recorded group
+--     is still kept). The row's `group_id` is the STORED group, `group_sent`
+--     the one the host named, plus `group_recorded` and `group_mismatch`.
 -- (d) The three request-path readers re-stated from their current bodies
 --     (161 `epigraph_agent_prompt_history`, 268
 --     `epigraph_agent_prompt_history_meta`, 276
@@ -68,11 +70,22 @@
 --
 -- OPERATOR-VISIBLE: from the moment 388 applies, every existing snapshot has
 -- no group, so a non-admin operator's prompt-history listing shows its
--- agents' lineage with NO snapshots, and every file read is a 404, until
--- the host attestor sends each folder's group (the host half) and the
--- identity registers again (which fills the matching snapshot), or an
--- operator backfills `group_id` on the maintenance DSN. Admins are
--- unaffected.
+-- agents' lineage with NO snapshots, and every file read is a 404. Admins
+-- are unaffected. Registering again fills ONLY the snapshot whose state
+-- (folder, model, files, in_prompt, blob_refused) equals the identity's
+-- current state: once the host attestor sends each folder's group (the host
+-- half), each identity's CURRENT snapshot per folder comes back on its next
+-- registration, but every OLDER snapshot (a past state) stays NULL, readable
+-- by admins only, until an operator backfills `group_id` on the maintenance
+-- DSN (the guard allows NULL to a group, once). Restoring history therefore
+-- needs the backfill; the host alone cannot do it.
+--
+-- NOT CHANGED: 199's `epigraph_agent_prompt_snapshot_at` and 366's
+-- `epigraph_paper_ingest_records` still return a snapshot's id, model,
+-- prompt hash and time with no group filter. Neither returns a folder name
+-- or a file, and the registration refuses a second model or prompt hash for
+-- one agent, so across groups they show only that a snapshot exists and
+-- when.
 --
 -- UNDO (`docs/runbooks/388-undo.sql`): restores the five prior bodies, then
 -- drops the column (every recorded group is lost).
@@ -211,6 +224,7 @@ DECLARE
     v_group      uuid;  -- 388
     v_prev_group uuid;  -- 388
     v_group_set  boolean := false;  -- 388
+    v_group_diff boolean := false;  -- 388
     i            integer;
 BEGIN
     -- Inputs.
@@ -498,6 +512,11 @@ BEGIN
         -- 388: a snapshot recorded with no group takes the first group the
         -- host names for it; a recorded group is never changed (the guard).
         v_group_set := v_prev_group IS NULL AND v_group IS NOT NULL;
+        -- 388: the host names a group other than the recorded one (the
+        -- folder moved groups): the recorded group is kept, and the
+        -- mismatch is audited so it can be seen.
+        v_group_diff := v_prev_group IS NOT NULL AND v_group IS NOT NULL
+                        AND v_prev_group <> v_group;
         UPDATE public.agent_prompt_snapshots s
            SET last_seen = GREATEST(s.last_seen, now()),
                group_id = COALESCE(s.group_id, v_group)
@@ -695,7 +714,7 @@ BEGIN
 
     -- 6. The audit row, when something new was recorded.
     IF v_created OR v_succ_rows > 0 OR v_snap_new OR v_key_new OR v_inherited
-       OR v_roles_new > 0 OR v_group_set THEN  -- 388: or a group recorded
+       OR v_roles_new > 0 OR v_group_set OR v_group_diff THEN  -- 388: or a group set or contradicted
         INSERT INTO public.security_events (event_type, agent_id, success, details)
         VALUES ('agent.identity_registered', v_child, true,
                 jsonb_build_object('parent_agent_id', v_parent,
@@ -715,8 +734,10 @@ BEGIN
                                    'role_attachments_shared',
                                    CASE WHEN v_shared THEN 'shared_identity' END,
                                    'role_attachments_withheld', v_withheld,  -- 180
-                                   'group_id', v_group,  -- 388
+                                   'group_id', COALESCE(v_prev_group, v_group),  -- 388: as stored
+                                   'group_sent', v_group,  -- 388
                                    'group_recorded', v_group_set,  -- 388
+                                   'group_mismatch', v_group_diff,  -- 388
                                    'recorded_by', session_user));
     END IF;
 
