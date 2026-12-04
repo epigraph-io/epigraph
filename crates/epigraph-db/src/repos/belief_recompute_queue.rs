@@ -1,27 +1,33 @@
 //! The belief recompute queue (migration 386): the claims whose cached belief
-//! is owed a recompute, queued by triggers on `mass_functions` and on
-//! belief-moving `edges`, and dequeued by the maintenance drain
-//! (`recompute_claim_belief --from-queue`).
+//! is owed a recompute, one APPEND-ONLY row per enqueue, inserted by triggers
+//! on `mass_functions` and on belief-moving `edges`, and deleted by the
+//! maintenance drain (`recompute_claim_belief --from-queue`).
 //!
 //! Every function here runs on a MAINTENANCE connection: the application role
 //! holds no privilege on the queue (migration 386, section 4), so on an
 //! application session each one fails with 42501. The drain's per-claim
 //! transaction is, in order:
 //!
-//! 1. [`take_next`]: the oldest row queued at or before the run's start that
-//!    no other transaction holds, locked `FOR UPDATE SKIP LOCKED`;
+//! 1. [`take_next`]: the claim of the oldest row queued at or before the run's
+//!    start that no other transaction holds, then every row of that claim this
+//!    transaction can see, each locked `FOR UPDATE SKIP LOCKED`;
 //! 2. [`lock_claim_nowait`]: the claim's row, `FOR UPDATE NOWAIT`;
 //! 3. the recompute, on the same transaction;
-//! 4. [`dequeue`]: delete the row, only while it is still queued at or before
-//!    the run's start;
+//! 4. [`dequeue`]: delete EXACTLY the rows step 1 locked, by id;
 //! 5. commit.
 //!
-//! Why the claim lock never waits: a writer that inserts a BBA of the claim
-//! holds a key-share lock on the claim's row (the foreign key) and then waits,
-//! in its enqueue trigger, for the queue row the drain holds. A drain waiting
-//! for the claim row would complete a deadlock. [`ClaimLock::Busy`] lets the
-//! drain step aside instead: it rolls back, leaving the row queued for the
-//! next run, and the writer proceeds.
+//! Why by id (migration 386, section 3): every row step 1 saw belongs to a
+//! writer that had committed, so the recompute (later statements, later
+//! snapshots) folds its change. A writer that commits after step 1 has a row
+//! step 1 did not see; deleting by `claim_id` would delete it although the
+//! recompute may have read the claim before that commit, and the change would
+//! never be folded. By id, it stays queued for the next run.
+//!
+//! Why the claim lock never waits: liveness, not correctness. The recompute
+//! locks the claim row `FOR UPDATE`, which waits behind any writer holding a
+//! key-share lock on it (a BBA insert, through its foreign key).
+//! [`ClaimLock::Busy`] lets the worker step aside instead: it rolls back,
+//! leaving the rows queued for the next run.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
@@ -33,27 +39,38 @@ use crate::errors::DbError;
 /// the row held.
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 
-/// Lock and return the queued claim with the oldest `enqueued_at` at or before
-/// `run_start` that no other transaction holds and that is not in `skip`, or
-/// `None` when there is none.
+/// One claim [`take_next`] took: the claim and the ids of its queue rows this
+/// transaction holds, which are what [`dequeue`] deletes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taken {
+    pub claim_id: Uuid,
+    pub row_ids: Vec<i64>,
+}
+
+/// Take the claim of the queue row with the oldest `enqueued_at` at or before
+/// `run_start` that no other transaction holds and whose claim is not in
+/// `skip`, and lock every row of that claim this transaction can see and no
+/// other transaction holds; `None` when there is no such row.
 ///
-/// The row stays locked until the caller's transaction ends, so a writer that
-/// re-queues the claim meanwhile waits for it (migration 386, section 3).
-/// `skip` is the claims this run already found busy or failing, so a run does
-/// not take them again.
+/// The locked rows include any of the claim's rows committed after
+/// `run_start`: they are visible, so their writers' changes are too, and the
+/// one recompute covers them. The rows stay locked until the caller's
+/// transaction ends, so a second drain skips them; writers never wait for
+/// them (each enqueue inserts a row of its own). `skip` is the claims this run
+/// already found busy or failing, so a run does not take them again.
 ///
 /// # Errors
-/// `DbError::QueryFailed` if the statement fails (42501 on a connection
-/// without the maintenance grants).
+/// `DbError::QueryFailed` if a statement fails (42501 on a connection without
+/// the maintenance grants).
 pub async fn take_next(
     conn: &mut PgConnection,
     run_start: DateTime<Utc>,
     skip: &[Uuid],
-) -> Result<Option<Uuid>, DbError> {
-    sqlx::query_scalar(
-        "SELECT claim_id FROM public.belief_recompute_queue \
+) -> Result<Option<Taken>, DbError> {
+    let first: Option<(i64, Uuid)> = sqlx::query_as(
+        "SELECT id, claim_id FROM public.belief_recompute_queue \
           WHERE enqueued_at <= $1 AND claim_id <> ALL($2) \
-          ORDER BY enqueued_at, claim_id \
+          ORDER BY enqueued_at, id \
           LIMIT 1 \
           FOR UPDATE SKIP LOCKED",
     )
@@ -61,7 +78,22 @@ pub async fn take_next(
     .bind(skip)
     .fetch_optional(&mut *conn)
     .await
-    .map_err(|source| DbError::QueryFailed { source })
+    .map_err(|source| DbError::QueryFailed { source })?;
+    let Some((_, claim_id)) = first else {
+        return Ok(None);
+    };
+    // The row above is this transaction's already, so it is in this set.
+    let row_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.belief_recompute_queue \
+          WHERE claim_id = $1 \
+          ORDER BY id \
+          FOR UPDATE SKIP LOCKED",
+    )
+    .bind(claim_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|source| DbError::QueryFailed { source })?;
+    Ok(Some(Taken { claim_id, row_ids }))
 }
 
 /// What [`lock_claim_nowait`] found.
@@ -72,7 +104,7 @@ pub enum ClaimLock {
     /// No such claim (deleted since it was queued).
     Missing,
     /// Another transaction holds a lock on the row that conflicts with
-    /// `FOR UPDATE`. The caller rolls back and leaves the claim queued.
+    /// `FOR UPDATE`. The caller rolls back and leaves the claim's rows queued.
     Busy,
 }
 
@@ -106,31 +138,23 @@ pub async fn lock_claim_nowait(
     }
 }
 
-/// Delete `claim_id`'s queue row if it was last queued at or before
-/// `run_start`. Returns whether a row was deleted: `false` when the claim was
-/// re-queued after the run began, which leaves it for the next run.
+/// Delete exactly the queue rows `taken` holds (by id, never by claim: see the
+/// module doc). Returns the number of rows deleted. A row of the same claim
+/// that another transaction queued after [`take_next`] stays queued.
 ///
 /// # Errors
 /// `DbError::QueryFailed` if the statement fails.
-pub async fn dequeue(
-    conn: &mut PgConnection,
-    claim_id: Uuid,
-    run_start: DateTime<Utc>,
-) -> Result<bool, DbError> {
-    let done = sqlx::query(
-        "DELETE FROM public.belief_recompute_queue \
-          WHERE claim_id = $1 AND enqueued_at <= $2",
-    )
-    .bind(claim_id)
-    .bind(run_start)
-    .execute(&mut *conn)
-    .await
-    .map_err(|source| DbError::QueryFailed { source })?;
-    Ok(done.rows_affected() > 0)
+pub async fn dequeue(conn: &mut PgConnection, taken: &Taken) -> Result<u64, DbError> {
+    let done = sqlx::query("DELETE FROM public.belief_recompute_queue WHERE id = ANY($1)")
+        .bind(&taken.row_ids)
+        .execute(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+    Ok(done.rows_affected())
 }
 
-/// The number of claims queued at or before `run_start` (locked or not): the
-/// most a run started then could dequeue.
+/// The number of distinct claims with a row queued at or before `run_start`
+/// (locked or not): the most a run started then could take.
 ///
 /// # Errors
 /// `DbError::QueryFailed` if the statement fails.
@@ -138,9 +162,12 @@ pub async fn queued_at_or_before(
     conn: &mut PgConnection,
     run_start: DateTime<Utc>,
 ) -> Result<i64, DbError> {
-    sqlx::query_scalar("SELECT count(*) FROM public.belief_recompute_queue WHERE enqueued_at <= $1")
-        .bind(run_start)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|source| DbError::QueryFailed { source })
+    sqlx::query_scalar(
+        "SELECT count(DISTINCT claim_id) FROM public.belief_recompute_queue \
+          WHERE enqueued_at <= $1",
+    )
+    .bind(run_start)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|source| DbError::QueryFailed { source })
 }

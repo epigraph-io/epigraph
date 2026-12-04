@@ -6121,23 +6121,26 @@ the commit that closes it. No block is open.
 - **386**: `belief_recompute_queue` (backlog d67397eb, its first PR). A claim whose cached belief a
   write may have moved is queued in the writer's own transaction, and the maintenance timer
   `recompute_claim_belief --from-queue` (`deploy/systemd/epigraph-recompute-belief.*`, every 5 min)
-  refolds and dequeues it. (1) `belief_recompute_queue(claim_id PK, reason, enqueued_at)`, no FK to
+  refolds and dequeues it. (1) `belief_recompute_queue(id identity PK, claim_id, reason,
+  enqueued_at)`, APPEND-ONLY (one row per enqueue; `claim_id` indexed, not unique), no FK to
   `claims` (a claim delete's cascaded BBA deletes queue it; the drain dequeues it as `gone`); no
-  privilege for the application role, SELECT/INSERT/UPDATE/DELETE for `epigraph_maintenance`, no
+  privilege for the application role (nor on the identity sequence), SELECT/INSERT/UPDATE/DELETE for `epigraph_maintenance`, no
   row security, a `tenancy_exempt` row (PENDING review). (2) `epigraph_relationship_moves_belief(text)`,
   the non-Neutral arms of `epigraph_engine::sheaf::restriction_kind_with_profile` (pinned both ways
   by `epigraph-cli/tests/belief_recompute_queue_drain.rs`). (3) Two statement-level SECURITY
   DEFINER trigger functions (owner `epigraph_maintenance`, `pg_catalog, pg_temp`, EXECUTE revoked
   from PUBLIC) on `mass_functions` (INSERT, UPDATE: old and new claim, DELETE) and `edges` (the
   claim target of a belief-moving edge on INSERT and DELETE; old and new target on an UPDATE of
-  `valid_to`, `valid_from`, the relationship, an endpoint or the tenancy). The enqueue is `ON
-  CONFLICT DO UPDATE SET enqueued_at = GREATEST(...)`, not `DO NOTHING`: the row lock it takes is
-  what keeps the drain (`FOR UPDATE SKIP LOCKED`, then the claim `FOR UPDATE NOWAIT`, recompute,
-  delete `WHERE enqueued_at <= run start`, one transaction per claim) from dequeuing a claim an
-  uncommitted writer has changed. Registered in `tenancy_backfill`'s deferred-definer and EXECUTE
+  `valid_to`, `valid_from`, the relationship, an endpoint or the tenancy). The enqueue is a plain
+  INSERT, no upsert: it takes no lock on an existing row, so a REPEATABLE READ writer of BBAs or edges
+  never fails 40001 on the queue and writers never wait on each other there. The drain (one
+  transaction per claim: one row `FOR UPDATE SKIP LOCKED`, then every visible row of that claim, the
+  claim `FOR UPDATE NOWAIT`, recompute, delete BY ID exactly the rows it took) therefore never
+  deletes the row of a writer that commits after the take. Registered in `tenancy_backfill`'s deferred-definer and EXECUTE
   registers. Pinned by `epigraph-db/tests/belief_recompute_queue.rs` (the application-role write
   and refusals, every trigger arm, the repository on the maintenance role) and the drain suite
-  above (the writer race, `busy`, `gone`, `--limit`, the wave file). Undo:
+  above (the BBA and edge writer races, `busy`, `gone`, `--limit`, the wave file); the
+  REPEATABLE READ writer and the delete-by-id interleave are pinned in the former. Undo:
   `docs/runbooks/386-undo.sql` (disable the timer FIRST; drops the triggers, functions and queue
   with its rows). **Deploy order:** migrate, then install the timer; no binary needs the queue
   until then. The queue starts EMPTY: caches stale at migrate time are queued only by hand

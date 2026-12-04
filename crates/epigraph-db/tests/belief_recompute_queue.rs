@@ -3,8 +3,11 @@
 //! maintenance drain runs on (`epigraph_db::repos::belief_recompute_queue`).
 //!
 //! The drain itself (the binary's `--from-queue`, its recompute and the
-//! writer race the `DO UPDATE` enqueue closes) is tested end to end in
-//! `crates/epigraph-cli/tests/belief_recompute_queue_drain.rs`.
+//! open-writer races on both trigger arms) is tested end to end in
+//! `crates/epigraph-cli/tests/belief_recompute_queue_drain.rs`. Here: the
+//! append-only enqueue (migration 386, section 3), the REPEATABLE READ writer
+//! it must never abort, and the delete-by-id that keeps a row committed after
+//! the drain's take.
 //!
 //! The application-role arms run on a connection that is `SET SESSION
 //! AUTHORIZATION epigraph_app` and stamped as a writer, as the request path
@@ -16,7 +19,7 @@
 mod fixture;
 
 use chrono::{DateTime, Duration, Utc};
-use epigraph_db::repos::belief_recompute_queue::{self as queue, ClaimLock};
+use epigraph_db::repos::belief_recompute_queue::{self as queue, ClaimLock, Taken};
 use epigraph_db::visibility::Viewer;
 use sqlx::{Connection, Executor, PgConnection, PgPool};
 use uuid::Uuid;
@@ -70,6 +73,17 @@ async fn queued(pool: &PgPool) -> Vec<(Uuid, String)> {
         .fetch_all(pool)
         .await
         .expect("read the queue")
+}
+
+/// `(id, enqueued_at)` of every queue row of `claim`, oldest first.
+async fn rows_of(pool: &PgPool, claim: Uuid) -> Vec<(i64, DateTime<Utc>)> {
+    sqlx::query_as(
+        "SELECT id, enqueued_at FROM belief_recompute_queue WHERE claim_id = $1 ORDER BY id",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("read the claim's queue rows")
 }
 
 async fn is_queued(pool: &PgPool, claim: Uuid) -> bool {
@@ -259,51 +273,113 @@ async fn bba_updates_and_deletes_queue_old_and_new_claims(pool: PgPool) {
     assert_eq!(queued(&pool).await, vec![(y, "mass_function".to_string())]);
 }
 
-/// A second enqueue of a queued claim bumps `enqueued_at` (DO UPDATE, the
-/// lock the drain's correctness rests on), never moves it back, and records
-/// the latest reason.
+/// Every enqueue is a row of its own (migration 386, section 3): a second
+/// write of a queued claim adds a row and leaves the first exactly as it was
+/// (no upsert, so no lock on it). The maintenance login can hand-enqueue (the
+/// identity column needs no sequence grant).
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_re_enqueue_bumps_enqueued_at_and_never_lowers_it(pool: PgPool) {
-    let (agent, _) = fixture::seed_agent_with_group(&pool, "q386-bump").await;
-    let x = fixture::seed_public_claim(&pool, agent, "q386 bump").await;
+async fn every_enqueue_is_a_row_of_its_own(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "q386-rows").await;
+    let (second, _) = fixture::seed_agent_with_group(&pool, "q386-rows-2").await;
+    let x = fixture::seed_public_claim(&pool, agent, "q386 rows").await;
     let f = frame(&pool).await;
     clear_queue(&pool).await;
 
     let past = Utc::now() - Duration::hours(1);
     enqueue_at(&pool, x, past).await;
+    let before = rows_of(&pool, x).await;
+    assert_eq!(before.len(), 1);
     let mut conn = pool.acquire().await.expect("conn");
     bba(&mut conn, x, f, agent).await;
-    let (reason, at): (String, DateTime<Utc>) = sqlx::query_as(
-        "SELECT reason, enqueued_at FROM belief_recompute_queue WHERE claim_id = $1",
-    )
-    .bind(x)
-    .fetch_one(&pool)
-    .await
-    .expect("read the row");
-    assert_eq!(reason, "mass_function");
-    assert!(
-        at > past,
-        "the enqueue moved enqueued_at forward: {at} <= {past}"
+    bba(&mut conn, x, f, second).await;
+    let after = rows_of(&pool, x).await;
+    assert_eq!(after.len(), 3, "each BBA write added a row: {after:?}");
+    assert_eq!(
+        after[0], before[0],
+        "an enqueue touched the row already queued"
     );
 
-    // On the database clock, so the value read back compares exactly.
-    let future: DateTime<Utc> = sqlx::query_scalar(
-        "UPDATE belief_recompute_queue SET enqueued_at = now() + interval '1 hour' \
-          WHERE claim_id = $1 RETURNING enqueued_at",
+    let mut m = maintenance_conn(&pool).await;
+    sqlx::query("INSERT INTO belief_recompute_queue (claim_id, reason) VALUES ($1, 'operator')")
+        .bind(x)
+        .execute(&mut *m)
+        .await
+        .expect("the maintenance login enqueues by hand");
+    assert_eq!(rows_of(&pool, x).await.len(), 4);
+}
+
+/// A REPEATABLE READ transaction with its snapshot taken.
+async fn repeatable_read(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut rr = pool.begin().await.expect("rr");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *rr)
+        .await
+        .expect("repeatable read");
+    sqlx::query("SELECT 1")
+        .execute(&mut *rr)
+        .await
+        .expect("take the snapshot");
+    rr
+}
+
+async fn queue_rows(pool: &PgPool, claim: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM belief_recompute_queue WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("count the claim's queue rows")
+}
+
+/// A REPEATABLE READ writer of BBAs and edges is not aborted when another
+/// transaction queued the same claim after its snapshot. With an upsert on one
+/// row per claim it fails 40001 ("could not serialize access due to
+/// concurrent update"); `k10_retro --apply` deletes BBAs that way beside live
+/// request-path writers. The queue SQL here is schema-neutral, so the test
+/// also runs against the upsert shape (where it fails).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repeatable_read_writer_survives_a_concurrent_enqueue_of_its_claim(pool: PgPool) {
+    let (a1, _) = fixture::seed_agent_with_group(&pool, "q386-rr-1").await;
+    let (a2, _) = fixture::seed_agent_with_group(&pool, "q386-rr-2").await;
+    let (a3, _) = fixture::seed_agent_with_group(&pool, "q386-rr-3").await;
+    let src = fixture::seed_public_claim(&pool, a1, "q386 rr source").await;
+    let x = fixture::seed_public_claim(&pool, a1, "q386 rr x").await;
+    let f = frame(&pool).await;
+    let e = edge(&pool, src, x, "supports").await;
+    clear_queue(&pool).await;
+
+    let mut rr = repeatable_read(&pool).await;
+    let mut other = pool.acquire().await.expect("other");
+    bba(&mut other, x, f, a2).await;
+    let insert = sqlx::query(
+        "INSERT INTO mass_functions \
+           (claim_id, frame_id, source_agent_id, masses, conflict_k, combination_method, \
+            source_strength, evidence_type, locality_tag) \
+         VALUES ($1, $2, $3, '{\"0\": 0.6, \"0,1\": 0.4}'::jsonb, 0.0, 'auto_wire', 0.9, \
+                 'empirical', 'unknown')",
     )
     .bind(x)
-    .fetch_one(&pool)
-    .await
-    .expect("set a later enqueued_at");
-    let (second, _) = fixture::seed_agent_with_group(&pool, "q386-bump-2").await;
-    bba(&mut conn, x, f, second).await;
-    let at: DateTime<Utc> =
-        sqlx::query_scalar("SELECT enqueued_at FROM belief_recompute_queue WHERE claim_id = $1")
-            .bind(x)
-            .fetch_one(&pool)
-            .await
-            .expect("read the row");
-    assert_eq!(at, future, "an enqueue never moves enqueued_at back");
+    .bind(f)
+    .bind(a3)
+    .execute(&mut *rr)
+    .await;
+    assert!(
+        insert.is_ok(),
+        "the RR writer's BBA insert was refused: {insert:?}"
+    );
+    let update = sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(e)
+        .execute(&mut *rr)
+        .await;
+    assert!(
+        update.is_ok(),
+        "the RR writer's edge update was refused: {update:?}"
+    );
+    rr.commit().await.expect("the RR writer commits");
+    assert_eq!(
+        queue_rows(&pool, x).await,
+        3,
+        "x is queued by the other writer and by both RR statements"
+    );
 }
 
 // ── the edges trigger ───────────────────────────────────────────────────────
@@ -381,8 +457,8 @@ async fn belief_moving_edges_queue_their_targets(pool: PgPool) {
 // ── the repository, on the maintenance role ─────────────────────────────────
 
 /// `take_next` takes only rows queued at or before the run's start, oldest
-/// first, skips a row another transaction holds and the run's own skip list;
-/// `dequeue` deletes only a row still queued at or before the run's start.
+/// first, skips a row another transaction holds and the run's own skip list,
+/// and takes every row of the claim it picks; `dequeue` deletes exactly those.
 /// Run as `epigraph_maintenance`, so the grants are what is proved.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_drain_repository_honours_the_run_start_locks_and_skips(pool: PgPool) {
@@ -393,10 +469,14 @@ async fn the_drain_repository_honours_the_run_start_locks_and_skips(pool: PgPool
     let t0 = Utc::now() - Duration::minutes(10);
     enqueue_at(&pool, x, t0).await;
     enqueue_at(&pool, y, t0 + Duration::minutes(1)).await;
+    // A second row of x, queued after y: taken with x's first.
+    enqueue_at(&pool, x, t0 + Duration::minutes(2)).await;
+    let x_rows: Vec<i64> = rows_of(&pool, x).await.iter().map(|r| r.0).collect();
+    assert_eq!(x_rows.len(), 2);
 
     let mut m = maintenance_conn(&pool).await;
 
-    // A run that started before either was queued takes neither.
+    // A run that started before any was queued takes nothing.
     let mut tx = m.begin().await.expect("begin");
     assert_eq!(
         queue::take_next(&mut tx, t0 - Duration::seconds(1), &[])
@@ -405,58 +485,115 @@ async fn the_drain_repository_honours_the_run_start_locks_and_skips(pool: PgPool
         None,
         "a row queued after the run's start is not this run's"
     );
-    // A run between them takes x only.
+    // A run between x's first row and y takes x, with BOTH of its rows.
     assert_eq!(
         queue::take_next(&mut tx, t0 + Duration::seconds(30), &[])
             .await
             .expect("take"),
-        Some(x)
+        Some(Taken {
+            claim_id: x,
+            row_ids: x_rows.clone()
+        })
     );
-    // dequeue with a run start before x's enqueue leaves it.
-    assert!(!queue::dequeue(&mut tx, x, t0 - Duration::seconds(1))
-        .await
-        .expect("dequeue"));
     tx.rollback().await.expect("rollback");
 
     // The skip list passes over x to y.
     let now = Utc::now();
     let mut tx = m.begin().await.expect("begin");
     assert_eq!(
-        queue::take_next(&mut tx, now, &[x]).await.expect("take"),
+        queue::take_next(&mut tx, now, &[x])
+            .await
+            .expect("take")
+            .map(|t| t.claim_id),
         Some(y)
     );
     tx.rollback().await.expect("rollback");
 
-    // Another transaction holding x's queue row: SKIP LOCKED passes to y.
+    // Another transaction holding x's first row: SKIP LOCKED passes to y.
     let mut holder = pool.begin().await.expect("holder");
-    sqlx::query("SELECT 1 FROM belief_recompute_queue WHERE claim_id = $1 FOR UPDATE")
-        .bind(x)
+    sqlx::query("SELECT 1 FROM belief_recompute_queue WHERE id = $1 FOR UPDATE")
+        .bind(x_rows[0])
         .execute(&mut *holder)
         .await
-        .expect("hold x's queue row");
+        .expect("hold x's first queue row");
     let mut tx = m.begin().await.expect("begin");
     sqlx::query("SET LOCAL lock_timeout = '2s'")
         .execute(&mut *tx)
         .await
         .expect("bound the wait");
     assert_eq!(
-        queue::take_next(&mut tx, now, &[]).await.expect("take"),
+        queue::take_next(&mut tx, now, &[])
+            .await
+            .expect("take")
+            .map(|t| t.claim_id),
         Some(y),
         "a held row is skipped, not waited for"
     );
     tx.rollback().await.expect("rollback");
     holder.rollback().await.expect("release");
 
-    // dequeue at the run start deletes the row.
+    // dequeue deletes exactly the rows taken.
     let mut tx = m.begin().await.expect("begin");
-    assert!(queue::dequeue(&mut tx, x, now).await.expect("dequeue"));
+    let taken = queue::take_next(&mut tx, now, &[])
+        .await
+        .expect("take")
+        .expect("x is queued");
+    assert_eq!(taken.claim_id, x);
+    assert_eq!(queue::dequeue(&mut tx, &taken).await.expect("dequeue"), 2);
     tx.commit().await.expect("commit");
     assert!(!is_queued(&pool, x).await);
+    assert!(is_queued(&pool, y).await);
     assert_eq!(
         queue::queued_at_or_before(&mut m, now)
             .await
             .expect("count"),
         1
+    );
+}
+
+/// THE DELETE-BY-ID INVARIANT (migration 386, section 3). A writer that
+/// commits a BBA of a claim AFTER the drain took the claim's rows, with an
+/// `enqueued_at` before the run's start, keeps its row: the drain's refold may
+/// have read the claim before that commit. Deleting by claim (`WHERE claim_id
+/// = x AND enqueued_at <= run start`) would drop it and the write would never
+/// be folded.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_committed_after_the_take_survives_the_dequeue(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "q386-byid").await;
+    let x = fixture::seed_public_claim(&pool, agent, "q386 by id x").await;
+    let f = frame(&pool).await;
+    clear_queue(&pool).await;
+    enqueue_at(&pool, x, Utc::now() - Duration::minutes(5)).await;
+    let run_start = Utc::now() + Duration::hours(1);
+
+    let mut m = maintenance_conn(&pool).await;
+    let mut drain = m.begin().await.expect("drain");
+    let taken = queue::take_next(&mut drain, run_start, &[])
+        .await
+        .expect("take")
+        .expect("x is queued");
+    assert_eq!(taken.row_ids.len(), 1);
+
+    // The writer commits while the drain is between its take and its delete.
+    let mut writer = pool.acquire().await.expect("writer");
+    bba(&mut writer, x, f, agent).await;
+    let rows = rows_of(&pool, x).await;
+    assert_eq!(rows.len(), 2, "the writer queued x: {rows:?}");
+    let writers_row = rows[1];
+    assert!(
+        writers_row.1 <= run_start,
+        "the writer's row is one this run could take"
+    );
+
+    assert_eq!(
+        queue::dequeue(&mut drain, &taken).await.expect("dequeue"),
+        1
+    );
+    drain.commit().await.expect("the drain commits");
+    assert_eq!(
+        rows_of(&pool, x).await,
+        vec![writers_row],
+        "the dequeue deleted a row it never took"
     );
 }
 

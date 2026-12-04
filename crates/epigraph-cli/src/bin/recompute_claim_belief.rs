@@ -30,14 +30,15 @@
 //! Queue mode (`--from-queue [--limit N]`, migration 386): the claims triggers
 //! on `mass_functions` and belief-moving `edges` queued are drained, each in
 //! ONE transaction (`epigraph_cli::recompute_claim_belief::drain_one`): the
-//! oldest row queued at or before the run's start that no other transaction
-//! holds (`FOR UPDATE SKIP LOCKED`), the claim's row (`FOR UPDATE NOWAIT`), the
-//! recompute and its wave record, then the row's delete while it is still
-//! queued at or before the run's start. A claim re-queued after the run began
-//! stays queued; a claim whose row another transaction holds is left queued
-//! (`busy`, not an error); a claim that no longer exists is dequeued (`gone`).
-//! At most `--limit` claims are taken (default: all queued at the run's
-//! start). The run prints `dequeued:`, `requeued:`, `busy:` and `gone:` lines.
+//! claim of the oldest row queued at or before the run's start that no other
+//! transaction holds, with every visible row of it (`FOR UPDATE SKIP LOCKED`),
+//! the claim's row (`FOR UPDATE NOWAIT`), the recompute and its wave record,
+//! then the delete of exactly those rows, by id. A row a writer commits after
+//! they were taken stays queued for the next run; a claim whose row another
+//! transaction holds is left queued (`busy`, not an error); a claim that no
+//! longer exists is dequeued (`gone`). At most `--limit` claims are taken
+//! (default: all queued at the run's start). The run prints `dequeued:`
+//! (claims), `rows:` (queue rows deleted), `busy:` and `gone:` lines.
 //! The timer that runs it is `deploy/systemd/epigraph-recompute-belief.*`.
 //!
 //! Usage (a writing run names its disk gate; see "Disk gate" below):
@@ -557,19 +558,21 @@ async fn run_queue(
                                 exhausted.store(true, Ordering::SeqCst);
                                 return;
                             }
-                            Ok(DrainStep::Recomputed {
-                                outcome, dequeued, ..
-                            }) => {
+                            Ok(DrainStep::Recomputed { outcome, rows, .. }) => {
                                 tally.recomputed(outcome, log.is_some());
-                                if dequeued {
-                                    tally.dequeued.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    tally.requeued.fetch_add(1, Ordering::Relaxed);
-                                }
+                                tally.dequeued.fetch_add(1, Ordering::Relaxed);
+                                tally.rows.fetch_add(
+                                    usize::try_from(rows).unwrap_or(usize::MAX),
+                                    Ordering::Relaxed,
+                                );
                             }
-                            Ok(DrainStep::Gone { .. }) => {
+                            Ok(DrainStep::Gone { rows, .. }) => {
                                 tally.gone.fetch_add(1, Ordering::Relaxed);
                                 tally.dequeued.fetch_add(1, Ordering::Relaxed);
+                                tally.rows.fetch_add(
+                                    usize::try_from(rows).unwrap_or(usize::MAX),
+                                    Ordering::Relaxed,
+                                );
                             }
                             Ok(DrainStep::Busy { claim_id }) => {
                                 if skip.lock().expect("skip list").insert(claim_id) {
@@ -601,7 +604,7 @@ async fn run_queue(
         taken_total += taken.load(Ordering::Relaxed);
     }
     println!("dequeued: {}", tally.dequeued.load(Ordering::Relaxed));
-    println!("requeued: {}", tally.requeued.load(Ordering::Relaxed));
+    println!("rows: {}", tally.rows.load(Ordering::Relaxed));
     println!("busy: {}", tally.busy.load(Ordering::Relaxed));
     println!("gone: {}", tally.gone.load(Ordering::Relaxed));
     finish(&tally, log.is_some(), gate_stop)
@@ -620,7 +623,7 @@ struct Tally {
     stopped: AtomicBool,
     // `--from-queue` only.
     dequeued: AtomicUsize,
-    requeued: AtomicUsize,
+    rows: AtomicUsize,
     busy: AtomicUsize,
     gone: AtomicUsize,
 }

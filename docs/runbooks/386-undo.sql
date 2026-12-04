@@ -12,13 +12,13 @@
 --   1. Drops the six enqueue triggers on `mass_functions` and `edges`.
 --   2. Drops their two trigger functions and
 --      `epigraph_relationship_moves_belief(text)`.
---   3. Drops `belief_recompute_queue` with every row in it, and its
---      `tenancy_exempt` row.
+--   3. Drops `belief_recompute_queue` with every row in it (and its identity
+--      sequence), and its `tenancy_exempt` row.
 --
 -- WHAT IT LOSES:
 --   * Every queued claim: their caches stay as they are until an operator
 --     recomputes them by list. Export the list first if it matters:
---       \copy (SELECT claim_id FROM public.belief_recompute_queue) TO 'queued.txt'
+--       \copy (SELECT DISTINCT claim_id FROM public.belief_recompute_queue) TO 'queued.txt'
 --     (`recompute_claim_belief --input queued.txt` takes that file as is).
 --
 -- WHAT IT LEAVES:

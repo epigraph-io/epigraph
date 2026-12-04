@@ -327,65 +327,16 @@ async fn limit_takes_the_oldest_and_leaves_the_rest(pool: PgPool) {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// THE WRITER RACE (migration 386, section 3). A transaction that has updated
-/// a queued claim's BBA and not yet committed holds the claim's queue row (its
-/// enqueue is `DO UPDATE`): a drain that runs meanwhile must neither take nor
-/// dequeue the claim, and once the writer commits the next drain folds the
-/// update. With a `DO NOTHING` enqueue the drain would fold the claim WITHOUT
-/// the update, dequeue it, and nothing would queue it again.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_claim_an_open_writer_has_queued_is_not_dequeued_before_its_write(pool: PgPool) {
-    let db = fixture::database_url_for(&pool).await;
-    let dir = scratch_dir();
-    sqlx::query("DELETE FROM belief_recompute_queue")
-        .execute(&pool)
-        .await
-        .expect("start from an empty queue");
-    let (x, b, sentinel) = queued_claim(&pool, 0.6).await;
-    assert_eq!(queued(&pool).await, vec![x]);
-
-    // The writer: an update of x's BBA, uncommitted.
-    let mut writer = pool.begin().await.expect("writer");
-    sqlx::query("UPDATE mass_functions SET masses = $2 WHERE id = $1")
-        .bind(b)
-        .bind(serde_json::json!({ "0": 0.95, "0,1": 0.05 }))
-        .execute(&mut *writer)
-        .await
-        .expect("the writer updates x's BBA");
-
-    let r = drain(&db, &dir, &[]);
-    r.ok("drain beside an open writer");
-    assert_eq!(
-        r.count("dequeued"),
-        0,
-        "the drain took the claim an open writer holds"
-    );
-    assert_eq!(
-        cache(&pool, x).await,
-        sentinel,
-        "the drain wrote x beside its open writer"
-    );
-    assert_eq!(
-        queued(&pool).await,
-        vec![x],
-        "x left the queue before its write committed"
-    );
-
-    writer.commit().await.expect("the writer commits");
-    let r = drain(&db, &dir, &[]);
-    r.ok("drain after the writer");
-    assert_eq!(r.count("dequeued"), 1);
-    let drained = cache(&pool, x).await;
-    assert_ne!(drained, sentinel);
-    // The drained cache is the fold of the COMMITTED state: a recompute from
-    // the current BBAs leaves it exactly as it is.
+/// `recompute_claim_belief --input <x>`: the list recompute of one claim, to
+/// compare a drained cache with the fold of the committed state.
+fn recompute_by_list(db: &str, dir: &Path, x: Uuid) {
     let list = dir.join("ids.txt");
     std::fs::write(&list, format!("{x}\n")).unwrap();
     let out = Command::new(RECOMPUTE)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("RUST_LOG", "warn")
-        .env("DATABASE_URL", &db)
+        .env("DATABASE_URL", db)
         .env("EPIGRAPH_API_URL", "http://127.0.0.1:1")
         .args(["--input", list.to_str().unwrap(), "--allow-mode-skew"])
         .args([
@@ -395,16 +346,103 @@ async fn a_claim_an_open_writer_has_queued_is_not_dequeued_before_its_write(pool
             "0",
             "--no-backup-check",
         ])
-        .current_dir(&dir)
+        .current_dir(dir)
         .output()
         .expect("run the list recompute");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+/// The open-writer race, whatever the writer's table (migration 386, section
+/// 3): `x` is queued; `write` changes one of its inputs on an open
+/// transaction; a drain runs meanwhile; the writer commits. Then `x` MUST
+/// still be queued (the drain may have folded it without the write), and the
+/// next drain's cache MUST be the fold of the committed state. An enqueue that
+/// merges into the row already queued (`DO NOTHING`, or an insert skipped when
+/// the claim is queued) fails here: the drain deletes that row and nothing
+/// queues `x` again.
+async fn open_writer_race(pool: &PgPool, x: Uuid, write: &str, bind: Uuid, what: &str) {
+    let db = fixture::database_url_for(pool).await;
+    let dir = scratch_dir();
+    assert!(
+        queued(pool).await.contains(&x),
+        "{what}: x must start queued"
+    );
+
+    let mut writer = pool.begin().await.expect("writer");
+    sqlx::query(write)
+        .bind(bind)
+        .execute(&mut *writer)
+        .await
+        .unwrap_or_else(|e| panic!("{what}: the writer's statement: {e}"));
+
+    drain(&db, &dir, &[]).ok(&format!("{what}: drain beside an open writer"));
+
+    writer.commit().await.expect("the writer commits");
+    assert!(
+        queued(pool).await.contains(&x),
+        "{what}: x left the queue although its write committed after the drain"
+    );
+    let r = drain(&db, &dir, &[]);
+    r.ok(&format!("{what}: drain after the writer"));
+    assert_eq!(r.count("dequeued"), 1, "{what}");
+    assert_eq!(queued(pool).await, Vec::<Uuid>::new(), "{what}");
+    let drained = cache(pool, x).await;
+    recompute_by_list(&db, &dir, x);
     assert_eq!(
-        cache(&pool, x).await,
+        cache(pool, x).await,
         drained,
-        "the drained cache was not the fold of the writer's committed update"
+        "{what}: the drained cache was not the fold of the committed write"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// THE WRITER RACE on the `mass_functions` arm: an uncommitted update of a
+/// queued claim's BBA masses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_an_open_bba_writer_has_changed_stays_queued_until_folded(pool: PgPool) {
+    sqlx::query("DELETE FROM belief_recompute_queue")
+        .execute(&pool)
+        .await
+        .expect("start from an empty queue");
+    let (x, b, sentinel) = queued_claim(&pool, 0.6).await;
+    open_writer_race(
+        &pool,
+        x,
+        "UPDATE mass_functions SET masses = '{\"0\": 0.95, \"0,1\": 0.05}'::jsonb \
+          WHERE id = $1",
+        b,
+        "BBA arm",
+    )
+    .await;
+    assert_ne!(cache(&pool, x).await, sentinel);
+}
+
+/// THE WRITER RACE on the `edges` arm: an uncommitted retirement
+/// (`valid_to`) of a `supports` edge into a queued claim. Edges have no
+/// foreign key to `claims`, so the drain's claim lock never sees this writer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_an_open_edge_writer_has_changed_stays_queued_until_folded(pool: PgPool) {
+    let owner = agent(&pool).await;
+    let src = claim(&pool, owner).await;
+    let (x, _, _) = queued_claim(&pool, 0.6).await;
+    let e: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(src)
+    .bind(x)
+    .fetch_one(&pool)
+    .await
+    .expect("a supports edge into x");
+    assert!(queued(&pool).await.contains(&x), "the edge queued x");
+    open_writer_race(
+        &pool,
+        x,
+        "UPDATE edges SET valid_to = now() WHERE id = $1",
+        e,
+        "edge arm",
+    )
+    .await;
 }
 
 /// A claim whose row another transaction holds (the key-share lock a BBA

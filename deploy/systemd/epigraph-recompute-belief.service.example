@@ -10,9 +10,9 @@
 #
 # Triggers on mass_functions and on belief-moving edges queue every claim whose
 # cached belief a write may have moved (migration 386); each run recomputes the
-# claims queued before it started, oldest first, and dequeues them. A claim
-# whose row a writer holds is left queued for the next run (`busy:`, not a
-# failure). No request-serving process runs this.
+# claims queued before it started, oldest first, and deletes exactly the queue
+# rows it took for each. A claim whose row a writer holds is left queued for
+# the next run (`busy:`, not a failure). No request-serving process runs this.
 #
 # The environment file (0600, owned by root) holds MAINTENANCE_DATABASE_URL and
 # DATABASE_URL (the same database), and EPIGRAPH_API_URL: a writing run first

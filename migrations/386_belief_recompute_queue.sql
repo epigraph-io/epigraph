@@ -26,13 +26,15 @@
 -- 2. WHAT
 -- ===================================================================
 --
--- `public.belief_recompute_queue`, one row per owed claim:
---   claim_id     the claim (PRIMARY KEY: a claim is queued at most once)
---   reason       what queued it last: 'mass_function' (a BBA of the claim was
+-- `public.belief_recompute_queue`, APPEND-ONLY: one row per enqueue, so a
+-- claim written by several transactions has several rows (see 3):
+--   id           identity, the row's own key; the drain deletes by it
+--   claim_id     the claim (indexed, NOT unique)
+--   reason       what queued it: 'mass_function' (a BBA of the claim was
 --                inserted, updated or deleted), 'edge' (a belief-moving edge
 --                into it changed), 'operator' (an operator's hand enqueue,
 --                e.g. a seeding of caches known to be stale)
---   enqueued_at  clock time of the LATEST enqueue (see 3)
+--   enqueued_at  clock time of the enqueue
 -- No foreign key to `claims`: a claim delete cascades into `mass_functions`,
 -- whose DELETE trigger then queues the deleted claim; an FK would refuse
 -- that and so refuse every claim delete. The drain dequeues a row whose claim
@@ -63,47 +65,60 @@
 --     relationship, either endpoint, or the edge's tenancy (an edge-factor
 --     BBA is admissible only while its edge is visible to the claim's
 --     audience, `derivation_scope::cache_admissible_predicate`).
--- Each enqueue is
---   INSERT ... SELECT DISTINCT claim_id ... ORDER BY claim_id
---   ON CONFLICT (claim_id) DO UPDATE SET enqueued_at = GREATEST(old, new)
--- DISTINCT because one statement may touch a claim twice (an ON CONFLICT DO
--- UPDATE may not affect one row twice); ORDER BY so concurrent writers take
--- the queue rows' locks in one order.
+-- Each enqueue is a plain
+--   INSERT ... SELECT DISTINCT claim_id ...
+-- with no ON CONFLICT: it never reads, locks or updates an existing row.
 --
 -- ===================================================================
--- 3. WHY DO UPDATE, NOT DO NOTHING (the drain's correctness rests on it)
+-- 3. WHY APPEND-ONLY (the drain's correctness rests on it)
 -- ===================================================================
 --
--- The drain takes a queue row with `FOR UPDATE SKIP LOCKED`, folds the claim
--- and deletes the row in ONE transaction. With `DO NOTHING` an enqueue onto an
--- already-queued claim takes no lock: a writer that retracts a BBA
--- (uncommitted) while the drain holds the row would see the conflict, do
--- nothing, and commit after the drain folded WITHOUT the retraction and
--- deleted the row. The change would never be folded. `DO UPDATE` locks the
--- row until the writer commits: a drain that already holds it makes the
--- writer wait until the drain commits (the writer's upsert then inserts a
--- fresh row), and a drain that comes later skips the writer's locked row and
--- leaves it queued. The bump to the latest `enqueued_at` is what lets the
--- drain keep a row re-queued after its run began (`enqueued_at <= run
--- start` on the delete).
+-- The drain, per claim and in ONE transaction: lock one queued row
+-- `FOR UPDATE SKIP LOCKED`, lock every row of that claim it can see (again
+-- SKIP LOCKED) and keep their ids, refold the claim, delete EXACTLY those ids
+-- (`id = ANY(...)`, never `WHERE claim_id = ...`), commit.
 --
--- The cost on the write path: a writer holds the claim's queue row lock until
--- it commits, so two transactions writing BBAs or edges of ONE claim
--- serialize on it. Where the request path also writes that claim's cache it
--- already serialized on the `claims` row; where it does not (an edge whose
--- source has no belief yet, a target whose cache another frame owns) this
--- is a new wait. The ORDER BY orders the locks within one statement only:
--- two multi-statement transactions (two document ingests, say) that touch
--- the same claims in different statement orders can deadlock on queue rows,
--- and PostgreSQL then aborts one of them.
+-- A writer's row is visible to the drain only once the writer has committed,
+-- and then the writer's change is visible to the refold too (each statement
+-- of the drain's READ COMMITTED transaction takes a fresh snapshot, and the
+-- refold runs after the rows were locked). A writer still open while the
+-- drain runs has a row the drain cannot see, so the drain cannot delete it:
+-- when the writer commits, its row is there and the next run refolds the
+-- claim with the change. Deleting by `claim_id` instead would delete the row
+-- of a writer that committed between the lock and the delete, after the
+-- refold had read the claim without its change: that change would never be
+-- folded.
+--
+-- The drain also takes the claim's `claims` row `FOR UPDATE NOWAIT` before the
+-- refold and steps aside (`busy`, rows left queued) when a writer holds it.
+-- That is for liveness, not correctness: the refold locks the claim row
+-- anyway, and a NOWAIT answer keeps a drain worker from waiting behind a long
+-- writer.
+--
+-- Why not one row per claim (an `ON CONFLICT (claim_id) DO UPDATE` upsert,
+-- whose row lock would also close that race):
+--   * a REPEATABLE READ (or SERIALIZABLE) writer of BBAs or edges would abort
+--     with 40001 whenever another transaction had queued or dequeued the same
+--     claim after its snapshot (an upsert of a row changed since the
+--     snapshot); `k10_retro --apply` deletes BBAs in one REPEATABLE READ
+--     transaction, beside live request-path writers;
+--   * two writers of one claim would serialize on its queue row, and two
+--     multi-statement writers could deadlock on queue rows;
+--   * that wait would be a timing signal across tenants.
+-- (An upsert with `DO NOTHING` takes no lock: a drain already holding the
+-- claim's row would fold without an open writer's change and then delete the
+-- row that writer's enqueue had merged into.)
+-- An INSERT of a new row conflicts with nothing. The price is volume: a claim
+-- written by N statements before the next drain has up to N rows, all deleted
+-- by the drain's one refold of it.
 --
 -- ===================================================================
 -- 4. PRIVILEGES AND TENANCY
 -- ===================================================================
 --
--- The application role holds NO privilege on the queue (stricter than an
--- INSERT-only grant: an application session cannot even queue a claim id of
--- its choosing, or learn which claims are queued). Only the triggers write
+-- The application role holds NO privilege on the queue, nor on its identity
+-- sequence (stricter than an INSERT-only grant: an application session cannot
+-- even queue a claim id of its choosing, or learn which claims are queued). Only the triggers write
 -- it, through their owner; the maintenance role reads, updates and deletes
 -- (the drain) and inserts (an operator's hand enqueue, reason 'operator').
 -- No row security: no tenant-scoped session reads the table at all.
@@ -130,8 +145,7 @@
 -- migrate time are not queued by this file; queue them by hand on the
 -- maintenance connection if wanted:
 --   INSERT INTO public.belief_recompute_queue (claim_id, reason)
---   SELECT id, 'operator' FROM public.claims WHERE <the stale set>
---   ON CONFLICT (claim_id) DO NOTHING;
+--   SELECT id, 'operator' FROM public.claims WHERE <the stale set>;
 --
 -- LOCK BUDGET: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `mass_functions`
 -- and `edges` (blocks writes, not reads) for the catalog update only;
@@ -146,26 +160,31 @@ SET LOCAL lock_timeout = '3s';
 -- THE QUEUE
 -- ===================================================================
 CREATE TABLE public.belief_recompute_queue (
-    claim_id     uuid PRIMARY KEY,
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    claim_id     uuid NOT NULL,
     reason       text NOT NULL
                  CONSTRAINT belief_recompute_queue_reason_known
                  CHECK (reason IN ('mass_function', 'edge', 'operator')),
     enqueued_at  timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp()
 );
+CREATE INDEX belief_recompute_queue_claim
+    ON public.belief_recompute_queue (claim_id);
 CREATE INDEX belief_recompute_queue_enqueued_at
-    ON public.belief_recompute_queue (enqueued_at, claim_id);
+    ON public.belief_recompute_queue (enqueued_at, id);
 COMMENT ON TABLE public.belief_recompute_queue IS
-    'Migration 386: claims whose cached belief is owed a recompute, queued by triggers on '
-    'mass_functions and on belief-moving edges in the writer''s transaction, and dequeued by '
-    'recompute_claim_belief --from-queue on the maintenance connection. No FK to claims: a '
-    'deleted claim''s row is dequeued by the drain.';
+    'Migration 386: claims whose cached belief is owed a recompute, one APPEND-ONLY row per '
+    'enqueue, inserted by triggers on mass_functions and on belief-moving edges in the '
+    'writer''s transaction, and deleted by id by recompute_claim_belief --from-queue on the '
+    'maintenance connection. No FK to claims: a deleted claim''s rows are dequeued by the drain.';
 
 REVOKE ALL ON public.belief_recompute_queue FROM PUBLIC;
+REVOKE ALL ON SEQUENCE public.belief_recompute_queue_id_seq FROM PUBLIC;
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN
         -- 077's ALTER DEFAULT PRIVILEGES handed the app role DML on the new
         -- table; take all of it back (section 4: not even SELECT).
         EXECUTE 'REVOKE ALL ON public.belief_recompute_queue FROM epigraph_app';
+        EXECUTE 'REVOKE ALL ON SEQUENCE public.belief_recompute_queue_id_seq FROM epigraph_app';
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON public.belief_recompute_queue '
@@ -225,33 +244,21 @@ DECLARE
     v_now timestamptz := pg_catalog.clock_timestamp();
 BEGIN
     -- One transition table per event (section 2); UPDATE queues the old and
-    -- the new claim of each row. DO UPDATE, never DO NOTHING (section 3).
+    -- the new claim of each row. A plain INSERT, never an upsert (section 3).
     IF TG_OP = 'INSERT' THEN
-        INSERT INTO public.belief_recompute_queue AS q (claim_id, reason, enqueued_at)
+        INSERT INTO public.belief_recompute_queue (claim_id, reason, enqueued_at)
         SELECT d.claim_id, 'mass_function', v_now
-          FROM (SELECT DISTINCT n.claim_id FROM newrows n) d
-         ORDER BY d.claim_id
-        ON CONFLICT (claim_id) DO UPDATE
-           SET enqueued_at = GREATEST(q.enqueued_at, EXCLUDED.enqueued_at),
-               reason = EXCLUDED.reason;
+          FROM (SELECT DISTINCT n.claim_id FROM newrows n) d;
     ELSIF TG_OP = 'UPDATE' THEN
-        INSERT INTO public.belief_recompute_queue AS q (claim_id, reason, enqueued_at)
+        INSERT INTO public.belief_recompute_queue (claim_id, reason, enqueued_at)
         SELECT d.claim_id, 'mass_function', v_now
           FROM (SELECT o.claim_id FROM oldrows o
                 UNION
-                SELECT n.claim_id FROM newrows n) d
-         ORDER BY d.claim_id
-        ON CONFLICT (claim_id) DO UPDATE
-           SET enqueued_at = GREATEST(q.enqueued_at, EXCLUDED.enqueued_at),
-               reason = EXCLUDED.reason;
+                SELECT n.claim_id FROM newrows n) d;
     ELSIF TG_OP = 'DELETE' THEN
-        INSERT INTO public.belief_recompute_queue AS q (claim_id, reason, enqueued_at)
+        INSERT INTO public.belief_recompute_queue (claim_id, reason, enqueued_at)
         SELECT d.claim_id, 'mass_function', v_now
-          FROM (SELECT DISTINCT o.claim_id FROM oldrows o) d
-         ORDER BY d.claim_id
-        ON CONFLICT (claim_id) DO UPDATE
-           SET enqueued_at = GREATEST(q.enqueued_at, EXCLUDED.enqueued_at),
-               reason = EXCLUDED.reason;
+          FROM (SELECT DISTINCT o.claim_id FROM oldrows o) d;
     END IF;
     RETURN NULL;
 END $$;
@@ -283,15 +290,11 @@ BEGIN
     -- The claim targets of belief-moving edges (section 2). UPDATE: only a
     -- change the fold can see, and both the old and the new target.
     IF TG_OP = 'INSERT' THEN
-        INSERT INTO public.belief_recompute_queue AS q (claim_id, reason, enqueued_at)
+        INSERT INTO public.belief_recompute_queue (claim_id, reason, enqueued_at)
         SELECT d.claim_id, 'edge', v_now
           FROM (SELECT DISTINCT n.target_id AS claim_id FROM newrows n
                  WHERE n.target_type = 'claim'
-                   AND public.epigraph_relationship_moves_belief(n.relationship)) d
-         ORDER BY d.claim_id
-        ON CONFLICT (claim_id) DO UPDATE
-           SET enqueued_at = GREATEST(q.enqueued_at, EXCLUDED.enqueued_at),
-               reason = EXCLUDED.reason;
+                   AND public.epigraph_relationship_moves_belief(n.relationship)) d;
     ELSIF TG_OP = 'UPDATE' THEN
         WITH moved AS (
             SELECT o.target_id AS old_target, o.target_type AS old_type,
@@ -309,25 +312,17 @@ BEGIN
                     OR o.visibility IS DISTINCT FROM n.visibility
                     OR o.owner_group_id IS DISTINCT FROM n.owner_group_id
                     OR o.co_owner_group_id IS DISTINCT FROM n.co_owner_group_id))
-        INSERT INTO public.belief_recompute_queue AS q (claim_id, reason, enqueued_at)
+        INSERT INTO public.belief_recompute_queue (claim_id, reason, enqueued_at)
         SELECT d.claim_id, 'edge', v_now
           FROM (SELECT m.old_target AS claim_id FROM moved m WHERE m.old_type = 'claim'
                 UNION
-                SELECT m.new_target FROM moved m WHERE m.new_type = 'claim') d
-         ORDER BY d.claim_id
-        ON CONFLICT (claim_id) DO UPDATE
-           SET enqueued_at = GREATEST(q.enqueued_at, EXCLUDED.enqueued_at),
-               reason = EXCLUDED.reason;
+                SELECT m.new_target FROM moved m WHERE m.new_type = 'claim') d;
     ELSIF TG_OP = 'DELETE' THEN
-        INSERT INTO public.belief_recompute_queue AS q (claim_id, reason, enqueued_at)
+        INSERT INTO public.belief_recompute_queue (claim_id, reason, enqueued_at)
         SELECT d.claim_id, 'edge', v_now
           FROM (SELECT DISTINCT o.target_id AS claim_id FROM oldrows o
                  WHERE o.target_type = 'claim'
-                   AND public.epigraph_relationship_moves_belief(o.relationship)) d
-         ORDER BY d.claim_id
-        ON CONFLICT (claim_id) DO UPDATE
-           SET enqueued_at = GREATEST(q.enqueued_at, EXCLUDED.enqueued_at),
-               reason = EXCLUDED.reason;
+                   AND public.epigraph_relationship_moves_belief(o.relationship)) d;
     END IF;
     RETURN NULL;
 END $$;
