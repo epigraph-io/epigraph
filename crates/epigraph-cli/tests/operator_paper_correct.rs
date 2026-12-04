@@ -224,7 +224,8 @@ fn help_says_paper_correct_is_maintenance_only() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{help}");
     assert!(
-        help.trim_start().starts_with("Correct a paper's title or journal"),
+        help.trim_start()
+            .starts_with("Correct a paper's title or journal"),
         "{help}"
     );
     assert!(help.contains("MAINTENANCE-ONLY"), "{help}");
