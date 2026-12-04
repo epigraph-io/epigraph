@@ -317,6 +317,13 @@ name = "recompute_claim_belief_snapshot"
 path = "tests/recompute_claim_belief_snapshot.rs"
 required-features = ["db"]
 
+# Migration 386: the `--from-queue` drain of the belief recompute queue, run
+# as a process, and the SQL relationship list pinned to the engine's.
+[[test]]
+name = "belief_recompute_queue_drain"
+path = "tests/belief_recompute_queue_drain.rs"
+required-features = ["db"]
+
 # Drives the `db`-gated `refresh_truth_mirrors` bin as well as its library.
 [[test]]
 name = "refresh_truth_mirrors"
