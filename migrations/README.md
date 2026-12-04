@@ -6118,6 +6118,30 @@ the commit that closes it. No block is open.
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
   names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+- **386**: `belief_recompute_queue` (backlog d67397eb, its first PR). A claim whose cached belief a
+  write may have moved is queued in the writer's own transaction, and the maintenance timer
+  `recompute_claim_belief --from-queue` (`deploy/systemd/epigraph-recompute-belief.*`, every 5 min)
+  refolds and dequeues it. (1) `belief_recompute_queue(claim_id PK, reason, enqueued_at)`, no FK to
+  `claims` (a claim delete's cascaded BBA deletes queue it; the drain dequeues it as `gone`); no
+  privilege for the application role, SELECT/INSERT/UPDATE/DELETE for `epigraph_maintenance`, no
+  row security, a `tenancy_exempt` row (PENDING review). (2) `epigraph_relationship_moves_belief(text)`,
+  the non-Neutral arms of `epigraph_engine::sheaf::restriction_kind_with_profile` (pinned both ways
+  by `epigraph-cli/tests/belief_recompute_queue_drain.rs`). (3) Two statement-level SECURITY
+  DEFINER trigger functions (owner `epigraph_maintenance`, `pg_catalog, pg_temp`, EXECUTE revoked
+  from PUBLIC) on `mass_functions` (INSERT, UPDATE: old and new claim, DELETE) and `edges` (the
+  claim target of a belief-moving edge on INSERT and DELETE; old and new target on an UPDATE of
+  `valid_to`, `valid_from`, the relationship, an endpoint or the tenancy). The enqueue is `ON
+  CONFLICT DO UPDATE SET enqueued_at = GREATEST(...)`, not `DO NOTHING`: the row lock it takes is
+  what keeps the drain (`FOR UPDATE SKIP LOCKED`, then the claim `FOR UPDATE NOWAIT`, recompute,
+  delete `WHERE enqueued_at <= run start`, one transaction per claim) from dequeuing a claim an
+  uncommitted writer has changed. Registered in `tenancy_backfill`'s deferred-definer and EXECUTE
+  registers. Pinned by `epigraph-db/tests/belief_recompute_queue.rs` (the application-role write
+  and refusals, every trigger arm, the repository on the maintenance role) and the drain suite
+  above (the writer race, `busy`, `gone`, `--limit`, the wave file). Undo:
+  `docs/runbooks/386-undo.sql` (disable the timer FIRST; drops the triggers, functions and queue
+  with its rows). **Deploy order:** migrate, then install the timer; no binary needs the queue
+  until then. The queue starts EMPTY: caches stale at migrate time are queued only by hand
+  (`reason = 'operator'`). **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

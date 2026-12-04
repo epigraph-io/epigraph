@@ -2936,6 +2936,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // row-security probe already answered and a hidden decomposition is
     // missed again: fail OPEN (quiet, the parent is decomposed twice).
     ("epigraph_decomposition_exists", 379),
+    // 386 (backlog d67397eb), the belief recompute queue's enqueue triggers on
+    // `mass_functions` and `edges`. Each writes the queue, on which the
+    // application role holds no privilege, through its owner's grants. Under
+    // a non-superuser owner without them every BBA and edge write is refused
+    // 42501 (loud, an outage of every belief write path); under the migration
+    // runner's superuser they keep working with more authority than intended.
+    ("epigraph_enqueue_belief_recompute_bbas", 386),
+    ("epigraph_enqueue_belief_recompute_edges", 386),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4427,6 +4435,19 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_decomposition_exists",
         "public.epigraph_decomposition_exists(uuid, uuid)",
         true,
+    ),
+    // 386: the belief recompute queue's enqueue triggers. Fired by their
+    // triggers on every role's BBA and edge writes (a trigger's firing checks
+    // no EXECUTE); no role calls them, and EXECUTE is revoked from PUBLIC.
+    (
+        "epigraph_enqueue_belief_recompute_bbas",
+        "public.epigraph_enqueue_belief_recompute_bbas()",
+        false,
+    ),
+    (
+        "epigraph_enqueue_belief_recompute_edges",
+        "public.epigraph_enqueue_belief_recompute_edges()",
+        false,
     ),
 ];
 
