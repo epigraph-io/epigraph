@@ -3929,11 +3929,13 @@ async fn an_anchored_registration_is_pending_until_its_anchor_confirms_it(pool: 
 /// credential. Nothing lands on A until A's own confirmation. A finish with
 /// no anchor challenge is 409, and once the anchor is revoked the pending
 /// credential can no longer be confirmed (409 `anchor_refused`).
-/// Mutations: `finish_anchor_confirmation` reusing the stored state's
-/// challenge -> the copied state admits B's assertion on A; the
-/// `anchored()` re-check in `enroll_anchor_challenge` removed -> the revoked
-/// anchor's challenge answers 200 (and the finish is refused by 387's admit,
-/// ELV04, as 404).
+/// Mutation: `finish_anchor_confirmation` reusing the stored state's
+/// challenge -> the copied state admits B's assertion on A.
+/// The revoked-anchor refusal at the challenge pins the LIBRARY's re-check
+/// (`start_anchor_confirmation` re-runs `check_anchor`, refused as the same
+/// 409 `anchor_refused`), not the route's `anchored()` re-check in
+/// `enroll_anchor_challenge`: removing only the route's leaves this test
+/// green (belt and braces).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_anchor_confirmation_is_bound_to_its_pending_credential(pool: PgPool) {
     let att = TestAttestation::new("Allowlisted");
