@@ -132,7 +132,7 @@ impl SheafRepository {
             -- cfebefb5; module docs). The edge's target is `c` on an incoming
             -- row and `n` on an outgoing one, so the edge's rows from both
             -- ends are dropped.
-            AND NOT COALESCE(lower(e.relationship) IN ('supports', 'corroborates', 'elaborates', 'specializes', 'generalizes')
+            AND NOT COALESCE(lower(e.relationship) = ANY (ARRAY['supports', 'corroborates', 'elaborates', 'specializes', 'generalizes'])
                              AND 'workflow_step' = ANY(CASE WHEN e.target_id = c.id THEN c.labels ELSE n.labels END), false)
             /* {VISIBILITY:c} */ /* {VISIBILITY:n} */ /* {EDGE_VISIBILITY:e} */
             ORDER BY c.id
@@ -204,7 +204,7 @@ impl SheafRepository {
             AND tgt.is_current
             -- A positive edge into a workflow step is no obstruction (backlog
             -- cfebefb5; module docs).
-            AND NOT COALESCE(lower(e.relationship) IN ('supports', 'corroborates', 'elaborates', 'specializes', 'generalizes')
+            AND NOT COALESCE(lower(e.relationship) = ANY (ARRAY['supports', 'corroborates', 'elaborates', 'specializes', 'generalizes'])
                              AND 'workflow_step' = ANY(tgt.labels), false)
             /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:src} */ /* {VISIBILITY:tgt} */
             "#,
