@@ -195,6 +195,7 @@ pub async fn ingest_document(
     // same set.
     ingest_claim_labels(&extraction, &doi)?;
     refuse_lineage_relationships(&extraction)?;
+    refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
     let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
@@ -411,6 +412,7 @@ pub async fn ingest_document_inline(
     // Before any write, for the reason given in `ingest_document` above.
     ingest_claim_labels(&extraction, &doi)?;
     refuse_lineage_relationships(&extraction)?;
+    refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
 
     // Same detached-task ownership requirement, the same refusals (an elevated
@@ -535,6 +537,29 @@ async fn ingest_in_request(
 /// A caller payload error, before any write, on every document entry point.
 fn refuse_lineage_relationships(extraction: &DocumentExtraction) -> Result<(), McpError> {
     epigraph_ingest::common::schema::refuse_lineage_relationships(&extraction.relationships)
+        .map_err(invalid_params)
+}
+
+/// Refuse a document whose `relationships` name a path that resolves to no
+/// node of it (a section, paragraph or atom index past the last one): the
+/// plan builder would skip that relationship and the caller would never learn
+/// its edge was not written (backlog cb063a98). A caller payload error,
+/// before any write, on every document entry point; the message names every
+/// such path as the caller wrote it.
+///
+/// `levels`: a spine walk writes no atom and no edge touching one, and a
+/// spine payload usually carries no atoms, so an unresolved ATOM path is not
+/// refused there (the full ingest that follows refuses it).
+fn refuse_unresolved_relationship_paths(
+    extraction: &DocumentExtraction,
+    levels: IngestLevels,
+) -> Result<(), McpError> {
+    let unresolved: Vec<_> =
+        epigraph_ingest::document::builder::unresolved_relationship_paths(extraction)
+            .into_iter()
+            .filter(|u| levels.includes(3) || !u.normalized.contains(".atoms["))
+            .collect();
+    epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(&unresolved)
         .map_err(invalid_params)
 }
 
@@ -1851,6 +1876,7 @@ async fn walk_document(
     epigraph_ingest::document::axis::validate_axes(extraction)
         .map_err(|e| invalid_params(format!("axis declaration invalid: {e}")))?;
     refuse_lineage_relationships(extraction)?;
+    refuse_unresolved_relationship_paths(extraction, levels)?;
     refuse_bad_author_ids(extraction)?;
 
     // Author = the request's principal (batch H-b, D1); signer = this server's

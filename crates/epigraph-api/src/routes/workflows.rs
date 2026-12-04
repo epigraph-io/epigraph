@@ -2690,6 +2690,15 @@ pub async fn ingest_workflow(
             field: "relationships".to_string(),
             reason,
         })?;
+    // A relationship path that names no phase, step or operation would be
+    // skipped by the plan builder without a word (backlog cb063a98).
+    epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(
+        &epigraph_ingest::workflow::builder::unresolved_relationship_paths(&extraction),
+    )
+    .map_err(|reason| ApiError::ValidationError {
+        field: "relationships".to_string(),
+        reason,
+    })?;
     // Workflow authors are name-derived only: an `agent_id` (a document-ingest
     // field on the shared `AuthorEntry`, backlog 94cc12db) is refused rather
     // than silently ignored.
