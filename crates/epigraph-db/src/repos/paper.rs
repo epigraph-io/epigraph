@@ -2045,12 +2045,22 @@ pub fn is_bare_doi(s: &str) -> bool {
 /// when what follows is a bare DOI. Anything else is returned trimmed and
 /// otherwise unchanged. This is the spelling every writer stores.
 ///
+/// An arXiv identifier (an `arxiv.org` abs or pdf link, `arXiv:<id>`, or a
+/// bare `<id>`, see [`arxiv_id`]) is the arXiv DOI `10.48550/arXiv.<id>`,
+/// its version dropped: the spelling the MCP ingest's `source.uri` branch
+/// already stores, so a document given by its arXiv link in `source.doi` (or
+/// to the REST paper route) converges on the row its arXiv uri made, rather
+/// than being keyed twice (backlog 82ae05b3).
+///
 /// NOT lowercased: DOIs are case-insensitive, but existing rows and their
 /// `doi:<key>` labels carry the caller's case, and folding it would re-key
 /// them.
 #[must_use]
 pub fn canonical_document_key(raw: &str) -> String {
     let t = raw.trim();
+    if let Some(id) = arxiv_id(t) {
+        return format!("{ARXIV_DOI_PREFIX}{id}");
+    }
     for prefix in DOI_KEY_PREFIXES {
         let Some(head) = t.get(..prefix.len()) else {
             continue;
@@ -2065,10 +2075,104 @@ pub fn canonical_document_key(raw: &str) -> String {
     t.to_string()
 }
 
+/// The DOI prefix arXiv registers its papers under (DataCite), as the ingest
+/// spells it: `10.48550/arXiv.<id>`.
+pub const ARXIV_DOI_PREFIX: &str = "10.48550/arXiv.";
+
+/// The new-style arXiv id (`YYMM.NNNN` or `YYMM.NNNNN`, version dropped) that
+/// `t`, as a WHOLE, names: an `arxiv.org` abs or pdf link (scheme, `www.` /
+/// `export.`, a `vN` version, a `.pdf` suffix and one trailing `/`
+/// optional), `arXiv:<id>`, a bare `<id>`, each with an optional `vN`, or the
+/// arXiv DOI itself under any [`DOI_KEY_PREFIXES`] spelling. Anchored, never
+/// a substring scan: a date-shaped digit run inside another key is not an
+/// arXiv id. Old-style ids (`hep-th/9901001`) are not recognised and keep
+/// their verbatim spelling.
+fn arxiv_id(t: &str) -> Option<String> {
+    let t = t.trim();
+    let lower = t.to_ascii_lowercase();
+    // The arXiv DOI, bare or behind a resolver prefix.
+    let doi = strip_document_key_prefix(&lower)
+        .map(str::trim_start)
+        .unwrap_or(&lower);
+    if let Some(rest) = doi.strip_prefix("10.48550/arxiv.") {
+        return versioned_arxiv_id(rest, false);
+    }
+    if let Some(rest) = lower.strip_prefix("arxiv:") {
+        return versioned_arxiv_id(rest.trim_start(), false);
+    }
+    let link = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(&lower);
+    let link = link
+        .strip_prefix("www.")
+        .or_else(|| link.strip_prefix("export."))
+        .unwrap_or(link);
+    if let Some(path) = link.strip_prefix("arxiv.org/") {
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if let Some(id) = path.strip_prefix("abs/") {
+            return versioned_arxiv_id(id, false);
+        }
+        if let Some(id) = path.strip_prefix("pdf/") {
+            return versioned_arxiv_id(id, true);
+        }
+        return None;
+    }
+    versioned_arxiv_id(&lower, false)
+}
+
+/// `s` is exactly `NNNN.NNNN[N]`, then an optional `vN` (and, for a pdf
+/// link, an optional `.pdf`): the id without its version.
+fn versioned_arxiv_id(s: &str, pdf: bool) -> Option<String> {
+    let s = if pdf {
+        s.strip_suffix(".pdf").unwrap_or(s)
+    } else {
+        s
+    };
+    let b = s.as_bytes();
+    if b.len() < 9 || !b[..4].iter().all(u8::is_ascii_digit) || b[4] != b'.' {
+        return None;
+    }
+    let seq = b[5..].iter().take_while(|c| c.is_ascii_digit()).count();
+    if !(4..=5).contains(&seq) {
+        return None;
+    }
+    let end = 5 + seq;
+    let version = &s[end..];
+    if !version.is_empty() {
+        let digits = version.strip_prefix('v')?;
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    Some(s[..end].to_string())
+}
+
+/// The raw arXiv spellings an older writer may have stored for the arXiv id
+/// `id` (before backlog 82ae05b3 such a key was stored as given), for an
+/// exact-match lookup only: the abs and pdf links, `arXiv:<id>` and the bare
+/// id, each without a version.
+fn legacy_arxiv_spellings(id: &str) -> [String; 9] {
+    [
+        format!("https://arxiv.org/abs/{id}"),
+        format!("http://arxiv.org/abs/{id}"),
+        format!("arxiv.org/abs/{id}"),
+        format!("https://arxiv.org/pdf/{id}"),
+        format!("https://arxiv.org/pdf/{id}.pdf"),
+        format!("http://arxiv.org/pdf/{id}"),
+        format!("arXiv:{id}"),
+        format!("arxiv:{id}"),
+        id.to_string(),
+    ]
+}
+
 /// Every stored spelling a lookup for `raw` must match, most preferred first:
 /// the [`canonical_document_key`], then the key as given (trimmed), then, for
-/// a bare DOI, each [`DOI_KEY_PREFIXES`] spelling of it. Distinct, in that
-/// order.
+/// a bare DOI, each [`DOI_KEY_PREFIXES`] spelling of it, and, for an arXiv
+/// DOI, each legacy raw arXiv spelling of its id (an abs or pdf link,
+/// `arXiv:<id>`, the bare id; backlog 82ae05b3), so a row stored under one
+/// before arXiv keys were canonicalized stays findable until it is merged
+/// (`epigraph-operator merge-papers`). Distinct, in that order.
 ///
 /// The legacy spellings are what make a row written under a resolver URL
 /// before keys were canonicalized findable by the bare DOI. On their own
@@ -2092,6 +2196,13 @@ pub fn document_key_spellings(raw: &str) -> Vec<String> {
             let legacy = format!("{prefix}{canonical}");
             if !out.contains(&legacy) {
                 out.push(legacy);
+            }
+        }
+        if let Some(id) = arxiv_id(&canonical) {
+            for legacy in legacy_arxiv_spellings(&id) {
+                if !out.contains(&legacy) {
+                    out.push(legacy);
+                }
             }
         }
     }
@@ -2154,9 +2265,12 @@ pub fn peel_document_key_prefixes(t: &str) -> Option<&str> {
 /// a DOI). Percent-encoded DOIs are not decoded, so one DOI written both ways
 /// stays two identities.
 ///
-/// Every spelling [`canonical_document_key`] folds together has one identity
-/// here, so two values the stored key treats as one document are never two
-/// sources to the belief engine.
+/// Every DOI-resolver spelling [`canonical_document_key`] folds together has
+/// one identity here, so two such values the stored key treats as one
+/// document are never two sources to the belief engine. The arXiv spellings
+/// it folds onto the arXiv DOI (an abs or pdf link, `arXiv:<id>`, a bare id;
+/// backlog 82ae05b3) are NOT folded here yet: an arXiv link is still a web
+/// URL to the engine, and `arXiv:<id>` its own identity, as before.
 #[must_use]
 pub fn document_identity_key(raw: &str) -> Option<String> {
     let t = peeled_document_key(raw);
@@ -2346,6 +2460,8 @@ mod document_key_tests {
             "  10.1021/acsnano.9b05650 ",
             "HTTPS://DOI.ORG/10.1021/acsnano.9b05650",
             "doi: 10.1021/acsnano.9b05650",
+            // An arXiv id is the arXiv DOI (backlog 82ae05b3).
+            "arxiv:2401.00001",
         ] {
             assert!(document_key_spellings(raw).len() > 1, "{raw:?}");
         }
@@ -2354,7 +2470,6 @@ mod document_key_tests {
             "  URN:EPIGRAPH:DOC:abc  ",
             "https://doi.org/not-a-doi",
             "DOI:not-a-doi",
-            "arxiv:2401.00001",
         ] {
             assert_eq!(document_key_spellings(raw).len(), 1, "{raw:?}");
         }
@@ -2505,6 +2620,92 @@ mod document_key_tests {
         ] {
             assert!(!is_placeholder_document_key(key), "{key:?}");
         }
+    }
+
+    /// Backlog 82ae05b3: an arXiv abs/pdf link, an `arXiv:` id or a bare
+    /// arXiv id is one document with the arXiv DOI, stored as the arXiv DOI
+    /// (the spelling the ingest's uri branch already stores), version
+    /// dropped. Synthetic ids.
+    #[test]
+    fn every_arxiv_spelling_canonicalizes_to_the_arxiv_doi() {
+        for raw in [
+            "https://arxiv.org/abs/2601.01234",
+            "http://arxiv.org/abs/2601.01234",
+            "HTTPS://ARXIV.ORG/ABS/2601.01234",
+            "https://www.arxiv.org/abs/2601.01234v3",
+            "https://export.arxiv.org/abs/2601.01234/",
+            "arxiv.org/abs/2601.01234",
+            "https://arxiv.org/pdf/2601.01234",
+            "https://arxiv.org/pdf/2601.01234v2.pdf",
+            "arXiv:2601.01234",
+            "ARXIV: 2601.01234v1",
+            "2601.01234",
+            " 2601.01234v12 ",
+            "10.48550/arXiv.2601.01234",
+            "https://doi.org/10.48550/arXiv.2601.01234",
+        ] {
+            assert_eq!(
+                canonical_document_key(raw),
+                "10.48550/arXiv.2601.01234",
+                "{raw:?}"
+            );
+        }
+        // Five-digit sequence numbers (arXiv ids from 2015 on).
+        assert_eq!(
+            canonical_document_key("https://arxiv.org/abs/2512.12345v4"),
+            "10.48550/arXiv.2512.12345"
+        );
+        // Anchored: an arXiv-shaped digit run inside another key, another
+        // arXiv page, or a malformed id is not an arXiv identity.
+        for raw in [
+            "https://example.org/2601.01234",
+            "https://example.org/arxiv.org/abs/2601.01234",
+            "https://arxiv.org/list/2601.01234",
+            "https://arxiv.org/abs/2601.01234?context=cs",
+            "urn:epigraph:doc:2601.01234",
+            "2601.123",
+            "2601.123456",
+            "20261.01234",
+            "2601.01234v",
+            "2601.01234vx",
+            "arXiv:hep-th/9901001",
+            "report-2026.1102",
+        ] {
+            assert_eq!(canonical_document_key(raw), raw, "{raw:?}");
+        }
+    }
+
+    /// Backlog 82ae05b3: a lookup by the arXiv DOI still reaches a row an
+    /// older writer stored under a raw arXiv spelling (exact match), so a
+    /// duplicate keyed that way stays findable until it is merged.
+    #[test]
+    fn an_arxiv_doi_lookup_covers_the_legacy_arxiv_spellings() {
+        let s = document_key_spellings("https://arxiv.org/abs/2601.01234v2");
+        assert_eq!(s[0], "10.48550/arXiv.2601.01234");
+        assert_eq!(s[1], "https://arxiv.org/abs/2601.01234v2", "as given");
+        for legacy in [
+            "https://arxiv.org/abs/2601.01234",
+            "http://arxiv.org/abs/2601.01234",
+            "arxiv.org/abs/2601.01234",
+            "https://arxiv.org/pdf/2601.01234",
+            "https://arxiv.org/pdf/2601.01234.pdf",
+            "arXiv:2601.01234",
+            "2601.01234",
+            "https://doi.org/10.48550/arXiv.2601.01234",
+        ] {
+            assert_eq!(
+                s.iter().filter(|x| *x == legacy).count(),
+                1,
+                "{legacy} exactly once in {s:?}"
+            );
+        }
+        // The same set from the canonical key itself.
+        let from_doi = document_key_spellings("10.48550/arXiv.2601.01234");
+        assert!(from_doi.contains(&"https://arxiv.org/abs/2601.01234".to_string()));
+        // An ordinary DOI gains no arXiv spelling.
+        assert!(!document_key_spellings(BARE)
+            .iter()
+            .any(|x| x.to_ascii_lowercase().contains("arxiv")));
     }
 
     #[test]
