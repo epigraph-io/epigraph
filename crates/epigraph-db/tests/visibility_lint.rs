@@ -1013,6 +1013,41 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          trigger's; nothing for a viewer to filter.",
     ),
     (
+        "passkey_ceremony.rs",
+        "pending",
+        "READ of ONE enrollment's pending credential by id through migration 387's \
+         app-callable SECURITY DEFINER `epigraph_enrollment_pending`, for the anonymous \
+         enrollment page's anchor confirmation: the credential held pending on a live \
+         enrollment, its anchor ceremony state and the anchor's signature counter, only while \
+         the enrollment is live; it enumerates nothing. Authentication records about one \
+         principal, not corpus rows, and the page has no principal a Viewer could carry.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "store_pending",
+        "WRITE through 387's app-callable definer `epigraph_set_passkey_enrollment_pending` \
+         (the credential an anchored ceremony registered, held pending on one live act \
+         enrollment, by id). The table's guard decides (ELV03 once only, ELV04 not live); \
+         nothing for a viewer to filter.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "store_anchor_challenge",
+        "WRITE through 387's app-callable definer `epigraph_set_enrollment_anchor_challenge` \
+         (the anchor ceremony's state on one live enrollment holding a pending credential, by \
+         id). The table's guard refuses one with nothing pending (ELV04); nothing for a viewer \
+         to filter.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "admit",
+        "WRITE through 387's app-callable definer `epigraph_admit_pending_passkey_enrollment`: \
+         the pending credential of one live enrollment, by id, recorded from its stored \
+         columns after the API verified the anchor's assertion, consuming the enrollment. \
+         Every rule is the definer's and the tables' (ELV04 / ELV05 / 124's guards) and the \
+         audit row its own; nothing for a viewer to filter.",
+    ),
+    (
         "ego.rs",
         "untenanted_entity_types",
         "Reads `entity_types` -- the schema REGISTRY (type_name, schema_name, table_name, \

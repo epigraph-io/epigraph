@@ -2936,6 +2936,24 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // row-security probe already answered and a hidden decomposition is
     // missed again: fail OPEN (quiet, the parent is decomposed twice).
     ("epigraph_decomposition_exists", 379),
+    // 387 (backlog 904b99cb, e4dda9cb), an anchored enrollment's pending
+    // credential. The reader, the two writers and the admission read and
+    // write the FORCEd `passkey_enrollments`, `pending_admin_acts` and
+    // `person_authenticators`, and the admission writes a `platform.` row,
+    // all admitted only from a maintenance-owned definer frame. Under a
+    // non-member owner the reader answers no row (every anchor confirmation
+    // answers that nothing is pending: fail CLOSED, nothing admitted) and the
+    // writers and the admission update or read no enrollment (ELV04, loud).
+    // The two BEFORE INSERT guards read no enrollment: the birth guard is a
+    // shape check and still holds; the pending-credential insert guard lets a
+    // direct insert through (quiet; only a maintenance or definer frame
+    // inserts there).
+    ("epigraph_enrollment_pending", 387),
+    ("epigraph_set_passkey_enrollment_pending", 387),
+    ("epigraph_set_enrollment_anchor_challenge", 387),
+    ("epigraph_admit_pending_passkey_enrollment", 387),
+    ("epigraph_passkey_enrollments_guard_insert_pending", 387),
+    ("epigraph_person_authenticators_guard_insert_pending", 387),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4426,6 +4444,30 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_decomposition_exists",
         "public.epigraph_decomposition_exists(uuid, uuid)",
+        true,
+    ),
+    // 387: the anonymous enrollment page's anchor confirmation calls all four
+    // on the request DSN, keyed by the enrollment id (the ceremony's
+    // capability, as 124's ceremony definers are); without the grant every
+    // anchored enrollment fails (42501) and nothing is admitted.
+    (
+        "epigraph_enrollment_pending",
+        "public.epigraph_enrollment_pending(uuid)",
+        true,
+    ),
+    (
+        "epigraph_set_passkey_enrollment_pending",
+        "public.epigraph_set_passkey_enrollment_pending(uuid, bytea, jsonb, uuid, text, boolean)",
+        true,
+    ),
+    (
+        "epigraph_set_enrollment_anchor_challenge",
+        "public.epigraph_set_enrollment_anchor_challenge(uuid, jsonb)",
+        true,
+    ),
+    (
+        "epigraph_admit_pending_passkey_enrollment",
+        "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb)",
         true,
     ),
 ];
@@ -6217,6 +6259,9 @@ mod definer_register_tests {
         "epigraph_workflow_outcome_reports_follow",
         // 368: a workflow row's edges re-met on its re-tenant.
         "epigraph_workflow_edges_follow",
+        // 387: an anchored enrollment's two pending-credential guards.
+        "epigraph_passkey_enrollments_guard_insert_pending",
+        "epigraph_person_authenticators_guard_insert_pending",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

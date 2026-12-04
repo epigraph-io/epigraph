@@ -6118,6 +6118,33 @@ the commit that closes it. No block is open.
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
   names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+- **387**: `anchored_enrollment_pending` (backlog 904b99cb, e4dda9cb). An anchored passkey
+  enrollment holds its new credential PENDING and admits it only after the anchor (the passkey that
+  confirmed the `passkey.register` act) confirms that exact credential. (1) `passkey_enrollments`
+  gains the pending credential (`pending_credential_id`, `pending_passkey`, `pending_aaguid`,
+  `pending_attestation_format`, `pending_backup_eligible`, `pending_at`) and the anchor ceremony's
+  state (`anchor_challenge_state`), with two CHECKs (all or none, act enrollments only; an anchor
+  state only beside a pending credential) and a BEFORE INSERT guard (born with none of it). (2)
+  124's `epigraph_passkey_enrollments_guard_update` RE-STATED: a pending credential is set once, at
+  now(), over the stored registration challenge; after it the registration challenge and the
+  pending columns never change (every other credential on the same enrollment is refused, ELV03);
+  only the anchor state moves; the consumption must be by the pending credential. (3) A BEFORE
+  INSERT guard on `person_authenticators`: a passkey on a pending enrollment is that credential,
+  after an anchor ceremony started. (4) 124's `epigraph_complete_passkey_enrollment` RE-STATED to
+  refuse a pending enrollment (ELV03). (5) App-callable definers: the reader
+  `epigraph_enrollment_pending`, the writers `epigraph_set_passkey_enrollment_pending` and
+  `epigraph_set_enrollment_anchor_challenge`, and `epigraph_admit_pending_passkey_enrollment`,
+  which records the passkey FROM THE PENDING COLUMNS, records the anchor's use and counter (ELV05
+  when it did not advance), and writes `platform.passkey_anchor_confirmed` with the anchor's
+  assertion. The database verifies no signature: the API verifies the anchor's assertion over
+  `epigraph_passkey::anchor_challenge` before the admission. Pinned by
+  `epigraph-db/tests/anchored_enrollment_pending_387.rs` (every guard, the admission, the reader,
+  owners and grants, the undo twice against the catalog below 387),
+  `epigraph-passkey/tests/anchor_confirmation.rs` and `epigraph-api/tests/elevation_ceremony.rs`
+  (end to end). Undo: `docs/runbooks/387-undo.sql` (roll the API back FIRST; restores 124's two
+  bodies and drops every pending credential). **Deploy order:** migrate, then deploy the binary; an
+  old binary never sets a pending credential, so its anchored enrollments complete in one ceremony
+  as before. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
