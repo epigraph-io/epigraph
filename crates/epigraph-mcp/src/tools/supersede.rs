@@ -27,7 +27,8 @@ pub async fn supersede_claim(
     // act runs on (batch OA1): see [`begin_claim_act`]. `actor` is the
     // principal that transaction is stamped as, which the cascade's audit row
     // names; `caller` is the agent that called (the same agent unless a
-    // `claims:admin` caller borrowed this server's stamp).
+    // `claims:admin` caller borrowed this server's stamp, in which case the
+    // operator binding is still checked on the caller: migration 389).
     // The act's edges are attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
@@ -385,6 +386,12 @@ pub struct BorrowedStamp {
 ///    stamp that cannot write the row is refused and nothing commits. On the
 ///    borrow, `supersede_claim` answers that refusal with
 ///    [`BORROW_SERVER_CANNOT_WRITE_GROUP`] ([`borrowed_supersede_refusal`]).
+///    The borrow lends the server agent's ROW-LEVEL reach only: the borrowed
+///    transaction names the caller ([`epigraph_db::stamp_borrow_actor`]), and
+///    once the operator binding is armed the claims trigger binds THAT agent
+///    in place of the stamp (migration 389, backlog 199f9c76): a caller bound
+///    to no human is refused `OPL01`, and one whose human does not write the
+///    owning group `OPL02`, however the server agent is bound.
 ///
 /// The caller's own stamp is its WRITE IDENTITY (batch H-b, D1):
 /// `EpiGraphMcpFull::write_identity(auth, viewer)`, which also refuses a
@@ -506,7 +513,18 @@ async fn begin_claim_act<'p>(
         .admin_borrowed_server_identity(token, &mut caller_tx)
         .await?;
     drop(caller_tx);
-    let tx = crate::claim_helper::begin_author_stamped_tx(server, server_agent, tool).await?;
+    let mut tx = crate::claim_helper::begin_author_stamped_tx(server, server_agent, tool).await?;
+    // The borrow lends the server agent's row-level reach, not its operator
+    // binding (migration 389, backlog 199f9c76): name the CALLER on the
+    // borrowed transaction, so the claims trigger binds the caller (bound, a
+    // writer of the owner group through its own human) in place of the
+    // server agent. Transaction-local: it ends with this transaction.
+    // `mark_duplicate`'s borrow sets it too: the dedup act's retiring UPDATE
+    // returns before the trigger's writer checks, and any write that does
+    // reach them is bound on the caller, as the supersede is.
+    epigraph_db::stamp_borrow_actor(&mut tx, caller.agent_id())
+        .await
+        .map_err(internal_error)?;
     Ok((
         tx,
         server_agent.agent_id(),

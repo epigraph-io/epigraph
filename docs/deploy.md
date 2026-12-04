@@ -1984,7 +1984,9 @@ retires, and whether the human writes them.
   `claims:admin` caller on a claim it does not write acts with the MCP server
   agent's stamp, but only while the token's client record still grants it
   `claims:admin` (`ADM02`, below). No other admission borrows the server
-  agent's stamp. Over HTTP the database still decides a `claims:admin` write,
+  agent's stamp. Once the operator binding is armed, the borrowed act is
+  bound on the CALLER (migration 389): an admin bound to no human, or whose
+  human does not write the claim's group, is refused (`OPL01` / `OPL02`). Over HTTP the database still decides a `claims:admin` write,
   so an admin whose stamp cannot write the row's group is refused (`403`,
   nothing written) on an application-role deployment.
 * The cascade is reported `{"status": "deferred"}` and applied by the replay

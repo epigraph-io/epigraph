@@ -834,28 +834,36 @@ async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(poo
     );
 }
 
-/// Backlog 1a54283d (ruling R-85 (a)): the `claims:admin` borrow with the
-/// operator binding ARMED. The borrowed transaction is stamped with the
-/// SERVER agent's identity, so that identity is the writer the database binds;
-/// the caller is recorded by the act edge. The predecessor is a claim in the
-/// server agent's group by X, a live agent of another human A.
+/// The `claims:admin` borrow with the operator binding ARMED (backlog
+/// 1a54283d, then backlog 199f9c76 / migration 389). The borrowed transaction
+/// is stamped with the SERVER agent's identity, whose write authority over
+/// its group row security sees; the operator binding is checked on the
+/// CALLER, which the borrow names on that transaction. The predecessor is a
+/// claim in the server agent's group by X, a live agent of another human A;
+/// the server identity is linked to a human S who writes its group.
 ///
-/// * While the server identity is bound to no human, the borrow is refused by
-///   the writer binding and nothing is written (the stated limit: the
-///   database cannot bind a borrow on the caller, whose stamp it never sees).
-/// * Once the server identity is linked to a human S who writes its group,
-///   the borrow lands: the successor keeps X as its author and its act edge
-///   names the caller.
+/// * The caller bound to no human is refused `OPL01`, and nothing is written.
+/// * The caller linked to a human H who does not write the group is refused
+///   `OPL02`, and nothing is written.
+/// * Once H writes the group (the caller itself still does not, so the act
+///   still borrows), it lands: the successor keeps X as its author and its
+///   act edge names the caller.
 ///
-/// Red before migration 185 at the second step: the database attributes the
-/// inherited author X to the server identity's human and refuses (OPL02: X
-/// belongs to A, not to S).
+/// Each refusal is the caller's coded denial (`INVALID_REQUEST`), not the
+/// act authority's `not_claim_writer`, not the borrow's
+/// `borrow_server_cannot_write_group` (the server agent writes the group) and
+/// not a fault.
+///
+/// Red before migration 389 (or with the borrow's `stamp_borrow_actor`
+/// removed) at the first two steps: the trigger binds the server identity,
+/// which is bound and writes the group, so both land.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_armed_admin_borrow_is_bound_on_the_server_identity(pool: PgPool) {
+async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
     let (server, server_agent) = app_role_server(&pool).await;
     let server_group = personal_group_of(&pool, server_agent).await;
     let (a, _) = fixture::seed_human_operator(&pool, "r85-borrow-human-a").await;
     let (s_human, _) = fixture::seed_human_operator(&pool, "r85-borrow-server-human").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "borrow-caller-human-h").await;
     let (x, _) = fixture::seed_agent_with_group(&pool, "r85-borrow-a-agent-x").await;
     let (admin, _) = fixture::seed_agent_with_group(&pool, "r85-borrow-admin").await;
     {
@@ -863,12 +871,38 @@ async fn an_armed_admin_borrow_is_bound_on_the_server_identity(pool: PgPool) {
         epigraph_db::AgentRepository::link_operator(&mut conn, x, a)
             .await
             .expect("X's live link");
+        epigraph_db::AgentRepository::link_operator(&mut conn, server_agent, s_human)
+            .await
+            .expect("the server identity's live link to S");
     }
     add_member(&pool, server_group, s_human, "writer").await;
     let c = claim_of(&pool, x, server_group, "public", "X's claim, server group").await;
     let token = human(admin, &["claims:write", "claims:admin"]);
     seed_admin_grant(&pool, &token).await;
     arm_for_test(&pool).await;
+
+    let refused = |err: &epigraph_mcp::errors::McpError, code: &str, what: &str| {
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            "{what}: the caller's denial, not a fault: {err:?}"
+        );
+        assert!(
+            err.message.starts_with(code),
+            "{what}: refused {code}: {err:?}"
+        );
+        let data = err.data.clone().unwrap_or_default();
+        assert_ne!(
+            data["rule"],
+            serde_json::json!("not_claim_writer"),
+            "{what}: claims:admin admits the caller; the database refuses: {err:?}"
+        );
+        assert_ne!(
+            data["error"],
+            serde_json::json!("borrow_server_cannot_write_group"),
+            "{what}: the server agent writes the group: {err:?}"
+        );
+    };
 
     let err = supersede_claim(
         &server,
@@ -877,30 +911,38 @@ async fn an_armed_admin_borrow_is_bound_on_the_server_identity(pool: PgPool) {
         Some(&token),
     )
     .await
-    .expect_err("STATED LIMIT: an unbound server identity cannot borrow once armed");
-    let rule = err.data.as_ref().map(|d| d["rule"].clone());
-    assert_ne!(
-        rule,
-        Some(serde_json::json!("not_claim_writer")),
-        "claims:admin admits the caller; the database refuses: {err:?}"
-    );
+    .expect_err("an unbound caller may not supersede on the borrow");
+    refused(&err, "OPL01", "an unbound caller");
     assert!(is_current(&pool, c).await, "nothing retired");
     assert_eq!(successors(&pool, c).await, 0, "no successor");
 
     {
         let mut conn = pool.acquire().await.expect("acquire");
-        epigraph_db::AgentRepository::link_operator(&mut conn, server_agent, s_human)
+        epigraph_db::AgentRepository::link_operator(&mut conn, admin, h)
             .await
-            .expect("the server identity's live link to S");
+            .expect("the caller's live link to H");
     }
-    let r = supersede_claim(
+    let err = supersede_claim(
         &server,
         &viewer(&pool, admin).await,
         supersede_params(c),
         Some(&token),
     )
     .await
-    .unwrap_or_else(|e| panic!("the bound server identity writes its group: {e:?}"));
+    .expect_err("a caller whose human does not write the group may not supersede there");
+    refused(&err, "OPL02", "a caller outside its human's scope");
+    assert!(is_current(&pool, c).await, "nothing retired");
+    assert_eq!(successors(&pool, c).await, 0, "no successor");
+
+    add_member(&pool, server_group, h, "writer").await;
+    let caller_viewer = viewer(&pool, admin).await;
+    assert!(
+        !caller_viewer.writable_groups().contains(&server_group),
+        "CALIBRATION: the caller itself does not write the group, so the act borrows"
+    );
+    let r = supersede_claim(&server, &caller_viewer, supersede_params(c), Some(&token))
+        .await
+        .unwrap_or_else(|e| panic!("the caller's human writes the group: {e:?}"));
     let (who, _) = deferral(&pool, &first_text(&r)).await;
     assert_eq!(
         who,
