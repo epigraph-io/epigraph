@@ -2281,6 +2281,156 @@ async fn a_seal_clears_the_centroid_of_a_theme_it_leaves_with_no_embedded_member
     );
 }
 
+/// What an application session reads of a theme's text, and how many
+/// security events of `event_type` it reads, stamped as `agent`.
+async fn app_view(
+    pool: &PgPool,
+    agent: Uuid,
+    theme: Uuid,
+    event_type: &str,
+) -> (Option<(String, String, String)>, i64) {
+    let p = pool.clone();
+    let event_type = event_type.to_string();
+    viewer_fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        stamp_as(&mut conn, &p, agent).await;
+        let text: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT label, description, properties::text FROM claim_themes WHERE id = $1",
+        )
+        .bind(theme)
+        .fetch_optional(&mut *conn)
+        .await
+        .expect("read the theme as the application role");
+        let events: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM security_events WHERE event_type = $1")
+                .bind(&event_type)
+                .fetch_one(&mut *conn)
+                .await
+                .expect("read security events as the application role");
+        (conn, (text, events))
+    })
+    .await
+}
+
+/// Backlog ab53f23d: a seal records which themes it took a member out of, so
+/// the maintenance relabel can re-derive exactly those labels, and records it
+/// where no application session reads it. It writes nothing a reader of the
+/// theme could see: `label`, `description` and `properties` are unchanged.
+///
+/// Calibrations: the sealing actor's application session reads the theme row
+/// (so "unchanged" is not "unreadable") and reads its OWN security events
+/// (so "no record" is not "no SELECT"); a theme the seal did not touch is not
+/// recorded, and the maintenance role reads the record.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_records_the_themes_it_touched_where_only_maintenance_reads_them(pool: PgPool) {
+    use epigraph_db::repos::privatization::{
+        SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
+    };
+    const CONTROL_EVENT: &str = "test.ab53f23d_control";
+
+    let world = seed_world(&pool).await;
+    let sealed = seed_sealable_claim(&pool, &world, "the sealed member of a labelled theme").await;
+    let kept = seed_sealable_claim(&pool, &world, "a member of another theme").await;
+    let touched = seed_theme(&pool, "seal-relabel-touched").await;
+    let untouched = seed_theme(&pool, "seal-relabel-untouched").await;
+    place_in_theme(&pool, sealed, touched, 0).await;
+    place_in_theme(&pool, kept, untouched, 1).await;
+    recompute(&pool, touched).await;
+    recompute(&pool, untouched).await;
+    sqlx::query("UPDATE claim_themes SET properties = '{\"source\": \"fixture\"}' WHERE id = $1")
+        .bind(touched)
+        .execute(&pool)
+        .await
+        .expect("give the theme properties");
+    // The actor's own attributed event: what its session CAN read.
+    sqlx::query(
+        "INSERT INTO security_events (event_type, agent_id, success, details) \
+         VALUES ($1, $2, true, '{}'::jsonb)",
+    )
+    .bind(CONTROL_EVENT)
+    .bind(world.author)
+    .execute(&pool)
+    .await
+    .expect("seed the actor's own security event");
+
+    let (before, _) = app_view(&pool, world.author, touched, SEAL_THEMES_TOUCHED_EVENT).await;
+    assert!(
+        before.is_some(),
+        "CALIBRATION: the actor's application session reads the theme row"
+    );
+
+    let payload = seal_payload(&pool, sealed).await;
+    assert_eq!(commit_seal(&pool, &world, &[payload]).await, vec![sealed]);
+
+    let (after, recorded) = app_view(&pool, world.author, touched, SEAL_THEMES_TOUCHED_EVENT).await;
+    assert_eq!(
+        after, before,
+        "the seal must not change what a reader sees of the theme's label, description or \
+         properties"
+    );
+    assert_eq!(
+        recorded, 0,
+        "the sealing actor's application session must not read the touched-theme record"
+    );
+    let (_, own) = app_view(&pool, world.author, touched, CONTROL_EVENT).await;
+    assert_eq!(
+        own, 1,
+        "CALIBRATION: the same session reads its own security event, so the 0 above is the \
+         record's own posture"
+    );
+
+    let rows: Vec<serde_json::Value> =
+        viewer_fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT details FROM security_events WHERE event_type = $1 ORDER BY created_at",
+            )
+            .bind(SEAL_THEMES_TOUCHED_EVENT)
+            .fetch_all(&mut *conn)
+            .await
+            .expect("read the record as the maintenance role");
+            (conn, rows)
+        })
+        .await;
+    assert_eq!(
+        rows,
+        vec![serde_json::json!({ SEAL_TOUCHED_THEME_IDS_KEY: [touched.to_string()] })],
+        "the maintenance role reads one record naming exactly the touched theme, and not {untouched}"
+    );
+}
+
+/// The relabel script reads the record the seal writes: its event type and
+/// details key are the Rust constants' text (backlog ab53f23d). The script's
+/// own test (`tests/theme/test_label_sealed_since.py`) seeds rows with the
+/// script's constants, so without this pin the two halves could each pass
+/// while naming different records.
+#[test]
+fn the_relabel_script_reads_the_record_the_seal_writes() {
+    use epigraph_db::repos::privatization::{
+        SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
+    };
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/label_themes_llm.py"
+    );
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    for (name, want) in [
+        ("SEAL_THEMES_TOUCHED_EVENT", SEAL_THEMES_TOUCHED_EVENT),
+        ("SEAL_TOUCHED_THEME_IDS_KEY", SEAL_TOUCHED_THEME_IDS_KEY),
+    ] {
+        let prefix = format!("{name} = \"");
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("{path} defines {name} at module level"));
+        let value = line[prefix.len()..]
+            .strip_suffix('"')
+            .unwrap_or_else(|| panic!("one plain string literal: {line}"));
+        assert_eq!(
+            value, want,
+            "{path}'s {name} drifted from the Rust constant"
+        );
+    }
+}
+
 // =========================================================================
 // The theme channel at 3072 dimensions (backlog 288801f8)
 // =========================================================================
