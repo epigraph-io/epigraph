@@ -10,9 +10,14 @@
 //! retired link included, so the history outlives a hand-over; for an agent
 //! with no link at all, the operator of its allowlisted client (149's
 //! `author_binding_clients` arm); and a registered human operator asking about
-//! itself. The decision is the database's: the definers (migration 268's
-//! listing and 276's file read, both on 161's gate) read the SESSION
-//! principal, so the call
+//! itself. A non-admin caller sees, of each lineage member it may read, only
+//! the snapshots of groups it WRITES (`epigraph_operator_writes_group`), and
+//! no snapshot registered without a group; admins see every snapshot
+//! (migration 388). A member whose snapshots are all hidden this way is
+//! listed with no snapshots, and a file named only by a hidden snapshot is
+//! the 404 an unknown hash gets. The decision is the database's: the definers
+//! (migration 268's listing and 276's file read, both on 161's gate, with
+//! 388's group filter) read the SESSION principal, so the call
 //! runs on the caller's viewer-stamped connection ([`AppState::read_as`]),
 //! never on the raw pool, where the principal is unset and every caller is
 //! refused. Under armed admin scopes the definer's admin arm needs an ELEVATED
