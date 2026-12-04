@@ -1,6 +1,25 @@
 //! Sheaf consistency queries.
 //!
 //! Joins claims with their edge neighbors to compute sheaf sections.
+//!
+//! # A positive edge into a workflow step is not read
+//!
+//! Both readers leave out a POSITIVE edge whose TARGET claim carries the
+//! `workflow_step` label (backlog cfebefb5, the code half of 44f88de7). A
+//! workflow step (a level-1 or level-2 claim of an ingested workflow; the
+//! ingester labels both `workflow_step`) holds no evidence of its own unless
+//! someone attaches some, so its belief interval is vacuous: belief 0,
+//! plausibility 1. A positive restriction (`supports`, `corroborates`,
+//! `elaborates`, `specializes`, `generalizes`: the relationships of this scan
+//! that `epigraph_engine::restriction_kind_with_profile` maps to `Positive`)
+//! floors the target's belief at a fraction of the source's, so an edge from
+//! any well-believed claim into a step reported a `BeliefConflict`
+//! obstruction made of nothing but that gap. Such an edge says what the step
+//! is for, not that the step is true.
+//!
+//! Only that shape is dropped: a negative edge (`refutes`, `contradicts`)
+//! into a step, and any edge FROM a step, are read as before. The
+//! relationship is matched case-insensitively, as the scan's list is.
 
 use uuid::Uuid;
 
@@ -109,6 +128,12 @@ impl SheafRepository {
             -- no part in the factor graph (DD-20), on either side of the edge.
             AND c.is_current
             AND n.is_current
+            -- A positive edge into a workflow step is no obstruction (backlog
+            -- cfebefb5; module docs). The edge's target is `c` on an incoming
+            -- row and `n` on an outgoing one, so the edge's rows from both
+            -- ends are dropped.
+            AND NOT COALESCE(lower(e.relationship) IN ('supports', 'corroborates', 'elaborates', 'specializes', 'generalizes')
+                             AND 'workflow_step' = ANY(CASE WHEN e.target_id = c.id THEN c.labels ELSE n.labels END), false)
             /* {VISIBILITY:c} */ /* {VISIBILITY:n} */ /* {EDGE_VISIBILITY:e} */
             ORDER BY c.id
             "#,
@@ -177,6 +202,10 @@ impl SheafRepository {
             -- stays an obstruction (backlog 174ffd23).
             AND src.is_current
             AND tgt.is_current
+            -- A positive edge into a workflow step is no obstruction (backlog
+            -- cfebefb5; module docs).
+            AND NOT COALESCE(lower(e.relationship) IN ('supports', 'corroborates', 'elaborates', 'specializes', 'generalizes')
+                             AND 'workflow_step' = ANY(tgt.labels), false)
             /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:src} */ /* {VISIBILITY:tgt} */
             "#,
             1,
