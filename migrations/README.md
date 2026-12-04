@@ -6136,7 +6136,7 @@ the commit that closes it. No block is open.
   `epigraph_set_enrollment_anchor_challenge`, and `epigraph_admit_pending_passkey_enrollment`,
   which records the passkey FROM THE PENDING COLUMNS, records the anchor's use and counter (ELV05
   when it did not advance), and writes `platform.passkey_anchor_confirmed` with the anchor's
-  assertion. The database verifies no signature: the API verifies the anchor's assertion over
+  assertion and the anchor state (nonce) the API verified it against. The database verifies no signature: the API verifies the anchor's assertion over
   `epigraph_passkey::anchor_challenge` before the admission. Pinned by
   `epigraph-db/tests/anchored_enrollment_pending_387.rs` (every guard, the admission, the reader,
   owners and grants, the undo twice against the catalog below 387),

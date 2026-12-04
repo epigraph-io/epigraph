@@ -43,7 +43,7 @@ DROP FUNCTION IF EXISTS public.epigraph_enrollment_pending(uuid);
 DROP FUNCTION IF EXISTS public.epigraph_set_passkey_enrollment_pending(uuid, bytea, jsonb, uuid,
                                                                        text, boolean);
 DROP FUNCTION IF EXISTS public.epigraph_set_enrollment_anchor_challenge(uuid, jsonb);
-DROP FUNCTION IF EXISTS public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb);
+DROP FUNCTION IF EXISTS public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb);
 
 -- 124's update guard, verbatim.
 CREATE OR REPLACE FUNCTION public.epigraph_passkey_enrollments_guard_update()

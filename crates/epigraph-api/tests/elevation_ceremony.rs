@@ -3764,7 +3764,10 @@ async fn a_synced_passkey_registers_on_an_act_confirmed_by_an_attested_one(pool:
 /// finish answered) and only the confirmation. The ANCHOR's confirmation
 /// (e4dda9cb) admits exactly the pending credential: one `none` row whose
 /// credential id is the first device's, anchored by the act, and one
-/// `platform.passkey_anchor_confirmed` row. Only then does it elevate.
+/// `platform.passkey_anchor_confirmed` row, which records the anchor state
+/// the assertion was verified against: its nonce, with the enrollment id and
+/// the admitted credential, recomputes exactly the challenge the recorded
+/// evidence is over. Only then does it elevate.
 ///
 /// Fails on the code before 387 at the first assertion: the finish answered
 /// 200 and recorded the credential at once.
@@ -3774,7 +3777,9 @@ async fn a_synced_passkey_registers_on_an_act_confirmed_by_an_attested_one(pool:
 /// answers 200 and its finish is refused by the database (409 from 387's
 /// guard, still `passkey_pending`) - the route checks are belt and braces,
 /// the guard is the rule; 387's (c) pending branch dropped as well -> the
-/// second device's credential is held pending in place of the first.
+/// second device's credential is held pending in place of the first; the
+/// finish passing the admit any state other than the one it verified with
+/// (or 387 not recording it) -> the recorded nonce recomputes no challenge.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_anchored_registration_is_pending_until_its_anchor_confirms_it(pool: PgPool) {
     let att = TestAttestation::new("Allowlisted");
@@ -3871,6 +3876,39 @@ async fn an_anchored_registration_is_pending_until_its_anchor_confirms_it(pool: 
         )
         .await,
         1
+    );
+
+    // The event alone recomputes the challenge the anchor signed: the
+    // recorded nonce, the enrollment id and the admitted credential.
+    let (details, admitted_id, admitted_key): (Value, Vec<u8>, Value) = sqlx::query_as(
+        "SELECT e.details, k.credential_id, k.passkey \
+           FROM security_events e JOIN person_authenticators k ON k.id = $1 \
+          WHERE e.event_type = 'platform.passkey_anchor_confirmed' \
+            AND e.details->>'authenticator_id' = $1::text",
+    )
+    .bind(passkey)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let nonce: [u8; epigraph_passkey::ANCHOR_NONCE_LEN] = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        details["anchor_challenge_state"]["nonce"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the verified nonce is recorded: {details}")),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let (credential_digest, key_digest) = epigraph_passkey::PendingCredential {
+        credential_id: admitted_id,
+        passkey: admitted_key,
+    }
+    .commitment()
+    .unwrap();
+    assert_eq!(
+        epigraph_passkey::evidence_challenge(&details["evidence"]).unwrap(),
+        epigraph_passkey::anchor_challenge(id, &credential_digest, &key_digest, &nonce).to_vec(),
+        "the recorded nonce recomputes the signed challenge"
     );
 
     // Now it elevates.

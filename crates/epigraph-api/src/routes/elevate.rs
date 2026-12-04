@@ -901,7 +901,8 @@ fn no_pending_passkey() -> Response {
 /// (`Passkeys::finish_anchor_confirmation`: by the anchor, with user
 /// verification, its counter past the stored one), then admit the pending
 /// credential through migration 387's definer, which records it from the
-/// pending columns and keeps the assertion as evidence. Answers as the
+/// pending columns and keeps the assertion, and the anchor state (nonce) it
+/// was verified against, as evidence. Answers as the
 /// one-ceremony finish did (`passkey_id`, `aaguid`, `attestation_format`,
 /// `anchored_by`).
 pub async fn enroll_anchor_finish(
@@ -984,7 +985,10 @@ pub async fn enroll_anchor_finish(
         Ok(c) => c,
         Err(err) => return internal("acquire", &err),
     };
-    match PasskeyCeremony::admit(&mut conn, id, i64::from(a.counter), &a.evidence).await {
+    // The state verified against is recorded with the admission (its nonce
+    // recomputes the challenge): the stored one may be replaced by a new
+    // anchor challenge before the admit, and the undo drops it.
+    match PasskeyCeremony::admit(&mut conn, id, i64::from(a.counter), &a.evidence, &stored).await {
         Ok(passkey_id) => {
             // As the one-ceremony finish answered: the act a `none` passkey
             // holds through; one recorded attested stands on its own.

@@ -4467,7 +4467,7 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     ),
     (
         "epigraph_admit_pending_passkey_enrollment",
-        "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb)",
+        "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb)",
         true,
     ),
 ];

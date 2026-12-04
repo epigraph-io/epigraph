@@ -14,7 +14,9 @@
 //!   refused before an anchor ceremony (ELV04); the admit records the
 //!   pending columns, consumes the enrollment, records the anchor's use and
 //!   counter, and writes one `platform.passkey_anchor_confirmed` row with
-//!   the evidence; nothing is admitted twice.
+//!   the evidence and the anchor state the CALLER verified against (not the
+//!   stored one, which a later anchor challenge replaces); nothing is
+//!   admitted twice.
 //! * `the_admit_needs_a_live_anchor_whose_counter_advances`: ELV05 for a
 //!   counter that did not advance, ELV04 for a revoked anchor.
 //! * `the_reader_serves_a_live_pending_credential_only`: on the application
@@ -257,13 +259,27 @@ async fn set_anchor_state(pool: &PgPool, enrollment: Uuid) -> Result<u64, sqlx::
 }
 
 async fn admit(pool: &PgPool, enrollment: Uuid, counter: i64) -> Result<Uuid, sqlx::Error> {
+    admit_verified_against(pool, enrollment, counter, "n").await
+}
+
+/// The admit, by an API that verified the anchor's assertion against the
+/// anchor state whose nonce is `nonce`.
+async fn admit_verified_against(
+    pool: &PgPool,
+    enrollment: Uuid,
+    counter: i64,
+    nonce: &str,
+) -> Result<Uuid, sqlx::Error> {
+    let nonce = nonce.to_string();
     as_app(pool, None, "", "", |mut conn| async move {
         let r = sqlx::query_scalar(
             "SELECT public.epigraph_admit_pending_passkey_enrollment($1, $2, \
-                    '{\"v\": 1, \"challenge\": \"c\", \"response\": {}}'::jsonb)",
+                    '{\"v\": 1, \"challenge\": \"c\", \"response\": {}}'::jsonb, \
+                    jsonb_build_object('v', 1, 'nonce', $3::text))",
         )
         .bind(enrollment)
         .bind(counter)
+        .bind(nonce)
         .fetch_one(&mut *conn)
         .await;
         (conn, r)
@@ -562,8 +578,9 @@ async fn a_pending_credential_is_set_once_and_freezes_the_enrollment(pool: PgPoo
 /// exactly the pending credential without the admission; (d)'s tuple check
 /// removed -> the direct insert of another credential succeeds; (d)'s
 /// anchor-state check removed -> the pending one inserts before any anchor
-/// ceremony. (h) takes no credential from its caller, so inserting another
-/// is not expressible.
+/// ceremony; (h) recording the STORED anchor state in place of its caller's
+/// -> the event's nonce is the stored `n`, not the verified one. (h) takes
+/// no credential from its caller, so inserting another is not expressible.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_pending_enrollment_admits_only_its_credential_through_the_admit(pool: PgPool) {
     let e = elevated_custodian(&pool, "pending admit").await;
@@ -628,7 +645,9 @@ async fn a_pending_enrollment_admits_only_its_credential_through_the_admit(pool:
         "ELV03",
         "124's completion of exactly the pending credential",
     );
-    let admitted = admit(&pool, en, 0)
+    // The API verified the anchor's assertion against nonce `verified`; a
+    // new anchor challenge has since replaced the stored state (nonce `n`).
+    let admitted = admit_verified_against(&pool, en, 0, "verified")
         .await
         .expect("CALIBRATION: the pending credential is admitted");
     let row: (Vec<u8>, String, bool, Option<Uuid>, Option<String>) = sqlx::query_as(
@@ -681,6 +700,11 @@ async fn a_pending_enrollment_admits_only_its_credential_through_the_admit(pool:
     assert_eq!(
         events[0]["evidence"]["challenge"], "c",
         "the evidence is kept"
+    );
+    assert_eq!(
+        events[0]["anchor_challenge_state"]["nonce"], "verified",
+        "the nonce the assertion was verified against, not the stored one: {:?}",
+        events[0]
     );
 
     assert_code(&admit(&pool, en, 0).await, "ELV04", "admitted once");
@@ -798,7 +822,7 @@ async fn the_387_definers_are_owned_and_granted(pool: PgPool) {
         ),
         ("public.epigraph_set_enrollment_anchor_challenge(uuid, jsonb)", true),
         (
-            "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb)",
+            "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb)",
             true,
         ),
         ("public.epigraph_passkey_enrollments_guard_insert_pending()", false),

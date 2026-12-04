@@ -81,7 +81,7 @@
 --     already registered is refused at the pending write (23505, as the
 --     completion's unique key would refuse it later).
 -- (h) `epigraph_admit_pending_passkey_enrollment(enrollment, anchor counter,
---     evidence) -> uuid`: app-callable. Under the enrollment's row lock, and
+--     evidence, anchor state) -> uuid`: app-callable. Under the enrollment's row lock, and
 --     the anchor's (the act's confirming passkey, which must be live:
 --     ELV04): the anchor's counter must advance past its stored one unless
 --     both are 0 (ELV05, as 125's and 130's confirmations refuse it); the
@@ -90,10 +90,16 @@
 --     from the caller), which consumes the enrollment (124's audit trigger,
 --     `platform.passkey_registered`) and passes 200's and 285's triggers as
 --     any act enrollment does; and ONE `platform.passkey_anchor_confirmed`
---     row records the enrollment, the act, the anchor, the credential and the
+--     row records the enrollment, the act, the anchor, the credential, the
 --     anchor's assertion evidence (the challenge and the client's response,
---     for `epigraph_passkey::Passkeys::reverify` later). Returns the
---     passkey's id.
+--     for `epigraph_passkey::Passkeys::reverify` later) and the anchor
+--     ceremony's state the API VERIFIED the assertion against (its nonce:
+--     with the credential and the enrollment id it recomputes the challenge,
+--     `epigraph_passkey::anchor_challenge`). The caller's state is recorded,
+--     not the stored one: a new anchor challenge stored between the API's
+--     read and this admit replaces the stored nonce, and the undo drops the
+--     column, so only the event keeps the nonce the signature is over.
+--     Returns the passkey's id.
 --
 -- WHAT THE DATABASE DOES NOT DECIDE: it cannot verify a signature. The API
 -- verifies the anchor's assertion before (h); a holder of the REQUEST DSN and
@@ -437,7 +443,7 @@ REVOKE EXECUTE ON FUNCTION public.epigraph_set_enrollment_anchor_challenge(uuid,
 
 -- (h) The admission, from the pending columns, after the anchor confirmed.
 CREATE OR REPLACE FUNCTION public.epigraph_admit_pending_passkey_enrollment(
-    p_enrollment uuid, p_anchor_counter bigint, p_evidence jsonb)
+    p_enrollment uuid, p_anchor_counter bigint, p_evidence jsonb, p_anchor_state jsonb)
 RETURNS uuid
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -447,9 +453,11 @@ DECLARE
     v_id     uuid;
 BEGIN
     IF p_enrollment IS NULL OR p_anchor_counter IS NULL OR p_evidence IS NULL
-       OR pg_catalog.jsonb_typeof(p_evidence) <> 'object' THEN
+       OR pg_catalog.jsonb_typeof(p_evidence) <> 'object' OR p_anchor_state IS NULL
+       OR pg_catalog.jsonb_typeof(p_anchor_state) <> 'object' THEN
         RAISE EXCEPTION 'epigraph_admit_pending_passkey_enrollment: the enrollment, the anchor''s '
-                        'counter and its assertion evidence (an object) are required'
+                        'counter, its assertion evidence and the anchor state it was verified '
+                        'against (objects) are required'
             USING ERRCODE = '22004';
     END IF;
     IF p_anchor_counter < 0 OR p_anchor_counter > 4294967295 THEN
@@ -505,11 +513,12 @@ BEGIN
                 'authenticator_id', v_id, 'anchor_authenticator_id', v_anchor.id,
                 'credential_id', pg_catalog.encode(v_en.pending_credential_id, 'hex'),
                 'anchor_counter', p_anchor_counter, 'evidence', p_evidence,
+                'anchor_challenge_state', p_anchor_state,
                 'recorded_by', session_user));
     RETURN v_id;
 END $$;
-REVOKE EXECUTE ON FUNCTION public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb)
-    FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb,
+    jsonb) FROM PUBLIC;
 
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
@@ -524,13 +533,13 @@ DO $$ BEGIN
         EXECUTE 'ALTER FUNCTION public.epigraph_set_enrollment_anchor_challenge(uuid, jsonb) '
                 'OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, '
-                'jsonb) OWNER TO epigraph_maintenance';
+                'jsonb, jsonb) OWNER TO epigraph_maintenance';
         EXECUTE 'GRANT EXECUTE ON FUNCTION '
                 'public.epigraph_enrollment_pending(uuid), '
                 'public.epigraph_set_passkey_enrollment_pending(uuid, bytea, jsonb, uuid, text, '
                 'boolean), '
                 'public.epigraph_set_enrollment_anchor_challenge(uuid, jsonb), '
-                'public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb) '
+                'public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb) '
                 'TO epigraph_maintenance';
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN
@@ -539,7 +548,7 @@ DO $$ BEGIN
                 'public.epigraph_set_passkey_enrollment_pending(uuid, bytea, jsonb, uuid, text, '
                 'boolean), '
                 'public.epigraph_set_enrollment_anchor_challenge(uuid, jsonb), '
-                'public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb) '
+                'public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb) '
                 'TO epigraph_app';
     END IF;
 END $$;
