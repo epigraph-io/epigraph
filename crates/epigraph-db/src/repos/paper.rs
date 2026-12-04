@@ -2121,8 +2121,9 @@ fn arxiv_id(t: &str) -> Option<String> {
     versioned_arxiv_id(&lower, false)
 }
 
-/// `s` is exactly `NNNN.NNNN[N]`, then an optional `vN` (and, for a pdf
-/// link, an optional `.pdf`): the id without its version.
+/// `s` is exactly `YYMM.NNNN[N]` (`MM` a month, 01-12), then an optional
+/// `vN` (and, for a pdf link, an optional `.pdf`): the id without its
+/// version.
 fn versioned_arxiv_id(s: &str, pdf: bool) -> Option<String> {
     let s = if pdf {
         s.strip_suffix(".pdf").unwrap_or(s)
@@ -2131,6 +2132,12 @@ fn versioned_arxiv_id(s: &str, pdf: bool) -> Option<String> {
     };
     let b = s.as_bytes();
     if b.len() < 9 || !b[..4].iter().all(u8::is_ascii_digit) || b[4] != b'.' {
+        return None;
+    }
+    // YYMM: the month half is 01..=12, so a date-shaped `YYYY.MMDD` run is
+    // not an arXiv id.
+    let month = (b[2] - b'0') * 10 + (b[3] - b'0');
+    if !(1..=12).contains(&month) {
         return None;
     }
     let seq = b[5..].iter().take_while(|c| c.is_ascii_digit()).count();
@@ -2670,6 +2677,10 @@ mod document_key_tests {
             "2601.01234vx",
             "arXiv:hep-th/9901001",
             "report-2026.1102",
+            // Date-shaped: the YYMM half names no month.
+            "2026.1102",
+            "2600.01234",
+            "https://arxiv.org/abs/2613.01234",
         ] {
             assert_eq!(canonical_document_key(raw), raw, "{raw:?}");
         }
