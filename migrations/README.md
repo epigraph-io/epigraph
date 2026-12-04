@@ -6130,8 +6130,9 @@ the commit that closes it. No block is open.
   server agent to write the group; the stamp's own binding is not checked on a borrow (in place of,
   not in addition to). With no setting the trigger behaves as 185; an unstamped session
   is still the no-principal `OPL01` whatever the setting; malformed text fails the cast (`22P02`).
-  The exemption inside `epigraph_require_writer_scope` (an instance-admin principal) still reads
-  the stamp. Re-bodies 185's `epigraph_claims_require_operator_binding` (`CREATE OR REPLACE`, same
+  The exemption inside `epigraph_require_writer_scope` is `epigraph_bypass()` (since 123:
+  `session_user` a member of `epigraph_maintenance`), which reads the session, not an agent, so it
+  is the same on and off the borrow. Re-bodies 185's `epigraph_claims_require_operator_binding` (`CREATE OR REPLACE`, same
   signature, owner re-asserted; still registered at 122 in `tenancy_backfill.rs`) behind an md5
   precondition on 185's body (`55000` over any other body, nothing changed). Sets `lock_timeout =
   '3s'`. Pinned by `epigraph-db/tests/supersede_borrow_binds_the_caller.rs` (the refusals, the

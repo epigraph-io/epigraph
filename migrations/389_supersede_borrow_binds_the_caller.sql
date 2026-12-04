@@ -46,9 +46,11 @@
 -- only change WHICH agent the binding checks.
 --
 -- NOT CHANGED: the exemption inside `epigraph_require_writer_scope`
--- (`epigraph_operator_scope_exempt()`, an instance-admin PRINCIPAL) still
--- reads the stamp, so on the borrow it is the server agent's, not the
--- caller's. Every code and message.
+-- (`epigraph_operator_scope_exempt()`, which since 123 is
+-- `epigraph_bypass()`: `session_user` a member of `epigraph_maintenance`)
+-- reads the SESSION, never an agent, so it is the same on and off the
+-- borrow and a borrowing caller inherits no exemption from the stamp.
+-- Every code and message.
 --
 -- ===================================================================
 -- 3. MECHANICS AND UNDO
