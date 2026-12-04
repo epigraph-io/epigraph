@@ -613,7 +613,7 @@ For the others, anything else is off.
 | `EPIGRAPH_WEBAUTHN_AAGUIDS`, `EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE` | — | The attestation allowlist (authenticator model UUIDs) and the PEM file of the roots they chain to: `packed` and `tpm` attestation by a listed model. Both or neither; required unless `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` is set. |
 | `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` | unset | A PEM file of Android hardware attestation roots. They are trusted for EVERY key they attest, but only in the `android-key` format, for a device-bound (not backup-eligible), user-verified credential whose attestation puts it in a TEE or StrongBox on a device with a locked bootloader and a Verified boot; any other format chaining to them is refused. Usable alone or with the allowlist. Requires `EPIGRAPH_WEBAUTHN_ANDROID_KEY_STATUS_FILE`. An unreadable file, one with no certificate, a certificate that does not parse, or a root also in `EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE` → exit 1. Section 10, "Android hardware keys and a synced second passkey". |
 | `EPIGRAPH_WEBAUTHN_ANDROID_KEY_STATUS_FILE` | unset | A local copy of Google's attestation status list (the JSON at `https://android.googleapis.com/attestation/status`), refreshed by an operator job; the API never fetches it. REQUIRED with `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` (either without the other → exit 1, as is a file that is unreadable or not a status list). Re-read at every Android enrollment, anchor use and assertion (elevation, admin-act confirmation) by an Android passkey; a listed certificate anywhere in the chain refuses, and a file older than 48 hours (by modification time) refuses every Android enrollment, anchor and assertion. Section 10, as above. |
-| `EPIGRAPH_WEBAUTHN_ALLOW_SYNCED_ANCHORED_PASSKEY` | off | On: a person's LATER passkey, enrolled on a confirmed `passkey.register` act, may carry no attestation (a synced passkey, e.g. a password manager's), when the act was confirmed by one of that person's live passkeys that is hardware-attested under the CURRENT configuration, as is every passkey that authorized it. A first passkey is always attested. Served on an armed database. Needs migration 200. Section 10, as above. |
+| `EPIGRAPH_WEBAUTHN_ALLOW_SYNCED_ANCHORED_PASSKEY` | off | On: a person's LATER passkey, enrolled on a confirmed `passkey.register` act, may carry no attestation (a synced passkey, e.g. a password manager's), when the act was confirmed by one of that person's live passkeys that is hardware-attested under the CURRENT configuration, as is every passkey that authorized it. A first passkey is always attested. Such an enrollment takes two ceremonies: the new passkey is held pending until the act's confirming passkey confirms that exact credential. Served on an armed database. Needs migrations 200 and 387. Section 10, as above. |
 | `EPIGRAPH_WEBAUTHN_ALLOW_SOFTWARE_ATTESTATION` | off | Tests and development only. Accepts `none` and self attestation. Refused at boot on a database armed for operator binding, and with either setting above (exit 1). |
 | `EPIGRAPH_OPERATOR_LINK_ENFORCEMENT` | on | `off` is the emergency valve for operator binding: it relieves `OPL01` only (section 9). |
 | `EPIGRAPH_REQUEST_UNIT_RECHECK_SECS` | `30` (1–300) | How often a running request unit re-reads its database posture. |
@@ -4078,10 +4078,44 @@ manager's synced passkey. It is anchored by a passkey they already hold:
   - The anchored ceremony does not ask the authenticator to enforce the
     credential protection policy as the attested one does. User verification
     is still required at registration and at every assertion.
-- **The response says which act anchored it.** The enrollment finish
-  answers `anchored_by` with that act's id for a passkey recorded `none` on
-  the anchored path. It is `null` on the attested path and for a passkey the
-  anchored path recorded attested.
+- **Two ceremonies on two devices: the anchor confirms the CREDENTIAL**
+  (migration 387). On the anchored path the registration does not record the
+  new passkey. It holds the credential PENDING on the enrollment: the finish
+  answers `202` with `status` `pending_anchor` and a `fingerprint` (five
+  groups of four hex digits over the credential's id and public key), and
+  writes no passkey row, so a pending credential elevates and confirms
+  nothing. From then on the enrollment refuses every other registration
+  (`409 passkey_pending`): the first pending credential is final. The
+  passkey that confirmed the act (the anchor, and only it) then asserts, with
+  user verification, at `/elevate/enroll/<id>/anchor/challenge` and
+  `/anchor/finish`, over a challenge that commits to the enrollment id, the
+  pending credential's id and public key, and a server nonce. The API
+  recomputes that challenge from the database rows, re-runs every anchor
+  check above, requires the anchor's signature counter to advance, and only
+  then admits the pending credential (recorded from its stored columns). The
+  admission writes a `platform.passkey_anchor_confirmed` row holding the
+  anchor's assertion. The same 15-minute enrollment covers both ceremonies.
+  - **The page.** The registering device's page shows the fingerprint and a
+    "Confirm with my existing passkey" button (a security key, or a phone
+    through the browser's cross-device prompt). The same link opened on the
+    anchor's device shows the pending fingerprint and only the confirmation.
+    Confirm only when the two fingerprints match. If the person's own
+    registration was refused `passkey_pending`, someone else registered first:
+    do not confirm; let the enrollment expire and confirm a new
+    `passkey.register` act.
+  - **What it refuses.** An anchor confirmation made for another pending
+    credential or another enrollment does not verify. Another passkey of the
+    same person cannot confirm. An anchor revoked, or no longer trusted,
+    after the registration leaves the credential pending and unadmittable
+    (`409 anchor_refused`).
+  - **Deploy order.** Apply 387 before the API binary that calls it. An older
+    binary runs on 387 unchanged: it never holds a credential pending, so its
+    anchored enrollments still complete in one ceremony until the new binary
+    serves.
+- **The response says which act anchored it.** The anchor confirmation's
+  finish answers `anchored_by` with that act's id for a passkey recorded
+  `none` on the anchored path. It is `null` on the attested path and for a
+  passkey the anchored path recorded attested.
 - **No completion on a revoked anchor.** Migration 200's insert guard records
   a passkey enrolled on an act only while the passkey that confirmed the act
   is live. It reads that passkey under a share lock, so a revoke and a
@@ -4144,22 +4178,28 @@ manager's synced passkey. It is anchored by a passkey they already hold:
     sweeps what the lost revoke left.
 
 **What remains, exactly.**
-- **The anchor confirms an act, not a credential.** The anchor's
-  confirmation commits to "register a passkey for this person, with this
-  label and reason". It does not commit to WHICH credential. Whoever first
-  opens the 15-minute `/elevate/enroll/<id>` link registers their own key.
-  That can be the maintenance-DSN holder who opened the enrollment, or anyone
-  the link reaches. On the attested path they would need an allowlisted or
-  Android hardware key. On the anchored path they need no hardware at all.
-  The remaining guarantee:
-  - an anchored passkey is registered only for the act's person;
-  - only on an act that person confirmed with a live hardware-attested
-    passkey;
-  - only within 15 minutes of the enrollment's opening;
-  - only once per act.
+- **On the anchored path the anchor confirms the credential; on the attested
+  path nothing does.** The act's confirmation commits to "register a passkey
+  for this person, with this label and reason", not to a credential.
+  - **Anchored path.** The second ceremony binds the enrollment to one
+    credential: the anchor signs over the pending credential's id and public
+    key, so a link holder's own credential is admitted only if the anchor's
+    holder confirms it. A link holder who registers first still blocks the
+    person's own registration on that link (`passkey_pending`) until the
+    enrollment expires; that costs a new act, not a passkey. The person must
+    compare the fingerprints before confirming: a confirmation of a
+    credential they did not register admits it.
+  - **Attested path** (the setting off, or an act whose anchor does not
+    qualify). Whoever first opens the 15-minute `/elevate/enroll/<id>` link
+    registers their own key, if it is an allowlisted or Android hardware key.
+    That can be the maintenance-DSN holder who opened the enrollment, or
+    anyone the link reaches.
+  - **The request DSN.** A holder of the request DSN and a live enrollment id
+    can call 387's admission definer directly: the database cannot verify a
+    signature (see the planted-row case below).
 
   Hand the link only to the person, on the device that will hold the
-  passkey. Check `list-passkeys` after each anchored enrollment.
+  passkey. Check `list-passkeys` after each act enrollment.
 - **Chains of acts.** A synced passkey can still confirm a `passkey.register`
   act. That act's enrollment runs the ATTESTED ceremony, so only a genuine
   hardware key registers on it. That hardware key never anchors, because
