@@ -8,12 +8,16 @@
 //! does not own the column, so a process with no `OPENAI_API_KEY` (a mock or
 //! Jina fallback) stores no vector from any request path.
 //!
-//! Two registers, both exact (a site added OR removed fails, naming the file):
+//! Three registers, all exact (a site added OR removed fails, naming the file):
 //!
 //! 1. [`QUERY_ONLY`]: every call of the ungated `.embedding_service()` in
 //!    `src/`, with what it embeds. A new caller must either be a query or ask
 //!    `storing_embedding_service()`.
-//! 2. [`STORES`]: every call of a claim or evidence vector store in `src/`,
+//! 2. [`FIELD_READS`]: the `AppState::embedding_service` FIELD is read only by
+//!    the accessors in `state.rs`. The field is `pub` (integration tests read
+//!    it), so without this register a route could bypass (1) with
+//!    `if let Some(ref svc) = state.embedding_service { .. }`.
+//! 3. [`STORES`]: every call of a claim or evidence vector store in `src/`,
 //!    with the gate the enclosing function names before the call (or why it
 //!    needs none). A store whose function does not name its gate fails.
 //!
@@ -36,6 +40,12 @@ const QUERY_ONLY: &[(&str, usize, &str)] = &[
         "the similar-claims and method-search query vectors",
     ),
     ("routes/gaps.rs", 1, "the gap-analysis search vector"),
+    ("routes/rag.rs", 1, "the RAG retrieval query vector"),
+    (
+        "routes/search.rs",
+        2,
+        "the semantic-search and pageable-walk query vectors",
+    ),
     (
         "routes/hypothesis.rs",
         1,
@@ -54,6 +64,10 @@ const QUERY_ONLY: &[(&str, usize, &str)] = &[
         "the accessor's own unit test (test_appstate_with_embedding_service)",
     ),
 ];
+
+/// `(file under src/, reads)` of the `.embedding_service` field (not the
+/// accessor call): the setter and the two accessors, all in `state.rs`.
+const FIELD_READS: &[(&str, usize)] = &[("state.rs", 3)];
 
 /// A vector store call and the token the enclosing function must contain
 /// BEFORE the call (`None`: exempt, with the reason in `why`).
@@ -178,6 +192,30 @@ fn counts(sources: &BTreeMap<String, String>, needle: &str) -> BTreeMap<String, 
         .collect()
 }
 
+/// `(file, count)` of `.embedding_service` used as a FIELD: the next
+/// character is neither `(` (the accessor call) nor an identifier character
+/// (`.embedding_service_x`). A line break counts, so a chained
+/// `state\n    .embedding_service\n    .as_ref()` is a read.
+fn field_reads(sources: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
+    const FIELD: &str = ".embedding_service";
+    sources
+        .iter()
+        .map(|(f, t)| {
+            let n = t
+                .match_indices(FIELD)
+                .filter(|(at, _)| {
+                    t[at + FIELD.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c != '(' && c != '_' && !c.is_alphanumeric())
+                })
+                .count();
+            (f.clone(), n)
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
 /// The text of the function enclosing byte `at`, from its `fn` up to `at`.
 fn enclosing_fn(text: &str, at: usize) -> &str {
     let head = &text[..at];
@@ -209,6 +247,21 @@ fn every_ungated_embedding_service_call_is_a_registered_query() {
         hypothesis.contains("may_store_embeddings()"),
         "create_hypothesis must bind its vector into claims.embedding only under \
          may_store_embeddings()"
+    );
+}
+
+#[test]
+fn only_the_accessors_read_the_embedding_service_field() {
+    let found = field_reads(&sources());
+    let registered: BTreeMap<String, usize> = FIELD_READS
+        .iter()
+        .map(|(f, n)| ((*f).to_string(), *n))
+        .collect();
+    assert_eq!(
+        found, registered,
+        "read the embedder through storing_embedding_service() (a write path) or \
+         embedding_service() (a query), never the AppState field, so the registers \
+         above see every use (backlog 211bd623)"
     );
 }
 
