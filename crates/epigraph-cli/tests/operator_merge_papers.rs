@@ -167,6 +167,18 @@ async fn ingest_record(pool: &PgPool, paper: Uuid, agent: Uuid) {
     .expect("ingest record");
 }
 
+/// `(id, visibility, owner, co-owner)` of each edge in `ids`, by id.
+async fn tenancy(pool: &PgPool, ids: &[Uuid]) -> Vec<(Uuid, String, Uuid, Option<Uuid>)> {
+    sqlx::query_as(
+        "SELECT id, visibility::text, owner_group_id, co_owner_group_id FROM edges \
+          WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 /// How many edges name `paper` (as source or as target).
 async fn edges_naming(pool: &PgPool, paper: Uuid) -> i64 {
     sqlx::query_scalar(
@@ -263,7 +275,7 @@ struct Fx {
 }
 
 async fn seed(pool: &PgPool) -> Fx {
-    let (agent, _) = fixture::seed_agent_with_group(pool, "merge-ingester").await;
+    let (agent, group) = fixture::seed_agent_with_group(pool, "merge-ingester").await;
     let (other, _) = fixture::seed_agent_with_group(pool, "merge-other").await;
     let canonical = paper(pool, CANONICAL_KEY, "public", WORLD).await;
     let duplicate = paper(pool, DUPLICATE_KEY, "public", WORLD).await;
@@ -275,6 +287,17 @@ async fn seed(pool: &PgPool) -> Fx {
     let retracted = paper_edge(pool, duplicate, c2, "asserts", agent, true).await;
     paper_edge(pool, canonical, c3, "asserts", other, false).await;
     let authored = authored(pool, agent, duplicate).await;
+    // One edge private to the ingester's group although both its endpoints
+    // are public: the re-point must not widen it.
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(asserts)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("a group-private edge");
     // `agent` has a record on the duplicate only; `other` on both.
     ingest_record(pool, duplicate, agent).await;
     ingest_record(pool, duplicate, other).await;
@@ -295,6 +318,14 @@ async fn seed(pool: &PgPool) -> Fx {
 async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
     let (login, dsn) = maintenance_login(&pool).await;
     let fx = seed(&pool).await;
+    let moved = [fx.asserts, fx.ingested, fx.retracted, fx.authored];
+    let tenancy_before = tenancy(&pool, &moved).await;
+    assert!(
+        tenancy_before
+            .iter()
+            .any(|t| t.0 == fx.asserts && t.1 == "group"),
+        "the fixture has a group-private edge: {tenancy_before:?}"
+    );
     let (dup, canon) = (fx.duplicate.to_string(), fx.canonical.to_string());
     assert_eq!(
         rows_for_key(&pool, DUPLICATE_KEY).await.len(),
@@ -361,6 +392,11 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
     );
     assert_eq!(run.code, 0, "{}", run.show());
     assert_eq!(edges_naming(&pool, fx.duplicate).await, 0, "{}", run.show());
+    assert_eq!(
+        tenancy(&pool, &moved).await,
+        tenancy_before,
+        "the re-point keeps every edge's tenancy"
+    );
     for e in [fx.asserts, fx.ingested, fx.retracted] {
         let (source, _, marker) = edge_end(&pool, e).await;
         assert_eq!(source, fx.canonical, "edge {e} re-pointed");
@@ -420,6 +456,11 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
     );
     assert_eq!(rev.code, 0, "{}", rev.show());
     assert!(rev.stdout.contains("4 re-pointed back"), "{}", rev.show());
+    assert_eq!(
+        tenancy(&pool, &moved).await,
+        tenancy_before,
+        "the reversal keeps every edge's tenancy"
+    );
     assert_eq!(edges_naming(&pool, fx.duplicate).await, 4);
     assert_eq!(edge_end(&pool, fx.authored).await.1, fx.duplicate);
     assert_eq!(edge_end(&pool, fx.asserts).await.0, fx.duplicate);
