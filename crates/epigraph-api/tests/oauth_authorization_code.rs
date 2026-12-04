@@ -2365,7 +2365,10 @@ async fn claude_code_signs_in_over_a_localhost_loopback(pool: PgPool) {
             registered: "http://localhost:53682/callback",
             requested: "http://localhost:61234/callback",
             heading: "Authorize an application on this computer",
-            not_named: &["Claude", "ChatGPT"],
+            // The loopback class cannot tell which local application asked,
+            // so the page names none: not the self-declared client_name, and
+            // not Codex, which the page once offered as its example.
+            not_named: &["Claude", "ChatGPT", "Codex"],
         },
     )
     .await;
