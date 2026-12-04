@@ -89,8 +89,13 @@
 --
 -- The cost on the write path: a writer holds the claim's queue row lock until
 -- it commits, so two transactions writing BBAs or edges of ONE claim
--- serialize on it. The request path already does so on the `claims` row it
--- writes the cache to; the queue adds no wait that path did not have.
+-- serialize on it. Where the request path also writes that claim's cache it
+-- already serialized on the `claims` row; where it does not (an edge whose
+-- source has no belief yet, a target whose cache another frame owns) this
+-- is a new wait. The ORDER BY orders the locks within one statement only:
+-- two multi-statement transactions (two document ingests, say) that touch
+-- the same claims in different statement orders can deadlock on queue rows,
+-- and PostgreSQL then aborts one of them.
 --
 -- ===================================================================
 -- 4. PRIVILEGES AND TENANCY
