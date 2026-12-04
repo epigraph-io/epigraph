@@ -3634,6 +3634,50 @@ async fn enroll_on(
     )
 }
 
+/// The ANCHOR CONFIRMATION of the credential pending on enrollment `id`
+/// (backlog e4dda9cb): its challenge, `anchor`'s assertion over it, and the
+/// finish; the finish's answer.
+async fn confirm_pending(
+    s: &Server,
+    id: Uuid,
+    anchor: &mut SoftAuthenticator,
+) -> (StatusCode, Value) {
+    let base = format!("/elevate/enroll/{id}/anchor");
+    let (status, options) = s.post(&format!("{base}/challenge"), None, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "anchor challenge: {options}");
+    let response = anchor.authenticate(ORIGIN, options).await;
+    s.post(&format!("{base}/finish"), None, &response).await
+}
+
+/// The ANCHORED enrollment on `id`, both ceremonies: `auth`'s registration
+/// (through `shape`) MUST be held pending (202, `pending_anchor`, with a
+/// fingerprint; backlog 904b99cb), then `anchor` (the passkey that confirmed
+/// the act) confirms it; `(registration options, the confirmation's
+/// finish)`.
+async fn enroll_anchored(
+    s: &Server,
+    id: Uuid,
+    auth: &mut SoftAuthenticator,
+    shape: impl Fn(&Value) -> Value,
+    anchor: &mut SoftAuthenticator,
+) -> (Value, (StatusCode, Value)) {
+    let (options, (status, body)) = enroll_on(s, id, auth, shape).await;
+    assert_held_pending(status, &body);
+    (options, confirm_pending(s, id, anchor).await)
+}
+
+/// A registration the anchored path held PENDING: 202, `pending_anchor`, a
+/// fingerprint, and no passkey id (it is not a passkey yet).
+fn assert_held_pending(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::ACCEPTED, "held pending: {body}");
+    assert_eq!(body["status"], "pending_anchor", "{body}");
+    assert!(
+        body["fingerprint"].as_str().is_some_and(|f| f.len() == 24),
+        "{body}"
+    );
+    assert!(body.get("passkey_id").is_none(), "{body}");
+}
+
 /// `(attestation_format, backup_eligible)` of each of `person`'s passkeys,
 /// oldest first.
 async fn passkey_rows(pool: &PgPool, person: Uuid) -> Vec<(String, bool)> {
@@ -3670,7 +3714,8 @@ async fn a_synced_passkey_registers_on_an_act_confirmed_by_an_attested_one(pool:
     let act = register_act(&s, &p, &token, &mut hw).await;
     let id = act_enrollment(&pool, p.person, act).await;
     let mut synced = SoftAuthenticator::new(SYNCED_MODEL);
-    let (options, (status, body)) = enroll_on(&s, id, &mut synced, Value::clone).await;
+    let (options, (status, body)) =
+        enroll_anchored(&s, id, &mut synced, Value::clone, &mut hw).await;
     assert!(anchored_options(&options), "{options}");
     assert_eq!(
         status,
@@ -3709,6 +3754,260 @@ async fn a_synced_passkey_registers_on_an_act_confirmed_by_an_attested_one(pool:
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// The credential an anchored ceremony registers is held PENDING, not
+/// admitted (backlog 904b99cb): the finish answers 202 with a fingerprint and
+/// writes no passkey row, so the pending credential cannot elevate (its
+/// assertion names no passkey of the person: refused, no session). While it
+/// is pending, every other credential using the same link is refused: a new
+/// challenge and another device's finish both answer 409 `passkey_pending`.
+/// The page then shows the pending credential's fingerprint (the one the
+/// finish answered) and only the confirmation. The ANCHOR's confirmation
+/// (e4dda9cb) admits exactly the pending credential: one `none` row whose
+/// credential id is the first device's, anchored by the act, and one
+/// `platform.passkey_anchor_confirmed` row. Only then does it elevate.
+///
+/// Fails on the code before 387 at the first assertion: the finish answered
+/// 200 and recorded the credential at once.
+/// Mutations: `enroll_finish` completing on the anchored path (the old
+/// branch) -> 200 at registration; `enroll_challenge`'s and
+/// `enroll_finish`'s pending checks removed -> the second device's challenge
+/// answers 200 and its finish is refused by the database (409 from 387's
+/// guard, still `passkey_pending`) - the route checks are belt and braces,
+/// the guard is the rule; 387's (c) pending branch dropped as well -> the
+/// second device's credential is held pending in place of the first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_anchored_registration_is_pending_until_its_anchor_confirms_it(pool: PgPool) {
+    let att = TestAttestation::new("Allowlisted");
+    let s = spawn(&pool, Some(anchored_rp(&att, true))).await;
+    let (p, mut hw) = attested_holder(&pool, &s, &att, "pending").await;
+    let token = elevated_token_device_bound(&s, &pool, &p).await;
+    let act = register_act(&s, &p, &token, &mut hw).await;
+    let id = act_enrollment(&pool, p.person, act).await;
+
+    // The new device registers: held pending, not a passkey.
+    let base = format!("/elevate/enroll/{id}");
+    let (status, options) = s.post(&format!("{base}/challenge"), None, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    assert!(anchored_options(&options), "{options}");
+    let mut synced = SoftAuthenticator::new(SYNCED_MODEL);
+    let registration = synced
+        .register(ORIGIN, options.clone(), ClientUv::AsRequested)
+        .await;
+    let (status, body) = s.post(&format!("{base}/finish"), None, &registration).await;
+    assert_held_pending(status, &body);
+    let fingerprint = body["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(body["anchored_by"], act.to_string(), "{body}");
+    assert_eq!(
+        passkey_rows(&pool, p.person).await,
+        vec![("packed".to_string(), false)],
+        "no passkey row for the pending credential"
+    );
+
+    // The pending credential elevates nothing.
+    let p2 = Person {
+        family: family(&pool, p.client).await,
+        ..p.clone()
+    };
+    let (ticket, _) = open(&s, &p2, "with a pending credential").await;
+    let mut ticket_options = s.options(ticket).await;
+    ticket_options["publicKey"]["allowCredentials"] = json!([]);
+    let response = synced.authenticate(ORIGIN, ticket_options).await;
+    let (status, body) = s.assert(ticket, &response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(ticket_row(&pool, ticket).await.2, None, "no session");
+
+    // Every other credential on the same link is refused.
+    let (status, body) = s.post(&format!("{base}/challenge"), None, &json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "passkey_pending", "{body}");
+    let mut intruder = SoftAuthenticator::new(SYNCED_MODEL);
+    let theirs = intruder
+        .register(ORIGIN, options, ClientUv::AsRequested)
+        .await;
+    let (status, body) = s.post(&format!("{base}/finish"), None, &theirs).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "passkey_pending", "{body}");
+
+    // The page shows the pending credential and only the confirmation.
+    let page = s
+        .http
+        .get(s.url(&base))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Confirm a pending passkey"), "{page}");
+    assert!(page.contains(&fingerprint), "{page}");
+    assert!(!page.contains("id=\"register\""), "{page}");
+
+    // The anchor confirms it: exactly the first device's credential lands.
+    let (status, body) = confirm_pending(&s, id, &mut hw).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["attestation_format"], "none", "{body}");
+    assert_eq!(body["anchored_by"], act.to_string(), "{body}");
+    let landed: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT credential_id FROM person_authenticators \
+          WHERE person_agent_id = $1 AND attestation_format = 'none'",
+    )
+    .bind(p.person)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let first_device = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        registration["rawId"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(landed, vec![first_device], "only the committed credential");
+    let passkey: Uuid = body["passkey_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        events(
+            &pool,
+            "platform.passkey_anchor_confirmed",
+            "authenticator_id",
+            passkey
+        )
+        .await,
+        1
+    );
+
+    // Now it elevates.
+    let p3 = Person {
+        family: family(&pool, p.client).await,
+        ..p.clone()
+    };
+    let (ticket, _) = open(&s, &p3, "with the admitted passkey").await;
+    let (status, body) = s.ceremony(ticket, &mut synced).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The anchor's confirmation is BOUND to the pending credential (backlog
+/// e4dda9cb): the anchor's genuine assertion for enrollment B's pending
+/// credential, posted to enrollment A, is refused, and so is the same
+/// assertion after B's stored anchor state (its nonce) is copied onto A by a
+/// holder of the request DSN: the challenge is recomputed from A's pending
+/// credential. Nothing lands on A until A's own confirmation. A finish with
+/// no anchor challenge is 409, and once the anchor is revoked the pending
+/// credential can no longer be confirmed (409 `anchor_refused`).
+/// Mutations: `finish_anchor_confirmation` reusing the stored state's
+/// challenge -> the copied state admits B's assertion on A; the
+/// `anchored()` re-check in `enroll_anchor_challenge` removed -> the revoked
+/// anchor's challenge answers 200 (and the finish is refused by 387's admit,
+/// ELV04, as 404).
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_anchor_confirmation_is_bound_to_its_pending_credential(pool: PgPool) {
+    let att = TestAttestation::new("Allowlisted");
+    let s = spawn(&pool, Some(anchored_rp(&att, true))).await;
+    let (p, mut hw) = attested_holder(&pool, &s, &att, "bound").await;
+    let token = elevated_token_device_bound(&s, &pool, &p).await;
+    let act_a = register_act(&s, &p, &token, &mut hw).await;
+    let a = act_enrollment(&pool, p.person, act_a).await;
+    let act_b = register_act(&s, &p, &token, &mut hw).await;
+    let b = act_enrollment(&pool, p.person, act_b).await;
+    for id in [a, b] {
+        let mut device = SoftAuthenticator::new(SYNCED_MODEL);
+        let (_, (status, body)) = enroll_on(&s, id, &mut device, Value::clone).await;
+        assert_held_pending(status, &body);
+    }
+
+    let (status, body) = s
+        .post(
+            &format!("/elevate/enroll/{a}/anchor/finish"),
+            None,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "no_ceremony_started", "{body}");
+
+    let (status, options_b) = s
+        .post(
+            &format!("/elevate/enroll/{b}/anchor/challenge"),
+            None,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{options_b}");
+    let for_b = hw.authenticate(ORIGIN, options_b).await;
+    let (status, options_a) = s
+        .post(
+            &format!("/elevate/enroll/{a}/anchor/challenge"),
+            None,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{options_a}");
+    let (status, body) = s
+        .post(&format!("/elevate/enroll/{a}/anchor/finish"), None, &for_b)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "assertion_refused", "{body}");
+
+    // B's stored state, copied onto A through the app-callable writer.
+    let state_b: Value =
+        sqlx::query_scalar("SELECT anchor_challenge_state FROM passkey_enrollments WHERE id = $1")
+            .bind(b)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        sqlx::query("SELECT public.epigraph_set_enrollment_anchor_challenge($1, $2)")
+            .bind(a)
+            .bind(&state_b)
+            .execute(&mut *conn)
+            .await
+            .expect("the copied state");
+        (conn, ())
+    })
+    .await;
+    let (status, body) = s
+        .post(&format!("/elevate/enroll/{a}/anchor/finish"), None, &for_b)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "assertion_refused", "{body}");
+    assert_eq!(
+        passkey_rows(&pool, p.person).await.len(),
+        1,
+        "nothing landed"
+    );
+
+    // CALIBRATION: A's own confirmation admits A's credential.
+    let (status, body) = confirm_pending(&s, a, &mut hw).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(passkey_rows(&pool, p.person).await.len(), 2);
+
+    // The anchor is revoked: B's pending credential can no longer be
+    // confirmed.
+    let anchor_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM person_authenticators WHERE person_agent_id = $1 \
+           AND attestation_format = 'packed'",
+    )
+    .bind(p.person)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query("SELECT public.epigraph_revoke_passkey($1, 'lost')")
+            .bind(anchor_id)
+            .execute(&mut *conn)
+            .await
+            .expect("revoke the anchor");
+        (conn, ())
+    })
+    .await;
+    let (status, body) = s
+        .post(
+            &format!("/elevate/enroll/{b}/anchor/challenge"),
+            None,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "anchor_refused", "{body}");
+}
+
 /// A synced passkey anchors nothing THROUGH A CHAIN OF ACTS (P779-7): the
 /// synced passkey confirms an act on which a genuine attested hardware key is
 /// then registered (the attested ceremony admits it: it is real hardware);
@@ -3734,7 +4033,7 @@ async fn a_synced_passkey_anchors_nothing_through_a_chain_of_acts(pool: PgPool) 
     let act = register_act(&s, &p, &token, &mut first).await;
     let id = act_enrollment(&pool, p.person, act).await;
     let mut synced = SoftAuthenticator::new(SYNCED_MODEL);
-    let (_, (status, body)) = enroll_on(&s, id, &mut synced, Value::clone).await;
+    let (_, (status, body)) = enroll_anchored(&s, id, &mut synced, Value::clone, &mut first).await;
     assert_eq!(status, StatusCode::OK, "CALIBRATION: anchored: {body}");
 
     // synced -> a hardware key (attested ceremony: synced anchors nothing)
@@ -3772,7 +4071,8 @@ async fn a_synced_passkey_anchors_nothing_through_a_chain_of_acts(pool: PgPool) 
     let act = register_act(&s, &p, &token, &mut clean).await;
     let id = act_enrollment(&pool, p.person, act).await;
     let mut third_synced = SoftAuthenticator::new(SYNCED_MODEL);
-    let (options, (status, body)) = enroll_on(&s, id, &mut third_synced, Value::clone).await;
+    let (options, (status, body)) =
+        enroll_anchored(&s, id, &mut third_synced, Value::clone, &mut clean).await;
     assert!(anchored_options(&options), "{options}");
     assert_eq!(status, StatusCode::OK, "{body}");
 }
@@ -4008,7 +4308,8 @@ async fn a_backup_hardware_key_on_the_anchored_path_is_attested_and_outlives_its
     let act = register_act(&s, &p, &token, &mut phone).await;
     let id = act_enrollment(&pool, p.person, act).await;
     let mut synced = SoftAuthenticator::new(SYNCED_MODEL);
-    let (options, (status, body)) = enroll_on(&s, id, &mut synced, Value::clone).await;
+    let (options, (status, body)) =
+        enroll_anchored(&s, id, &mut synced, Value::clone, &mut phone).await;
     assert!(anchored_options(&options), "{options}");
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["anchored_by"], act.to_string(), "{body}");
@@ -4018,7 +4319,8 @@ async fn a_backup_hardware_key_on_the_anchored_path_is_attested_and_outlives_its
     let act = register_act(&s, &p, &token, &mut phone).await;
     let id = act_enrollment(&pool, p.person, act).await;
     let mut backup = SoftAuthenticator::new(MODEL).hardware();
-    let (options, (status, body)) = enroll_on(&s, id, &mut backup, |x| att.rewrap(x)).await;
+    let (options, (status, body)) =
+        enroll_anchored(&s, id, &mut backup, |x| att.rewrap(x), &mut phone).await;
     assert!(
         anchored_options(&options),
         "the anchored ceremony: {options}"
@@ -4069,7 +4371,8 @@ async fn a_backup_hardware_key_on_the_anchored_path_is_attested_and_outlives_its
     let act = register_act(&s, &p2, &token, &mut backup).await;
     let id = act_enrollment(&pool, p.person, act).await;
     let mut replacement = SoftAuthenticator::new(SYNCED_MODEL);
-    let (options, (status, body)) = enroll_on(&s, id, &mut replacement, Value::clone).await;
+    let (options, (status, body)) =
+        enroll_anchored(&s, id, &mut replacement, Value::clone, &mut backup).await;
     assert!(
         anchored_options(&options),
         "the backup anchors, the revoked phone on its lineage: {options}"
@@ -4195,6 +4498,8 @@ async fn an_android_key_with_a_stale_status_list_is_refused_on_the_anchored_path
         anchored_options(&options),
         "the anchored ceremony: {options}"
     );
+    assert_held_pending(status, &body);
+    let (status, body) = confirm_pending(&s, id, &mut hw).await;
     assert_eq!(status, StatusCode::OK, "CALIBRATION: a fresh list: {body}");
     assert_eq!(body["attestation_format"], "android-key", "{body}");
     assert_eq!(body["anchored_by"], Value::Null, "{body}");
@@ -4511,7 +4816,8 @@ async fn an_anchored_passkey_stands_as_its_anchor_stands_and_each_refusal_is_aud
     let act = register_act(&s, &p, &token, &mut phone).await;
     let enrollment = act_enrollment(&pool, p.person, act).await;
     let mut synced = SoftAuthenticator::new(SYNCED_MODEL);
-    let (options, (status, body)) = enroll_on(&s, enrollment, &mut synced, Value::clone).await;
+    let (options, (status, body)) =
+        enroll_anchored(&s, enrollment, &mut synced, Value::clone, &mut phone).await;
     assert!(anchored_options(&options), "{options}");
     assert_eq!(status, StatusCode::OK, "CALIBRATION: anchored: {body}");
     assert_eq!(body["attestation_format"], "none", "{body}");
