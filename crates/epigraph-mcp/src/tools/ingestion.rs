@@ -1717,6 +1717,8 @@ async fn ingest_document_walk_reporting(
         relationships_created: walk.relationships_created,
         claims_ds_wired: walk.claims_ds_wired,
         ds_frame_id: walk.ds_frame_id,
+        claims_missing_bba: walk.claims_missing_bba,
+        atom_bbas_backfilled: walk.atom_bbas_backfilled,
         converged_claims_unlabelled: walk.converged_unlabelled,
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
@@ -1784,6 +1786,11 @@ struct DocumentWalk {
     embeds_queued: usize,
     claims_ds_wired: Option<usize>,
     ds_frame_id: Option<String>,
+    /// Atoms queued for a BBA that have none after the DS half; `None` for a
+    /// spine walk, which has no DS half.
+    claims_missing_bba: Option<usize>,
+    /// Converged atoms that had no BBA and were queued for one.
+    atom_bbas_backfilled: usize,
     /// The paper already recorded another source digest
     /// ([`record_source_digest`]).
     source_digest_mismatch: Option<SourceDigestMismatch>,
@@ -2154,6 +2161,9 @@ async fn walk_document(
     let mut converged_unlabelled = 0_usize;
     let mut caller_labels_withheld = 0_usize;
     let mut ds_entries: Vec<BatchDsEntry> = Vec::new();
+    // Level-3 atoms the walk converged on whose BBA it may repair
+    // ([`atoms_missing_a_bba`]).
+    let mut converged_atoms: Vec<BatchDsEntry> = Vec::new();
 
     // `decl` was resolved above, before the paper row (see there).
     // Every NEW atom's `(content_hash, agent)` dedup lock, taken here at once
@@ -2277,6 +2287,19 @@ async fn walk_document(
             if planned.level == 2 {
                 para_dedup_count += 1;
             }
+            // An atom this agent wrote earlier (or this scope's own row, found
+            // by id, whose author the walk does not read) may have lost its
+            // BBA with an earlier walk's DS half; it is checked after the loop.
+            // An atom another agent authored is never given one here.
+            if planned.level == 3 && known_author.is_none_or(|a| a == agent_id) {
+                converged_atoms.push(BatchDsEntry {
+                    claim_id: persisted_id,
+                    confidence,
+                    weight,
+                    evidence_type: planned.evidence_type.clone(),
+                    axis: planned.axis.clone(),
+                });
+            }
             continue;
         }
 
@@ -2397,6 +2420,13 @@ async fn walk_document(
         // current EvidenceType::Literature already carries the DOI).
         let _ = &source_url;
     }
+
+    // Backlog 411124c3: an atom an earlier walk stored but whose post-commit DS
+    // half was lost has no BBA, and a retry converges on it, so it is wired
+    // here with the walk's new atoms.
+    let backfill = atoms_missing_a_bba(&mut tx, viewer, converged_atoms, &ds_entries).await?;
+    let atom_bbas_backfilled = backfill.len();
+    ds_entries.extend(backfill);
 
     // ── 5. Plan edges (decomposes_to / section_follows / supports / authored placeholders) ──
     let mut relationships_created = 0_usize;
@@ -2548,8 +2578,12 @@ async fn walk_document(
     //
     // A spine walk has no DS half: it writes no atoms, and opens no second
     // transaction.
-    let (claims_ds_wired, ds_frame_id) = if levels == IngestLevels::Spine {
-        (None, None)
+    // `claims_missing_bba`: of the atoms queued for a BBA (`ds_entries`: the
+    // walk's new atoms and the backfill), how many have none once this half is
+    // done. Every one when the half does not run or does not commit.
+    let queued_bbas = ds_entries.len();
+    let (claims_ds_wired, ds_frame_id, claims_missing_bba) = if levels == IngestLevels::Spine {
+        (None, None, None)
     } else {
         match begin_ingest_tx(server, author, "ingest_document_ds", resolution.grant()).await {
             Ok(mut ds_tx) => {
@@ -2582,24 +2616,29 @@ async fn walk_document(
                     }
                 };
                 match ds_tx.commit().await {
-                    Ok(()) => wired,
+                    Ok(()) => {
+                        let missing = queued_bbas.saturating_sub(wired.0.unwrap_or(0));
+                        (wired.0, wired.1, Some(missing))
+                    }
                     Err(e) => {
                         tracing::warn!(
                             paper_id = %paper_id,
                             "ingest_document ds wiring could not commit: {e}. The document is \
-                             stored; its atoms carry no BBA until a recompute reaches them"
+                             stored; its atoms carry no BBA until a re-ingest or a recompute \
+                             reaches them"
                         );
-                        (None, None)
+                        (None, None, Some(queued_bbas))
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!(
                     paper_id = %paper_id,
-                    "ingest_document ds wiring skipped: {}. The document is stored and intact",
+                    "ingest_document ds wiring skipped: {}. The document is stored and intact; \
+                     its new atoms carry no BBA until a re-ingest or a recompute reaches them",
                     e.message
                 );
-                (None, None)
+                (None, None, Some(queued_bbas))
             }
         }
     };
@@ -2636,6 +2675,8 @@ async fn walk_document(
         embeds_queued: queued,
         claims_ds_wired,
         ds_frame_id,
+        claims_missing_bba,
+        atom_bbas_backfilled,
         source_digest_mismatch,
     })
 }
@@ -3072,6 +3113,46 @@ async fn persist_planned_claim(
         !inserted || persisted_id != planned.id,
         Some(persisted_author),
     ))
+}
+
+/// The entries of `converged` (level-3 atoms a walk converged on) that carry
+/// no BBA of their own, deduplicated and minus any atom already in
+/// `queued`: what the walk's DS half must wire so that a retry repairs an
+/// earlier walk whose post-commit DS half was lost (backlog 411124c3).
+///
+/// "Of their own" is a row with no perspective and no slot, from any agent:
+/// an edge factor or an evidence BBA on the atom (slot-keyed) does not count,
+/// so an atom carrying only those is still repaired. A RETRACTED own row
+/// counts, so a deliberate retraction is never undone. A concurrent walk of
+/// the same agent wiring the same atom writes the same
+/// `(claim, frame, agent)` key, which the BBA upsert keeps as one row.
+///
+/// # Errors
+/// An internal error when the read fails (the walk's transaction is then
+/// unusable and nothing commits).
+async fn atoms_missing_a_bba(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    converged: Vec<BatchDsEntry>,
+    queued: &[BatchDsEntry],
+) -> Result<Vec<BatchDsEntry>, McpError> {
+    if converged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = converged.iter().map(|e| e.claim_id).collect();
+    let wired: HashSet<Uuid> =
+        epigraph_db::MassFunctionRepository::get_for_claims(&mut *conn, viewer, &ids)
+            .await
+            .map_err(internal_error)?
+            .into_iter()
+            .filter(|row| row.perspective_id.is_none() && row.slot_kind.is_none())
+            .map(|row| row.claim_id)
+            .collect();
+    let mut seen: HashSet<Uuid> = queued.iter().map(|e| e.claim_id).collect();
+    Ok(converged
+        .into_iter()
+        .filter(|e| !wired.contains(&e.claim_id) && seen.insert(e.claim_id))
+        .collect())
 }
 
 fn methodology_from_planned(planned: &PlannedClaim) -> Methodology {

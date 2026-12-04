@@ -3337,6 +3337,17 @@ pub struct IngestDocumentResponse {
     pub claims_ds_wired: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ds_frame_id: Option<String>,
+    /// Atoms this ingest created, or converged on and repaired, that still
+    /// carry no BBA of their own after it: 0 when every one was wired. Non-zero
+    /// when the post-commit DS half failed for some or all of them; a re-ingest
+    /// of the same document wires them (see `atom_bbas_backfilled`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claims_missing_bba: Option<usize>,
+    /// Atoms this ingest converged on (they already existed, written by this
+    /// agent or in this ingest's own scope) that carried no BBA of their own,
+    /// typically because an earlier ingest's DS half was lost, and that this
+    /// ingest queued for one. Such a retry still reports `already_ingested`.
+    pub atom_bbas_backfilled: usize,
     /// Claims this ingest RESOLVED TO (content-addressed convergence onto a row
     /// that already existed) but could not tag with the document's labels (its
     /// `doi:` label and any caller `labels`), because they belong to a group the
