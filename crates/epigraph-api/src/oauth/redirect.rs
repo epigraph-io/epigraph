@@ -20,12 +20,18 @@
 //!   origin). The origin (scheme, host, port) must equal a listed one exactly;
 //!   any path is allowed under it. Matched exactly at `/authorize`.
 //! - **Loopback** (RFC 8252 §7.3): a native client's local listener, e.g. OpenAI
-//!   Codex's MCP login, `http://127.0.0.1:<port>/callback/<id>`. Only an IP-literal
-//!   loopback host (`127.0.0.1` or `[::1]`) over plain `http`, with no userinfo and
-//!   no fragment. `localhost` is not accepted: RFC 8252 §8.3 recommends the IP
-//!   literal, and a name can be resolved elsewhere. Matched exactly EXCEPT for the
-//!   port, which RFC 8252 §7.3 requires the authorization server to accept at any
-//!   value at request time (a native client gets an ephemeral port per login).
+//!   Codex's MCP login, `http://127.0.0.1:<port>/callback/<id>`, or Claude Code's
+//!   direct HTTP MCP login, `http://localhost:<port>/callback`. The host is the
+//!   IP literal `127.0.0.1` or `[::1]`, or the name `localhost` exactly (any case;
+//!   not a subdomain of it, not `localhost.` and not a longer name that starts
+//!   with it), over plain `http`, with no userinfo and no fragment. RFC 8252 §8.3
+//!   recommends the IP literal because a name can be resolved elsewhere; it is
+//!   accepted anyway because Claude Code registers nothing else, and what keeps
+//!   an intercepted code useless is PKCE (below), not the host. Matched exactly
+//!   EXCEPT for the port, which RFC 8252 §7.3 requires the authorization server
+//!   to accept at any value at request time (a native client gets an ephemeral
+//!   port per login). The host is NOT relaxed: a `localhost` registration is
+//!   never requested at `127.0.0.1`, nor the reverse.
 //!
 //! Every authorization request also requires PKCE S256 (authorize.rs), which is
 //! what keeps an intercepted loopback code useless (RFC 8252 §8.1).
@@ -233,6 +239,10 @@ fn loopback(uri: &str) -> Option<Url> {
     match url.host()? {
         Host::Ipv4(ip) if ip == Ipv4Addr::LOCALHOST => Some(url),
         Host::Ipv6(ip) if ip == Ipv6Addr::LOCALHOST => Some(url),
+        // The parser lower-cases an `http` host, so this is case-insensitive;
+        // it is exact otherwise (`localhost.`, `a.localhost` and
+        // `localhost.example` are other names).
+        Host::Domain("localhost") => Some(url),
         _ => None,
     }
 }
@@ -358,10 +368,34 @@ mod tests {
         );
     }
 
+    /// Claude Code's direct HTTP MCP login registers
+    /// `http://localhost:<port>/callback` (backlog 5c98da7a): the name
+    /// `localhost` itself, exactly, is a loopback host beside the IP literals.
+    #[test]
+    fn localhost_callbacks_are_loopback() {
+        for uri in [
+            "http://localhost:53682/callback",
+            "http://localhost/callback",
+            "http://LOCALHOST:53682/callback",
+        ] {
+            assert_eq!(
+                classify(uri, &none()),
+                Some(RedirectClass::Loopback),
+                "{uri}"
+            );
+        }
+    }
+
     #[test]
     fn lookalikes_are_not_acceptable() {
         for uri in [
-            "http://localhost:53682/callback",
+            "https://localhost:53682/callback",
+            "http://user@localhost:53682/callback",
+            "http://localhost:80@evil.example/callback",
+            "http://localhost.evil.example/callback",
+            "http://evil.localhost/callback",
+            "http://localhost./callback",
+            "http://localhost:53682/callback#frag",
             "http://127.0.0.2/callback",
             "https://127.0.0.1/callback",
             "http://127.0.0.1.evil.example/callback",
@@ -469,6 +503,20 @@ mod tests {
             "http://localhost:54321/callback/abc"
         ));
         assert!(!matches_registered(reg, "http://[::1]:54321/callback/abc"));
+        // A localhost registration relaxes its port too, and only its port:
+        // the host must match the registration, in both directions.
+        assert!(matches_registered(
+            "http://localhost:53682/callback",
+            "http://localhost:61234/callback"
+        ));
+        assert!(!matches_registered(
+            "http://localhost/callback",
+            "http://127.0.0.1:61234/callback"
+        ));
+        assert!(!matches_registered(
+            "http://localhost/callback",
+            "http://localhost:61234/other"
+        ));
         let hosted = "https://claude.ai/api/mcp/auth_callback";
         assert!(matches_registered(hosted, hosted));
         assert!(!matches_registered(

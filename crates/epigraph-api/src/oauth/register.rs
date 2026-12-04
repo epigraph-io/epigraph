@@ -88,8 +88,8 @@ pub async fn register_endpoint(
     // (claude.ai/claude.com, or ChatGPT's exact chatgpt.com callbacks), nor on an
     // origin the operator configured
     // (EPIGRAPH_OAUTH_REDIRECT_ORIGINS), nor an RFC 8252 loopback listener (native
-    // clients such as OpenAI Codex) is refused regardless of client_type. See
-    // `oauth::redirect`.
+    // clients such as OpenAI Codex and Claude Code) is refused regardless of
+    // client_type. See `oauth::redirect`.
     if let Some(uris) = req.redirect_uris.as_deref() {
         for u in uris {
             if crate::oauth::redirect::classify(u, &state.oauth_redirect_origins).is_none() {
@@ -99,8 +99,8 @@ pub async fn register_endpoint(
                     message: "redirect_uri must be https://claude.ai/, https://claude.com/, \
                               ChatGPT's https://chatgpt.com/connector_platform_oauth_redirect or \
                               https://chatgpt.com/connector/oauth/<id>, an https origin this \
-                              server is configured to accept, or a loopback http://127.0.0.1 or \
-                              http://[::1] callback"
+                              server is configured to accept, or a loopback http://127.0.0.1, \
+                              http://[::1] or http://localhost callback"
                         .to_string(),
                 });
             }

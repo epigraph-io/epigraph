@@ -1504,6 +1504,7 @@ async fn dcr_accepts_loopback_redirects_for_native_clients(pool: PgPool) {
         "http://127.0.0.1/callback/Xq3vT0aBk9Lm", // Codex configured callback: no port
         "http://127.0.0.1:53682/callback",        // Codex: bare /callback on the live port
         "http://[::1]:53682/callback",            // IPv6 loopback listener
+        "http://localhost:53682/callback",        // Claude Code: the name localhost (5c98da7a)
     ] {
         let (status, body) = post_json2(
             app.clone(),
@@ -1535,8 +1536,12 @@ async fn dcr_rejects_loopback_lookalikes() {
     // app): only an IP-literal loopback host over plain http, with no userinfo and
     // no fragment, is a loopback redirect.
     for uri in [
-        "http://localhost:53682/callback", // a name, not an IP literal (RFC 8252 §8.3)
-        "http://127.0.0.2:53682/callback", // not THE loopback address
+        "https://localhost:53682/callback", // loopback redirects are http, localhost too
+        "http://user@localhost:53682/callback", // userinfo on localhost
+        "http://localhost.evil.example:53682/callback", // a DNS name that starts like localhost
+        "http://evil.localhost:53682/callback", // a subdomain of localhost is not localhost
+        "http://localhost:53682/callback#frag", // RFC 6749 §3.1.2: no fragment
+        "http://127.0.0.2:53682/callback",  // not THE loopback address
         "https://127.0.0.1:53682/callback", // loopback redirects are http
         "http://127.0.0.1.evil.example/callback", // a DNS name that starts like one
         "http://127.0.0.1:80@evil.example/callback", // userinfo trick: the host is evil.example
@@ -1642,14 +1647,30 @@ async fn authorize_relaxes_only_the_loopback_port(pool: PgPool) {
     for requested in [
         "http://127.0.0.1:54321/callback/other", // a different path
         "http://127.0.0.1:54321/callback/Xq3vT0aBk9Lm?x=1", // an added query
-        "http://localhost:54321/callback/Xq3vT0aBk9Lm", // a name, not the registered IP
-        "http://[::1]:54321/callback/Xq3vT0aBk9Lm", // a different loopback host
+        "http://localhost:54321/callback/Xq3vT0aBk9Lm", // another loopback host than the registered one
+        "http://[::1]:54321/callback/Xq3vT0aBk9Lm",     // a different loopback host
     ] {
         let (status, _loc) = get_redirect(app.clone(), &authorize_uri(&client_id, requested)).await;
         assert_eq!(
             status,
             StatusCode::BAD_REQUEST,
             "{requested} differs from the registered loopback redirect in more than its port; got {status}"
+        );
+    }
+
+    // The reverse: a localhost registration is not requested at an IP literal.
+    let (app, client_id, _fx) =
+        loopback_authorize_app(&pool, "http://localhost/callback/Xq3vT0aBk9Lm").await;
+    for requested in [
+        "http://127.0.0.1:54321/callback/Xq3vT0aBk9Lm",
+        "http://[::1]:54321/callback/Xq3vT0aBk9Lm",
+        "http://localhost:54321/callback/other",
+    ] {
+        let (status, _loc) = get_redirect(app.clone(), &authorize_uri(&client_id, requested)).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{requested} differs from the registered localhost redirect in more than its port; got {status}"
         );
     }
 
@@ -2061,6 +2082,22 @@ async fn chatgpt_signs_in_as_a_public_pkce_client(pool: PgPool) {
     chatgpt_sign_in(&pool, RedirectOrigins::default(), CHATGPT_REDIRECT).await;
 }
 
+/// A ChatGPT connector's sign-in: registered and requested at the same URI.
+async fn chatgpt_sign_in(pool: &PgPool, origins: RedirectOrigins, redirect_uri: &str) {
+    public_pkce_sign_in(
+        pool,
+        origins,
+        &SignIn {
+            client_name: "ChatGPT",
+            registered: redirect_uri,
+            requested: redirect_uri,
+            heading: "Authorize ChatGPT",
+            not_named: &["Claude"],
+        },
+    )
+    .await;
+}
+
 /// The same sign-in on a server whose operator ALSO lists
 /// `https://chatgpt.com` as a redirect origin (the interim setting): the
 /// hosted entry still wins, so the page still names ChatGPT.
@@ -2070,20 +2107,39 @@ async fn chatgpt_signs_in_with_chatgpt_also_a_configured_origin(pool: PgPool) {
     chatgpt_sign_in(&pool, origins, CHATGPT_CALLBACK).await;
 }
 
-async fn chatgpt_sign_in(pool: &PgPool, origins: RedirectOrigins, redirect_uri: &str) {
+/// One public PKCE client's sign-in, as [`public_pkce_sign_in`] drives it.
+struct SignIn<'a> {
+    /// The self-declared DCR `client_name` (never shown to the user).
+    client_name: &'a str,
+    /// The redirect URI the client registers.
+    registered: &'a str,
+    /// The redirect URI it authorizes and redeems with (a loopback client's
+    /// request-time port may differ from the registered one).
+    requested: &'a str,
+    /// The consent page's heading for this redirect's class.
+    heading: &'a str,
+    /// Client names the consent page must not show.
+    not_named: &'a [&'a str],
+}
+
+/// The whole sign-in a hosted or native MCP client performs, against one
+/// server: dynamic registration as a public client, `/oauth/authorize` with
+/// PKCE S256 and an RFC 8707 `resource`, the identity provider's callback,
+/// consent, the code redeemed at `/oauth/token` with the verifier and no
+/// secret, and one refresh.
+async fn public_pkce_sign_in(pool: &PgPool, origins: RedirectOrigins, c: &SignIn<'_>) {
     let (app, _fx, email) = app_signing_in_a_user(pool, origins).await;
+    let redirect_uri = c.requested;
 
     // 1. Dynamic client registration.
-    let (status, reg) = post_json2(
-        app.clone(),
-        "/oauth/register",
-        chatgpt_dcr_body(redirect_uri),
-    )
-    .await;
+    let mut dcr = chatgpt_dcr_body(c.registered);
+    dcr["client_name"] = serde_json::json!(c.client_name);
+    let (status, reg) = post_json2(app.clone(), "/oauth/register", dcr).await;
     assert_eq!(status, StatusCode::CREATED, "registration: {reg}");
     let client_id = reg["client_id"].as_str().expect("client_id").to_string();
 
-    // 2. /oauth/authorize, as ChatGPT sends it (resource indicator included).
+    // 2. /oauth/authorize, as a hosted MCP client sends it (resource
+    // indicator included).
     let encoded: String = url::form_urlencoded::byte_serialize(redirect_uri.as_bytes()).collect();
     let resource: String =
         url::form_urlencoded::byte_serialize(b"https://test.example/mcp").collect();
@@ -2108,7 +2164,8 @@ async fn chatgpt_sign_in(pool: &PgPool, origins: RedirectOrigins, redirect_uri: 
         .map(|(_, v)| v.into_owned())
         .expect("the identity provider redirect carries a state");
 
-    // 3. The identity provider returns; the consent page names ChatGPT.
+    // 3. The identity provider returns; the consent page names the client
+    // from the redirect's class.
     let req = Request::builder()
         .method(Method::GET)
         .uri(format!(
@@ -2121,13 +2178,16 @@ async fn chatgpt_sign_in(pool: &PgPool, origins: RedirectOrigins, redirect_uri: 
     let page = resp.into_body().collect().await.unwrap().to_bytes();
     let page = String::from_utf8_lossy(&page).into_owned();
     assert!(
-        page.contains("Authorize ChatGPT") && page.contains(&email),
-        "the page names ChatGPT and the signed-in user: {page}"
+        page.contains(c.heading) && page.contains(&email),
+        "the page reads {:?} and names the signed-in user: {page}",
+        c.heading
     );
-    assert!(
-        !page.contains("Claude"),
-        "a ChatGPT sign-in must not be presented as Claude: {page}"
-    );
+    for other in c.not_named {
+        assert!(
+            !page.contains(other),
+            "this sign-in must not be presented as {other}: {page}"
+        );
+    }
 
     // 4. Consent: the authorization response goes to the exact registered URI.
     let ticket = consent_ticket(&page);
@@ -2173,7 +2233,7 @@ async fn chatgpt_sign_in(pool: &PgPool, origins: RedirectOrigins, redirect_uri: 
     );
     assert_eq!(tok["scope"], "claims:read", "{tok}");
 
-    // 6. Refresh: ChatGPT keeps the connection alive by refreshing, as the same
+    // 6. Refresh: a hosted client keeps the connection alive by refreshing, as the same
     // public client (its DCR `client_id`, no secret, the same `resource`).
     let refresh = tok["refresh_token"]
         .as_str()
@@ -2209,6 +2269,32 @@ async fn chatgpt_sign_in(pool: &PgPool, origins: RedirectOrigins, redirect_uri: 
         "the refresh rotates to a new token: {refreshed}"
     );
     assert_eq!(refreshed["scope"], "claims:read", "{refreshed}");
+}
+
+// ── 5c98da7a: Claude Code's direct HTTP MCP login on http://localhost ─────
+
+/// Claude Code registers `http://localhost:<port>/callback` and, on a later
+/// login, listens on a fresh port: registration, authorize at the new port,
+/// consent, token and refresh all succeed with the request-time URI. The
+/// consent page is the loopback one ("an application on this computer"),
+/// never a named client, whatever `client_name` says.
+///
+/// Catches: `localhost` refused as a loopback host (the registration is a
+/// 400), or its port not relaxed at `/oauth/authorize`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn claude_code_signs_in_over_a_localhost_loopback(pool: PgPool) {
+    public_pkce_sign_in(
+        &pool,
+        RedirectOrigins::default(),
+        &SignIn {
+            client_name: "Claude Code",
+            registered: "http://localhost:53682/callback",
+            requested: "http://localhost:61234/callback",
+            heading: "Authorize an application on this computer",
+            not_named: &["Claude", "ChatGPT"],
+        },
+    )
+    .await;
 }
 
 /// The server's config with `public_base_url` = `base`.

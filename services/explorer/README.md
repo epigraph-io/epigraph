@@ -368,7 +368,8 @@ cargo build --release --locked
 The Explorer cannot register itself unless the operator lists its origin in
 `EPIGRAPH_OAUTH_REDIRECT_ORIGINS`: `POST /oauth/register` otherwise accepts only
 the built-in hosted callbacks (`https://claude.ai/`, `https://claude.com/` and
-ChatGPT's two exact `https://chatgpt.com/` callbacks) and loopback ones
+ChatGPT's two exact `https://chatgpt.com/` callbacks) and loopback ones on
+`http://127.0.0.1`, `http://[::1]` or `http://localhost`
 (`crates/epigraph-api/src/oauth/redirect.rs`), and no admin route edits
 redirect URIs. An operator inserts the client row directly
 into the API's database:
