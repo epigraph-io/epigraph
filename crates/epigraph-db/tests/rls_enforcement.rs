@@ -1588,6 +1588,13 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
         // a live ADMIN member of, so an arm naming it is session-derived
         // (`elevated_access.rs` pins who reads through it).
         "epigraph_admin_group_ids",
+        // 392's operator arm (`*_operator_team_insert` / `*_update`).
+        // Argument-free and principal-bound: it returns the teams the live
+        // human operator of `epigraph_principal_id()` writes, through that
+        // principal's own live operator link, so an arm naming it is
+        // session-derived (`operated_agent_team_writer_grant.rs` pins who it
+        // admits).
+        "epigraph_session_operator_teams",
     ];
     // ARMS — not policies — that are row-only BY DESIGN, each with the reason.
     //

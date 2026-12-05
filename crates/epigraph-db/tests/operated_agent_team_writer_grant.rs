@@ -1,0 +1,765 @@
+//! Migration 392 (backlog bc68d4f8): an operated agent inherits its live
+//! human operator's writer grant in a team for evidence, label and edge
+//! writes (and the belief rows evidence drives) on claims the team already
+//! owns, decided by the database at the statement's own state.
+//!
+//! Every write here runs on a session whose `session_user` is the deployed
+//! application role (`SET SESSION AUTHORIZATION epigraph_app`), stamped the
+//! way `Viewer::resolve` stamps an operated agent: the team in the READ set
+//! (migration 234) and NOT in the writable set (the agent holds no membership
+//! of its own there). So 077's row security refuses each write unless 392's
+//! operator arm admits it.
+//!
+//! What is pinned:
+//!
+//! * `admitted_with_no_membership_of_its_own`: evidence, an edge between two
+//!   team claims, a label change, a BBA and the belief columns, each on a
+//!   team claim; the BBA recorded as the acting agent (the stamped
+//!   principal), never its operator;
+//! * `a_rotated_identity_inherits_through_its_own_live_link`: a second agent
+//!   linked to the same human (the identity after a rotation) is admitted
+//!   with no row of its own;
+//! * `the_arm_is_narrow`: on the same claim, a content or properties change
+//!   is refused `OPW01`; a claim INSERT into the team, an edge UPDATE and a
+//!   DELETE of a claim, evidence row or edge reach nothing;
+//! * `refused_when_the_operator_grant_is_gone`: the operator demoted to a
+//!   reader, its membership revoked, the link retired, the human's
+//!   registration revoked, the group suspended, and an agent with no link;
+//! * `a_revoke_committed_mid_transaction_refuses_the_next_statement`: READ
+//!   COMMITTED, the arm reads the state at each statement;
+//! * `refused_under_repeatable_read`: an older snapshot never admits;
+//! * `armed_scopes_still_narrow_the_arm`: with 370's switch armed, the
+//!   arm-admitted evidence write is refused `AGS01` without a declared
+//!   `evidence_write` scope and admitted with one;
+//! * `share_and_publicize_stay_refused`: migration 242's
+//!   `refused_not_human`, the grant notwithstanding;
+//! * `the_definer_is_principal_bound_and_maintenance_owned`: no argument,
+//!   owner `epigraph_maintenance`, pinned search path, EXECUTE for the
+//!   application role only;
+//! * `the_392_undo_removes_the_arm`: the undo drops every policy, the guard
+//!   and the definer, the write is refused again, and a second run changes
+//!   nothing.
+//!
+//! # Verified to fail
+//!
+//! * Without migration 392 (the file moved out of `migrations/`): every
+//!   "admitted" arm is refused by row security (the admitted, rotated,
+//!   mid-transaction and armed-scope tests fail), `the_arm_is_narrow` gets
+//!   the row-security refusal instead of `OPW01`, and the catalog and undo
+//!   tests find nothing. The refusal, isolation and share/publicize tests
+//!   pass either way: they pin what 392 must not widen.
+//! * The claims column guard trigger removed: `the_arm_is_narrow` writes the
+//!   content and properties changes.
+//! * The READ COMMITTED conjunct removed from the definer:
+//!   `refused_under_repeatable_read` writes.
+//! * The `epigraph_is_human_operator(operator)` conjunct removed: the
+//!   revoked-registration arm writes.
+//! * The `NOT l.retired` conjunct removed: the retired-link arm writes.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use sqlx::{Executor, PgPool};
+use uuid::Uuid;
+
+// ===========================================================================
+// Fixtures
+// ===========================================================================
+
+fn code_of<T>(r: &Result<T, sqlx::Error>) -> Option<String> {
+    r.as_ref().err().and_then(|e| {
+        e.as_database_error()
+            .and_then(sqlx::error::DatabaseError::code)
+            .map(|c| c.to_string())
+    })
+}
+
+fn message_of<T>(r: &Result<T, sqlx::Error>) -> String {
+    r.as_ref()
+        .err()
+        .map(|e| {
+            e.as_database_error()
+                .map_or_else(|| e.to_string(), |d| d.message().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// Refused by row security (the uncoded `42501` 077's `WITH CHECK` raises).
+fn assert_rls_refused<T: std::fmt::Debug>(r: &Result<T, sqlx::Error>, what: &str) {
+    assert_eq!(code_of(r).as_deref(), Some("42501"), "{what}: {r:?}");
+    assert!(
+        message_of(r).starts_with("new row violates row-level security policy"),
+        "{what}: expected the row-security refusal, got {r:?}"
+    );
+}
+
+fn assert_written(r: &Result<u64, sqlx::Error>, what: &str) {
+    match r {
+        Ok(n) => assert_eq!(*n, 1, "{what}: expected exactly one row written"),
+        Err(e) => panic!("{what}: expected the write to land, got {e:?}"),
+    }
+}
+
+fn csv(groups: &[Uuid]) -> String {
+    groups
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A connection whose `session_user` is `role`.
+async fn session(pool: &PgPool, role: &str) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let mut conn = pool.acquire().await.expect("acquire");
+    // Role names are test-local literals.
+    conn.execute(format!("SET SESSION AUTHORIZATION {role}").as_str())
+        .await
+        .expect("set session authorization");
+    conn
+}
+
+async fn release(mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>) {
+    conn.execute(
+        "SELECT set_config('epigraph.principal_id', '', false), \
+                set_config('epigraph.group_ids', '', false), \
+                set_config('epigraph.writable_group_ids', '', false)",
+    )
+    .await
+    .expect("unstamp");
+    conn.execute("RESET SESSION AUTHORIZATION")
+        .await
+        .expect("reset session authorization");
+}
+
+/// Stamp as `Viewer::resolve` does for an operated agent: `read` (its own
+/// groups plus the operator's teams, 234) and `writable` (its own writer and
+/// admin memberships only).
+async fn stamp(conn: &mut sqlx::PgConnection, principal: Uuid, read: &[Uuid], writable: &[Uuid]) {
+    sqlx::query(
+        "SELECT set_config('epigraph.principal_id', $1, false), \
+                set_config('epigraph.group_ids', $2, false), \
+                set_config('epigraph.writable_group_ids', $3, false)",
+    )
+    .bind(principal.to_string())
+    .bind(csv(read))
+    .bind(csv(writable))
+    .execute(conn)
+    .await
+    .expect("stamp");
+}
+
+async fn link(pool: &PgPool, agent: Uuid, human: Uuid, human_group: Uuid) {
+    sqlx::query(
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) VALUES ($1, $2, $3)",
+    )
+    .bind(agent)
+    .bind(human)
+    .bind(human_group)
+    .execute(pool)
+    .await
+    .expect("link the agent to its human");
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(human_group)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("the agent's writer row in its operator's personal group");
+}
+
+/// The actors and rows every test writes against.
+struct World {
+    /// A registered human operator, admin of `team`.
+    human: Uuid,
+    /// The agent live-linked to `human`, with its personal group `ag` and
+    /// the human's personal group `hg` (the link's writer row).
+    agent: Uuid,
+    ag: Uuid,
+    hg: Uuid,
+    team: Uuid,
+    /// Two team claims authored by the human, an edge between them, an
+    /// evidence row on `claim` (seeded, not under test).
+    claim: Uuid,
+    claim2: Uuid,
+    edge: Uuid,
+    evidence: Uuid,
+    /// The agent's own private claim, for share and publicize.
+    own_claim: Uuid,
+    /// A frame for the BBA write.
+    frame: Uuid,
+}
+
+async fn keyed_team(pool: &PgPool) -> Uuid {
+    let id = Uuid::new_v4();
+    let key: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, 'bc68d4f8 team', 'did:epigraph:test-team:' || $1::text, $2, 'team')",
+    )
+    .bind(id)
+    .bind(&key)
+    .execute(pool)
+    .await
+    .expect("seed team");
+    id
+}
+
+async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+async fn world(pool: &PgPool) -> World {
+    let (human, hg) = fixture::seed_human_operator(pool, "bc68d4f8-human").await;
+    let (agent, ag) = fixture::seed_agent_with_group(pool, "bc68d4f8-agent").await;
+    link(pool, agent, human, hg).await;
+    let team = keyed_team(pool).await;
+    add_member(pool, team, human, "admin").await;
+    let claim = fixture::seed_group_claim(pool, human, team, "bc68d4f8 team claim one").await;
+    let claim2 = fixture::seed_group_claim(pool, human, team, "bc68d4f8 team claim two").await;
+    let edge = fixture::seed_edge(pool, claim, claim2).await;
+    let evidence = fixture::seed_evidence(pool, claim, "document").await;
+    let own_claim = fixture::seed_group_claim(pool, agent, ag, "bc68d4f8 own draft").await;
+    for (table, id) in [("edges", edge), ("evidence", evidence)] {
+        let owner: Uuid =
+            sqlx::query_scalar(&format!("SELECT owner_group_id FROM {table} WHERE id = $1"))
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("owner");
+        assert_eq!(owner, team, "PREMISE: the seeded {table} row is the team's");
+    }
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ($1, ARRAY['h0','h1']::text[]) RETURNING id",
+    )
+    .bind(format!("bc68d4f8-{}", Uuid::new_v4()))
+    .fetch_one(pool)
+    .await
+    .expect("seed frame");
+    World {
+        human,
+        agent,
+        ag,
+        hg,
+        team,
+        claim,
+        claim2,
+        edge,
+        evidence,
+        own_claim,
+        frame,
+    }
+}
+
+/// One write onto the team's rows.
+#[derive(Clone, Copy, Debug)]
+enum Write {
+    /// INSERT an evidence row on `claim`.
+    Evidence,
+    /// INSERT an edge `claim -> claim2`.
+    Edge,
+    /// UPDATE `claim`'s labels.
+    Label,
+    /// INSERT a BBA on `claim`, filed by the principal.
+    Bba,
+    /// UPDATE `claim`'s truth and belief columns.
+    Belief,
+    /// UPDATE `claim`'s content.
+    Content,
+    /// UPDATE `claim`'s properties.
+    Properties,
+    /// INSERT a new claim owned by the team.
+    ClaimInsert,
+    /// UPDATE the seeded edge's properties.
+    EdgeUpdate,
+    /// DELETE the seeded edge, evidence row, claim.
+    EdgeDelete,
+    EvidenceDelete,
+    ClaimDelete,
+}
+
+const ADMITTED: [Write; 5] = [
+    Write::Evidence,
+    Write::Edge,
+    Write::Label,
+    Write::Bba,
+    Write::Belief,
+];
+
+async fn run(
+    conn: &mut sqlx::PgConnection,
+    w: &World,
+    principal: Uuid,
+    write: Write,
+) -> Result<u64, sqlx::Error> {
+    let id = Uuid::new_v4();
+    let q = match write {
+        Write::Evidence => sqlx::query(
+            "INSERT INTO evidence (id, claim_id, evidence_type, content_hash) \
+             VALUES ($1, $2, 'document', $3)",
+        )
+        .bind(id)
+        .bind(w.claim)
+        .bind(id.as_bytes().repeat(2)),
+        Write::Edge => sqlx::query(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship) \
+             VALUES ($1, $2, 'claim', $3, 'claim', 'refutes')",
+        )
+        .bind(id)
+        .bind(w.claim)
+        .bind(w.claim2),
+        Write::Label => {
+            sqlx::query("UPDATE claims SET labels = array_append(labels, 'bc68d4f8') WHERE id = $1")
+                .bind(w.claim)
+        }
+        Write::Bba => sqlx::query(
+            "INSERT INTO mass_functions (id, claim_id, frame_id, source_agent_id, masses) \
+             VALUES ($1, $2, $3, $4, '{\"0\": 0.7, \"0,1\": 0.3}'::jsonb)",
+        )
+        .bind(id)
+        .bind(w.claim)
+        .bind(w.frame)
+        .bind(principal),
+        Write::Belief => sqlx::query(
+            "UPDATE claims SET truth_value = 0.7, belief = 0.6, plausibility = 0.9, \
+                               pignistic_prob = 0.75 \
+              WHERE id = $1",
+        )
+        .bind(w.claim),
+        Write::Content => {
+            sqlx::query("UPDATE claims SET content = content || ' (edited)' WHERE id = $1")
+                .bind(w.claim)
+        }
+        Write::Properties => sqlx::query(
+            "UPDATE claims SET properties = COALESCE(properties, '{}') || '{\"x\": 1}' \
+              WHERE id = $1",
+        )
+        .bind(w.claim),
+        Write::ClaimInsert => sqlx::query(
+            "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                                 visibility, owner_group_id) \
+             VALUES ($1, $2, $3, 0.5, $4, true, 'group', $5)",
+        )
+        .bind(id)
+        .bind(format!("bc68d4f8 probe {id}"))
+        .bind(id.as_bytes().repeat(2))
+        .bind(principal)
+        .bind(w.team),
+        Write::EdgeUpdate => sqlx::query(
+            "UPDATE edges SET properties = properties || '{\"bc68d4f8\": true}'::jsonb \
+              WHERE id = $1",
+        )
+        .bind(w.edge),
+        Write::EdgeDelete => sqlx::query("DELETE FROM edges WHERE id = $1").bind(w.edge),
+        Write::EvidenceDelete => sqlx::query("DELETE FROM evidence WHERE id = $1").bind(w.evidence),
+        Write::ClaimDelete => sqlx::query("DELETE FROM claims WHERE id = $1").bind(w.claim2),
+    };
+    Ok(q.execute(&mut *conn).await?.rows_affected())
+}
+
+/// Run `write` as `principal` on an application-role session stamped as an
+/// operated agent, in one transaction at `isolation`, rolled back.
+async fn write_as(
+    pool: &PgPool,
+    w: &World,
+    principal: Uuid,
+    writable: &[Uuid],
+    isolation: &str,
+    write: Write,
+) -> Result<u64, sqlx::Error> {
+    let mut conn = session(pool, "epigraph_app").await;
+    let mut read = writable.to_vec();
+    read.push(w.team);
+    stamp(&mut conn, principal, &read, writable).await;
+    // The level is a test-local literal.
+    conn.execute(format!("BEGIN ISOLATION LEVEL {isolation}").as_str())
+        .await
+        .expect("begin");
+    let r = run(&mut conn, w, principal, write).await;
+    conn.execute("ROLLBACK").await.expect("rollback");
+    release(conn).await;
+    r
+}
+
+async fn agent_write(pool: &PgPool, w: &World, write: Write) -> Result<u64, sqlx::Error> {
+    write_as(pool, w, w.agent, &[w.ag, w.hg], "READ COMMITTED", write).await
+}
+
+/// Every admitted write refused by row security (the claims ones: by 077's
+/// UPDATE `WITH CHECK`, or reaching no row when the claim is unreadable).
+async fn assert_all_refused(
+    pool: &PgPool,
+    w: &World,
+    principal: Uuid,
+    writable: &[Uuid],
+    why: &str,
+) {
+    for write in ADMITTED {
+        let r = write_as(pool, w, principal, writable, "READ COMMITTED", write).await;
+        assert_rls_refused(&r, &format!("{why}: {write:?}"));
+    }
+}
+
+// ===========================================================================
+// Admitted
+// ===========================================================================
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn admitted_with_no_membership_of_its_own(pool: PgPool) {
+    let w = world(&pool).await;
+    for write in ADMITTED {
+        let r = agent_write(&pool, &w, write).await;
+        assert_written(&r, &format!("{write:?}"));
+    }
+
+    // Recorded as the acting agent: one committed write of each kind, read
+    // back on the superuser pool.
+    let mut conn = session(&pool, "epigraph_app").await;
+    stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+    for write in [Write::Evidence, Write::Edge, Write::Bba] {
+        assert_written(&run(&mut conn, &w, w.agent, write).await, "committed");
+    }
+    release(conn).await;
+    let ev_owner: Uuid =
+        sqlx::query_scalar("SELECT owner_group_id FROM evidence WHERE claim_id = $1 AND id <> $2")
+            .bind(w.claim)
+            .bind(w.evidence)
+            .fetch_one(&pool)
+            .await
+            .expect("the agent's evidence");
+    let bba: Uuid =
+        sqlx::query_scalar("SELECT source_agent_id FROM mass_functions WHERE claim_id = $1")
+            .bind(w.claim)
+            .fetch_one(&pool)
+            .await
+            .expect("the agent's BBA");
+    let edge_owner: Uuid = sqlx::query_scalar(
+        "SELECT owner_group_id FROM edges WHERE source_id = $1 AND relationship = 'refutes'",
+    )
+    .bind(w.claim)
+    .fetch_one(&pool)
+    .await
+    .expect("the agent's edge");
+    assert_eq!(
+        bba, w.agent,
+        "the BBA is the acting agent's, never its operator's"
+    );
+    assert_eq!(
+        (ev_owner, edge_owner),
+        (w.team, w.team),
+        "the rows are the team's"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rotated_identity_inherits_through_its_own_live_link(pool: PgPool) {
+    let w = world(&pool).await;
+    let (next, ng) = fixture::seed_agent_with_group(&pool, "bc68d4f8-rotated").await;
+    link(&pool, next, w.human, w.hg).await;
+    for write in ADMITTED {
+        let r = write_as(&pool, &w, next, &[ng, w.hg], "READ COMMITTED", write).await;
+        assert_written(&r, &format!("rotated identity: {write:?}"));
+    }
+}
+
+// ===========================================================================
+// Narrow
+// ===========================================================================
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_arm_is_narrow(pool: PgPool) {
+    let w = world(&pool).await;
+    for write in [Write::Content, Write::Properties] {
+        let r = agent_write(&pool, &w, write).await;
+        assert_eq!(code_of(&r).as_deref(), Some("42501"), "{write:?}: {r:?}");
+        let msg = message_of(&r);
+        assert!(
+            msg.starts_with("OPW01: ") && msg.contains(&w.claim.to_string()),
+            "{write:?}: expected OPW01 naming the claim, got {msg:?}"
+        );
+        assert!(
+            !msg.contains(&w.human.to_string()) && !msg.contains(&w.team.to_string()),
+            "{write:?}: the refusal names neither the operator nor the group: {msg:?}"
+        );
+    }
+    let r = agent_write(&pool, &w, Write::ClaimInsert).await;
+    assert_rls_refused(
+        &r,
+        "a new claim in the team (the create path is 206's grant)",
+    );
+    for write in [
+        Write::EdgeUpdate,
+        Write::EdgeDelete,
+        Write::EvidenceDelete,
+        Write::ClaimDelete,
+    ] {
+        let r = agent_write(&pool, &w, write).await;
+        assert_eq!(r.ok(), Some(0), "{write:?} reaches no row");
+    }
+}
+
+// ===========================================================================
+// Refused when the grant is gone
+// ===========================================================================
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn refused_when_the_operator_grant_is_gone(pool: PgPool) {
+    // Demoted to a reader.
+    let w = world(&pool).await;
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'reader' WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(w.team)
+    .bind(w.human)
+    .execute(&pool)
+    .await
+    .expect("demote");
+    assert_all_refused(&pool, &w, w.agent, &[w.ag, w.hg], "operator is a reader").await;
+
+    // Membership revoked.
+    let w = world(&pool).await;
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(w.team)
+    .bind(w.human)
+    .execute(&pool)
+    .await
+    .expect("revoke");
+    assert_all_refused(
+        &pool,
+        &w,
+        w.agent,
+        &[w.ag, w.hg],
+        "operator membership revoked",
+    )
+    .await;
+
+    // Link retired.
+    let w = world(&pool).await;
+    sqlx::query("UPDATE operator_links SET retired = true WHERE agent_id = $1")
+        .bind(w.agent)
+        .execute(&pool)
+        .await
+        .expect("retire");
+    assert_all_refused(&pool, &w, w.agent, &[w.ag, w.hg], "link retired").await;
+
+    // The human's registration revoked.
+    let w = world(&pool).await;
+    let mut m = session(&pool, "epigraph_maintenance").await;
+    sqlx::query("SELECT * FROM public.epigraph_revoke_human_operator($1, 'bc68d4f8 test')")
+        .bind(w.human)
+        .execute(&mut *m)
+        .await
+        .expect("revoke the registration");
+    release(m).await;
+    assert_all_refused(&pool, &w, w.agent, &[w.ag, w.hg], "registration revoked").await;
+
+    // The team suspended.
+    let w = world(&pool).await;
+    sqlx::query("UPDATE groups SET status = 'suspended' WHERE id = $1")
+        .bind(w.team)
+        .execute(&pool)
+        .await
+        .expect("suspend");
+    assert_all_refused(&pool, &w, w.agent, &[w.ag, w.hg], "team suspended").await;
+
+    // An agent with no link at all.
+    let w = world(&pool).await;
+    let (stray, sg) = fixture::seed_agent_with_group(&pool, "bc68d4f8-stray").await;
+    assert_all_refused(&pool, &w, stray, &[sg], "unlinked agent").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revoke_committed_mid_transaction_refuses_the_next_statement(pool: PgPool) {
+    let w = world(&pool).await;
+    let mut conn = session(&pool, "epigraph_app").await;
+    stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+    conn.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+        .expect("begin");
+    let first = run(&mut conn, &w, w.agent, Write::Evidence).await;
+    assert_written(&first, "before the revoke");
+    // Committed on another connection while the agent's transaction is open.
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(w.team)
+    .bind(w.human)
+    .execute(&pool)
+    .await
+    .expect("revoke");
+    let next = run(&mut conn, &w, w.agent, Write::Edge).await;
+    assert_rls_refused(&next, "the statement after the revoke");
+    conn.execute("ROLLBACK").await.expect("rollback");
+    release(conn).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn refused_under_repeatable_read(pool: PgPool) {
+    let w = world(&pool).await;
+    for isolation in ["REPEATABLE READ", "SERIALIZABLE"] {
+        for write in ADMITTED {
+            let r = write_as(&pool, &w, w.agent, &[w.ag, w.hg], isolation, write).await;
+            assert_rls_refused(&r, &format!("{isolation}: {write:?}"));
+        }
+    }
+}
+
+// ===========================================================================
+// 370's declared scopes still narrow the arm
+// ===========================================================================
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_still_narrow_the_arm(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::query(
+        "UPDATE public.agent_scope_arming \
+            SET armed = true, changed_at = now(), changed_by = session_user, \
+                reason = 'bc68d4f8 test'",
+    )
+    .execute(&pool)
+    .await
+    .expect("arm the scopes");
+    let r = agent_write(&pool, &w, Write::Evidence).await;
+    assert_eq!(code_of(&r).as_deref(), Some("42501"), "{r:?}");
+    assert!(
+        message_of(&r).starts_with("AGS01: ") && message_of(&r).contains("evidence_write"),
+        "armed and undeclared: AGS01, got {r:?}"
+    );
+    let mut m = session(&pool, "epigraph_maintenance").await;
+    sqlx::query(
+        "SELECT public.epigraph_agent_scope_grant($1, $2, 'evidence_write', 'test', NULL, NULL, \
+                NULL)",
+    )
+    .bind(w.agent)
+    .bind(w.team)
+    .execute(&mut *m)
+    .await
+    .expect("declare the scope");
+    release(m).await;
+    let r = agent_write(&pool, &w, Write::Evidence).await;
+    assert_written(&r, "armed and declared");
+}
+
+// ===========================================================================
+// Share and publicize: still the human's own acts (242)
+// ===========================================================================
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_and_publicize_stay_refused(pool: PgPool) {
+    let w = world(&pool).await;
+    let mut conn = session(&pool, "epigraph_app").await;
+    stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+    let publicized: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT claim_id, outcome FROM public.epigraph_publicize_claims($1, 'bc68d4f8 probe')",
+    )
+    .bind(vec![w.claim])
+    .fetch_all(&mut *conn)
+    .await
+    .expect("publicize answers");
+    assert_eq!(publicized, vec![(w.claim, "refused_not_human".to_string())]);
+    let shared: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT claim_id, outcome \
+           FROM public.epigraph_share_claims_with_team($1, $2, 'bc68d4f8 probe')",
+    )
+    .bind(vec![w.own_claim])
+    .bind(w.team)
+    .fetch_all(&mut *conn)
+    .await
+    .expect("share answers");
+    assert_eq!(shared, vec![(w.own_claim, "refused_not_human".to_string())]);
+    release(conn).await;
+    let (vis, owner): (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM claims WHERE id = $1")
+            .bind(w.claim)
+            .fetch_one(&pool)
+            .await
+            .expect("claim");
+    assert_eq!((vis.as_str(), owner), ("group", w.team), "nothing widened");
+}
+
+// ===========================================================================
+// Catalog and undo
+// ===========================================================================
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_definer_is_principal_bound_and_maintenance_owned(pool: PgPool) {
+    let (owner, definer, config, app_exec, public_exec): (
+        String,
+        bool,
+        Vec<String>,
+        bool,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT r.rolname::text, p.prosecdef, COALESCE(p.proconfig, ARRAY[]::text[]), \
+                has_function_privilege('epigraph_app', p.oid, 'EXECUTE'), \
+                EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a \
+                         WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE') \
+           FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner \
+          WHERE p.oid = 'public.epigraph_session_operator_teams()'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the definer");
+    assert_eq!(owner, "epigraph_maintenance");
+    assert!(definer, "SECURITY DEFINER");
+    assert_eq!(config, vec!["search_path=pg_catalog, pg_temp".to_string()]);
+    assert!(app_exec, "the application role's policies call it");
+    assert!(!public_exec, "not PUBLIC");
+}
+
+fn repo_text(rel: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+async fn arm_objects(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM pg_policies WHERE policyname LIKE '%operator_team%') \
+              + (SELECT count(*) FROM pg_trigger WHERE tgname = 'claims_operator_team_columns') \
+              + (SELECT count(*) FROM pg_proc WHERE proname IN \
+                   ('epigraph_session_operator_teams', 'epigraph_operator_team_claim_guard'))",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_392_undo_removes_the_arm(pool: PgPool) {
+    let w = world(&pool).await;
+    assert!(arm_objects(&pool).await > 0, "PREMISE: 392 is applied");
+    assert_written(
+        &agent_write(&pool, &w, Write::Evidence).await,
+        "before the undo",
+    );
+    let undo = repo_text("docs/runbooks/392-undo.sql");
+    for pass in 1..=2 {
+        pool.execute(undo.as_str())
+            .await
+            .unwrap_or_else(|e| panic!("undo pass {pass}: {e}"));
+        assert_eq!(
+            arm_objects(&pool).await,
+            0,
+            "undo pass {pass} removed everything"
+        );
+    }
+    for write in ADMITTED {
+        let r = agent_write(&pool, &w, write).await;
+        assert_rls_refused(&r, &format!("after the undo: {write:?}"));
+    }
+}
