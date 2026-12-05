@@ -336,6 +336,7 @@ async fn an_ingest_workflow_with_an_unresolved_path_is_refused(pool: PgPool) {
             extraction: workflow("cb063a98-wf-bad", "phases/0/steps/5"),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         },
         Some(&auth),
     )
@@ -366,6 +367,7 @@ async fn an_ingest_workflow_with_an_unresolved_path_is_refused(pool: PgPool) {
             extraction: workflow("cb063a98-wf-control", "phases/0/steps/1"),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         },
         Some(&auth),
     )
