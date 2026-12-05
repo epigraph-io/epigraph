@@ -13,10 +13,14 @@ role reads the row). This tests the script half:
     it writes nothing;
   * a real run relabels exactly those themes, whatever their current label
     (a well-formed label is relabelled too: it may summarise sealed text), from
-    their public members, and leaves every other theme's label alone.
+    their public members, and leaves every other theme's label alone;
+  * the read refuses an application session (which row security narrows to
+    no record) instead of returning an empty list a run would act on.
 """
 import sys
 import uuid
+
+import pytest
 
 from scripts import label_themes_llm as L
 from tests.theme.conftest import make_embedding, script_dsn
@@ -131,4 +135,30 @@ def test_relabel_sealed_since_takes_exactly_the_recorded_themes(
             cur.execute("UPDATE claims SET theme_id = NULL WHERE id::text = ANY(%s)", (members,))
             cur.execute("DELETE FROM claims WHERE id::text = ANY(%s)", (members,))
             cur.execute("DELETE FROM claim_themes WHERE id::text = ANY(%s)", (themes,))
+        db.commit()
+
+
+def test_relabel_sealed_since_refuses_a_session_that_cannot_read_the_records(db):
+    """An `epigraph_app` session reads none of the seal's records (row
+    security), so the old read returned [] and the run relabelled nothing with
+    exit 0. It must refuse instead. Calibrated: the fixture session reads the
+    same record, so the refusal is the session check's doing, not an empty
+    table."""
+    with db.cursor() as cur:
+        theme = _theme(cur, "Recorded theme")
+        _record(cur, [theme], "2026-12-02T00:00:00Z")
+    db.commit()
+    try:
+        assert L.sealed_theme_ids_since(db, "2026-12-01T00:00:00Z") == [theme], (
+            "calibration: the fixture session reads the record"
+        )
+        db.rollback()
+        with db.cursor() as cur:
+            cur.execute("SET SESSION AUTHORIZATION epigraph_app")
+        with pytest.raises(L.NotMaintenanceSession):
+            L.sealed_theme_ids_since(db, "2026-12-01T00:00:00Z")
+    finally:
+        db.rollback()  # also undoes SET SESSION AUTHORIZATION
+        with db.cursor() as cur:
+            cur.execute("DELETE FROM claim_themes WHERE id = %s", (theme,))
         db.commit()

@@ -53,7 +53,15 @@ themes it touched in an unattributed `security_events` row
 --relabel-sealed-since reads those rows on the maintenance connection and
 relabels exactly those themes from their remaining public members, as every
 relabel does (a sealed claim is no longer public, and the seal also takes it
-out of its theme).
+out of its theme). It refuses (exit 2) on a session that cannot read every
+record (anything but the maintenance login, a superuser or a BYPASSRLS role),
+rather than relabelling nothing on a narrowed read.
+
+The cutoff is compared with the record's `created_at`, which is the seal
+TRANSACTION's start: a seal that began before the cutoff and committed after
+it is not selected. When chaining runs, pass a cutoff earlier than the last
+run's start (by more than the longest seal); the overlap is harmless, as a
+relabel of an already-relabelled theme only writes a fresh label.
 
 Neighbourhoods: the clustering job (epigraph-jobs cluster_graph) writes a fresh
 set of `graph_neighborhoods` rows on every run, each labelled `neighborhood-N`,
@@ -122,16 +130,40 @@ def exit_status(failed):
     return EXIT_SOME_FAILED if failed else 0
 
 
+# Exit status when --relabel-sealed-since runs on a session that cannot read
+# every seal record.
+EXIT_NOT_MAINTENANCE = 2
+
+
+class NotMaintenanceSession(RuntimeError):
+    """The session cannot read every SEAL_THEMES_TOUCHED_EVENT record."""
+
+
 def sealed_theme_ids_since(conn, since):
     """The ids of the themes privatization seals took a member out of at or
     after `since` (a timestamptz literal), oldest record first, each once,
     and only those still in claim_themes.
 
-    Read from the seal's SEAL_THEMES_TOUCHED_EVENT rows, which only a
-    maintenance (or instance-admin) session can read: on an application
-    connection this returns nothing rather than failing, so a run on the
-    wrong DSN relabels nothing."""
+    Read from the seal's SEAL_THEMES_TOUCHED_EVENT rows, which no group
+    member's application session can read. On such a session the read would
+    return nothing and the run would silently relabel nothing, so the session
+    is checked first: it must pass the database's own `epigraph_bypass()`
+    (the maintenance login) or be a superuser or BYPASSRLS role; otherwise
+    NotMaintenanceSession is raised.
+
+    `since` is compared with the record's `created_at`, the seal
+    transaction's start (see the module notes on chaining runs)."""
     with conn.cursor() as cur:
+        cur.execute(
+            "SELECT public.epigraph_bypass() "
+            "    OR COALESCE((SELECT r.rolsuper OR r.rolbypassrls "
+            "                   FROM pg_roles r WHERE r.rolname = current_user), false)"
+        )
+        if not cur.fetchone()[0]:
+            raise NotMaintenanceSession(
+                "--relabel-sealed-since needs the maintenance login: this session "
+                "cannot read every seal record, so it would relabel nothing"
+            )
         cur.execute(
             """
             SELECT t.id
@@ -623,7 +655,10 @@ def main():
         "--relabel-sealed-since", default=None, metavar="TS",
         help="Relabel exactly the themes privatization seals took a member out "
              "of at or after TS (a timestamp, e.g. 2026-12-01T00:00:00Z), "
-             "whatever their current label. Needs the maintenance DSN.",
+             "whatever their current label. TS is compared with each seal's "
+             "transaction START, so when chaining runs pass a cutoff earlier "
+             "than the last run's start. Needs the maintenance DSN (exit 2 "
+             "otherwise).",
     )
     args = parser.parse_args()
     if args.relabel_sealed_since and args.neighborhoods:
@@ -655,7 +690,12 @@ def main():
 
     sealed_ids = None
     if args.relabel_sealed_since:
-        sealed_ids = sealed_theme_ids_since(conn, args.relabel_sealed_since)
+        try:
+            sealed_ids = sealed_theme_ids_since(conn, args.relabel_sealed_since)
+        except NotMaintenanceSession as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            conn.close()
+            return EXIT_NOT_MAINTENANCE
         print(
             f"{len(sealed_ids)} themes touched by a seal since "
             f"{args.relabel_sealed_since}",
