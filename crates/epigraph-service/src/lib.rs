@@ -51,6 +51,10 @@
 //! * [`workflow_outcome`]: the warning and log text both transports of a
 //!   hierarchical outcome report give for step rows they could not attribute
 //!   (backlog c30363a8).
+//! * [`ingest`]: the cores of the MCP tools `structure_source` and
+//!   `check_already_ingested`, which their HTTP twins (`epigraph-api`'s
+//!   `routes::mcp_twins`) run too, with their parameter and response types
+//!   (backlog 22c9321e). The document walkers stay in `epigraph-mcp`.
 //! * [`catalog`]: the per-operation OAuth scope table
 //!   ([`SCOPE_MAP`](catalog::SCOPE_MAP), [`required_scope`](catalog::required_scope))
 //!   and the listing rule a caller's tool catalog is filtered by
@@ -66,6 +70,7 @@ pub mod ctx;
 pub mod dedup_sweep;
 pub mod ds_auto;
 pub mod errors;
+pub mod ingest;
 #[cfg(feature = "llm")]
 pub mod llm;
 pub mod operator_link;

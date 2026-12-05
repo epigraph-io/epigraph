@@ -143,7 +143,8 @@ fn tools_dir() -> PathBuf {
 /// backlog 9a826a1a). They are scanned as if still under `tools/`, keyed
 /// `epigraph-service/src/<name>.rs`, so a move does not take their SQL out of
 /// the ratchet.
-const MOVED_TOOL_MODULES: &[&str] = &["ds_auto.rs"];
+// `ingest.rs`: `tools::ingestion`'s twin cores (backlog 22c9321e).
+const MOVED_TOOL_MODULES: &[&str] = &["ds_auto.rs", "ingest.rs"];
 
 /// Every scanned file: `tools/` plus the [`MOVED_TOOL_MODULES`].
 fn scanned_files() -> Vec<(String, String)> {

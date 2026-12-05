@@ -395,7 +395,8 @@ struct ViewerFn {
 /// backlog 9a826a1a), keyed `epigraph-service/src/<name>.rs` as
 /// [`root_files`] keys them. The fn-level check reads them as it read them
 /// under `src/tools/`, so the move does not take their SQL out of this lint.
-const MOVED_TOOL_MODULES: &[&str] = &["ds_auto.rs"];
+// `ingest.rs`: `tools::ingestion`'s twin cores (backlog 22c9321e).
+const MOVED_TOOL_MODULES: &[&str] = &["ds_auto.rs", "ingest.rs"];
 
 fn moved_tool_files() -> Vec<(String, String)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src");

@@ -53,8 +53,11 @@ use epigraph_mcp::tools::alternative_sets::{
     SuggestAlternativeSetsParams, SuggestAlternativeSetsResponse,
 };
 use epigraph_mcp::types::{
-    CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, QueryUndecomposedClaimsParams,
-    StructureSourceParams, UndecomposedClaimResponse, VerifyResponse,
+    QueryUndecomposedClaimsParams, UndecomposedClaimResponse, VerifyResponse,
+};
+use epigraph_service::errors::ServiceError;
+use epigraph_service::ingest::{
+    CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, StructureSourceParams,
 };
 
 /// Every twin here: its route, and the MCP tool it answers for. Each tool's
@@ -115,6 +118,29 @@ fn from_tool(e: McpError) -> ApiError {
     }
 }
 
+/// A service error, answered over HTTP by its class
+/// ([`ServiceError::http_class`]): a 400 or a 403 carries the error's
+/// designed, caller-facing message verbatim. An error with no such message,
+/// and every server fault, is a 500 whose detail (the error's own rendering,
+/// and an `InternalLogged` cause) goes to the server log only; the body is
+/// `ApiError`'s fixed literal.
+fn from_service(e: ServiceError) -> ApiError {
+    match (e.http_class(), e.message()) {
+        (HttpClass::BadRequest, Some(m)) => ApiError::BadRequest {
+            message: m.to_owned(),
+        },
+        (HttpClass::Forbidden, Some(m)) => ApiError::Forbidden {
+            reason: m.to_owned(),
+        },
+        _ => ApiError::InternalError {
+            message: match e {
+                ServiceError::InternalLogged { message, cause } => format!("{message}: {cause}"),
+                other => other.to_string(),
+            },
+        },
+    }
+}
+
 /// `POST /api/v1/ingest/structure-source`: MCP `structure_source`. Pure
 /// computation over the body; nothing is read or written.
 ///
@@ -127,9 +153,9 @@ pub async fn structure_source(
     Json(params): Json<StructureSourceParams>,
 ) -> Result<Json<DocumentExtraction>, ApiError> {
     require_claims_read(auth_ctx, "structure_source")?;
-    epigraph_mcp::tools::ingestion::structure_source_extraction(params)
+    epigraph_service::ingest::structure_source_extraction(params)
         .map(Json)
-        .map_err(from_tool)
+        .map_err(from_service)
 }
 
 /// `GET /api/v1/ingest/already-ingested`: MCP `check_already_ingested`.
@@ -141,13 +167,11 @@ pub async fn check_already_ingested(
 ) -> Result<Json<CheckAlreadyIngestedResponse>, ApiError> {
     require_claims_read(auth_ctx, "check_already_ingested")?;
     // Refused before a connection is taken, as the tool refuses it.
-    epigraph_mcp::tools::ingestion::refuse_placeholder_document_key(&params.doi)
-        .map_err(from_tool)?;
+    epigraph_service::ingest::refuse_placeholder_document_key(&params.doi).map_err(from_service)?;
     let mut read = super::open_scoped_read(&state, &viewer, "check_already_ingested").await?;
-    let answer =
-        epigraph_mcp::tools::ingestion::check_already_ingested_on(&mut read, &viewer, params)
-            .await
-            .map_err(from_tool)?;
+    let answer = epigraph_service::ingest::check_already_ingested_on(&mut read, &viewer, params)
+        .await
+        .map_err(from_service)?;
     super::finish_scoped_read(read, "check_already_ingested").await?;
     Ok(Json(answer))
 }
@@ -233,6 +257,51 @@ mod tests {
                 Some(expected),
                 "{route} answers for `{tool}` and checks {expected}"
             );
+        }
+    }
+
+    /// A service error keeps its class and its designed text over HTTP; a
+    /// fault, and an error with no designed text, is a 500 that sends the
+    /// caller none of its detail.
+    #[test]
+    fn a_service_error_maps_by_its_class() {
+        match from_service(ServiceError::InvalidParams("bad key".into())) {
+            ApiError::BadRequest { message } => assert_eq!(message, "bad key"),
+            other => panic!("invalid params must be a 400, got {other:?}"),
+        }
+        match from_service(ServiceError::Denied("not yours".into())) {
+            ApiError::Forbidden { reason } => assert_eq!(reason, "not yours"),
+            other => panic!("a denial must be a 403, got {other:?}"),
+        }
+        match from_service(epigraph_service::errors::db_fault(
+            epigraph_db::DbError::QueryFailed {
+                source: sqlx::Error::PoolTimedOut,
+            },
+        )) {
+            ApiError::InternalError { .. } => {}
+            other => panic!("a read fault must be a 500, got {other:?}"),
+        }
+        // A repository error the caller may have caused classifies as a 400,
+        // but carries no designed text: it is answered as a fault rather
+        // than with the repository's own rendering.
+        match from_service(ServiceError::Repository(epigraph_db::DbError::NotFound {
+            entity: "claim".into(),
+            id: uuid::Uuid::nil(),
+        })) {
+            ApiError::InternalError { .. } => {}
+            other => panic!("no designed text must not reach the caller, got {other:?}"),
+        }
+        match from_service(ServiceError::InternalLogged {
+            message: "designed".into(),
+            cause: "driver detail".into(),
+        }) {
+            ApiError::InternalError { message } => {
+                assert_eq!(
+                    message, "designed: driver detail",
+                    "the log keeps the cause"
+                );
+            }
+            other => panic!("a logged fault must be a 500, got {other:?}"),
         }
     }
 

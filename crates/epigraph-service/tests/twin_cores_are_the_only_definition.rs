@@ -1,0 +1,134 @@
+//! The cores the MCP read tools and their HTTP twins share (`epigraph-api`'s
+//! `routes::mcp_twins`) are DEFINED in the service crate and nowhere else
+//! (backlog 22c9321e). The MCP crate re-exports them under their old paths,
+//! and the HTTP twins call them through `epigraph_service`, so the API reaches
+//! none of them through the MCP crate.
+//!
+//! A second definition in a front end is how the two surfaces would drift
+//! apart again: the twins exist so that a tool and its route give the same
+//! answer from one implementation. This scan fails on any `fn` of these names
+//! under any workspace crate's `src/` other than its home file, and on any
+//! reference from the twins' route file to the MCP crate.
+
+use std::path::{Path, PathBuf};
+
+/// Each function, and the one service-crate file that may define it.
+const INGEST: &[(&str, &str)] = &[
+    ("structure_source_extraction", "ingest.rs"),
+    ("structured_doc_to_extraction", "ingest.rs"),
+    ("refuse_placeholder_document_key", "ingest.rs"),
+    ("check_already_ingested_on", "ingest.rs"),
+    ("paper_already_ingested_on", "ingest.rs"),
+];
+
+/// The HTTP twins of the MCP read tools.
+const TWINS: &str = "epigraph-api/src/routes/mcp_twins.rs";
+
+fn crates_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .to_path_buf()
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Each `fn <name>` definition in `text` of a name in `names`.
+fn definitions(text: &str, names: &[(&'static str, &'static str)]) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for (name, _) in names {
+        let needle = format!("fn {name}");
+        for (at, _) in text.match_indices(&needle) {
+            let next = text[at + needle.len()..].chars().next();
+            if next.is_some_and(|c| c == '(' || c == '<' || c.is_whitespace()) {
+                found.push(*name);
+            }
+        }
+    }
+    found
+}
+
+/// Every definition of a name in `names` that is not in its home file, and
+/// every name whose home file does not define it exactly once.
+fn misplaced(names: &[(&'static str, &'static str)]) -> Vec<String> {
+    let root = crates_root();
+    let mut files = Vec::new();
+    for krate in std::fs::read_dir(&root).expect("read crates/") {
+        rust_files(&krate.expect("crate dir").path().join("src"), &mut files);
+    }
+    assert!(files.len() > 200, "the scan saw only {} files", files.len());
+
+    let service = root.join("epigraph-service/src");
+    let mut problems = Vec::new();
+    let mut at_home: Vec<&str> = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).expect("read source");
+        for name in definitions(&text, names) {
+            let home = names
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, h)| service.join(h))
+                .expect("a listed name");
+            if *file == home {
+                at_home.push(name);
+            } else {
+                problems.push(format!(
+                    "{}: fn {name} (its one home is {}; re-export it instead)",
+                    file.display(),
+                    home.display()
+                ));
+            }
+        }
+    }
+    for (name, home) in names {
+        let n = at_home.iter().filter(|h| *h == name).count();
+        if n != 1 {
+            problems.push(format!(
+                "epigraph-service/src/{home} defines fn {name} {n} time(s), not once"
+            ));
+        }
+    }
+    problems
+}
+
+fn twins_source() -> String {
+    std::fs::read_to_string(crates_root().join(TWINS)).expect("read the twins' route file")
+}
+
+/// Backlog 22c9321e: the ingest twins' cores live in `epigraph_service::ingest`,
+/// and the twins' route file reaches no ingest code through the MCP crate.
+#[test]
+fn the_ingest_twin_cores_live_in_the_service_crate() {
+    let problems = misplaced(INGEST);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(
+        !twins_source().contains(concat!("epigraph", "_mcp::tools::ingestion")),
+        "{TWINS} still calls the MCP crate's ingestion module"
+    );
+}
+
+#[test]
+fn the_definition_scan_reads_only_definitions() {
+    assert_eq!(
+        definitions("pub async fn check_already_ingested_on(\n", INGEST),
+        vec!["check_already_ingested_on"]
+    );
+    assert_eq!(
+        definitions("pub fn structure_source_extraction<P>(", INGEST),
+        vec!["structure_source_extraction"]
+    );
+    assert!(definitions("check_already_ingested_on(&mut read, v, p)", INGEST).is_empty());
+    assert!(definitions("fn check_already_ingested_on_v2(", INGEST).is_empty());
+}

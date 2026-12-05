@@ -427,6 +427,21 @@ const SERVICE_MESSAGE_FIELD_EXEMPT: &[(&str, &str)] = &[(
      logs it and answers a fixed 503 (`llm_unavailable`)",
 )];
 
+/// Service-crate sites allowed to interpolate an error into a caller-facing
+/// message, per file, with why: the service-crate counterpart of [`ALLOWED`].
+/// Counts are exact: a change in either direction fails. Each is an
+/// `InvalidParams` whose error is a refusal of the caller's OWN input, the
+/// class the module doc calls designed (`invalid UUID: {e}`), which a front-end
+/// file sends unscanned; it moved here with the code that sends it.
+const SERVICE_ALLOWED: &[(&str, usize, &str)] = &[(
+    "ingest.rs",
+    2,
+    "structure_source_extraction's `segmentation failed: {e}` and `structuring failed: {e}` \
+     (backlog 22c9321e moved them from the MCP crate's tools/ingestion.rs unchanged): `e` is \
+     epigraph_ingest's StructureError, whose every variant renders spans and text of the \
+     caller's own source or segmentation, never driver or server text",
+)];
+
 /// The same scan over `crates/epigraph-service/src`, whose `ServiceError`
 /// messages this server forwards to its callers as written
 /// (`crate::errors::from_service`).
@@ -437,6 +452,7 @@ fn no_caller_facing_service_error_carries_an_error() {
     rust_files(&root, &mut files);
     files.sort();
     let mut offenders = Vec::new();
+    let mut allowed_seen = std::collections::BTreeMap::new();
     let mut in_ctx = 0usize;
     for path in &files {
         let rel = path
@@ -467,6 +483,11 @@ fn no_caller_facing_service_error_carries_an_error() {
         if rel == "ctx.rs" {
             in_ctx = found.len();
         }
+        if SERVICE_ALLOWED.iter().any(|(f, _, _)| *f == rel) {
+            let leaking = found.iter().filter(|(_, why)| !why.is_empty()).count();
+            allowed_seen.insert(rel.clone(), leaking);
+            continue;
+        }
         for (line, why) in found.into_iter().filter(|(_, why)| !why.is_empty()) {
             offenders.push(format!(
                 "epigraph-service/src/{rel}:{line} ({})",
@@ -487,6 +508,16 @@ fn no_caller_facing_service_error_carries_an_error() {
          as ServiceError::Fault / ServiceError::Repository. Sites:\n  {}",
         offenders.join("\n  ")
     );
+    for (file, allowed, why) in SERVICE_ALLOWED {
+        let found = allowed_seen.get(*file).copied().unwrap_or_else(|| {
+            panic!("allowlisted file epigraph-service/src/{file} was not scanned")
+        });
+        assert_eq!(
+            found, *allowed,
+            "epigraph-service/src/{file} has {found} caller-text sites interpolating an error; \
+             the ratchet allows exactly {allowed} ({why})"
+        );
+    }
 }
 
 /// The service-crate scan catches an interpolated error in each spelling, and

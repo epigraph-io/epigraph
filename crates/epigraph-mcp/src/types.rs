@@ -79,31 +79,6 @@ where
     }
 }
 
-// Defensive deserializer for object-typed parameters like `DocumentSource`.
-//
-// Some MCP clients stringify object-valued arguments (sending the JSON object
-// as a JSON-encoded string) when the schema field isn't explicitly typed as
-// `"type": "object"`. Accept both shapes so a client bug doesn't make the
-// tool uncallable.
-fn deserialize_document_source<'de, D>(
-    d: D,
-) -> Result<epigraph_ingest::document::schema::DocumentSource, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Either {
-        Object(epigraph_ingest::document::schema::DocumentSource),
-        Str(String),
-    }
-
-    match Either::deserialize(d)? {
-        Either::Object(src) => Ok(src),
-        Either::Str(s) => serde_json::from_str(&s).map_err(serde::de::Error::custom),
-    }
-}
-
 fn deserialize_document_extraction<'de, D>(
     d: D,
 ) -> Result<epigraph_ingest::document::schema::DocumentExtraction, D::Error>
@@ -2971,32 +2946,9 @@ pub struct SourceDigestMismatch {
     pub computed: String,
 }
 
-/// Parameters for the `structure_source` MCP tool. Deterministically slices raw
-/// markdown/plaintext (or an agent-supplied messy-input `segmentation`) into a
-/// verbatim `DocumentExtraction` — sections + paragraphs as byte-exact source
-/// slices, with `atoms` left EMPTY for the agent to fill and resubmit via
-/// `ingest_document_inline`.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct StructureSourceParams {
-    #[schemars(
-        description = "Raw source text to structure into a verbatim section/paragraph tree."
-    )]
-    pub text: String,
-    #[schemars(
-        description = "Document source metadata (title, doi/uri, source_type, authors, year, …) — same shape as DocumentExtraction.source."
-    )]
-    #[serde(deserialize_with = "deserialize_document_source")]
-    pub source: epigraph_ingest::document::schema::DocumentSource,
-    #[schemars(
-        description = "Format of `text`: \"markdown\" or \"plaintext\". Determines the deterministic parser."
-    )]
-    pub format: String,
-    #[schemars(
-        description = "Optional messy-input boundary segmentation: per-section heading + verbatim paragraph block strings, located in order. When present, overrides deterministic parsing."
-    )]
-    #[serde(default)]
-    pub segmentation: Option<epigraph_ingest::document::structure::SegmentationWire>,
-}
+// `structure_source`'s parameters: defined in the service crate with the core
+// both its MCP tool and its HTTP twin run (backlog 22c9321e).
+pub use epigraph_service::ingest::StructureSourceParams;
 
 /// Parameters for the `link_hierarchical` MCP tool.
 ///
@@ -3397,47 +3349,10 @@ pub struct IngestDocumentResponse {
     pub source_digest_mismatch: Option<SourceDigestMismatch>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct CheckAlreadyIngestedParams {
-    #[schemars(
-        description = "Document identity key to check: a real DOI, or the `document_key` \
-                       an ingest call returned for a document with no DOI (a \
-                       `urn:epigraph:doc:*` key). Placeholders like \"unknown\" are \
-                       rejected — they are not an identity."
-    )]
-    pub doi: String,
-    #[schemars(
-        description = "Pipeline version stamp, matched EXACTLY when given (e.g. \
-                       'hierarchical_extraction_v2:ch3' to check one chapter of a chunked ingest; \
-                       each chunk writes its own stamp). Omit to match the current hierarchical \
-                       extraction pipeline's whole family: the whole-document stamp \
-                       'hierarchical_extraction_v2' AND every per-chapter \
-                       'hierarchical_extraction_v2:ch{n}' stamp. A default-mode \
-                       already_ingested=true means AT LEAST ONE stamp in the family exists, not \
-                       that every chapter landed; matched_pipeline_versions lists which were \
-                       found."
-    )]
-    pub pipeline_version: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CheckAlreadyIngestedResponse {
-    pub already_ingested: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub paper_id: Option<String>,
-    pub doi: String,
-    /// The stamp requested, or the base stamp when the caller omitted it.
-    pub pipeline_version: String,
-    /// The `processed_by` stamps actually found: the one exact stamp for an
-    /// explicit `pipeline_version`, or every stamp in the base family
-    /// (`base` and `base:ch{n}`, sorted) when it was omitted. Empty when not
-    /// ingested (backlog 02653c4a). Each chunk of a chunked ingest writes its
-    /// own stamp, so in default mode this is the list of chunks that landed,
-    /// and `already_ingested` is `true` as soon as it holds ONE entry. A
-    /// document chunk-ingested by an older server may list only its first
-    /// chunk.
-    pub matched_pipeline_versions: Vec<String>,
-}
+// `check_already_ingested`'s parameters and answer: defined in the service
+// crate with the core both its MCP tool and its HTTP twin run (backlog
+// 22c9321e).
+pub use epigraph_service::ingest::{CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse};
 
 /// `query_paper`'s answer: the paper, and ONE ingest's own listing of it.
 ///

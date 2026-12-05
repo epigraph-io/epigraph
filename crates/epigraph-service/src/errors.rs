@@ -167,6 +167,15 @@ pub fn http_class(e: &ServiceError) -> HttpClass {
     e.http_class()
 }
 
+/// A repository error on a read the caller could not have caused, as the
+/// [`ServiceError::Fault`] it is: the MCP server answers it with its redacted
+/// internal error (forwarding a coded refusal), an HTTP front end with a 500
+/// whose detail stays in the server log.
+#[must_use]
+pub fn db_fault(e: epigraph_db::DbError) -> ServiceError {
+    ServiceError::Fault(Fault::Db(e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +272,19 @@ mod tests {
             }),
             HttpClass::Internal
         );
+    }
+
+    /// A repository fault on a read is a fault, never a caller error.
+    #[test]
+    fn a_read_fault_is_a_fault() {
+        let fault = db_fault(epigraph_db::DbError::QueryFailed {
+            source: sqlx::Error::PoolTimedOut,
+        });
+        assert!(
+            matches!(fault, ServiceError::Fault(Fault::Db(_))),
+            "{fault:?}"
+        );
+        assert_eq!(fault.message(), None);
     }
 
     /// The designed message is the caller-facing text, unchanged, in `Display`
