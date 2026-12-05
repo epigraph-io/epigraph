@@ -11,16 +11,17 @@
 #   edges         link_hierarchical, link_alternative, link_epistemic (with a
 #                 belief-bearing source), patch_edge, delete_edge on
 #                 own-private and foreign-private endpoints
-#   resolve       resolve_backlog_item on the server agent's own backlog items,
+#   resolve       resolve_backlog_item on the caller's own backlog items,
 #                 with a public, an own-private and a foreign-private basis, and
 #                 an injected mid-call refusal of the justifies edge
 #   submit_ds     submit_claim's DS wiring commits with the claim
 #   maintenance   operator decision D9 (batch W12a): the server REFUSES TO
 #                 START with MAINTENANCE_DATABASE_URL set (to the app login or
 #                 to E2E_MAINT_DSN); with it unset, recompute_beliefs,
-#                 sweep_semantic_duplicates and backfill_embeddings answer
-#                 MOVED (JSON-RPC -32600, data.status=moved) and change no row,
-#                 also when the APPLICATION DSN is itself bypass-capable
+#                 sweep_semantic_duplicates and backfill_embeddings answer a
+#                 claims:admin bearer for the writer MOVED (JSON-RPC -32600,
+#                 data.status=moved) and change no row, also when the
+#                 APPLICATION DSN is itself bypass-capable
 #   supersede     supersede_claim on own-public / own-private / foreign-private /
 #                 foreign-public claims (fresh rows, so no other arm sees them)
 #   theme         theme_cluster is REMOVED (backlogs a0ed0180, 90993e95): a
@@ -49,9 +50,10 @@
 #                 teammate's update_labels, a forged perspective owner / event
 #                 actor, a stranger's patch_edge, set_source_reliability over
 #                 nothing; every attack must fail and write nothing
-#   unauth_listener  the --allow-unauthenticated-http shape (injected
-#                 claims:admin, nil client): foreign update_labels (free and
-#                 resolved), resolve_backlog_item and add_step; D2 refuses all
+#   unauth_listener  the --allow-unauthenticated-http shape (read-only and
+#                 public-only since backlog 1646c653): foreign update_labels
+#                 (free and resolved), resolve_backlog_item and add_step; all
+#                 refused, nothing written
 #   cascade       supersede_claim whose downstream includes a FOREIGN public
 #                 claim: it must keep its edge BBA and belief (and be reported)
 #                 on A, and be repaired on B. Since batch W10 the cascade is
@@ -64,12 +66,17 @@
 # edges_tenancy's static arm with NO stamp at all, so on those rows a stamped
 # write and an unstamped one are indistinguishable. The discriminating rows are
 # group-private, and there are two shapes of them:
-#   OWN      visibility='group', owned by the server agent's personal group. A
-#            write stamped from the server agent must SUCCEED on config A.
-#   FOREIGN  visibility='group', owned by a team group the server agent is not
-#            in. It must FAIL LOUDLY AND ATOMICALLY on config A: an error, and
-#            zero rows changed. On config B the orphan policies may admit it;
-#            that is what R3 removes.
+#   OWN      visibility='group', owned by the calling agent's personal group. A
+#            write stamped from the caller must SUCCEED on config A.
+#   FOREIGN  visibility='group', owned by a team group the caller is not in. It
+#            must FAIL LOUDLY AND ATOMICALLY on config A: an error, and zero
+#            rows changed. On config B the orphan policies may admit it; that
+#            is what R3 removes.
+# THE CALLER. The unauthenticated listener is read-only since backlog
+# 1646c653, so every write arm runs on an AUTHENTICATED (--jwt-secret)
+# listener as a bearer for this run's own WRITER agent (auth-lib.sh), the
+# shape an HTTP write takes in production. Only `unauth_listener` measures the
+# unauthenticated listener itself.
 # Each line prints the tool's verdict AND the rows the database holds after it,
 # because a success-shaped response over zero rows and an error over
 # half-written rows are both failures that only the rows can reveal.
@@ -110,8 +117,10 @@ command -v jq >/dev/null || { echo "probe-batch-h.sh needs jq to read tool respo
 E2E="$(cd "$(dirname "$0")" && pwd)"
 SOCK="$E2E/bh.sock.$LABEL"
 H=(-H Content-Type:application/json -H Accept:application/json,text/event-stream)
-# Set by the maint_auth arm only: the bearer every call carries, and the JWT
-# secret the server is started with. Both live in this process's memory only.
+# The bearer every call carries, and the JWT secret the authenticated server
+# is started with. Both live in this process's memory only. They are set
+# below, once the writer agent exists (auth-lib.sh); an arm that acts as
+# another caller swaps BEARER and puts the writer's back when it is done.
 BEARER=""
 JWT_SECRET=""
 export OPENAI_API_KEY="${OPENAI_API_KEY:-}"
@@ -136,24 +145,39 @@ echo "### $(q "SELECT 'config: ' || CASE WHEN EXISTS(SELECT 1 FROM pg_policy WHE
 q "TRUNCATE claims, evidence, edges, reasoning_traces, mass_functions, claim_frames,
            recall_events, challenges, events, workflows, papers CASCADE;" >/dev/null 2>&1
 
+# shellcheck source=auth-lib.sh
+. "$E2E/auth-lib.sh"
+e2e_auth_init "$LABEL"
+BEARER="$E2E_WRITER_BEARER"
+# One secret per run. With E2E_UNAUTH_WRITES (an old binary) the writer
+# listener has none, but the `auth` arms still need one.
+JWT_SECRET="${E2E_JWT_SECRET:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+
 PID=""
-# $1 = maintenance mode: none | fallback_bypass | auth. Under operator
+# $1 = listener: writer | writer_bypass | auth | none. Under operator
 # decision D9 no mode sets MAINTENANCE_DATABASE_URL: the binary refuses to
 # start with it (see `expect_d9_refusal`).
 start_server() {
-  local mode="${1:-none}"
+  local mode="${1:-writer}"
   rm -f "$SOCK"
   case "$mode" in
-    # MAINTENANCE_DATABASE_URL unset and the application DSN is itself able to
-    # bypass RLS: the documented fallback must NOT attach it.
-    fallback_bypass) env -u MAINTENANCE_DATABASE_URL DATABASE_URL="$E2E_MAINT_DSN" RUST_LOG=warn "$BIN" \
-             --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} \
+    # The write listener (auth-lib.sh: --jwt-secret, the writer's bearer).
+    writer) ( unset MAINTENANCE_DATABASE_URL
+              DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn e2e_writer_exec "$BIN" \
+                --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" ) \
              >> "$E2E/bh.$LABEL.log" 2>&1 & ;;
-    # Authenticated HTTP (no maintenance DSN: D9).
+    # The same with MAINTENANCE_DATABASE_URL unset and the application DSN
+    # itself able to bypass RLS: the documented fallback must NOT attach it.
+    writer_bypass) ( unset MAINTENANCE_DATABASE_URL
+              DATABASE_URL="$E2E_MAINT_DSN" RUST_LOG=warn e2e_writer_exec "$BIN" \
+                --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" ) \
+             >> "$E2E/bh.$LABEL.log" 2>&1 & ;;
+    # Authenticated HTTP as whatever caller BEARER names (no maintenance DSN: D9).
     auth)  env -u MAINTENANCE_DATABASE_URL EPIGRAPH_JWT_SECRET="$JWT_SECRET" DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn "$BIN" \
              --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" \
              >> "$E2E/bh.$LABEL.log" 2>&1 & ;;
-    none)  env -u MAINTENANCE_DATABASE_URL DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn "$BIN" \
+    # The unauthenticated listener, for the arm that measures it.
+    none)  env -u MAINTENANCE_DATABASE_URL -u EPIGRAPH_JWT_SECRET DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn "$BIN" \
              --agent-key "$E2E_AGENT_KEY" --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} \
              >> "$E2E/bh.$LABEL.log" 2>&1 & ;;
   esac
@@ -194,19 +218,24 @@ expect_d9_refusal() {
 # A field out of a successful tool response's JSON text.
 field() { printf '%s' "$1" | jq -r ".result.content[0].text | fromjson | .$2 | if . == null then empty else tostring end" 2>/dev/null; }
 
-start_server none
+start_server writer
 
 # ── Fixtures ────────────────────────────────────────────────────────────────
-# The server agent's id and personal group are read back off a real
-# submit_claim (README trap 1: never identify the agent by display name).
+# The calling agent's id and personal group are read back off a real
+# submit_claim (README trap 1: never identify the agent by display name), and
+# so is the server's signer, which signs every claim the server writes.
 R=$(tool submit_claim '{"content":"Batch H own public anchor","methodology":"extraction","evidence_data":"probe","evidence_type":"empirical","confidence":0.7,"novelty_threshold":0.0}')
 C_OWN_PUB=$(field "$R" claim_id)
 MA=$(q "SELECT agent_id FROM claims WHERE id='$C_OWN_PUB'")
 OG=$(q "SELECT owner_group_id FROM claims WHERE id='$C_OWN_PUB'")
+SA=$(q "SELECT signer_id FROM claims WHERE id='$C_OWN_PUB'")
+# Unsigned: on an old binary's unauthenticated listener the caller IS the
+# server agent; otherwise no id names the signer (the nil uuid matches none).
+[ -n "$SA" ] || { [ -z "$E2E_WRITER" ] && SA="$MA"; } || SA=00000000-0000-0000-0000-000000000000
 FA=$(q "INSERT INTO agents (public_key, display_name) VALUES (decode(md5(random()::text)||md5(random()::text),'hex'), 'batch-h foreign agent $LABEL') RETURNING id" | head -1)
 FG=$(q "INSERT INTO groups (display_name, did_key, public_key, kind) VALUES ('batch-h foreign team $LABEL', 'did:bh:team:$LABEL:'||gen_random_uuid(), decode(repeat('cd',32),'hex'), 'team') RETURNING id" | head -1)
 q "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) VALUES ('$FG','$FA','\\x00',0,'admin')" >/dev/null
-echo "### server agent=$MA own group=$OG | foreign agent=$FA foreign group=$FG"
+echo "### caller agent=$MA own group=$OG server signer=$SA | foreign agent=$FA foreign group=$FG"
 [ -n "$MA" ] && [ -n "$OG" ] && [ -n "$FA" ] && [ -n "$FG" ] || { echo "FAIL: fixtures did not seed"; exit 1; }
 
 # seed <content> <visibility> <owner_group> <agent> [labels-array-literal]
@@ -260,7 +289,7 @@ if want edges; then
   R1=$(tool submit_claim '{"content":"Batch H epistemic source","methodology":"extraction","evidence_data":"probe","evidence_type":"empirical","confidence":0.8,"novelty_threshold":0.0}')
   R2=$(tool submit_claim '{"content":"Batch H epistemic target","methodology":"extraction","evidence_data":"probe","evidence_type":"empirical","confidence":0.6,"novelty_threshold":0.0}')
   ES=$(field "$R1" claim_id); ET=$(field "$R2" claim_id)
-  # Privatize both into the server agent's own group (they already carry its
+  # Privatize both into the caller's own group (they already carry its
   # owner_group_id and their BBAs). The propagation trigger carries the
   # visibility onto their derived rows.
   q "UPDATE claims SET visibility='group' WHERE id IN ('$ES','$ET')" >/dev/null
@@ -399,15 +428,18 @@ if want maintenance; then
   fi
   echo "--- MAINTENANCE_DATABASE_URL = the app login (expect: refuses to start): $(expect_d9_refusal "$E2E_APP_DSN")"
   echo "--- MAINTENANCE_DATABASE_URL = a bypass-capable role (expect: refuses to start): $(expect_d9_refusal "$E2E_MAINT_DSN")"
-  for mode in none fallback_bypass; do
+  # The tools are claims:admin-scoped, so the writer calls them with an admin
+  # bearer (on an old binary's unauthenticated listener, with none).
+  [ -n "${E2E_JWT_SECRET-}" ] && BEARER="$(e2e_mint "$(q "SELECT gen_random_uuid()")" "$E2E_WRITER" claims:read,claims:write,claims:admin)"
+  for mode in writer writer_bypass; do
     stop_server
     start_server "$mode"
     reset_stale
     q "UPDATE claims SET embedding=NULL WHERE id='$C_EMB'" >/dev/null
     q "UPDATE claims SET is_current=true, supersedes=NULL WHERE id IN ('$D1','$D2')" >/dev/null
     case "$mode" in
-      none)  echo "--- MAINTENANCE_DATABASE_URL unset (expect: all three MOVED code=-32600, rows unchanged)";;
-      fallback_bypass) echo "--- MAINTENANCE_DATABASE_URL unset, APPLICATION DSN bypass-capable (expect: all three MOVED, rows unchanged; nothing enables them in a request process)";;
+      writer)  echo "--- MAINTENANCE_DATABASE_URL unset (expect: all three MOVED code=-32600, rows unchanged)";;
+      writer_bypass) echo "--- MAINTENANCE_DATABASE_URL unset, APPLICATION DSN bypass-capable (expect: all three MOVED, rows unchanged; nothing enables them in a request process)";;
     esac
     R=$(tool recompute_beliefs "{\"claim_ids\":[\"$CR\"]}")
     echo "   recompute_beliefs: $(moved "$R") | $(maint_rows)"
@@ -416,13 +448,15 @@ if want maintenance; then
     R=$(tool backfill_embeddings '{"limit":50}')
     echo "   backfill_embeddings: $(moved "$R") | $(maint_rows)"
   done
+  stop_server
+  BEARER="$E2E_WRITER_BEARER"
+  start_server writer
 fi
 
 # ── maintenance tools over authenticated HTTP ──────────────────────────────
 if want maint_auth; then
   echo
   echo "=== maintenance tools over AUTHENTICATED HTTP: the scope is the gate ==="
-  JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
   mint() {  # $1 agent id, $2 scopes (comma-separated). HS256 with this run's secret.
     SECRET="$JWT_SECRET" python3 - "$1" "$2" <<'PY'
 import base64, hashlib, hmac, json, os, sys, time, uuid
@@ -473,14 +507,13 @@ PY
     echo "   backfill_embeddings dry_run: $(verdict "$R") $(moved "$R")"
   done
   stop_server
-  BEARER=""
-  JWT_SECRET=""
+  BEARER="$E2E_WRITER_BEARER"
 fi
 
 # ── caller_auth: batch H-b D1 + D2 over AUTHENTICATED HTTP ─────────────────
-# The transport batch H-b changes. Every arm above runs unauthenticated, where
-# the caller IS the server agent, so a write stamped from the wrong agent is
-# invisible there. Here the server's signer (MA) is NOT the caller: a
+# The transport batch H-b changes. Every arm above runs as ONE caller (the
+# writer), so a write stamped from the wrong agent of two is invisible there.
+# Here the server's signer (SA) is NOT the caller: a
 # claims:write bearer for agent CA (own personal group CG) and a claims:admin
 # bearer for agent AD whose token `sub` is an oauth_clients row granting it
 # claims:admin (migration 111 re-checks exactly that record).
@@ -513,13 +546,12 @@ admin_audits() { q "SELECT count(*) FROM security_events WHERE event_type='claim
 if want caller_auth; then
   echo
   echo "=== caller_auth: authenticated MCP writes carry the CALLER's authority (D1) and the audited admin path (D2) ==="
-  JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
   CA=$(new_agent caller); CG=$(personal_group "$CA")
   AD=$(new_agent admin);  AG=$(personal_group "$AD")
   ADC=$(q "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, granted_scopes, status, agent_id)
           VALUES (gen_random_uuid(), 'bh-admin-'||gen_random_uuid(), 'batch-h-b admin', 'human',
                   ARRAY['claims:read','claims:write','claims:admin'], ARRAY['claims:read','claims:write','claims:admin'], 'active', '$AD') RETURNING id" | head -1)
-  echo "### caller=$CA ($CG) admin=$AD ($AG, client $ADC) server signer=$MA foreign=$FA ($FG)"
+  echo "### caller=$CA ($CG) admin=$AD ($AG, client $ADC) server signer=$SA foreign=$FA ($FG)"
   C_AUTH_FOR=$(seed "Batch H-b foreign public $LABEL" public "$FG" "$FA" "ARRAY['backlog']::text[]")
   C_AUTH_FOR2=$(seed "Batch H-b foreign public two $LABEL" public "$FG" "$FA" "ARRAY['backlog']::text[]")
 
@@ -529,7 +561,7 @@ if want caller_auth; then
   echo "--- claims:write bearer for the caller (expect A and B: authored+owned by the caller; own writes OK; foreign refused)"
   R=$(tool submit_claim "{\"content\":\"Batch H-b caller claim $LABEL\",\"methodology\":\"extraction\",\"evidence_data\":\"probe\",\"evidence_type\":\"empirical\",\"confidence\":0.7,\"novelty_threshold\":0.0}")
   CC=$(field "$R" claim_id)
-  echo "   submit_claim: $(verdict "$R") | author=$(q "SELECT CASE agent_id WHEN '$CA' THEN 'CALLER' WHEN '$MA' THEN 'SERVER' ELSE agent_id::text END FROM claims WHERE id='$CC'") owner=$(q "SELECT CASE owner_group_id WHEN '$CG' THEN 'CALLER-GROUP' ELSE owner_group_id::text END FROM claims WHERE id='$CC'") signer=$(q "SELECT CASE signer_id WHEN '$MA' THEN 'SERVER' ELSE COALESCE(signer_id::text,'none') END FROM claims WHERE id='$CC'") bbas=$(q "SELECT count(*) FROM mass_functions WHERE claim_id='$CC'")"
+  echo "   submit_claim: $(verdict "$R") | author=$(q "SELECT CASE agent_id WHEN '$CA' THEN 'CALLER' WHEN '$SA' THEN 'SERVER' ELSE agent_id::text END FROM claims WHERE id='$CC'") owner=$(q "SELECT CASE owner_group_id WHEN '$CG' THEN 'CALLER-GROUP' ELSE owner_group_id::text END FROM claims WHERE id='$CC'") signer=$(q "SELECT CASE signer_id WHEN '$SA' THEN 'SERVER' ELSE COALESCE(signer_id::text,'none') END FROM claims WHERE id='$CC'") bbas=$(q "SELECT count(*) FROM mass_functions WHERE claim_id='$CC'")"
   R=$(tool verify_claim "{\"claim_id\":\"$CC\"}")
   echo "   verify_claim: $(verdict "$R") signed=$(field "$R" signed) signature_valid=$(field "$R" signature_valid) hash_check=$(field "$R" hash_check)"
   R=$(tool patch_claim "{\"claim_id\":\"$CC\",\"properties\":{\"bhb\":1}}")
@@ -565,12 +597,11 @@ if want caller_auth; then
   R=$(tool update_labels "{\"claim_id\":\"$C_AUTH_FOR\",\"add\":[\"resolved\"]}")
   echo "   update_labels foreign +resolved: $(verdict "$R") | labelled=$(q "SELECT count(*) FROM claims WHERE id='$C_AUTH_FOR' AND 'resolved'=ANY(labels)") audit $BEFORE->$(admin_audits "$AD")"
   stop_server
-  BEARER=""
-  JWT_SECRET=""
+  BEARER="$E2E_WRITER_BEARER"
 fi
 
 # ── op_http: #503's operator arm over AUTHENTICATED HTTP (merge report) ─────
-# An HTTP MCP server on the APP DSN whose signer (MA) is unrelated to the
+# An HTTP MCP server on the APP DSN whose signer (SA) is unrelated to the
 # operator, and a claims:read,claims:write bearer for the OPERATOR acting on
 # public claims authored by its linked agent and owned by the operator's
 # personal group (where #503 puts an operated agent's claims). Before batch H-b
@@ -579,7 +610,6 @@ fi
 if want op_http; then
   echo
   echo "=== op_http: the operator's bearer on its linked agent's claims (expect A and B: OK, written) ==="
-  JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
   OP=$(new_agent operator); OPG=$(personal_group "$OP")
   LA=$(new_agent linked)
   q "SELECT public.epigraph_link_operator('$LA', '$OP')" >/dev/null
@@ -596,10 +626,9 @@ if want op_http; then
   echo "   update_labels +resolved: $(verdict "$R") admin_path=$(field "$R" admin_path) | labelled=$(q "SELECT count(*) FROM claims WHERE id='$L2' AND 'resolved'=ANY(labels)")"
   R=$(tool resolve_backlog_item "{\"original_id\":\"$L3\",\"resolution_content\":\"retired by the operator over HTTP\"}")
   RES=$(field "$R" resolution_claim_id)
-  echo "   resolve_backlog_item: $(verdict "$R") | labelled=$(q "SELECT count(*) FROM claims WHERE id='$L3' AND 'resolved'=ANY(labels)") resolution_author=$(q "SELECT CASE agent_id WHEN '$OP' THEN 'OPERATOR' WHEN '$MA' THEN 'SERVER' ELSE agent_id::text END FROM claims WHERE id='${RES:-00000000-0000-0000-0000-000000000000}'")"
+  echo "   resolve_backlog_item: $(verdict "$R") | labelled=$(q "SELECT count(*) FROM claims WHERE id='$L3' AND 'resolved'=ANY(labels)") resolution_author=$(q "SELECT CASE agent_id WHEN '$OP' THEN 'OPERATOR' WHEN '$SA' THEN 'SERVER' ELSE agent_id::text END FROM claims WHERE id='${RES:-00000000-0000-0000-0000-000000000000}'")"
   stop_server
-  BEARER=""
-  JWT_SECRET=""
+  BEARER="$E2E_WRITER_BEARER"
 fi
 
 # ── review_http: the batch H-b review's authority attacks over AUTHENTICATED HTTP
@@ -633,7 +662,6 @@ as_bearer() {  # $1 sub, $2 agent, $3 scopes
 if want review_http; then
   echo
   echo "=== review_http: the batch H-b review's authority attacks (expect A and B: every attack ERR, nothing written; every calibration OK) ==="
-  JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
   V=$(new_agent victim); ATK=$(new_agent attacker); TM=$(new_agent teammate); WA=$(new_agent wfadmin)
   WAC=$(q "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, granted_scopes, status, agent_id)
           VALUES (gen_random_uuid(), 'rv-wfadmin-'||gen_random_uuid(), 'review wf admin', 'human',
@@ -692,20 +720,27 @@ if want review_http; then
   R=$(tool set_source_reliability "{\"perspective_id\":\"$VPER\",\"source_reliability\":{\"empirical\":0.3}}")
   echo "   reliability stranger on the victim's lens (expect ERR): $(verdict "$R") | stored=$(q "SELECT COALESCE(properties->>'source_reliability','none') FROM perspectives WHERE id='$VPER'")"
   stop_server
-  BEARER=""
-  JWT_SECRET=""
+  BEARER="$E2E_WRITER_BEARER"
 fi
 
 # ── unauth_listener: the production socket shape (--allow-unauthenticated-http)
-# The injected context carries every scope, claims:admin included, with a NIL
-# client_id. The review measured these three as OK at BASE on B (orphan policy)
-# and ERR ADM02 at the first H-b tip. Expect at this tip, A and B: ERR, nothing
-# written — D2's rule (no admin principal to audit) — plus add_step on another
-# submitter's workflow, which the scope alone no longer admits.
+# The review measured these as OK at BASE on B (orphan policy) and ERR ADM02 at
+# the first H-b tip, when the injected context carried claims:admin. Since
+# backlog 1646c653 the listener is read-only and public-only (a reader agent
+# with no group), so every write here must be refused at the scope gate. The
+# workflow add_step aims at is seeded on the WRITER listener first: seeded on
+# this one, it would not exist, and the refusal would measure nothing.
 if want unauth_listener; then
   echo
-  echo "=== unauth_listener: foreign writes through the injected claims:admin context (expect A and B: ERR, nothing written) ==="
+  echo "=== unauth_listener: foreign writes on the unauthenticated listener (expect A and B: ERR, nothing written) ==="
+  UWF="ul-wf-$LABEL"
   stop_server
+  start_server writer
+  R=$(tool ingest_workflow "{\"extraction\":$(wf_json "$UWF" 0 "unauth gen0 $LABEL" "unauth step one $LABEL")}")
+  q "UPDATE workflows SET metadata = COALESCE(NULLIF(metadata, 'null'::jsonb), '{}'::jsonb) || jsonb_build_object('epigraph_submitted_by', '$FA') WHERE canonical_name='$UWF'" >/dev/null
+  echo "   (seeded $UWF on the writer listener: $(verdict "$R"), submitter re-recorded as the foreign agent; steps=$(wf_steps "$UWF"))"
+  stop_server
+  BEARER=""
   start_server none
   UF1=$(seed "Unauth foreign free-label $LABEL" public "$FG" "$FA" "ARRAY['backlog']::text[]")
   UF2=$(seed "Unauth foreign retire $LABEL" public "$FG" "$FA" "ARRAY['backlog']::text[]")
@@ -716,13 +751,10 @@ if want unauth_listener; then
   echo "   update_labels foreign +resolved: $(verdict "$R") | labelled=$(q "SELECT count(*) FROM claims WHERE id='$UF2' AND 'resolved'=ANY(labels)")"
   R=$(tool resolve_backlog_item "{\"original_id\":\"$UF3\",\"resolution_content\":\"unauth listener probe $LABEL\"}")
   echo "   resolve_backlog_item foreign: $(verdict "$R") | item_resolved=$(q "SELECT count(*) FROM claims WHERE id='$UF3' AND 'resolved'=ANY(labels)") resolutions=$(q "SELECT count(*) FROM claims WHERE content LIKE 'Resolves $UF3:%'")"
-  UWF="ul-wf-$LABEL"
-  R=$(tool ingest_workflow "{\"extraction\":$(wf_json "$UWF" 0 "unauth gen0 $LABEL" "unauth step one $LABEL")}")
-  q "UPDATE workflows SET metadata = COALESCE(NULLIF(metadata, 'null'::jsonb), '{}'::jsonb) || jsonb_build_object('epigraph_submitted_by', '$FA') WHERE canonical_name='$UWF'" >/dev/null
-  echo "   (seeded $UWF: $(verdict "$R"), submitter re-recorded as the foreign agent)"
   R=$(tool add_step "{\"canonical_name\":\"$UWF\",\"step_text\":\"unauth step $LABEL\"}")
   echo "   add_step on a foreign submitter's workflow: $(verdict "$R") | steps=$(wf_steps "$UWF")"
   stop_server
+  BEARER="$E2E_WRITER_BEARER"
 fi
 
 # ── cascade: supersede an OWN supporter of an own target O and a FOREIGN public
@@ -734,7 +766,7 @@ if want cascade; then
   echo
   echo "=== cascade: a supersede whose downstream includes a claim the caller cannot write ==="
   stop_server
-  start_server none
+  start_server writer
   R=$(tool submit_claim "{\"content\":\"cascade source S $LABEL\",\"methodology\":\"extraction\",\"evidence_data\":\"probe\",\"evidence_type\":\"empirical\",\"confidence\":0.8,\"novelty_threshold\":0.0}")
   S=$(field "$R" claim_id)
   R=$(tool submit_claim "{\"content\":\"cascade own target O $LABEL\",\"methodology\":\"extraction\",\"evidence_data\":\"probe\",\"evidence_type\":\"empirical\",\"confidence\":0.6,\"novelty_threshold\":0.0}")

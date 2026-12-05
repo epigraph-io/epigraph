@@ -318,6 +318,12 @@ jobs:
         # else runs its parsers, so a regression to a hard-coded loopback host
         # would go unseen. Synthetic DSNs only: no database, no network.
         run: scripts/e2e/test-dsn-guard.sh
+      - name: Self-test the e2e write listener
+        # scripts/e2e/auth-lib.sh starts the probes' write arms on a
+        # --jwt-secret listener with a per-run bearer (the unauthenticated
+        # listener is read-only), and the six writing probes must use it.
+        # Stub `q` and a stub server only: no database, no network.
+        run: scripts/e2e/test-auth-lib.sh
       - name: Self-test the memory-bench scratch database script
         # experiments/memory-bench/scratch-db.sh starts a throwaway API for
         # the memory benchmark. Its safety rules: a cluster DSN only on a

@@ -74,14 +74,23 @@ echo "### $(q "SELECT 'config: ' || CASE WHEN EXISTS(SELECT 1 FROM pg_policy WHE
 q "TRUNCATE claims, evidence, edges, reasoning_traces, mass_functions, claim_frames,
            recall_events, challenges, events, workflows, papers CASCADE;" >/dev/null 2>&1
 
+# Every arm writes, so the listener is the AUTHENTICATED one and each call
+# carries a writer bearer (auth-lib.sh): the unauthenticated listener is
+# read-only. The writer agent is the CALLER every arm below acts as; where an
+# arm says "the server agent" of an old run, it is this caller here (MA below
+# is read off a write, so it is whichever agent authors the writes).
+# shellcheck source=auth-lib.sh
+. "$E2E/auth-lib.sh"
+e2e_auth_init "$LABEL"
+
 # Started by a function so the FRESH-PROCESS arm below can restart the server:
 # a restart is the only thing that empties the process-wide agent-id cell
 # (`SessionFactory`), so it is the only way to reach the provisioning call again.
 start_server() {
   rm -f "$SOCK"
-  DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn "$BIN" \
+  DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn e2e_writer_exec "$BIN" \
     --agent-key "$E2E_AGENT_KEY" \
-    --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} >> "$E2E/ue.$LABEL.log" 2>&1 &
+    --listen "unix:$SOCK" >> "$E2E/ue.$LABEL.log" 2>&1 &
   PID=$!
   for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 1; done
   [ -S "$SOCK" ] || { echo "FAIL: socket never appeared"; tail -20 "$E2E/ue.$LABEL.log"; exit 1; }
@@ -90,7 +99,7 @@ start_server() {
 start_server
 trap 'kill $PID 2>/dev/null; release_lock' EXIT
 
-call() { curl -s --unix-socket "$SOCK" "${H[@]}" -H "mcp-session-id: $SID" \
+call() { curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -H "mcp-session-id: $SID" \
            -X POST http://localhost/mcp -d "$1" | grep '^data: {' | tail -1; }
 tool() {  # $1 = tool name, $2 = JSON arguments
   call "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"
@@ -99,7 +108,7 @@ uuid_of() {  # $1 = response, $2 = JSON key
   echo "$1" | grep -oE "\"$2\\\\\": \\\\\"[0-9a-f-]{36}" | head -1 | grep -oE '[0-9a-f-]{36}'
 }
 
-curl -s --unix-socket "$SOCK" "${H[@]}" -X POST http://localhost/mcp -D "$E2E/ueh.$LABEL" -o /dev/null \
+curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -X POST http://localhost/mcp -D "$E2E/ueh.$LABEL" -o /dev/null \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"unit-e-probe","version":"1"}}}'
 SID=$(grep -i '^mcp-session-id:' "$E2E/ueh.$LABEL" | tr -d '\r' | cut -d' ' -f2)
 call '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
@@ -430,7 +439,7 @@ echo "=== PERSONAL-REVOKED: server agent revoked in its PERSONAL group, live wri
 # PASS for each = refused, personal still admin(revoked), +0 claims.
 MA=$(q "SELECT agent_id FROM claims WHERE content='Unit E register probe parent' LIMIT 1")
 new_session() {
-  curl -s --unix-socket "$SOCK" "${H[@]}" -X POST http://localhost/mcp -D "$E2E/ueh.$LABEL.s2" -o /dev/null \
+  curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -X POST http://localhost/mcp -D "$E2E/ueh.$LABEL.s2" -o /dev/null \
     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"unit-e-probe-2","version":"1"}}}'
   SID=$(grep -i '^mcp-session-id:' "$E2E/ueh.$LABEL.s2" | tr -d '\r' | cut -d' ' -f2)
   call '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
