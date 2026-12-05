@@ -8,7 +8,10 @@
 //!
 //! * the sum of every tool's description is at most [`TOTAL_CEILING`];
 //! * each tool in [`OVERSIZE_ALLOWLIST`] is at most its listed ceiling;
-//! * every other tool is at most [`PER_TOOL_CAP`].
+//! * every other tool is at most [`PER_TOOL_CAP`];
+//! * no description narrates history ([`FORBIDDEN_MARKERS`], a backlog id,
+//!   or the word `backlog ` outside [`BACKLOG_WORD_ALLOWLIST`]; backlog
+//!   12244c11).
 //!
 //! THE CEILINGS ONLY GO DOWN (backlog 52ede4f1). When a description is
 //! trimmed, lower its ceiling here (or drop its entry once it fits under
@@ -37,7 +40,15 @@ use std::collections::HashMap;
 /// claims get matched (backlog 4194b4a7). The five were then trimmed under
 /// 1,900 each so that the open PRs growing other descriptions still fit:
 /// measured total 145,539.
-const TOTAL_CEILING: usize = 146_000;
+///
+/// Lowered to 118,000 when split 3/4 (backlog 12244c11) trimmed the
+/// remaining 18 descriptions over 2,000 characters (moving their mechanics
+/// and history to the reference doc) and the three dormant triple/entity
+/// tools left the manifest (backlog 164ff184): measured 116,734 after the
+/// trim, with the two one-sentence contract additions of the same change
+/// (recall's historical path, the novelty gate's corroboration) still to
+/// land under it.
+const TOTAL_CEILING: usize = 118_000;
 
 /// The cap on any one tool's description that is not in
 /// [`OVERSIZE_ALLOWLIST`], in characters.
@@ -45,6 +56,11 @@ const PER_TOOL_CAP: usize = 1_500;
 
 /// Every tool whose description was over [`PER_TOOL_CAP`] when this ratchet
 /// was introduced, each at its length then, rounded up to the next 100.
+/// Split 3/4 (backlog 12244c11) trimmed every description to at most 2,000
+/// characters and lowered each trimmed tool's entry to 2,000, its target;
+/// the entries stay (rather than drop for the tools now under
+/// [`PER_TOOL_CAP`]) until split 4/4 takes the whole tier to 1,500, so the
+/// concurrent changes that add one sentence to a description still fit.
 /// Entries only shrink or leave; none is ever added or raised. ONE exception,
 /// recorded here: the 2026-11-28 staging merge re-measured six entries (and
 /// added `find_workflow`) at the sizes the same batch's PRs reached when they
@@ -57,42 +73,42 @@ const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
     ("apply_label_dedup", 2_000),
     ("batch_submit_claims", 1_800),
     ("check_already_ingested", 1_800),
-    ("consolidate_claims", 2_700),
+    ("consolidate_claims", 2_000),
     ("delete_step", 1_900),
-    ("deprecate_workflow", 2_800),
-    ("evolve_step", 3_100),
+    ("deprecate_workflow", 2_000),
+    ("evolve_step", 2_000),
     ("export_provenance_prov_o", 1_700),
-    ("find_agent", 4_000),
+    ("find_agent", 2_000),
     ("find_workflow", 1_600),
-    ("get_claim", 3_300),
-    ("get_workflow_plan", 2_500),
-    ("improve_workflow_hierarchy", 3_400),
+    ("get_claim", 2_000),
+    ("get_workflow_plan", 2_000),
+    ("improve_workflow_hierarchy", 2_000),
     ("ingest_document", 1_900),
     ("ingest_document_inline", 1_900),
     ("ingest_document_spine", 1_900),
     ("ingest_workflow", 1_900),
-    ("link_epistemic", 5_900),
-    ("link_hierarchical", 2_600),
+    ("link_epistemic", 2_000),
+    ("link_hierarchical", 2_000),
     ("list_workflows", 1_800),
-    ("mark_duplicate", 3_600),
+    ("mark_duplicate", 2_000),
     ("memorize", 1_700),
     ("patch_claim", 1_600),
     ("patch_edge", 1_600),
     ("plan_label_dedup", 2_000),
-    ("recall", 2_700),
-    ("recall_with_context", 3_500),
+    ("recall", 2_000),
+    ("recall_with_context", 2_000),
     ("recompute_beliefs", 1_700),
-    ("report_hierarchical_outcome", 2_400),
+    ("report_hierarchical_outcome", 2_000),
     ("report_workflow_outcome", 1_700),
     ("resolve_backlog_item", 1_800),
     ("retract_bba", 1_800),
-    ("store_workflow", 3_100),
-    ("submit_claim", 2_100),
-    ("submit_ds_evidence", 4_200),
+    ("store_workflow", 2_000),
+    ("submit_claim", 2_000),
+    ("submit_ds_evidence", 2_000),
     ("supersede_claim", 1_700),
     ("unmark_duplicate", 1_700),
-    ("update_with_evidence", 2_900),
-    ("verify_claim", 2_400),
+    ("update_with_evidence", 2_000),
+    ("verify_claim", 2_000),
 ];
 
 /// Every tool's name and description length in characters (a tool with no
@@ -202,6 +218,120 @@ fn growing_any_one_description_by_2000_chars_is_refused_by_name() {
                 .iter()
                 .any(|v| v.starts_with(&format!("tool `{name}`:"))),
             "appending 2,000 chars to `{name}` was not refused by name: {violations:?}"
+        );
+    }
+}
+
+/// Markers of history narration, which a description must not carry: the
+/// caller-visible contract is what the call does now, and how it came to do
+/// it belongs in docs/architecture/mcp-tool-reference.md (backlog 12244c11).
+/// Matched case-sensitively, so a sentence may still start "Before ...".
+const FORBIDDEN_MARKERS: &[&str] = &["before batch", "batch H-"];
+
+/// The tools whose description may say `backlog ` (a lower-case word
+/// followed by a space), each because its subject is backlog items
+/// themselves. Every other description is refused the marker. An id citation
+/// (`backlog` followed by eight hex digits) is refused everywhere, these tools
+/// included.
+const BACKLOG_WORD_ALLOWLIST: &[(&str, &str)] = &[
+    ("resolve_backlog_item", "it retires a backlog claim"),
+    (
+        "query_claims_by_label",
+        "its example query is the open-backlog label set",
+    ),
+    (
+        "query_undecomposed_claims",
+        "it tells the caller not to file its atomic rows as backlog items",
+    ),
+];
+
+/// Every marker breach in one description, one message each.
+fn marker_violations(name: &str, description: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for marker in FORBIDDEN_MARKERS {
+        if description.contains(marker) {
+            out.push(format!(
+                "tool `{name}`: description narrates history ({marker:?}); move it to \
+                 docs/architecture/mcp-tool-reference.md"
+            ));
+        }
+    }
+    for (at, _) in description.match_indices("backlog ") {
+        let id: String = description[at + "backlog ".len()..].chars().take(8).collect();
+        if id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+            out.push(format!(
+                "tool `{name}`: description cites a backlog id (`backlog {id}`); the \
+                 contract is what the call does, not which item changed it"
+            ));
+        }
+    }
+    let allowed = BACKLOG_WORD_ALLOWLIST.iter().any(|(t, _)| *t == name);
+    if !allowed && description.contains("backlog ") {
+        out.push(format!(
+            "tool `{name}`: description says \"backlog \"; reword it, or (only when the \
+             tool's subject is backlog items) add it to BACKLOG_WORD_ALLOWLIST"
+        ));
+    }
+    out
+}
+
+fn descriptions() -> Vec<(String, String)> {
+    epigraph_mcp::EpiGraphMcpFull::all_tools_json()
+        .as_array()
+        .expect("all_tools_json returns an array")
+        .iter()
+        .map(|t| {
+            (
+                t["name"].as_str().expect("every tool has a name").to_string(),
+                t["description"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn no_description_narrates_history() {
+    let all = descriptions();
+    assert!(all.len() > 50, "CALIBRATION: got {} tools", all.len());
+    let violations: Vec<String> = all
+        .iter()
+        .flat_map(|(n, d)| marker_violations(n, d))
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "tool descriptions narrate history:\n  {}",
+        violations.join("\n  ")
+    );
+}
+
+/// The marker check bites: each marker, and a backlog id, is refused in a
+/// description, an id is refused even for an allowlisted tool, and the plain
+/// word passes only for an allowlisted tool.
+#[test]
+fn the_marker_check_refuses_each_marker() {
+    for marker in FORBIDDEN_MARKERS {
+        let d = format!("Does a thing; {marker} it did another.");
+        assert_eq!(marker_violations("recall", &d).len(), 1, "{marker:?} passed");
+    }
+    assert!(!marker_violations("resolve_backlog_item", "see backlog 52ede4f1.").is_empty());
+    assert!(!marker_violations("recall", "drains the backlog quickly").is_empty());
+    assert!(marker_violations("resolve_backlog_item", "retires a backlog claim").is_empty());
+    assert!(marker_violations("recall", "Before a write, it reads.").is_empty());
+}
+
+/// Every allowlisted tool is registered and still says the word, so the
+/// allowlist cannot outlive its reason.
+#[test]
+fn every_backlog_word_allowlist_entry_is_live() {
+    let all = descriptions();
+    for (tool, why) in BACKLOG_WORD_ALLOWLIST {
+        let (_, d) = all
+            .iter()
+            .find(|(n, _)| n == tool)
+            .unwrap_or_else(|| panic!("BACKLOG_WORD_ALLOWLIST names `{tool}`, which is not registered"));
+        assert!(
+            d.contains("backlog "),
+            "`{tool}` ({why}) no longer says \"backlog \": drop its BACKLOG_WORD_ALLOWLIST entry"
         );
     }
 }
