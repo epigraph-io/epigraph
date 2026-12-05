@@ -2174,6 +2174,13 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          and its definers only",
     ),
     (
+        "belief_recompute_queue",
+        "migration 386 (backlog d67397eb): the claims whose cached belief is owed a recompute; \
+         REVOKE ALL from epigraph_app (and on its identity sequence), written only by the \
+         enqueue trigger definers on mass_functions and edges and read and deleted by the \
+         maintenance drain (recompute_claim_belief --from-queue)",
+    ),
+    (
         "bug_report_intake_marks",
         "migration 272 (backlog e690866c): which agent filed which intake report; REVOKE ALL \
          from epigraph_app (security_events shows an agent only its own rows), read only \

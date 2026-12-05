@@ -69,13 +69,41 @@ fn refused_on(res: Result<serde_json::Value, ApiError>, field: &str, what: &str)
     }
 }
 
-async fn factor(pool: &PgPool, a: Uuid, b: Uuid, frame: Option<Uuid>) -> Uuid {
+/// The readable edge a seeded factor row is keyed to
+/// (`properties.source_edge_id`): since backlog afc304eb the BP loader
+/// (`FactorRepository::load_bp_scope`) loads no factor row that names no edge.
+/// `elaborates` mints no factor of its own, and the edge takes the tenancy the
+/// edge trigger derives from its two claims, so it is readable exactly where
+/// both claims are. One edge per ordered pair, reused by a second factor.
+async fn factor_key_edge(pool: &PgPool, a: Uuid, b: Uuid) -> Uuid {
     sqlx::query_scalar(
-        "INSERT INTO factors (factor_type, variable_ids, potential, frame_id) \
-         VALUES ('evidential_support', $1, '{\"strength\": 0.8}', $2) RETURNING id",
+        "WITH ins AS (INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                         relationship) \
+                      VALUES ($1, 'claim', $2, 'claim', 'elaborates') \
+                      ON CONFLICT DO NOTHING RETURNING id) \
+         SELECT id FROM ins \
+         UNION ALL \
+         SELECT id FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'elaborates' \
+         LIMIT 1",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("seed the edge a factor is keyed to")
+}
+
+async fn factor(pool: &PgPool, a: Uuid, b: Uuid, frame: Option<Uuid>) -> Uuid {
+    let edge = factor_key_edge(pool, a, b).await;
+    sqlx::query_scalar(
+        "INSERT INTO factors (factor_type, variable_ids, potential, frame_id, properties) \
+         VALUES ('evidential_support', $1, '{\"strength\": 0.8}', $2, \
+                 jsonb_build_object('source_edge_id', $3::uuid)) RETURNING id",
     )
     .bind(vec![a, b])
     .bind(frame)
+    .bind(edge)
     .fetch_one(pool)
     .await
     .expect("seed a factor")

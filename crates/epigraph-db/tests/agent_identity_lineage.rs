@@ -242,6 +242,22 @@ async fn link(pool: &PgPool, agent: Uuid, operator: Uuid) {
     assert!(out.link_live, "the manual link must be live");
 }
 
+/// Since migration 388 a non-admin operator reads a snapshot only when it
+/// writes the snapshot's group, and a snapshot registered with no group is
+/// readable by admins only. Put every group-less snapshot in one team group
+/// all of `writers` write (the first as its admin).
+async fn scope_snapshots_to_writers(pool: &PgPool, writers: &[Uuid]) {
+    let g = fixture::verb_team_group(pool, "prompt history writers", writers[0]).await;
+    for w in &writers[1..] {
+        fixture::verb_team_group_add(pool, g, *w, "writer").await;
+    }
+    sqlx::query("UPDATE agent_prompt_snapshots SET group_id = $1 WHERE group_id IS NULL")
+        .bind(g)
+        .execute(pool)
+        .await
+        .expect("scope the snapshots");
+}
+
 /// A parent that is registered (no parent of its own) and then linked to
 /// `operator` by maintenance.
 async fn live_linked_parent(pool: &PgPool, operator: Uuid, group: &str) -> Uuid {
@@ -1810,6 +1826,7 @@ async fn history_is_the_operators_and_refused_aid06_to_a_stranger(pool: PgPool) 
         snapshot("group", &learned),
     )
     .await;
+    scope_snapshots_to_writers(&pool, &[operator]).await;
 
     let rows = history_as(&pool, Some(operator), child.agent_id)
         .await
@@ -1883,6 +1900,7 @@ async fn history_withholds_the_content_of_an_ancestor_the_caller_does_not_operat
     .await;
     assert!(!child.inherited);
     link(&pool, child.agent_id, operator).await;
+    scope_snapshots_to_writers(&pool, &[operator]).await;
 
     let rows = history_as(&pool, Some(operator), child.agent_id)
         .await

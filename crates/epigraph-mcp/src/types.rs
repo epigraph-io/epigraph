@@ -162,7 +162,7 @@ pub struct SubmitClaimParams {
     pub evidence_data: String,
 
     #[schemars(
-        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial"
+        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial. Types the evidence row; it does not weight the belief (the number you supply is wired once as an agent assessment, at the testimonial weight)"
     )]
     pub evidence_type: String,
 
@@ -203,7 +203,7 @@ pub struct SubmitClaimParams {
     #[serde(default)]
     pub group_id: Option<String>,
     #[schemars(
-        description = "Structured dataset evidence (optional): the evidence commits to a multi-file dataset by its manifest's digest, so a reader can resolve and verify the data without parsing evidence_data. When given, the evidence row is stored as type \"dataset\" with these fields plus an attestation: this server's Ed25519 signature over them, bound to the evidence and claim ids (returned by get_claim's datasets and get_provenance); evidence_type still sets the evidence weight as usual, and evidence_data is still required (a one-line description of the run is enough). Evidence on one claim is de-duplicated on evidence_data, so two datasets on the same claim need different evidence_data. An invalid dataset refuses the call and writes nothing."
+        description = "Structured dataset evidence (optional): the evidence commits to a multi-file dataset by its manifest's digest, so a reader can resolve and verify the data without parsing evidence_data. When given, the evidence row is stored as type \"dataset\" with these fields plus an attestation: this server's Ed25519 signature over them, bound to the evidence and claim ids (returned by get_claim's datasets and get_provenance); evidence_type still types the evidence row as usual (it does not weight the belief; confidence is wired as an agent assessment), and evidence_data is still required (a one-line description of the run is enough). Evidence on one claim is de-duplicated on evidence_data, so two datasets on the same claim need different evidence_data. An invalid dataset refuses the call and writes nothing."
     )]
     #[serde(default)]
     pub dataset: Option<DatasetEvidenceParams>,
@@ -597,14 +597,16 @@ pub struct UpdateWithEvidenceParams {
     pub evidence_data: String,
 
     #[schemars(
-        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial"
+        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial. Types the evidence row; it does not weight the belief (the number you supply is wired once as an agent assessment, at the testimonial weight)"
     )]
     pub evidence_type: String,
 
     #[schemars(description = "true if evidence supports the claim, false if it refutes it")]
     pub supports: bool,
 
-    #[schemars(description = "Evidence strength 0.0-1.0")]
+    #[schemars(
+        description = "Evidence strength 0.0-1.0. Wired once as an agent assessment, at the testimonial weight (0.6x), whatever evidence_type is declared"
+    )]
     pub strength: f64,
 
     #[schemars(description = "Source URL or DOI for this evidence (optional)")]
@@ -3337,6 +3339,22 @@ pub struct IngestDocumentResponse {
     pub claims_ds_wired: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ds_frame_id: Option<String>,
+    /// Atoms this ingest queued for a BBA of their own (the atoms it created,
+    /// and those counted in `atom_bbas_backfilled`) that still carry none
+    /// after it: 0 when every one was wired. Non-zero when the post-commit DS
+    /// half failed for some or all of them; a re-ingest of the same document
+    /// by the same agent, into the same scope, wires them. It counts atom BBAs
+    /// only: an epistemic edge factor whose source atom had no belief when
+    /// the edge was wired is not counted, and a re-ingest does not rewire it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claims_missing_bba: Option<usize>,
+    /// Atoms this ingest converged on that carried no BBA of their own,
+    /// typically because an earlier ingest's DS half was lost, and that this
+    /// ingest queued for one. No ingest gives another agent's atom one. A
+    /// private or team ingest gives one only to the agent's non-public atoms
+    /// in the ingest's own group, never to a public atom. Such a retry still
+    /// reports `already_ingested`.
+    pub atom_bbas_backfilled: usize,
     /// Claims this ingest RESOLVED TO (content-addressed convergence onto a row
     /// that already existed) but could not tag with the document's labels (its
     /// `doi:` label and any caller `labels`), because they belong to a group the
@@ -4375,7 +4393,7 @@ pub struct BatchClaimEntry {
     pub evidence_data: String,
 
     #[schemars(
-        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial"
+        description = "Evidence type: empirical, statistical, logical, testimonial, circumstantial. Types the evidence row; it does not weight the belief (the number you supply is wired once as an agent assessment, at the testimonial weight)"
     )]
     pub evidence_type: String,
 

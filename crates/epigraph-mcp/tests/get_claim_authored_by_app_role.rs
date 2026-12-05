@@ -84,6 +84,7 @@ async fn get_claim_names_the_agent_the_human_and_the_snapshot_by_audience(pool: 
         model: "test-model-9".to_string(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
         group_folder: "g-mcp-authored".to_string(),
+        group_id: None,
         signing_pubkey: Some(random32()),
         identity_md: PromptFile::Absent,
         global_claude_md: PromptFile::Absent,

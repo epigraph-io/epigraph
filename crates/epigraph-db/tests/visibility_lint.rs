@@ -850,6 +850,48 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          maintenance role (ADS02) and the table's own trigger audits the change.",
     ),
     (
+        "belief_recompute_queue.rs",
+        "take_next",
+        "READ and row lock of `belief_recompute_queue` (migration 386, backlog d67397eb) for the \
+         maintenance drain `recompute_claim_belief --from-queue` only: a work queue of claim ids \
+         with no `visibility` / `owner_group_id`, on which the application role holds no \
+         privilege at all (an application connection gets 42501), so there is no viewer to \
+         filter by. It returns one queued claim id and its queue row ids, never a claim's content.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "lock_claim_nowait",
+        "Row lock of ONE `claims` row by id (`SELECT id ... FOR UPDATE NOWAIT`, migration 386's \
+         drain) on the MAINTENANCE connection only, before that claim's belief cache is refolded \
+         with the bypass viewer: it returns only whether the id exists and whether the lock was \
+         free, never a column of the claim. The id comes from `belief_recompute_queue`, which \
+         no application session can read.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "lock_claim_rows",
+        "READ and row lock of `belief_recompute_queue` (migration 386) for the maintenance \
+         drain only, after it holds the claim's lock: the same work queue as `take_next`, with \
+         no `visibility` / `owner_group_id` and no application privilege, so there is no viewer \
+         to filter by. It returns one claim's queue row ids, never a claim's content.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "dequeue",
+        "DELETE of `belief_recompute_queue` rows by the ids `take_next` locked in the same \
+         transaction (migration 386): a maintenance-only work queue of claim ids with no \
+         `visibility` / `owner_group_id`, on which the application role holds no privilege, so \
+         there is nothing a viewer could scope.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "queued_at_or_before",
+        "COUNT of the distinct claim ids in `belief_recompute_queue` (migration 386) queued at \
+         or before the drain run's start, for the maintenance drain's run header only: a \
+         maintenance-only work queue with no `visibility` / `owner_group_id`, on which the \
+         application role holds no privilege; it returns one number.",
+    ),
+    (
         "bug_report.rs",
         "list_mine_conn",
         "READ through migration 207's principal-bound app-callable definer \
@@ -1011,6 +1053,42 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          passkey a verified ceremony registered, consuming its enrollment. Every rule is the \
          tables' (ELV01/ELV03/ELV04, user verification a CHECK) and the audit row their \
          trigger's; nothing for a viewer to filter.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "pending",
+        "READ of ONE enrollment's pending credential by id through migration 387's \
+         app-callable SECURITY DEFINER `epigraph_enrollment_pending`, for the anonymous \
+         enrollment page's anchor confirmation: the credential held pending on a live \
+         enrollment, its anchor ceremony state and the anchor's signature counter, only while \
+         the enrollment is live; it enumerates nothing. Authentication records about one \
+         principal, not corpus rows, and the page has no principal a Viewer could carry.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "store_pending",
+        "WRITE through 387's app-callable definer `epigraph_set_passkey_enrollment_pending` \
+         (the credential an anchored ceremony registered, held pending on one live act \
+         enrollment, by id). The table's guard decides (ELV03 once only, ELV04 not live); \
+         nothing for a viewer to filter.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "store_anchor_challenge",
+        "WRITE through 387's app-callable definer `epigraph_set_enrollment_anchor_challenge` \
+         (the anchor ceremony's state on one live enrollment holding a pending credential, by \
+         id). The table's guard refuses one with nothing pending (ELV04); nothing for a viewer \
+         to filter.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "admit",
+        "WRITE through 387's app-callable definer `epigraph_admit_pending_passkey_enrollment`: \
+         the pending credential of one live enrollment, by id, recorded from its stored \
+         columns after the API verified the anchor's assertion, consuming the enrollment. \
+         Every rule is the definer's and the tables' (ELV04 / 124's guards; a counter that \
+         did not advance is returned as NULL and audited) and the audit rows its own; \
+         nothing for a viewer to filter.",
     ),
     (
         "ego.rs",

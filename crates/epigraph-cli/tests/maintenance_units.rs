@@ -38,6 +38,8 @@ const JOBS: &[(&str, &str)] = &[
         "epigraph-atom-faithfulness-audit",
         "atom_faithfulness_audit",
     ),
+    // Migration 386: the belief recompute queue's drain.
+    ("epigraph-recompute-belief", "recompute_claim_belief"),
 ];
 
 fn repo_root() -> PathBuf {
@@ -343,6 +345,35 @@ fn the_units_keep_the_binaries_contracts() {
                     one(&timer, &tname, "Timer", "OnCalendar"),
                     "*-*-* 05:20:00",
                     "{tname}: the service's --window 1d assumes a daily run"
+                );
+            }
+            "recompute_claim_belief" => {
+                // The queue drain, writing: never a dry run, never a fixed
+                // list, never past the mode check.
+                assert!(has_flag(&args, "--from-queue"), "{sname}");
+                for f in ["--dry-run", "--input", "--stdin", "--allow-mode-skew"] {
+                    assert!(!has_flag(&args, f), "{sname}: {f} is not for the timer");
+                }
+                // A writing run names its disk gate (clap refuses one without).
+                assert!(has_flag(&args, "--disk-path"), "{sname}");
+                assert!(
+                    has_flag(&args, "--disk-check-cmd") || has_flag(&args, "--no-backup-check"),
+                    "{sname}: no backup check"
+                );
+                // Each run needs a NEW wave file: a fixed --snapshot path
+                // holds a run's records and refuses the next run.
+                assert!(!has_flag(&args, "--snapshot"), "{sname}");
+                assert!(has_flag(&args, "--snapshot-dir"), "{sname}");
+                // 2 (a claim failed), 3 (the mode check refused or a wave
+                // record failed) and 4 (the disk gate) are failures.
+                let codes = ok_codes(&service);
+                for bad in ["2", "3", "4"] {
+                    assert!(!codes.contains(&bad.into()), "{sname}: {bad} in {codes:?}");
+                }
+                assert_eq!(
+                    one(&timer, &tname, "Timer", "OnCalendar"),
+                    "*:0/5",
+                    "{tname}: the queue drains every five minutes"
                 );
             }
             other => panic!("no checks for {other}"),

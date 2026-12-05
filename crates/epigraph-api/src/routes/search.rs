@@ -842,7 +842,7 @@ fn generate_mock_embedding_with_dim(text: &str, dim: usize) -> Vec<f32> {
 async fn generate_query_embedding(state: &AppState, text: &str) -> Vec<f32> {
     let target_dim = EMBEDDING_DIM;
     // Try to use the real embedding service if available AND its dimension matches.
-    if let Some(ref embedding_service) = state.embedding_service {
+    if let Some(embedding_service) = state.embedding_service() {
         if embedding_service.dimension() == target_dim {
             match embedding_service.generate_query(text).await {
                 Ok(embedding) => {
@@ -891,7 +891,7 @@ async fn generate_query_embedding(state: &AppState, text: &str) -> Vec<f32> {
 /// every page, so a walk over them stays consistent and they are unchanged.
 #[cfg(feature = "db")]
 async fn generate_walk_query_embedding(state: &AppState, text: &str) -> Result<Vec<f32>, ApiError> {
-    if let Some(ref embedding_service) = state.embedding_service {
+    if let Some(embedding_service) = state.embedding_service() {
         if embedding_service.dimension() == EMBEDDING_DIM {
             return embedding_service.generate_query(text).await.map_err(|e| {
                 tracing::warn!(

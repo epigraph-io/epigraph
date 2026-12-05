@@ -28,8 +28,10 @@
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
 //!   `split-paper` / `reverse-split-paper`,
+//!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
+//! * report-only screens: `hallucination-screen orphans`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -71,6 +73,8 @@
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
 //! is changed for any listed agent then.
+//! `merge-papers` exits 1 when its dry run reports a REFUSED line (the pair may
+//! not be merged; nothing is written).
 //!
 //! Usage:
 //!     epigraph-operator link-retired --agents-file retired.txt --operator <uuid> \
@@ -218,16 +222,22 @@
 //!     epigraph-operator agent-scopes reverse --manifest ags-1.jsonl --reason TEXT \
 //!         [--apply --manifest-out ags-1-undo.jsonl]
 //!         (exit 3: a line was HELD, changed since the run, or MISSING)
+//!     epigraph-operator hallucination-screen orphans --viewer <agent-uuid> [--run-date YYYY-MM-DD]
+//!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
+//!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
+//!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
+//!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
+//!         --reason TEXT [--apply]
 
 use clap::{Parser, Subcommand};
 use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, factor_audit, group_role, hide, human, legacy, link, passkey, privatization,
-    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
-    retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
-    workflow_submitter, write_scopes,
+    evidence_edges, factor_audit, group_role, hallucination_screen, hide, human, legacy, link,
+    merge_papers, paper_correct, passkey, privatization, reciprocal_edges, regroup, reown,
+    reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
+    role_restore, split_paper, system_agent, team_group, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1742,6 +1752,85 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Fold a DUPLICATE paper row into the CANONICAL row of the same
+    /// document and scope (backlog ab6aa8f4): every edge naming the duplicate
+    /// (asserts, ingested_claim, authored, any other; retracted ones too) is
+    /// re-pointed with its ingest marker kept, its ingest records are copied
+    /// onto the canonical row, and the duplicate is re-keyed to
+    /// `urn:epigraph:merged:<id>` through `epigraph_correct_paper_doi`
+    /// (audited), in one transaction with a manifest and a `paper.merge`
+    /// audit row. Refused (REFUSED lines in the dry run) for two scopes, two
+    /// documents, a licensed duplicate or an already retired row. The dry run
+    /// (default) is read-only. Reversed by `reverse-merge-papers --manifest`.
+    /// An in-force edge that repeats a fact the canonical row already holds
+    /// (same principal and tenancy) is re-pointed closed. Run it while no
+    /// ingest of the document is in flight: an ingest that found the
+    /// duplicate before the merge committed writes onto the retired row.
+    MergePapers {
+        /// The duplicate row (retired).
+        #[arg(long)]
+        duplicate: Uuid,
+        /// The canonical row (kept).
+        #[arg(long)]
+        canonical: Uuid,
+        /// Merge. Without it, the plan only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_move`.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest, audit rows). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the merge's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `merge-papers` run from its manifest: re-point every
+    /// recorded edge back to the duplicate (only while it is where the run
+    /// left it) and restore the duplicate's key (only while it holds the
+    /// retired key), audited. Copied ingest records stay. Dry run rolls back.
+    ReverseMergePapers {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the reversal's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Correct a paper's title or journal through migration 376's audited
+    /// definer `epigraph_correct_paper_metadata` (backlog 75b37199).
+    /// MAINTENANCE-ONLY: it connects on EPIGRAPH_OPERATOR_MAINTENANCE_DSN
+    /// alone (never DATABASE_URL or MAINTENANCE_DATABASE_URL), refuses a
+    /// session user that is not a member of `epigraph_maintenance`, and the
+    /// definer is EXECUTE-able by that role only. The dry run (default)
+    /// prints each field's old -> new value and calls the definer, then
+    /// rolls back: it meets every refusal (PMC01..PMC06) and writes nothing.
+    /// `--apply` commits the change and its one `metadata.correct` row in
+    /// `paper_correction_audit`.
+    PaperCorrect {
+        /// The paper's id.
+        #[arg(long)]
+        paper: Uuid,
+        /// The corrected title (omit to leave it).
+        #[arg(long)]
+        title: Option<String>,
+        /// The corrected journal (omit to leave it).
+        #[arg(long)]
+        journal: Option<String>,
+        /// Where the right value was read (recorded on the audit row).
+        #[arg(long)]
+        reason: String,
+        /// Commit. Without it, the definer's call is rolled back.
+        #[arg(long)]
+        apply: bool,
+    },
     /// The declared per-agent write scopes (migration 356): list an agent's
     /// declared rows beside its effective grants, grant, revoke, seed them
     /// from live memberships, and reverse an applied run from its manifest.
@@ -1750,6 +1839,32 @@ enum Command {
     AgentScopes {
         #[command(subcommand)]
         act: AgentScopesAct,
+    },
+    /// Report-only data-quality screens of stored claims for likely
+    /// hallucinations (backlog a784836c). No mode writes anything: each
+    /// check reads in one READ ONLY transaction and prints JSON to stdout.
+    HallucinationScreen {
+        #[command(subcommand)]
+        check: HallucinationCheck,
+    },
+}
+
+/// The checks of `hallucination-screen`.
+#[derive(Subcommand)]
+enum HallucinationCheck {
+    /// Check 5, corroboration orphans: the current claims with BetP
+    /// (`pignistic_prob`) above 0.8 and no in-force `corroborates` edge,
+    /// both as the VIEWER may read them. Deterministic JSON keyed by the run
+    /// date (two runs on an unchanged corpus on one date are byte-identical).
+    Orphans {
+        /// The agent whose read scope the screen applies (its live groups).
+        #[arg(long)]
+        viewer: Uuid,
+        /// The run date the report is labelled with (YYYY-MM-DD; default
+        /// today, UTC). A label only: the screen reads the graph as it is
+        /// now, whatever date is given.
+        #[arg(long)]
+        run_date: Option<chrono::NaiveDate>,
     },
 }
 
@@ -2602,6 +2717,52 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout: lock_timeout.clone(),
         };
         split_paper::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // merge-papers' options, likewise refused before any connection.
+    let merge_opts = if let Command::MergePapers {
+        duplicate,
+        canonical,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = merge_papers::Options {
+            duplicate: *duplicate,
+            canonical: *canonical,
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            lock_timeout: lock_timeout.clone(),
+        };
+        merge_papers::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // paper-correct's options, likewise refused before any connection.
+    let paper_correct_opts = if let Command::PaperCorrect {
+        paper,
+        title,
+        journal,
+        reason,
+        apply,
+    } = &cli.command
+    {
+        let o = paper_correct::Options {
+            paper: *paper,
+            title: title.clone(),
+            journal: journal.clone(),
+            reason: reason.clone(),
+            apply: *apply,
+        };
+        paper_correct::validate(&o)?;
         Some(o)
     } else {
         None
@@ -4204,6 +4365,39 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &mut stdout,
             )
             .await?;
+            Ok(0)
+        }
+        Command::HallucinationScreen {
+            check: HallucinationCheck::Orphans { viewer, run_date },
+        } => {
+            let date = run_date.unwrap_or_else(|| chrono::Utc::now().date_naive());
+            hallucination_screen::print_orphans(db.pool(), viewer, date, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::MergePapers { .. } => {
+            let opts = merge_opts.expect("built above");
+            let report = merge_papers::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(i32::from(report.refused))
+        }
+        Command::ReverseMergePapers {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            merge_papers::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(0)
+        }
+        Command::PaperCorrect { .. } => {
+            let opts = paper_correct_opts.expect("built above");
+            paper_correct::run(&mut conn, &opts, &mut stdout).await?;
             Ok(0)
         }
         Command::AgentScopes { act } => {

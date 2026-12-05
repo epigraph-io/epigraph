@@ -92,6 +92,7 @@ async fn register(pool: &PgPool, group: &str, parent: Option<Uuid>) -> Uuid {
         model: "model-x".into(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
         group_folder: group.into(),
+        group_id: None,
         signing_pubkey: Some(random32()),
         identity_md: PromptFile::Absent,
         global_claude_md: PromptFile::Absent,
@@ -109,6 +110,23 @@ async fn register(pool: &PgPool, group: &str, parent: Option<Uuid>) -> Uuid {
     .await
     .map(|r| r.agent_id)
     .expect("the attestor registers")
+}
+
+/// Since migration 388 a non-admin operator reads a snapshot only when it
+/// writes the snapshot's group, and a snapshot registered with no group is
+/// readable by admins only. Put every group-less snapshot in one team group
+/// all of `writers` write (the first as its admin), so the comparisons below
+/// keep exercising the gate and the walk.
+async fn scope_snapshots_to_writers(pool: &PgPool, writers: &[Uuid]) {
+    let g = fixture::verb_team_group(pool, "prompt history writers", writers[0]).await;
+    for w in &writers[1..] {
+        fixture::verb_team_group_add(pool, g, *w, "writer").await;
+    }
+    sqlx::query("UPDATE agent_prompt_snapshots SET group_id = $1 WHERE group_id IS NULL")
+        .bind(g)
+        .execute(pool)
+        .await
+        .expect("scope the snapshots");
 }
 
 /// A three-generation lineage all linked to `operator` (a child registered
@@ -243,6 +261,7 @@ async fn counted_read(
 async fn reading_one_file_fetches_only_that_files_blob(pool: PgPool) {
     let operator = human_operator(&pool).await;
     let (_parent, agent, _child) = family(&pool, operator, "g-one").await;
+    scope_snapshots_to_writers(&pool, &[operator]).await;
     let files: Vec<Vec<u8>> = vec![
         SHARED.to_vec(),
         learned_of("g-one-p"),
@@ -568,6 +587,7 @@ async fn every_key_is_answered_as_161_answers_it(pool: PgPool) {
     link(&pool, agent, operator).await;
     link(&pool, parent, other).await;
     let _child = register(&pool, "g-ans-c", Some(agent)).await;
+    scope_snapshots_to_writers(&pool, &[operator, other, third]).await;
 
     let parents_only = key_of(&learned_of("g-ans-p"));
     let relinked_childs_only = key_of(&learned_of("g-ans-d"));

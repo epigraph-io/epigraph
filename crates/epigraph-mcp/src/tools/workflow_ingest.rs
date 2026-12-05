@@ -172,6 +172,12 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
     // Supersede SPEC K12a: a `supersedes` relationship is the act's alone.
     epigraph_ingest::common::schema::refuse_lineage_relationships(&extraction.relationships)
         .map_err(invalid_params)?;
+    // A relationship path that names no phase, step or operation would be
+    // skipped by the plan builder without a word (backlog cb063a98).
+    epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(
+        &epigraph_ingest::workflow::builder::unresolved_relationship_paths(extraction),
+    )
+    .map_err(invalid_params)?;
     // Workflow authors are name-derived only: an `agent_id` (a document-ingest
     // field on the shared `AuthorEntry`, backlog 94cc12db) is refused rather
     // than silently ignored.
@@ -609,14 +615,18 @@ async fn wire_ds_after_ingest(
         .claims
         .iter()
         .filter(|c| c.level == 3 && inserted_ids.contains(&c.id))
-        .map(|c| ds_auto::BatchDsEntry {
-            claim_id: c.id,
-            confidence: c.confidence.clamp(0.0, 1.0),
-            weight: epigraph_core::Methodology::Extraction.weight_modifier(),
-            evidence_type: c.evidence_type.clone(),
-            // Workflow steps carry no axis declaration; the workflow builder
-            // always plans `axis: None`, so this is the binary frame (#222).
-            axis: c.axis.clone(),
+        .map(|c| {
+            // Same rule as the document path: the methodology weight applies
+            // once (backlog 331f7e57). Workflow steps carry no axis
+            // declaration; the builder always plans `axis: None`, so this is
+            // the binary frame (#222).
+            ds_auto::BatchDsEntry::ingest_atom(
+                c.id,
+                c.confidence,
+                epigraph_core::Methodology::Extraction.weight_modifier(),
+                c.evidence_type.clone(),
+                c.axis.clone(),
+            )
         })
         .collect();
     if !ds_entries.is_empty() {

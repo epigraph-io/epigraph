@@ -22,8 +22,10 @@
 //! `calibration.toml`. The served calibration is a process-wide `LazyLock`, so
 //! [`isolate_from_the_workspace_file`] runs before anything in this process can
 //! resolve it, and every test re-checks the condition it relies on. The
-//! expected weight is the shipped `[evidence_type_weights] empirical`, read
-//! from the workspace file by path (not through the code under test).
+//! expected weight is the shipped `[evidence_type_weights] agent_assessment`
+//! (since backlog 331f7e57 all three paths wire the caller's number as an
+//! agent assessment, whatever evidence type it declared), read from the
+//! workspace file by path (not through the code under test).
 //!
 //! Each test goes through the real tool and reads the stored `auto_wire` row
 //! back. `source_strength` is the weight the writer stored, verbatim
@@ -79,20 +81,22 @@ fn isolate_from_the_workspace_file() -> &'static Path {
     dir
 }
 
-/// `[evidence_type_weights] empirical` of the workspace `calibration.toml`,
-/// read by absolute path, independent of the served calibration.
-fn shipped_empirical_weight() -> f64 {
+/// `[evidence_type_weights] agent_assessment` of the workspace
+/// `calibration.toml`, read by absolute path, independent of the served
+/// calibration.
+fn shipped_agent_assessment_weight() -> f64 {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../calibration.toml");
     let shipped = CalibrationConfig::load(&path).expect("workspace calibration.toml");
     let w = *shipped
         .evidence_type_weights
-        .get("empirical")
-        .expect("the shipped calibration types `empirical`");
+        .get(epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE)
+        .expect("the shipped calibration types `agent_assessment`");
     // Non-vacuity: if the shipped weight were the old fallback, a pass could
     // not tell the served calibration from the fallback.
     assert!(
         (w - OLD_FALLBACK).abs() > 1e-9,
-        "the shipped empirical weight must differ from the 0.7 fallback for this test to bite"
+        "the shipped agent_assessment weight must differ from the 0.7 fallback for this \
+         test to bite"
     );
     w
 }
@@ -115,15 +119,15 @@ async fn auto_wire_source_strength(pool: &PgPool, claim_id: Uuid) -> f64 {
 fn assert_served_weight(got: f64, want: f64, path: &str) {
     assert!(
         (got - want).abs() < 1e-9,
-        "{path}: stored source_strength {got}, want the served empirical weight {want} \
+        "{path}: stored source_strength {got}, want the served agent_assessment weight {want} \
          (0.7 is the removed cwd loader's fallback)"
     );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn submit_claim_weights_empirical_from_the_served_calibration(pool: PgPool) {
+async fn submit_claim_weights_its_confidence_from_the_served_calibration(pool: PgPool) {
     isolate_from_the_workspace_file();
-    let want = shipped_empirical_weight();
+    let want = shipped_agent_assessment_weight();
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let content = format!("d83b998a submit_claim weight {}", Uuid::new_v4());
@@ -163,9 +167,9 @@ async fn submit_claim_weights_empirical_from_the_served_calibration(pool: PgPool
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn update_with_evidence_weights_empirical_from_the_served_calibration(pool: PgPool) {
+async fn update_with_evidence_weights_its_strength_from_the_served_calibration(pool: PgPool) {
     isolate_from_the_workspace_file();
-    let want = shipped_empirical_weight();
+    let want = shipped_agent_assessment_weight();
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     // t = 0.5 writes no truth_value seed, so the auto_wire row is the evidence.
@@ -197,12 +201,12 @@ async fn update_with_evidence_weights_empirical_from_the_served_calibration(pool
     );
 }
 
-/// `report_workflow_outcome` types its own evidence row `observation`, which
-/// `[evidence_type_aliases]` resolves to `empirical`.
+/// `report_workflow_outcome` types its own evidence row `observation`; the
+/// BBA is the reporter's `quality`, an agent assessment.
 #[sqlx::test(migrations = "../../migrations")]
-async fn report_workflow_outcome_weights_its_observation_from_the_served_calibration(pool: PgPool) {
+async fn report_workflow_outcome_weights_its_quality_from_the_served_calibration(pool: PgPool) {
     isolate_from_the_workspace_file();
-    let want = shipped_empirical_weight();
+    let want = shipped_agent_assessment_weight();
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let claim_id = seed_workflow_claim(&pool, "d83b998a workflow outcome", &["s1"]).await;

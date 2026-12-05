@@ -328,7 +328,6 @@ async fn corroborate_submission(
                 .as_deref()
                 .or_else(|| EvidenceRepository::source_url_of(&evidence.evidence_type)),
             strength: sub.confidence,
-            evidence_type: &sub.params.evidence_type,
             tenancy: &sub.tenancy,
             distance,
             tool: "submit_claim",
@@ -617,10 +616,11 @@ async fn prepare_submission(
     let pub_key = server.signer.public_key();
     let confidence = params.confidence.clamp(0.0, 1.0);
 
-    // The served calibration (`CALIBRATION_PATH`, else the compiled-in copy),
-    // never a cwd file with a 0.7 fallback (backlog d83b998a).
-    let weight = epigraph_engine::calibration::CalibrationConfig::cached()
-        .get_evidence_type_weight(&params.evidence_type);
+    // `confidence` is the caller's own number, so it is an agent assessment
+    // (backlog 331f7e57), weighted as testimony by the served calibration
+    // (`CALIBRATION_PATH`, else the compiled-in copy; backlog d83b998a).
+    // `params.evidence_type` describes the evidence row, not this weight.
+    let weight = epigraph_engine::calibration::agent_assessment_weight();
     let raw_truth = (confidence * weight).clamp(0.01, 0.99);
     let truth_value = TruthValue::clamped(raw_truth);
 
@@ -960,7 +960,12 @@ async fn write_submission(
                     confidence,
                     weight,
                     supports: true,
-                    evidence_type: Some(&params.evidence_type),
+                    // The caller's confidence, not the declared type's
+                    // (backlog 331f7e57); the declared type is on the
+                    // evidence row below.
+                    evidence_type: Some(
+                        epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE,
+                    ),
                     // Written above in this transaction, so the FK holds.
                     evidence_id: Some(evidence_with_sig.id.as_uuid()),
                 },
@@ -1670,14 +1675,16 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     evidence_id: Uuid,
     strength: f64,
     supports: bool,
-    evidence_type: &str,
     seed_truth: bool,
     tool: &'static str,
 ) -> Result<ds_auto::DsAutoResult, McpError> {
-    // Type weight from the served calibration (`CALIBRATION_PATH`, else the
-    // compiled-in copy), never a cwd file with a 0.7 fallback (backlog d83b998a).
-    let weight = epigraph_engine::calibration::CalibrationConfig::cached()
-        .get_evidence_type_weight(evidence_type);
+    // `strength` is the CALLER's number, so its BBA is an agent assessment
+    // (backlog 331f7e57), weighted as testimony by the served calibration
+    // (`CALIBRATION_PATH`, else the compiled-in copy; backlog d83b998a). The
+    // evidence type the caller declared is on the evidence row this BBA cites;
+    // it describes what was cited and no longer picks the weight: "empirical,
+    // 0.9" used to read Bel 0.9 on the caller's say-so.
+    let weight = epigraph_engine::calibration::agent_assessment_weight();
 
     // ── CDST UPDATE — A FAILURE IS A RETURNED ERROR THAT ROLLS EVERYTHING BACK ──
     //
@@ -1730,7 +1737,7 @@ pub(crate) async fn wire_attached_evidence_in_tx(
         strength,
         weight, // from calibration.toml (C1 fix: single weight source)
         supports,
-        Some(evidence_type),
+        Some(epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE),
         Some(evidence_id), // C-1: evidence UUID prevents BBA upsert overwrite
         seed_truth,
         file_on,
@@ -2049,7 +2056,6 @@ pub async fn update_with_evidence(
         evidence.id.as_uuid(),
         strength,
         params.supports,
-        &params.evidence_type,
         // Seed the authored truth_value only on a claim this caller writes.
         !foreign_claim,
         "update_with_evidence",

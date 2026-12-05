@@ -6118,6 +6118,126 @@ the commit that closes it. No block is open.
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
   names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+- **386**: `belief_recompute_queue` (backlog d67397eb, its first PR). A claim whose cached belief a
+  write may have moved is queued in the writer's own transaction, and the maintenance timer
+  `recompute_claim_belief --from-queue` (`deploy/systemd/epigraph-recompute-belief.*`, every 5 min)
+  refolds and dequeues it. (1) `belief_recompute_queue(id identity PK, claim_id, reason,
+  enqueued_at)`, APPEND-ONLY (one row per enqueue; `claim_id` indexed, not unique), no FK to
+  `claims` (a claim delete's cascaded BBA deletes queue it; the drain dequeues it as `gone`); no
+  privilege for the application role (nor on the identity sequence), SELECT/INSERT/UPDATE/DELETE for `epigraph_maintenance`, no
+  row security, a `tenancy_exempt` row (PENDING review). (2) `epigraph_relationship_moves_belief(text)`,
+  the non-Neutral arms of `epigraph_engine::sheaf::restriction_kind_with_profile` (pinned both ways
+  by `epigraph-cli/tests/belief_recompute_queue_drain.rs`). (3) Two statement-level SECURITY
+  DEFINER trigger functions (owner `epigraph_maintenance`, `pg_catalog, pg_temp`, EXECUTE revoked
+  from PUBLIC) on `mass_functions` (INSERT, UPDATE: old and new claim, DELETE) and `edges` (the
+  claim target of a belief-moving edge on INSERT and DELETE; old and new target on an UPDATE of
+  `valid_to`, `valid_from`, the relationship, an endpoint or the tenancy). The enqueue is a plain
+  INSERT, no upsert: it takes no lock on an existing row, so a REPEATABLE READ writer of BBAs or edges
+  never fails 40001 on the queue and writers never wait on each other there. The drain (one
+  transaction per claim: one row `FOR UPDATE SKIP LOCKED`, then every visible row of that claim, the
+  claim `FOR UPDATE NOWAIT`, recompute, delete BY ID exactly the rows it took) therefore never
+  deletes the row of a writer that commits after the take. NOT covered: a write that changes only
+  another cache-admissibility input (the claim's, an edge source's or an evidence row's tenancy,
+  `frames.properties`, the profile overrides) queues nothing. Registered in `tenancy_backfill`'s deferred-definer and EXECUTE
+  registers. Pinned by `epigraph-db/tests/belief_recompute_queue.rs` (the application-role write
+  and refusals, every trigger arm, the repository on the maintenance role) and the drain suite
+  above (the BBA and edge writer races, `busy`, `gone`, `--limit`, the wave file); the
+  REPEATABLE READ writer and the delete-by-id interleave are pinned in the former. Undo:
+  `docs/runbooks/386-undo.sql` (disable the timer FIRST; drops the triggers, functions and queue
+  with its rows). **Deploy order:** migrate, then install the timer; no binary needs the queue
+  until then. The queue starts EMPTY: caches stale at migrate time are queued only by hand
+  (`reason = 'operator'`). **Applied to throwaway databases only, NOT to any deployed database.**
+- **387**: `anchored_enrollment_pending` (backlog 904b99cb, e4dda9cb). An anchored passkey
+  enrollment holds its new credential PENDING and admits it only after the anchor (the passkey that
+  confirmed the `passkey.register` act) confirms that exact credential. (1) `passkey_enrollments`
+  gains the pending credential (`pending_credential_id`, `pending_passkey`, `pending_aaguid`,
+  `pending_attestation_format`, `pending_backup_eligible`, `pending_at`) and the anchor ceremony's
+  state (`anchor_challenge_state`), with two CHECKs (all or none, act enrollments only; an anchor
+  state only beside a pending credential) and a BEFORE INSERT guard (born with none of it). (2)
+  124's `epigraph_passkey_enrollments_guard_update` RE-STATED: a pending credential is set once, at
+  now(), over the stored registration challenge; after it the registration challenge and the
+  pending columns never change (every other credential on the same enrollment is refused, ELV03);
+  only the anchor state moves; the consumption must be by the pending credential. (3) A BEFORE
+  INSERT guard on `person_authenticators`: a passkey on a pending enrollment is that credential,
+  after an anchor ceremony started. (4) 124's `epigraph_complete_passkey_enrollment` RE-STATED to
+  refuse a pending enrollment (ELV03). (5) App-callable definers: the reader
+  `epigraph_enrollment_pending`, the writers `epigraph_set_passkey_enrollment_pending` and
+  `epigraph_set_enrollment_anchor_challenge`, and `epigraph_admit_pending_passkey_enrollment`,
+  which records the passkey FROM THE PENDING COLUMNS, records the anchor's use and counter (a counter
+  that did not advance is refused by RETURNING NULL with a `platform.passkey_counter_regressed`
+  row, the credential left pending), and writes `platform.passkey_anchor_confirmed` with the anchor's
+  assertion and the anchor state (nonce) the API verified it against. The database verifies no signature: the API verifies the anchor's assertion over
+  `epigraph_passkey::anchor_challenge` before the admission. Pinned by
+  `epigraph-db/tests/anchored_enrollment_pending_387.rs` (every guard, the admission, the reader,
+  owners and grants, the undo twice against the catalog below 387),
+  `epigraph-passkey/tests/anchor_confirmation.rs` and `epigraph-api/tests/elevation_ceremony.rs`
+  (end to end). Undo: `docs/runbooks/387-undo.sql` (roll the API back FIRST; restores 124's two
+  bodies and drops every pending credential). **Deploy order:** migrate, then deploy the binary; an
+  old binary never sets a pending credential, so its anchored enrollments complete in one ceremony
+  as before. **Applied to throwaway databases only, NOT to any deployed database.**
+- **388**: `prompt_snapshot_group_scope` (backlog 699e4d60). A non-admin operator reads only the
+  prompt snapshots of groups it writes; admins read all. (1) `agent_prompt_snapshots.group_id uuid
+  NULL`, FK to `groups(id)` ON DELETE RESTRICT, partial index `idx_agent_prompt_snapshots_group_id`;
+  NULL = the host named no group (every row written before 388). (2) 161's
+  `epigraph_agent_prompt_snapshots_guard()` re-stated: a recorded group never changes or clears
+  (55000); NULL to a group is allowed. (3) 195's `epigraph_register_agent_identity` re-stated
+  (signature, owner, ACL unchanged): the snapshot document may carry `group_id` (absent or null =
+  unknown; a uuid string naming no group, or anything else, is 22023 with nothing written); a new
+  snapshot records it, a group-less snapshot of the same state takes it once, a recorded one is kept;
+  recording a group, or a host naming a group other than the recorded one (kept), writes the audit
+  row (`group_id` = the stored group, `group_sent`, `group_recorded`, `group_mismatch`). `IdentityRegistration`
+  gains `group_id: Option<Uuid>`, sent only when `Some`. (4) The three request-path readers (161
+  `epigraph_agent_prompt_history`, 268 `epigraph_agent_prompt_history_meta`, 276
+  `epigraph_agent_prompt_history_blob`) re-stated with one filter on the snapshot for a non-admin:
+  `v_admin OR public.epigraph_operator_writes_group(v_principal, s.group_id)` (false for a NULL
+  group). Gate, AID06, per-member readable mark and walk unchanged; a readable member whose snapshots
+  are all filtered is listed with no snapshot, and a file named only by a filtered snapshot is not
+  served. (5) `epigraph_maintenance` gets UPDATE on `group_id` (the registration runs as it; also the
+  operator's backfill path). The migration refuses 55000 unless each of the five bodies has the md5
+  it was written from. Not changed: 199's `epigraph_agent_prompt_snapshot_at` and 366's
+  `epigraph_paper_ingest_records` (snapshot id, model, prompt hash and time; no folder, no file).
+  Pinned by
+  `epigraph-db/tests/prompt_snapshot_group_scope.rs` (each reader on an app-role session: A only for
+  the operator who writes A and only reads B, all for an admin, AID06 for a stranger; a member with
+  only hidden snapshots; the registration's record, fill-once, keep and refusals; the guard; the md5
+  precondition; the undo) and `epigraph-api/tests/agent_prompt_history_route.rs`
+  (`a_non_admin_operator_reads_only_snapshots_of_groups_it_writes`). Undo:
+  `docs/runbooks/388-undo.sql` (restores the five bodies, drops the column and every recorded
+  group). **Deploy order:** migrate before any host that sends `group_id`. **Operator-visible:**
+  from the moment 388 applies every existing snapshot has no group, so a non-admin operator's
+  prompt-history listing shows no snapshots and every file read is a 404. Once the host sends each
+  folder's group, re-registering fills only the snapshot of the identity's CURRENT state per folder;
+  every older snapshot stays NULL (admins only) until an operator backfills `group_id` on the
+  maintenance DSN, so restoring history needs that backfill. **Applied to throwaway databases only,
+  NOT to any deployed database.**
+- **389**: public `supersede_borrow_binds_the_caller` (backlog 199f9c76). The MCP server's
+  `claims:admin` borrow (`supersede_claim` on a claim whose owning group the caller does not write)
+  runs the act on a transaction stamped as the server's own agent, so 185's claims trigger bound
+  the SERVER agent's operator binding and scope, never the caller's. The borrowed transaction now
+  names its caller in the transaction-local setting `epigraph.borrow_actor_id`
+  (`epigraph_db::stamp_borrow_actor`, called only on that path, and failing closed outside a
+  transaction), and the trigger binds that agent in place of the principal when it is set on a
+  stamped session: bound (`OPL01`), a writer of the owner group through its own human (`OPL02`),
+  attributed as before. Row security still evaluates the stamp, so the borrow still needs the
+  server agent to write the group; the stamp's own binding is not checked on a borrow (in place of,
+  not in addition to). With no setting the trigger behaves as 185; an unstamped session
+  is still the no-principal `OPL01` whatever the setting; malformed text fails the cast (`22P02`).
+  The exemption inside `epigraph_require_writer_scope` is `epigraph_bypass()` (since 123:
+  `session_user` a member of `epigraph_maintenance`), which reads the session, not an agent, so it
+  is the same on and off the borrow. Re-bodies 185's `epigraph_claims_require_operator_binding` (`CREATE OR REPLACE`, same
+  signature, owner re-asserted; still registered at 122 in `tenancy_backfill.rs`) behind an md5
+  precondition on 185's body (`55000` over any other body, nothing changed). Sets `lock_timeout =
+  '3s'`. Pinned by `epigraph-db/tests/supersede_borrow_binds_the_caller.rs` (the refusals, the
+  in-scope caller, in place of the stamp, no setting, no stamp, a malformed setting, the setter, the precondition and the
+  undo twice) and MCP `own_claim_authority_app_role.rs` (the borrow end to end on the application
+  role). Undo: `docs/runbooks/389-undo.sql` (restores 185's body; run it before `185-undo.sql`; no
+  binary rollback needed). **Deploy order:** either order. A 389 binary on an older database sets a
+  setting nothing reads (the borrow is bound on the server agent, as before); an older binary on
+  389 never sets it (the same). **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
+  to_regprocedure('public.epigraph_claims_require_operator_binding()')` must print
+  `d020b941751e59019c46a284e6ff6d98` (185's body); any other value means 389 refuses (`55000`,
+  nothing changed) and the migration run stops there. **Applied to throwaway databases only, NOT to
+  any deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -30,6 +30,7 @@ pub mod authored_by;
 pub mod authorization_code;
 pub mod authorize_session;
 pub mod behavioral_execution;
+pub mod belief_recompute_queue;
 pub mod bug_report;
 pub mod challenge;
 pub mod claim;
@@ -338,7 +339,7 @@ pub use match_features::{MatchFeatureRepository, PairFeatureRow};
 pub use oauth_client::{OAuthClientRepository, OAuthClientRow};
 pub use passkey::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use passkey_ceremony::{
-    CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, VerifiedPasskey,
+    CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, PendingEnrollment, VerifiedPasskey,
 };
 pub use provenance::{ProvenanceLogRow, ProvenanceRepository, AUTO_POLICY_AUTHORIZER_ID};
 pub use refresh_token::{
