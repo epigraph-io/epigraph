@@ -1619,6 +1619,12 @@ copy a bound signature onto another row with the same content.
 
 Submits one claim with its evidence.
 
+**Novelty gate.** A novelty-gate hit corroborates the existing claim (an
+evidence row, its BBA and an AUTHORED edge), or inserts the caller's own
+claim when it may not attach; the outcomes and the MCP-only transport rule
+are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
+The pre-trim text below says such a hit writes nothing, which is stale.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -1660,6 +1666,12 @@ written as submitted.
 ## memorize
 
 Quick-stores a memory as a testimonial claim.
+
+**Novelty gate.** A novelty-gate hit corroborates the existing claim (an
+evidence row, its BBA and an AUTHORED edge), or inserts the caller's own
+claim when it may not attach; the outcomes and the MCP-only transport rule
+are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
+The pre-trim text below says such a hit writes nothing, which is stale.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
