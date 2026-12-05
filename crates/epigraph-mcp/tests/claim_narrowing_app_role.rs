@@ -20,7 +20,10 @@
 //! * the window cannot be forged: an application session may not write the
 //!   acts' audit rows itself;
 //! * inside the window, a claim someone outside the narrower audience has
-//!   built on since the act is refused with SHR13 (ruling R8).
+//!   built on since the act is refused with SHR13 (ruling R8);
+//! * `readers_losing` counts every arm of the source audience, not only its
+//!   direct members: a teammate's operated agents (operator link and 149
+//!   client allowance) and a live role binding on the source team.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -695,4 +698,174 @@ async fn an_audit_row_from_before_396_or_from_the_future_opens_no_window(pool: P
         .await
         .expect("a row dated now, after the trust line, opens the window");
     assert_eq!(only_result(&body)["admitted_by"], "undo_window", "{body}");
+}
+
+/// An agent with its own personal group whose service client is allowlisted
+/// to `operator` (migration 149), with NO operator link: `epigraph_human_of`
+/// resolves it to `operator` through the allowance alone.
+async fn allowlisted_agent(pool: &PgPool, operator: Uuid, label: &str) -> Uuid {
+    let (agent, _) = fixture::seed_agent_with_group(pool, label).await;
+    let client: Uuid = sqlx::query_scalar(
+        "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, \
+                                    status, agent_id, legal_entity_name, legal_contact_email) \
+         VALUES ($1, $2, 'service', ARRAY['claims:write'], 'active', $3, \
+                 'Fixture Org', 'fixture@example.invalid') RETURNING id",
+    )
+    .bind(format!("allowlisted-{label}-{agent}"))
+    .bind(format!("allowlisted {label}"))
+    .bind(agent)
+    .fetch_one(pool)
+    .await
+    .expect("the agent's service client");
+    let binding: Option<String> =
+        fixture::as_role(pool, "epigraph_maintenance", |mut c| async move {
+            let b = sqlx::query_scalar(
+                "SELECT effective_binding \
+                   FROM public.epigraph_allow_author_binding_client($1, $2, 'test')",
+            )
+            .bind(client)
+            .bind(operator)
+            .fetch_one(&mut *c)
+            .await
+            .expect("allow the agent's client");
+            (c, b)
+        })
+        .await;
+    assert_eq!(
+        binding.as_deref(),
+        Some(epigraph_db::CLIENT_ALLOWLIST_BINDING),
+        "CALIBRATION: {label} is bound through the allowlist only"
+    );
+    agent
+}
+
+/// `readers_losing` counts a teammate's OPERATED agents, not only the
+/// teammate: team T = {h, x}, x a human operator who operates `linked`
+/// (operator link) and `allowed` (149 client allowance). Both agents read
+/// T's claims through x (234's arm); neither reads h's home group. Leaving T
+/// for home outside any window drops x, `linked` and `allowed`: exactly 3,
+/// refused SHR11, nothing changed, and both agents still read the claim.
+/// Dropping either candidate arm of `epigraph_narrowing_readers_losing`
+/// changes the count this pins.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_teammates_operated_agents_count_as_readers_losing(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team with crews").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "narrow-crews-h").await;
+    let (x, _) = fixture::seed_human_operator(&pool, "narrow-crews-x").await;
+    let (linked, _) = fixture::seed_agent_with_group(&pool, "narrow-crews-linked").await;
+    add_member(&pool, t, h, "admin").await;
+    add_member(&pool, t, x, "writer").await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, linked, x)
+            .await
+            .expect("live link");
+    }
+    let allowed = allowlisted_agent(&pool, x, "crew").await;
+
+    let c = write_as(&pool, &s, h, submit("read by x's crew", "team", Some(t))).await;
+    assert!(
+        reads(&pool, &s, linked, c).await,
+        "CALIBRATION: x's linked agent reads the team claim"
+    );
+    assert!(
+        reads(&pool, &s, allowed, c).await,
+        "CALIBRATION: x's allowlisted agent reads the team claim"
+    );
+
+    let err = narrow(&pool, &s, h, &[c], "private")
+        .await
+        .expect_err("x and x's two agents would lose it, and no act opens a window");
+    assert!(err.message.contains("SHR11"), "{err:?}");
+    assert!(
+        err.message.contains("3 reader(s) would lose it"),
+        "x, the linked agent and the allowlisted agent: {err:?}"
+    );
+    assert_eq!(tenancy(&pool, "claims", c).await, ("group".to_string(), t));
+    assert!(
+        reads(&pool, &s, linked, c).await,
+        "the linked agent still reads it"
+    );
+    assert!(
+        reads(&pool, &s, allowed, c).await,
+        "the allowlisted agent still reads it"
+    );
+    assert!(narrowed_events(&pool).await.is_empty(), "nothing audited");
+}
+
+/// A live ROLE BINDING on the source team is a reader losing even when h is
+/// the team's only member: team T = {h} plus one live `group_role_bindings`
+/// row (165) whose role has no binding on h's home. Without the binding term
+/// the act would answer `readers_losing = 0` and admit the narrowing with no
+/// window; with it, SHR11 for exactly 1 reader, nothing changed. Calibration:
+/// once the binding is ended, the same narrowing is admitted as
+/// `no_reader_loses`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_role_binding_on_the_team_counts_as_a_reader_losing(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "role-bound team").await;
+    let (h, home) = fixture::seed_human_operator(&pool, "narrow-role-h").await;
+    add_member(&pool, t, h, "admin").await;
+    let key = format!("role:narrow-test-{}", Uuid::new_v4().simple());
+    let node = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, agent_type, role, labels) \
+         VALUES ($1, uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()), $2, 'role', \
+                 'custom', ARRAY['role'])",
+    )
+    .bind(node)
+    .bind(&key)
+    .execute(&pool)
+    .await
+    .expect("role node");
+    sqlx::query(
+        "INSERT INTO platform_roles (key, elevates, reads_audit, role_node_id, description) \
+         VALUES ($1, false, false, $2, 'narrowing test role')",
+    )
+    .bind(&key)
+    .bind(node)
+    .execute(&pool)
+    .await
+    .expect("platform role");
+    let binding: Uuid = sqlx::query_scalar(
+        "INSERT INTO group_role_bindings (group_id, role, member_role, include_agents, reason) \
+         VALUES ($1, $2, 'reader', false, 'narrowing test binding') RETURNING id",
+    )
+    .bind(t)
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("live role binding on the team");
+
+    let c = write_as(&pool, &s, h, submit("read through a role", "team", Some(t))).await;
+    let err = narrow(&pool, &s, h, &[c], "private")
+        .await
+        .expect_err("the role's readers would lose it, and no act opens a window");
+    assert!(err.message.contains("SHR11"), "{err:?}");
+    assert!(err.message.contains("1 reader(s) would lose it"), "{err:?}");
+    assert_eq!(tenancy(&pool, "claims", c).await, ("group".to_string(), t));
+    assert!(narrowed_events(&pool).await.is_empty(), "nothing audited");
+
+    // Calibration: with the binding ended, nobody but h reads T.
+    sqlx::query(
+        "UPDATE group_role_bindings SET revoked_at = now(), revoked_by = session_user, \
+                revoked_reason = 'narrowing test end' WHERE id = $1",
+    )
+    .bind(binding)
+    .execute(&pool)
+    .await
+    .expect("end the binding");
+    let body = narrow(&pool, &s, h, &[c], "private")
+        .await
+        .expect("no binding, no other reader: admitted");
+    assert_eq!(
+        only_result(&body)["admitted_by"],
+        "no_reader_loses",
+        "{body}"
+    );
+    assert_eq!(
+        tenancy(&pool, "claims", c).await,
+        ("group".to_string(), home)
+    );
 }
