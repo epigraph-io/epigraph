@@ -3437,3 +3437,71 @@ async fn run_pr_ingest_submits_the_pr_node_signed_by_the_held_orchestrator_key()
         "the PR node as sent must pass require_packet_signatures verification"
     );
 }
+
+#[tokio::test]
+async fn a_transient_key_lookup_failure_degrades_to_an_unsigned_pr_node() {
+    // Review of 7d9e60c6: a 5xx/408/429 says nothing about the key file, so
+    // the run goes on as a run without the key would, instead of sending
+    // every PR of the run to the retry list.
+    for status in [503u16, 500, 429, 408] {
+        let server = stub_api(wiremock::ResponseTemplate::new(status)).await;
+        let repo = ScratchRepo::new();
+        run_pr_ingest(&pr_ingest_args(&repo, server.uri(), Uuid::new_v4()))
+            .await
+            .unwrap_or_else(|e| panic!("a {status} lookup must not stop the run: {e}"));
+        let nodes = submitted_pr_nodes(&server).await;
+        assert_eq!(nodes.len(), 1, "{status}: the PR node is still submitted");
+        let v: serde_json::Value = serde_json::from_slice(&nodes[0]).unwrap();
+        assert_eq!(v["signature"], "0".repeat(128), "{status}: unsigned");
+    }
+}
+
+#[tokio::test]
+async fn a_misconfigured_key_file_stops_the_run_before_any_write() {
+    // A key no agent holds, or a refused lookup, is the operator's
+    // misconfiguration: it stops the run before its first write.
+    for (what, lookup) in [
+        (
+            "no agent holds the key",
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"items": [], "total": 0})),
+        ),
+        ("401", wiremock::ResponseTemplate::new(401)),
+        ("403", wiremock::ResponseTemplate::new(403)),
+    ] {
+        let server = stub_api(lookup).await;
+        let repo = ScratchRepo::new();
+        let err = run_pr_ingest(&pr_ingest_args(&repo, server.uri(), Uuid::new_v4()))
+            .await
+            .expect_err(what);
+        assert!(
+            err.contains("orchestrator key") || err.contains("no registered agent"),
+            "{what}: {err}"
+        );
+        let writes = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count();
+        assert_eq!(writes, 0, "{what}: nothing is written");
+    }
+}
+
+#[test]
+fn only_an_unavailable_server_counts_as_a_transient_key_lookup_failure() {
+    use reqwest::StatusCode;
+    for s in [500, 502, 503, 504, 408, 429] {
+        assert!(
+            key_lookup_failure_is_transient(StatusCode::from_u16(s).unwrap()),
+            "{s}"
+        );
+    }
+    for s in [200, 400, 401, 403, 404, 422] {
+        assert!(
+            !key_lookup_failure_is_transient(StatusCode::from_u16(s).unwrap()),
+            "{s}"
+        );
+    }
+}

@@ -156,8 +156,10 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    characters) as `--orchestrator-key-file <path>` (or
    `EPIGRAPH_ORCHESTRATOR_KEY_FILE`). The tool looks the key up with
    `GET /api/v1/agents?public_key=` before any write, and stops when no
-   agent holds it. It signs the PR node only when that agent is the PR's
-   orchestrator. Without the file, or for a PR whose orchestrator is another
+   agent holds it or the lookup is refused. When the server does not answer
+   the lookup (no answer, a 5xx, 408 or 429), it warns and goes on with an
+   unsigned PR node instead. It signs the PR node only when that agent is
+   the PR's orchestrator. Without the file, or for a PR whose orchestrator is another
    agent, the PR node carries an all-zero placeholder signature, and a
    server with `EPIGRAPH_REQUIRE_SIGNATURES` on refuses it. That is a known
    limit.

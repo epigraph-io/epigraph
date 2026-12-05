@@ -1904,27 +1904,50 @@ impl OrchestratorKey {
 
     /// Bind the key to the agent the server registered for it, through
     /// `GET /api/v1/agents?public_key=` (a read; `POST /agents` would
-    /// register a stray agent for a wrong key). A key no agent holds is an
-    /// error: the file is misconfigured.
+    /// register a stray agent for a wrong key).
+    ///
+    /// A misconfiguration stops the run before its first write: a key no
+    /// agent holds, a refused lookup (any other 4xx), or an answer that does
+    /// not parse. A TRANSIENT failure (no answer, a 5xx, 408 or 429) does not:
+    /// it warns and returns `Ok(None)`, so the run goes on with an unsigned PR
+    /// node, exactly as a run without the key file would. Where the server
+    /// requires packet signatures the PR node is then refused at submit and
+    /// the reconciler retries the PR; where it does not, the PR still ingests.
     async fn resolve(
         client: &reqwest::Client,
         endpoint: &str,
         signer: AgentSigner,
-    ) -> Result<Self, String> {
+    ) -> Result<Option<Self>, String> {
         let url = format!(
             "{endpoint}/api/v1/agents?public_key={}",
             hex::encode(signer.public_key())
         );
-        let resp = client
+        let resp = match client
             .get(&url)
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await
-            .map_err(|e| format!("orchestrator key lookup failed: {e}"))?;
-        if !resp.status().is_success() {
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                eprintln!(
+                    "warning: orchestrator key lookup failed ({e}): the PR node is unsigned \
+                     this run"
+                );
+                return Ok(None);
+            }
+        };
+        let status = resp.status();
+        if key_lookup_failure_is_transient(status) {
+            eprintln!(
+                "warning: orchestrator key lookup answered {status}: the PR node is unsigned \
+                 this run"
+            );
+            return Ok(None);
+        }
+        if !status.is_success() {
             return Err(format!(
-                "orchestrator key lookup {}: {}",
-                resp.status(),
+                "orchestrator key lookup {status}: {}",
                 resp.text().await.unwrap_or_default()
             ));
         }
@@ -1933,8 +1956,17 @@ impl OrchestratorKey {
             .await
             .map_err(|e| format!("decode orchestrator key lookup: {e}"))?;
         let agent_id = agent_id_from_key_lookup(&body)?;
-        Ok(Self { agent_id, signer })
+        Ok(Some(Self { agent_id, signer }))
     }
+}
+
+/// A lookup status that says nothing about the key file: the server is
+/// down, overloaded or slow, so the run degrades to an unsigned PR node
+/// instead of stopping ([`OrchestratorKey::resolve`]).
+fn key_lookup_failure_is_transient(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
 /// The agent id in a `GET /api/v1/agents?public_key=` answer (one item or
@@ -2446,20 +2478,24 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             .as_deref(),
     )?;
     let held_orchestrator = match orchestrator_signer {
-        Some(signer) => Some(OrchestratorKey::resolve(&client, &args.endpoint, signer).await?),
-        None => None,
+        Some(signer) => OrchestratorKey::resolve(&client, &args.endpoint, signer).await?,
+        None => {
+            eprintln!(
+                "warning: no --orchestrator-key-file: the PR node is unsigned and is \
+                 refused where EPIGRAPH_REQUIRE_SIGNATURES is on"
+            );
+            None
+        }
     };
-    match &held_orchestrator {
-        None => eprintln!(
-            "warning: no --orchestrator-key-file: the PR node is unsigned and is \
-             refused where EPIGRAPH_REQUIRE_SIGNATURES is on"
-        ),
-        Some(k) if k.agent_id != orchestrator_id => eprintln!(
+    if let Some(k) = held_orchestrator
+        .as_ref()
+        .filter(|k| k.agent_id != orchestrator_id)
+    {
+        eprintln!(
             "warning: the PR's orchestrator {orchestrator_id} is not the key file's agent {}: \
              the PR node is unsigned and is refused where EPIGRAPH_REQUIRE_SIGNATURES is on",
             k.agent_id
-        ),
-        Some(_) => {}
+        );
     }
 
     // 2) Repo root node, attributed to a fixed system agent (NOT the per-PR
