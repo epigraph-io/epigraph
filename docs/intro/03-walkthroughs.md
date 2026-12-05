@@ -159,7 +159,12 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    agent holds it or the lookup is refused. When the server does not answer
    the lookup (no answer, a 5xx, 408 or 429), it warns and goes on with an
    unsigned PR node instead. It signs the PR node only when that agent is
-   the PR's orchestrator. Without the file, or for a PR whose orchestrator is another
+   the PR's orchestrator. That agent must be registered with this key as an
+   ordinary Ed25519 signer (`key_kind` `ed25519`, e.g. by `POST /agents`
+   with the key's public half): the submit verifier reads only such a key,
+   so an agent made at OAuth sign-in (a placeholder `derived` key, for which
+   no seed exists) or a `seed-derived` agent can never be signed for. Without
+   the file, or for a PR whose orchestrator is another
    agent, the PR node carries an all-zero placeholder signature, and a
    server with `EPIGRAPH_REQUIRE_SIGNATURES` on refuses it. That is a known
    limit.

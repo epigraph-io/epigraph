@@ -33,7 +33,10 @@ with that agent's own Ed25519 seed (`ingest_git --orchestrator-key-file`), from 
 config's `orchestrator_key_file`, else the reconciler's own
 EPIGRAPH_ORCHESTRATOR_KEY_FILE. Without one, or for a PR whose orchestrator is
 another agent, the PR node goes unsigned, which a server with
-EPIGRAPH_REQUIRE_SIGNATURES on refuses.
+EPIGRAPH_REQUIRE_SIGNATURES on refuses. The orchestrator must be registered
+with that key as an ordinary Ed25519 signer (key_kind 'ed25519'): an agent made
+at OAuth sign-in has a placeholder key with no seed, and the submit verifier
+ignores 'derived' and 'seed-derived' keys, so neither can be signed for.
 """
 import argparse, datetime, json, logging, os, subprocess, sys, tempfile
 import tomllib
