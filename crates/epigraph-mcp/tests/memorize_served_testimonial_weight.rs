@@ -12,8 +12,12 @@
 //!
 //! # The condition under test
 //!
+//! Since backlog 331f7e57 the confidence `memorize` wires is an agent
+//! assessment, weighted by `[evidence_type_weights] agent_assessment` (shipped
+//! equal to `testimonial`), so that is the key the variant retunes.
+//!
 //! `CALIBRATION_PATH` names a full copy of the workspace `calibration.toml`
-//! with ONLY `testimonial` changed to [`VARIANT_TESTIMONIAL`], a value distinct
+//! with ONLY `agent_assessment` changed to [`VARIANT_TESTIMONIAL`], a value distinct
 //! from both the old literal (0.6) and the 0.5 unknown-type fallback. The
 //! served calibration is a process-wide `LazyLock`, so this file is its own
 //! test binary and [`serve_the_variant`] sets the variable before anything in
@@ -31,7 +35,9 @@ use common::*;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use epigraph_engine::calibration::{CalibrationConfig, CalibrationSource};
+use epigraph_engine::calibration::{
+    CalibrationConfig, CalibrationSource, AGENT_ASSESSMENT_EVIDENCE_TYPE,
+};
 use epigraph_mcp::tools;
 use epigraph_mcp::types::MemorizeParams;
 use sqlx::PgPool;
@@ -40,7 +46,7 @@ use uuid::Uuid;
 /// The literal `memorize` used to pass.
 const OLD_LITERAL: f64 = 0.6;
 
-/// The variant's `[evidence_type_weights] testimonial`.
+/// The variant's `[evidence_type_weights] agent_assessment`.
 const VARIANT_TESTIMONIAL: f64 = 0.37;
 
 /// Write the variant calibration once and point `CALIBRATION_PATH` at it,
@@ -63,9 +69,12 @@ fn serve_the_variant() -> &'static Path {
                     section = t.to_string();
                 }
                 let key = t.split('=').next().unwrap_or("").trim();
-                if section == "[evidence_type_weights]" && key == "testimonial" && t.contains('=') {
+                if section == "[evidence_type_weights]"
+                    && key == AGENT_ASSESSMENT_EVIDENCE_TYPE
+                    && t.contains('=')
+                {
                     replaced += 1;
-                    format!("testimonial = {VARIANT_TESTIMONIAL}")
+                    format!("{AGENT_ASSESSMENT_EVIDENCE_TYPE} = {VARIANT_TESTIMONIAL}")
                 } else {
                     line.to_string()
                 }
@@ -74,7 +83,7 @@ fn serve_the_variant() -> &'static Path {
             .join("\n");
         assert_eq!(
             replaced, 1,
-            "exactly one [evidence_type_weights] testimonial line"
+            "exactly one [evidence_type_weights] agent_assessment line"
         );
         let dir = std::env::temp_dir().join(format!("26a12f41-memorize-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create the variant directory");
@@ -88,10 +97,11 @@ fn serve_the_variant() -> &'static Path {
         &CalibrationSource::Path(path.clone()),
         "the process serves the variant file"
     );
-    let served = CalibrationConfig::cached().get_evidence_type_weight("testimony");
+    let served = epigraph_engine::calibration::agent_assessment_weight();
     assert!(
         (served - VARIANT_TESTIMONIAL).abs() < 1e-12,
-        "the served calibration weighs testimony at the variant {VARIANT_TESTIMONIAL}, got {served}"
+        "the served calibration weighs agent assessments at the variant \
+         {VARIANT_TESTIMONIAL}, got {served}"
     );
     assert!(
         (VARIANT_TESTIMONIAL - OLD_LITERAL).abs() > 1e-9
@@ -135,7 +145,7 @@ async fn memorize_weighs_testimony_from_the_served_calibration(pool: PgPool) {
     let want_truth = 0.8 * VARIANT_TESTIMONIAL;
     assert!(
         (truth - want_truth).abs() < 1e-9,
-        "memorize seeded truth_value {truth}, want 0.8 * the served testimonial weight \
+        "memorize seeded truth_value {truth}, want 0.8 * the served agent_assessment weight \
          = {want_truth} (0.8 * {OLD_LITERAL} = 0.48 is the removed literal)"
     );
     let rows: Vec<(Option<f64>, Option<String>)> = sqlx::query_as(
@@ -152,11 +162,14 @@ async fn memorize_weighs_testimony_from_the_served_calibration(pool: PgPool) {
         "exactly one auto_wire BBA for the memorized claim"
     );
     let (strength, evidence_type) = &rows[0];
-    assert_eq!(evidence_type.as_deref(), Some("testimonial"));
+    assert_eq!(
+        evidence_type.as_deref(),
+        Some(AGENT_ASSESSMENT_EVIDENCE_TYPE)
+    );
     let got = strength.expect("an auto_wire BBA stores its evidence-type weight");
     assert!(
         (got - VARIANT_TESTIMONIAL).abs() < 1e-9,
-        "memorize stored source_strength {got}, want the served testimonial weight \
+        "memorize stored source_strength {got}, want the served agent_assessment weight \
          {VARIANT_TESTIMONIAL} ({OLD_LITERAL} is the removed literal)"
     );
 

@@ -2422,14 +2422,16 @@ async fn walk_document(
 
         // Atoms (level 3) are the units we trust to carry CDST evidence.
         if planned.level == 3 {
-            ds_entries.push(BatchDsEntry {
-                claim_id: persisted_id,
+            // The methodology weight applies once, in the mass for a typed
+            // atom and as the fold's discount for an untyped one (331f7e57).
+            ds_entries.push(BatchDsEntry::ingest_atom(
+                persisted_id,
                 confidence,
                 weight,
-                evidence_type: planned.evidence_type.clone(),
+                planned.evidence_type.clone(),
                 // Declared labeled axis, or None for the binary frame (#222).
-                axis: planned.axis.clone(),
-            });
+                planned.axis.clone(),
+            ));
         }
 
         id_map.insert(planned.id, persisted_id);
