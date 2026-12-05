@@ -8,12 +8,12 @@
 -- author or the act's actor, which the guard admits; an older binary's act
 -- paths write the same shapes.
 --
--- WHAT GOES: the database's refusal (AUT02) of an `AUTHORED` edge an
--- application session inserts, or re-points onto, an agent it does not
--- write as. The
--- application's generic edge writers still refuse the relationship, but a
--- writer that skips that check (the staged promote, a raw INSERT on the
--- application role) can again credit any agent it can name.
+-- WHAT GOES: the database's refusal (AUT02) of an agent-sourced `AUTHORED`
+-- edge an application session inserts, or re-points onto, an agent it does
+-- not write as (both triggers and their function). The application's
+-- generic edge writers still refuse the relationship, but a writer that
+-- skips that check (a raw INSERT or UPDATE on the application role) can
+-- again credit any agent it can name.
 --
 -- WHAT IT LEAVES: every `edges` row (391 changed none); 391's
 -- `_sqlx_migrations` row. Re-introducing the guard is a NEW migration, never a

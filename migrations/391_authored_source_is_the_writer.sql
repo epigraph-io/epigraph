@@ -9,10 +9,11 @@
 -- convention routes, MCP `submit_claim` / `memorize` / `batch_submit_claims`),
 -- the workflow writes (`record_caller_authorship`: ingest, add_step, evolve)
 -- and the supersede act (its act edge, `properties.supersede_act`) write it.
--- Credit is read from it. Until now any edge writer could write one from any
--- agent it could name: `POST /api/v1/edges` admitted it from the caller or an
--- agent it operates, the staged promote from whatever the staged row said,
--- and a raw application INSERT from anybody. The application now refuses it
+-- Credit is read from it. Until now a generic edge writer could write one:
+-- `POST /api/v1/edges` admitted it from the caller or an agent it operates
+-- (the staged promote already refuses every agent-credit edge,
+-- `staged_provenance_refusal_sql`), and a raw application INSERT or UPDATE
+-- could name anybody. The application now refuses it
 -- on every generic edge writer (`epigraph_db::authored_act_only_refusal`,
 -- AUT01); this migration is the database half: an application session writes
 -- an `AUTHORED` edge only from the agent it is writing as.

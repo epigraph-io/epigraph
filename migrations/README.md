@@ -6155,7 +6155,10 @@ the commit that closes it. No block is open.
   e.target_id WHERE e.relationship = 'AUTHORED' AND e.source_type = 'agent' AND
   e.source_id IS DISTINCT FROM c.agent_id AND NOT (e.properties ? 'supersede_act') GROUP BY 1`
   (rows with no `tool` are the generic writers'; the workflow writes, the novelty gate and the
-  provenance route legitimately differ from the claim's author). Pinned by
+  provenance route legitimately differ from the claim's author). Accepted behaviour change: a
+  public `POST /api/v1/claims` resubmit by its author that dedups onto a SUCCESSOR (a claim naming
+  `supersedes`) no longer gets its best-effort post-commit `AUTHORED` edge (the unstamped pool has
+  no principal and arm (d) excludes successors); the claim itself is unaffected. Pinned by
   `epigraph-db/tests/authored_source_guard.rs` (forged source refused on the app role in every
   spelling, the operator arm live and retired, the unstamped author arm and its successor
   exclusion, the supersede act on a borrowed stamp inside a savepoint and its freshness, the

@@ -753,8 +753,10 @@ pub struct NeighborhoodResponse {
 ///   name: only the act that writes or restates a claim writes it
 ///   (`epigraph_db::AUTHORED_ACT_ONLY_REFUSAL`, AUT01, 400)
 /// - an edge that credits an agent with content, in either direction
-///   (`epigraph_db::credited_agent_end`: `asserts` / `generated` FROM an
-///   agent; `attributed_to` / `authored_by` /
+///   (`epigraph_db::credited_agent_end`: `asserts` / `authored` /
+///   `generated` FROM an agent, in any case, though every spelling of
+///   `AUTHORED` but the lower-case one is refused above; `attributed_to` /
+///   `authored_by` /
 ///   `ORIGINATED_BY` / `AMPLIFIED_BY` / `GENERATED_BY` / `interpreted_by`
 ///   ONTO one) only from that agent or the human operating it through a live
 ///   binding (403 otherwise)
