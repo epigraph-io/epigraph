@@ -609,14 +609,18 @@ async fn wire_ds_after_ingest(
         .claims
         .iter()
         .filter(|c| c.level == 3 && inserted_ids.contains(&c.id))
-        .map(|c| ds_auto::BatchDsEntry {
-            claim_id: c.id,
-            confidence: c.confidence.clamp(0.0, 1.0),
-            weight: epigraph_core::Methodology::Extraction.weight_modifier(),
-            evidence_type: c.evidence_type.clone(),
-            // Workflow steps carry no axis declaration; the workflow builder
-            // always plans `axis: None`, so this is the binary frame (#222).
-            axis: c.axis.clone(),
+        .map(|c| {
+            // Same rule as the document path: the methodology weight applies
+            // once (backlog 331f7e57). Workflow steps carry no axis
+            // declaration; the builder always plans `axis: None`, so this is
+            // the binary frame (#222).
+            ds_auto::BatchDsEntry::ingest_atom(
+                c.id,
+                c.confidence,
+                epigraph_core::Methodology::Extraction.weight_modifier(),
+                c.evidence_type.clone(),
+                c.axis.clone(),
+            )
         })
         .collect();
     if !ds_entries.is_empty() {

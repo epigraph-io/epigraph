@@ -134,6 +134,50 @@ pub struct BatchDsEntry {
     pub axis: Option<epigraph_ingest::common::plan::PlannedAxis>,
 }
 
+impl BatchDsEntry {
+    /// The entry for an ingest-plan atom (`ingest_document*`, `ingest_workflow`):
+    /// a planned `confidence` under a methodology whose weight modifier is
+    /// `methodology_weight`. The methodology weight is a factor of its own,
+    /// distinct from the evidence-type weight, and this applies it to the atom
+    /// exactly once (backlog 331f7e57):
+    ///
+    /// - typed atom: in the mass, `m = c x w_meth`; the fold then discounts by
+    ///   the calibrated evidence-type weight, so `Bel = c x w_meth x w_type`
+    ///   (two different factors, each applied once).
+    /// - untyped atom: as the fold's discount, `source_strength = w_meth`, with
+    ///   `m = c`, so `Bel = c x w_meth` (never `c x w_meth^2`).
+    ///
+    /// `source_strength` is bounded to `[0, 1]` (a reliability above 1 is not a
+    /// reliability), so the part of a modifier above 1 (deductive, formal
+    /// proof) is in the mass on both arms; the builder caps the mass.
+    #[must_use]
+    pub fn ingest_atom(
+        claim_id: Uuid,
+        confidence: f64,
+        methodology_weight: f64,
+        evidence_type: Option<String>,
+        axis: Option<epigraph_ingest::common::plan::PlannedAxis>,
+    ) -> Self {
+        let confidence = confidence.clamp(0.0, 1.0);
+        let weight = methodology_weight.clamp(0.0, 1.0);
+        // The share of the modifier the fold will NOT apply: all of it for a
+        // typed atom (the fold applies the type weight instead), only the part
+        // above 1 for an untyped one (the fold applies `weight`).
+        let in_mass = if evidence_type.is_some() {
+            methodology_weight
+        } else {
+            methodology_weight.max(1.0)
+        };
+        Self {
+            claim_id,
+            confidence: (confidence * in_mass).clamp(0.0, 1.0),
+            weight,
+            evidence_type,
+            axis,
+        }
+    }
+}
+
 /// Canonical binary frame name.
 const BINARY_FRAME_NAME: &str = "binary_truth";
 /// Hypotheses for the canonical binary frame.
@@ -1421,6 +1465,52 @@ mod tests {
             let (bel, _, _, _, _) = compute_measures_on_index(&bba, idx);
             assert!((bel - 0.6).abs() < 1e-12, "index {idx} gave Bel {bel}");
         }
+    }
+
+    /// An ingest atom's methodology weight lands in exactly one place: the
+    /// mass for a typed atom (the fold applies the type weight), the stored
+    /// discount for an untyped one (the fold applies it from there).
+    #[test]
+    fn ingest_atom_applies_the_methodology_weight_once() {
+        let id = Uuid::new_v4();
+        let typed = BatchDsEntry::ingest_atom(id, 0.8, 0.75, Some("empirical".into()), None);
+        assert!(
+            (typed.confidence - 0.6).abs() < 1e-12,
+            "typed atom: m = c x w_meth = 0.6, got {}",
+            typed.confidence
+        );
+        assert!((typed.weight - 0.75).abs() < 1e-12);
+
+        let untyped = BatchDsEntry::ingest_atom(id, 0.8, 0.75, None, None);
+        assert!(
+            (untyped.confidence - 0.8).abs() < 1e-12,
+            "untyped atom: m = c (the fold discounts by w_meth), got {}",
+            untyped.confidence
+        );
+        assert!((untyped.weight - 0.75).abs() < 1e-12);
+    }
+
+    /// A modifier above 1 (deductive 1.1) is never stored as a reliability;
+    /// its excess stays in the mass on both arms, so the atom's product is
+    /// `c x w_meth` whether or not it is typed (before the type weight).
+    #[test]
+    fn ingest_atom_bounds_the_stored_reliability() {
+        let id = Uuid::new_v4();
+        for etype in [Some("logical".to_string()), None] {
+            let e = BatchDsEntry::ingest_atom(id, 0.5, 1.1, etype.clone(), None);
+            assert!(
+                (e.weight - 1.0).abs() < 1e-12,
+                "{etype:?}: source_strength {}",
+                e.weight
+            );
+            assert!(
+                (e.confidence - 0.55).abs() < 1e-12,
+                "{etype:?}: mass {}",
+                e.confidence
+            );
+        }
+        let capped = BatchDsEntry::ingest_atom(id, 0.95, 1.2, None, None);
+        assert!(capped.confidence <= 1.0, "mass {}", capped.confidence);
     }
 
     /// An index outside the frame is a construction error, not a silent
