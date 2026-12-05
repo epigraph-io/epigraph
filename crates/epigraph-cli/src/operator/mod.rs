@@ -194,6 +194,28 @@
 //!   ingest provenance), re-pointing each work's `asserts` edges and ingest
 //!   records with their markers kept; `reverse-split-paper` undoes it.
 //!
+//! And a report-only data-quality screen (backlog a784836c; see
+//! [`hallucination_screen`]):
+//!
+//! * `hallucination-screen orphans --viewer <agent>` — the current claims
+//!   with BetP above 0.8 and no in-force `corroborates` edge the viewer can
+//!   read, as deterministic JSON keyed by the run date; one READ ONLY
+//!   transaction, no writes.
+//!
+//! And a duplicate paper row (backlog ab6aa8f4; see [`merge_papers`]):
+//!
+//! * `merge-papers --duplicate <id> --canonical <id>` — fold a second row of
+//!   one document in one scope into its canonical row: every edge naming it
+//!   re-pointed, its ingest records copied, the duplicate re-keyed to a
+//!   retired key through 376's audited definer, with a manifest and an audit
+//!   row; `reverse-merge-papers` undoes it.
+//!
+//! And a paper's title and journal (backlog 75b37199; see [`paper_correct`]):
+//!
+//! * `paper-correct --paper <id> [--title T] [--journal J] --reason R` — call
+//!   migration 376's audited definer `epigraph_correct_paper_metadata`; the
+//!   dry run calls it and rolls back.
+//!
 //! And the declared per-agent write scopes (migration 356, backlog 4331effc;
 //! see [`agent_scopes`]):
 //!
@@ -251,11 +273,14 @@ pub mod elevation;
 pub mod evidence_edges;
 pub mod factor_audit;
 pub mod group_role;
+pub mod hallucination_screen;
 pub mod hide;
 pub mod human;
 pub mod legacy;
 pub mod link;
 pub mod manifest;
+pub mod merge_papers;
+pub mod paper_correct;
 pub mod passkey;
 pub mod privatization;
 pub mod reciprocal_edges;
