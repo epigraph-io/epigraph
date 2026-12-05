@@ -196,7 +196,7 @@ pub use claim::{
     SweepCandidate, UnmarkedDuplicate, CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES,
     DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY,
     DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS, RESERVED_EDGE_PROPERTIES,
-    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_TOOLS,
+    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
 };
 pub use claim_context::{
     ClaimContextRepository, ContextClaimRow, ContextEdgeRow, ContextEdgeTally, ContextPage,
@@ -216,7 +216,7 @@ pub use claim_ingest::{
     INGEST_ONLY_REFUSAL, INGEST_RECORD_KEYS_RESERVED, INGEST_RECORD_RELATIONSHIP,
     OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
-pub use claim_ingest::{INGEST_AUTHORS_PROPERTY, MAX_RECORDED_AUTHORS};
+pub use claim_ingest::{INGEST_AUTHORS_PROPERTY, INGEST_RECORD_SETTING, MAX_RECORDED_AUTHORS};
 pub use claim_retraction::{
     Retraction, RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
 };
@@ -275,8 +275,9 @@ pub use graph_view::{
 };
 pub use ingest_written::{
     create_ingest_written_edge_if_absent_conn, ingest_written_by_sql, ingest_written_edge_sql,
-    same_ingest_sql, without_ingest_marker, INGEST_WRITTEN_BY_FIELD, INGEST_WRITTEN_KEY_RESERVED,
-    INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING, INGEST_WRITTEN_SHAPES,
+    same_ingest_sql, without_ingest_marker, INGEST_AUTHORSHIP_SETTING, INGEST_WRITTEN_BY_FIELD,
+    INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING,
+    INGEST_WRITTEN_SHAPES,
 };
 pub use learning_event::{LearningEventRepository, LearningEventRow};
 pub use lineage::LineageRepository;

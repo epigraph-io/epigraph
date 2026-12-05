@@ -3436,6 +3436,23 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          nothing a viewer could filter; the walk spends its viewer on the stamp.",
     ),
     (
+        "claim_ingest.rs",
+        "declare_ingest_record",
+        "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \
+         `INGEST_RECORD_SETTING` (set_config(..., true)) on the caller's connection (backlog \
+         9fbd69f7); touches no table, so there is nothing a viewer could filter. Called only \
+         around the document ingest record's own INSERT (record_signed_conn).",
+    ),
+    (
+        "claim.rs",
+        "declare_supersede_act",
+        "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \
+         `SUPERSEDE_ACT_SETTING` (set_config(..., true)) on the caller's connection (backlog \
+         9fbd69f7); touches no table, so there is nothing a viewer could filter. Called only \
+         around the supersede act's act-edge INSERT (supersede_act_conn), in a savepoint of \
+         its own.",
+    ),
+    (
         "ingest_written.rs",
         "declare_ingest_written",
         "SESSION SETTING. Sets or clears migration 198's transaction-local declaration \

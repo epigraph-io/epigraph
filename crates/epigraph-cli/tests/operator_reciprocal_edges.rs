@@ -115,6 +115,14 @@ async fn paper(pool: &PgPool, key: &str, props: serde_json::Value) -> Uuid {
 }
 
 async fn ingested(pool: &PgPool, paper: Uuid, claim: Uuid, created: bool, at: &str) {
+    // Declared as the record's writer declares it (migration 399 admits the
+    // record's keys only so).
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+        .bind(epigraph_db::INGEST_RECORD_SETTING)
+        .execute(&mut *tx)
+        .await
+        .expect("declare the ingest record's writer");
     sqlx::query(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
                             properties, created_at) \
@@ -125,9 +133,10 @@ async fn ingested(pool: &PgPool, paper: Uuid, claim: Uuid, created: bool, at: &s
     .bind(claim)
     .bind(created)
     .bind(at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .expect("ingested_claim record");
+    tx.commit().await.expect("commit");
 }
 
 async fn in_force(pool: &PgPool, id: Uuid) -> bool {

@@ -6426,6 +6426,61 @@ the commit that closes it. No block is open.
   text)')` must print `ec943302627b18b1bf680997cf435ae9` (267's body); any other value means 398
   refuses (`55000`, nothing changed). **Applied to throwaway databases only, NOT to any deployed
   database.**
+- **399**: `edges_reserved_act_keys_guard` (backlog 9fbd69f7, follow-up of 69c78f9a/369). The
+  remaining `epigraph_db::RESERVED_EDGE_PROPERTIES` keys get a database refusal, on 369's model
+  (one SECURITY INVOKER BEFORE INSERT OR UPDATE row trigger on `edges`, fired by its WHEN clause
+  only for a row whose NEW `properties` carry a key; its own function, sharing none with 198, 369 or
+  391). A key is WRITTEN by an INSERT carrying it (any value, JSON null included, any relationship)
+  or an UPDATE that adds it or changes its value; a written key is refused (42501) unless its owning
+  act declared its transaction-local setting: `supersede_act` under `epigraph.supersede_act_edge`
+  (`REK01`; declared only around `ClaimRepository::supersede_act_conn`'s act-edge INSERT, so every
+  supersede path: REST, MCP and its `claims:admin` borrow, `custodial-supersede`);
+  `created_claim`, `ingest_authors` and `ingested_by` under `epigraph.ingest_record_edge` (`REK02`;
+  only `ClaimIngestRepository::record_signed_conn`, which the document walk and the ingest-marker
+  backfill call); `ingested_by` and `replaces_author` under `epigraph.ingest_authorship_edge`
+  (`REK03` on an `agent -authored-> paper` row; only `create_ingest_written_edge_if_absent_conn`,
+  and only for that shape, so a key smuggled into the walk's other marked edges is refused). Each
+  writer declares inside a savepoint of its own and clears it after its INSERT. As in 369 the
+  setting is the gate, not the row's shape. A move arm refuses an undeclared UPDATE that re-points
+  (endpoints or relationship) an act edge whose marker names a supersede path
+  (`SUPERSEDE_ACT_TOOLS`); every re-point cascade already excludes exactly those rows. Every other
+  UPDATE passes: one that keeps the keys' values (tenancy re-meets, retractions, the countersign's
+  labels, `merge-papers`' re-point of ingest records, a merge of other properties) or drops a key.
+  The ingest keys get no move arm (`merge-papers` must pass); a moved record loses 198's marker and
+  stops counting for `ClaimIngestRepository`, but two operator tools read `created_claim` without
+  the marker (the reciprocal-edges rule's paper choice, the ingest-marker backfill's skip), so an
+  undeclared re-point of a record can still steer those two heuristics. No privileged arm.
+  **Known limit:** a setting is not a privilege; any database login can set one
+  itself, so the guarantee is against every writer that does not declare itself the act, not a
+  deliberate forger holding a login. `REK01`-`REK03` are listed REDACTED in
+  `refusal_code_coverage.rs` (the application layer answers the keys first). Existing rows are
+  untouched. Pinned by `epigraph-db/tests/reserved_act_keys_edges_guard.rs` (per key: an undeclared
+  INSERT refused on the app role and the harness, JSON null included, and under another act's
+  setting; `EdgeRepository::create` too; declared admitted; an UPDATE adding or changing a key
+  refused, keeping or dropping it admitted; an act edge's re-point refused, a non-act keyed row's
+  admitted; the supersede act on both tools, the ingest record writer and the authorship writer
+  still write, and no declaration outlives its INSERT; a smuggled `replaces_author` on an
+  ingest-written `asserts` refused). Undo: `docs/runbooks/399-undo.sql`. **Deploy window:**
+  migrate, then roll the binaries of this change. Between the two, an OLDER binary's supersede act
+  (HTTP, MCP, `custodial-supersede`) is refused `REK01` and its document ingest (MCP
+  `ingest_document*`, the CLI's `ingest-document` and the ingest-marker backfill) `REK02`/`REK03`
+  (42501, nothing written): pause those writers for the window. A binary of this change runs on a
+  database below 399 unchanged (its declarations are unread settings). A document extraction whose
+  plan edges carry one of the keys now fails that ingest (42501), as one carrying `dedup` has since
+  369. **Measure** (rows a writer forged before the guard, left in place; each a candidate to
+  inspect, not proof): act markers off the act's shape or naming no supersede path, `SELECT e.id
+  FROM edges e WHERE e.properties ? 'supersede_act' AND (e.source_type <> 'agent' OR e.relationship
+  <> 'AUTHORED' OR e.target_type <> 'claim' OR e.properties ->> 'supersede_act' NOT IN
+  ('supersede_claim', 'custodial-supersede'));` ingest-record keys off a record, `SELECT e.id,
+  e.relationship FROM edges e WHERE (e.properties ?| ARRAY['created_claim', 'ingest_authors'] AND
+  e.relationship <> 'ingested_claim') OR (e.properties ? 'ingested_by' AND e.relationship NOT IN
+  ('ingested_claim', 'authored'));` records whose `ingested_by` is not their marker's principal,
+  `SELECT e.id FROM edges e WHERE e.relationship = 'ingested_claim' AND e.properties ?
+  'ingest_written' AND e.properties ->> 'ingested_by' IS DISTINCT FROM e.properties ->
+  'ingest_written' ->> 'by';` and `replaces_author` off a marked authorship, `SELECT e.id FROM edges
+  e WHERE e.properties ? 'replaces_author' AND NOT (e.relationship = 'authored' AND e.properties ?
+  'ingest_written');` retract (`valid_to = now()`) or drop the key from each forged row. **Applied
+  to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
