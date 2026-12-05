@@ -264,6 +264,13 @@ const REDACTED: &[(&[&str], &str)] = &[
         "operator link retirement and its retire-only guard",
     ),
     (
+        &["OPW01", "OPW02", "OPW03"],
+        "migration 392's guards on an operated agent's team-grant write (a claim column \
+         outside labels and belief; an undeclared belief change while 370's scopes are \
+         armed; a BBA re-attributed); a coded 42501 the MCP label and patch paths pass through as the caller's \
+         text",
+    ),
+    (
         &["RDR01", "RDR02"],
         "the unauthenticated reader key and membership reservations",
     ),

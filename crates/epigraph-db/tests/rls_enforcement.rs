@@ -1588,6 +1588,14 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
         // a live ADMIN member of, so an arm naming it is session-derived
         // (`elevated_access.rs` pins who reads through it).
         "epigraph_admin_group_ids",
+        // 392's operator arm (`*_operator_team_insert` / `*_update`).
+        // Principal-bound (its one argument is a constant list of 370 scope
+        // classes, never an agent): it returns the teams the live human
+        // operator of `epigraph_principal_id()` writes, through that
+        // principal's own live operator link, so an arm naming it is
+        // session-derived (`operated_agent_team_writer_grant.rs` pins who it
+        // admits).
+        "epigraph_session_operator_teams",
     ];
     // ARMS — not policies — that are row-only BY DESIGN, each with the reason.
     //
@@ -1598,6 +1606,23 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
     // the same "the exemption is broader than the thing exempted" mistake the
     // policies themselves made. An entry here excuses exactly one arm.
     const ROW_ONLY_BY_DESIGN: &[(&str, &str, &str)] = &[
+        (
+            "mass_functions_operator_team_insert",
+            "truth_value_seed",
+            "392's attribution arm: it says WHOSE id a BBA the operator arm admits may carry \
+             (the claim author's truth-value seed, beside the sibling `source_agent_id = \
+             epigraph_principal_id()` arm), and grants nothing alone. The whole attribution \
+             disjunction is AND-ed with the team arm keyed on \
+             `epigraph_session_operator_teams`, which the coarse ' OR ' split cannot see.",
+        ),
+        (
+            "mass_functions_operator_team_insert",
+            "edge_factor",
+            "392's attribution arm for an epistemic edge's factor BBA (filed under the edge's \
+             source claim's author, `link_epistemic`'s convention for every writer): it says \
+             whose id the BBA may carry and grants nothing alone; it is AND-ed with the team \
+             arm keyed on `epigraph_session_operator_teams`.",
+        ),
         (
             "agents_identity",
             "true",
