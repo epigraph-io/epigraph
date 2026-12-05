@@ -1274,15 +1274,19 @@ async fn template_bba(pool: &PgPool, claim: Uuid, source: Uuid) {
 }
 
 /// A claim whose every BBA was retracted before the retract path learned to
-/// vacate (ruling R-80) still serves the retracted fold. The recompute gives
-/// it the explicit vacuous cache the retraction would give it today (Bel 0,
-/// Pl 1, BetP .5, `binary_truth`, `not_enough_info`; never NULL), records
-/// the change in the wave file and reports it, and the restore puts the
-/// stale value back. Beside it, in the same run, the claims the vacate is not
-/// for keep what they had: one that never had a BBA (residue, SPEC §10.5),
-/// one whose only retracted row is the ingest template, and a compound whose
-/// every BBA is retracted (its belief is a query over its leaves). A claim
-/// with one retracted and one live BBA is refolded, not vacated.
+/// vacate still serves the retracted fold. The recompute gives it the
+/// explicit vacuous cache the retraction would give it today (Bel 0, Pl 1,
+/// BetP .5, `binary_truth`, `not_enough_info`; never NULL), records the
+/// change in the wave file and reports it, and the restore puts the recorded
+/// stale columns back. So does a claim whose retracted real BBA sits beside
+/// a live ingest template (the template owns no cache). Beside them, in the
+/// same run, the claims the vacate is not for keep what they had: one that
+/// never had a BBA (residue, SPEC §10.5), one whose only retracted row is the
+/// ingest template, a compound whose every BBA is retracted (its belief is a
+/// query over its leaves), and one whose last BBA was retracted but that
+/// holds no cache (a vacuous value where there was none would tell readers
+/// an unseen BBA exists). A claim with one retracted and one live BBA is
+/// refolded, not vacated.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_claim_whose_last_bba_was_retracted_is_vacated_recorded_and_restorable(pool: PgPool) {
     let db = fixture::database_url_for(&pool).await;
@@ -1333,8 +1337,46 @@ async fn a_claim_whose_last_bba_was_retracted_is_vacated_recorded_and_restorable
     retract_from(&pool, mixed, owner).await;
     let mixed_before = set_sentinel(&pool, mixed, f, 0.04).await;
 
+    // Its last real BBA retracted, a live ingest template left: vacated.
+    let with_template = claim(&pool, owner).await;
+    bba(&pool, with_template, f, owner, 0.8).await;
+    template_bba(&pool, with_template, other).await;
+    retract_from(&pool, with_template, owner).await;
+    let with_template_before = set_sentinel(&pool, with_template, f, 0.05).await;
+
+    // Its last BBA retracted, but no cache: none is created.
+    let uncached = claim(&pool, owner).await;
+    bba(&pool, uncached, f, owner, 0.8).await;
+    retract_from(&pool, uncached, owner).await;
+    sqlx::query(
+        "UPDATE claims SET belief = NULL, plausibility = NULL, pignistic_prob = NULL, \
+                mass_on_empty = NULL, mass_on_missing = NULL, belief_frame_id = NULL, \
+                classification = NULL \
+          WHERE id = $1",
+    )
+    .bind(uncached)
+    .execute(&pool)
+    .await
+    .expect("clear the cache");
+    let uncached_before = cache(&pool, uncached).await;
+    assert!(
+        uncached_before.belief.is_none() && uncached_before.plausibility.is_none(),
+        "PREMISE: the uncached claim holds a cache: {uncached_before:?}"
+    );
+
     let wave = dir.join("wave.jsonl");
-    let list = write_ids(&dir, &[lonely, never, template, compound, mixed]);
+    let list = write_ids(
+        &dir,
+        &[
+            lonely,
+            never,
+            template,
+            compound,
+            mixed,
+            with_template,
+            uncached,
+        ],
+    );
     let r = run(
         RECOMPUTE,
         &dir,
@@ -1356,6 +1398,17 @@ async fn a_claim_whose_last_bba_was_retracted_is_vacated_recorded_and_restorable
             classification: Some("not_enough_info".to_string()),
         },
         "a claim whose last BBA was retracted kept its stale cache (was {lonely_before:?})"
+    );
+    assert_eq!(
+        cache(&pool, with_template).await,
+        vacated,
+        "a claim whose last real BBA was retracted beside a live ingest template was not \
+         vacated (was {with_template_before:?})"
+    );
+    assert_eq!(
+        cache(&pool, uncached).await,
+        uncached_before,
+        "a claim with no cache was given one"
     );
     assert_eq!(
         cache(&pool, never).await,
@@ -1382,8 +1435,8 @@ async fn a_claim_whose_last_bba_was_retracted_is_vacated_recorded_and_restorable
     );
     assert_eq!(
         r.count("vacated"),
-        1,
-        "the run reports exactly the one vacated claim\nstdout: {}",
+        2,
+        "the run reports exactly the two vacated claims\nstdout: {}",
         r.stdout
     );
 
@@ -1396,8 +1449,8 @@ async fn a_claim_whose_last_bba_was_retracted_is_vacated_recorded_and_restorable
     assert_eq!(rec.written, vacated, "`written` is not the vacuous cache");
     assert_eq!(
         records.len(),
-        2,
-        "one record each for the vacated and the refolded claim: {records:?}"
+        3,
+        "one record each for the two vacated and the refolded claim: {records:?}"
     );
 
     let r = run(RESTORE, &dir, &db, &["--from", s(&wave)]);
