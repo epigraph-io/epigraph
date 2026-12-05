@@ -789,6 +789,7 @@ async fn the_workflow_writers_attest_every_edge_they_write(pool: PgPool) {
                     extraction: workflow("sw-wf", generation),
                     tenancy: None,
                     embed: None,
+                    force_new: None,
                 },
                 None,
             )
@@ -876,6 +877,7 @@ async fn a_callers_workflow_edges_are_signed_by_the_server_not_the_caller(pool: 
             extraction: workflow("sw-wf-caller", 0),
             tenancy: Some(common::public_tenancy_for(&viewer)),
             embed: None,
+            force_new: None,
         },
         Some(&token),
     )

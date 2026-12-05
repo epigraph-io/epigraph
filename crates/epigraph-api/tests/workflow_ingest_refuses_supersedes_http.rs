@@ -133,6 +133,7 @@ async fn ingest(
             extraction: extraction(canonical, relationship),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         }),
     )
     .await

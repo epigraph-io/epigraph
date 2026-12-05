@@ -162,6 +162,7 @@ async fn ingest_and_read_metadata(pool: &PgPool, tags: Value, metadata: Option<V
             extraction,
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         },
         Some(&token),
     )

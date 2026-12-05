@@ -1538,6 +1538,18 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::search_hierarchical_by_text",
         ],
     ),
+    // authority: `epigraph_ingest_executor::lineage_name_taken_conn`, on a
+    // transaction stamped from the handler's viewer (`begin_caller_workflow_tx`,
+    // viewed) and rolled back: whether the ingest's canonical_name already
+    // names a lineage (a stamped head lookup and the hidden-rows boolean), so
+    // an ingest that cannot match sends no goal text to the embedder (backlog
+    // 1e56802f). One boolean, reported to nobody; the match itself
+    // (`matching_workflow_conn`) is handed the viewer.
+    (
+        "workflows.rs",
+        "ingest_goal_match",
+        &["epigraph_ingest_executor::lineage_name_taken_conn"],
+    ),
     // write: the ingest runs AS THE CALLER, on a transaction stamped from the
     // handler's viewer (`begin_caller_workflow_tx`, viewed), as do the
     // post-commit embeds; the authorship edges name that principal.

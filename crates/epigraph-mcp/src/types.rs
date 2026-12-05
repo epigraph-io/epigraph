@@ -1447,10 +1447,16 @@ pub struct IngestWorkflowParams {
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
 
     #[schemars(
-        description = "Whether to embed the created claims and the workflow goal (default true). false sends no text to the embedding provider and stores no vector, so the claims stay out of semantic recall and semantic dedup. false is stored on the workflow: later generations, add_step and evolve_step embed nothing either."
+        description = "Whether to embed the created claims and the workflow goal (default true). false sends no text to the embedding provider and stores no vector, so the claims stay out of semantic recall and semantic dedup. false is stored on the workflow: later generations, add_step and evolve_step embed nothing either. false also skips the existing-workflow goal match (see force_new), which needs the goal's embedding."
     )]
     #[serde(default)]
     pub embed: Option<bool>,
+
+    #[schemars(
+        description = "Mint a new lineage even when an existing hierarchical workflow has a near-identical goal (default false). Applies to an ingest that would start a new lineage: no parent_canonical_name, and a canonical_name that names no workflow yet. Without force_new, such an ingest whose goal embedding is at least 0.90 cosine-similar to a live workflow's goal under a DIFFERENT canonical_name stores nothing and returns the head of that workflow's lineage with matched_existing=true, its similarity and a hint to evolve it with improve_workflow_hierarchy instead (the rule store_workflow applies). Only a workflow in exactly the tenancy this ingest would use is matched: the declared tenancy, else the private default a new lineage gets; a public or other-group plan you can merely read is never matched. An ingest of an existing canonical_name (a re-ingest or a new generation) is never matched."
+    )]
+    #[serde(default)]
+    pub force_new: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

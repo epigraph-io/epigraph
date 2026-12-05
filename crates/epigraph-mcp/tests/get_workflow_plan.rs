@@ -48,6 +48,7 @@ async fn ingest_vectors(
             extraction,
             tenancy: Some(common::public_tenancy_for(viewer)),
             embed: None,
+            force_new: None,
         },
         Some(token),
     )

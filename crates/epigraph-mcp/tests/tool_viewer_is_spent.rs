@@ -1974,6 +1974,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "improve_workflow_hierarchy_via_pool",
         &["WorkflowRepository::max_generation_by_canonical"],
     ),
+    // opener: `claim_helper::begin_caller_workflow_tx`, the caller's own stamp, rolled back
+    // after the read. authority: `epigraph_ingest_executor::lineage_name_taken_conn`, whether
+    // the ingest's canonical_name already names a lineage (a stamped head lookup and the
+    // hidden-rows boolean), read so an ingest that cannot match sends no goal text to the
+    // embedder (backlog 1e56802f); it answers one boolean and reports nothing. The match
+    // itself is `workflows::matching_workflow`, handed the viewer.
+    (
+        "workflow_ingest.rs",
+        "ingest_goal_match",
+        &[
+            "claim_helper::begin_caller_workflow_tx",
+            "epigraph_ingest_executor::lineage_name_taken_conn",
+        ],
+    ),
     // stamped: `WorkflowRepository::max_generation_by_canonical`, on the caller's `read_as`
     // (a server with no ScopedPool is refused there; backlog 4cbd4192 removed the raw-pool
     // fallback).

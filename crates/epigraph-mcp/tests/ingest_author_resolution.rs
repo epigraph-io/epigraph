@@ -1357,6 +1357,7 @@ async fn workflow_ingest_refuses_an_author_agent_id(pool: PgPool) {
             ),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         },
         Some(&auth),
     )
@@ -1376,6 +1377,7 @@ async fn workflow_ingest_refuses_an_author_agent_id(pool: PgPool) {
             extraction: workflow("author-wf-control", json!([{"name": "A Designer"}])),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         },
         Some(&auth),
     )
