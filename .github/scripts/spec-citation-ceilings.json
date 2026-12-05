@@ -101,5 +101,7 @@
   "crates/epigraph-mcp/tests/supersede_cascade_retired_source_inert.rs": 3,
   "crates/epigraph-mcp/tests/supersede_coded_denials.rs": 1,
   "crates/epigraph-mcp/tests/supersede_refusal_codes_mcp.rs": 1,
-  "crates/epigraph-mcp/tests/supersedes_act_only.rs": 1
+  "crates/epigraph-mcp/tests/supersedes_act_only.rs": 1,
+  "migrations/193_claim_is_compound_definer.sql": 1,
+  "migrations/262_stop_decomposes_to_factor_mint.sql": 2
 }

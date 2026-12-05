@@ -1,5 +1,6 @@
 """Tests for .github/scripts/spec-citation-ratchet.py: no new `SPEC §`
-citations under crates/, and the per-file ceilings only go down.
+citations under crates/ or migrations/, and the per-file ceilings only go
+down.
 
 Run from the repository root (the `plan` job does):
 
@@ -44,7 +45,7 @@ class CountText(unittest.TestCase):
         self.assertEqual(lint.count_text("// (SPEC§7.1)\n"), 1)
 
     def test_citation_wrapped_across_comment_lines_counts(self):
-        for marker in ("//", "///", "//!", "#", " *"):
+        for marker in ("//", "///", "//!", "#", " *", "--"):
             text = "    " + marker + " the fixes (supersede SPEC\n    " + marker + " §11 K3), shared\n"
             self.assertEqual(lint.count_text(text), 1, marker)
 
@@ -98,14 +99,28 @@ class Scan(unittest.TestCase):
                 f.write(text)
         return d
 
-    def test_only_crates_is_scanned(self):
+    def test_only_crates_and_migrations_are_scanned(self):
         root = self.tree({
             "crates/a/src/x.rs": "// (" + S + "3.3)\n",
             "crates/a/Cargo.toml": "# (" + S + "1)\n",
+            "migrations/900_x.sql": "-- header (" + S + "6.2)\n",
+            "migrations/README.md": "- **900**: x (" + S + "6.2)\n",
             "docs/notes.md": S + "3.3\n",
             "scripts/x.py": "# " + S + "1\n",
         })
-        self.assertEqual(lint.counts(root), {"crates/a/Cargo.toml": 1, "crates/a/src/x.rs": 1})
+        self.assertEqual(lint.counts(root), {
+            "crates/a/Cargo.toml": 1,
+            "crates/a/src/x.rs": 1,
+            "migrations/900_x.sql": 1,
+            "migrations/README.md": 1,
+        })
+
+    def test_a_new_migration_citation_fails(self):
+        root = self.tree({"migrations/900_x.sql": "-- fine\n"})
+        self.assertEqual(lint.scan(root, {}), [])
+        with open(os.path.join(root, "migrations/901_y.sql"), "w") as f:
+            f.write("-- a decomposition is not a coupling (SPEC\n-- §6.2)\n")
+        self.assertEqual([c for _, c, _ in lint.scan(root, {})], ["C1"])
 
     def test_a_new_citation_fails_main(self):
         root = self.tree({"crates/a/src/x.rs": "// fine\n"})
@@ -116,11 +131,11 @@ class Scan(unittest.TestCase):
 
 
 class Ceilings(unittest.TestCase):
-    def test_the_ceilings_file_is_sorted_positive_and_under_crates(self):
+    def test_the_ceilings_file_is_sorted_positive_and_under_a_scanned_dir(self):
         ceilings = lint.load_ceilings()
         self.assertEqual(list(ceilings), sorted(ceilings))
         for rel, cap in ceilings.items():
-            self.assertTrue(rel.startswith("crates/"), rel)
+            self.assertTrue(rel.startswith(lint.SCAN_PREFIXES), rel)
             self.assertIsInstance(cap, int, rel)
             self.assertGreater(cap, 0, rel)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse new `SPEC §` citations under crates/ (stdlib only).
+"""Refuse new `SPEC §` citations under crates/ and migrations/ (stdlib only).
 
     .github/scripts/spec-citation-ratchet.py [--root <dir>] [--lower]
 
@@ -20,13 +20,16 @@ prints file and count, when:
 
 A citation is `SPEC`, optionally `'s`, then `§`, with any whitespace between
 them, including a line break and the next line's comment marker (`//`, `///`,
-`//!`, `#`, `*`), so re-wrapping a comment does not hide one. Each occurrence
+`//!`, `#`, `*`, SQL's `--`), so re-wrapping a comment does not hide one. Each occurrence
 counts, not each line. Lower-case `spec §` (the published design specs under
 docs/) is not a citation of this kind.
 
-Scanned: every file under crates/, from `git ls-files` when <root> is the top
-of a git work tree, otherwise every file under <root>/crates. Exit 0 when
-clean, 1 on a finding, 2 on a usage error.
+Scanned: every file under crates/ and migrations/, from `git ls-files` when
+<root> is the top of a git work tree, otherwise every file under those two
+directories of <root>. An applied migration is never edited, so its entry
+stays at its ceiling; the entry still refuses a new citation in a migration
+header or in the migrations README. Exit 0 when clean, 1 on a finding, 2 on a
+usage error.
 """
 import json
 import os
@@ -36,13 +39,13 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CEILINGS = os.path.join(HERE, "spec-citation-ceilings.json")
-SCAN_PREFIX = "crates/"
-CITATION_RE = re.compile(r"\bSPEC(?:'s)?\s*(?:(?://[/!]?|#|\*)\s*)?§")
+SCAN_PREFIXES = ("crates/", "migrations/")
+CITATION_RE = re.compile(r"\bSPEC(?:'s)?\s*(?:(?://[/!]?|#|\*|--)\s*)?§")
 WALK_SKIP_DIRS = {".git", "target", "node_modules", ".sqlx"}
 
 
 def list_files(root):
-    """Repo-relative, '/'-separated paths under crates/."""
+    """Repo-relative, '/'-separated paths under the scanned directories."""
     try:
         top = subprocess.run(
             ["git", "-C", root, "rev-parse", "--show-toplevel"],
@@ -52,7 +55,7 @@ def list_files(root):
         ).stdout.strip()
         if os.path.realpath(top) == os.path.realpath(root):
             out = subprocess.run(
-                ["git", "-C", root, "ls-files", "-z", "--", SCAN_PREFIX],
+                ["git", "-C", root, "ls-files", "-z", "--", *SCAN_PREFIXES],
                 check=True,
                 capture_output=True,
             ).stdout
@@ -60,12 +63,12 @@ def list_files(root):
     except (OSError, subprocess.CalledProcessError):
         pass
     files = []
-    base = os.path.join(root, SCAN_PREFIX)
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in dirnames if d not in WALK_SKIP_DIRS]
-        for name in filenames:
-            rel = os.path.relpath(os.path.join(dirpath, name), root)
-            files.append(rel.replace(os.sep, "/"))
+    for prefix in SCAN_PREFIXES:
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, prefix)):
+            dirnames[:] = [d for d in dirnames if d not in WALK_SKIP_DIRS]
+            for name in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, name), root)
+                files.append(rel.replace(os.sep, "/"))
     return files
 
 
