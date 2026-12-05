@@ -81,9 +81,17 @@
 -- another claim or agent forges one as surely as an INSERT. Every re-point
 -- cascade (supersede, dedup repair, consolidate) already excludes exactly
 -- these rows (`properties->>'supersede_act' = ANY(SUPERSEDE_ACT_TOOLS)`), so
--- none is refused. The ingest keys need no move arm: 198's guard drops the
--- `ingest_written` marker from a row an undeclared UPDATE moves, and every
--- reader of these keys requires the marker.
+-- none is refused. The ingest keys get no move arm, because the operator's
+-- `merge-papers` re-points a paper's ingest records keeping their values and
+-- must pass. 198's guard drops the `ingest_written` marker from a row an
+-- undeclared UPDATE moves, and the ingest record's read contract
+-- (`ClaimIngestRepository`) reads only marked records, so a moved record
+-- stops counting there. KNOWN GAP: two operator tools read `created_claim`
+-- without the marker (the reciprocal-edges rule ranks a paper's record by
+-- it to pick the paper whose publication date it uses; the ingest-marker
+-- backfill skips a claim that already has a creating record), so an
+-- undeclared re-point of a record onto another claim can still steer those
+-- two operator heuristics.
 --
 -- Every other UPDATE passes: one that keeps the keys' values on a row it
 -- does not move (a tenancy re-meet, a retraction, the countersign's label

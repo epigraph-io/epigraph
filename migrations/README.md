@@ -6258,7 +6258,11 @@ the commit that closes it. No block is open.
   (`SUPERSEDE_ACT_TOOLS`); every re-point cascade already excludes exactly those rows. Every other
   UPDATE passes: one that keeps the keys' values (tenancy re-meets, retractions, the countersign's
   labels, `merge-papers`' re-point of ingest records, a merge of other properties) or drops a key.
-  No privileged arm. **Known limit:** a setting is not a privilege; any database login can set one
+  The ingest keys get no move arm (`merge-papers` must pass); a moved record loses 198's marker and
+  stops counting for `ClaimIngestRepository`, but two operator tools read `created_claim` without
+  the marker (the reciprocal-edges rule's paper choice, the ingest-marker backfill's skip), so an
+  undeclared re-point of a record can still steer those two heuristics. No privileged arm.
+  **Known limit:** a setting is not a privilege; any database login can set one
   itself, so the guarantee is against every writer that does not declare itself the act, not a
   deliberate forger holding a login. `REK01`-`REK03` are listed REDACTED in
   `refusal_code_coverage.rs` (the application layer answers the keys first). Existing rows are

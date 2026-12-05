@@ -164,6 +164,24 @@ async fn insert_as(
     Ok(id)
 }
 
+/// One UPDATE of `edge` (bound as `$1`) on an `epigraph_app` transaction
+/// stamped as the viewer, declaring nothing. Committed on success.
+async fn update_as(
+    scoped: &ScopedPool,
+    v: &Viewer,
+    sql: &str,
+    edge: Uuid,
+) -> Result<u64, sqlx::Error> {
+    let mut tx = scoped.begin_as(v).await.expect("stamped tx");
+    let n = sqlx::query(sql)
+        .bind(edge)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await.expect("commit");
+    Ok(n)
+}
+
 /// One UPDATE of `edge` (bound as `$1`) on the harness (superuser) pool.
 async fn update_privileged(pool: &PgPool, sql: &str, edge: Uuid) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(sql)
@@ -421,6 +439,24 @@ async fn no_undeclared_insert_can_carry_a_reserved_act_key(pool: PgPool) {
         .await
         .unwrap_or_else(|e| panic!("a declared {rel} carrying {key} was refused: {e}"));
     }
+    // An authorship's `ingested_by` undeclared, or under the supersede act's
+    // setting only, is refused as the authorship's key (REK03), not the
+    // record's: 399's per-shape branch for `ingested_by`.
+    for setting in [None, Some(SUPERSEDE_SETTING)] {
+        let r = insert_privileged(
+            &pool,
+            setting,
+            (w.agent, "agent"),
+            (w.paper, "paper"),
+            "authored",
+            serde_json::json!({"ingested_by": w.agent.to_string()}),
+        )
+        .await;
+        assert!(
+            refused_with(&r, "REK03"),
+            "an authorship carrying ingested_by under {setting:?}: {r:?}"
+        );
+    }
     // And an authorship's `ingested_by` under the authorship declaration.
     insert_privileged(
         &pool,
@@ -564,8 +600,41 @@ async fn shape_of(pool: &PgPool, edge: Uuid) -> (Uuid, String, Uuid, String, Str
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_undeclared_update_cannot_move_a_supersessions_act_edge(pool: PgPool) {
+    let scoped = app_pool(&pool).await;
     let w = world(&pool, "rek-move").await;
+    let v = viewer(&pool, w.agent).await;
     let (other, _) = fixture::seed_agent_with_group(&pool, "rek-move-other").await;
+
+    // The app role: its own act-marked edge (declared; like 369 the shape is
+    // not judged) is not moved by an undeclared UPDATE.
+    let to_c = format!("UPDATE edges SET target_id = '{}' WHERE id = $1", w.c);
+    let plain = insert_as(&scoped, &v, None, w.a, w.b, serde_json::json!({}))
+        .await
+        .expect("fixture: an unkeyed claim edge");
+    assert_eq!(
+        update_as(&scoped, &v, &to_c, plain)
+            .await
+            .expect("CALIBRATION: the app role moves its own unkeyed edge"),
+        1,
+        "CALIBRATION: the app role's UPDATE reaches its own edge"
+    );
+    let marked = insert_as(
+        &scoped,
+        &v,
+        Some(SUPERSEDE_SETTING),
+        w.a,
+        w.b,
+        serde_json::json!({"supersede_act": "supersede_claim"}),
+    )
+    .await
+    .expect("fixture: a declared act-marked edge on the app role");
+    let before = shape_of(&pool, marked).await;
+    let r = update_as(&scoped, &v, &to_c, marked).await;
+    assert!(
+        refused_with(&r, "REK01"),
+        "an undeclared app-role UPDATE moved an act-marked edge: {r:?}"
+    );
+    assert_eq!(shape_of(&pool, marked).await, before);
 
     // The act's own edge, written by the act.
     let mut tx = pool.begin().await.expect("begin");
@@ -691,11 +760,13 @@ async fn the_owning_acts_still_write_and_their_declaration_ends_with_them(pool: 
         assert_eq!(act["supersede_act"], tool.as_str());
     }
 
-    // The ingest record's writer.
-    let mut conn = pool.acquire().await.expect("conn");
+    // The ingest record's writer, inside a caller's transaction (as the
+    // document walk calls it): its declaration ends with its INSERT, so a
+    // later write of the same transaction carrying a record key is refused.
+    let mut tx = pool.begin().await.expect("begin");
     assert!(
         ClaimIngestRepository::record_signed_conn(
-            &mut conn,
+            &mut tx,
             None,
             w.paper,
             w.c,
@@ -709,6 +780,30 @@ async fn the_owning_acts_still_write_and_their_declaration_ends_with_them(pool: 
         .expect("the ingest record writes"),
         "a record was written"
     );
+    let setting: Option<String> = sqlx::query_scalar("SELECT current_setting($1, true)")
+        .bind(RECORD_SETTING)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("setting");
+    assert_ne!(
+        setting.as_deref(),
+        Some("on"),
+        "{RECORD_SETTING} outlived the record's writer"
+    );
+    let mut sp = sqlx::Acquire::begin(&mut *tx).await.expect("savepoint");
+    let r: Result<Uuid, _> = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES ($1, 'paper', $2, 'claim', 'ingested_claim', $3) RETURNING id",
+    )
+    .bind(w.paper)
+    .bind(w.b)
+    .bind(serde_json::json!({"created_claim": true}))
+    .fetch_one(&mut *sp)
+    .await;
+    assert!(refused_with(&r, "REK02"), "after the record: {r:?}");
+    drop(sp);
+    tx.commit().await.expect("commit");
     let rec: serde_json::Value = sqlx::query_scalar(
         "SELECT properties FROM edges WHERE source_id = $1 AND target_id = $2 \
             AND relationship = 'ingested_claim'",
