@@ -1634,3 +1634,85 @@ async fn the_drain_embeds_none_of_an_opted_out_plan(pool: PgPool) {
         );
     }
 }
+
+/// A drain-test handler that, while it runs, commits a pending
+/// `embedding_generation` job: a claim written while the drain runs.
+struct EnqueuesEmbeddingJob {
+    pool: PgPool,
+}
+
+#[epigraph_jobs::async_trait]
+impl epigraph_jobs::JobHandler for EnqueuesEmbeddingJob {
+    async fn handle(
+        &self,
+        _job: &epigraph_jobs::Job,
+    ) -> Result<epigraph_jobs::JobResult, epigraph_jobs::JobError> {
+        enqueue(
+            &self.pool,
+            EpiGraphJob::EmbeddingGeneration {
+                claim_id: Uuid::new_v4(),
+            },
+        )
+        .await;
+        Ok(epigraph_jobs::JobResult {
+            output: serde_json::json!({}),
+            execution_duration: Duration::ZERO,
+            metadata: epigraph_jobs::JobResultMetadata::default(),
+        })
+    }
+
+    fn job_type(&self) -> &str {
+        "drain_test_enqueues_embedding"
+    }
+}
+
+/// `--cancel-pending embedding_generation` keeps a run off exit 4 even when an
+/// `embedding_generation` job commits DURING the run (since 375, any claim
+/// written while a drain runs). The job queued mid-run is cancelled by the
+/// same run, and both cancels are counted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cancel_pending_also_takes_a_job_queued_during_the_run(pool: PgPool) {
+    let before = enqueue(
+        &pool,
+        EpiGraphJob::EmbeddingGeneration {
+            claim_id: Uuid::new_v4(),
+        },
+    )
+    .await;
+    let trigger = enqueue_typed(&pool, "drain_test_enqueues_embedding", 3).await;
+
+    let scoped = maintenance_scoped(&pool).await;
+    let queue = PostgresJobQueue::new(scoped.inner().clone());
+    let mut runner = epigraph_jobs::JobRunner::new(1, Arc::new(queue.clone()));
+    runner.register_handler(Arc::new(EnqueuesEmbeddingJob { pool: pool.clone() }));
+
+    let report = jobs_drain::drain_cancelling(
+        &runner,
+        &queue,
+        Duration::from_secs(600),
+        &["embedding_generation".to_string()],
+    )
+    .await
+    .expect("the drain ran");
+
+    assert_eq!(job_state(&pool, trigger).await.0, "completed");
+    assert_eq!(job_state(&pool, before).await.0, "cancelled");
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE job_type = 'embedding_generation' AND state = 'pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count pending embedding jobs");
+    assert_eq!(pending, 0, "the job queued mid-run was left pending");
+    assert_eq!(
+        report.cancelled_unregistered,
+        std::collections::BTreeMap::from([("embedding_generation".to_string(), 2_i64)]),
+        "{report:?}"
+    );
+    assert!(report.pending_unregistered.is_empty(), "{report:?}");
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "a run with --cancel-pending exited non-zero for a job queued while it ran: {report:?}"
+    );
+}

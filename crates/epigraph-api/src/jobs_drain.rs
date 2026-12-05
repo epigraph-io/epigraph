@@ -195,12 +195,14 @@ pub struct DrainReport {
     /// run registers their type (an `embedding_generation` job on an instance
     /// whose embedding provider may not write `claims.embedding`, which since
     /// migration 375 every new claim enqueues, or a type no handler exists for
-    /// at all). Empty when there are none.
+    /// at all). A type named in `--cancel-pending` is not counted. Empty when
+    /// there are none.
     pub pending_unregistered: BTreeMap<String, i64>,
     /// Pending jobs this run CANCELLED because the operator named their type
     /// in `--cancel-pending` ([`drain_cancelling`]), per type. Each such type
-    /// had no handler in this run. Empty when none were named or none were
-    /// pending.
+    /// had no handler in this run. The sum of the cancel at the start of the
+    /// run and the one before the end-of-run count. Empty when none were named
+    /// or none were pending.
     pub cancelled_unregistered: BTreeMap<String, i64>,
     /// Privatization plans in `applying` or `reverting` that no pending or
     /// running apply or revert job names, read at the end of the run
@@ -330,10 +332,14 @@ pub async fn drain(
 /// For `embedding_generation` such an instance passes it on EVERY run, not
 /// once: migration 375's outbox trigger enqueues one job per new claim, so the
 /// pending set refills between runs.
-/// The cancelled rows end `cancelled` with [`CANCELLED_UNREGISTERED_MESSAGE`]
-/// and are counted in [`DrainReport::cancelled_unregistered`];
-/// `pending_unregistered` is counted after the cancel, so a run that cancels
-/// the only such type exits 0 (or 3).
+/// The cancel runs TWICE, at the start of the run and again just before the
+/// end-of-run count, because claims keep committing during a run (each with
+/// its job). The cancelled rows end `cancelled` with
+/// [`CANCELLED_UNREGISTERED_MESSAGE`] and are counted, both passes summed, in
+/// [`DrainReport::cancelled_unregistered`]. `pending_unregistered` does not
+/// count the named types at all, so a run that cancels the only such type
+/// exits 0 (or 3) even when a job of it commits after the second cancel; that
+/// job is cancelled by the next run.
 ///
 /// # Errors
 /// `JobError::PermanentFailure`, before ANY write (no reap, no cancel), when a
@@ -477,9 +483,29 @@ pub async fn drain_cancelling(
              finish it; abort it, then revert it"
         );
     }
-    report.pending_unregistered = queue
-        .count_pending_by_type_outside(&report.registered)
-        .await?;
+    if !cancel.is_empty() {
+        // AGAIN, just before the count. Since 375 a claim that commits during
+        // the run (a run can last `max_runtime`) leaves a fresh pending
+        // `embedding_generation` job; cancelled only at the start, it would be
+        // counted below and the run would exit 4 with the flag set.
+        for (job_type, n) in queue
+            .cancel_pending_of_types(cancel, CANCELLED_UNREGISTERED_MESSAGE)
+            .await?
+        {
+            *report.cancelled_unregistered.entry(job_type).or_default() += n;
+        }
+    }
+    // The named types are left out of the count as well: the operator said
+    // this instance does not handle them, so a job of one that commits between
+    // the cancel above and this read is not a reason to exit 4. The next run's
+    // cancel takes it.
+    let not_counted: Vec<String> = report
+        .registered
+        .iter()
+        .chain(cancel.iter())
+        .cloned()
+        .collect();
+    report.pending_unregistered = queue.count_pending_by_type_outside(&not_counted).await?;
     if !report.pending_unregistered.is_empty() {
         tracing::warn!(
             pending_unregistered = ?report.pending_unregistered,
