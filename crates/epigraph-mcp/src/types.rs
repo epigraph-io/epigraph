@@ -4179,6 +4179,15 @@ pub struct ResolveChallengeParams {
     pub resolution_details: Option<serde_json::Value>,
 }
 
+/// `withdraw_challenge`'s parameters. There is no challenger field, and an
+/// unknown field is refused: the challenger is always the calling principal.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawChallengeParams {
+    #[schemars(description = "UUID of the challenge to withdraw")]
+    pub challenge_id: String,
+}
+
 // ── Events ──
 
 #[derive(Debug, Deserialize, JsonSchema)]
