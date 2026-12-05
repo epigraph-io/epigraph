@@ -83,10 +83,76 @@ pub async fn auto_wire_ds_for_edge(
     target_id: Uuid,
     relationship: &str,
 ) -> Result<EdgeFactorOutcome, String> {
+    auto_wire_ds_for_edge_with(
+        conn,
+        viewer,
+        edge_id,
+        edge_signer_agent_id,
+        source_id,
+        target_id,
+        relationship,
+        TargetRefold::Immediate,
+    )
+    .await
+    .map(|wire| wire.outcome)
+}
+
+/// When a wire refolds the target's cached belief.
+///
+/// [`TargetRefold::Immediate`] is every single-edge writer's behaviour: the
+/// wire stores the edge's BBA and refolds the target in the same call.
+/// [`TargetRefold::Deferred`] stores the BBA and runs every gate that decides
+/// whether a refold is due, but leaves the refold to its caller, which runs
+/// [`refold_target_after_edge_wires`] once per target after its last wire
+/// (`batch_link_epistemic`, backlog 2ab4d695). The fold reads every stored
+/// BBA of the target, so one refold after N stores writes the cache the last
+/// of N immediate refolds would have written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetRefold {
+    /// Refold the target inside the wire.
+    Immediate,
+    /// Store the BBA and report whether a refold is due; do not refold.
+    Deferred,
+}
+
+/// The result of one edge wire: its outcome, and whether a refold of the
+/// target is still due (only ever `true` under [`TargetRefold::Deferred`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeWire {
+    /// What the wire did.
+    pub outcome: EdgeFactorOutcome,
+    /// A [`TargetRefold::Deferred`] wire stored a BBA that the target's
+    /// cache must be refolded over: the caller owes the target one
+    /// [`refold_target_after_edge_wires`] before it commits.
+    pub refold_due: bool,
+}
+
+impl EdgeWire {
+    const fn done(outcome: EdgeFactorOutcome) -> Self {
+        Self {
+            outcome,
+            refold_due: false,
+        }
+    }
+}
+
+/// [`auto_wire_ds_for_edge`] with the refold policy named: see
+/// [`TargetRefold`].
+#[allow(clippy::too_many_arguments)]
+pub async fn auto_wire_ds_for_edge_with(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    edge_id: Uuid,
+    edge_signer_agent_id: Uuid,
+    source_id: Uuid,
+    target_id: Uuid,
+    relationship: &str,
+    refold: TargetRefold,
+) -> Result<EdgeWire, String> {
     let restriction =
         restriction_kind_with_profile(relationship, &RestrictionProfile::scientific());
     if matches!(restriction, RestrictionKind::Neutral) {
-        return Ok(EdgeFactorOutcome::NonEpistemic);
+        return Ok(EdgeWire::done(EdgeFactorOutcome::NonEpistemic));
     }
 
     let source_row =
@@ -94,13 +160,15 @@ pub async fn auto_wire_ds_for_edge(
             .await
             .map_err(|e| format!("fetch source interval: {e}"))?;
     let Some((Some(bel), Some(pl), ow_opt)) = source_row else {
-        return Ok(EdgeFactorOutcome::SourceFactorless);
+        return Ok(EdgeWire::done(EdgeFactorOutcome::SourceFactorless));
     };
     // Write-time constants come from the served (default) profile.
     let profile = BeliefProfile::served();
     let restricted = match restrict_edge_source((bel, pl, ow_opt), relationship, profile) {
-        EdgeRestriction::NonEpistemic => return Ok(EdgeFactorOutcome::NonEpistemic),
-        EdgeRestriction::Vacuous => return Ok(EdgeFactorOutcome::Vacuous),
+        EdgeRestriction::NonEpistemic => {
+            return Ok(EdgeWire::done(EdgeFactorOutcome::NonEpistemic))
+        }
+        EdgeRestriction::Vacuous => return Ok(EdgeWire::done(EdgeFactorOutcome::Vacuous)),
         EdgeRestriction::Restricted(r) => r,
     };
 
@@ -181,8 +249,47 @@ pub async fn auto_wire_ds_for_edge(
             "edge BBA stored; it may not enter the target's cache (derivation scope), \
              so the cache is left as it was"
         );
-        return Ok(EdgeFactorOutcome::Wired);
+        return Ok(EdgeWire::done(EdgeFactorOutcome::Wired));
     }
+    if refold == TargetRefold::Deferred {
+        return Ok(EdgeWire {
+            outcome: EdgeFactorOutcome::Wired,
+            refold_due: true,
+        });
+    }
+    refold_binary_cache(&mut *conn, viewer, target_id, &frame_row, &frame).await?;
+    Ok(EdgeWire::done(EdgeFactorOutcome::Wired))
+}
+
+/// Refold a target's cached belief after one or more edge wires stored BBAs
+/// on it under [`TargetRefold::Deferred`]: the refold an immediate wire runs
+/// at its end, run once for all of them.
+///
+/// Same rule as the immediate wire: the cache is refolded ONLY WHEN
+/// `binary_truth` owns it (`cache_owner_frame_for_claim`), so a compound, or a
+/// claim whose cache another frame owns, keeps its cache. Returns whether the
+/// cache was refolded. Runs on the caller's connection; the caller owns the
+/// savepoint, as it owns the wires'.
+pub async fn refold_target_after_edge_wires(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    target_id: Uuid,
+) -> Result<bool, String> {
+    let frame_row = ensure_binary_frame_row(&mut *conn, viewer).await?;
+    let frame = binary_frame()?;
+    refold_binary_cache(&mut *conn, viewer, target_id, &frame_row, &frame).await
+}
+
+/// The refold half of an edge wire, shared by the immediate wire and
+/// [`refold_target_after_edge_wires`]. Returns whether the cache was refolded.
+async fn refold_binary_cache(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    target_id: Uuid,
+    frame_row: &epigraph_db::FrameRow,
+    frame: &FrameOfDiscernment,
+) -> Result<bool, String> {
+    let frame_id = frame_row.id;
 
     // Refold the target's cache ONLY WHEN `binary_truth` OWNS IT (backlog
     // d33a5c9f). The cache is ONE frame's fold, the one
@@ -205,20 +312,20 @@ pub async fn auto_wire_ds_for_edge(
             viewer,
             target_id,
             frame_id,
-            &frame,
+            frame,
             crate::belief_profile::overrides_in(&frame_row.properties),
             VacateGate::ClaimWide,
         )
         .await?;
+        Ok(true)
     } else {
         tracing::debug!(
-            edge = %edge_id,
             target = %target_id,
             owner = ?owner,
             "edge BBA stored; the target's cache is not binary_truth's to refold"
         );
+        Ok(false)
     }
-    Ok(EdgeFactorOutcome::Wired)
 }
 
 /// What a fresh wire of one edge would store, computed without any IO by
@@ -575,6 +682,41 @@ pub async fn auto_wire_edge_if_epistemic(
     relationship: &str,
     agent_id: Uuid,
 ) -> Option<EdgeFactorOutcome> {
+    auto_wire_edge_if_epistemic_with(
+        conn,
+        viewer,
+        was_created,
+        edge_id,
+        source_id,
+        source_type,
+        target_id,
+        target_type,
+        relationship,
+        agent_id,
+        TargetRefold::Immediate,
+    )
+    .await
+    .map(|wire| wire.outcome)
+}
+
+/// [`auto_wire_edge_if_epistemic`] with the refold policy named (see
+/// [`TargetRefold`]): the same gates, savepoint and best-effort contract.
+/// Under [`TargetRefold::Deferred`] a `Some` whose `refold_due` is `true`
+/// hands the target's refold to the caller.
+#[allow(clippy::too_many_arguments)]
+pub async fn auto_wire_edge_if_epistemic_with(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    was_created: bool,
+    edge_id: Uuid,
+    source_id: Uuid,
+    source_type: &str,
+    target_id: Uuid,
+    target_type: &str,
+    relationship: &str,
+    agent_id: Uuid,
+    refold: TargetRefold,
+) -> Option<EdgeWire> {
     if source_type != "claim" || target_type != "claim" {
         return None;
     }
@@ -642,7 +784,7 @@ pub async fn auto_wire_edge_if_epistemic(
         }
         return None;
     }
-    match auto_wire_ds_for_edge(
+    match auto_wire_ds_for_edge_with(
         &mut sp,
         viewer,
         edge_id,
@@ -650,11 +792,12 @@ pub async fn auto_wire_edge_if_epistemic(
         source_id,
         target_id,
         relationship,
+        refold,
     )
     .await
     {
-        Ok(outcome) => match sp.commit().await {
-            Ok(()) => Some(outcome),
+        Ok(wire) => match sp.commit().await {
+            Ok(()) => Some(wire),
             Err(e) => {
                 tracing::warn!(
                     edge = %edge_id,
