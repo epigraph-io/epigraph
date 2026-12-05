@@ -1415,25 +1415,34 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "workflow_authority::record_workflow_write",
         ],
     ),
-    // write: `EdgeRepository::create_if_not_exists_signed_conn`,
-    // `EdgeRepository::create_symmetric_if_absent_oriented_signed_conn`; opener:
+    // The per-edge steps moved into helpers shared with `batch_link_epistemic`
+    // (backlog 2ab4d695); none of the three is handed the viewer:
+    // write: `upsert_link_edge` (`EdgeRepository::create_if_not_exists_signed_conn`,
+    // `EdgeRepository::create_symmetric_if_absent_oriented_signed_conn`); opener:
     // `claim_helper::begin_author_stamped_tx`; authority: `EdgeRepository::owned_by_session`;
-    // stamped: `EdgeRepository::is_in_force`, `contradiction_guard::decide` (backlog b4c2fc2f:
+    // stamped: `screen_compound_target` (`contradiction_guard::decide`, backlog b4c2fc2f:
     // the compound-target decomposition test for a `contradicts` / `refutes` edge, read on the
     // author-stamped transaction before any write; the text it screens is the target the caller
-    // already read through the viewer); audit: `EventRepository::publish_or_log_conn`.
+    // already read through the viewer); audit: `announce_link_edge`
+    // (`EventRepository::publish_or_log_conn`).
     (
         "link_epistemic.rs",
         "do_link_epistemic",
         &[
-            "EdgeRepository::create_if_not_exists_signed_conn",
-            "EdgeRepository::create_symmetric_if_absent_oriented_signed_conn",
-            "EdgeRepository::is_in_force",
             "EdgeRepository::owned_by_session",
-            "EventRepository::publish_or_log_conn",
+            "announce_link_edge",
             "claim_helper::begin_author_stamped_tx",
-            "contradiction_guard::decide",
+            "screen_compound_target",
+            "upsert_link_edge",
         ],
+    ),
+    // stamped: `EdgeRepository::is_in_force`, a boolean about the edge the caller just
+    // wrote or found, read under a rolled-back savepoint of its author-stamped
+    // transaction (the belief-wiring step `link_epistemic` and `batch_link_epistemic` share).
+    (
+        "link_epistemic.rs",
+        "wire_link_belief",
+        &["EdgeRepository::is_in_force"],
     ),
     // write: `EdgeRepository::create_if_not_exists_signed_conn`,
     // `EdgeRepository::create_symmetric_if_absent_returning_signed_conn` (the symmetric
