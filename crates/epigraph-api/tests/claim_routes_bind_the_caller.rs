@@ -593,75 +593,11 @@ async fn evolve_step_binds_the_authenticated_caller(pool: PgPool) {
     );
 }
 
-/// Issue #477: `POST /api/v1/claims/batch` writes each item through
-/// `create_claim_core` on its own stamped transaction. Under an armed operator
-/// binding, an item naming an author the caller may not write as is refused
-/// ALONE (403 OPL0x); the items around it persist in the caller's group. This is
-/// the one place a trigger refusal lands mid-batch, so it is what proves the
-/// per-item transactions.
-#[sqlx::test(migrations = "../../migrations")]
-async fn batch_create_claims_refuses_a_foreign_author_per_item(pool: PgPool) {
-    let (a, a_group) = seed_human_operator(&pool, "human-a").await;
-    let (b, _) = seed_human_operator(&pool, "human-b").await;
-    install_orphan_policy_and_arm(&pool).await;
-    let state = app_role_state(&pool).await;
-
-    let first = format!("batch by A, first {}", Uuid::new_v4());
-    let foreign = format!("batch by A naming human B {}", Uuid::new_v4());
-    let last = format!("batch by A, last {}", Uuid::new_v4());
-    let viewer = Viewer::resolve(&pool, a).await.expect("viewer");
-    let req: epigraph_api::routes::batch::BatchClaimRequest =
-        serde_json::from_value(serde_json::json!({"claims": [
-            {"content": first, "initial_truth": 0.6},
-            {"content": foreign, "agent_id": b, "initial_truth": 0.6},
-            {"content": last, "initial_truth": 0.6}
-        ]}))
-        .expect("request");
-    let resp = epigraph_api::routes::batch::batch_create_claims(
-        ViewerExtractor(viewer),
-        State(state),
-        Some(Extension(token(a, ClientType::Human))),
-        Json(req),
-    )
-    .await
-    .into_response();
-    let (status, body) = body_text(resp).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "a refused item is a partial success: {body}"
-    );
-    let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
-    assert_eq!(v["created"], 2, "{body}");
-    assert_eq!(v["failed"], 1, "{body}");
-    assert_eq!(v["results"][1]["status"], 403, "{body}");
-    assert!(
-        v["results"][1]["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("OPL0"),
-        "the trigger's refusal reaches the slot: {body}"
-    );
-    assert!(
-        claims_with_content(&pool, &foreign).await.is_empty(),
-        "nothing written for slot 1"
-    );
-    assert_eq!(
-        claims_with_content(&pool, &first).await,
-        vec![(a, a_group)],
-        "slot 0: A's claim, A's group"
-    );
-    assert_eq!(
-        claims_with_content(&pool, &last).await,
-        vec![(a, a_group)],
-        "slot 2 after the refusal"
-    );
-}
-
-/// Final branch review, item 3 (inherited from `POST /api/v1/claims`, reached
-/// by batch through the shared `create_claim_core`): an `if_not_exists` dedup
-/// hit must not write edges or a "create" provenance row onto the claim it
-/// found.
+/// Final branch review, item 3 (`POST /api/v1/claims`, `create_claim_core`):
+/// an `if_not_exists` dedup hit must not write edges or a "create" provenance
+/// row onto the claim it found. (Written against `POST /api/v1/claims/batch`,
+/// which ran each item through the same `create_claim_core`; that route is
+/// gone, backlog b8f4cb10, so the two slots are two single-route calls.)
 ///
 /// `create_or_get` matches on `(content_hash, agent_id)` with `agent_id` taken
 /// from the request BODY, so human A can name human B's public claim by
@@ -680,7 +616,7 @@ async fn batch_create_claims_refuses_a_foreign_author_per_item(pool: PgPool) {
 /// `provenance_log` keys both on `oauth_clients` and a random id would make
 /// every provenance write fail silently.
 #[sqlx::test(migrations = "../../migrations")]
-async fn batch_dedup_hit_on_another_humans_claim_writes_no_edges_or_provenance(pool: PgPool) {
+async fn a_dedup_hit_on_another_humans_claim_writes_no_edges_or_provenance(pool: PgPool) {
     let (a, _) = seed_human_operator(&pool, "human-a").await;
     let (b, _) = seed_human_operator(&pool, "human-b").await;
     // A's evidence and trace, hung off a public claim of A's, seeded before
@@ -761,33 +697,40 @@ async fn batch_dedup_hit_on_another_humans_claim_writes_no_edges_or_provenance(p
     a_token.owner_id = Some(a_client);
 
     let a_own = format!("A's own claim with evidence {}", Uuid::new_v4());
-    let req: epigraph_api::routes::batch::BatchClaimRequest =
-        serde_json::from_value(serde_json::json!({"claims": [
-            {"content": b_content, "agent_id": b, "if_not_exists": true,
-             "evidence_id": a_evidence, "trace_id": a_trace},
-            {"content": a_own, "if_not_exists": true,
-             "evidence_id": a_evidence, "trace_id": a_trace}
-        ]}))
-        .expect("request");
-    let resp = epigraph_api::routes::batch::batch_create_claims(
-        ViewerExtractor(Viewer::resolve(&pool, a).await.expect("viewer")),
-        State(state),
-        Some(Extension(a_token)),
-        Json(req),
-    )
-    .await
-    .into_response();
-    let (status, body) = body_text(resp).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
+    let post_as_a = |item: serde_json::Value| {
+        let pool = pool.clone();
+        let state = state.clone();
+        let a_token = a_token.clone();
+        async move {
+            let req: epigraph_api::routes::claims::CreateClaimRequest =
+                serde_json::from_value(item).expect("request");
+            let resp = epigraph_api::routes::claims::create_claim(
+                ViewerExtractor(Viewer::resolve(&pool, a).await.expect("viewer")),
+                State(state),
+                Some(Extension(a_token)),
+                Json(req),
+            )
+            .await
+            .into_response();
+            let (status, body) = body_text(resp).await;
+            assert!(status.is_success(), "{status} {body}");
+            let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
+            (v, body)
+        }
+    };
+    let (hit, hit_body) = post_as_a(serde_json::json!({
+        "content": b_content, "agent_id": b, "if_not_exists": true,
+        "evidence_id": a_evidence, "trace_id": a_trace
+    }))
+    .await;
 
     // Slot 0 really was a dedup hit on B's row; otherwise "no new edges"
-    // below would pass for an item that simply failed.
-    assert_eq!(v["existing"], 1, "{body}");
-    assert_eq!(v["created"], 1, "{body}");
-    assert_eq!(v["failed"], 0, "{body}");
-    assert_eq!(v["results"][0]["claim_id"], b_claim.to_string(), "{body}");
-    assert_eq!(v["results"][0]["was_created"], false, "{body}");
+    // below would pass for a call that simply failed.
+    assert_eq!(hit["id"], b_claim.to_string(), "{hit_body}");
+    assert!(
+        hit.get("was_created").is_none(),
+        "a dedup hit answers was_created false (omitted): {hit_body}"
+    );
 
     assert_eq!(
         edges_on(b_claim).await,
@@ -801,12 +744,13 @@ async fn batch_dedup_hit_on_another_humans_claim_writes_no_edges_or_provenance(p
     );
 
     // Positive control: the same writes land for a row this call created.
-    let a_claim: Uuid = v["results"][1]["claim_id"]
-        .as_str()
-        .expect("slot 1 created")
-        .parse()
-        .unwrap();
-    assert_eq!(v["results"][1]["was_created"], true, "{body}");
+    let (own, own_body) = post_as_a(serde_json::json!({
+        "content": a_own, "agent_id": a, "if_not_exists": true,
+        "evidence_id": a_evidence, "trace_id": a_trace
+    }))
+    .await;
+    let a_claim: Uuid = own["id"].as_str().expect("slot 1 created").parse().unwrap();
+    assert_eq!(own["was_created"], true, "{own_body}");
     let rels: Vec<String> = edges_on(a_claim)
         .await
         .into_iter()

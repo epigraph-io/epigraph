@@ -619,7 +619,7 @@ pub struct PaginatedResponse<T> {
 }
 
 /// The 400 reason for `privacy_tier = "fully_private"` on `POST /api/v1/claims`
-/// and each item of `POST /api/v1/claims/batch` (backlog 900c2cb0).
+/// (backlog 900c2cb0).
 pub const FULLY_PRIVATE_CREATE_RETIRED: &str = "the fully_private create tier is retired: \
      create the claim (visibility \"private\" or \"team\" keeps it from other tenants), \
      then seal it through the privatization seal flow (POST \
@@ -678,9 +678,7 @@ fn validate_privacy_fields(req: &CreateClaimRequest) -> Result<(), ApiError> {
 ///   or 0.5 when it is omitted, and applies no weight.
 ///
 /// The gate and the seeding are MCP-side steps that run before the claim
-/// write. A client that wants either one calls MCP or applies it itself. The
-/// same contract holds for `POST /api/v1/claims/batch`, which runs this
-/// route's code once per item.
+/// write. A client that wants either one calls MCP or applies it itself.
 #[cfg(feature = "db")]
 pub async fn create_claim(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -702,9 +700,7 @@ pub async fn create_claim(
     .map(Json)
 }
 
-/// The body of `POST /api/v1/claims`, shared with `POST /api/v1/claims/batch`
-/// (one call per item) so the two cannot drift. Opens and commits its own
-/// transaction.
+/// The body of `POST /api/v1/claims`. Opens and commits its own transaction.
 ///
 /// It runs no novelty gate and no calibrated truth seeding; see
 /// [`create_claim`]'s "Transport contract" (backlog 9cd904df). Do not add

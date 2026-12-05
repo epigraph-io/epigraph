@@ -387,12 +387,6 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
-        "crates/epigraph-api/src/routes/crud.rs",
-        "promote_staged_edges",
-        1,
-        Signed,
-    ),
-    site(
         "crates/epigraph-api/src/routes/edges.rs",
         "create_edge",
         3,

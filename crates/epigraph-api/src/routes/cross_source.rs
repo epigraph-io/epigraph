@@ -383,8 +383,8 @@ pub async fn decide_candidate(
     //                       derived factors, bp_messages and BBAs. That is the
     //                       same class of act as supersession, so it takes
     //                       `claims:admin`, matching the peer routes
-    //                       (crud::promote_staged_edges, versioning::
-    //                       mark_duplicate, conflicts, policies).
+    //                       (versioning::mark_duplicate, conflicts,
+    //                       policies).
     // A single route-wide `claims:write` would let any writer withdraw another
     // principal's assertion, and 50 of 825 production oauth_clients hold
     // `claims:write`.

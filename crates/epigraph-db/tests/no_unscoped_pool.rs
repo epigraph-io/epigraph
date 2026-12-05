@@ -928,7 +928,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 113 -> 112 (backlog 900c2cb0): the retired `fully_private` create tier took
 /// `create_claim_core`'s sealed-submit epoch read off the raw pool
 /// (`routes/claims.rs` 7 -> 6). No file reached zero.
-const HIGH_WATER: usize = 112;
+/// 112 -> 111 (backlog b8f4cb10): `promote_staged_edges` was deleted with its
+/// route (`routes/crud.rs` 23 -> 22). A removal, not a conversion.
+const HIGH_WATER: usize = 111;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1168,7 +1170,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 26 -> 23 (backlog 73d4f7ff): `create_evidence` writes its author-key
     // read, the evidence and its `DERIVED_FROM` edge on one
     // `AppState::write_as` transaction; its provenance append stays on the pool.
-    ("routes/crud.rs", 23),
+    // 23 -> 22 (backlog b8f4cb10): `promote_staged_edges` and its raw-pool
+    // transaction were deleted with `POST /api/v1/edges-staging/promote`. A
+    // removal, not a conversion.
+    ("routes/crud.rs", 22),
     // 10 before batch W12b (migration 120, D8), which moved `create_edge`,
     // `create_hierarchical_edge`, `patch_edge`, `delete_edge`, `relate_claims`
     // and the two helpers `create_edge` reaches (`is_valid_entity_type`,
