@@ -29,6 +29,13 @@
 //! UTC date) and carries no timestamp of its own. Rows are ordered by BetP
 //! descending, then claim id, so two runs on one unchanged corpus on one date
 //! give byte-identical output, whatever order the rows are stored in.
+//!
+//! `--run-date` LABELS the report; it does not date the read. The read is of
+//! the graph as it is when the screen runs: an edge is in force by
+//! `valid_to > now()` and BetP is the claim's current cached value. So a run
+//! labelled with a past date reports today's graph under that label, and an
+//! edge whose window closes between two runs changes the output although no
+//! row was written.
 
 use anyhow::bail;
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};

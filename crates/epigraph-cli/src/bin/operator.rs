@@ -1762,6 +1762,10 @@ enum Command {
     /// audit row. Refused (REFUSED lines in the dry run) for two scopes, two
     /// documents, a licensed duplicate or an already retired row. The dry run
     /// (default) is read-only. Reversed by `reverse-merge-papers --manifest`.
+    /// An in-force edge that repeats a fact the canonical row already holds
+    /// (same principal and tenancy) is re-pointed closed. Run it while no
+    /// ingest of the document is in flight: an ingest that found the
+    /// duplicate before the merge committed writes onto the retired row.
     MergePapers {
         /// The duplicate row (retired).
         #[arg(long)]
@@ -1856,7 +1860,9 @@ enum HallucinationCheck {
         /// The agent whose read scope the screen applies (its live groups).
         #[arg(long)]
         viewer: Uuid,
-        /// The run date the report is keyed by (YYYY-MM-DD; default today, UTC).
+        /// The run date the report is labelled with (YYYY-MM-DD; default
+        /// today, UTC). A label only: the screen reads the graph as it is
+        /// now, whatever date is given.
         #[arg(long)]
         run_date: Option<chrono::NaiveDate>,
     },

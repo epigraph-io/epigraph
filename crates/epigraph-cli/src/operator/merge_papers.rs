@@ -60,6 +60,15 @@
 //! re-key (376's definer deletes it); the dry run says so and the manifest
 //! records it.
 //!
+//! # Concurrency
+//!
+//! The advisory lock serialises merge runs and reversals only; an ingest
+//! does not take it. An ingest whose key lookup found the duplicate before
+//! the merge committed waits on the row lock, then writes its edges onto the
+//! duplicate after the merge retired it. Run a merge while no ingest of that document is in
+//! flight, and check afterwards that no edge names the retired row (a
+//! reversal and a fresh merge fold any that do).
+//!
 //! # Reversal
 //!
 //! `reverse-merge-papers --manifest <file>` re-points each recorded edge
