@@ -14,7 +14,10 @@
 //! * under `legacy` the reads stay the legacy fold, and a leaf under
 //!   `aef_standalone` stays on it too;
 //! * under the legacy fold an `attributed_v1` row moves no framed or lens
-//!   read.
+//!   read;
+//! * the AEF read decides the seed over the rows it folds: never dropped for
+//!   a row whose source the viewer cannot read (which would disclose that
+//!   row) nor for input on another frame.
 //!
 //! Expected values are absolute numbers worked from the fixture masses
 //! (every row has reliability exactly 1: `source_strength` 1.0 and no
@@ -24,14 +27,18 @@
 mod fixture;
 
 use epigraph_db::{FrameRepository, MassFunctionRepository, Viewer};
-use epigraph_engine::atom_items::{AtomFoldMode, CompoundSourceEdges};
+use epigraph_engine::atom_items::{
+    atom_axiom_rows_under, AtomFoldMode, AxiomMode, CompoundSourceEdges,
+};
 use epigraph_engine::belief_modes::BeliefModes;
 use epigraph_engine::belief_query::{
     get_belief, get_framed_belief_conn_under, get_perspective_belief, get_perspective_belief_batch,
     get_perspective_belief_batch_conn_under, get_perspective_belief_conn_under, BeliefInterval,
+    FramedBeliefContext,
 };
 use epigraph_engine::edge_factor::{
     recompute_atom_cache_with, AtomCacheOutcome, AtomCacheSettings, CacheWriteCause, LegacyFold,
+    CLAIM_VALIDITY_FRAME_ID,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -100,17 +107,45 @@ async fn store(
     perspective: Option<Uuid>,
     masses: serde_json::Value,
 ) -> Uuid {
+    let frame = binary(pool).await;
+    store_on(
+        pool,
+        claim,
+        frame,
+        writer,
+        method,
+        None,
+        evidence,
+        perspective,
+        masses,
+    )
+    .await
+}
+
+/// One BBA row on `frame`, `source_strength` 1.0, tagged `evidence_type`.
+#[allow(clippy::too_many_arguments)]
+async fn store_on(
+    pool: &PgPool,
+    claim: Uuid,
+    frame: Uuid,
+    writer: Uuid,
+    method: Option<&str>,
+    evidence_type: Option<&str>,
+    evidence: Option<Uuid>,
+    perspective: Option<Uuid>,
+    masses: serde_json::Value,
+) -> Uuid {
     MassFunctionRepository::store_with_perspective(
         pool,
         claim,
-        binary(pool).await,
+        frame,
         Some(writer),
         perspective,
         &masses,
         None,
         method,
         Some(1.0),
-        None,
+        evidence_type,
         "unknown",
         evidence,
     )
@@ -224,14 +259,26 @@ async fn reads_under(
 ) -> [(&'static str, BeliefInterval); 3] {
     let viewer = fixture::public_viewer(pool).await;
     let frame = binary(pool).await;
+    reads_as(pool, &viewer, id, frame, lens, m).await
+}
+
+/// [`reads_under`] as `viewer`, on `frame`.
+async fn reads_as(
+    pool: &PgPool,
+    viewer: &Viewer,
+    id: Uuid,
+    frame: Uuid,
+    lens: Uuid,
+    m: &BeliefModes,
+) -> [(&'static str, BeliefInterval); 3] {
     let mut conn = pool.acquire().await.expect("conn");
-    let framed = get_framed_belief_conn_under(&mut conn, &viewer, id, frame, m)
+    let framed = get_framed_belief_conn_under(&mut conn, viewer, id, frame, m)
         .await
         .expect("framed get_belief");
-    let lensed = get_perspective_belief_conn_under(&mut conn, &viewer, id, frame, lens, m)
+    let lensed = get_perspective_belief_conn_under(&mut conn, viewer, id, frame, lens, m)
         .await
         .expect("get_perspective_belief");
-    let batch = get_perspective_belief_batch_conn_under(&mut conn, &viewer, &[id], frame, lens, m)
+    let batch = get_perspective_belief_batch_conn_under(&mut conn, viewer, &[id], frame, lens, m)
         .await
         .expect("get_perspective_belief_batch")
         .remove(0)
@@ -625,6 +672,176 @@ async fn under_aef_standalone_an_attribution_on_a_leaf_moves_no_read(pool: PgPoo
             close(got.belief, 1.0 - 0.4 * 0.2),
             "standalone under aef_standalone: {read} folds the attribution as a second \
              item, 1 - .4·.2 = .92, got {got:?}"
+        );
+    }
+}
+
+// ── the AEF read's row rules, per viewer and per frame ─────────────────────
+
+/// A row the viewer may not fold a belief from never displaces a seed the
+/// viewer can read. A public standalone carries a reliability-1 seed of .9
+/// and a public row citing evidence narrowed to a private group (m(F) .5).
+/// The public viewer sees that row (a row on a public claim is public) but
+/// not its evidence, so no fold of the public viewer's may read it, and it
+/// must not count as the seed's "other input" either: the AEF read is the
+/// seed's (.9, 1), as the legacy read and the cache are. Deciding the seed
+/// over every visible row turned the read vacuous, (0, 1), which told a
+/// public reader that a private-source row exists.
+///
+/// A member of the evidence's group may fold that row, so for the member the
+/// row is other input: the seed is dropped and the read is the row's alone,
+/// (0, .5). A framed read is the viewer's read, not the cache.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_the_viewer_may_not_fold_never_displaces_a_visible_seed(pool: PgPool) {
+    let author = agent(&pool).await;
+    let lens = empty_lens(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "framed-aef-hidden").await;
+    let member_viewer = Viewer::resolve(&pool, member).await.expect("member viewer");
+    let atom = claim(&pool, author, "seeded beside a hidden source").await;
+    let seed = store(
+        &pool,
+        atom,
+        author,
+        Some("truth_value_seed"),
+        None,
+        None,
+        serde_json::json!({"0": 0.9, "0,1": 0.1}),
+    )
+    .await;
+    let ev = fixture::seed_evidence(&pool, atom, "document").await;
+    sqlx::query("UPDATE evidence SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(ev)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("narrow the evidence to the group");
+    let hidden = store(
+        &pool,
+        atom,
+        agent(&pool).await,
+        None,
+        Some(ev),
+        None,
+        serde_json::json!({"1": 0.5, "0,1": 0.5}),
+    )
+    .await;
+
+    // PREMISE: the public viewer's AEF input (every row it can see) carries
+    // the hidden-source row, and that row displaces the seed there.
+    let visible = {
+        let mut conn = pool.acquire().await.expect("conn");
+        atom_axiom_rows_under(
+            &mut conn,
+            &public,
+            &[atom],
+            AxiomMode::Display,
+            &FramedBeliefContext::global(),
+            CompoundSourceEdges::Frozen,
+        )
+        .await
+        .expect("atom_axiom_rows")
+        .remove(&atom)
+        .unwrap_or_default()
+    };
+    assert!(
+        visible.iter().any(|r| r.row_id() == hidden) && visible.iter().all(|r| r.row_id() != seed),
+        "PREMISE: the public viewer sees the hidden-source row, which displaces the seed"
+    );
+
+    let cache = write_and_read_cache(&pool, atom, AtomFoldMode::AefStandalone).await;
+    assert!(
+        close(cache.0, 0.9) && close(cache.1, 1.0),
+        "PREMISE: the cache is the seed's fold, (.9, 1), got {cache:?}"
+    );
+    let binary_frame = binary(&pool).await;
+    let legacy = reads_as(&pool, &public, atom, binary_frame, lens, &modes("legacy")).await;
+    let aef = reads_as(
+        &pool,
+        &public,
+        atom,
+        binary_frame,
+        lens,
+        &modes("aef_standalone"),
+    )
+    .await;
+    for ((read, got), (_, old)) in aef.iter().zip(&legacy) {
+        assert!(
+            same_as_cache(got, cache) && close(got.belief, old.belief),
+            "public viewer: {read} must read the seed, (.9, 1), as the cache {cache:?} and \
+             the legacy read {old:?} do; a row the viewer may not fold displaced it: {got:?}"
+        );
+    }
+
+    for (read, got) in reads_as(
+        &pool,
+        &member_viewer,
+        atom,
+        binary_frame,
+        lens,
+        &modes("aef_standalone"),
+    )
+    .await
+    {
+        assert!(
+            close(got.belief, 0.0) && close(got.plausibility, 0.5),
+            "member: {read} folds the row it may read, which displaces the seed: (0, .5), \
+             got {got:?}"
+        );
+    }
+}
+
+/// A framed read decides the seed over its own frame's rows. A standalone
+/// with a seed of .9 on `binary_truth` and a refuting row (m(refuted) .5) on
+/// `claim_validity` reads (.9, 1) on `binary_truth` under the AEF, as it
+/// does under `legacy`: the seed is this frame's sole input. Deciding the
+/// seed over every frame dropped it for input this read never folds and
+/// served a vacuous (0, 1).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_framed_read_decides_the_seed_over_its_own_frame(pool: PgPool) {
+    let author = agent(&pool).await;
+    let lens = empty_lens(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let atom = claim(&pool, author, "seeded here, refuted elsewhere").await;
+    store(
+        &pool,
+        atom,
+        author,
+        Some("truth_value_seed"),
+        None,
+        None,
+        serde_json::json!({"0": 0.9, "0,1": 0.1}),
+    )
+    .await;
+    store_on(
+        &pool,
+        atom,
+        CLAIM_VALIDITY_FRAME_ID,
+        agent(&pool).await,
+        None,
+        None,
+        None,
+        None,
+        serde_json::json!({"1": 0.5, "0,1,2": 0.5}),
+    )
+    .await;
+
+    let binary_frame = binary(&pool).await;
+    let legacy = reads_as(&pool, &public, atom, binary_frame, lens, &modes("legacy")).await;
+    let aef = reads_as(
+        &pool,
+        &public,
+        atom,
+        binary_frame,
+        lens,
+        &modes("aef_standalone"),
+    )
+    .await;
+    for ((read, got), (_, old)) in aef.iter().zip(&legacy) {
+        assert!(
+            close(got.belief, 0.9) && close(got.plausibility, 1.0) && got == old,
+            "{read}: the seed is binary_truth's sole input, so the read is (.9, 1) as under \
+             legacy ({old:?}), got {got:?}"
         );
     }
 }

@@ -295,16 +295,20 @@ pub async fn get_belief_scoped(
 ///
 /// * **the AEF**, on a 2-hypothesis frame, for a standalone under
 ///   `aef_standalone` or `aef` and for a leaf atom under `aef`: the claim's
-///   [`crate::atom_items::AxiomMode::Display`] rows
-///   ([`crate::atom_items::atom_axiom_rows_under`]) that sit on this frame
-///   and whose sources the viewer can read, folded by
+///   [`crate::atom_items::AxiomMode::Display`] rows that sit on this frame
+///   and whose every derivation source the viewer can read, folded by
 ///   [`crate::atom_items::atom_fold_under`] (one item per canonical source
 ///   key, the within-group rule, the same-human rule across items). The rows
-///   are the AEF's: a seed beside other input, an ingest template and a
-///   compound-source edge row read one-sided are treated as the atom's cache
-///   fold treats them, so for an atom whose AEF input is all on this frame
-///   the read equals the cache [`crate::edge_factor::recompute_atom_cache`]
-///   writes. Input on other frames is not read: a framed read stays a
+///   are the AEF's: an ingest template and a compound-source edge row read
+///   one-sided are treated as the atom's cache fold treats them, and a seed
+///   is kept only while it is the sole input among THOSE rows (the frame
+///   and the viewer's scope rule apply before the seed rule, so a seed is
+///   never dropped for input on another frame or for a row the viewer may
+///   not fold, which would disclose that the row exists). So for a public
+///   viewer of a public atom whose AEF input is all on this frame, the read
+///   equals the cache [`crate::edge_factor::recompute_atom_cache`] writes; a
+///   member of a private source's group folds that source's rows, as on the
+///   legacy read. Input on other frames is not read: a framed read stays a
 ///   per-frame read;
 /// * **the legacy fold** everywhere else (any claim under `legacy`, a leaf
 ///   under `aef_standalone`, a compound, a procedural or rule claim, and any
@@ -370,7 +374,16 @@ async fn framed_belief(
     // recompute path writes. No perspective → the served profile with this
     // frame's overrides, exactly what the recompute resolves.
     let ctx = FramedBeliefContext::resolve(&mut *conn, viewer, &frame_row, None).await?;
-    let aef = aef_rows_for(&mut *conn, viewer, &[claim_id], &frame, &ctx, modes).await?;
+    let aef = aef_rows_for(
+        &mut *conn,
+        viewer,
+        &[claim_id],
+        frame_id,
+        &frame,
+        &ctx,
+        modes,
+    )
+    .await?;
     framed_interval(
         conn,
         viewer,
@@ -506,7 +519,16 @@ pub async fn get_perspective_belief_conn_under(
     // global `get_belief`.
     let ctx =
         FramedBeliefContext::resolve(&mut *conn, viewer, &frame_row, Some(perspective_id)).await?;
-    let aef = aef_rows_for(&mut *conn, viewer, &[claim_id], &frame, &ctx, modes).await?;
+    let aef = aef_rows_for(
+        &mut *conn,
+        viewer,
+        &[claim_id],
+        frame_id,
+        &frame,
+        &ctx,
+        modes,
+    )
+    .await?;
     framed_interval(
         conn,
         viewer,
@@ -874,12 +896,14 @@ async fn scope_conn<'a>(
 
 /// One claim's framed interval from its stored rows on `frame`, under the
 /// lens `ctx`: the fold [`get_framed_belief_conn_under`] describes. `aef` is
-/// `Some` (the claim's AEF display rows on every frame, from
+/// `Some` (the claim's AEF display rows on this frame, from
 /// [`aef_rows_for`]) exactly when the claim folds with the AEF; `None` runs
 /// the legacy fold without the attribution rows.
 ///
 /// Either way only the rows whose derivation sources `viewer` can read are
-/// folded (ruling R-22); none left reads as an empty frame.
+/// folded; none left reads as an empty frame. The AEF rows had that rule
+/// applied before their seed rule ([`aef_rows_for`]); the legacy rows have it
+/// applied here.
 #[allow(clippy::too_many_arguments)]
 async fn framed_interval(
     conn: &mut sqlx::PgConnection,
@@ -891,29 +915,16 @@ async fn framed_interval(
     aef: Option<&[AxiomRow]>,
     source: &str,
 ) -> Result<BeliefInterval, BeliefQueryError> {
-    let rows = if aef.is_none() {
-        without_attributions(rows)
-    } else {
-        rows
-    };
-    if rows.is_empty() {
-        return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
-    }
-    // Ruling R-22: only the BBAs whose sources this viewer can read.
-    let rows = crate::derivation_scope::retain_for_viewer(&mut *conn, viewer, rows).await?;
-    if rows.is_empty() {
-        return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
-    }
-
     if let Some(aef) = aef {
-        // The AEF rows on this frame that survived the scope rule. The AEF
-        // coarsens each to `binary_truth` with TRUE = the claim's own
-        // hypothesis on this frame, so its Bel/Pl/BetP of TRUE are this
-        // read's at `hypothesis_index`.
-        let readable: HashSet<Uuid> = rows.iter().map(|r| r.id).collect();
+        // The AEF rows are already this frame's, scoped to the viewer before
+        // the seed rule; keeping only those among the fetched rows is a guard
+        // that issues no statement. The AEF coarsens each to `binary_truth`
+        // with TRUE = the claim's own hypothesis on this frame, so its
+        // Bel/Pl/BetP of TRUE are this read's at `hypothesis_index`.
+        let fetched: HashSet<Uuid> = rows.iter().map(|r| r.id).collect();
         let kept: Vec<AxiomRow> = aef
             .iter()
-            .filter(|r| readable.contains(&r.row_id()))
+            .filter(|r| fetched.contains(&r.row_id()))
             .cloned()
             .collect();
         if kept.is_empty() {
@@ -930,6 +941,16 @@ async fn framed_interval(
             framed: true,
             source: source.to_string(),
         });
+    }
+
+    let rows = without_attributions(rows);
+    if rows.is_empty() {
+        return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
+    }
+    // Only the BBAs whose sources this viewer can read.
+    let rows = crate::derivation_scope::retain_for_viewer(&mut *conn, viewer, rows).await?;
+    if rows.is_empty() {
+        return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
     }
 
     let sources = crate::source_dependence::bba_sources_for_rows(conn, viewer, &rows).await?;
@@ -965,10 +986,13 @@ fn without_attributions(mut rows: Vec<MassFunctionRow>) -> Vec<MassFunctionRow> 
     rows
 }
 
-/// The claims of `ids` whose framed read on `frame` folds with the AEF under
-/// `modes`, each with its [`crate::atom_items::AxiomMode::Display`] rows as
-/// `viewer` sees them under `ctx` (empty when it has none). A claim absent
-/// from the map runs the legacy fold.
+/// The claims of `ids` whose framed read on `frame` (id `frame_id`) folds
+/// with the AEF under `modes`, each with the
+/// [`crate::atom_items::AxiomMode::Display`] rows that read folds under `ctx`
+/// (empty when it has none): the rows on this frame whose every derivation
+/// source `viewer` can read, with the seed rule decided over those rows only
+/// (`atom_items::atom_framed_rows_under`). A claim absent from the map runs
+/// the legacy fold.
 ///
 /// The scope is the single atom-cache writer's
 /// ([`crate::edge_factor::recompute_atom_cache_with`]): a standalone under
@@ -977,16 +1001,18 @@ fn without_attributions(mut rows: Vec<MassFunctionRow>) -> Vec<MassFunctionRow> 
 /// would change what a read of a larger frame (`claim_validity`) measures.
 ///
 /// Under `legacy`, or on a larger frame, no statement is issued. Otherwise
-/// one role read and one AEF input read cover every claim of `ids`.
+/// one role read and one AEF input read (with its derivation-scope read)
+/// cover every claim of `ids`.
 async fn aef_rows_for(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     ids: &[Uuid],
+    frame_id: Uuid,
     frame: &FrameOfDiscernment,
     ctx: &FramedBeliefContext,
     modes: &BeliefModes,
 ) -> Result<HashMap<Uuid, Vec<AxiomRow>>, BeliefQueryError> {
-    use crate::atom_items::{AtomFoldMode, AxiomMode};
+    use crate::atom_items::AtomFoldMode;
     use epigraph_db::repos::claim_role::{roles_batch, ClaimRole};
 
     let fold = modes.atom_fold();
@@ -1011,11 +1037,11 @@ async fn aef_rows_for(
     if covered.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut rows = crate::atom_items::atom_axiom_rows_under(
+    let mut rows = crate::atom_items::atom_framed_rows_under(
         &mut *conn,
         viewer,
         &covered,
-        AxiomMode::Display,
+        frame_id,
         ctx,
         modes.compound_source_edges(),
     )
@@ -1135,7 +1161,7 @@ pub async fn get_perspective_belief_batch_conn_under(
     let ctx =
         FramedBeliefContext::resolve(&mut *conn, viewer, &frame_row, Some(perspective_id)).await?;
     // The page's roles and AEF input, once (nothing under `legacy`).
-    let aef = aef_rows_for(&mut *conn, viewer, claim_ids, &frame, &ctx, modes).await?;
+    let aef = aef_rows_for(&mut *conn, viewer, claim_ids, frame_id, &frame, &ctx, modes).await?;
 
     let mut out = Vec::with_capacity(claim_ids.len());
     for &claim_id in claim_ids {
