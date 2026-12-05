@@ -3146,3 +3146,115 @@ fn repo_packet_signature_verifies_like_the_server() {
         "a repo-root packet must pass require_packet_signatures verification"
     );
 }
+
+// -------------------------------------------------------------------------
+// PR-node signature: the orchestrator's key (backlog 7d9e60c6)
+// -------------------------------------------------------------------------
+
+fn signing_fixture_pr() -> PrMeta {
+    PrMeta {
+        repo_slug: "epigraph-io/epigraph".into(),
+        number: 4242,
+        title: "fix(cli): sign the PR node".into(),
+        body: "## Summary\nSigns the PR node with the orchestrator's key".into(),
+        merge_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+        merged_at: "2026-12-05T12:00:00Z".into(),
+        author_login: "someone".into(),
+    }
+}
+
+/// A fixed orchestrator seed for tests (never a real one).
+fn test_orchestrator_signer() -> AgentSigner {
+    OrchestratorKey::parse_seed(&"5a".repeat(32)).expect("64 hex characters")
+}
+
+#[test]
+fn pr_node_signed_with_the_orchestrators_key_verifies_like_the_server() {
+    let orchestrator_id = Uuid::new_v4();
+    let held = OrchestratorKey {
+        agent_id: orchestrator_id,
+        signer: test_orchestrator_signer(),
+    };
+    // The packet `run_pr_ingest` submits for the PR node, labels included.
+    let packet = pr_node_packet(&signing_fixture_pr(), orchestrator_id, Some(&held));
+    assert_eq!(
+        packet.claim.labels,
+        vec!["source:git-history", "node:pr", "repo:epigraph-io/epigraph"],
+        "the PR node is labelled at creation"
+    );
+    assert_eq!(packet.claim.agent_id, orchestrator_id);
+    assert_ne!(
+        packet.signature,
+        "0".repeat(128),
+        "no placeholder signature"
+    );
+    assert!(
+        server_accepts(&packet, &held.signer),
+        "a PR-node packet must pass require_packet_signatures verification"
+    );
+    // The oracle is not vacuous: another key does not verify it.
+    assert!(!server_accepts(&packet, &AgentSigner::generate()));
+}
+
+#[test]
+fn pr_node_is_signed_only_by_the_resolved_orchestrators_own_key() {
+    // The key file holds ANOTHER agent's key than the orchestrator the PR
+    // names: signing with it would be refused by the server anyway (it checks
+    // `claim.agent_id`'s key), so the packet keeps the placeholder and the
+    // server's signature policy decides.
+    let orchestrator_id = Uuid::new_v4();
+    let held = OrchestratorKey {
+        agent_id: Uuid::new_v4(),
+        signer: test_orchestrator_signer(),
+    };
+    assert!(pr_node_signer(orchestrator_id, Some(&held)).is_none());
+    assert!(pr_node_signer(orchestrator_id, None).is_none());
+    assert!(pr_node_signer(held.agent_id, Some(&held)).is_some());
+
+    let packet = pr_node_packet(&signing_fixture_pr(), orchestrator_id, Some(&held));
+    assert_eq!(packet.signature, "0".repeat(128));
+    assert!(!server_accepts(&packet, &held.signer));
+    assert_eq!(packet.claim.labels.len(), 3, "labelled either way");
+}
+
+#[test]
+fn orchestrator_key_file_must_be_32_bytes_of_hex_and_not_zero() {
+    assert!(OrchestratorKey::parse_seed(&format!("  {}\n", "5a".repeat(32))).is_ok());
+    assert!(
+        OrchestratorKey::parse_seed(&"5a".repeat(31)).is_err(),
+        "too short"
+    );
+    assert!(
+        OrchestratorKey::parse_seed(&"5a".repeat(33)).is_err(),
+        "too long"
+    );
+    assert!(
+        OrchestratorKey::parse_seed(&"zz".repeat(32)).is_err(),
+        "not hex"
+    );
+    assert!(
+        OrchestratorKey::parse_seed(&"00".repeat(32)).is_err(),
+        "all zero"
+    );
+    let err = OrchestratorKey::parse_seed(&"zz".repeat(32)).err().unwrap();
+    assert!(!err.contains("zz"), "the error must not echo the content");
+    // The seed IS the agent's Ed25519 seed (not a keyed-hash secret): the
+    // same 32 bytes give the same public key as `AgentSigner::from_bytes`.
+    let mut seed = [0u8; 32];
+    hex::decode_to_slice("5a".repeat(32), &mut seed).unwrap();
+    assert_eq!(
+        test_orchestrator_signer().public_key(),
+        AgentSigner::from_bytes(&seed).unwrap().public_key()
+    );
+}
+
+#[test]
+fn the_key_files_agent_is_read_from_the_public_key_lookup() {
+    let id = Uuid::new_v4();
+    let one = serde_json::json!({"items": [{"id": id, "public_key": "ab"}], "total": 1});
+    assert_eq!(agent_id_from_key_lookup(&one), Ok(id));
+    let none = serde_json::json!({"items": [], "total": 0});
+    let err = agent_id_from_key_lookup(&none).unwrap_err();
+    assert!(err.contains("no registered agent"), "{err}");
+    assert!(agent_id_from_key_lookup(&serde_json::json!({"items": [{"id": "x"}]})).is_err());
+}

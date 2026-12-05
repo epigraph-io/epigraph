@@ -151,10 +151,16 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    [quickstart step 5](01-quickstart.md#step-5--get-an-api-token). Also add
    `--orchestrator-id <uuid>` unless the PR body or a commit carries the
    trailer. The repository-node and commit packets are signed by their
-   authors' keys, but the PR-node packet still carries an all-zero
-   placeholder signature, because its author is the orchestrator agent and
-   the ingester does not hold that agent's key. So the server must run with
-   `EPIGRAPH_REQUIRE_SIGNATURES` unset or false. That is a known limit.
+   authors' keys. The PR-node packet is authored by the orchestrator agent,
+   so it is signed only when you pass that agent's own Ed25519 seed (64 hex
+   characters) as `--orchestrator-key-file <path>` (or
+   `EPIGRAPH_ORCHESTRATOR_KEY_FILE`). The tool looks the key up with
+   `GET /api/v1/agents?public_key=` before any write, and stops when no
+   agent holds it. It signs the PR node only when that agent is the PR's
+   orchestrator. Without the file, or for a PR whose orchestrator is another
+   agent, the PR node carries an all-zero placeholder signature, and a
+   server with `EPIGRAPH_REQUIRE_SIGNATURES` on refuses it. That is a known
+   limit.
 
    This step has not been run end to end, and it may be refused. The
    token's principal is never an author of these packets: the authors are
@@ -215,6 +221,12 @@ re-run finds the same node again instead of making a new one.
 ## Change log
 
 Newest first.
+
+- 2026-12-05 (backlog 7d9e60c6): `--orchestrator-key-file` (and the
+  reconciler's `orchestrator_key_file` / `EPIGRAPH_ORCHESTRATOR_KEY_FILE`)
+  signs the PR node with the orchestrator's own key, so the PR node passes
+  a server that requires packet signatures when the PR's orchestrator is
+  that key's agent.
 
 - 2026-11-26 (backlog 39dfef78): the reconciler keeps a per-repo cursor and a
   retry list in `state_dir`, so an outage longer than the window or a failed
