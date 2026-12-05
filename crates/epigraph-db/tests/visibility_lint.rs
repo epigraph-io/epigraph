@@ -114,13 +114,20 @@ use std::path::{Path, PathBuf};
 /// * **Corpus cardinality** — `triple.rs::index_counts`, three scalars used for
 ///   index health.
 /// * **Write paths PR-16 owns** — `evidence.rs::delete`,
-///   `semantic_link.rs::retract`.
+///   `semantic_link.rs::retract`, `claim_retraction.rs::retract_act_conn` (the
+///   retraction act's reads of the two claims it guards, on the stamped
+///   session's row security; its UPDATE splices the viewer's write predicate).
 ///
 /// The set is asserted exactly, not just counted, so a NEW exemption is a
 /// visible diff naming the function. That matters more than the total: an
 /// exemption appearing on a READ path is almost always a leak being annotated.
 const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     ("claim.rs", "find_claims_needing_embeddings"),
+    // Migration 398: the retraction act. A write path: its two reads decide
+    // the act (currency, the FA04 predicate) on the caller's stamped session,
+    // whose row security answers an unreadable claim as NotFound; the UPDATE
+    // splices the viewer's write predicate.
+    ("claim_retraction.rs", "retract_act_conn"),
     ("claim_theme.rs", "assign_unthemed_batch"),
     ("claim_theme.rs", "recompute_all_centroids"),
     ("claim_theme.rs", "recompute_centroid_for_theme"),
@@ -2948,6 +2955,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE. mark_duplicate_act_conn with the caller's provenance on the identity edge; the \
          same act on the caller's stamped transaction, authorised by claims_tenancy's and \
          edges_tenancy's WITH CHECK.",
+    ),
+    (
+        "claim_retraction.rs",
+        "retraction_recorded_conn",
+        "MAINTENANCE. The retraction cascade's re-check of the committed act, on the \
+         maintenance connection (admin_cascade::apply_after_retraction); returns one boolean, \
+         no row content.",
     ),
     (
         "claim.rs",
@@ -6174,6 +6188,21 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "pool::apply_statement_timeout",
             "pool::read_statement_timeout",
             "pool::restore_statement_timeout",
+        ],
+    ),
+    // exempt: a write path in EXPECTED_EXEMPTIONS (migration 398's retraction
+    // act): the two claim reads that decide it, the read of the row it just
+    // wrote that builds the edge's properties, and the edge INSERT, all on the
+    // caller's stamped transaction under row security; the edge is attested
+    // at INSERT (`edge_writer_signing_ratchet`).
+    (
+        "claim_retraction.rs",
+        "retract_act_conn",
+        &[
+            "EdgeRepository::create_signed_conn",
+            "sqlx::query_as(dynamic).fetch_optional",
+            "sqlx::query_scalar(dynamic).fetch_one",
+            "sqlx::query_scalar(dynamic).fetch_optional",
         ],
     ),
     // exempt: a write path in EXPECTED_EXEMPTIONS.

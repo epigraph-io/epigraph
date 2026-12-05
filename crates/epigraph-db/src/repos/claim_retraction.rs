@@ -1,0 +1,273 @@
+//! The RETRACTION act: retire a claim as retracted by a named current claim
+//! (backlog 5f0c974a; migration 398, the first act of the typed-retirement
+//! work, K18).
+//!
+//! # What it writes
+//!
+//! On the CALLER's stamped transaction, in one savepoint:
+//!
+//! * the retired claim's row: `is_current = false`, both vectors nulled (the
+//!   embedding invariant every retirement keeps, migration 052), and the
+//!   typed record `retired_kind = 'retraction'`, `retired_into` = the
+//!   retracting claim, `retired_at`, `retired_by`. NO new claim, and
+//!   `supersedes` is untouched: `supersedes` means a revision only;
+//! * one `retracted_by` edge, retired claim -> retracting claim, attested at
+//!   INSERT by the transport's key, carrying who retracted it, with which
+//!   tool, why and when ([`RETRACTION_PROPERTY`]). Written AFTER the
+//!   retirement, so `auto_create_factor_from_edge` skips it (a non-current
+//!   endpoint) and the edge never becomes a belief factor.
+//!
+//! What it does NOT do is the administrative cascade (cause `retraction`):
+//! invalidating the BBAs the retired claim's outgoing edges froze onto other
+//! writers' current claims. That runs on the maintenance connection
+//! afterwards, or is deferred with the act, exactly as for a supersession.
+//!
+//! # Refusals (by kind, as every claim act answers them)
+//!
+//! * `Input`: the claim names itself as its retraction;
+//! * `NotFound`: either claim is missing or unreadable on this session;
+//! * `State`: the retracting claim is not current, or the claim is already
+//!   retired;
+//! * `Authority` (FA04): the retracting claim is not public and this session
+//!   cannot write it, so recording it on the retired row would publish its id
+//!   to the retired claim's readers (398's guard refuses the same write).
+
+use uuid::Uuid;
+
+use crate::errors::DbError;
+use crate::repos::claim::ClaimRepository;
+use crate::repos::edge_signature::EdgeSigningKey;
+use epigraph_core::ClaimId;
+
+/// The relationship of the edge the retraction act writes, retired claim ->
+/// retracting claim.
+pub const RETRACTED_BY_RELATIONSHIP: &str = "retracted_by";
+
+/// The edge property that carries the act's record: `retracted_by_agent`,
+/// `tool`, `reason`, `retracted_at`.
+pub const RETRACTION_PROPERTY: &str = "retraction";
+
+/// The `claims.retired_kind` the retraction act writes (migration 398).
+pub const RETIRED_KIND_RETRACTION: &str = "retraction";
+
+/// What the retraction act wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retraction {
+    /// The retired claim.
+    pub retracted: Uuid,
+    /// The current claim that retracts it.
+    pub retracted_by: Uuid,
+    /// The `retracted_by` edge.
+    pub edge_id: Uuid,
+}
+
+impl ClaimRepository {
+    /// Retire `retracted` as RETRACTED by the current claim `retracted_by`,
+    /// on the caller's stamped connection (see the module docs). `tool` names
+    /// the surface (`retract_claim`, `http:retract_claim`); `reason` is the
+    /// caller's text, recorded on the edge.
+    ///
+    /// `viewer` is the identity `conn` is stamped as (the caller's, or the
+    /// server agent's on the MCP `claims:admin` borrow): the retiring UPDATE
+    /// carries its write predicate, and runs under the same session's row
+    /// security, so a claim it may read but not write is refused with nothing
+    /// written.
+    ///
+    /// # Errors
+    /// The refusals of the module docs; `DbError::WriteRefused` when `viewer`
+    /// may not write the claim; `DbError::QueryFailed` for a refused
+    /// statement; `DbError::InvalidData` if the edge cannot be attested.
+    pub async fn retract_act_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        key: Option<EdgeSigningKey<'_>>,
+        retracted: ClaimId,
+        retracted_by: ClaimId,
+        tool: &str,
+        reason: &str,
+    ) -> Result<Retraction, DbError> {
+        use sqlx::Acquire;
+        let x: Uuid = retracted.into();
+        let y: Uuid = retracted_by.into();
+        if x == y {
+            // Input: a claim cannot be its own retraction.
+            return Err(DbError::Refused {
+                kind: crate::RefusalKind::Input,
+                message: format!(
+                    "retract_claim: claim {x} cannot be retracted by itself; nothing was written"
+                ),
+            });
+        }
+        let mut tx = conn.begin().await?;
+
+        // The retracting claim: readable, CURRENT, and public or written by
+        // this session (FA04). A plain read, not FOR SHARE (that would take
+        // the UPDATE policy on a claim the caller may only read).
+        let target: Option<(bool, bool)> = sqlx::query_as(
+            r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
+            SELECT COALESCE(c.is_current, true),
+                   NOT public.epigraph_session_is_privileged_writer()
+                   AND c.visibility::text <> 'public'
+                   AND NOT public.epigraph_session_writes_node(c.id, 'claim')
+              FROM claims c WHERE c.id = $1"#,
+        )
+        .bind(y)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((target_current, foreign_private)) = target else {
+            return Err(DbError::NotFound {
+                entity: "Claim".into(),
+                id: y,
+            });
+        };
+        if !target_current {
+            // State: the named retraction was itself retired.
+            return Err(DbError::Refused {
+                kind: crate::RefusalKind::State,
+                message: format!(
+                    "retract_claim: the retracting claim {y} is not current; a retraction \
+                     names a CURRENT claim; nothing was written"
+                ),
+            });
+        }
+        if foreign_private {
+            // Authority: the session may read the retracting claim but not
+            // write it, and it is not public.
+            return Err(DbError::Refused {
+                kind: crate::RefusalKind::Authority,
+                message: format!(
+                    "FA04: the retracting claim {y} is not public and this session cannot \
+                     write it; a retraction may point only at a PUBLIC claim or one the \
+                     session writes; nothing was written"
+                ),
+            });
+        }
+
+        // The retired claim, locked: it must exist (to this session) and be
+        // current.
+        let current: Option<bool> = sqlx::query_scalar(
+            r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
+            SELECT COALESCE(is_current, true) FROM claims WHERE id = $1 FOR UPDATE"#,
+        )
+        .bind(x)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match current {
+            None => {
+                return Err(DbError::NotFound {
+                    entity: "Claim".into(),
+                    id: x,
+                })
+            }
+            // State: already retired (superseded, marked, withdrawn or
+            // retracted before).
+            Some(false) => {
+                return Err(DbError::Refused {
+                    kind: crate::RefusalKind::State,
+                    message: format!(
+                        "retract_claim: claim {x} is not current; it is already retired; \
+                         nothing was written"
+                    ),
+                })
+            }
+            Some(true) => {}
+        }
+
+        // THE RETIREMENT. Both vectors nulled in the same statement as the
+        // flip (chk_deprecated_no_embedding, migration 052). `retired_by` and
+        // `retired_at` are the database's word: 398's guard re-stamps them on
+        // an application session; set here too so a privileged session's row
+        // carries them.
+        let sql = viewer.splice_write(
+            "UPDATE claims AS c \
+                SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
+                    retired_kind = $3, retired_into = $2, retired_at = now(), \
+                    retired_by = COALESCE( \
+                        NULLIF(current_setting('epigraph.borrow_actor_id', true), '')::uuid, \
+                        public.epigraph_principal_id()), \
+                    updated_at = NOW() \
+              WHERE c.id = $1 AND c.is_current \
+                /* {WRITABLE:c} */",
+            4,
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(x)
+            .bind(y)
+            .bind(RETIRED_KIND_RETRACTION);
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        let flipped = q.execute(&mut *tx).await?.rows_affected();
+        if flipped != 1 {
+            // The row is locked and current (above), so the only row the
+            // predicate drops is one `viewer` may not write.
+            return Err(DbError::WriteRefused {
+                entity: "Claim".to_string(),
+                id: x,
+                action: "retract".to_string(),
+            });
+        }
+
+        // THE RECORD as a traversable graph fact, built by the database on
+        // this transaction from the row it just wrote.
+        let properties: serde_json::Value = sqlx::query_scalar(
+            r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
+            SELECT jsonb_build_object($2::text, jsonb_strip_nulls(jsonb_build_object(
+                       'retracted_by_agent', c.retired_by,
+                       'tool', $3::text,
+                       'reason', NULLIF($4::text, ''),
+                       'retracted_at', c.retired_at)))
+              FROM claims c WHERE c.id = $1"#,
+        )
+        .bind(x)
+        .bind(RETRACTION_PROPERTY)
+        .bind(tool)
+        .bind(reason)
+        .fetch_one(&mut *tx)
+        .await?;
+        let edge_id = crate::repos::edge::EdgeRepository::create_signed_conn(
+            &mut tx,
+            key,
+            x,
+            "claim",
+            y,
+            "claim",
+            RETRACTED_BY_RELATIONSHIP,
+            Some(properties),
+            None,
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Retraction {
+            retracted: x,
+            retracted_by: y,
+            edge_id,
+        })
+    }
+
+    /// Whether `retracted` carries a committed retraction record pointing at
+    /// `retracted_by` (not current, `retired_kind = 'retraction'`,
+    /// `retired_into = retracted_by`). The administrative cascade re-verifies
+    /// the act with it before repairing anything.
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn retraction_recorded_conn(
+        conn: &mut sqlx::PgConnection,
+        retracted: Uuid,
+        retracted_by: Uuid,
+    ) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            r#"-- VISIBILITY-EXEMPT: maintenance read; the retraction cascade re-verifies the committed act on the privileged connection.
+            SELECT EXISTS (SELECT 1 FROM claims
+                            WHERE id = $1 AND NOT COALESCE(is_current, true)
+                              AND retired_kind = $3 AND retired_into = $2)"#,
+        )
+        .bind(retracted)
+        .bind(retracted_by)
+        .bind(RETIRED_KIND_RETRACTION)
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+}

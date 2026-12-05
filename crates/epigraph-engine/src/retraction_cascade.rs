@@ -317,6 +317,59 @@ pub async fn cascade_after_supersede(
     report
 }
 
+/// Repair belief downstream of a RETRACTION (migration 398, backlog
+/// 5f0c974a): the retired claim is inert and nothing moves, so this is the
+/// stayed-edge arm of [`cascade_after_supersede`] alone, over EVERY outgoing
+/// edge of the retired claim: the live edge-keyed BBAs those edges froze onto
+/// current claims (`supersede_delta::RETIRED_SOURCE_EDGE_BBAS_SQL`) are
+/// invalidated and NOT re-derived ([`invalidate_only`]), then each holder is
+/// recomputed from what survives, or vacated when nothing does.
+///
+/// Never fails: see the module docs on best-effort semantics.
+pub async fn cascade_after_retraction(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    retracted_id: Uuid,
+) -> CascadeReport {
+    let mut report = CascadeReport::default();
+    let frame_id = match ensure_binary_frame(&mut *conn, viewer).await {
+        Ok(id) => id,
+        Err(e) => {
+            report.note_error("ensure_binary_frame", e);
+            return report;
+        }
+    };
+    let stayed =
+        match crate::supersede_delta::retired_source_edge_bbas(&mut *conn, Some(&[retracted_id]))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                report.note_error("enumerate the retracted claim's edge BBAs", e);
+                return report;
+            }
+        };
+    let mut visited: HashSet<Uuid> = HashSet::from([retracted_id]);
+    let holders = invalidate_only(
+        &mut *conn,
+        viewer,
+        frame_id,
+        &stayed,
+        InertDelete::EdgePerspective,
+        &mut visited,
+        &mut report,
+    )
+    .await;
+    repair_targets(&mut *conn, viewer, frame_id, &holders, &mut report).await;
+    tracing::info!(
+        retracted = %retracted_id,
+        targets = ?report.targets,
+        invalidated_bbas = report.invalidated_bbas,
+        "retraction belief cascade complete"
+    );
+    report
+}
+
 /// Repair belief on the claims whose edge-keyed BBAs a withdrawn edge's
 /// administrative cleanup removed (migration 120, cause `edge_retract`).
 ///
