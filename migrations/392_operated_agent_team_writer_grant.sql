@@ -68,13 +68,31 @@
 -- a fresh snapshot, so a revoke committed between two statements of one
 -- transaction refuses the second.
 --
--- The written rows record the ACTING AGENT, not its operator: a BBA's
--- `source_agent_id`, an evidence row's or an edge's `signer_id` are what the
--- writing session supplies, as for any other writer; the operator link that
--- admitted the write is the live `operator_links` row (and its `OPERATED_BY`
--- edge). The arm is keyed on the agent's OWN link, so an identity rotated to a
--- new agent inherits as soon as the new identity is linked, and the old one
--- stops when its link is retired.
+-- ATTRIBUTION. A BBA the arm admits is filed by the ACTING AGENT: the
+-- `mass_functions` arms check `source_agent_id = epigraph_principal_id()`
+-- (077's writer policy does not; a writer can file a BBA under any id). Two
+-- BBAs the write paths file, for EVERY writer, are attributed by convention
+-- to someone else, and the arm admits exactly those two shapes:
+--   * the claim author's truth-value seed (`ds_auto`, the first evidence on a
+--     claim with no BBA; the authored scalar is the author's opinion):
+--     `combination_method = 'truth_value_seed'`, no evidence row, no slot,
+--     no perspective, `source_agent_id` = the claim's `agent_id`;
+--   * an epistemic edge's factor BBA (`edge_factor`, `link_epistemic`; "the
+--     source's author asserts source SUPPORTS target"): `combination_method =
+--     'edge_factor'`, the edge's slot, no evidence row, on the edge's target,
+--     `source_agent_id` = the edge's source claim's `agent_id`.
+-- Anything else filed under another id (the operator's included) is
+-- refused. An UPDATE through the arm must leave the row the agent's own
+-- (`WITH CHECK`), and 077's `USING` lets an UPDATE reach any row the session
+-- READS, so a row trigger, `mass_functions_operator_team_source` (section 4),
+-- refuses `OPW03` an arm-only UPDATE that changes a BBA's `source_agent_id`:
+-- the agent cannot take over another source's BBA by re-filing it under its
+-- own id.
+--
+-- The operator link that admitted the write is the live `operator_links` row
+-- (and its `OPERATED_BY` edge). The arm is keyed on the agent's OWN link, so
+-- an identity rotated to a new agent inherits as soon as the new identity is
+-- linked, and the old one stops when its link is retired.
 --
 -- ===================================================================
 -- 3. THE POLICIES (PERMISSIVE, `TO epigraph_app`)
@@ -82,8 +100,9 @@
 --
 --   evidence                FOR INSERT              classes NULL (370's door)
 --   edges                   FOR INSERT              classes NULL (370's door)
---   mass_functions          FOR INSERT              an edge slot: edge_write;
---                                                   any other: evidence_write
+--   mass_functions          FOR INSERT, FOR UPDATE  an edge slot: edge_write;
+--                                                   any other: evidence_write;
+--                                                   attribution bound (sec. 2)
 --   ds_bayesian_divergence  FOR INSERT              evidence_write|edge_write
 --   claim_frames            FOR INSERT, FOR UPDATE  evidence_write|edge_write
 --   ds_combined_beliefs     FOR INSERT, FOR UPDATE  evidence_write|edge_write
@@ -98,8 +117,8 @@
 --
 -- NOT granted: a claim INSERT (the create path stays 206's one-team grant),
 -- any DELETE (115/120's RESTRICTIVE delete policies ask the stamp only), an
--- edge UPDATE (117's RESTRICTIVE `edges_update_owner`), an evidence or BBA
--- UPDATE. `TO epigraph_app`, not PUBLIC: a
+-- edge UPDATE (117's RESTRICTIVE `edges_update_owner`), an evidence UPDATE,
+-- an UPDATE of another source's BBA. `TO epigraph_app`, not PUBLIC: a
 -- maintenance session or a maintenance-owned definer frame passes 077 by
 -- `epigraph_bypass()` / `epigraph_definer_bypass()` and never pays the call.
 --
@@ -126,6 +145,13 @@
 -- move them), else it is refused `OPW02` (42501). 370's own door already
 -- charges a label change `label_write`.
 --
+-- `mass_functions_operator_team_source` (AFTER UPDATE, `WHEN` the source
+-- changes, so it costs nothing on any other UPDATE;
+-- `epigraph_operator_team_bba_guard()`, INVOKER for the same reason): an
+-- application-role UPDATE of a BBA whose group is NOT in the stamped write set
+-- that changes `source_agent_id` is refused `OPW03` (42501). A team writer's
+-- own UPDATE is unchanged.
+--
 -- ===================================================================
 -- 5. WHAT IS UNCHANGED
 -- ===================================================================
@@ -151,8 +177,8 @@
 -- refusal. Apply whenever. After deploy, any interim direct writer rows that
 -- were added for operated identities as a bridge can be revoked.
 --
--- UNDO: `docs/runbooks/392-undo.sql` drops the nine policies, the trigger
--- and the two functions. **Applied to throwaway databases only,
+-- UNDO: `docs/runbooks/392-undo.sql` drops the ten policies, the two
+-- triggers and the three functions. **Applied to throwaway databases only,
 -- NOT to any deployed database.**
 SET LOCAL lock_timeout = '3s';
 
@@ -267,6 +293,39 @@ CREATE TRIGGER claims_operator_team_columns
     FOR EACH ROW EXECUTE FUNCTION public.epigraph_operator_team_claim_guard();
 
 -- ===================================================================
+-- THE BBA SOURCE GUARD (section 4). INVOKER on purpose.
+-- ===================================================================
+CREATE OR REPLACE FUNCTION public.epigraph_operator_team_bba_guard()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = 'epigraph_app') THEN
+        RETURN NULL;
+    END IF;
+    IF NOT pg_catalog.pg_has_role(current_user, 'epigraph_app', 'USAGE')
+       OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+                   WHERE r.rolname = current_user AND r.rolsuper) THEN
+        RETURN NULL;
+    END IF;
+    IF NEW.owner_group_id = ANY (public.epigraph_writable_groups()) THEN
+        RETURN NULL;
+    END IF;
+    RAISE EXCEPTION 'OPW03: BBA % is written through its operator''s team grant, which '
+                    're-files only the acting agent''s own BBAs; its source changed; nothing '
+                    'was written', NEW.id
+        USING ERRCODE = '42501',
+              HINT = 'File a BBA of your own instead.';
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_operator_team_bba_guard() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS mass_functions_operator_team_source ON public.mass_functions;
+CREATE TRIGGER mass_functions_operator_team_source
+    AFTER UPDATE ON public.mass_functions
+    FOR EACH ROW WHEN (OLD.source_agent_id IS DISTINCT FROM NEW.source_agent_id)
+    EXECUTE FUNCTION public.epigraph_operator_team_bba_guard();
+
+-- ===================================================================
 -- OWNERSHIP, GRANTS AND THE POLICIES (section 3), role-guarded as every
 -- such block since 060 is.
 -- ===================================================================
@@ -286,12 +345,29 @@ DECLARE
         'public.epigraph_session_operator_teams(ARRAY[''edge_write'']))::uuid[])) '
         'OR (slot_kind IS DISTINCT FROM ''edge'' AND owner_group_id = ANY ((SELECT '
         'public.epigraph_session_operator_teams(ARRAY[''evidence_write'']))::uuid[])))';
+    -- Filed by the acting agent (section 2).
+    v_own_bba constant text :=
+        'source_agent_id = (SELECT public.epigraph_principal_id())';
+    -- ... or the claim author's truth-value seed, exactly that shape.
+    v_author_seed constant text :=
+        '(combination_method = ''truth_value_seed'' AND evidence_id IS NULL '
+        'AND slot_kind IS NULL AND perspective_id IS NULL '
+        'AND source_agent_id = (SELECT c.agent_id FROM public.claims c '
+        'WHERE c.id = mass_functions.claim_id))';
+    -- ... or an epistemic edge's factor BBA under its source claim's author.
+    v_edge_factor constant text :=
+        '(combination_method = ''edge_factor'' AND evidence_id IS NULL '
+        'AND slot_kind = ''edge'' AND source_agent_id = (SELECT c.agent_id '
+        'FROM public.edges e JOIN public.claims c ON c.id = e.source_id '
+        'WHERE e.id = mass_functions.slot_id AND e.target_id = mass_functions.claim_id))';
     t text;
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         EXECUTE 'ALTER FUNCTION public.epigraph_session_operator_teams(text[]) '
                 'OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_operator_team_claim_guard() '
+                'OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_operator_team_bba_guard() '
                 'OWNER TO epigraph_maintenance';
     ELSE
         RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 392 functions '
@@ -305,6 +381,8 @@ BEGIN
     EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_session_operator_teams(text[]) '
             'TO epigraph_app';
     EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_operator_team_claim_guard() '
+            'FROM epigraph_app';
+    EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_operator_team_bba_guard() '
             'FROM epigraph_app';
 
     FOREACH t IN ARRAY ARRAY['evidence', 'edges'] LOOP
@@ -326,7 +404,15 @@ BEGIN
 
     DROP POLICY IF EXISTS mass_functions_operator_team_insert ON public.mass_functions;
     EXECUTE format('CREATE POLICY mass_functions_operator_team_insert ON public.mass_functions '
-                   'FOR INSERT TO epigraph_app WITH CHECK (%s)', v_arm_bba);
+                   'FOR INSERT TO epigraph_app WITH CHECK (%s AND (%s OR %s OR %s))',
+                   v_arm_bba, v_own_bba, v_author_seed, v_edge_factor);
+    -- A re-file at the agent's own key (the DS path upserts): the row stays
+    -- its own (WITH CHECK); taking over another source's row is the source
+    -- guard's (OPW03).
+    DROP POLICY IF EXISTS mass_functions_operator_team_update ON public.mass_functions;
+    EXECUTE format('CREATE POLICY mass_functions_operator_team_update ON public.mass_functions '
+                   'FOR UPDATE TO epigraph_app USING (%s AND %s) WITH CHECK (%s AND %s)',
+                   v_arm_bba, v_own_bba, v_arm_bba, v_own_bba);
 
     DROP POLICY IF EXISTS claims_operator_team_update ON public.claims;
     EXECUTE format('CREATE POLICY claims_operator_team_update ON public.claims '

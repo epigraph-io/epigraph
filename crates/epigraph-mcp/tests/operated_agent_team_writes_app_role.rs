@@ -18,7 +18,9 @@
 //!   its BBA (filed by `A`), the claim's moved truth and the merged labels;
 //! * `update_labels`, `link_epistemic` and `link_hierarchical` between two
 //!   `T` claims land, each edge owned by `T`;
-//! * every BBA the evidence attach files is filed by `A` (none by `H`);
+//! * the evidence attach files exactly `A`'s evidence BBA and the claim
+//!   author's (`H`'s) truth-value seed, `ds_auto`'s convention for any writer;
+//!   the fixture's truth is NOT 0.5 (where the seed is vacuous and unfiled);
 //! * with 370's scopes armed: `submit_ds_evidence` with no declared scope in
 //!   `T` (or one in another group) files no BBA and moves no belief; with
 //!   `evidence_write` it lands; `edge_write` alone links (the edge's factor
@@ -39,9 +41,12 @@
 //! refusal and share/publicize tests pass either way (they pin what 392 must
 //! not widen). With the definer's armed-scope conjunct removed,
 //! `armed_scopes_narrow_submit_ds_evidence_through_the_arm` files the BBA
-//! undeclared. With `classification` dropped from 392's claims column
-//! allowlist, `submit_ds_evidence` fails `OPW01` even declared (its verdict
-//! label is a belief cache column).
+//! undeclared. With the fixture truth at 0.5, the attach test's seed premise
+//! fails (no seed is filed). With `classification` dropped from 392's claims
+//! column allowlist, `submit_ds_evidence` fails `OPW01` even declared (its
+//! verdict label is a belief cache column). With the edge-factor attribution
+//! arm dropped, `link_epistemic`'s edge wiring is refused by row security and
+//! swallowed (`belief_wired: false`), so the armed link test finds no factor.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -157,8 +162,10 @@ async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
     .expect("seed membership");
 }
 
-/// The fixture claims' authored truth.
-const SEED_TRUTH: f64 = 0.5;
+/// The fixture claims' authored truth. NOT 0.5: at 0.5 the truth-value seed
+/// is the vacuous BBA, which `ds_auto` does not file, so a 0.5 fixture would
+/// hide the seed BBA the first evidence attach files under the author.
+const SEED_TRUTH: f64 = 0.8;
 
 /// A group-visible claim owned by `group`, authored by `agent`, labelled
 /// `backlog`, `truth_value = SEED_TRUTH`.
@@ -367,27 +374,40 @@ async fn an_operated_agent_decomposes_its_operators_team_claim(pool: PgPool) {
     assert_eq!(owner, w.team, "the edge is the team's");
 }
 
-/// Every BBA the attach files on the claim is the acting agent's: none is
-/// filed under its operator (the claim's author here).
+/// The BBAs the attach files on the claim: the acting agent's evidence BBA,
+/// and the claim AUTHOR's truth-value seed (the claim had no BBA, and
+/// `ds_auto` files the authored scalar as its author's opinion for every
+/// writer). Nothing else is filed under the operator's id.
 #[sqlx::test(migrations = "../../migrations")]
-async fn every_bba_the_attach_files_is_the_acting_agents(pool: PgPool) {
+async fn the_attach_files_the_agents_bba_and_the_authors_seed(pool: PgPool) {
     let w = world(&pool).await;
     let v = viewer(&pool, w.agent).await;
     update_with_evidence(&w.server, &v, evidence_params(w.claim, &[]), None)
         .await
         .expect("attach");
-    let sources: Vec<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT source_agent_id, evidence_id FROM mass_functions WHERE claim_id = $1",
+    let mut rows: Vec<(Option<Uuid>, bool, Option<String>)> = sqlx::query_as(
+        "SELECT source_agent_id, evidence_id IS NOT NULL, combination_method \
+           FROM mass_functions WHERE claim_id = $1",
     )
     .bind(w.claim)
     .fetch_all(&pool)
     .await
     .expect("bbas");
-    assert!(!sources.is_empty(), "PREMISE: the attach filed a BBA");
-    assert!(
-        sources.iter().all(|(s, _)| *s == Some(w.agent)),
-        "every BBA is filed by the acting agent, none by the operator {}: {sources:?}",
-        w.human
+    rows.sort_by_key(|(_, has_evidence, _)| !*has_evidence);
+    assert_eq!(
+        rows.len(),
+        2,
+        "PREMISE: the evidence BBA and the seed: {rows:?}"
+    );
+    assert_eq!(
+        (rows[0].0, rows[0].1),
+        (Some(w.agent), true),
+        "the evidence BBA is the acting agent's: {rows:?}"
+    );
+    assert_eq!(
+        rows[1],
+        (Some(w.human), false, Some("truth_value_seed".to_string())),
+        "the only other BBA is the claim author's truth-value seed: {rows:?}"
     );
 }
 

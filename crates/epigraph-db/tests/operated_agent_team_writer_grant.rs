@@ -13,9 +13,11 @@
 //! What is pinned:
 //!
 //! * `admitted_with_no_membership_of_its_own`: evidence, an edge between two
-//!   team claims, a label change, a BBA, an edge BBA, a frame row and the
-//!   belief columns, each on a team claim; the committed BBA recorded as the
-//!   acting agent (the stamped principal), never its operator;
+//!   team claims, a label change, a BBA, an edge BBA, a frame row, the
+//!   claim author's truth-value seed, an edge's factor under its source
+//!   claim's author and the belief columns, each on a team
+//!   claim; the committed BBA recorded as the acting agent (the stamped
+//!   principal), never its operator;
 //! * `a_rotated_identity_inherits_through_its_own_live_link`: a second agent
 //!   linked to the same human (the identity after a rotation) is admitted
 //!   with no row of its own;
@@ -33,6 +35,15 @@
 //!   evidence, edges and labels; row security on the DS rows; `OPW02` on the
 //!   belief columns); `evidence_write` admits the evidence half only,
 //!   `edge_write` the edge half only, and a scope in another group nothing;
+//! * `a_bba_is_filed_as_the_acting_agent_or_the_authors_seed`: a plain BBA
+//!   under the operator's id, a seed under a non-author, a seed carrying an
+//!   evidence row, an edge factor under a non-author and one off the edge's
+//!   target are refused;
+//! * `the_agent_refiles_its_own_bba_and_no_one_elses`: a changed re-file at
+//!   its own key lands; editing the operator's BBA is refused by row
+//!   security, taking it over under the agent's id `OPW03`, and
+//!   re-attributing the agent's own BBA by row security; the operator's BBA
+//!   is unchanged;
 //! * `share_and_publicize_stay_refused`: migration 242's
 //!   `refused_not_human`, the grant notwithstanding;
 //! * `the_definer_is_principal_bound_and_maintenance_owned`: no agent
@@ -63,6 +74,17 @@
 //!   declared).
 //! * The guard's `OPW02` branch removed: the same test writes the belief
 //!   columns undeclared.
+//! * The `source_agent_id = principal` conjunct removed from the BBA arms:
+//!   the plain BBA under the operator's id lands, and the re-attribution
+//!   lands.
+//! * The `mass_functions` UPDATE arm removed: `the_agent_refiles_...` fails
+//!   (row security answers where `OPW03` and the changed re-file are
+//!   expected).
+//! * The BBA source guard trigger removed: the takeover of the operator's BBA
+//!   lands.
+//! * The edge-factor attribution arm removed:
+//!   `a_bba_is_filed_as_the_acting_agent_or_the_authors_seed` is refused the
+//!   edge's factor under its source claim's author.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -287,6 +309,15 @@ enum Write {
     Frame,
     /// UPDATE `claim`'s truth and belief columns.
     Belief,
+    /// INSERT a plain BBA on `claim` filed under the operator's id.
+    BbaAsOperator,
+    /// INSERT the claim author's truth-value seed on `claim` (the author is
+    /// the operator here), the shape `ds_auto` files.
+    AuthorSeed,
+    /// INSERT the seeded edge's factor BBA on its target `claim2`, filed
+    /// under the edge's source claim's author (the operator here), the shape
+    /// `link_epistemic` files.
+    EdgeFactor,
     /// UPDATE `claim`'s content.
     Content,
     /// UPDATE `claim`'s properties.
@@ -301,7 +332,7 @@ enum Write {
     ClaimDelete,
 }
 
-const ADMITTED: [Write; 7] = [
+const ADMITTED: [Write; 9] = [
     Write::Evidence,
     Write::Edge,
     Write::Label,
@@ -309,6 +340,8 @@ const ADMITTED: [Write; 7] = [
     Write::EdgeBba,
     Write::Frame,
     Write::Belief,
+    Write::AuthorSeed,
+    Write::EdgeFactor,
 ];
 
 async fn run(
@@ -361,6 +394,35 @@ async fn run(
         )
         .bind(w.claim)
         .bind(w.frame),
+        Write::BbaAsOperator => sqlx::query(
+            "INSERT INTO mass_functions (id, claim_id, frame_id, source_agent_id, masses) \
+             VALUES ($1, $2, $3, $4, '{\"0\": 0.9, \"0,1\": 0.1}'::jsonb)",
+        )
+        .bind(id)
+        .bind(w.claim)
+        .bind(w.frame)
+        .bind(w.human),
+        Write::AuthorSeed => sqlx::query(
+            "INSERT INTO mass_functions (id, claim_id, frame_id, source_agent_id, masses, \
+                                         combination_method, source_strength) \
+             VALUES ($1, $2, $3, $4, '{\"0\": 0.5, \"0,1\": 0.5}'::jsonb, \
+                     'truth_value_seed', 1.0)",
+        )
+        .bind(id)
+        .bind(w.claim)
+        .bind(w.frame)
+        .bind(w.human),
+        Write::EdgeFactor => sqlx::query(
+            "INSERT INTO mass_functions (id, claim_id, frame_id, source_agent_id, slot_kind, \
+                                         slot_id, masses, combination_method) \
+             VALUES ($1, $2, $3, $4, 'edge', $5, '{\"0\": 0.6, \"0,1\": 0.4}'::jsonb, \
+                     'edge_factor')",
+        )
+        .bind(id)
+        .bind(w.claim2)
+        .bind(w.frame)
+        .bind(w.human)
+        .bind(w.edge),
         Write::Belief => sqlx::query(
             "UPDATE claims SET truth_value = 0.7, belief = 0.6, plausibility = 0.9, \
                                pignistic_prob = 0.75 \
@@ -723,13 +785,19 @@ async fn armed_scopes_still_narrow_the_arm(pool: PgPool) {
     // evidence_write declared: the evidence half lands, the edge and label
     // halves stay refused.
     declare_scope(&pool, w.agent, w.team, "evidence_write").await;
-    for write in [Write::Evidence, Write::Bba, Write::Frame, Write::Belief] {
+    for write in [
+        Write::Evidence,
+        Write::Bba,
+        Write::AuthorSeed,
+        Write::Frame,
+        Write::Belief,
+    ] {
         assert_written(
             &agent_write(&pool, &w, write).await,
             &format!("armed, evidence_write: {write:?}"),
         );
     }
-    for write in [Write::Edge, Write::EdgeBba, Write::Label] {
+    for write in [Write::Edge, Write::EdgeBba, Write::EdgeFactor, Write::Label] {
         let r = agent_write(&pool, &w, write).await;
         assert_armed_refusal(&r, write, &format!("armed, evidence_write only: {write:?}"));
     }
@@ -738,13 +806,19 @@ async fn armed_scopes_still_narrow_the_arm(pool: PgPool) {
     // half stays refused.
     let w = world(&pool).await;
     declare_scope(&pool, w.agent, w.team, "edge_write").await;
-    for write in [Write::Edge, Write::EdgeBba, Write::Frame, Write::Belief] {
+    for write in [
+        Write::Edge,
+        Write::EdgeBba,
+        Write::EdgeFactor,
+        Write::Frame,
+        Write::Belief,
+    ] {
         assert_written(
             &agent_write(&pool, &w, write).await,
             &format!("armed, edge_write: {write:?}"),
         );
     }
-    for write in [Write::Evidence, Write::Bba, Write::Label] {
+    for write in [Write::Evidence, Write::Bba, Write::AuthorSeed, Write::Label] {
         let r = agent_write(&pool, &w, write).await;
         assert_armed_refusal(&r, write, &format!("armed, edge_write only: {write:?}"));
     }
@@ -758,6 +832,194 @@ async fn armed_scopes_still_narrow_the_arm(pool: PgPool) {
         let r = agent_write(&pool, &w, write).await;
         assert_armed_refusal(&r, write, &format!("armed, scoped elsewhere: {write:?}"));
     }
+}
+
+// ===========================================================================
+// Attribution: a BBA through the arm is the acting agent's own
+// ===========================================================================
+
+/// The arm files a BBA only as the acting agent, as the claim author's
+/// truth-value seed (`ds_auto`'s convention for every writer) or as an edge's
+/// factor under its source claim's author (`link_epistemic`'s); never a plain
+/// BBA under the operator's id, and never either convention's shape under
+/// anyone else.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bba_is_filed_as_the_acting_agent_or_the_authors_seed(pool: PgPool) {
+    let w = world(&pool).await;
+    assert_written(&agent_write(&pool, &w, Write::Bba).await, "its own BBA");
+    assert_written(
+        &agent_write(&pool, &w, Write::AuthorSeed).await,
+        "the claim author's truth-value seed",
+    );
+    assert_written(
+        &agent_write(&pool, &w, Write::EdgeFactor).await,
+        "the edge's factor BBA under its source claim's author",
+    );
+    assert_rls_refused(
+        &agent_write(&pool, &w, Write::BbaAsOperator).await,
+        "a plain BBA under the operator's id",
+    );
+
+    // A seed under someone who is not the claim's author, and a seed-shaped
+    // row that carries an evidence row, are not the seed.
+    let (stray, _) = fixture::seed_agent_with_group(&pool, "bc68d4f8-stray").await;
+    for (who, evidence, what) in [
+        (stray, None, "a seed under a non-author"),
+        (w.human, Some(w.evidence), "a seed carrying an evidence row"),
+    ] {
+        let mut conn = session(&pool, "epigraph_app").await;
+        stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+        let r = sqlx::query(
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses, \
+                                         combination_method, source_strength, evidence_id) \
+             VALUES ($1, $2, $3, '{\"0\": 0.5, \"0,1\": 0.5}'::jsonb, 'truth_value_seed', \
+                     1.0, $4)",
+        )
+        .bind(w.claim)
+        .bind(w.frame)
+        .bind(who)
+        .bind(evidence)
+        .execute(&mut *conn)
+        .await
+        .map(|d| d.rows_affected());
+        release(conn).await;
+        assert_rls_refused(&r, what);
+    }
+
+    // An edge factor under a non-author, or on a claim that is not the edge's
+    // target, is not the convention.
+    for (who, on, what) in [
+        (stray, w.claim2, "an edge factor under a non-author"),
+        (w.human, w.claim, "an edge factor off the edge's target"),
+    ] {
+        let mut conn = session(&pool, "epigraph_app").await;
+        stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+        let r = sqlx::query(
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, slot_kind, slot_id, \
+                                         masses, combination_method) \
+             VALUES ($1, $2, $3, 'edge', $4, '{\"0\": 0.6, \"0,1\": 0.4}'::jsonb, \
+                     'edge_factor')",
+        )
+        .bind(on)
+        .bind(w.frame)
+        .bind(who)
+        .bind(w.edge)
+        .execute(&mut *conn)
+        .await
+        .map(|d| d.rows_affected());
+        release(conn).await;
+        assert_rls_refused(&r, what);
+    }
+}
+
+/// A re-file at the agent's own key (the DS path's upsert, a changed BBA)
+/// lands, as it does for a team writer; the operator's BBA is out of reach,
+/// and the agent's own BBA cannot be re-attributed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_agent_refiles_its_own_bba_and_no_one_elses(pool: PgPool) {
+    let w = world(&pool).await;
+    let theirs: Uuid = sqlx::query_scalar(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses) \
+         VALUES ($1, $2, $3, '{\"0\": 0.8, \"0,1\": 0.2}'::jsonb) RETURNING id",
+    )
+    .bind(w.claim)
+    .bind(w.frame)
+    .bind(w.human)
+    .fetch_one(&pool)
+    .await
+    .expect("the operator's BBA");
+
+    let mut conn = session(&pool, "epigraph_app").await;
+    stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+    let upsert = |masses: &'static str| {
+        sqlx::query(
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses) \
+             VALUES ($1, $2, $3, $4::jsonb) \
+             ON CONFLICT (claim_id, frame_id, source_agent_id, perspective_id, slot_kind, \
+                          slot_id) \
+             DO UPDATE SET masses = EXCLUDED.masses \
+             WHERE mass_functions.masses IS DISTINCT FROM EXCLUDED.masses",
+        )
+        .bind(w.claim)
+        .bind(w.frame)
+        .bind(w.agent)
+        .bind(masses)
+    };
+    // 077's USING reaches any row the session reads, so the operator's BBA is
+    // reached; the arm's WITH CHECK (the row stays the agent's own) refuses
+    // the edit, and the source guard refuses a takeover under the agent's id
+    // (tried while the agent has no BBA at that key, so no unique key decides
+    // it).
+    let touch = sqlx::query(
+        "UPDATE mass_functions SET masses = '{\"0\": 0.1, \"0,1\": 0.9}'::jsonb WHERE id = $1",
+    )
+    .bind(theirs)
+    .execute(&mut *conn)
+    .await
+    .map(|d| d.rows_affected());
+    assert_rls_refused(&touch, "editing the operator's BBA");
+    let takeover = sqlx::query(
+        "UPDATE mass_functions SET source_agent_id = $1, \
+                masses = '{\"0\": 0.1, \"0,1\": 0.9}'::jsonb \
+          WHERE id = $2",
+    )
+    .bind(w.agent)
+    .bind(theirs)
+    .execute(&mut *conn)
+    .await
+    .map(|d| d.rows_affected());
+    assert_eq!(code_of(&takeover).as_deref(), Some("42501"), "{takeover:?}");
+    assert!(
+        message_of(&takeover).starts_with("OPW03: "),
+        "taking over the operator's BBA under the agent's id: {takeover:?}"
+    );
+
+    let first = upsert(r#"{"0": 0.7, "0,1": 0.3}"#)
+        .execute(&mut *conn)
+        .await
+        .map(|d| d.rows_affected());
+    assert_written(&first, "the first file");
+    let refile = upsert(r#"{"0": 0.4, "0,1": 0.6}"#)
+        .execute(&mut *conn)
+        .await
+        .map(|d| d.rows_affected());
+    assert_written(&refile, "a changed re-file at its own key");
+
+    let reattribute = sqlx::query(
+        "UPDATE mass_functions SET source_agent_id = $1 \
+          WHERE claim_id = $2 AND source_agent_id = $3",
+    )
+    .bind(w.human)
+    .bind(w.claim)
+    .bind(w.agent)
+    .execute(&mut *conn)
+    .await
+    .map(|d| d.rows_affected());
+    release(conn).await;
+    assert_rls_refused(&reattribute, "re-attributing its own BBA to the operator");
+
+    let (theirs_masses, theirs_source): (serde_json::Value, Uuid) =
+        sqlx::query_as("SELECT masses, source_agent_id FROM mass_functions WHERE id = $1")
+            .bind(theirs)
+            .fetch_one(&pool)
+            .await
+            .expect("the operator's BBA");
+    assert_eq!(
+        (theirs_masses, theirs_source),
+        (serde_json::json!({"0": 0.8, "0,1": 0.2}), w.human),
+        "the operator's BBA is unchanged"
+    );
+    let (masses, source): (serde_json::Value, Uuid) = sqlx::query_as(
+        "SELECT masses, source_agent_id FROM mass_functions \
+          WHERE claim_id = $1 AND source_agent_id = $2",
+    )
+    .bind(w.claim)
+    .bind(w.agent)
+    .fetch_one(&pool)
+    .await
+    .expect("the agent's BBA");
+    assert_eq!(masses, serde_json::json!({"0": 0.4, "0,1": 0.6}));
+    assert_eq!(source, w.agent);
 }
 
 // ===========================================================================
@@ -837,9 +1099,11 @@ fn repo_text(rel: &str) -> String {
 async fn arm_objects(pool: &PgPool) -> i64 {
     sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM pg_policies WHERE policyname LIKE '%operator_team%') \
-              + (SELECT count(*) FROM pg_trigger WHERE tgname = 'claims_operator_team_columns') \
+              + (SELECT count(*) FROM pg_trigger WHERE tgname IN \
+                   ('claims_operator_team_columns', 'mass_functions_operator_team_source')) \
               + (SELECT count(*) FROM pg_proc WHERE proname IN \
-                   ('epigraph_session_operator_teams', 'epigraph_operator_team_claim_guard'))",
+                   ('epigraph_session_operator_teams', 'epigraph_operator_team_claim_guard', \
+                    'epigraph_operator_team_bba_guard'))",
     )
     .fetch_one(pool)
     .await

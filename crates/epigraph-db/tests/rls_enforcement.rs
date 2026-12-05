@@ -1607,6 +1607,23 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
     // policies themselves made. An entry here excuses exactly one arm.
     const ROW_ONLY_BY_DESIGN: &[(&str, &str, &str)] = &[
         (
+            "mass_functions_operator_team_insert",
+            "truth_value_seed",
+            "392's attribution arm: it says WHOSE id a BBA the operator arm admits may carry \
+             (the claim author's truth-value seed, beside the sibling `source_agent_id = \
+             epigraph_principal_id()` arm), and grants nothing alone. The whole attribution \
+             disjunction is AND-ed with the team arm keyed on \
+             `epigraph_session_operator_teams`, which the coarse ' OR ' split cannot see.",
+        ),
+        (
+            "mass_functions_operator_team_insert",
+            "edge_factor",
+            "392's attribution arm for an epistemic edge's factor BBA (filed under the edge's \
+             source claim's author, `link_epistemic`'s convention for every writer): it says \
+             whose id the BBA may carry and grants nothing alone; it is AND-ed with the team \
+             arm keyed on `epigraph_session_operator_teams`.",
+        ),
+        (
             "agents_identity",
             "true",
             "USING (true): an agent row must render authorship on a public claim, and \
