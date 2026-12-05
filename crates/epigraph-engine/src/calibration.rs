@@ -597,8 +597,6 @@ impl CalibrationConfig {
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────────
-
 /// The `mass_functions.evidence_type` a number an AGENT supplies is stored
 /// under (backlog 331f7e57): `submit_claim` / `memorize` confidence,
 /// `update_with_evidence` strength (and the novelty gate's corroboration),
@@ -662,6 +660,8 @@ pub fn check_stored_evidence_type_len(stored: Option<&str>) -> Result<(), usize>
     }
     Ok(())
 }
+
+// ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

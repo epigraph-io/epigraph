@@ -178,7 +178,7 @@ pub mod defaults {
     /// ... and whose belief is below this is vacuous and not written.
     pub const VACUOUS_BELIEF: f64 = 0.01;
     /// Bounds on a written simple-support BBA's committed mass
-    /// (`confidence × weight`): never vacuous, never categorical.
+    /// (the writer's `confidence`): never vacuous, never categorical.
     pub const SIMPLE_SUPPORT_MASS_MIN: f64 = 0.01;
     pub const SIMPLE_SUPPORT_MASS_MAX: f64 = 0.99;
     /// Bounds a claim's `truth_value` is capped to before it seeds a BBA, so

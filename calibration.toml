@@ -65,7 +65,7 @@ conversational  = 0.3
 
 # Backlog 331f7e57: the key every number an AGENT supplies is stored under
 # (`submit_claim` / `memorize` confidence, `update_with_evidence` strength,
-# `report_workflow_outcome` quality, an ingest plan's atom confidence). The
+# `report_workflow_outcome` quality). The
 # agent's declared evidence type stays on the evidence row as a description of
 # what it cited; it no longer picks the weight of the agent's own number.
 # Testimony by definition, so it carries the testimonial weight: keep the two
