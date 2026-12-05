@@ -6123,9 +6123,15 @@ the commit that closes it. No block is open.
   who wrote or restated a claim and credit is read from it, so only the act paths write it. One
   SECURITY INVOKER `BEFORE INSERT` row trigger on `edges`, `edges_authored_source_guard`
   (`epigraph_edges_authored_source_guard()`, `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC,
-  not re-owned: 369's shape), keyed by a WHEN clause on every spelling that case-folds to
-  `AUTHORED` except the lower-case `authored` (the document ingest's author-into-paper edge, not
-  judged). It admits the insert on a privileged session (`epigraph_bypass()`) or in a
+  not re-owned: 369's shape), keyed by a WHEN clause on an agent-sourced edge in every spelling
+  that case-folds to `AUTHORED` except the lower-case `authored` (the document ingest's
+  author-into-paper edge, not judged). An `AUTHORED` edge from a non-agent node (a claim, a trace)
+  credits nobody and is not judged, so an extraction naming one does not fail its ingest; the
+  generic edge writers still refuse it (AUT01). A second trigger on the same function,
+  `edges_authored_source_guard_update`, judges an UPDATE that changes such an edge's endpoints,
+  relationship or `supersede_act` value (an agent-sourced edge onto a group claim is owned by the
+  group's writers, so a re-point could otherwise move credit); the application's own edge updates
+  (`valid_to`, other properties, signature, tenancy) do not fire it. It admits the insert on a privileged session (`epigraph_bypass()`) or in a
   maintenance-owned definer frame (`epigraph_definer_bypass()`; no migrated definer writes
   `AUTHORED`), and on an application session only when the source is (b) the stamped principal,
   (c) an agent the principal operates through a live binding (`epigraph_human_of(source, true)`,
@@ -6143,7 +6149,7 @@ the commit that closes it. No block is open.
   definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open). Otherwise
   `AUT02` (42501; `refusal_codes.rs`, `Answer::Guard(Authority)`: REST 403, MCP the coded text),
   naming only the principal and the source. The claim is read as the caller, so a claim it cannot
-  see is never compared. INSERT only. Existing rows are untouched; to measure edges a generic
+  see is never compared. Existing rows are untouched; to measure edges a generic
   writer wrote from another agent before 391:
   `SELECT e.properties->>'tool' AS tool, count(*) FROM edges e LEFT JOIN claims c ON c.id =
   e.target_id WHERE e.relationship = 'AUTHORED' AND e.source_type = 'agent' AND

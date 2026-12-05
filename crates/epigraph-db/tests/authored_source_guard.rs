@@ -177,7 +177,8 @@ async fn retire(pool: &PgPool, agent: Uuid) {
 /// operates as an `AUTHORED` source, and is refused AUT02 with nothing
 /// written, in every spelling the guard covers and with the act marker on a
 /// claim that is no successor. CONTROLS: the principal's own edge, the
-/// claim's own author, the lower-case `authored` (another relationship) and a
+/// claim's own author, the lower-case `authored` (another relationship), an
+/// `AUTHORED` edge from a non-agent node (it credits nobody) and a
 /// maintenance session are admitted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_forged_source_is_refused_on_an_application_session(pool: PgPool) {
@@ -185,6 +186,7 @@ async fn a_forged_source_is_refused_on_an_application_session(pool: PgPool) {
     let (q, _) = fixture::seed_agent_with_group(&pool, "aut-victim").await;
     let (s, _) = fixture::seed_agent_with_group(&pool, "aut-author").await;
     let claim = fixture::seed_public_claim(&pool, s, "a public claim by another agent").await;
+    let other_claim = fixture::seed_public_claim(&pool, s, "another public claim").await;
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM edges WHERE target_id = $1")
         .bind(claim)
         .fetch_one(&pool)
@@ -205,8 +207,6 @@ async fn a_forged_source_is_refused_on_an_application_session(pool: PgPool) {
     }
     let r = insert(&mut app, (q, "agent"), claim, "AUTHORED", act_marker()).await;
     assert_aut02(&r, "the act marker on a claim that is no successor");
-    let r = insert(&mut app, (claim, "claim"), claim, "AUTHORED", none()).await;
-    assert_aut02(&r, "a claim as the source");
 
     // CONTROLS.
     let r = insert(&mut app, (p, "agent"), claim, "AUTHORED", none()).await;
@@ -215,6 +215,8 @@ async fn a_forged_source_is_refused_on_an_application_session(pool: PgPool) {
     assert_written(&r, "(d) the claim's own recorded author");
     let r = insert(&mut app, (q, "agent"), claim, "authored", none()).await;
     assert_written(&r, "the lower-case authored is another relationship");
+    let r = insert(&mut app, (other_claim, "claim"), claim, "AUTHORED", none()).await;
+    assert_written(&r, "a non-agent source credits nobody and is not judged");
     release(app).await;
 
     let mut maint = session(&pool, "epigraph_maintenance", Some(p), &[pg]).await;
@@ -533,7 +535,8 @@ async fn seed_edge(
 /// credit the INSERT guard refused. Each of the three shapes is refused
 /// AUT02 on the application role: re-sourcing the principal's own `AUTHORED`
 /// edge to another agent, turning its `asserts` edge into another agent's
-/// `AUTHORED`, and adding the act marker to another agent's `AUTHORED`.
+/// `AUTHORED`, and adding the act marker to another agent's `AUTHORED`; and
+/// re-sourcing an (unjudged) claim-sourced `AUTHORED` edge to another agent.
 /// CONTROLS (the updates the application makes): retiring that edge
 /// (`valid_to`), another `properties` key, and re-sourcing to the principal
 /// itself are admitted; a maintenance session is not judged.
@@ -575,6 +578,23 @@ async fn a_re_point_onto_another_agent_is_refused_on_an_application_session(pool
     )
     .await;
     assert_aut02(&r, "adding the act marker to another agent's AUTHORED edge");
+    let claim_sourced: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'AUTHORED') RETURNING id",
+    )
+    .bind(fixture::seed_group_claim(&pool, p, pg, "a claim as an edge source").await)
+    .bind(claim)
+    .fetch_one(&pool)
+    .await
+    .expect("seed a claim-sourced AUTHORED edge");
+    let r = update(
+        &mut app,
+        "UPDATE edges SET source_type = 'agent', source_id = $2 WHERE id = $1",
+        claim_sourced,
+        v,
+    )
+    .await;
+    assert_aut02(&r, "a claim-sourced AUTHORED edge re-sourced to another agent");
 
     // CONTROLS: each updates the one row (the premise that row security lets
     // the principal write these edges at all, so the refusals are the guard's).

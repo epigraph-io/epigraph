@@ -22,10 +22,17 @@
 -- ===================================================================
 --
 -- A SECURITY INVOKER BEFORE INSERT row trigger on `edges`, keyed by its WHEN
--- clause on the relationship, so no other edge write runs any code: every
+-- clause on the source type and the relationship, so no other edge write
+-- runs any code: an AGENT-sourced edge (`source_type = 'agent'`) in every
 -- spelling that case-folds to `AUTHORED` EXCEPT the lower-case `authored`,
 -- which is a different relationship (an author's `authored` edge into a
--- paper, the document ingest's) and is not touched. The insert is admitted
+-- paper, the document ingest's) and is not touched. Only an agent-sourced
+-- `AUTHORED` edge credits anybody (every credit reader, e.g. the operator
+-- arming census, matches `source_type = 'agent'`), so an `AUTHORED` edge
+-- from a claim, trace or other node (e.g. one a document or workflow
+-- extraction names in its `relationships`) is not judged: refusing it would
+-- fail that whole ingest with a bare 42501 and protect no credit. The generic
+-- edge writers still refuse every `AUTHORED` (AUT01). The insert is admitted
 -- when ANY of these holds, and refused otherwise:
 --
 --   (a) a PRIVILEGED session (`epigraph_bypass()`: the maintenance role or a
@@ -203,7 +210,8 @@ DROP TRIGGER IF EXISTS edges_authored_source_guard ON public.edges;
 CREATE TRIGGER edges_authored_source_guard
     BEFORE INSERT ON public.edges
     FOR EACH ROW
-    WHEN (pg_catalog.upper(NEW.relationship) = 'AUTHORED' AND NEW.relationship <> 'authored')
+    WHEN (NEW.source_type = 'agent'
+          AND pg_catalog.upper(NEW.relationship) = 'AUTHORED' AND NEW.relationship <> 'authored')
     EXECUTE FUNCTION public.epigraph_edges_authored_source_guard();
 
 -- The re-point half (section 2, "INSERT AND RE-POINT"): the same check on an
@@ -213,7 +221,8 @@ CREATE TRIGGER edges_authored_source_guard_update
     BEFORE UPDATE OF source_id, source_type, target_id, target_type, relationship, properties
     ON public.edges
     FOR EACH ROW
-    WHEN (pg_catalog.upper(NEW.relationship) = 'AUTHORED' AND NEW.relationship <> 'authored'
+    WHEN (NEW.source_type = 'agent'
+          AND pg_catalog.upper(NEW.relationship) = 'AUTHORED' AND NEW.relationship <> 'authored'
           AND (NEW.source_id IS DISTINCT FROM OLD.source_id
                OR NEW.source_type IS DISTINCT FROM OLD.source_type
                OR NEW.target_id IS DISTINCT FROM OLD.target_id
