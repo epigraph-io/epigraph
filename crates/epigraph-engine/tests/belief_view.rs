@@ -1,11 +1,12 @@
 //! A compound's belief derived per viewer from its visible leaves, the
 //! `BeliefView` read shape and the readiness predicates (atom-level belief
-//! program, PR-6; SPEC §2.2 spine, §3.2 statistics, §3.3 R-DEP, Legacy
-//! pseudo-items and D11, §3.5 `BeliefView`, §3.6 `not_all`, §7.1 readiness,
-//! §8 T1/T4 tenancy).
+//! program, PR-6: the spine profile, the Bel / Pl / NR statistics, R-DEP,
+//! `Legacy` pseudo-items and D11, the `BeliefView` shape, `not_all`, the
+//! readiness predicates, and that a view never reveals a hidden leaf).
 //!
-//! Expected values are absolute numbers from the SPEC's worked examples (and
-//! the design note's Example 3), sentinels, twin fixtures, or the value
+//! Expected values are fixed absolute numbers (the worked examples stated at
+//! each test, and the design note's Example 3), sentinels, twin fixtures, or
+//! the value
 //! another read path serves for the same rows; none is computed here by the
 //! operator under test.
 
@@ -617,7 +618,8 @@ async fn a_mid_node_is_derived_over_its_own_leaves(pool: PgPool) {
 
 /// Plan test (3). P2 is false iff some visible leaf is served `Legacy`; an
 /// unevidenced, uncached (unproven) leaf does not block readiness. A private
-/// `Legacy` leaf blocks only the viewer who can see it (SPEC §8 T4).
+/// `Legacy` leaf blocks only the viewer who can see it: readiness is decided
+/// over visible leaves, so it discloses nothing about hidden ones.
 #[sqlx::test(migrations = "../../migrations")]
 async fn readiness_is_blocked_only_by_a_visible_legacy_leaf(pool: PgPool) {
     let (member, group) = fixture::seed_agent_with_group(&pool, "bv-owner").await;
@@ -757,7 +759,8 @@ async fn an_evidenced_leaf_is_read_from_its_fold_never_from_its_cache(pool: PgPo
     assert_eq!((d.evidenced, d.legacy_leaves), (1, 0));
 }
 
-/// P1 is decided per viewer (SPEC §7.1, §8 T4). A public atom with a kept
+/// P1 is decided per viewer, over the rows that viewer can see. A public
+/// atom with a kept
 /// cache (Bel .6, Pl .9) whose only AEF row is private to a group is `Legacy`
 /// for the public, read from its cache, and `Axiom` for the group, read from
 /// its fold (.8). A compound over it and an independent .7 leaf is therefore
@@ -930,7 +933,7 @@ async fn a_spine_profile_summarizes_each_leaf_alone(pool: PgPool) {
 
 // ── (5), (6) not_all ────────────────────────────────────────────────────────
 
-/// Plan test (5), SPEC §3.6. A compound whose only BBA is a textless f .7 is
+/// Plan test (5), `not_all`. A compound whose only BBA is a textless f .7 is
 /// refuted as a whole: Bel 0, Pl .3, NR .3, not ≈ 1. Its leaves hold nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_compound_whose_only_bba_is_f_point_seven_is_served_pl_and_nr_point_three(pool: PgPool) {
@@ -1052,7 +1055,7 @@ async fn only_unmoved_refutation_rows_of_the_compound_refute_it_as_a_whole(pool:
     );
 }
 
-/// Plan test (6), SPEC §3.6 worked example. K = a1 ∧ a2 with two independent
+/// Plan test (6), the `not_all` worked example. K = a1 ∧ a2 with two independent
 /// .8 leaves (Bel .64, Pl 1); X at .8 contradicts K (f .9): m = .72, so
 /// Bel .332 and Pl .519. Hidden from the public, the edge does nothing for
 /// it; its group still sees the refutation. An edge whose source is one of
@@ -1138,7 +1141,7 @@ async fn a_refuting_edge_into_a_compound_is_its_not_all_valuation_per_viewer(poo
     );
 }
 
-/// `not_all` across sources and from a compound source (SPEC §3.6):
+/// `not_all` across sources and from a compound source:
 /// - K1 (Bel .64) refuted by its own f .5 row and by X (.8) contradicts K1
 ///   (m .72): Dempster across the two, m = 1 − .5 · .28 = .86 from 2 sources,
 ///   so Bel .199 and Pl .311;
@@ -1315,7 +1318,7 @@ async fn own_rows_refute_the_whole_by_key_by_alpha_and_per_viewer(pool: PgPool) 
 
 // ── negative siblings ───────────────────────────────────────────────────────
 
-/// SPEC §3.3 "One negative sibling edge" and the design note's negative-edge
+/// One negative sibling edge, and the design note's negative-edge
 /// variant: two independent .8 leaves (R-DEP Bel .64, Pl 1) with a1
 /// contradicts a2 (m .9). The edge's own frozen BBA on a2 is dropped and the
 /// pair meets the closed form once: K' = .576, Bel .64·.1/.424 = .151,
@@ -1520,7 +1523,7 @@ async fn a_single_leaf_compound_under_a_lens_equals_the_leaf_s_lensed_read(pool:
 
 // ── (8) Legacy leaf ─────────────────────────────────────────────────────────
 
-/// Plan test (8), SPEC §3.3 "Legacy leaves". A leaf with no AEF input and a
+/// Plan test (8), `Legacy` leaves. A leaf with no AEF input and a
 /// kept cache (Bel .4, Pl .7, `~` .1) is one `legacy:<atom>` pseudo-item:
 /// the single-leaf compound shows the cache's Bel .4 and Pl .7 (not .6, which
 /// is what counting `~` twice would give), the interval's `BetP` .55 (not the
@@ -1647,7 +1650,8 @@ async fn d11_total_conflict_is_ignorance_in_both_reads(pool: PgPool) {
 }
 
 /// A leaf whose fold holds a frozen edge-factor row from a COMPOUND source is
-/// a labelled fidelity cost (SPEC §6.3): a compound over it reports one
+/// a known fidelity cost of stage 1, so it is counted: a compound over it
+/// reports one
 /// `legacy_compound_edge_items`, and one over an ordinary leaf reports none.
 /// The positive row is read one-sided (T .5), so the compound is .5 · .8.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1701,7 +1705,7 @@ async fn an_atom_s_view_names_its_basis(pool: PgPool) {
     assert!(near(b.bel, 0.0, 1e-9) && near(b.pl, 1.0, 1e-9) && near(b.betp, 0.5, 1e-9));
 }
 
-/// `get_belief`'s shadow (SPEC §7.1): nothing in `legacy` mode; in `shadow`
+/// `get_belief`'s shadow: nothing in `legacy` mode; in `shadow`
 /// mode a compound's derived view and an atom's AEF view.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_shadow_view_exists_only_in_shadow_mode(pool: PgPool) {
@@ -1942,7 +1946,7 @@ async fn an_own_refutation_moves_only_with_a_citation_on_this_compound_s_leaves(
 }
 
 /// Only the side of a mixed own row that an `attributed_v1` row carried to a
-/// leaf has moved (SPEC §5.3). A mixed row (t .3, f .2) whose refutation was
+/// leaf has moved. A mixed row (t .3, f .2) whose refutation was
 /// attributed to a leaf no longer refutes the whole (m 0); the same row whose
 /// SUPPORT was attributed keeps its f on the compound (m .2).
 #[sqlx::test(migrations = "../../migrations")]
@@ -1988,7 +1992,7 @@ async fn a_mixed_own_row_keeps_on_the_compound_the_side_that_did_not_move(pool: 
 }
 
 /// A promoted hypothesis reads its promoted `research_validity` copy and an
-/// unpromoted one its `hypothesis_assessment` row, never both (SPEC §11.4),
+/// unpromoted one its `hypothesis_assessment` row, never both,
 /// on a compound's own rows as on an atom's: one f .5 assessment refutes the
 /// whole at m .5 either side of promotion, not 1 − .5² = .75.
 #[sqlx::test(migrations = "../../migrations")]

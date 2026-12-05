@@ -1,6 +1,6 @@
 //! The one read shape of a claim's belief: [`BeliefView`], with a [`Basis`]
-//! marker that says where the numbers come from (atom-level belief program,
-//! SPEC §3.5, §7.1).
+//! marker that says where the numbers come from, and the readiness
+//! predicates over a compound's leaves (atom-level belief program).
 //!
 //! An atom's belief is the fold of its own evidence
 //! ([`crate::atom_items::atom_fold`], an
@@ -44,8 +44,9 @@
 //! [`BeliefView`] serializes with `basis` in lower case, and for a compound a
 //! `derived` object (or a `profile` for a spine node). Leaf counts
 //! (`leaves_used`, `evidenced`, `legacy_leaves`) count the leaves the viewer
-//! can see; no field carries a total, a hidden count or a "partial" flag
-//! (SPEC §8 T1).
+//! can see; no field carries a total, a hidden count or a "partial" flag,
+//! because any of those would tell a viewer that leaves exist which it
+//! cannot see.
 //!
 //! # `EPIGRAPH_COMPOUND_BELIEF`
 //!
@@ -63,7 +64,8 @@
 use serde::Serialize;
 use uuid::Uuid;
 
-/// Where a [`BeliefView`]'s numbers come from (SPEC §3.5).
+/// Where a [`BeliefView`]'s numbers come from: an atom's own fold, a kept
+/// cache, a compound's derivation, or a spine profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Basis {
@@ -85,8 +87,8 @@ pub enum Basis {
     Combined,
 }
 
-/// A leaf's state for the readiness predicates (SPEC §7.1), as one viewer
-/// sees it.
+/// A leaf's state for the readiness predicates (P1 atom evidenced, P2
+/// compound ready), as one viewer sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LeafState {
@@ -110,8 +112,8 @@ impl LeafState {
 ///
 /// Unevidenced (`Unproven`) leaves do not block readiness: R-DEP with the NR
 /// gate already treats them soundly. The argument is the viewer's visible
-/// leaves only, so the answer discloses nothing about hidden ones (SPEC §8
-/// T4). A compound with no visible leaf is ready.
+/// leaves only, so the answer discloses nothing about hidden ones. A
+/// compound with no visible leaf is ready.
 pub fn compound_ready<I: IntoIterator<Item = LeafState>>(visible_leaves: I) -> bool {
     visible_leaves
         .into_iter()
@@ -140,7 +142,7 @@ impl From<epigraph_ds::conjunction::Frechet> for Envelope {
     }
 }
 
-/// The `not_all` valuation of a compound (SPEC §3.6): refutation of the
+/// The `not_all` valuation of a compound: refutation of the
 /// compound as a whole, from its own rows and from refuting edges into it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct NotAll {
@@ -220,8 +222,9 @@ impl From<epigraph_ds::conjunction::Summary> for Summary3 {
     }
 }
 
-/// A profile of a spine compound's visible leaves (SPEC §2.2), served instead
-/// of a conjunction.
+/// A profile of a spine compound's visible leaves, served instead of a
+/// conjunction: at the top of a document's claim tree a conjunction has
+/// Bel ≈ 0 by construction and carries no information.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LeafProfile {
     /// The rule (`profile_v1`).
@@ -248,7 +251,10 @@ pub struct InputSummary {
     /// Evidence items read (pseudo-items of `Legacy` leaves included).
     pub items: usize,
     /// Items that carry a frozen edge-factor row whose edge source is a
-    /// compound (a labelled fidelity cost of stage 1, SPEC §6.3).
+    /// compound. Stage 1 keeps such rows in the fold while
+    /// `EPIGRAPH_COMPOUND_SOURCE_EDGES` is `frozen` (the default) rather than
+    /// re-deriving them from the compound's derived value, a known fidelity
+    /// cost, so a view counts them instead of hiding them.
     pub legacy_compound_edge_items: usize,
 }
 
@@ -263,7 +269,7 @@ pub const PROFILE_RULE: &str = epigraph_ds::conjunction::PROFILE_RULE;
 /// [`DerivedBelief::betp_kind`].
 pub const PRODUCT_FRAME_BETP: &str = "product_frame";
 
-/// One claim's belief as one viewer may read it (SPEC §3.5).
+/// One claim's belief as one viewer may read it.
 ///
 /// `bel`, `pl` and `betp` are the served numbers: for an atom its fold or its
 /// kept cache, for a compound the derived conjunction (`betp` product-frame),
@@ -293,8 +299,9 @@ pub struct BeliefView {
     pub rule_version: &'static str,
     /// What went into it.
     pub inputs: InputSummary,
-    /// The belief profile the read was resolved under (addendum §3.1, SPEC
-    /// §3.5 `BeliefView.profile`): the named global profile and the hash of
+    /// The belief profile the read was resolved under, so a served number
+    /// names the parameters it was computed with: the named global profile
+    /// and the hash of
     /// the lens context's RESOLVED parameters
     /// ([`crate::belief_query::FramedBeliefContext::profile_identity`]).
     ///
@@ -318,8 +325,8 @@ pub struct BeliefView {
     pub profile_identity: crate::belief_profile::ProfileIdentity,
 }
 
-/// What `get_belief` serves for `EPIGRAPH_COMPOUND_BELIEF` (SPEC §7.1,
-/// §10.2) in this build: see [`Self::serving`].
+/// What `get_belief` serves for `EPIGRAPH_COMPOUND_BELIEF` in this build:
+/// see [`Self::serving`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CompoundBeliefMode {
