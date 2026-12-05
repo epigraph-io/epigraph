@@ -140,7 +140,8 @@ is followed by how this spec applies it, and the sections that implement it.
     `step_lineage_id` siblings of every named claim. This is the safe choice: a shared
     successor whose predecessor stays private hands every reader a `supersedes` UUID that
     resolves to nothing, an existence oracle on the private corpus.
-  * The caller may still opt out (the `hull?` argument of `share_preview`, 5.1). Hull members that are not in the source group, or are sealed, are held (3.1).
+  * The caller may still opt out (the `hull?` argument of `share_preview`, 5.1). Hull
+    members that are not in the source group, or are sealed, are held (3.1).
   * Sections 3.1, 5.1 and 7.1 (P1).
 * **R10 (question 7), 2026-11-30: a workflow share takes every generation.**
   * A workflow share always moves every generation of its `canonical_name`. A head-only share
