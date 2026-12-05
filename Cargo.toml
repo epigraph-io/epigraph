@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "crates/epigraph-interfaces",
-    "crates/epigraph-authz",
     "crates/epigraph-core",
     "crates/epigraph-crypto",
     # The plan places this "between epigraph-crypto and epigraph-db", which is
@@ -96,8 +95,7 @@ curve25519-dalek = "4"
 jsonwebtoken = { version = "10.3", features = ["rust_crypto"] }
 
 # Internal crates (kernel only)
-epigraph-interfaces = { path = "crates/epigraph-interfaces" }  # Extension point traits (PolicyGate, LlmProvider)
-epigraph-authz = { path = "crates/epigraph-authz" }  # Fail-closed, resource-aware write gate (GroupPolicyGate)
+epigraph-interfaces = { path = "crates/epigraph-interfaces" }  # Extension point traits (LlmProvider)
 epigraph-auth = { path = "crates/epigraph-auth" }
 epigraph-passkey = { path = "crates/epigraph-passkey" }  # WebAuthn ceremonies (links OpenSSL; never an epigraph-mcp dependency)
 epigraph-core = { path = "crates/epigraph-core" }

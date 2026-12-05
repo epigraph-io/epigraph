@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-epigraph-interfaces = { workspace = true }  # Extension point traits re-exported from epigraph-core::extensions
+epigraph-interfaces = { workspace = true }  # InterfaceError, re-exported from epigraph-core::extensions
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true }
@@ -19,7 +19,6 @@ epigraph-crypto = { workspace = true }
 hex = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
