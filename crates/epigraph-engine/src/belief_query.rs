@@ -833,14 +833,35 @@ async fn recompute_framed_belief(
         return Ok(None);
     }
     let ctx = FramedBeliefContext::resolve(&mut *conn, viewer, frame_row, perspective_id).await?;
+    let rows = without_attributions(rows.to_vec());
+    if rows.is_empty() {
+        return Ok(None);
+    }
     // Ruling R-22: only the BBAs whose sources this viewer can read.
-    let rows =
-        crate::derivation_scope::retain_for_viewer(&mut *conn, viewer, rows.to_vec()).await?;
+    let rows = crate::derivation_scope::retain_for_viewer(&mut *conn, viewer, rows).await?;
     if rows.is_empty() {
         return Ok(None);
     }
     let sources = crate::source_dependence::bba_sources_for_rows(conn, viewer, &rows).await?;
     combine_framed_bbas(frame, &rows, sources, &ctx)
+}
+
+/// `rows` without the attribution rows
+/// ([`crate::source_dependence::ATTRIBUTED_METHOD`]), which the legacy fold
+/// never reads (SPEC §5, "leaves stay on the legacy fold until W1").
+///
+/// An attribution re-cites an original BBA's evidence onto an atom. The
+/// legacy fold keys a source by (agent, `source_url`), so it cannot tell an
+/// attribution from independent corroboration of the row it re-cites, and
+/// would count one paper twice. Only the atom evidence fold groups the two
+/// (one canonical key per paper), so attribution reaches a served read only
+/// through that fold, and an attribution written before an atom is folded by
+/// it moves none of the atom's framed or lens reads.
+fn without_attributions(mut rows: Vec<MassFunctionRow>) -> Vec<MassFunctionRow> {
+    rows.retain(|r| {
+        r.combination_method.as_deref() != Some(crate::source_dependence::ATTRIBUTED_METHOD)
+    });
+    rows
 }
 
 /// Batch sibling of [`get_perspective_belief`]: compute the lensed belief for a
@@ -957,6 +978,10 @@ async fn perspective_belief_for_claim(
         return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
     }
 
+    let all_bbas = without_attributions(all_bbas);
+    if all_bbas.is_empty() {
+        return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
+    }
     // Claim-scoped like the BBA fetch above (one query, skipped when no row
     // can carry a source key), so the page-level hoist is unchanged.
     // Ruling R-22: only the BBAs whose sources this viewer can read.
