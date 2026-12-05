@@ -429,8 +429,10 @@ if want maintenance; then
   echo "--- MAINTENANCE_DATABASE_URL = the app login (expect: refuses to start): $(expect_d9_refusal "$E2E_APP_DSN")"
   echo "--- MAINTENANCE_DATABASE_URL = a bypass-capable role (expect: refuses to start): $(expect_d9_refusal "$E2E_MAINT_DSN")"
   # The tools are claims:admin-scoped, so the writer calls them with an admin
-  # bearer (on an old binary's unauthenticated listener, with none).
-  [ -n "${E2E_JWT_SECRET-}" ] && BEARER="$(e2e_mint "$(q "SELECT gen_random_uuid()")" "$E2E_WRITER" claims:read,claims:write,claims:admin)"
+  # bearer (on an old binary's unauthenticated listener, with none), in the
+  # shape `maint_auth`'s admin case has measured reaching MOVED: a service
+  # token whose sub is the agent itself.
+  [ -n "${E2E_JWT_SECRET-}" ] && BEARER="$(e2e_mint "$E2E_WRITER" "$E2E_WRITER" claims:read,claims:write,claims:admin service)"
   for mode in writer writer_bypass; do
     stop_server
     start_server "$mode"
