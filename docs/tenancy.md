@@ -2739,9 +2739,11 @@ A query can be private content in its own right: a member searching a private gr
 words it searched for to the provider, whatever the group's visibility.
 
 **An agent's model is self-declared.** An agent's hosted model is recorded as
-`agents.properties ->> 'llm_model'`. The agent's own process writes it when it creates its
-identity (`AgentRepository::set_llm_properties`), and the application role may rewrite it on the
-agent's own row. No read path checks it: a row is served on membership and visibility alone, so
+`agents.properties ->> 'llm_model'`. `AgentRepository::set_llm_properties` writes it from the
+model name its caller supplies: the agent's own process when it creates its identity, and
+`epigraph-operator link --agent-model` when an operator links an LLM agent
+(`crates/epigraph-cli/src/operator/bind.rs`). The application role may rewrite it on the agent's
+own row. No read path checks it: a row is served on membership and visibility alone, so
 any agent that holds a membership reading a group receives that group's content, whatever model
 drives it, and that content then reaches the agent's model host. Run-token minting is the one
 check that names a model, and it matches the model the identity was ATTESTED under
