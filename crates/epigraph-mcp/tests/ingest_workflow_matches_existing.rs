@@ -135,7 +135,9 @@ fn extraction(canonical: &str, goal: &str) -> WorkflowExtraction {
             tags: vec![],
             metadata: serde_json::json!({}),
         },
-        thesis: Some(goal.to_string()),
+        // Not the goal's text, so the goal's embedder calls are countable
+        // apart from the thesis claim's.
+        thesis: Some(format!("The plan: {goal}")),
         thesis_derivation: ThesisDerivation::TopDown,
         phases: vec![Phase {
             title: "Body".to_string(),
@@ -160,12 +162,31 @@ async fn ingest_raw(
     embed: Option<bool>,
     force_new: Option<bool>,
 ) -> Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError> {
+    ingest_in(server, viewer, extraction, None, embed, force_new).await
+}
+
+/// `ingest_workflow` declaring `group` (private to it) when given.
+async fn ingest_in(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    extraction: WorkflowExtraction,
+    group: Option<Uuid>,
+    embed: Option<bool>,
+    force_new: Option<bool>,
+) -> Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError> {
+    let tenancy = group.map(|g| {
+        serde_json::from_value(serde_json::json!({
+            "visibility": "group",
+            "owner_group_id": g,
+        }))
+        .expect("tenancy")
+    });
     epigraph_mcp::tools::workflow_ingest::ingest_workflow(
         server,
         viewer,
         IngestWorkflowParams {
             extraction,
-            tenancy: None,
+            tenancy,
             embed,
             force_new,
         },
@@ -310,8 +331,13 @@ async fn an_ingest_that_cannot_match_sends_no_goal_to_the_embedder(pool: PgPool)
     let goal = format!("Summarize the nightly digest of open items {tag}");
     let original = ingest(&server, &viewer, extraction(&name, &goal), None, None).await;
     assert_eq!(original["matched_existing"], false, "{original}");
+    // Exactly once: the vector the match computed is the one stored as the
+    // new row's goal embedding, not a second embedding of the same goal.
     let after_first = calls.of(&goal);
-    assert!(after_first >= 1, "the first ingest embedded its goal");
+    assert_eq!(
+        after_first, 1,
+        "a minting ingest embeds its goal exactly once (match and store share it)"
+    );
 
     // A re-ingest of the existing name: no goal embedding for a match.
     let again = ingest(&server, &viewer, extraction(&name, &goal), None, None).await;
@@ -423,4 +449,139 @@ async fn a_refused_request_is_not_answered_with_a_match(pool: PgPool) {
         rows_named(&pool, &format!("backup-check-empty-{tag}")).await,
         0
     );
+}
+
+/// A keyed TEAM group (kind 'team' carries a 32-byte key) with `member` as a
+/// writer, seeded on the harness superuser, as in
+/// `store_workflow_matches_existing.rs`.
+async fn seed_team(pool: &PgPool, member: Uuid, label: &str) -> Uuid {
+    let team = Uuid::new_v4();
+    let key: Vec<u8> = team.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, $2, 'did:epigraph:test-team:' || $1::text, $3, 'team')",
+    )
+    .bind(team)
+    .bind(format!("{label} {team}"))
+    .bind(&key)
+    .execute(pool)
+    .await
+    .expect("seed a team group");
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(team)
+    .bind(member)
+    .execute(pool)
+    .await
+    .expect("seed a writer membership");
+    team
+}
+
+async fn tenancy_of(pool: &PgPool, workflow_id: &serde_json::Value) -> (String, Uuid) {
+    sqlx::query_as("SELECT visibility::text, owner_group_id FROM workflows WHERE id = $1::uuid")
+        .bind(workflow_id.as_str().expect("workflow_id"))
+        .fetch_one(pool)
+        .await
+        .expect("read the stored row's tenancy")
+}
+
+/// The ingest matches only in the tenancy it DECLARES: a caller in two groups
+/// that ingests a rewording into group B is not matched to group A's plan, nor
+/// to its own undeclared plan, though it reads both; the rewording declared
+/// into A is (the positive control).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_ingest_matches_only_in_its_declared_group(pool: PgPool) {
+    let (server, _, _calls) = server_with_goal_embedder(&pool).await;
+    let agent = server.server_agent_id().await.expect("server agent");
+    let team_a = seed_team(&pool, agent, "iwm team a").await;
+    let team_b = seed_team(&pool, agent, "iwm team b").await;
+    let viewer = epigraph_db::visibility::Viewer::resolve(&pool, agent)
+        .await
+        .expect("viewer in both teams");
+    let tag = Uuid::new_v4().simple().to_string();
+    let ok = |r: Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError>| {
+        let r = r.expect("ingest_workflow");
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        first_text(&r)
+    };
+
+    // The caller's own undeclared plan, and a plan of group A.
+    let own_goal = format!("Prune the stale preview deployments {tag}");
+    let own = ok(ingest_in(
+        &server,
+        &viewer,
+        extraction(&format!("preview-prune-{tag}"), &own_goal),
+        None,
+        None,
+        None,
+    )
+    .await);
+    assert_eq!(own["matched_existing"], false, "{own}");
+    let a_goal = format!("Reindex the vector store after the model upgrade {tag}");
+    let plan_a = ok(ingest_in(
+        &server,
+        &viewer,
+        extraction(&format!("reindex-{tag}"), &a_goal),
+        Some(team_a),
+        None,
+        None,
+    )
+    .await);
+    assert_eq!(plan_a["matched_existing"], false, "{plan_a}");
+    assert_eq!(
+        tenancy_of(&pool, &plan_a["workflow_id"]).await,
+        ("group".to_string(), team_a)
+    );
+
+    // Rewordings of both, declared into B: each mints in B.
+    for (name, goal, other) in [
+        (
+            format!("preview-prune-b-{tag}"),
+            format!("Prune stale preview deployments {tag}"),
+            &own,
+        ),
+        (
+            format!("reindex-b-{tag}"),
+            format!("Reindex vector store after model upgrade {tag}"),
+            &plan_a,
+        ),
+    ] {
+        let into_b = ok(ingest_in(
+            &server,
+            &viewer,
+            extraction(&name, &goal),
+            Some(team_b),
+            None,
+            None,
+        )
+        .await);
+        assert_eq!(
+            into_b["matched_existing"], false,
+            "an ingest declared into B was redirected onto another tenancy's plan: {into_b}"
+        );
+        assert_ne!(into_b["workflow_id"], other["workflow_id"], "{into_b}");
+        assert_eq!(
+            tenancy_of(&pool, &into_b["workflow_id"]).await,
+            ("group".to_string(), team_b)
+        );
+    }
+
+    // The rewording declared into A lands on A's plan.
+    let into_a = ok(ingest_in(
+        &server,
+        &viewer,
+        extraction(
+            &format!("reindex-a-{tag}"),
+            &format!("Reindex the vector store after model upgrade {tag}"),
+        ),
+        Some(team_a),
+        None,
+        None,
+    )
+    .await);
+    assert_eq!(into_a["matched_existing"], true, "{into_a}");
+    assert_eq!(into_a["workflow_id"], plan_a["workflow_id"], "{into_a}");
+    assert_eq!(rows_named(&pool, &format!("reindex-a-{tag}")).await, 0);
 }

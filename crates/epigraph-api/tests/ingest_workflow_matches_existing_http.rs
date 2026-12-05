@@ -162,7 +162,9 @@ fn extraction(canonical: &str, goal: &str) -> Value {
             "generation": 0,
             "authors": []
         },
-        "thesis": goal,
+        // Not the goal's text, so the goal's embedder calls are countable
+        // apart from the thesis claim's.
+        "thesis": format!("The plan: {goal}"),
         "thesis_derivation": "TopDown",
         "phases": [{
             "title": "Body",
@@ -290,8 +292,13 @@ async fn an_ingest_that_cannot_match_sends_no_goal_to_the_embedder(pool: PgPool)
 
     let (status, original) = ingest(&router, caller, &extraction(&name, &goal)).await;
     assert_eq!(status, StatusCode::OK, "{original}");
+    // Exactly once: the vector the match computed is the one stored as the
+    // new row's goal embedding, not a second embedding of the same goal.
     let after_first = times(&texts, &goal);
-    assert!(after_first >= 1, "the first ingest embedded its goal");
+    assert_eq!(
+        after_first, 1,
+        "a minting ingest embeds its goal exactly once (match and store share it)"
+    );
 
     // A re-ingest of the existing name: no goal embedding for a match.
     let (status, again) = ingest(&router, caller, &extraction(&name, &goal)).await;
@@ -400,4 +407,72 @@ async fn a_refused_request_is_not_answered_with_a_match(pool: PgPool) {
         rows_named(&pool, &format!("backup-check-empty-{tag}")).await,
         0
     );
+}
+
+/// The ingest matches only in the tenancy it DECLARES: a rewording of the
+/// caller's own private plan declared public (in the caller's group) is not
+/// matched to the private plan, though the caller reads it, and mints a public
+/// lineage; a further rewording declared public lands on THAT public lineage.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_ingest_matches_only_in_its_declared_tenancy(pool: PgPool) {
+    let (caller, own) = fixture::seed_agent_with_group(&pool, "ingest-match-tenancy").await;
+    let (router, _texts) = app(&pool).await;
+    let tag = Uuid::new_v4().simple().to_string();
+
+    let (status, private) = ingest(
+        &router,
+        caller,
+        &extraction(
+            &format!("preview-prune-{tag}"),
+            &format!("Prune the stale preview deployments {tag}"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{private}");
+    assert_eq!(private["matched_existing"], false, "{private}");
+    assert_eq!(
+        tenancy_of(&pool, &private["workflow_id"]).await.0,
+        "group",
+        "the undeclared plan is private"
+    );
+
+    let public_name = format!("preview-prune-public-{tag}");
+    let mut public = extraction(
+        &public_name,
+        &format!("Prune stale preview deployments {tag}"),
+    );
+    public["tenancy"] = json!({"visibility": "public", "owner_group_id": own});
+    let (status, minted) = ingest(&router, caller, &public).await;
+    assert_eq!(status, StatusCode::OK, "{minted}");
+    assert_eq!(
+        minted["matched_existing"], false,
+        "a public ingest was redirected onto the caller's private plan: {minted}"
+    );
+    assert_ne!(minted["workflow_id"], private["workflow_id"], "{minted}");
+    assert_eq!(rows_named(&pool, &public_name).await, 1);
+    assert_eq!(
+        tenancy_of(&pool, &minted["workflow_id"]).await,
+        ("public".to_string(), own)
+    );
+
+    let again_name = format!("preview-prune-public-again-{tag}");
+    let mut again = extraction(
+        &again_name,
+        &format!("Prune the stale preview deployments {tag}"),
+    );
+    again["tenancy"] = json!({"visibility": "public", "owner_group_id": own});
+    let (status, matched) = ingest(&router, caller, &again).await;
+    assert_eq!(status, StatusCode::OK, "{matched}");
+    assert_eq!(matched["matched_existing"], true, "{matched}");
+    assert_eq!(matched["workflow_id"], minted["workflow_id"], "{matched}");
+    assert_eq!(rows_named(&pool, &again_name).await, 0);
+}
+
+async fn tenancy_of(pool: &PgPool, wf: &Value) -> (String, Uuid) {
+    let id: Uuid = wf.as_str().expect("workflow_id").parse().expect("uuid");
+    sqlx::query_as("SELECT visibility::text, owner_group_id FROM workflows WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("tenancy")
 }
