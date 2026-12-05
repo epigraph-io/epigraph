@@ -232,7 +232,7 @@ async fn assert_authored_exactly(
 async fn ingest_document_authors_every_claim_it_creates(pool: PgPool) {
     let server = app_role_server(&pool).await;
     let server_agent = server.server_agent_id().await.expect("server agent");
-    let (caller, _group) = fixture::seed_agent_with_group(&pool, "authored-a").await;
+    let (caller, group) = fixture::seed_agent_with_group(&pool, "authored-a").await;
     assert_ne!(
         caller, server_agent,
         "CALIBRATION: caller is not the server"
@@ -258,6 +258,36 @@ async fn ingest_document_authors_every_claim_it_creates(pool: PgPool) {
         every.iter().all(|(src, _, _)| *src != server_agent),
         "the server's own agent must not be credited: {every:?}"
     );
+
+    // Tenancy: an AUTHORED edge onto a private claim is scoped to that
+    // claim's group (the caller's), never world-readable, so the edge does
+    // not leak the private claim's existence to a stranger.
+    let ids: Vec<Uuid> = all.iter().copied().collect();
+    let scopes: Vec<(Uuid, String, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT e.target_id, e.visibility::text, e.owner_group_id, c.owner_group_id \
+           FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_type = 'agent' AND e.target_type = 'claim' \
+            AND e.relationship = 'AUTHORED' AND e.target_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&pool)
+    .await
+    .expect("AUTHORED edge scopes");
+    assert_eq!(scopes.len(), 5, "{scopes:?}");
+    for (target, visibility, edge_group, claim_group) in &scopes {
+        assert_eq!(
+            *claim_group, group,
+            "CALIBRATION: the private claim {target} is the caller's group's"
+        );
+        assert_eq!(
+            visibility, "group",
+            "the AUTHORED edge onto private claim {target} must not be public"
+        );
+        assert_eq!(
+            edge_group, claim_group,
+            "the AUTHORED edge onto {target} must carry the claim's group"
+        );
+    }
 }
 
 /// (b) `ingest_document_inline` in wait mode (the handler, not the core),
