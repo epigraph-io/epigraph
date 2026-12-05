@@ -176,6 +176,10 @@ pub async fn refresh_cache_after_retract(
 /// * it holds a non-compound cache
 ///   ([`epigraph_db::repos::compound_valuation::atom_cache_batch`], as
 ///   [`RetractCacheBefore::read`] reads it): no cache is ever created;
+/// * that cache is not already the vacuous value: a claim the retract path
+///   (or an earlier run) vacated is left as it is, not rewritten and not
+///   reported as vacated again (migration 386 queues a claim on every
+///   retraction, so the queue drain meets these routinely);
 /// * it holds a retracted row that would otherwise be a cache-owner candidate
 ///   ([`MassFunctionRepository::has_retracted_owner_candidate`]): a claim that
 ///   never had cache-owning input is residue (SPEC §10.5), vacated only
@@ -201,12 +205,15 @@ pub async fn vacate_if_last_owner_input_retracted(
     if owner.is_some() {
         return Ok(false);
     }
-    let has_cache =
+    let cache =
         epigraph_db::repos::compound_valuation::atom_cache_batch(&mut *conn, viewer, &[claim_id])
             .await
             .map_err(|e| format!("atom_cache_batch: {e}"))?
-            .contains_key(&claim_id);
-    if !has_cache {
+            .remove(&claim_id);
+    let Some(cache) = cache else {
+        return Ok(false);
+    };
+    if is_vacuous_cache(&cache) {
         return Ok(false);
     }
     let lost_input =
@@ -217,6 +224,19 @@ pub async fn vacate_if_last_owner_input_retracted(
         return Ok(false);
     }
     vacate_lost_owner(conn, viewer, claim_id).await
+}
+
+/// Whether `cache` already holds the explicit vacuous value
+/// [`edge_factor::write_vacuous_cache`] writes (Bel 0, Pl 1, BetP .5, no
+/// missing mass), to within float noise. The frame stamp and classification
+/// are not compared: a cache with these numbers reads the same either way.
+fn is_vacuous_cache(cache: &epigraph_db::repos::compound_valuation::AtomCache) -> bool {
+    const EPS: f64 = 1e-9;
+    let near = |v: f64, want: f64| (v - want).abs() < EPS;
+    near(cache.belief, 0.0)
+        && near(cache.plausibility, 1.0)
+        && cache.pignistic_prob.is_some_and(|p| near(p, 0.5))
+        && cache.mass_on_missing.is_some_and(|m| near(m, 0.0))
 }
 
 /// The R-80 vacate write both retraction paths share: the claim's last

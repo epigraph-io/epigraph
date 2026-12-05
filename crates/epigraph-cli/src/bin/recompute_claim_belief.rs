@@ -34,7 +34,8 @@
 //! which otherwise keeps serving the retracted fold. It is recorded in the
 //! wave file like any other change, so `restore_belief_cache` undoes it, and
 //! counted on the `vacated:` line. A claim that never had cache-owning input
-//! (the residue) is not vacated here.
+//! (the residue), and one whose cache is already the vacuous value, are not
+//! vacated here.
 //!
 //! Reads claim_ids from a file (one UUID per line) or `--stdin`, or takes them
 //! from the belief recompute queue (`--from-queue`, below).
@@ -689,8 +690,8 @@ fn finish(
     println!(
         "done: {} claims recomputed across {} (claim, frame) writes, {} vacated (last \
          cache-owning BBA retracted; explicit vacuous cache, ruling R-80), {} had no recomputable \
-         input (no BBA, only ingest templates, or a compound; cache left as it was), {} errors \
-         (of {})",
+         input (no BBA, only ingest templates, a compound, or already vacuous; cache left as it \
+         was), {} errors (of {})",
         tally.claims_with_work.load(Ordering::Relaxed),
         tally.frame_writes.load(Ordering::Relaxed),
         tally.claims_vacated.load(Ordering::Relaxed),

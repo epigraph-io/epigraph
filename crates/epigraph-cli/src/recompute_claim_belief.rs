@@ -40,7 +40,8 @@ pub struct ClaimRecompute {
     /// The claim had no owner frame because its last cache-owning BBA was
     /// retracted, and its cache took the explicit vacuous value (ruling R-80,
     /// `epigraph_engine::bba_retract::vacate_if_last_owner_input_retracted`,
-    /// backlog 8b3401d2). Never with `recomputed`.
+    /// backlog 8b3401d2). Never with `recomputed`; never for a cache that
+    /// already held the vacuous value.
     pub vacated: bool,
     /// The cache columns differ from what the run found; with a wave log, the
     /// change was recorded before it committed.
