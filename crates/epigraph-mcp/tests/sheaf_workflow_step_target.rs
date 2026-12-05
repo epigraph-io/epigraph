@@ -130,3 +130,59 @@ async fn a_supports_edge_into_a_workflow_step_is_no_obstruction(pool: PgPool) {
         );
     }
 }
+
+async fn corroborates(pool: &PgPool, source: Uuid, target: Uuid) {
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, properties) \
+         VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', 'corroborates', '{}'::jsonb)",
+    )
+    .bind(source)
+    .bind(target)
+    .execute(pool)
+    .await
+    .expect("insert corroborates edge");
+}
+
+/// `corroborates` is symmetric: the consistency scan floors BOTH ends of one,
+/// so a vacuous step that corroborates a believed claim is floored by that
+/// claim, the same gap-only obstruction as a positive edge into a step. The
+/// control is the same edge from an UNLABELLED vacuous claim, which keeps its
+/// gap.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_corroborates_edge_from_a_workflow_step_is_no_gap(pool: PgPool) {
+    let ctl_src = claim(&pool, 0.0, 1.0, &["claim"]).await;
+    let ctl_tgt = claim(&pool, 0.9, 0.9, &[]).await;
+    corroborates(&pool, ctl_src, ctl_tgt).await;
+    let step = claim(&pool, 0.0, 1.0, &["claim", "workflow_step"]).await;
+    let tgt = claim(&pool, 0.9, 0.9, &[]).await;
+    corroborates(&pool, step, tgt).await;
+
+    let server = build_test_server(pool.clone());
+    let viewer = fixture::public_viewer(&pool).await;
+    let out = check_sheaf_consistency(
+        &server,
+        &viewer,
+        CheckSheafConsistencyParams {
+            min_radius: Some(0.0),
+            limit: Some(200),
+            profile: None,
+        },
+    )
+    .await
+    .expect("check_sheaf_consistency");
+    let body = common::first_text(&out);
+    let sections = body["sections"].as_array().expect("sections array");
+    let section = |id: Uuid| sections.iter().find(|s| s["node_id"] == id.to_string());
+    let ctl = section(ctl_src).expect("control: the unlabelled source gets a section");
+    assert!(
+        ctl["consistency_radius"].as_f64().expect("radius") > 1e-6,
+        "control: a vacuous claim that corroborates a believed one is floored by it \
+         (otherwise this test cannot tell the filter from a dead scan); got {ctl}"
+    );
+    if let Some(s) = section(step) {
+        assert!(
+            s["consistency_radius"].as_f64().expect("radius") < 1e-9 && s["neighbor_count"] == 0,
+            "a workflow step reads no corroborates edge, so it has no gap; got {s}"
+        );
+    }
+}

@@ -7,9 +7,14 @@
 //! `sheaf_cohomology` / `reconcile_sheaf`; `get_claim_neighbor_betp_pairs`
 //! backs `check_sheaf_consistency`.
 //!
+//! `corroborates` is symmetric (the engine floors BOTH ends of one), so a
+//! `corroborates` edge FROM a step into a believed claim is the same vacuous
+//! gap and is dropped too.
+//!
 //! What must still be read, each its own control so a dead query cannot pass
 //! for a filtered one: a `supports` edge into an unlabelled claim, a negative
-//! (`contradicts`) edge into a step, and a `supports` edge FROM a step.
+//! (`contradicts`) edge into a step, and a `supports` edge FROM a step (a
+//! directional kind does not constrain its source).
 
 use epigraph_db::repos::sheaf::SheafRepository;
 use sqlx::PgPool;
@@ -89,8 +94,9 @@ async fn neighbour_rows(pool: &PgPool) -> Vec<(Uuid, Uuid)> {
 }
 
 /// Every positive relationship of the scan, in both spellings a writer
-/// stores, is dropped into a step; the three controls are read by both
-/// readers, from both ends in the neighbourhood reader.
+/// stores, is dropped into a step, and `corroborates` from one; the three
+/// controls are read by both readers, from both ends in the neighbourhood
+/// reader.
 #[sqlx::test(migrations = "../../migrations")]
 async fn positive_edges_into_a_workflow_step_are_not_read(pool: PgPool) {
     let agent = insert_agent(&pool).await;
@@ -112,6 +118,13 @@ async fn positive_edges_into_a_workflow_step_are_not_read(pool: PgPool) {
         insert_edge(&pool, src, step, rel).await;
         dropped.push((rel, src, step));
     }
+
+    // The symmetric kind the other way round: a step `corroborates` a
+    // believed claim, so the engine floors the step from it.
+    let corr_step = insert_claim(&pool, agent, 0.0, 1.0, &step_labels).await;
+    let corr_tgt = insert_claim(&pool, agent, 0.9, 0.9, &[]).await;
+    insert_edge(&pool, corr_step, corr_tgt, "corroborates").await;
+    dropped.push(("corroborates (from the step)", corr_step, corr_tgt));
 
     // Control 1: the same `supports` edge into an UNLABELLED vacuous claim.
     let ctl_src = insert_claim(&pool, agent, 0.9, 0.9, &[]).await;
@@ -140,7 +153,7 @@ async fn positive_edges_into_a_workflow_step_are_not_read(pool: PgPool) {
     for (rel, src, step) in &dropped {
         assert!(
             !p.contains(&(*src, *step)),
-            "a {rel} edge into a workflow step must not reach the cohomology scan"
+            "a {rel} edge with a workflow step on it must not reach the cohomology scan"
         );
     }
 
@@ -158,7 +171,7 @@ async fn positive_edges_into_a_workflow_step_are_not_read(pool: PgPool) {
     for (rel, src, step) in &dropped {
         assert!(
             !n.iter().any(|r| *r == (*src, *step) || *r == (*step, *src)),
-            "a {rel} edge into a workflow step must not be read from either end; got {n:?}"
+            "a {rel} edge with a workflow step on it must not be read from either end; got {n:?}"
         );
     }
 }

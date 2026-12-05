@@ -17,9 +17,16 @@
 //! obstruction made of nothing but that gap. Such an edge says what the step
 //! is for, not that the step is true.
 //!
-//! Only that shape is dropped: a negative edge (`refutes`, `contradicts`)
-//! into a step, and any edge FROM a step, are read as before. The
-//! relationship is matched case-insensitively, as the scan's list is.
+//! `corroborates` is symmetric: the engine keeps its row from BOTH ends
+//! (`epigraph_engine::cdst_sheaf::DIRECTIONAL_POSITIVE_RELATIONSHIPS` leaves
+//! it out), so a step on EITHER end of one is floored by the other end and
+//! the edge is dropped whichever way it points. The four directional kinds
+//! constrain only their target, so they are dropped only when the step is
+//! the target.
+//!
+//! Nothing else is dropped: a negative edge (`refutes`, `contradicts`) into
+//! a step, and a directional positive edge FROM a step, are read as before.
+//! The relationship is matched case-insensitively, as the scan's list is.
 
 use uuid::Uuid;
 
@@ -131,9 +138,12 @@ impl SheafRepository {
             -- A positive edge into a workflow step is no obstruction (backlog
             -- cfebefb5; module docs). The edge's target is `c` on an incoming
             -- row and `n` on an outgoing one, so the edge's rows from both
-            -- ends are dropped.
-            AND NOT COALESCE(lower(e.relationship) = ANY (ARRAY['supports', 'corroborates', 'elaborates', 'specializes', 'generalizes'])
-                             AND 'workflow_step' = ANY(CASE WHEN e.target_id = c.id THEN c.labels ELSE n.labels END), false)
+            -- ends are dropped. `corroborates` is symmetric: a step on either
+            -- end drops it.
+            AND NOT COALESCE((lower(e.relationship) = ANY (ARRAY['supports', 'elaborates', 'specializes', 'generalizes'])
+                              AND 'workflow_step' = ANY(CASE WHEN e.target_id = c.id THEN c.labels ELSE n.labels END))
+                             OR (lower(e.relationship) = 'corroborates'
+                                 AND ('workflow_step' = ANY(c.labels) OR 'workflow_step' = ANY(n.labels))), false)
             /* {VISIBILITY:c} */ /* {VISIBILITY:n} */ /* {EDGE_VISIBILITY:e} */
             ORDER BY c.id
             "#,
@@ -203,9 +213,12 @@ impl SheafRepository {
             AND src.is_current
             AND tgt.is_current
             -- A positive edge into a workflow step is no obstruction (backlog
-            -- cfebefb5; module docs).
-            AND NOT COALESCE(lower(e.relationship) = ANY (ARRAY['supports', 'corroborates', 'elaborates', 'specializes', 'generalizes'])
-                             AND 'workflow_step' = ANY(tgt.labels), false)
+            -- cfebefb5; module docs); `corroborates` is symmetric, so a step
+            -- on either end drops it.
+            AND NOT COALESCE((lower(e.relationship) = ANY (ARRAY['supports', 'elaborates', 'specializes', 'generalizes'])
+                              AND 'workflow_step' = ANY(tgt.labels))
+                             OR (lower(e.relationship) = 'corroborates'
+                                 AND ('workflow_step' = ANY(src.labels) OR 'workflow_step' = ANY(tgt.labels))), false)
             /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:src} */ /* {VISIBILITY:tgt} */
             "#,
             1,
