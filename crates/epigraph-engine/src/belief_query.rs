@@ -290,8 +290,9 @@ pub async fn get_belief_scoped(
 ///
 /// Which fold the read runs depends on `modes.atom_fold()` and the claim's
 /// role, exactly as the single atom-cache writer
-/// ([`crate::edge_factor::recompute_atom_cache_with`]) scopes the AEF
-/// (SPEC §3.3 "same grouping on every atom read", §10.2):
+/// ([`crate::edge_factor::recompute_atom_cache_with`]) scopes the AEF, so
+/// every atom read under one `EPIGRAPH_ATOM_FOLD` mode groups its evidence
+/// the same way the cache does:
 ///
 /// * **the AEF**, on a 2-hypothesis frame, for a standalone under
 ///   `aef_standalone` or `aef` and for a leaf atom under `aef`: the claim's
@@ -970,7 +971,7 @@ async fn framed_interval(
 
 /// `rows` without the attribution rows
 /// ([`crate::source_dependence::ATTRIBUTED_METHOD`]), which the legacy fold
-/// never reads (SPEC §5, "leaves stay on the legacy fold until W1").
+/// never reads (a leaf atom stays on the legacy fold until `aef` is set).
 ///
 /// An attribution re-cites an original BBA's evidence onto an atom. The
 /// legacy fold keys a source by (agent, `source_url`), so it cannot tell an

@@ -16,7 +16,9 @@
 //!    edge-keyed BBAs its outgoing edges froze onto CURRENT claims are deleted
 //!    and each holder is re-derived from what remains, nothing re-wired from
 //!    the withdrawn claim. This is the supersede cascade's stayed-edge arm
-//!    (supersede SPEC §11 K10(2)) run over exactly the withdrawn claims:
+//!    (K10(2): a retired claim exerts no belief, so what its stayed edges
+//!    froze onto current claims is invalidated, not re-derived) run over
+//!    exactly the withdrawn claims:
 //!    [`epigraph_engine::supersede_delta::retired_source_edge_bbas`] selects
 //!    the rows, [`epigraph_engine::retraction_cascade::sweep_retired_source_bbas`]
 //!    deletes them by id and repairs the holders. Retracted rows are kept.

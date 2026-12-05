@@ -1,6 +1,6 @@
 //! Framed and lens atom reads share the atom evidence fold's item key
-//! (atom-level belief program, PR-5b3; SPEC §3.3 "same grouping on every atom
-//! read", §10.2 `EPIGRAPH_ATOM_FOLD`).
+//! (atom-level belief program, PR-5b3): under one `EPIGRAPH_ATOM_FOLD` mode,
+//! every atom read groups its evidence the same way.
 //!
 //! What is pinned here:
 //!
