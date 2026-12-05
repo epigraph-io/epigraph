@@ -715,7 +715,9 @@ fn keys_in(v: &Value, out: &mut BTreeSet<String>) {
 }
 
 /// Neither the schema nor any document the generator writes names a belief
-/// key, and a claim node is exactly its id, label, position and colour.
+/// key, and a claim node is exactly its id, label and position: no
+/// `truth_value` colour either (backlog a4fc9750), which for a claim derived
+/// from evidence mirrors the belief cache.
 #[test]
 fn the_contract_carries_no_belief_value() {
     let mut docs: Vec<(String, Value)> = vec![("schema.json".into(), schema().clone())];
@@ -737,22 +739,68 @@ fn the_contract_carries_no_belief_value() {
         for k in BELIEF_KEYS {
             assert!(!keys.contains(*k), "{what} names `{k}`");
         }
+        assert!(!keys.contains("truth_value"), "{what} names `truth_value`");
     }
     let claim = &schema()["$defs"]["claim_node"];
-    assert_eq!(
-        claim["required"],
-        json!(["kind", "id", "label", "x", "y", "truth_value"])
-    );
+    assert_eq!(claim["required"], json!(["kind", "id", "label", "x", "y"]));
     let props: BTreeSet<&str> = claim["properties"]
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(
-        props,
-        BTreeSet::from(["kind", "id", "label", "x", "y", "truth_value"])
-    );
+    assert_eq!(props, BTreeSet::from(["kind", "id", "label", "x", "y"]));
+}
+
+/// A leaf stored before backlog a4fc9750 holds a `truth_value` on each claim
+/// node. It still parses and validates (so the serving route does not refuse
+/// a leaf an earlier night stored), and the value is dropped: the document
+/// served from it carries no `truth_value`. Any other unknown key on a claim
+/// node still fails.
+#[test]
+fn a_stored_leaf_with_the_retired_truth_value_is_served_without_it() {
+    for stem in ["team_leaf_dense", "public_leaf"] {
+        let mut v = read_value(stem);
+        let mut claims = 0;
+        for (i, n) in v["nodes"].as_array_mut().unwrap().iter_mut().enumerate() {
+            if n["kind"] == "claim" {
+                let t = if i % 3 == 0 { Value::Null } else { json!(0.25) };
+                n.as_object_mut().unwrap().insert("truth_value".into(), t);
+                claims += 1;
+            }
+        }
+        assert!(claims > 0, "PREMISE: {stem} has claim nodes");
+        let doc: LevelDocument =
+            serde_json::from_value(v.clone()).expect("a pre-a4fc9750 leaf still parses");
+        doc.validate().expect("and validates");
+        let served = serde_json::to_value(&doc).unwrap();
+        let mut keys = BTreeSet::new();
+        keys_in(&served, &mut keys);
+        assert!(
+            !keys.contains("truth_value"),
+            "{stem}: served a truth_value"
+        );
+        assert_eq!(
+            served,
+            read_value(stem),
+            "{stem}: only the retired key is dropped"
+        );
+
+        let i = v["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|n| n["kind"] == "claim")
+            .unwrap();
+        v["nodes"][i]
+            .as_object_mut()
+            .unwrap()
+            .insert("colour".into(), json!(0.25));
+        assert!(
+            serde_json::from_value::<LevelDocument>(v).is_err(),
+            "{stem}: an unknown claim-node key other than truth_value was accepted"
+        );
+    }
 }
 
 /// A leaf claim node carrying `betp` fails as an unknown key of a closed
@@ -1335,8 +1383,7 @@ fn proxy_weights_are_link_strength_times_sign_only() {
 }
 
 /// Two leaves identical except for every claim's belief (the value a builder
-/// could fold from its BBAs, which the leaf does not serve) or every claim's
-/// `truth_value` (the colour value it does serve) have identical edges,
+/// could fold from its BBAs, which the leaf does not serve) are identical,
 /// proxy weights included. Each variant sets the value to 1 for every claim
 /// (which moves a factor such as `0.5 + 0.5 × belief`) and to none for every
 /// claim (which moves a factor that defaults a missing belief, such as
@@ -1347,69 +1394,28 @@ fn proxy_weights_are_link_strength_times_sign_only() {
 /// builder's own test (backlog W7) carries the real invariance.
 #[test]
 fn proxy_weights_ignore_every_claim_value() {
-    let to_one: fn(Option<f64>) -> Option<f64> = |_| Some(1.0);
-    let to_none: fn(Option<f64>) -> Option<f64> = |_| None;
     let variants = [
         (
             "belief = 1",
             ClaimValues {
-                belief: to_one,
-                ..ClaimValues::AS_DRAWN
+                belief: |_| Some(1.0),
             },
         ),
-        (
-            "belief = none",
-            ClaimValues {
-                belief: to_none,
-                ..ClaimValues::AS_DRAWN
-            },
-        ),
-        (
-            "truth_value = 1",
-            ClaimValues {
-                truth: to_one,
-                ..ClaimValues::AS_DRAWN
-            },
-        ),
-        (
-            "truth_value = none",
-            ClaimValues {
-                truth: to_none,
-                ..ClaimValues::AS_DRAWN
-            },
-        ),
+        ("belief = none", ClaimValues { belief: |_| None }),
     ];
-    let truth_values = |l: &LeafLevel| -> Vec<Option<f64>> {
-        l.nodes
-            .iter()
-            .filter_map(|n| match n {
-                Node::Claim(c) => Some(c.truth_value),
-                _ => None,
-            })
-            .collect()
-    };
     for seed in (0..16u64).map(|i| 0xA71A_7100 + i) {
         let (base, base_belief) = fixtures::seeded_leaf(seed, ClaimValues::AS_DRAWN);
         assert!(base.edges.iter().any(|e| e.flow_basis == FlowBasis::Proxy));
         for (v, vary) in variants {
             let (other, other_belief) = fixtures::seeded_leaf(seed, vary);
-            // Exactly the one value the variant names differs.
-            let beliefs_differ = base_belief != other_belief;
-            let truths_differ = truth_values(&base) != truth_values(&other);
             assert!(
-                beliefs_differ != truths_differ && beliefs_differ == v.starts_with("belief"),
-                "seed {seed:#x} {v}: beliefs differ {beliefs_differ}, truth values {truths_differ}"
+                base_belief != other_belief,
+                "seed {seed:#x} {v}: PREMISE: the beliefs differ"
             );
             for (i, (o, b)) in other.edges.iter().zip(&base.edges).enumerate() {
                 assert_eq!(o, b, "seed {seed:#x} {v}: /edges/{i}");
             }
-            let mut same = other.clone();
-            for (n, b) in same.nodes.iter_mut().zip(&base.nodes) {
-                if let (Node::Claim(c), Node::Claim(bc)) = (n, b) {
-                    c.truth_value = bc.truth_value;
-                }
-            }
-            assert!(same == base, "seed {seed:#x} {v}: only claim values differ");
+            assert!(other == base, "seed {seed:#x} {v}: only the belief differs");
         }
     }
 }
