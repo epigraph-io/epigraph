@@ -25,11 +25,15 @@
 //!   [`STRUCTURAL_RELATIONSHIPS`] (lowercase canonical strings; `supersedes`
 //!   is intentionally excluded — it has dedicated semantics in
 //!   `supersede_claim`). The structural set (`cites`, `qualifies`,
-//!   `EQUIVALENT_TO`, `shifted_to`) is kept separate because its members map
+//!   `SAME_MEANING_AS`, `shifted_to`) is kept separate because its members map
 //!   to `RestrictionKind::Neutral` by design — belief-wiring already no-ops on
 //!   Neutral, so accepting them here just lets citation/provenance links,
-//!   scope caveats, equivalences and temporal successions be created
+//!   scope caveats, identity links and temporal successions be created
 //!   MCP-natively without a doomed detour through the raw HTTP edges route.
+//!   The legacy `EQUIVALENT_TO` spelling of the identity link (and every other
+//!   spelling of `equivalent_to`) is refused by name with
+//!   `epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN`, which
+//!   names both choices (backlog c64875db).
 //! - idempotent on `(source, target, relationship)` — and for the SYMMETRIC
 //!   relationships (`contradicts`, `corroborates`, see
 //!   [`SYMMETRIC_RELATIONSHIPS`]) on the UNORDERED pair, so filing one in both
@@ -116,15 +120,23 @@ fn is_epistemic_relationship(s: &str) -> bool {
 /// `get_neighborhood` returns every relationship unfiltered, so a claim's
 /// qualifiers already travel with it there.
 ///
-/// `EQUIVALENT_TO` (backlog f07e9624) is the belief-neutral EQUIVALENCE link:
-/// the two claims say the same thing and BOTH stay current. It is stored in
-/// that exact upper-case spelling, as the HTTP edges route stores it, and must
-/// stay so: the `edges_auto_factor` trigger maps `same_as` and the lower-case
-/// `equivalent_to` to an `evidential_support` BP factor, and has no row for
-/// `EQUIVALENT_TO`. `canonical_relationship` folds only the four case-folded
-/// relationships, so this spelling reaches the allow-list unchanged. Whether
-/// the two spellings should become one relationship is an operator ruling and
-/// is not decided here.
+/// `SAME_MEANING_AS` (backlog c64875db; first written as `EQUIVALENT_TO`,
+/// backlog f07e9624) is the belief-neutral IDENTITY link: the two claims say
+/// the same thing and BOTH stay current. It is stored in that exact upper-case
+/// spelling, as the HTTP edges route stores it: the `edges_auto_factor` trigger
+/// has no row for it, while it maps `same_as` and the lower-case
+/// `equivalent_to` to an `evidential_support` BP factor. `canonical_relationship`
+/// folds only the four case-folded relationships, so this spelling reaches the
+/// allow-list unchanged. It is directional (absent from
+/// [`SYMMETRIC_RELATIONSHIPS`]).
+///
+/// The legacy `EQUIVALENT_TO` differed from the evidential `equivalent_to`
+/// only by case, so it is no longer written: this tool refuses every spelling
+/// of `equivalent_to` with `EQUIVALENT_TO_NOT_WRITTEN`, which points at
+/// `SAME_MEANING_AS` (here) and at the evidential `equivalent_to` (HTTP
+/// `POST /api/v1/edges` only: in this tool it would report
+/// `structural_relationship` while the trigger mints a factor). Existing
+/// `EQUIVALENT_TO` rows are not modified.
 ///
 /// `shifted_to` (backlog 3e52ecff) is TEMPORAL SUCCESSION: `A shifted_to B`
 /// says B's value replaced A's ("the ceiling shifted from 400/s to 900/s" is
@@ -135,8 +147,12 @@ fn is_epistemic_relationship(s: &str) -> bool {
 /// 358's `edges_shifted_to_pair_uniq` refuses the reversal as well as a
 /// duplicate (the designed `epigraph_db::SHIFTED_TO_PAIR_REFUSAL`, which
 /// `internal_error` passes through as written).
-pub const STRUCTURAL_RELATIONSHIPS: &[&str] =
-    &["cites", "qualifies", "EQUIVALENT_TO", "shifted_to"];
+pub const STRUCTURAL_RELATIONSHIPS: &[&str] = &[
+    "cites",
+    "qualifies",
+    epigraph_core::edge::relationships::SAME_MEANING_AS,
+    "shifted_to",
+];
 
 fn is_structural_relationship(s: &str) -> bool {
     STRUCTURAL_RELATIONSHIPS.contains(&s)
@@ -223,12 +239,22 @@ pub async fn do_link_epistemic(
     }
 
     // Tight allow-list — lowercase canonical epistemic relations, plus the
-    // separate structural set (`cites`, `qualifies`, `EQUIVALENT_TO`,
+    // separate structural set (`cites`, `qualifies`, `SAME_MEANING_AS`,
     // `shifted_to`; see STRUCTURAL_RELATIONSHIPS doc comment for why it isn't
     // folded into EPISTEMIC_RELATIONSHIPS).
     if !is_epistemic_relationship(&params.relationship)
         && !is_structural_relationship(&params.relationship)
     {
+        // Every spelling of the equivalence name, by name and with both
+        // choices (backlog c64875db), before anything is read or written.
+        if params
+            .relationship
+            .eq_ignore_ascii_case(epigraph_core::edge::relationships::EQUIVALENT_TO)
+        {
+            return Err(invalid_params(
+                epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN,
+            ));
+        }
         return Err(invalid_params(format!(
             "invalid relationship '{}'. Valid epistemic types: {}. Valid structural types: {}",
             params.relationship,
@@ -758,6 +784,41 @@ mod tests {
             "lower-case canonical spelling only"
         );
         assert!(epigraph_db::PAIR_UNIQUE_RELATIONSHIPS.contains(&"shifted_to"));
+    }
+
+    /// `SAME_MEANING_AS` is the belief-neutral IDENTITY link (backlog
+    /// c64875db): accepted through the structural set, never the epistemic
+    /// one, directional, and in its one upper-case spelling. No spelling of
+    /// `equivalent_to` is accepted here: the legacy upper-case one is refused
+    /// by name, and the lower-case evidential one belongs to the HTTP route.
+    #[test]
+    fn same_meaning_as_is_structural_directional_and_maps_to_neutral() {
+        let profile = RestrictionProfile::scientific();
+        assert!(
+            is_structural_relationship("SAME_MEANING_AS"),
+            "'SAME_MEANING_AS' must be accepted via STRUCTURAL_RELATIONSHIPS"
+        );
+        assert!(!is_epistemic_relationship("SAME_MEANING_AS"));
+        assert!(
+            matches!(
+                restriction_kind_with_profile("SAME_MEANING_AS", &profile),
+                RestrictionKind::Neutral
+            ),
+            "'SAME_MEANING_AS' must map to RestrictionKind::Neutral"
+        );
+        assert!(
+            !is_symmetric_relationship("SAME_MEANING_AS"),
+            "'A SAME_MEANING_AS B' is written as its own directional edge"
+        );
+        for other in ["same_meaning_as", "Same_Meaning_As"] {
+            assert!(!is_structural_relationship(other), "one spelling: {other}");
+        }
+        for equivalence in ["EQUIVALENT_TO", "equivalent_to", "Equivalent_To"] {
+            assert!(
+                !is_structural_relationship(equivalence) && !is_epistemic_relationship(equivalence),
+                "'{equivalence}' must not be accepted by link_epistemic"
+            );
+        }
     }
 
     /// Pin the polarity split from the spec §4 table: the five positive

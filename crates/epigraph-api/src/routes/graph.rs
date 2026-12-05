@@ -112,7 +112,10 @@ const GRAPH_VIEW_RELATIONSHIPS: &[&str] = &[
     // Equivalence / variants
     "same_as",
     "equivalent_to",
+    // The belief-neutral identity link: its legacy spelling, kept for the rows
+    // written before it was renamed, and its current one (backlog c64875db).
     "EQUIVALENT_TO",
+    "SAME_MEANING_AS",
     "analogous",
     "variant_of",
     "definitional_variant_of",
@@ -967,9 +970,12 @@ mod tests {
         // Equivalence / variants
         "same_as",
         "equivalent_to",
-        // The belief-neutral equivalence link, stored upper case by HTTP
-        // `POST /api/v1/edges` and MCP `link_epistemic` (backlog f07e9624).
+        // The belief-neutral identity link: legacy `EQUIVALENT_TO` rows
+        // (backlog f07e9624) and the `SAME_MEANING_AS` rows HTTP
+        // `POST /api/v1/edges` and MCP `link_epistemic` write now (backlog
+        // c64875db).
         "EQUIVALENT_TO",
+        "SAME_MEANING_AS",
         "analogous",
         "variant_of",
         "definitional_variant_of",
