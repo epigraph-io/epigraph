@@ -16,11 +16,10 @@ those assertions combine into a defensible belief*. The rest of the
 epigraph-io stack is built on it.
 
 Who signs: the MCP server signs the claims its submission tools write with
-its own key, and the HTTP API signs the claims `POST /api/v1/claims` (and
-`/api/v1/claims/batch`) writes with the API's own key once
-`EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). The
-signer is recorded apart from the author. These routes no longer create
-sealed claims: `privacy_tier: "fully_private"` is refused, and a claim is
+its own key, and the HTTP API signs the claims `POST /api/v1/claims` writes
+with the API's own key once `EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no
+key they are unsigned). The signer is recorded apart from the author. This
+route no longer creates sealed claims: `privacy_tier: "fully_private"` is refused, and a claim is
 sealed after it exists, through the privatization seal flow (the server
 holds the plaintext until the seal commits).
 Some other writers (signed-packet submit, hypotheses, conventions) still

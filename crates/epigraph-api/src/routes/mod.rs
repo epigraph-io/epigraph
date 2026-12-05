@@ -42,7 +42,6 @@ pub mod assess;
 pub mod atlas_maps;
 #[cfg(feature = "db")]
 pub mod audit;
-pub mod batch;
 #[cfg(feature = "db")]
 pub mod bba_retract;
 pub mod belief;
@@ -581,10 +580,6 @@ pub fn create_router_with_extensions(
             "/api/v1/frames/:id/assign-claim",
             post(crud::assign_claim_to_frame),
         )
-        .route(
-            "/api/v1/edges-staging/promote",
-            post(crud::promote_staged_edges),
-        )
         .route("/api/v1/submit/packet", post(submit::submit_packet))
         .route(
             "/api/v1/claims/:id/challenge",
@@ -607,7 +602,6 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/revoke-signature",
             post(revoke_signature::revoke_claim_signature),
         )
-        .route("/api/v1/claims/batch", post(batch::batch_create_claims))
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
         .route(
             "/api/v1/webhooks",
@@ -1712,10 +1706,6 @@ pub fn create_router_with_extensions(
             "/api/v1/frames/:id/assign-claim",
             post(crud::assign_claim_to_frame),
         )
-        .route(
-            "/api/v1/edges-staging/promote",
-            post(crud::promote_staged_edges),
-        )
         .route("/api/v1/submit/packet", post(submit::submit_packet))
         .route(
             "/api/v1/claims/:id/challenge",
@@ -1729,7 +1719,6 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/revoke-signature",
             post(revoke_signature::revoke_claim_signature),
         )
-        .route("/api/v1/claims/batch", post(batch::batch_create_claims))
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
         .route(
             "/api/v1/webhooks",

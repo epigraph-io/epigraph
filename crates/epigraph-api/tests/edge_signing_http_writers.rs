@@ -287,8 +287,7 @@ async fn verify_claim(addr: SocketAddr, token: &str, claim: Uuid) -> serde_json:
 }
 
 /// Backlog 953d5707: the server attests every claim `POST /api/v1/claims`
-/// (and `POST /api/v1/claims/batch`, one call per item) INSERTS with the API's
-/// own key, as MCP's `submit_claim` attests with its server key. The row
+/// INSERTS with the API's own key, as MCP's `submit_claim` attests with its server key. The row
 /// stores a v1 claim signature with `signer_id` = the API's signer agent (not
 /// the author), and the HTTP verifier reports it signed and valid. Both
 /// insert arms (the default strict one and `if_not_exists`) attest.
@@ -337,26 +336,9 @@ async fn create_claim_attests_the_claim_row_with_the_api_key() {
         serde_json::json!(true),
         "{if_absent}"
     );
-    let batch = post(
-        addr,
-        &token,
-        "/api/v1/claims/batch",
-        serde_json::json!({"claims": [{
-            "content": format!("953d5707: a batch HTTP claim is attested {tag}"),
-            "visibility": "public",
-        }]}),
-    )
-    .await;
-    let batch_claim: Uuid = batch["results"][0]["claim_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("batch item id: {batch}"))
-        .parse()
-        .expect("uuid");
-
     for (what, claim) in [
         ("strict", id_of(&strict, "id")),
         ("if_not_exists", id_of(&if_absent, "id")),
-        ("batch", batch_claim),
     ] {
         let (sig, signer) = stored_claim_signature(&pool, claim).await;
         assert_eq!(

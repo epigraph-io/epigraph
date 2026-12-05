@@ -1612,7 +1612,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // A handler that passes `&viewer` to one of these counts that call as
     // viewed, so each helper's own body is measured and reviewed here.
     //
-    // claims.rs::create_claim_core (POST /claims, /claims/batch). untenanted:
+    // claims.rs::create_claim_core (POST /claims). untenanted:
     // the CALLER's own LIVE role in the group it asks to encrypt into
     // (the authenticated id, never the body; asked on a `read_as` connection
     // stamped from this viewer, backlog f712db53), then that group's current key epoch,

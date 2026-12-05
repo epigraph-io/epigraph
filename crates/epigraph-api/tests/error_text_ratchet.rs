@@ -76,10 +76,9 @@ const DYNAMIC_502_503: &[(&str, &str, &str, &str)] = &[(
 
 /// The serializable types under `src/` with a per-item `error: Option<String>`
 /// field: `(path under src/, type)`.
-const PER_ITEM_TYPES: &[(&str, &str)] = &[
-    ("routes/batch.rs", "BatchClaimResult"),
-    ("routes/belief.rs", "ConflictBatchResult"),
-];
+/// (`routes/batch.rs::BatchClaimResult` left with `POST /api/v1/claims/batch`,
+/// backlog b8f4cb10.)
+const PER_ITEM_TYPES: &[(&str, &str)] = &[("routes/belief.rs", "ConflictBatchResult")];
 
 /// Serializable types outside the routes that carry error text and are served
 /// in 2xx bodies, each redacted at ONE boundary every caller-facing copy goes
@@ -534,9 +533,11 @@ fn every_502_503_text_is_a_literal_a_const_or_a_reviewed_dynamic_site() {
     );
     // Calibration: the scan sees the population it claims to classify (about
     // a hundred sites at the time of writing). A broken scanner finds none
-    // and would pass everything.
+    // and would pass everything. The floor was 80 literals; the
+    // `promote_staged_edges` no-db stub's 503 went with its route (backlog
+    // b8f4cb10), so it is 79, the count the scan sees today.
     assert!(
-        literal >= 80 && constant >= 2,
+        literal >= 79 && constant >= 2,
         "the scan found only {literal} literal and {constant} const sites; it is not seeing the tree"
     );
     assert!(
@@ -702,8 +703,7 @@ fn no_function_that_builds_a_per_item_result_renders_an_error_into_it() {
             }
         }
     }
-    // Calibration: both register entries are built somewhere (batch.rs twice,
-    // once per feature arm; belief.rs once).
+    // Calibration: every register entry is built somewhere (belief.rs once).
     assert!(
         constructors >= PER_ITEM_TYPES.len(),
         "found {constructors} constructing functions; the scan is not seeing the tree"
