@@ -118,6 +118,16 @@
 --   * `private`: a `claim.shared_with_team` row by the caller naming the claim,
 --     `to_group_id` its current owner and `from_group_id` the caller's home;
 -- with `created_at >= now() - undo_window`. The latest such row is the act.
+-- Only a row this file's policy could have vetted counts: `created_at` at or
+-- after `share_settings.audit_trusted_from` (the time 396 was applied; before
+-- it an application session could append these event types itself) and not
+-- after `now()` (a row dated in the future is not an act that happened). The
+-- policy's privileged arms also require `created_at = now()`, so from 396 on
+-- no row of these types carries a date other than its insert time (a
+-- superuser or the table owner, who skip row security, excepted). The
+-- migration reports, as a NOTICE, any existing row of these types dated in
+-- the future: such a row can only have been written by hand and would open a
+-- window when its date arrives (README predeploy check).
 --
 -- R8, BUILT ON (`epigraph_narrowing_built_on`), checked only when the window
 -- admits (with no reader losing there is no one to have built on it). Since
@@ -191,14 +201,16 @@ CREATE TABLE public.share_settings (
     undo_window  interval NOT NULL DEFAULT interval '48 hours'
                      CONSTRAINT share_settings_undo_window
                      CHECK (undo_window >= interval '0' AND undo_window <= interval '30 days'),
+    audit_trusted_from timestamptz NOT NULL DEFAULT pg_catalog.now(),
     updated_at   timestamptz NOT NULL DEFAULT pg_catalog.now(),
     updated_by   text NOT NULL DEFAULT session_user
 );
 COMMENT ON TABLE public.share_settings IS
     'Migration 396: one row (singleton = true). undo_window: how long after a person''s own '
     'publicize or share they may narrow those claims back from the app (epigraph_narrow_claims). '
-    'Absent means no window. Written on a maintenance session only; the application role may '
-    'only read it.';
+    'audit_trusted_from: audit rows dated before it (written before 396 restricted who may '
+    'write them) never open a window. Absent means no window. Written on a maintenance session '
+    'only; the application role may only read it.';
 INSERT INTO public.share_settings (singleton) VALUES (true);
 
 REVOKE ALL ON public.share_settings FROM PUBLIC;
@@ -224,8 +236,24 @@ CREATE POLICY security_events_visibility_act_privileged ON public.security_event
     WITH CHECK (
         lower(btrim(event_type)) NOT IN ('claim.publicized', 'claim.shared_with_team',
                                          'claim.narrowed')
-        OR (SELECT public.epigraph_bypass())
-        OR (SELECT public.epigraph_definer_bypass()));
+        OR ((SELECT public.epigraph_bypass()) AND created_at = pg_catalog.now())
+        OR ((SELECT public.epigraph_definer_bypass()) AND created_at = pg_catalog.now()));
+
+-- A row of these types dated in the future was written by hand (the acts
+-- write their insert time): reported, never trusted (section 2).
+DO $$
+DECLARE v_future bigint;
+BEGIN
+    SELECT count(*) INTO v_future FROM public.security_events e
+     WHERE lower(btrim(e.event_type)) IN ('claim.publicized', 'claim.shared_with_team',
+                                          'claim.narrowed')
+       AND e.created_at > pg_catalog.now();
+    IF v_future > 0 THEN
+        RAISE NOTICE '396: % visibility-act audit row(s) are dated in the future; none can '
+                     'open an undo window before its date (see the README predeploy check)',
+                     v_future;
+    END IF;
+END $$;
 
 -- ===================================================================
 -- 3. WHO READS A GROUP
@@ -359,6 +387,7 @@ DECLARE
     v_person boolean;
     v_home uuid;
     v_window interval;
+    v_trusted_from timestamptz;
     v_ids uuid[];
     v_cls_ids uuid[];
     v_cls_out text[];
@@ -407,8 +436,13 @@ BEGIN
     END IF;
 
     -- The window, read live; no row is no window.
-    SELECT s.undo_window INTO v_window FROM public.share_settings s WHERE s.singleton;
+    SELECT s.undo_window, s.audit_trusted_from INTO v_window, v_trusted_from
+      FROM public.share_settings s WHERE s.singleton;
     v_window := COALESCE(v_window, interval '0');
+    -- Only rows written since 396 vetted who may write them, and none from
+    -- the future (section 2, THE UNDO WINDOW).
+    v_trusted_from := GREATEST(pg_catalog.now() - v_window,
+                               COALESCE(v_trusted_from, 'infinity'::timestamptz));
 
     -- Lock what may be acted on before classifying it (206's header).
     PERFORM 1 FROM public.claims c
@@ -461,7 +495,8 @@ BEGIN
                     SELECT e.id FROM public.security_events e
                      WHERE e.agent_id = v_principal
                        AND e.success
-                       AND e.created_at >= pg_catalog.now() - v_window
+                       AND e.created_at >= v_trusted_from
+                       AND e.created_at <= pg_catalog.now()
                        AND (e.details -> 'claim_ids') @> pg_catalog.jsonb_build_array(c1.id)
                        AND CASE WHEN p_to = 'group' THEN
                                   e.event_type = 'claim.publicized'

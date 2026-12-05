@@ -555,7 +555,10 @@ The roles:
     refusal is `SHR13 built on: maintenance only`. Residual: an unsigned edge, or an evidence row
     or trace a member of the source group wrote through its membership, is not seen by R8.
   * Those audit rows are written by the definers only (a restrictive policy on
-    `security_events`), so an app session cannot forge a window.
+    `security_events`, whose privileged arms also pin `created_at = now()`), so an app session
+    cannot forge a window; and a row counts only when dated between 396's apply time
+    (`share_settings.audit_trusted_from`) and now, so one appended before 396 or dated in the
+    future opens nothing.
   * **Dependent rows** narrow with the claim through 070 arm (d); the edges on the claims'
     evidence are re-met by the act (declared edges by 284's rule; an edge off its meet keeps
     the intersection of its tuple and the new meet). Nothing is widened, and nothing is refolded

@@ -628,3 +628,71 @@ async fn the_undo_runbook_removes_the_act_and_is_idempotent(pool: PgPool) {
         ("group".to_string(), t)
     );
 }
+
+/// Only an audit row the 396 policy could have vetted opens a window: one
+/// dated before `share_settings.audit_trusted_from` (before 396, when an
+/// application session could still append it) or after `now()` does not,
+/// and the narrowing it would admit answers SHR11. Calibration: the same row
+/// dated now (written here on a superuser session, as an operator could)
+/// does open it, so the refusals come from the two dates alone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_audit_row_from_before_396_or_from_the_future_opens_no_window(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (h, home) = fixture::seed_human_operator(&pool, "narrow-dates").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "narrow-dates-bob").await;
+    add_member(&pool, t, h, "admin").await;
+    add_member(&pool, t, bob, "reader").await;
+    let c = write_as(
+        &pool,
+        &s,
+        h,
+        submit("never shared by an act", "team", Some(t)),
+    )
+    .await;
+    let plant = |offset: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(&format!(
+                "INSERT INTO security_events (event_type, agent_id, success, details, created_at) \
+                 VALUES ('claim.shared_with_team', $1, true, \
+                         jsonb_build_object('claim_ids', jsonb_build_array($2::uuid), \
+                                            'from_group_id', $3::uuid, 'to_group_id', $4::uuid), \
+                         now() + interval '{offset}')"
+            ))
+            .bind(h)
+            .bind(c)
+            .bind(home)
+            .bind(t)
+            .execute(&pool)
+            .await
+            .expect("plant an audit row");
+        }
+    };
+
+    // Before 396 vetted the writers.
+    plant("-1 minute").await;
+    sqlx::query("UPDATE share_settings SET audit_trusted_from = now()")
+        .execute(&pool)
+        .await
+        .expect("move the trust line past the planted row");
+    let err = narrow(&pool, &s, h, &[c], "private")
+        .await
+        .expect_err("a row from before 396 opens no window");
+    assert!(err.message.contains("SHR11"), "{err:?}");
+
+    // From the future.
+    plant("1 hour").await;
+    let err = narrow(&pool, &s, h, &[c], "private")
+        .await
+        .expect_err("a row from the future opens no window");
+    assert!(err.message.contains("SHR11"), "{err:?}");
+    assert_eq!(tenancy(&pool, "claims", c).await, ("group".to_string(), t));
+
+    // Calibration: dated now, after the trust line.
+    plant("0 seconds").await;
+    let body = narrow(&pool, &s, h, &[c], "private")
+        .await
+        .expect("a row dated now, after the trust line, opens the window");
+    assert_eq!(only_result(&body)["admitted_by"], "undo_window", "{body}");
+}

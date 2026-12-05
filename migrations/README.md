@@ -6260,9 +6260,12 @@ the commit that closes it. No block is open.
   through 072's propagation; the act re-meets the edges on the claims' evidence itself (on its meet
   before, or declared: the 284 rule; off its meet: its current tuple intersected with the meet), and
   never widens one. New: `share_settings` (one row, `undo_window` default 48 hours, maintenance
-  writes, app SELECT; no row = no window), and a RESTRICTIVE INSERT policy on `security_events`
-  reserving `claim.publicized`, `claim.shared_with_team` and `claim.narrowed` to the definers (an
-  application session could otherwise forge its own window). Audit: one `claim.narrowed` row
+  writes, app SELECT; no row = no window; `audit_trusted_from` = the time 396 applied), and a
+  RESTRICTIVE INSERT policy on `security_events` reserving `claim.publicized`,
+  `claim.shared_with_team` and `claim.narrowed` to the definers, whose privileged arms also require
+  `created_at = now()` (an application session could otherwise forge its own window). A window row
+  counts only when dated between `audit_trusted_from` and `now()`, so a row appended before 396 or
+  dated in the future opens nothing. Audit: one `claim.narrowed` row
   (`claim_ids`, `to`, `from_group_ids`, `to_group_ids`, `readers_losing`, admissions by kind,
   `undo_event_ids`, `reason`, evidence edges narrowed, `migration: 396`). Pinned by
   `epigraph-mcp/tests/claim_narrowing_app_role.rs` (on the application role: no reader loses it;
@@ -6272,10 +6275,10 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/396-undo.sql` (drops the act, its helpers, the policy and the settings row;
   narrowed claims stay narrowed). **Deploy order:** migrate first (a 396 binary calls the definer
   and gets 42883 without it; an older binary never calls it). **Predeploy check:** `SELECT count(*)
-  FROM security_events WHERE event_type IN ('claim.publicized', 'claim.shared_with_team') AND
-  created_at > now() - interval '48 hours'` lists the acts whose window is open at deploy; a row an
-  application session appended itself before 396 would open a window too (the policy stops new
-  ones). **Applied to throwaway databases only, NOT to any deployed database.**
+  FROM security_events WHERE event_type IN ('claim.publicized', 'claim.shared_with_team',
+  'claim.narrowed') AND created_at > now()` must be 0 (the migration also reports it as a NOTICE):
+  a row dated in the future was written by hand and would open a window when its date arrives. Acts
+  made before 396 applied open no window (they are before the trust line). **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
