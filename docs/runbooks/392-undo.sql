@@ -6,7 +6,7 @@
 -- WHAT IT DOES: drops the nine `*_operator_team_insert` /
 -- `*_operator_team_update` policies, the `claims_operator_team_columns`
 -- trigger and the two functions 392 created
--- (`epigraph_session_operator_teams()`, `epigraph_operator_team_claim_guard()`).
+-- (`epigraph_session_operator_teams(text[])`, `epigraph_operator_team_claim_guard()`).
 -- 392 restated no other function and changed no other policy, so nothing is
 -- restored.
 --
@@ -40,6 +40,6 @@ DROP POLICY IF EXISTS ds_combined_beliefs_operator_team_update ON public.ds_comb
 
 DROP TRIGGER IF EXISTS claims_operator_team_columns ON public.claims;
 DROP FUNCTION IF EXISTS public.epigraph_operator_team_claim_guard();
-DROP FUNCTION IF EXISTS public.epigraph_session_operator_teams();
+DROP FUNCTION IF EXISTS public.epigraph_session_operator_teams(text[]);
 
 COMMIT;

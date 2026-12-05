@@ -31,14 +31,16 @@
 -- function body is restated (no md5 precondition is needed).
 --
 -- ===================================================================
--- 2. THE ARM: `epigraph_session_operator_teams()`
+-- 2. THE ARM: `epigraph_session_operator_teams(p_classes text[])`
 -- ===================================================================
 --
 -- SECURITY DEFINER, owned by `epigraph_maintenance`, on `pg_catalog,
--- pg_temp`, no argument: it answers only for the session principal
+-- pg_temp`, no agent argument: it answers only for the session principal
 -- (`epigraph_principal_id()`, 236's binding), so no session can ask about
--- another agent. It returns the TEAM groups (kind 'team' or 'community',
--- status 'active') in which ALL of these hold at the statement's state:
+-- another agent. `p_classes` names 370 scope classes (section 5); it narrows
+-- the answer only while `agent_scope_arming` is armed. It returns the TEAM
+-- groups (kind 'team' or 'community', status 'active') in which ALL of these
+-- hold at the statement's state:
 --
 --   * the principal has a LIVE (not retired) `operator_links` row, read
 --     directly. Not `epigraph_human_of`: that falls through to 149's
@@ -54,7 +56,12 @@
 --     SERIALIZABLE the lookups read the transaction's first snapshot, so a
 --     membership revoked or a link retired (and committed) since would still
 --     read as live; the level, not the old snapshot, decides (256's and
---     361's rule). Otherwise: an empty set.
+--     361's rule). Otherwise: an empty set;
+--   * when `p_classes` is not NULL and 370's `agent_scope_arming` is ARMED:
+--     the principal holds a live declared `agent_scopes` row in the group
+--     whose class is one of `p_classes` (370's own liveness test: unrevoked,
+--     `valid_from <= clock_timestamp() < valid_to`). Disarmed, or `p_classes`
+--     NULL: no scope is asked (section 5 says which policy passes which).
 --
 -- The policies call it as an initplan (`(SELECT ...)`), so it is evaluated
 -- once per statement, not per row; under READ COMMITTED each statement takes
@@ -73,15 +80,18 @@
 -- 3. THE POLICIES (PERMISSIVE, `TO epigraph_app`)
 -- ===================================================================
 --
---   evidence                FOR INSERT
---   edges                   FOR INSERT
---   mass_functions          FOR INSERT
---   ds_bayesian_divergence  FOR INSERT
---   claim_frames            FOR INSERT, FOR UPDATE   (the DS path upserts)
---   ds_combined_beliefs     FOR INSERT, FOR UPDATE   (the DS path upserts)
---   claims                  FOR UPDATE  (labels and belief only, section 4)
+--   evidence                FOR INSERT              classes NULL (370's door)
+--   edges                   FOR INSERT              classes NULL (370's door)
+--   mass_functions          FOR INSERT              an edge slot: edge_write;
+--                                                   any other: evidence_write
+--   ds_bayesian_divergence  FOR INSERT              evidence_write|edge_write
+--   claim_frames            FOR INSERT, FOR UPDATE  evidence_write|edge_write
+--   ds_combined_beliefs     FOR INSERT, FOR UPDATE  evidence_write|edge_write
+--   claims                  FOR UPDATE              classes NULL (section 4)
 --
--- each `owner_group_id = ANY ((SELECT epigraph_session_operator_teams()))`.
+-- each `owner_group_id = ANY ((SELECT epigraph_session_operator_teams(..)))`.
+-- The derived rows (frames, combined beliefs, divergence) take EITHER class:
+-- attaching evidence and linking an epistemic edge both recompute them.
 -- The row's group is the one the BEFORE triggers wrote (an evidence row and
 -- the derived rows inherit their claim's group, 070/074; an edge takes its
 -- endpoint meet, 070/120), i.e. a team claim's group.
@@ -89,9 +99,9 @@
 -- NOT granted: a claim INSERT (the create path stays 206's one-team grant),
 -- any DELETE (115/120's RESTRICTIVE delete policies ask the stamp only), an
 -- edge UPDATE (117's RESTRICTIVE `edges_update_owner`), an evidence or BBA
--- UPDATE. `TO epigraph_app`, not PUBLIC: a maintenance session or a
--- maintenance-owned definer frame passes 077 by `epigraph_bypass()` /
--- `epigraph_definer_bypass()` and never pays the call.
+-- UPDATE. `TO epigraph_app`, not PUBLIC: a
+-- maintenance session or a maintenance-owned definer frame passes 077 by
+-- `epigraph_bypass()` / `epigraph_definer_bypass()` and never pays the call.
 --
 -- ===================================================================
 -- 4. LABELS AND BELIEF, NOT EVERY COLUMN: `claims_operator_team_columns`
@@ -105,11 +115,16 @@
 -- than `labels`, `updated_at`, `truth_value` and the belief columns the DS
 -- path writes (`belief`, `plausibility`, `mass_on_empty`, `mass_on_missing`,
 -- `open_world_mass`, `pignistic_prob`, `beta_alpha`, `beta_beta`,
--- `belief_frame_id`) is refused `OPW01` (SQLSTATE 42501), naming the claim and
--- the columns, never the operator or the group. The truth and belief columns
+-- `belief_frame_id`, `classification`: the fold's verdict label) is refused
+-- `OPW01` (SQLSTATE 42501), naming the claim and the columns, never the
+-- operator or the group. The truth and belief columns
 -- are what attaching evidence moves (`update_with_evidence` writes them in
 -- the same transaction); content, properties, trace, visibility, lineage and
--- the rest stay a writer's own.
+-- the rest stay a writer's own. While 370's scopes are armed, a change of the
+-- truth or belief columns admitted only by this arm also needs a live declared
+-- `evidence_write` or `edge_write` scope in the claim's group (the inputs that
+-- move them), else it is refused `OPW02` (42501). 370's own door already
+-- charges a label change `label_write`.
 --
 -- ===================================================================
 -- 5. WHAT IS UNCHANGED
@@ -117,10 +132,15 @@
 --
 -- * Share and publicize: definer bodies that refuse an operated agent outright
 --   (242, `refused_not_human`); they read no policy, and none is changed.
--- * 370's declared scopes: its AFTER row doors (evidence_write, edge_write,
---   label_write) charge the statement's principal whatever policy admitted
---   the row, so once `agent_scope_arming` is armed an arm-admitted write still
---   needs a live declared row in the team. Disarmed (as installed), no change.
+-- * 370's declared scopes narrow the whole arm once `agent_scope_arming` is
+--   armed. Its AFTER row doors (evidence_write, edge_write, label_write)
+--   charge the statement's principal whatever policy admitted the row, so the
+--   evidence, edge and label arms pass NULL classes and leave the refusal
+--   (AGS01) to them. 370 has no door on the DS rows or on a claim's truth and
+--   belief columns, so 392 narrows those itself: the DS policies pass their
+--   classes to the definer (section 3), and the claims guard refuses an
+--   undeclared belief change `OPW02` (section 4). A team writer's own writes
+--   are unchanged. Disarmed (as installed), no scope is asked.
 -- * Reads: no SELECT policy is added (234 already reads the team).
 --
 -- ===================================================================
@@ -131,15 +151,15 @@
 -- refusal. Apply whenever. After deploy, any interim direct writer rows that
 -- were added for operated identities as a bridge can be revoked.
 --
--- UNDO: `docs/runbooks/392-undo.sql` drops the nine policies, the trigger and
--- the two functions. **Applied to throwaway databases only, NOT to any
--- deployed database.**
+-- UNDO: `docs/runbooks/392-undo.sql` drops the nine policies, the trigger
+-- and the two functions. **Applied to throwaway databases only,
+-- NOT to any deployed database.**
 SET LOCAL lock_timeout = '3s';
 
 -- ===================================================================
 -- THE ARM (section 2)
 -- ===================================================================
-CREATE OR REPLACE FUNCTION public.epigraph_session_operator_teams()
+CREATE OR REPLACE FUNCTION public.epigraph_session_operator_teams(p_classes text[])
 RETURNS uuid[]
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -158,10 +178,21 @@ SET search_path = pg_catalog, pg_temp AS $$
            AND pg_catalog.current_setting('transaction_isolation') = 'read committed'
            AND public.epigraph_is_human_operator(l.operator_id)
            AND NOT public.epigraph_is_human_operator(l.agent_id)
-           AND public.epigraph_operator_writes_group(l.operator_id, m.group_id)),
+           AND public.epigraph_operator_writes_group(l.operator_id, m.group_id)
+           -- 370's declared scopes, while armed (section 2).
+           AND (p_classes IS NULL
+                OR NOT COALESCE((SELECT a.armed FROM public.agent_scope_arming a
+                                  WHERE a.singleton), false)
+                OR EXISTS (SELECT 1 FROM public.agent_scopes s
+                            WHERE s.agent_id = l.agent_id AND s.group_id = m.group_id
+                              AND s.action_class = ANY (p_classes)
+                              AND s.revoked_at IS NULL
+                              AND s.valid_from <= pg_catalog.clock_timestamp()
+                              AND (s.valid_to IS NULL
+                                   OR pg_catalog.clock_timestamp() < s.valid_to)))),
         ARRAY[]::uuid[])
 $$;
-REVOKE EXECUTE ON FUNCTION public.epigraph_session_operator_teams() FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.epigraph_session_operator_teams(text[]) FROM PUBLIC;
 
 -- ===================================================================
 -- THE CLAIMS COLUMN GUARD (section 4). INVOKER on purpose.
@@ -188,13 +219,37 @@ BEGIN
     IF NEW.owner_group_id = ANY (public.epigraph_writable_groups()) THEN
         RETURN NULL;
     END IF;
+    -- 370's scopes, while armed: a truth or belief change of a claim this arm
+    -- covers needs a declared evidence_write or edge_write scope (section 4).
+    -- Disarmed, or a claim outside the operator's teams: not this guard's.
+    IF (NEW.truth_value, NEW.belief, NEW.plausibility, NEW.mass_on_empty, NEW.mass_on_missing,
+        NEW.open_world_mass, NEW.pignistic_prob, NEW.beta_alpha, NEW.beta_beta,
+        NEW.belief_frame_id, NEW.classification)
+       IS DISTINCT FROM
+       (OLD.truth_value, OLD.belief, OLD.plausibility, OLD.mass_on_empty, OLD.mass_on_missing,
+        OLD.open_world_mass, OLD.pignistic_prob, OLD.beta_alpha, OLD.beta_beta,
+        OLD.belief_frame_id, OLD.classification)
+       AND COALESCE((SELECT a.armed FROM public.agent_scope_arming a WHERE a.singleton),
+                    false)
+       AND NEW.owner_group_id = ANY (public.epigraph_session_operator_teams(NULL::text[]))
+       AND NOT (NEW.owner_group_id = ANY (public.epigraph_session_operator_teams(
+                    ARRAY['evidence_write', 'edge_write']))) THEN
+        RAISE EXCEPTION 'OPW02: claim %''s truth or belief is written through its operator''s '
+                        'team grant, and with agent scopes armed that needs a live declared '
+                        'evidence_write or edge_write scope in the claim''s group; nothing was '
+                        'written', NEW.id
+            USING ERRCODE = '42501',
+                  HINT = 'A maintenance session declares a scope with '
+                         'epigraph_agent_scope_grant.';
+    END IF;
     SELECT pg_catalog.string_agg(n.key, ', ' ORDER BY n.key) INTO v_changed
       FROM pg_catalog.jsonb_each(pg_catalog.to_jsonb(NEW)) n
       JOIN pg_catalog.jsonb_each(pg_catalog.to_jsonb(OLD)) o ON o.key = n.key
      WHERE n.value IS DISTINCT FROM o.value
        AND n.key NOT IN ('labels', 'updated_at', 'truth_value', 'belief', 'plausibility',
                          'mass_on_empty', 'mass_on_missing', 'open_world_mass',
-                         'pignistic_prob', 'beta_alpha', 'beta_beta', 'belief_frame_id');
+                         'pignistic_prob', 'beta_alpha', 'beta_beta', 'belief_frame_id',
+                         'classification');
     IF v_changed IS NULL THEN
         RETURN NULL;
     END IF;
@@ -217,12 +272,24 @@ CREATE TRIGGER claims_operator_team_columns
 -- ===================================================================
 DO $$
 DECLARE
+    -- The arm with no class (370's own doors charge these rows).
     v_arm constant text :=
-        'owner_group_id = ANY ((SELECT public.epigraph_session_operator_teams())::uuid[])';
+        'owner_group_id = ANY ((SELECT public.epigraph_session_operator_teams('
+        'NULL::text[]))::uuid[])';
+    -- The derived DS rows: either input class (section 3).
+    v_arm_ds constant text :=
+        'owner_group_id = ANY ((SELECT public.epigraph_session_operator_teams('
+        'ARRAY[''evidence_write'', ''edge_write'']))::uuid[])';
+    -- A BBA: charged as the input it carries (section 3).
+    v_arm_bba constant text :=
+        '((slot_kind = ''edge'' AND owner_group_id = ANY ((SELECT '
+        'public.epigraph_session_operator_teams(ARRAY[''edge_write'']))::uuid[])) '
+        'OR (slot_kind IS DISTINCT FROM ''edge'' AND owner_group_id = ANY ((SELECT '
+        'public.epigraph_session_operator_teams(ARRAY[''evidence_write'']))::uuid[])))';
     t text;
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
-        EXECUTE 'ALTER FUNCTION public.epigraph_session_operator_teams() '
+        EXECUTE 'ALTER FUNCTION public.epigraph_session_operator_teams(text[]) '
                 'OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_operator_team_claim_guard() '
                 'OWNER TO epigraph_maintenance';
@@ -235,21 +302,33 @@ BEGIN
                      '(no application session to admit).';
         RETURN;
     END IF;
-    EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_session_operator_teams() '
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_session_operator_teams(text[]) '
             'TO epigraph_app';
     EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_operator_team_claim_guard() '
             'FROM epigraph_app';
 
-    FOREACH t IN ARRAY ARRAY['evidence', 'edges', 'mass_functions', 'ds_bayesian_divergence',
-                             'claim_frames', 'ds_combined_beliefs'] LOOP
+    FOREACH t IN ARRAY ARRAY['evidence', 'edges'] LOOP
         EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', t || '_operator_team_insert', t);
         EXECUTE format('CREATE POLICY %I ON public.%I FOR INSERT TO epigraph_app '
                        'WITH CHECK (%s)', t || '_operator_team_insert', t, v_arm);
     END LOOP;
-    FOREACH t IN ARRAY ARRAY['claims', 'claim_frames', 'ds_combined_beliefs'] LOOP
+    FOREACH t IN ARRAY ARRAY['ds_bayesian_divergence', 'claim_frames', 'ds_combined_beliefs'] LOOP
+        EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', t || '_operator_team_insert', t);
+        EXECUTE format('CREATE POLICY %I ON public.%I FOR INSERT TO epigraph_app '
+                       'WITH CHECK (%s)', t || '_operator_team_insert', t, v_arm_ds);
+    END LOOP;
+    FOREACH t IN ARRAY ARRAY['claim_frames', 'ds_combined_beliefs'] LOOP
         EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', t || '_operator_team_update', t);
         EXECUTE format('CREATE POLICY %I ON public.%I FOR UPDATE TO epigraph_app '
-                       'USING (%s) WITH CHECK (%s)', t || '_operator_team_update', t, v_arm,
-                       v_arm);
+                       'USING (%s) WITH CHECK (%s)', t || '_operator_team_update', t,
+                       v_arm_ds, v_arm_ds);
     END LOOP;
+
+    DROP POLICY IF EXISTS mass_functions_operator_team_insert ON public.mass_functions;
+    EXECUTE format('CREATE POLICY mass_functions_operator_team_insert ON public.mass_functions '
+                   'FOR INSERT TO epigraph_app WITH CHECK (%s)', v_arm_bba);
+
+    DROP POLICY IF EXISTS claims_operator_team_update ON public.claims;
+    EXECUTE format('CREATE POLICY claims_operator_team_update ON public.claims '
+                   'FOR UPDATE TO epigraph_app USING (%s) WITH CHECK (%s)', v_arm, v_arm);
 END $$;

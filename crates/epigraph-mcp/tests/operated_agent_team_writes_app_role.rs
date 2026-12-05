@@ -19,6 +19,11 @@
 //! * `update_labels`, `link_epistemic` and `link_hierarchical` between two
 //!   `T` claims land, each edge owned by `T`;
 //! * every BBA the evidence attach files is filed by `A` (none by `H`);
+//! * with 370's scopes armed: `submit_ds_evidence` with no declared scope in
+//!   `T` (or one in another group) files no BBA and moves no belief; with
+//!   `evidence_write` it lands; `edge_write` alone links (the edge's factor
+//!   BBA, under the source claim's author, and the target's recompute) but
+//!   does not attach evidence;
 //! * `patch_claim` of a `T` claim's properties is still refused (the arm is
 //!   labels and belief only, not every column);
 //! * the same `update_with_evidence` is refused `not_writer`, nothing
@@ -32,7 +37,11 @@
 //! Without migration 392 (the file moved out of `migrations/`): the
 //! "lands" tests fail with the `not_writer` / row-security refusal; the
 //! refusal and share/publicize tests pass either way (they pin what 392 must
-//! not widen).
+//! not widen). With the definer's armed-scope conjunct removed,
+//! `armed_scopes_narrow_submit_ds_evidence_through_the_arm` files the BBA
+//! undeclared. With `classification` dropped from 392's claims column
+//! allowlist, `submit_ds_evidence` fails `OPW01` even declared (its verdict
+//! label is a belief cache column).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -44,12 +53,15 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools::claims::{patch_claim, update_labels, update_with_evidence};
+use epigraph_mcp::tools::ds::submit_ds_evidence;
+use epigraph_mcp::tools::ds_auto::ensure_binary_frame;
 use epigraph_mcp::tools::link_epistemic::link_epistemic;
 use epigraph_mcp::tools::link_hierarchical::link_hierarchical;
 use epigraph_mcp::tools::visibility::{publicize_claims, share_claims_with_team};
 use epigraph_mcp::types::{
     LinkEpistemicParams, LinkHierarchicalParams, PatchClaimParams, PublicizeClaimsParams,
-    ShareClaimsWithTeamParams, UpdateLabelsParams, UpdateWithEvidenceParams,
+    ShareClaimsWithTeamParams, SubmitDsEvidenceParams, UpdateLabelsParams,
+    UpdateWithEvidenceParams,
 };
 use rmcp::model::ErrorCode;
 use sqlx::PgPool;
@@ -145,19 +157,23 @@ async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
     .expect("seed membership");
 }
 
+/// The fixture claims' authored truth.
+const SEED_TRUTH: f64 = 0.5;
+
 /// A group-visible claim owned by `group`, authored by `agent`, labelled
-/// `backlog`, `truth_value = 0.5`.
+/// `backlog`, `truth_value = SEED_TRUTH`.
 async fn team_claim(pool: &PgPool, agent: Uuid, group: Uuid, tag: &str) -> Uuid {
     let id = Uuid::new_v4();
     let hash: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
     sqlx::query(
         "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
                              visibility, owner_group_id, labels) \
-         VALUES ($1, $2, $3, 0.5, $4, true, 'group', $5, ARRAY['backlog'])",
+         VALUES ($1, $2, $3, $4, $5, true, 'group', $6, ARRAY['backlog'])",
     )
     .bind(id)
     .bind(format!("bc68d4f8 team claim {tag} {id}"))
     .bind(&hash)
+    .bind(SEED_TRUTH)
     .bind(agent)
     .bind(group)
     .execute(pool)
@@ -250,7 +266,7 @@ async fn an_operated_agent_attaches_evidence_and_labels_to_its_operators_team_cl
         "the run label merged into the claim's labels: {labels:?}"
     );
     assert!(
-        (truth - 0.5).abs() > f64::EPSILON,
+        (truth - SEED_TRUTH).abs() > f64::EPSILON,
         "supporting evidence moved the claim's truth: {truth}"
     );
     // The acting agent is the operated agent, not its operator.
@@ -372,6 +388,187 @@ async fn every_bba_the_attach_files_is_the_acting_agents(pool: PgPool) {
         sources.iter().all(|(s, _)| *s == Some(w.agent)),
         "every BBA is filed by the acting agent, none by the operator {}: {sources:?}",
         w.human
+    );
+}
+
+/// Arm 370's scope switch (test-only, on the superuser pool).
+async fn arm_scopes(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE public.agent_scope_arming \
+            SET armed = true, changed_at = now(), changed_by = session_user, \
+                reason = 'bc68d4f8 test'",
+    )
+    .execute(pool)
+    .await
+    .expect("arm the scopes");
+}
+
+/// Declare `class` for `agent` in `group`, as a maintenance session does.
+async fn declare_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &str) {
+    let mut m = pool.acquire().await.expect("acquire");
+    sqlx::query("SET SESSION AUTHORIZATION epigraph_maintenance")
+        .execute(&mut *m)
+        .await
+        .expect("as maintenance");
+    let r = sqlx::query(
+        "SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)",
+    )
+    .bind(agent)
+    .bind(group)
+    .bind(class)
+    .execute(&mut *m)
+    .await;
+    sqlx::query("RESET SESSION AUTHORIZATION")
+        .execute(&mut *m)
+        .await
+        .expect("reset");
+    r.expect("declare the scope");
+}
+
+/// `(BBA rows, pignistic_prob, belief)` of `claim`, unfiltered.
+async fn ds_state_of(pool: &PgPool, claim: Uuid) -> (i64, Option<f64>, Option<f64>) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM mass_functions m WHERE m.claim_id = c.id), \
+                c.pignistic_prob, c.belief \
+           FROM claims c WHERE c.id = $1",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("ds state")
+}
+
+fn ds_params(claim: Uuid, frame: Uuid) -> SubmitDsEvidenceParams {
+    SubmitDsEvidenceParams {
+        claim_id: claim.to_string(),
+        frame_id: frame.to_string(),
+        hypothesis_index: 0,
+        masses: serde_json::json!({"0": 0.8, "~": 0.2}),
+        reliability: None,
+        combination_method: None,
+        gamma: None,
+        perspective_id: None,
+        evidence_type: None,
+        locality_tag: None,
+    }
+}
+
+/// The review's case: with 370's scopes armed, `submit_ds_evidence` on a team
+/// claim by an operated agent with NO declared scope there files no BBA and
+/// moves no belief (370 doors no DS row; 392 narrows its own DS arm). With
+/// `evidence_write` declared in the team it lands, filed by the agent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_narrow_submit_ds_evidence_through_the_arm(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let frame = ensure_binary_frame(&mut pool.acquire().await.expect("acquire"), &v)
+        .await
+        .expect("binary frame");
+    arm_scopes(&pool).await;
+    let before = ds_state_of(&pool, w.claim).await;
+
+    submit_ds_evidence(&w.server, &v, ds_params(w.claim, frame), None)
+        .await
+        .expect_err("armed and undeclared: refused");
+    assert_eq!(
+        ds_state_of(&pool, w.claim).await,
+        before,
+        "no BBA filed and no belief moved"
+    );
+
+    // A scope in another group does not count.
+    declare_scope(
+        &pool,
+        w.agent,
+        personal_group_of(&pool, w.agent).await,
+        "evidence_write",
+    )
+    .await;
+    submit_ds_evidence(&w.server, &v, ds_params(w.claim, frame), None)
+        .await
+        .expect_err("armed, scoped elsewhere: refused");
+    assert_eq!(ds_state_of(&pool, w.claim).await, before, "still nothing");
+
+    declare_scope(&pool, w.agent, w.team, "evidence_write").await;
+    submit_ds_evidence(&w.server, &v, ds_params(w.claim, frame), None)
+        .await
+        .expect("armed and declared: lands");
+    let sources: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT source_agent_id FROM mass_functions WHERE claim_id = $1")
+            .bind(w.claim)
+            .fetch_all(&pool)
+            .await
+            .expect("bbas");
+    assert_eq!(sources, vec![Some(w.agent)], "filed by the acting agent");
+}
+
+/// With 370's scopes armed, an operated agent declared only `edge_write` in
+/// the team links two team claims (the edge's factor BBA, under the source
+/// claim's author by `link_epistemic`'s convention, and the target's
+/// recompute included) but cannot attach evidence; with `evidence_write`
+/// added it attaches evidence (no labels: those are `label_write`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_admit_each_half_with_its_own_class(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    arm_scopes(&pool).await;
+
+    declare_scope(&pool, w.agent, w.team, "edge_write").await;
+    let before = state_of(&pool, w.claim).await;
+    update_with_evidence(&w.server, &v, evidence_params(w.claim, &[]), None)
+        .await
+        .expect_err("edge_write does not attach evidence");
+    assert_eq!(state_of(&pool, w.claim).await, before, "nothing written");
+
+    // The source needs a belief interval for the edge to carry a factor.
+    sqlx::query("UPDATE claims SET belief = 0.7, plausibility = 0.9 WHERE id = $1")
+        .bind(w.claim)
+        .execute(&pool)
+        .await
+        .expect("give the source a belief");
+    let target_before = ds_state_of(&pool, w.claim2).await;
+    link_epistemic(
+        &w.server,
+        &v,
+        LinkEpistemicParams {
+            source_claim_id: w.claim.to_string(),
+            target_claim_id: w.claim2.to_string(),
+            relationship: "supports".to_string(),
+            properties: None,
+        },
+        None,
+    )
+    .await
+    .expect("edge_write links two team claims");
+    let edge_bbas: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT source_agent_id FROM mass_functions \
+          WHERE claim_id = $1 AND slot_kind = 'edge'",
+    )
+    .bind(w.claim2)
+    .fetch_all(&pool)
+    .await
+    .expect("edge bbas");
+    assert_eq!(
+        edge_bbas,
+        vec![Some(w.human)],
+        "the edge's factor BBA, filed under the source claim's author (link_epistemic's \
+         convention for every writer)"
+    );
+    let target_after = ds_state_of(&pool, w.claim2).await;
+    assert_ne!(
+        target_after, target_before,
+        "the target's belief was recomputed through the DS arm"
+    );
+
+    declare_scope(&pool, w.agent, w.team, "evidence_write").await;
+    update_with_evidence(&w.server, &v, evidence_params(w.claim, &[]), None)
+        .await
+        .expect("evidence_write attaches evidence");
+    let (_, truth, _, evidence, _) = state_of(&pool, w.claim).await;
+    assert_eq!(evidence, 1, "the evidence landed");
+    assert!(
+        (truth - SEED_TRUTH).abs() > f64::EPSILON,
+        "and moved the truth: {truth}"
     );
 }
 

@@ -13,9 +13,9 @@
 //! What is pinned:
 //!
 //! * `admitted_with_no_membership_of_its_own`: evidence, an edge between two
-//!   team claims, a label change, a BBA and the belief columns, each on a
-//!   team claim; the BBA recorded as the acting agent (the stamped
-//!   principal), never its operator;
+//!   team claims, a label change, a BBA, an edge BBA, a frame row and the
+//!   belief columns, each on a team claim; the committed BBA recorded as the
+//!   acting agent (the stamped principal), never its operator;
 //! * `a_rotated_identity_inherits_through_its_own_live_link`: a second agent
 //!   linked to the same human (the identity after a rotation) is admitted
 //!   with no row of its own;
@@ -28,14 +28,16 @@
 //! * `a_revoke_committed_mid_transaction_refuses_the_next_statement`: READ
 //!   COMMITTED, the arm reads the state at each statement;
 //! * `refused_under_repeatable_read`: an older snapshot never admits;
-//! * `armed_scopes_still_narrow_the_arm`: with 370's switch armed, the
-//!   arm-admitted evidence write is refused `AGS01` without a declared
-//!   `evidence_write` scope and admitted with one;
+//! * `armed_scopes_still_narrow_the_arm`: with 370's switch armed, EVERY
+//!   arm-admitted write is refused without a declared scope (370's `AGS01` on
+//!   evidence, edges and labels; row security on the DS rows; `OPW02` on the
+//!   belief columns); `evidence_write` admits the evidence half only,
+//!   `edge_write` the edge half only, and a scope in another group nothing;
 //! * `share_and_publicize_stay_refused`: migration 242's
 //!   `refused_not_human`, the grant notwithstanding;
-//! * `the_definer_is_principal_bound_and_maintenance_owned`: no argument,
-//!   owner `epigraph_maintenance`, pinned search path, EXECUTE for the
-//!   application role only;
+//! * `the_definer_is_principal_bound_and_maintenance_owned`: no agent
+//!   argument (only a class list), owner `epigraph_maintenance`, pinned
+//!   search path, EXECUTE for the application role only;
 //! * `the_392_undo_removes_the_arm`: the undo drops every policy, the guard
 //!   and the definer, the write is refused again, and a second run changes
 //!   nothing.
@@ -55,6 +57,12 @@
 //! * The `epigraph_is_human_operator(operator)` conjunct removed: the
 //!   revoked-registration arm writes.
 //! * The `NOT l.retired` conjunct removed: the retired-link arm writes.
+//! * The definer's armed-scope conjunct removed:
+//!   `armed_scopes_still_narrow_the_arm` writes the DS rows undeclared (the
+//!   review's probe: a BBA and the belief columns landed with nothing
+//!   declared).
+//! * The guard's `OPW02` branch removed: the same test writes the belief
+//!   columns undeclared.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -272,6 +280,11 @@ enum Write {
     Label,
     /// INSERT a BBA on `claim`, filed by the principal.
     Bba,
+    /// INSERT an edge-slot BBA (the seeded edge) on `claim2`, filed by the
+    /// principal.
+    EdgeBba,
+    /// INSERT a `claim_frames` row for `claim` (a derived DS row).
+    Frame,
     /// UPDATE `claim`'s truth and belief columns.
     Belief,
     /// UPDATE `claim`'s content.
@@ -288,11 +301,13 @@ enum Write {
     ClaimDelete,
 }
 
-const ADMITTED: [Write; 5] = [
+const ADMITTED: [Write; 7] = [
     Write::Evidence,
     Write::Edge,
     Write::Label,
     Write::Bba,
+    Write::EdgeBba,
+    Write::Frame,
     Write::Belief,
 ];
 
@@ -331,6 +346,21 @@ async fn run(
         .bind(w.claim)
         .bind(w.frame)
         .bind(principal),
+        Write::EdgeBba => sqlx::query(
+            "INSERT INTO mass_functions (id, claim_id, frame_id, source_agent_id, slot_kind, \
+                                         slot_id, masses) \
+             VALUES ($1, $2, $3, $4, 'edge', $5, '{\"0\": 0.6, \"0,1\": 0.4}'::jsonb)",
+        )
+        .bind(id)
+        .bind(w.claim2)
+        .bind(w.frame)
+        .bind(principal)
+        .bind(w.edge),
+        Write::Frame => sqlx::query(
+            "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0)",
+        )
+        .bind(w.claim)
+        .bind(w.frame),
         Write::Belief => sqlx::query(
             "UPDATE claims SET truth_value = 0.7, belief = 0.6, plausibility = 0.9, \
                                pignistic_prob = 0.75 \
@@ -621,36 +651,113 @@ async fn refused_under_repeatable_read(pool: PgPool) {
 // 370's declared scopes still narrow the arm
 // ===========================================================================
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn armed_scopes_still_narrow_the_arm(pool: PgPool) {
-    let w = world(&pool).await;
+async fn arm_scopes(pool: &PgPool) {
     sqlx::query(
         "UPDATE public.agent_scope_arming \
             SET armed = true, changed_at = now(), changed_by = session_user, \
                 reason = 'bc68d4f8 test'",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .expect("arm the scopes");
-    let r = agent_write(&pool, &w, Write::Evidence).await;
-    assert_eq!(code_of(&r).as_deref(), Some("42501"), "{r:?}");
-    assert!(
-        message_of(&r).starts_with("AGS01: ") && message_of(&r).contains("evidence_write"),
-        "armed and undeclared: AGS01, got {r:?}"
-    );
-    let mut m = session(&pool, "epigraph_maintenance").await;
-    sqlx::query(
-        "SELECT public.epigraph_agent_scope_grant($1, $2, 'evidence_write', 'test', NULL, NULL, \
-                NULL)",
-    )
-    .bind(w.agent)
-    .bind(w.team)
-    .execute(&mut *m)
-    .await
-    .expect("declare the scope");
+}
+
+async fn declare_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &str) {
+    let mut m = session(pool, "epigraph_maintenance").await;
+    sqlx::query("SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)")
+        .bind(agent)
+        .bind(group)
+        .bind(class)
+        .execute(&mut *m)
+        .await
+        .expect("declare the scope");
     release(m).await;
-    let r = agent_write(&pool, &w, Write::Evidence).await;
-    assert_written(&r, "armed and declared");
+}
+
+/// Refused, and by which check: 370's door (`AGS01` naming `class`), 392's
+/// belief guard (`OPW02`), or row security (the DS rows, which 370 does not
+/// door: 392's definer drops the team from their arm).
+fn assert_armed_refusal(r: &Result<u64, sqlx::Error>, write: Write, what: &str) {
+    match write {
+        Write::Evidence | Write::Edge | Write::Label => {
+            let class = match write {
+                Write::Evidence => "evidence_write",
+                Write::Edge => "edge_write",
+                _ => "label_write",
+            };
+            assert_eq!(code_of(r).as_deref(), Some("42501"), "{what}: {r:?}");
+            let msg = message_of(r);
+            assert!(
+                msg.starts_with("AGS01: ") && msg.contains(class),
+                "{what}: expected 370's AGS01 for {class}, got {msg:?}"
+            );
+        }
+        Write::Belief => {
+            assert_eq!(code_of(r).as_deref(), Some("42501"), "{what}: {r:?}");
+            let msg = message_of(r);
+            assert!(
+                msg.starts_with("OPW02: "),
+                "{what}: expected 392's OPW02, got {msg:?}"
+            );
+        }
+        _ => assert_rls_refused(r, what),
+    }
+}
+
+/// With 370's switch armed, EVERY write the arm admits (not only the rows 370
+/// doors) needs a live declared scope of its class in the team: evidence, a
+/// non-edge BBA and the author's seed `evidence_write`; an edge and an edge
+/// BBA `edge_write`; a label `label_write`; the derived DS rows and the
+/// claim's belief columns either `evidence_write` or `edge_write`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_still_narrow_the_arm(pool: PgPool) {
+    arm_scopes(&pool).await;
+
+    // Nothing declared: every arm refused.
+    let w = world(&pool).await;
+    for write in ADMITTED {
+        let r = agent_write(&pool, &w, write).await;
+        assert_armed_refusal(&r, write, &format!("armed, undeclared: {write:?}"));
+    }
+
+    // evidence_write declared: the evidence half lands, the edge and label
+    // halves stay refused.
+    declare_scope(&pool, w.agent, w.team, "evidence_write").await;
+    for write in [Write::Evidence, Write::Bba, Write::Frame, Write::Belief] {
+        assert_written(
+            &agent_write(&pool, &w, write).await,
+            &format!("armed, evidence_write: {write:?}"),
+        );
+    }
+    for write in [Write::Edge, Write::EdgeBba, Write::Label] {
+        let r = agent_write(&pool, &w, write).await;
+        assert_armed_refusal(&r, write, &format!("armed, evidence_write only: {write:?}"));
+    }
+
+    // edge_write declared (a fresh agent): the edge half lands, the evidence
+    // half stays refused.
+    let w = world(&pool).await;
+    declare_scope(&pool, w.agent, w.team, "edge_write").await;
+    for write in [Write::Edge, Write::EdgeBba, Write::Frame, Write::Belief] {
+        assert_written(
+            &agent_write(&pool, &w, write).await,
+            &format!("armed, edge_write: {write:?}"),
+        );
+    }
+    for write in [Write::Evidence, Write::Bba, Write::Label] {
+        let r = agent_write(&pool, &w, write).await;
+        assert_armed_refusal(&r, write, &format!("armed, edge_write only: {write:?}"));
+    }
+
+    // A scope declared in ANOTHER group admits nothing in the team.
+    let w = world(&pool).await;
+    for class in ["evidence_write", "edge_write", "label_write"] {
+        declare_scope(&pool, w.agent, w.ag, class).await;
+    }
+    for write in ADMITTED {
+        let r = agent_write(&pool, &w, write).await;
+        assert_armed_refusal(&r, write, &format!("armed, scoped elsewhere: {write:?}"));
+    }
 }
 
 // ===========================================================================
@@ -708,7 +815,7 @@ async fn the_definer_is_principal_bound_and_maintenance_owned(pool: PgPool) {
                 EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a \
                          WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE') \
            FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner \
-          WHERE p.oid = 'public.epigraph_session_operator_teams()'::regprocedure",
+          WHERE p.oid = 'public.epigraph_session_operator_teams(text[])'::regprocedure",
     )
     .fetch_one(&pool)
     .await
