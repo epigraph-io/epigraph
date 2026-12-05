@@ -550,3 +550,86 @@ async fn a_pair_that_is_not_one_document_in_one_scope_is_refused(pool: PgPool) {
     assert_eq!(events(&pool, "paper.merge").await, 0);
     drop_login(&pool, &login).await;
 }
+
+/// `(marked_at, audit_id)` of `paper`'s unresolved-key mark, if any.
+async fn unresolved_mark(pool: &PgPool, paper: Uuid) -> Option<(String, Uuid)> {
+    sqlx::query_as("SELECT marked_at::text, audit_id FROM paper_key_unresolved WHERE paper_id = $1")
+        .bind(paper)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+/// The retirement's key correction (376's `epigraph_correct_paper_doi`)
+/// deletes the duplicate's unresolved-key mark. The dry run must say so, the
+/// manifest must record it, and the reversal must put back the same mark.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unresolved_key_mark_is_recorded_and_the_reversal_restores_it(pool: PgPool) {
+    let (login, dsn) = maintenance_login(&pool).await;
+    let canonical = paper(&pool, CANONICAL_KEY, "public", WORLD).await;
+    let duplicate = paper(&pool, DUPLICATE_KEY, "public", WORLD).await;
+    let _: Uuid = sqlx::query_scalar("SELECT epigraph_mark_paper_key_unresolved($1, 'probe')")
+        .bind(duplicate)
+        .fetch_one(&pool)
+        .await
+        .expect("mark the duplicate's key unresolved");
+    let mark = unresolved_mark(&pool, duplicate).await.expect("marked");
+    let (dup, canon) = (duplicate.to_string(), canonical.to_string());
+
+    let dry = run_with(
+        &["merge-papers", "--duplicate", &dup, "--canonical", &canon],
+        &dsn,
+    );
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        dry.stdout.contains("marked unresolved") && dry.stdout.contains(&mark.1.to_string()),
+        "the dry run names the mark the merge clears: {}",
+        dry.show()
+    );
+
+    let manifest = scratch("merge-mark.jsonl");
+    let run = run_with(
+        &[
+            "merge-papers",
+            "--duplicate",
+            &dup,
+            "--canonical",
+            &canon,
+            "--apply",
+            "--confirm-count",
+            "0",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "one document keyed twice",
+        ],
+        &dsn,
+    );
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert_eq!(
+        unresolved_mark(&pool, duplicate).await,
+        None,
+        "the re-key clears the mark"
+    );
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("\"unresolved_mark\""), "{text}");
+
+    let rev = run_with(
+        &[
+            "reverse-merge-papers",
+            "--manifest",
+            p(&manifest),
+            "--apply",
+        ],
+        &dsn,
+    );
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(key_of(&pool, duplicate).await, DUPLICATE_KEY);
+    assert_eq!(
+        unresolved_mark(&pool, duplicate).await,
+        Some(mark),
+        "the reversal restores the same mark: {}",
+        rev.show()
+    );
+    drop_login(&pool, &login).await;
+}

@@ -50,7 +50,10 @@
 //!
 //! The claims' `doi:<key>` labels keep the duplicate's spelling (as 376's
 //! key correction leaves them); the duplicate's `source_digest` is not
-//! copied; audit rows naming the duplicate stay as written.
+//! copied; audit rows naming the duplicate stay as written. A duplicate whose
+//! key is marked unresolved (`paper_key_unresolved`) loses the mark with the
+//! re-key (376's definer deletes it); the dry run says so and the manifest
+//! records it.
 //!
 //! # Reversal
 //!
@@ -59,7 +62,9 @@
 //! recorded end with the recorded relationship (an edge moved since is left
 //! alone and counted), and restores the duplicate's key, only while it still
 //! holds [`retired_key`], with a hand-written `doi.correct` audit row (the
-//! definer would refuse a case variant of the canonical key as already held).
+//! definer would refuse a case variant of the canonical key as already held),
+//! and, with the key, the unresolved-key mark the merge cleared (its original
+//! `marked_at` and audit row).
 //! It refuses, writing nothing, while another row of the duplicate's scope
 //! holds the old key exactly. The record copies stay: the maintenance role
 //! holds no DELETE on `paper_ingest_records`; each copy names a principal
@@ -203,6 +208,11 @@ pub struct Plan {
     pub records_to_copy: Vec<Uuid>,
     /// Principals with a record on both rows (the canonical one is kept).
     pub records_on_both: Vec<Uuid>,
+    /// The duplicate's unresolved-key mark (`paper_key_unresolved`, migration
+    /// 376) as `(marked_at, audit_id)`, if it carries one: the retirement's
+    /// key correction clears it, the manifest records it and the reversal
+    /// restores it.
+    pub unresolved_mark: Option<(String, Uuid)>,
     /// Why the merge may not run; empty when it may.
     pub refusals: Vec<String>,
 }
@@ -296,6 +306,12 @@ async fn read_plan(conn: &mut PgConnection, o: &Options, lock: bool) -> anyhow::
     .bind(o.canonical)
     .fetch_all(&mut *conn)
     .await?;
+    let unresolved_mark: Option<(String, Uuid)> = sqlx::query_as(
+        "SELECT marked_at::text, audit_id FROM public.paper_key_unresolved WHERE paper_id = $1",
+    )
+    .bind(o.duplicate)
+    .fetch_optional(&mut *conn)
+    .await?;
     let mut refusals = Vec::new();
     if duplicate.visibility != canonical.visibility || duplicate.scope() != canonical.scope() {
         refusals.push(format!(
@@ -345,6 +361,7 @@ async fn read_plan(conn: &mut PgConnection, o: &Options, lock: bool) -> anyhow::
         edges,
         records_to_copy: records.iter().filter(|r| !r.1).map(|r| r.0).collect(),
         records_on_both: records.iter().filter(|r| r.1).map(|r| r.0).collect(),
+        unresolved_mark,
         refusals,
     })
 }
@@ -399,6 +416,13 @@ fn describe(p: &Plan, out: &mut impl Write) -> anyhow::Result<()> {
         "retire: the duplicate is re-keyed to {:?} (epigraph_correct_paper_doi, audited)",
         retired_key(p.duplicate.id)
     )?;
+    if let Some((_, audit)) = &p.unresolved_mark {
+        writeln!(
+            out,
+            "note: the duplicate's key is marked unresolved (audit row {audit}); the re-key \
+             clears the mark, the manifest records it and the reversal restores it"
+        )?;
+    }
     for r in &p.refusals {
         writeln!(out, "REFUSED: {r}")?;
     }
@@ -615,6 +639,15 @@ async fn apply(
         lines.push(json!({ "record_copied": agent, "onto": canon }));
     }
 
+    // `epigraph_correct_paper_doi` deletes the duplicate's unresolved-key
+    // mark; record it so the reversal can put it back.
+    if let Some((marked_at, mark_audit)) = &p.unresolved_mark {
+        lines.push(json!({
+            "unresolved_mark": dup,
+            "marked_at": marked_at,
+            "audit_id": mark_audit,
+        }));
+    }
     let audit: Uuid = sqlx::query_scalar("SELECT public.epigraph_correct_paper_doi($1, $2, $3)")
         .bind(dup)
         .bind(&retired)
@@ -682,6 +715,8 @@ pub struct ReverseReport {
     pub restored: u64,
     pub not_matched: u64,
     pub key_restored: bool,
+    /// The duplicate's unresolved-key mark was put back.
+    pub mark_restored: bool,
     pub records_left: u64,
 }
 
@@ -707,6 +742,9 @@ struct Manifest {
     edges: Vec<EdgeLine>,
     records: Vec<Uuid>,
     retired: Retired,
+    /// The duplicate's unresolved-key mark the merge cleared:
+    /// `(marked_at, audit_id)`.
+    unresolved_mark: Option<(String, Uuid)>,
 }
 
 fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
@@ -740,6 +778,7 @@ fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
     };
     let canonical = uuid_of(&header, "canonical_paper")?;
     let (mut edges, mut records, mut retired) = (Vec::new(), Vec::new(), None);
+    let mut unresolved_mark = None;
     for line in lines {
         let line = line?;
         if line.trim().is_empty() {
@@ -763,6 +802,8 @@ fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
             });
         } else if v.get("record_copied").is_some() {
             records.push(uuid_of(&v, "record_copied")?);
+        } else if v.get("unresolved_mark").is_some() {
+            unresolved_mark = Some((str_of(&v, "marked_at")?, uuid_of(&v, "audit_id")?));
         } else if v.get("retired").is_some() {
             retired = Some(Retired {
                 paper: uuid_of(&v, "retired")?,
@@ -782,6 +823,7 @@ fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
         edges,
         records,
         retired,
+        unresolved_mark,
     })
 }
 
@@ -884,6 +926,21 @@ async fn reverse_inner(
         ))
         .execute(&mut *tx)
         .await?;
+        // The mark the merge's key correction cleared, with its own time and
+        // audit row (the audit row outlives the mark: no foreign key cascade).
+        if let Some((marked_at, mark_audit)) = &m.unresolved_mark {
+            r.mark_restored = sqlx::query(
+                "INSERT INTO public.paper_key_unresolved (paper_id, marked_at, audit_id) \
+                 VALUES ($1, $2::timestamptz, $3) ON CONFLICT (paper_id) DO NOTHING",
+            )
+            .bind(dup)
+            .bind(marked_at)
+            .bind(mark_audit)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+        }
     }
     r.records_left = sqlx::query_scalar::<_, i64>(
         "SELECT count(*) FROM public.paper_ingest_records \
@@ -918,7 +975,7 @@ async fn reverse_inner(
     writeln!(
         out,
         "{}: {} recorded edge(s); {} re-pointed back; {} moved or changed since (left alone); \
-         duplicate key {}; {} copied ingest record(s) left on the canonical row (the \
+         duplicate key {}{}; {} copied ingest record(s) left on the canonical row (the \
          maintenance role holds no DELETE on paper_ingest_records)",
         if apply {
             "REVERSED"
@@ -932,6 +989,11 @@ async fn reverse_inner(
             format!("restored to {:?}", m.retired.old_key)
         } else {
             "not restored (it no longer holds the retired key)".to_string()
+        },
+        if r.mark_restored {
+            "; unresolved-key mark restored"
+        } else {
+            ""
         },
         r.records_left
     )?;
