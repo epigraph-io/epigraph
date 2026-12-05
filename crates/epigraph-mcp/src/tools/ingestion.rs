@@ -195,6 +195,7 @@ pub async fn ingest_document(
     // same set.
     ingest_claim_labels(&extraction, &doi)?;
     refuse_lineage_relationships(&extraction)?;
+    refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
     let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
@@ -283,14 +284,17 @@ pub async fn ingest_document(
     // Tracked, so a stdio process waits for the walk before it exits
     // (`crate::background`, backlog b928ccc1).
     server.background.spawn(async move {
-        if let Err(e) = ingest_document_walk(
-            &bg,
-            &viewer,
-            &extraction,
-            auth.as_ref(),
-            choice,
-            Some(paper_id),
-            workflow_id,
+        if let Err(e) = crate::errors::with_correlation_id(
+            "ingest_document",
+            ingest_document_walk(
+                &bg,
+                &viewer,
+                &extraction,
+                auth.as_ref(),
+                choice,
+                Some(paper_id),
+                workflow_id,
+            ),
         )
         .await
         {
@@ -411,6 +415,7 @@ pub async fn ingest_document_inline(
     // Before any write, for the reason given in `ingest_document` above.
     ingest_claim_labels(&extraction, &doi)?;
     refuse_lineage_relationships(&extraction)?;
+    refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
 
     // Same detached-task ownership requirement, the same refusals (an elevated
@@ -464,14 +469,17 @@ pub async fn ingest_document_inline(
     // Tracked, so a stdio process waits for the walk before it exits
     // (`crate::background`, backlog b928ccc1).
     server.background.spawn(async move {
-        if let Err(e) = ingest_document_walk(
-            &bg,
-            &viewer,
-            &extraction,
-            auth.as_ref(),
-            choice,
-            Some(paper_id),
-            workflow_id,
+        if let Err(e) = crate::errors::with_correlation_id(
+            "ingest_document",
+            ingest_document_walk(
+                &bg,
+                &viewer,
+                &extraction,
+                auth.as_ref(),
+                choice,
+                Some(paper_id),
+                workflow_id,
+            ),
         )
         .await
         {
@@ -516,18 +524,21 @@ async fn ingest_in_request(
     choice: epigraph_core::VisibilityChoice,
     workflow_id: Option<Uuid>,
 ) -> Result<CallToolResult, McpError> {
-    ingest_document_walk(server, viewer, extraction, auth, choice, None, workflow_id)
-        .await
-        .map_err(|e| McpError {
-            code: e.code,
-            message: std::borrow::Cow::from(format!(
-                "{}. The ingest walk is one transaction, so no papers row, claims or edges \
+    crate::errors::with_correlation_id(
+        "ingest_document",
+        ingest_document_walk(server, viewer, extraction, auth, choice, None, workflow_id),
+    )
+    .await
+    .map_err(|e| McpError {
+        code: e.code,
+        message: std::borrow::Cow::from(format!(
+            "{}. The ingest walk is one transaction, so no papers row, claims or edges \
                  were written for document_key {doi:?}. Fix the cause and retry: a retry is \
                  safe and converges on existing nodes.",
-                e.message
-            )),
-            data: e.data,
-        })
+            e.message
+        )),
+        data: e.data,
+    })
 }
 
 /// Refuse a document whose `relationships` name `supersedes` in any spelling
@@ -535,6 +546,29 @@ async fn ingest_in_request(
 /// A caller payload error, before any write, on every document entry point.
 fn refuse_lineage_relationships(extraction: &DocumentExtraction) -> Result<(), McpError> {
     epigraph_ingest::common::schema::refuse_lineage_relationships(&extraction.relationships)
+        .map_err(invalid_params)
+}
+
+/// Refuse a document whose `relationships` name a path that resolves to no
+/// node of it (a section, paragraph or atom index past the last one): the
+/// plan builder would skip that relationship and the caller would never learn
+/// its edge was not written (backlog cb063a98). A caller payload error,
+/// before any write, on every document entry point; the message names every
+/// such path as the caller wrote it.
+///
+/// `levels`: a spine walk writes no atom and no edge touching one, and a
+/// spine payload usually carries no atoms, so an unresolved ATOM path is not
+/// refused there (the full ingest that follows refuses it).
+fn refuse_unresolved_relationship_paths(
+    extraction: &DocumentExtraction,
+    levels: IngestLevels,
+) -> Result<(), McpError> {
+    let unresolved: Vec<_> =
+        epigraph_ingest::document::builder::unresolved_relationship_paths(extraction)
+            .into_iter()
+            .filter(|u| levels.includes(3) || !u.normalized.contains(".atoms["))
+            .collect();
+    epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(&unresolved)
         .map_err(invalid_params)
 }
 
@@ -848,13 +882,16 @@ pub async fn ingest_document_spine(
 ) -> Result<CallToolResult, McpError> {
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
     let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
-    spine_walk(
-        server,
-        viewer,
-        &params.extraction,
-        auth,
-        choice,
-        workflow_id,
+    crate::errors::with_correlation_id(
+        "ingest_document_spine",
+        spine_walk(
+            server,
+            viewer,
+            &params.extraction,
+            auth,
+            choice,
+            workflow_id,
+        ),
     )
     .await
 }
@@ -1692,6 +1729,8 @@ async fn ingest_document_walk_reporting(
         relationships_created: walk.relationships_created,
         claims_ds_wired: walk.claims_ds_wired,
         ds_frame_id: walk.ds_frame_id,
+        claims_missing_bba: walk.claims_missing_bba,
+        atom_bbas_backfilled: walk.atom_bbas_backfilled,
         converged_claims_unlabelled: walk.converged_unlabelled,
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
@@ -1759,6 +1798,11 @@ struct DocumentWalk {
     embeds_queued: usize,
     claims_ds_wired: Option<usize>,
     ds_frame_id: Option<String>,
+    /// Atoms queued for a BBA that have none after the DS half; `None` for a
+    /// spine walk, which has no DS half.
+    claims_missing_bba: Option<usize>,
+    /// Converged atoms that had no BBA and were queued for one.
+    atom_bbas_backfilled: usize,
     /// The paper already recorded another source digest
     /// ([`record_source_digest`]).
     source_digest_mismatch: Option<SourceDigestMismatch>,
@@ -1851,6 +1895,7 @@ async fn walk_document(
     epigraph_ingest::document::axis::validate_axes(extraction)
         .map_err(|e| invalid_params(format!("axis declaration invalid: {e}")))?;
     refuse_lineage_relationships(extraction)?;
+    refuse_unresolved_relationship_paths(extraction, levels)?;
     refuse_bad_author_ids(extraction)?;
 
     // Author = the request's principal (batch H-b, D1); signer = this server's
@@ -2128,6 +2173,9 @@ async fn walk_document(
     let mut converged_unlabelled = 0_usize;
     let mut caller_labels_withheld = 0_usize;
     let mut ds_entries: Vec<BatchDsEntry> = Vec::new();
+    // Level-3 atoms the walk converged on whose BBA it may repair
+    // ([`atoms_missing_a_bba`]).
+    let mut converged_atoms: Vec<ConvergedAtom> = Vec::new();
 
     // `decl` was resolved above, before the paper row (see there).
     // Every NEW atom's `(content_hash, agent)` dedup lock, taken here at once
@@ -2251,6 +2299,26 @@ async fn walk_document(
             if planned.level == 2 {
                 para_dedup_count += 1;
             }
+            // An atom this agent wrote earlier may have lost its BBA with an
+            // earlier walk's DS half; it is checked after the loop
+            // ([`atoms_missing_a_bba`]). An atom found by content hash reports
+            // its author here, and one another agent authored is never given
+            // one. A row found by id (`writes_by_id`: a scope-derived atom, or
+            // one `adopt_recorded_ids` re-used, which may be another agent's
+            // PUBLIC row) reports no author: it is queued as unverified, and
+            // the check after the loop reads its author and scope.
+            if planned.level == 3 && known_author.is_none_or(|a| a == agent_id) {
+                converged_atoms.push(ConvergedAtom {
+                    entry: BatchDsEntry {
+                        claim_id: persisted_id,
+                        confidence,
+                        weight,
+                        evidence_type: planned.evidence_type.clone(),
+                        axis: planned.axis.clone(),
+                    },
+                    author_verified: known_author.is_some(),
+                });
+            }
             continue;
         }
 
@@ -2371,6 +2439,21 @@ async fn walk_document(
         // current EvidenceType::Literature already carries the DOI).
         let _ = &source_url;
     }
+
+    // Backlog 411124c3: an atom an earlier walk stored but whose post-commit DS
+    // half was lost has no BBA, and a retry converges on it, so it is wired
+    // here with the walk's new atoms.
+    let backfill = atoms_missing_a_bba(
+        &mut tx,
+        viewer,
+        agent_id,
+        decl,
+        converged_atoms,
+        &ds_entries,
+    )
+    .await?;
+    let atom_bbas_backfilled = backfill.len();
+    ds_entries.extend(backfill);
 
     // ── 5. Plan edges (decomposes_to / section_follows / supports / authored placeholders) ──
     let mut relationships_created = 0_usize;
@@ -2522,8 +2605,12 @@ async fn walk_document(
     //
     // A spine walk has no DS half: it writes no atoms, and opens no second
     // transaction.
-    let (claims_ds_wired, ds_frame_id) = if levels == IngestLevels::Spine {
-        (None, None)
+    // `claims_missing_bba`: of the atoms queued for a BBA (`ds_entries`: the
+    // walk's new atoms and the backfill), how many have none once this half is
+    // done. Every one when the half does not run or does not commit.
+    let queued_bbas = ds_entries.len();
+    let (claims_ds_wired, ds_frame_id, claims_missing_bba) = if levels == IngestLevels::Spine {
+        (None, None, None)
     } else {
         match begin_ingest_tx(server, author, "ingest_document_ds", resolution.grant()).await {
             Ok(mut ds_tx) => {
@@ -2556,24 +2643,29 @@ async fn walk_document(
                     }
                 };
                 match ds_tx.commit().await {
-                    Ok(()) => wired,
+                    Ok(()) => {
+                        let missing = queued_bbas.saturating_sub(wired.0.unwrap_or(0));
+                        (wired.0, wired.1, Some(missing))
+                    }
                     Err(e) => {
                         tracing::warn!(
                             paper_id = %paper_id,
                             "ingest_document ds wiring could not commit: {e}. The document is \
-                             stored; its atoms carry no BBA until a recompute reaches them"
+                             stored; its atoms carry no BBA until a re-ingest or a recompute \
+                             reaches them"
                         );
-                        (None, None)
+                        (None, None, Some(queued_bbas))
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!(
                     paper_id = %paper_id,
-                    "ingest_document ds wiring skipped: {}. The document is stored and intact",
+                    "ingest_document ds wiring skipped: {}. The document is stored and intact; \
+                     its new atoms carry no BBA until a re-ingest or a recompute reaches them",
                     e.message
                 );
-                (None, None)
+                (None, None, Some(queued_bbas))
             }
         }
     };
@@ -2610,6 +2702,8 @@ async fn walk_document(
         embeds_queued: queued,
         claims_ds_wired,
         ds_frame_id,
+        claims_missing_bba,
+        atom_bbas_backfilled,
         source_digest_mismatch,
     })
 }
@@ -3046,6 +3140,97 @@ async fn persist_planned_claim(
         !inserted || persisted_id != planned.id,
         Some(persisted_author),
     ))
+}
+
+/// A level-3 atom a walk converged on, queued for [`atoms_missing_a_bba`].
+struct ConvergedAtom {
+    entry: BatchDsEntry,
+    /// The walk already knows the row is the ingesting agent's own: found by
+    /// content hash, which reports its author. `false` for a row found by id,
+    /// whose author and scope [`atoms_missing_a_bba`] reads.
+    author_verified: bool,
+}
+
+/// The entries of `converged` (level-3 atoms a walk converged on) that the
+/// walk may give the BBA an earlier walk's lost post-commit DS half left
+/// missing (backlog 411124c3), deduplicated and minus any atom already in
+/// `queued`.
+///
+/// An atom qualifies only when it is the ingesting agent's own and carries no
+/// BBA of its own:
+///
+/// * **Own.** A row found by content hash is admitted by the walk only when
+///   its author is `agent_id` (`author_verified`). A row found by id carries
+///   no author, so it is read here, on the walk's transaction through
+///   `viewer`, and admitted only when its author is `agent_id`, it is NOT
+///   public, and its owner group is the one `decl` writes into. A public row
+///   is never admitted: a BBA attached to a public claim the writer cannot
+///   write is public, and its recompute would move that claim's public
+///   belief, so a private ingest would publish its confidence. An id the read
+///   does not return is not admitted. When `decl` names no owner group, no
+///   by-id row is admitted.
+/// * **No BBA of its own** is no row with no perspective and no slot, from
+///   any agent: an edge factor or an evidence BBA on the atom (slot-keyed)
+///   does not count, so an atom carrying only those still qualifies. A
+///   RETRACTED own row counts, so a deliberate retraction is never undone. A
+///   concurrent walk of the same agent wiring the same atom writes the same
+///   `(claim, frame, agent)` key, which the BBA upsert keeps as one row.
+///
+/// # Errors
+/// An internal error when a read fails (the walk's transaction is then
+/// unusable and nothing commits).
+async fn atoms_missing_a_bba(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    agent_id: Uuid,
+    decl: epigraph_core::TenancyDecl,
+    converged: Vec<ConvergedAtom>,
+    queued: &[BatchDsEntry],
+) -> Result<Vec<BatchDsEntry>, McpError> {
+    if converged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let by_id: Vec<Uuid> = converged
+        .iter()
+        .filter(|c| !c.author_verified)
+        .map(|c| c.entry.claim_id)
+        .collect();
+    let own_by_id: HashSet<Uuid> = match decl.owner_group_bind() {
+        Some(group) if !by_id.is_empty() => {
+            ClaimRepository::tenancy_and_author_of_conn(&mut *conn, viewer, &by_id)
+                .await
+                .map_err(internal_error)?
+                .into_iter()
+                .filter(|(_, visibility, owner_group, author)| {
+                    visibility != "public" && *owner_group == group && *author == agent_id
+                })
+                .map(|(id, ..)| id)
+                .collect()
+        }
+        _ => HashSet::new(),
+    };
+    let own: Vec<BatchDsEntry> = converged
+        .into_iter()
+        .filter(|c| c.author_verified || own_by_id.contains(&c.entry.claim_id))
+        .map(|c| c.entry)
+        .collect();
+    if own.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = own.iter().map(|e| e.claim_id).collect();
+    let wired: HashSet<Uuid> =
+        epigraph_db::MassFunctionRepository::get_for_claims(&mut *conn, viewer, &ids)
+            .await
+            .map_err(internal_error)?
+            .into_iter()
+            .filter(|row| row.perspective_id.is_none() && row.slot_kind.is_none())
+            .map(|row| row.claim_id)
+            .collect();
+    let mut seen: HashSet<Uuid> = queued.iter().map(|e| e.claim_id).collect();
+    Ok(own
+        .into_iter()
+        .filter(|e| !wired.contains(&e.claim_id) && seen.insert(e.claim_id))
+        .collect())
 }
 
 fn methodology_from_planned(planned: &PlannedClaim) -> Methodology {

@@ -172,6 +172,12 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
     // Supersede SPEC K12a: a `supersedes` relationship is the act's alone.
     epigraph_ingest::common::schema::refuse_lineage_relationships(&extraction.relationships)
         .map_err(invalid_params)?;
+    // A relationship path that names no phase, step or operation would be
+    // skipped by the plan builder without a word (backlog cb063a98).
+    epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(
+        &epigraph_ingest::workflow::builder::unresolved_relationship_paths(extraction),
+    )
+    .map_err(invalid_params)?;
     // Workflow authors are name-derived only: an `agent_id` (a document-ingest
     // field on the shared `AuthorEntry`, backlog 94cc12db) is refused rather
     // than silently ignored.
