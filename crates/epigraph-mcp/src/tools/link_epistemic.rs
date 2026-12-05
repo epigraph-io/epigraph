@@ -215,6 +215,13 @@ pub async fn do_link_epistemic(
             .to_string();
     let target_id = parse_uuid(&params.target_claim_id)?;
 
+    // The authorship record is the act's alone (backlog 5fb527c4): refused by
+    // name and code, in any spelling but the lower-case `authored`, before the
+    // allow-list (which does not hold it either) can answer it generically.
+    if let Some(reason) = epigraph_db::authored_act_only_refusal(&params.relationship) {
+        return Err(invalid_params(reason));
+    }
+
     // Tight allow-list — lowercase canonical epistemic relations, plus the
     // separate structural set (`cites`, `qualifies`, `EQUIVALENT_TO`,
     // `shifted_to`; see STRUCTURAL_RELATIONSHIPS doc comment for why it isn't
