@@ -24,6 +24,9 @@
 //! retired row would abort the whole run. The UPDATE re-checks the same
 //! predicate, so a claim retired between the fetch and the write is skipped
 //! rather than fatal. See [`ReembedTarget::eligible_predicate`].
+//!
+//! THE PLAN OF A WORKFLOW THAT OPTED OUT OF EMBEDDING IS NEVER SELECTED either
+//! (`workflows.embed_opt_out`, migration 382): see the same predicate.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,12 +79,22 @@ impl ReembedTarget {
     /// `NOT NULL` (migration 001), so the bare column is the CHECK's admitted
     /// set exactly; no `COALESCE` is needed.
     ///
+    /// For `claims` it also excludes the plan of a workflow that opted out of
+    /// embedding ([`epigraph_db::NOT_EMBED_OPTED_OUT_PLAN_CLAIM`], backlog
+    /// ef753ae9): those claims are unembedded by request, and selecting them
+    /// would send their text to the provider. The maintenance login this tool
+    /// runs on reads every `workflows` and `edges` row, which that predicate
+    /// needs.
+    ///
     /// `evidence` has no `is_current` column and no retirement state of its
     /// own, so every evidence row stays eligible.
-    fn eligible_predicate(self) -> &'static str {
+    fn eligible_predicate(self) -> String {
         match self {
-            Self::Claims => "is_current",
-            Self::Evidence => "true",
+            Self::Claims => format!(
+                "is_current AND {}",
+                epigraph_db::NOT_EMBED_OPTED_OUT_PLAN_CLAIM
+            ),
+            Self::Evidence => "true".to_string(),
         }
     }
 

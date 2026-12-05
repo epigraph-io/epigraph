@@ -130,6 +130,51 @@ const EMBEDDABLE_POPULATION: &str = "COALESCE(is_current, true) = true \
          SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = claims.id \
      )";
 
+/// The claim (the unaliased `claims` row of the statement that splices it) is
+/// NOT part of the plan of a workflow that opted out of embedding
+/// (`workflows.embed_opt_out`, migration 382; backlog ef753ae9).
+///
+/// An `ingest_workflow` with `embed: false` writes its plan claims current and
+/// unembedded BY REQUEST, which is exactly the shape a backfill selects. So
+/// every statement that picks claims to send to the embedding provider in bulk
+/// splices this predicate: `find_claims_needing_embeddings` (`embed_backfill`
+/// and the MCP `backfill_embeddings` tool) and `epigraph-cli reembed`.
+///
+/// A plan claim is one an opted-out workflow `executes` (the executor writes
+/// that edge to every plan claim at every level, and `add_step` to the step it
+/// adds), or one that shares a `step_lineage_id` with such a claim:
+/// `executes` stays on the frozen step when it is evolved, so an
+/// `evolve_step` head is executed by nothing directly. Retracted edges count,
+/// as in `WorkflowRepository::workflows_executing_step_lineage`: a retraction
+/// does not take the text back from the provider, so it does not lift the
+/// opt-out. A claim also executed by a workflow that did not opt out is still
+/// excluded (any opted-out executor wins, as in
+/// `WorkflowRepository::embed_opt_out_any`).
+///
+/// Run on a connection that reads every `workflows` and `edges` row (the
+/// maintenance login): under row security a hidden opted-out row would make
+/// this predicate admit its plan. Both bulk callers run there.
+///
+/// NOT part of `EMBEDDABLE_POPULATION`, deliberately: migration 375's
+/// outbox trigger re-states that constant clause for clause, so adding this
+/// one there needs a migration that re-states the trigger.
+pub const NOT_EMBED_OPTED_OUT_PLAN_CLAIM: &str = "NOT EXISTS ( \
+         SELECT 1 FROM edges oe JOIN workflows ow ON ow.id = oe.source_id \
+          WHERE oe.target_id = claims.id \
+            AND oe.relationship = 'executes' \
+            AND oe.source_type = 'workflow' AND oe.target_type = 'claim' \
+            AND ow.embed_opt_out \
+     ) \
+     AND NOT EXISTS ( \
+         SELECT 1 FROM claims lm \
+           JOIN edges oe ON oe.target_id = lm.id \
+           JOIN workflows ow ON ow.id = oe.source_id \
+          WHERE lm.step_lineage_id = claims.step_lineage_id \
+            AND oe.relationship = 'executes' \
+            AND oe.source_type = 'workflow' AND oe.target_type = 'claim' \
+            AND ow.embed_opt_out \
+     )";
+
 /// Whether a claim with these `labels` and `properties` is telemetry-shaped,
 /// and so outside the embedded population: it carries the exact label
 /// `telemetry`, or its `properties` is a JSON object with a non-null `event`
@@ -9015,9 +9060,14 @@ impl ClaimRepository {
             -- `claims.content` and must be embedded, whereas a sealed claim has
             -- no plaintext to embed and calling the embedder on its ciphertext
             -- would both fail and leak length.
+            --
+            -- A workflow's opt-out (`embed: false`) is honoured here too: the
+            -- plan of an opted-out workflow is unembedded by request, and
+            -- selecting it would send it to the provider anyway.
             SELECT id, content FROM claims
             WHERE embedding IS NULL
               AND {EMBEDDABLE_POPULATION}
+              AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM}
             ORDER BY created_at
             LIMIT $1
             "#

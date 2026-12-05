@@ -360,10 +360,18 @@ them. Do NOT treat them as `live_missing`. (backlog a4aaa487)
 take `embed: false`, which sends no claim or goal text to the embedding
 provider and stores no vector. Those claims are current and unembedded BY
 REQUEST (typically group-private workflow plans, which pinned resolution never
-searches), so they show up in the `live_missing` audit below; that count is not
-a write-path defect for them. The opt-out is NOT recorded on the row: a later
-backfill (`find_claims_needing_embeddings`, e.g. `embed_backfill`) does not
-know it and will embed them. A declared-tenancy (`tenancy`) ingest that does
+searches). Since migration 382 the plan's `workflows` row records the choice
+(`embed_opt_out`; a new generation inherits it, and `add_step` and
+`evolve_step` honour it). The bulk selectors skip the plan: its claims (every
+claim an opted-out workflow `executes`, and every claim sharing a
+`step_lineage_id` with one, `epigraph_db::NOT_EMBED_OPTED_OUT_PLAN_CLAIM`) are
+not selected by `find_claims_needing_embeddings` (so `embed_backfill`) or by
+`epigraph-cli reembed`, and its goal is not selected by `embed_backfill`'s
+workflows leg. The `live_missing` audit below does not count them. KNOWN GAP:
+migration 375's outbox trigger does not read the flag, so an opted-out ingest
+still enqueues one `embedding_generation` job per plan claim at commit, and a
+drain whose provider owns `claims.embedding` embeds them; closing it needs a
+migration that re-states the trigger. A declared-tenancy (`tenancy`) ingest that does
 embed stores through the claims' known author
 (`workflow_ingest::store_ingest_embedding`), because the embedder's
 public-reader path cannot resolve a group-private claim's author.
@@ -465,6 +473,21 @@ SELECT COUNT(*) FILTER (WHERE is_current AND embedding IS NULL
          -- never on `visibility`: a restricted claim keeps its embedding on
          -- purpose, and keying on visibility would hide every group-private row.
          AND NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = claims.id)
+         -- Nor is the plan of a workflow that opted out of embedding (382): it is
+         -- unembedded by request. Same clause as the backfills splice
+         -- (`epigraph_db::NOT_EMBED_OPTED_OUT_PLAN_CLAIM`): a claim an opted-out
+         -- workflow executes, or one sharing a step lineage with such a claim.
+         AND NOT EXISTS (SELECT 1 FROM edges oe JOIN workflows ow ON ow.id = oe.source_id
+                          WHERE oe.target_id = claims.id AND oe.relationship = 'executes'
+                            AND oe.source_type = 'workflow' AND oe.target_type = 'claim'
+                            AND ow.embed_opt_out)
+         AND NOT EXISTS (SELECT 1 FROM claims lm
+                           JOIN edges oe ON oe.target_id = lm.id
+                           JOIN workflows ow ON ow.id = oe.source_id
+                          WHERE lm.step_lineage_id = claims.step_lineage_id
+                            AND oe.relationship = 'executes'
+                            AND oe.source_type = 'workflow' AND oe.target_type = 'claim'
+                            AND ow.embed_opt_out)
          -- Nor is an unseal in flight. BOUNDED, deliberately: `unseal-commit`
          -- enqueues one embedding_generation job per restored claim.
          --
