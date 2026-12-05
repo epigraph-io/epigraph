@@ -53,8 +53,11 @@ pub use llm::{
 
 /// A generic, opaque backend error for wrapping provider-specific failures.
 ///
-/// Used as the `#[from]` source in each module's error enum so that downstream
-/// implementations can wrap arbitrary internal errors.
+/// No error type in this crate converts from it: [`LlmError`] has no
+/// `#[from] InterfaceError` arm, and the one enum that had one was deleted
+/// with the write-authorization trait (backlog c7571618). It stays public, and
+/// is re-exported as `epigraph_core::InterfaceError`, for downstream
+/// implementations that wrap arbitrary internal errors in their own types.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct InterfaceError(pub String);
