@@ -111,8 +111,9 @@ for p in run-e2e.sh probe-tools.sh probe-embed.sh probe-workflow.sh probe-unit-e
     && pass "$p sources auth-lib.sh and makes its writer" || fail "$p does not set up the writer"
   grep -q 'e2e_writer_exec "\$BIN"' <<<"$src" \
     && pass "$p starts its write listener through e2e_writer_exec" || fail "$p has no write listener"
-  # Every MCP request carries the bearer (E2E_AUTH, or batch-h's BEARER).
-  bare=$(grep -E 'curl -s --unix-socket' <<<"$src" | grep -cvE 'E2E_AUTH|BEARER' || true)
+  # Every request carries the bearer (E2E_AUTH, or batch-h's BEARER): any
+  # curl invocation, whatever its flags or their order.
+  bare=$(grep -E '(^|[^[:alnum:]_-])curl[[:space:]]' <<<"$src" | grep -cvE 'E2E_AUTH|BEARER' || true)
   eq "$p: MCP requests without a bearer" 0 "$bare"
   unauth=$(grep -c -- '--allow-unauthenticated-http' <<<"$src" || true)
   case "$p" in
