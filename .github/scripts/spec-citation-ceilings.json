@@ -80,8 +80,6 @@
   "crates/epigraph-db/tests/superseded_edge_factor_mint_privilege.rs": 1,
   "crates/epigraph-db/tests/support/retracted_bba_fixture.rs": 1,
   "crates/epigraph-db/tests/visibility_lint.rs": 8,
-  "crates/epigraph-ds/src/conjunction.rs": 8,
-  "crates/epigraph-ds/tests/conjunction_properties.rs": 13,
   "crates/epigraph-engine/src/admin_cascade.rs": 1,
   "crates/epigraph-engine/src/atom_items.rs": 19,
   "crates/epigraph-engine/src/belief_modes.rs": 5,
