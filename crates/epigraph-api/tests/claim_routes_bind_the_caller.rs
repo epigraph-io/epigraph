@@ -898,6 +898,124 @@ async fn an_authors_resubmit_of_its_private_claim_adds_authored_on_the_app_role(
     );
 }
 
+/// Backlog 5fb527c4: migration 391's `AUTHORED` source guard admits the
+/// REST act paths' own edges on the APPLICATION ROLE.
+///
+/// * `POST /api/v1/claims` for a PUBLIC claim writes its `AUTHORED` edge after
+///   the commit on the unstamped pool, where the session carries no principal:
+///   the guard admits it because its source is the claim's own recorded
+///   author. That write is best-effort (`let _`), so a refusal would only
+///   show as a missing edge, which is what this counts.
+/// * `POST /api/v1/submit/packet` naming another author (here the caller's
+///   own live agent, then a sibling agent of the caller's human) writes the
+///   edge from the packet's author on the caller's stamp, inside the
+///   submit's transaction.
+///
+/// Verified to fail with the guard's principal, operator and claim-author
+/// arms removed together: the public claim gets no `AUTHORED` edge (with no
+/// principal on that session, only the claim-author arm can admit it). The
+/// sibling packet fails (500, AUT02 in the log) when the claim-author arm
+/// cannot admit its edge: neither the principal nor the operator arm admits
+/// a sibling.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_rest_act_paths_authored_edges_land_on_the_app_role(pool: PgPool) {
+    let (a, _) = seed_human_operator(&pool, "human-a").await;
+    let (x, _) = seed_agent_with_group(&pool, "a-agent-x").await;
+    link_live(&pool, x, a).await;
+    let state = app_role_state(&pool).await;
+    let authored = |source: Uuid, claim: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+                    AND relationship = 'AUTHORED' AND source_type = 'agent'",
+            )
+            .bind(source)
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+        }
+    };
+
+    let content = format!("5fb527c4: A's public claim {}", Uuid::new_v4());
+    let req: epigraph_api::routes::claims::CreateClaimRequest =
+        serde_json::from_value(serde_json::json!({
+            "content": content, "agent_id": a, "initial_truth": 0.6,
+            "visibility": "public",
+        }))
+        .expect("request");
+    let resp = epigraph_api::routes::claims::create_claim(
+        ViewerExtractor(Viewer::resolve(&pool, a).await.expect("viewer")),
+        State(state.clone()),
+        Some(Extension(token(a, ClientType::Human))),
+        Json(req),
+    )
+    .await
+    .into_response();
+    let (status, body) = body_text(resp).await;
+    assert!(status.is_success(), "public create: {status} {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["visibility"], "public", "PREMISE: a public claim: {body}");
+    let claim: Uuid = v["id"].as_str().expect("id").parse().expect("uuid");
+    assert_eq!(
+        authored(a, claim).await,
+        1,
+        "the public claim's AUTHORED edge, written with no principal"
+    );
+
+    let content = format!("5fb527c4: A's packet naming X {}", Uuid::new_v4());
+    let viewer = Viewer::resolve(&pool, a).await.expect("viewer");
+    let (status, body) = post_packet(&state, viewer, x, &content).await;
+    assert_eq!(status, StatusCode::CREATED, "packet: {body}");
+    let written = claims_with_content(&pool, &content).await;
+    assert_eq!(written.len(), 1, "one packet claim: {written:?}");
+    let packet_claim: Uuid = sqlx::query_scalar("SELECT id FROM claims WHERE content = $1")
+        .bind(&content)
+        .fetch_one(&pool)
+        .await
+        .expect("packet claim");
+    assert_eq!(
+        authored(x, packet_claim).await,
+        1,
+        "the packet's AUTHORED edge, from its author on the caller's stamp"
+    );
+
+    // A SIBLING: X's caller stamp naming Y, another live agent of the same
+    // human. Neither the principal arm (Y is not X) nor the operator arm (Y's
+    // human is A, not X) admits Y's edge on X's stamp; only the claim-author
+    // arm does, and only because the packet writes it in the transaction that
+    // creates the claim.
+    let (y, _) = seed_agent_with_group(&pool, "a-agent-y").await;
+    link_live(&pool, y, a).await;
+    let content = format!(
+        "5fb527c4: X's packet naming its sibling Y {}",
+        Uuid::new_v4()
+    );
+    let viewer = Viewer::resolve(&pool, x).await.expect("viewer");
+    let (status, body) = post_packet(&state, viewer, y, &content).await;
+    assert_eq!(status, StatusCode::CREATED, "sibling packet: {body}");
+    let sibling_claim: Uuid = sqlx::query_scalar("SELECT id FROM claims WHERE content = $1")
+        .bind(&content)
+        .fetch_one(&pool)
+        .await
+        .expect("sibling packet claim");
+    let named: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(sibling_claim)
+        .fetch_one(&pool)
+        .await
+        .expect("author");
+    assert_eq!(
+        named, y,
+        "PREMISE: the claim records the sibling as its author"
+    );
+    assert_eq!(
+        authored(y, sibling_claim).await,
+        1,
+        "the sibling packet's AUTHORED edge, from its author on the caller's stamp"
+    );
+}
+
 /// The `claims:write` scope the write handlers now take as their first
 /// extractor (backlog f00d75ab). A direct handler call stands in for the
 /// bearer middleware, so it supplies the scope the route checks.

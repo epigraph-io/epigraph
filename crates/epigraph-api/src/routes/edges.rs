@@ -116,6 +116,11 @@ use epigraph_db::EdgeRepository;
 /// "supersedes = revision only"): the lineage edge is written only by the
 /// supersession act, which retires the claim it names in the same
 /// transaction. `create_edge` refuses it by name ([`SUPERSEDES_ACT_ONLY`]).
+///
+/// `AUTHORED` is not here either, in any spelling but the lower-case
+/// `authored` (backlog 5fb527c4): the record of who wrote or restated a claim
+/// is written only by the act that does (`epigraph_db::authored_act`), and
+/// `create_edge` refuses it by name (`epigraph_db::AUTHORED_ACT_ONLY_REFUSAL`).
 const VALID_RELATIONSHIPS: &[&str] = &[
     "supports",
     "contradicts",
@@ -167,7 +172,6 @@ const VALID_RELATIONSHIPS: &[&str] = &[
     "section_follows", // claim → claim (sibling section ordering within a document)
     "continues_argument", // claim → claim (sibling paragraph ordering within a section)
     "same_as",         // claim → claim (deduplication identity)
-    "AUTHORED",        // agent → claim (materialized authorship)
     "ATTRIBUTED_TO",   // claim → agent (prov:wasAttributedTo)
     "refines",         // claim → claim (refinement)
     "cites",           // claim → claim (citation link)
@@ -745,9 +749,14 @@ pub struct NeighborhoodResponse {
 ///   spelling, is refused by name (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
 /// - `OPERATED_BY`, in any spelling, is refused by name: only recording an
 ///   operator link writes it (`epigraph_db::OPERATED_BY_REFUSAL`, 400)
+/// - `AUTHORED`, in any spelling but the lower-case `authored`, is refused by
+///   name: only the act that writes or restates a claim writes it
+///   (`epigraph_db::AUTHORED_ACT_ONLY_REFUSAL`, AUT01, 400)
 /// - an edge that credits an agent with content, in either direction
-///   (`epigraph_db::credited_agent_end`: `asserts` / `AUTHORED` /
-///   `generated` FROM an agent; `attributed_to` / `authored_by` /
+///   (`epigraph_db::credited_agent_end`: `asserts` / `authored` /
+///   `generated` FROM an agent, in any case, though every spelling of
+///   `AUTHORED` but the lower-case one is refused above; `attributed_to` /
+///   `authored_by` /
 ///   `ORIGINATED_BY` / `AMPLIFIED_BY` / `GENERATED_BY` / `interpreted_by`
 ///   ONTO one) only from that agent or the human operating it through a live
 ///   binding (403 otherwise)
@@ -841,6 +850,17 @@ pub async fn create_edge(
         return Err(ApiError::ValidationError {
             field: "relationship".to_string(),
             reason: epigraph_db::OPERATED_BY_REFUSAL.to_string(),
+        });
+    }
+    // The authorship record, in any spelling but the lower-case `authored`
+    // (refused above when it points into a paper): who wrote or restated a
+    // claim is written by that act alone, never here, whatever source the
+    // body names (backlog 5fb527c4). After the ingest-only check, so an
+    // `AUTHORED` edge into or out of a paper keeps that check's refusal.
+    if let Some(reason) = epigraph_db::authored_act_only_refusal(&request.relationship) {
+        return Err(ApiError::ValidationError {
+            field: "relationship".to_string(),
+            reason: reason.to_string(),
         });
     }
     if !is_valid_relationship(&request.relationship) {
@@ -3336,6 +3356,22 @@ mod tests {
         assert_eq!(justifies, "justifies");
         assert!(VALID_RELATIONSHIPS.contains(&justifies));
         assert!(is_valid_relationship(justifies));
+    }
+
+    /// `AUTHORED` is the act's alone (backlog 5fb527c4): no spelling of it the
+    /// act-only rule covers is in the allow-list, so the coded refusal in
+    /// `create_edge` is the only answer a caller gets for it.
+    #[test]
+    fn the_act_only_authored_is_not_in_the_allow_list() {
+        for r in VALID_RELATIONSHIPS {
+            assert!(
+                !epigraph_db::is_act_only_authored(r),
+                "{r} is the act-only AUTHORED"
+            );
+        }
+        for r in ["AUTHORED", "Authored", "authored"] {
+            assert!(!is_valid_relationship(r), "{r}");
+        }
     }
 
     #[test]

@@ -6118,6 +6118,55 @@ the commit that closes it. No block is open.
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
   names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+- **391**: `authored_source_is_the_writer` (backlog 5fb527c4, the database half; the application
+  half refuses `AUTHORED` on the generic edge writers, AUT01). `agent -AUTHORED-> claim` records
+  who wrote or restated a claim and credit is read from it, so only the act paths write it. One
+  SECURITY INVOKER `BEFORE INSERT` row trigger on `edges`, `edges_authored_source_guard`
+  (`epigraph_edges_authored_source_guard()`, `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC,
+  not re-owned: 369's shape), keyed by a WHEN clause on an agent-sourced edge in every spelling
+  that case-folds to `AUTHORED` except the lower-case `authored` (the document ingest's
+  author-into-paper edge, not judged). An `AUTHORED` edge from a non-agent node (a claim, a trace)
+  credits nobody and is not judged, so an extraction naming one does not fail its ingest; the
+  generic edge writers still refuse it (AUT01). A second trigger on the same function,
+  `edges_authored_source_guard_update`, judges an UPDATE that changes such an edge's endpoints,
+  relationship or `supersede_act` value (an agent-sourced edge onto a group claim is owned by the
+  group's writers, so a re-point could otherwise move credit); the application's own edge updates
+  (`valid_to`, other properties, signature, tenancy) do not fire it. It admits the insert on a privileged session (`epigraph_bypass()`) or in a
+  maintenance-owned definer frame (`epigraph_definer_bypass()`; no migrated definer writes
+  `AUTHORED`), and on an application session only when the source is (b) the stamped principal,
+  (c) an agent the principal operates through a live binding (`epigraph_human_of(source, true)`,
+  `AgentRepository::speaks_for`'s rule), (d) the target claim's own recorded author on a claim
+  naming no `supersedes`, by an edge without the act marker (REST `POST /api/v1/claims` writes a
+  public claim's edge after its commit on the unstamped pool, and a delegated packet is stamped
+  with the token's principal while the packet names its author; neither is principal equality),
+  or (e) a supersession's act edge (`properties->>'supersede_act' = 'supersede_claim'`) onto a
+  current successor this transaction inserted (`created_at = now()`) naming a retired predecessor
+  this transaction updated (`updated_at = now()`), on a stamped session: the MCP `claims:admin`
+  borrow stamps the server's agent while the act records the calling admin, which the database
+  cannot see, so this arm does not check the source and is as tight as the application's
+  reservation of the `supersede_act` key. Known gap: a principal superseding a claim it writes
+  can, by raw SQL in that transaction, write the act edge from any agent; a recorded,
+  definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open). Otherwise
+  `AUT02` (42501; `refusal_codes.rs`, `Answer::Guard(Authority)`: REST 403, MCP the coded text),
+  naming only the principal and the source. The claim is read as the caller, so a claim it cannot
+  see is never compared. Existing rows are untouched; to measure edges a generic
+  writer wrote from another agent before 391:
+  `SELECT e.properties->>'tool' AS tool, count(*) FROM edges e LEFT JOIN claims c ON c.id =
+  e.target_id WHERE e.relationship = 'AUTHORED' AND e.source_type = 'agent' AND
+  e.source_id IS DISTINCT FROM c.agent_id AND NOT (e.properties ? 'supersede_act') GROUP BY 1`
+  (rows with no `tool` are the generic writers'; the workflow writes, the novelty gate and the
+  provenance route legitimately differ from the claim's author). Accepted behaviour change: a
+  public `POST /api/v1/claims` resubmit by its author that dedups onto a SUCCESSOR (a claim naming
+  `supersedes`) no longer gets its best-effort post-commit `AUTHORED` edge (the unstamped pool has
+  no principal and arm (d) excludes successors); the claim itself is unaffected. Pinned by
+  `epigraph-db/tests/authored_source_guard.rs` (forged source refused on the app role in every
+  spelling, the operator arm live and retired, the unstamped author arm and its successor
+  exclusion, the supersede act on a borrowed stamp inside a savepoint and its freshness, the
+  undo twice); the act paths on the app role by `epigraph-mcp/tests/workflow_authored_edges.rs`,
+  `own_claim_authority_app_role.rs` and `epigraph-api/tests/claim_routes_bind_the_caller.rs`.
+  Undo: `docs/runbooks/391-undo.sql`. **Deploy order:** either; the binary's AUT01 refusal does
+  not need the guard and the act paths write only shapes the guard admits. **Applied to throwaway
+  databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
