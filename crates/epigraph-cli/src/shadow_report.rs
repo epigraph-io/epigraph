@@ -1492,6 +1492,11 @@ struct SheafEdge {
 /// `SheafRepository::get_epistemic_edge_pairs`: a retired claim takes no
 /// part in the sheaf, so an edge left on one (supersession keeps it) is not
 /// a sheaf edge on either side of the comparison (backlog 829de1e2).
+///
+/// A positive edge into a `workflow_step` claim (and a `corroborates` edge
+/// with a step on either end) is left out, as in
+/// `SheafRepository::get_epistemic_edge_pairs` (backlog cfebefb5): the tool
+/// does not read it, so the like-for-like baseline must not either.
 async fn sheaf_edges(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
@@ -1510,6 +1515,10 @@ async fn sheaf_edges(
                 AND (e.valid_to IS NULL OR e.valid_to > now()) \
                 AND src.is_current AND tgt.is_current \
                 AND {moves_belief} \
+                AND NOT COALESCE((lower(e.relationship) = ANY (ARRAY['supports', 'elaborates', 'specializes', 'generalizes']) \
+                                  AND 'workflow_step' = ANY(tgt.labels)) \
+                                 OR (lower(e.relationship) = 'corroborates' \
+                                     AND ('workflow_step' = ANY(src.labels) OR 'workflow_step' = ANY(tgt.labels))), false) \
                 /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:src}} */ /* {{VISIBILITY:tgt}} */",
             moves_belief = epigraph_db::EDGE_MOVES_BELIEF_SQL,
         ),

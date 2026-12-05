@@ -41,6 +41,28 @@ Usage:
     # (graph_neighborhoods.label, served by GET /api/v1/graph/themes/:id/expand)
     python3 scripts/label_themes_llm.py --neighborhoods [--run-id <uuid>]
 
+    # Relabel exactly the themes a privatization seal took a member out of
+    # since a time (whatever their current label); --dry-run lists them
+    python3 scripts/label_themes_llm.py --relabel-sealed-since 2026-12-01T00:00:00Z
+
+Sealed themes: a seal leaves `claim_themes` alone (changing a label there would
+tell every reader that a member was just sealed) and records the ids of the
+themes it touched in an unattributed `security_events` row
+(SEAL_THEMES_TOUCHED_EVENT) that no group member's application session reads
+(an instance admin's does, as it reads every security event).
+--relabel-sealed-since reads those rows on the maintenance connection and
+relabels exactly those themes from their remaining public members, as every
+relabel does (a sealed claim is no longer public, and the seal also takes it
+out of its theme). It refuses (exit 2) on a session that cannot read every
+record (anything but the maintenance login, a superuser or a BYPASSRLS role),
+rather than relabelling nothing on a narrowed read.
+
+The cutoff is compared with the record's `created_at`, which is the seal
+TRANSACTION's start: a seal that began before the cutoff and committed after
+it is not selected. When chaining runs, pass a cutoff earlier than the last
+run's start (by more than the longest seal); the overlap is harmless, as a
+relabel of an already-relabelled theme only writes a fresh label.
+
 Neighbourhoods: the clustering job (epigraph-jobs cluster_graph) writes a fresh
 set of `graph_neighborhoods` rows on every run, each labelled `neighborhood-N`,
 and the expand route serves only the latest run. Run `--neighborhoods` after
@@ -94,6 +116,13 @@ RESULT_POLL_INTERVAL = 1.0
 NO_PUBLIC_MEMBER_LABEL = theme_lib.NO_PUBLIC_MEMBER_LABEL
 # Exit status when at least one theme or neighbourhood got no valid answer.
 EXIT_SOME_FAILED = 1
+# The record a privatization seal writes of the themes it took a member out
+# of (backlog ab53f23d). The same text as the Rust constants
+# epigraph_db::repos::privatization::SEAL_THEMES_TOUCHED_EVENT and
+# SEAL_TOUCHED_THEME_IDS_KEY, which crates/epigraph-db/tests/seal_side_channels.rs
+# pins these two lines to.
+SEAL_THEMES_TOUCHED_EVENT = "privatization.seal_themes_touched"
+SEAL_TOUCHED_THEME_IDS_KEY = "touched_theme_ids"
 
 
 def exit_status(failed):
@@ -101,10 +130,67 @@ def exit_status(failed):
     return EXIT_SOME_FAILED if failed else 0
 
 
-def load_themes_with_samples(conn, limit=None):
+# Exit status when --relabel-sealed-since runs on a session that cannot read
+# every seal record.
+EXIT_NOT_MAINTENANCE = 2
+
+
+class NotMaintenanceSession(RuntimeError):
+    """The session cannot read every SEAL_THEMES_TOUCHED_EVENT record."""
+
+
+def sealed_theme_ids_since(conn, since):
+    """The ids of the themes privatization seals took a member out of at or
+    after `since` (a timestamptz literal), oldest record first, each once,
+    and only those still in claim_themes.
+
+    Read from the seal's SEAL_THEMES_TOUCHED_EVENT rows, which no group
+    member's application session can read. On such a session the read would
+    return nothing and the run would silently relabel nothing, so the session
+    is checked first: it must pass the database's own `epigraph_bypass()`
+    (the maintenance login) or be a superuser or BYPASSRLS role; otherwise
+    NotMaintenanceSession is raised.
+
+    `since` is compared with the record's `created_at`, the seal
+    transaction's start (see the module notes on chaining runs)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT public.epigraph_bypass() "
+            "    OR COALESCE((SELECT r.rolsuper OR r.rolbypassrls "
+            "                   FROM pg_roles r WHERE r.rolname = current_user), false)"
+        )
+        if not cur.fetchone()[0]:
+            raise NotMaintenanceSession(
+                "--relabel-sealed-since needs the maintenance login: this session "
+                "cannot read every seal record, so it would relabel nothing"
+            )
+        cur.execute(
+            """
+            SELECT t.id
+              FROM (SELECT DISTINCT ON (lower(x.id)) lower(x.id)::uuid AS theme_id,
+                           e.created_at
+                      FROM security_events e
+                     CROSS JOIN LATERAL jsonb_array_elements_text(
+                             CASE WHEN jsonb_typeof(e.details -> %s) = 'array'
+                                  THEN e.details -> %s ELSE '[]'::jsonb END) AS x(id)
+                     WHERE e.event_type = %s
+                       AND e.created_at >= %s::timestamptz
+                       AND x.id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                     ORDER BY lower(x.id), e.created_at) touched
+              JOIN claim_themes t ON t.id = touched.theme_id
+             ORDER BY touched.created_at, t.id
+            """,
+            (SEAL_TOUCHED_THEME_IDS_KEY, SEAL_TOUCHED_THEME_IDS_KEY,
+             SEAL_THEMES_TOUCHED_EVENT, since),
+        )
+        return [str(r[0]) for r in cur.fetchall()]
+
+
+def load_themes_with_samples(conn, limit=None, theme_ids=None):
     """Load EVERY theme (ordered by claim_count desc) and its top-10 nearest
     PUBLIC current claims (theme_lib.public_label_source). A theme with no
-    public member comes back with no samples.
+    public member comes back with no samples. With `theme_ids`, only those
+    themes (in that order).
 
     Every theme, whatever its centroid: a theme whose centroid is 3072-d only
     (seed_themes_from_textbooks, for a section embedded only at 3072-d) or
@@ -116,14 +202,25 @@ def load_themes_with_samples(conn, limit=None):
     embedding)."""
     themes = []
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        sql = """
-            SELECT id, label, description, claim_count
-            FROM claim_themes
-            ORDER BY claim_count DESC, id
-        """
-        if limit:
-            sql += f" LIMIT {int(limit)}"
-        cur.execute(sql)
+        if theme_ids is not None:
+            cur.execute(
+                """
+                SELECT t.id, t.label, t.description, t.claim_count
+                FROM unnest(%s::uuid[]) WITH ORDINALITY AS w(id, n)
+                JOIN claim_themes t ON t.id = w.id
+                ORDER BY w.n
+                """,
+                (list(theme_ids),),
+            )
+        else:
+            sql = """
+                SELECT id, label, description, claim_count
+                FROM claim_themes
+                ORDER BY claim_count DESC, id
+            """
+            if limit:
+                sql += f" LIMIT {int(limit)}"
+            cur.execute(sql)
         for theme in cur.fetchall():
             theme_id = theme["id"]
             # Top-10 public claims most central to this theme. Joining on
@@ -554,7 +651,18 @@ def main():
         help="With --neighborhoods: the graph_cluster_runs run to label "
              "(default: the latest Louvain run, the one the expand route serves)",
     )
+    parser.add_argument(
+        "--relabel-sealed-since", default=None, metavar="TS",
+        help="Relabel exactly the themes privatization seals took a member out "
+             "of at or after TS (a timestamp, e.g. 2026-12-01T00:00:00Z), "
+             "whatever their current label. TS is compared with each seal's "
+             "transaction START, so when chaining runs pass a cutoff earlier "
+             "than the last run's start. Needs the maintenance DSN (exit 2 "
+             "otherwise).",
+    )
     args = parser.parse_args()
+    if args.relabel_sealed_since and args.neighborhoods:
+        parser.error("--relabel-sealed-since labels themes, not neighbourhoods")
     # No built-in default (backlog 62bdae04): with no flag and no
     # environment, maintenance_dsn() refuses instead of reaching a live database.
     args.database_url = args.database_url or maintenance_dsn()
@@ -580,9 +688,31 @@ def main():
         conn.close()
         return exit_status(failed)
 
+    sealed_ids = None
+    if args.relabel_sealed_since:
+        try:
+            sealed_ids = sealed_theme_ids_since(conn, args.relabel_sealed_since)
+        except NotMaintenanceSession as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            conn.close()
+            return EXIT_NOT_MAINTENANCE
+        print(
+            f"{len(sealed_ids)} themes touched by a seal since "
+            f"{args.relabel_sealed_since}",
+            file=sys.stderr,
+        )
+        # The exact set, on stdout, one per line: what a dry run is for.
+        for theme_id in sealed_ids:
+            print(f"sealed-theme {theme_id}")
+        if args.limit:
+            sealed_ids = sealed_ids[: args.limit]
+
     print("Loading themes with sample claims...", file=sys.stderr)
-    themes = load_themes_with_samples(conn, limit=args.limit)
+    themes = load_themes_with_samples(conn, limit=args.limit, theme_ids=sealed_ids)
     print(f"  {len(themes)} themes to consider", file=sys.stderr)
+    # A sealed theme is relabelled whatever its label: the label may
+    # summarise the sealed text.
+    relabel_all = args.relabel_all or sealed_ids is not None
 
     labeled = 0
     placeholders = 0
@@ -591,7 +721,7 @@ def main():
 
     for i, theme in enumerate(themes):
         current = theme["current_label"]
-        if not args.relabel_all and not is_placeholder_label(current):
+        if not relabel_all and not is_placeholder_label(current):
             print(
                 f"\nTheme {i+1}/{len(themes)}: SKIP (already labeled: {current})",
                 file=sys.stderr,
