@@ -98,3 +98,18 @@
   - `store_workflow` now runs the hierarchical ingest.
   - `find_workflow` and `report_workflow_outcome` serve both stores.
   - The spec's status header lists these deviations.
+- 2026-11-30: the one-bit oracle that shared atom ids open was accepted as a
+  tenancy residual (backlog eb8ea9e5), with no code change.
+  - Because an operation atom's id is derived from its text alone, and the
+    ingest inserts with `ON CONFLICT (id) DO NOTHING`, a writer can learn
+    whether a claim with an exact guessed text already exists, even one
+    private to a group it cannot read: the ingest is refused
+    (`ReusedClaimOutsideCallerGroups`) where the same text held by nobody is
+    ingested. It needs an exact-text guess and yields one bit, never the
+    claim's content, group or author.
+  - Closing it would need tenant-scoped ids (an owner group or a per-tenant
+    salt in the id). That changes the id scheme clients recompute locally
+    and gives up the cross-group part of this decision's same-text,
+    same-node convergence, so the operator kept the scheme.
+  - Registered in `docs/tenancy/progress.json` `open_findings` as
+    `F-workflow-atom-id-one-bit-oracle`, disposition `ACCEPTED`.
