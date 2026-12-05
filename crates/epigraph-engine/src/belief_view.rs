@@ -223,8 +223,10 @@ impl From<epigraph_ds::conjunction::Summary> for Summary3 {
 }
 
 /// A profile of a spine compound's visible leaves, served instead of a
-/// conjunction: at the top of a document's claim tree a conjunction has
-/// Bel ≈ 0 by construction and carries no information.
+/// conjunction. A spine compound sits at level 0 or 1 of its document's claim
+/// tree, where a conjunction has Bel ≈ 0 by construction and carries no
+/// information, or has more visible leaves than the spine leaf cap, past what
+/// the exact conjunction takes.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LeafProfile {
     /// The rule (`profile_v1`).

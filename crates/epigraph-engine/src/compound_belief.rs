@@ -1010,9 +1010,10 @@ fn summary(mut values: Vec<f64>) -> Summary3 {
     }
 }
 
-/// A spine compound's profile (a conjunction at the top of a document's
-/// claim tree has Bel ≈ 0 by construction): each visible leaf queried alone,
-/// summarized, with the Fréchet envelope served as its interval.
+/// A spine compound's profile (level 0 or 1, where a conjunction has Bel ≈ 0
+/// by construction, or over the visible-leaf cap, past the exact
+/// conjunction): each visible leaf queried alone, summarized, with the
+/// Fréchet envelope served as its interval.
 fn profile_view(
     id: Uuid,
     leaves: &[Uuid],

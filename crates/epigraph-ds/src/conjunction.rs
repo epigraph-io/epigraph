@@ -60,10 +60,11 @@
 //!   the bounds that hold whatever the dependence between leaves.
 //!
 //! A compound may also carry a `not_all` valuation: mass on ¬(∧L), "not every
-//! leaf holds", from evidence aimed at the compound itself. Spine nodes (the
-//! top of a document's claim tree, such as "the whole paper is true", and any
-//! node over the leaf cap) are served a [`Profile`] of their leaves instead
-//! of a conjunction.
+//! leaf holds", from evidence aimed at the compound itself. Spine nodes are
+//! served a [`Profile`] of their leaves instead of a conjunction. A spine node
+//! is a compound at level 0 or 1 of its document's claim tree (such as "the
+//! whole paper is true"), or one with more visible leaves than the spine leaf
+//! cap; the caller decides which, this module only computes the profile.
 
 use crate::errors::DsError;
 use std::collections::BTreeSet;
@@ -292,8 +293,10 @@ impl<A: Ord + Clone> Item<A> {
 // The exact DP
 // ---------------------------------------------------------------------------
 
-/// Most leaves the exact DP takes; above it R-DEP falls back to R-IND. It is
-/// also the spine cutoff: a node with more leaves is profiled, not conjoined.
+/// Most leaves the exact DP takes; above it R-DEP falls back to R-IND. Its
+/// value equals the spine leaf cap (`SPINE_LEAF_CAP` in epigraph-db's claim
+/// role repo), but that is a separate constant and the one that decides which
+/// nodes are profiled: changing this one does not move the spine cutoff.
 pub const MAX_LEAVES: usize = 16;
 
 /// Most live states the exact DP keeps before it gives up and falls back to
@@ -1059,8 +1062,10 @@ impl Summary {
 }
 
 /// A profile of a node's leaves, served instead of a conjunction for spine
-/// nodes (the top of a document's claim tree): "the whole paper is true" has
-/// Bel ≈ 0 by construction, so a conjunction there carries no information.
+/// nodes. At level 0 or 1 of a document's claim tree, "the whole paper is
+/// true" has Bel ≈ 0 by construction, so a conjunction there carries no
+/// information; a node over the spine leaf cap is past the exact DP's
+/// [`MAX_LEAVES`], so its conjunction could only be the inexact R-IND.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
     /// Always [`PROFILE_RULE`].
