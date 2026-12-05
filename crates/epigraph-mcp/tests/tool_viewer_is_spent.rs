@@ -1684,8 +1684,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "require_authority_over",
         &["WorkflowRepository::head_by_canonical"],
     ),
-    // opener: `claim_helper::begin_author_stamped_tx`; authority:
-    // `admin_borrowed_server_identity`, `claims::require_owner_or_admin`.
+    // opener: `claim_helper::begin_author_stamped_tx`, and on the `claims:admin` borrow
+    // `epigraph_db::stamp_borrow_actor`, which names the caller on the borrowed transaction it
+    // just opened (a transaction-local setting; it reads back only that setting, no content);
+    // authority: `admin_borrowed_server_identity`, `claims::require_owner_or_admin`.
     (
         "supersede.rs",
         "begin_claim_act",
@@ -1695,6 +1697,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
             "claim_helper::begin_author_stamped_tx",
             "claims::require_owner_or_admin",
+            "epigraph_db::stamp_borrow_actor",
         ],
     ),
     // write: `ClaimRepository::mark_duplicate_act_attributed_conn`; maintenance:

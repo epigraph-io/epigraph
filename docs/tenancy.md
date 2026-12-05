@@ -600,10 +600,14 @@ writer the trigger binds; any other claim write on an unstamped application
 connection (a CLI run on an application DSN, a job with no viewer) is refused
 once armed and must be stamped or run on a maintenance DSN. Consequences to
 decide before arming: a write whose principal is an identity that can never be
-bound (a shared HTTP listener's own agent acting under an admin's borrowed
-stamp, or a non-human OAuth client authoring on another agent's behalf, such as
-a decomposition tool posting atoms under the parent claim's author) is refused
-once armed.
+bound (a non-human OAuth client authoring on another agent's behalf, such as a
+decomposition tool posting atoms under the parent claim's author) is refused
+once armed. The MCP `claims:admin` borrow is bound on its CALLER, not on the
+server agent whose stamp it borrows: the borrowed transaction names the caller
+in `epigraph.borrow_actor_id` (transaction-local) and the trigger binds that
+agent in place of the principal (migration 389), so an admin bound to no human
+(`OPL01`), or whose human does not write the claim's group (`OPL02`), is
+refused there however the server agent is bound.
 
 **A linked agent writes only where its own operator writes (`OPL02`).** A claim
 written by a live-linked agent must be owned by a group its operator holds a

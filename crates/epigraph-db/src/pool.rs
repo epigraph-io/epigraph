@@ -677,6 +677,55 @@ const SET_SESSION_GUCS: &str = "SELECT set_config('epigraph.group_ids',         
 /// and can stamp any group set anyway.
 pub const ACCESS_RECORDER_GUC: &str = "epigraph.access_recorder";
 
+/// The transaction-local setting by which a write on a BORROWED stamp names the
+/// agent that called (migration 389, backlog 199f9c76). The MCP server's
+/// `claims:admin` borrow writes on a transaction stamped as the server's own
+/// agent; with this set, the claims trigger's operator binding checks this
+/// agent (bound, a writer of the owner group, the attribution) in place of
+/// the stamped principal. Row security still evaluates the stamp. Set only by
+/// [`stamp_borrow_actor`]. Like every custom setting it is a transport, not an
+/// authority boundary: a session that can set it can set the principal too.
+pub const BORROW_ACTOR_GUC: &str = "epigraph.borrow_actor_id";
+
+/// Name `actor` as the caller of a borrowed-stamp write ([`BORROW_ACTOR_GUC`])
+/// for the rest of the transaction `tx` is in, and nothing longer: the value
+/// is transaction-local, so it ends at COMMIT or ROLLBACK and a pooled
+/// connection never carries it into the next checkout.
+///
+/// Fails closed: `set_config(…, is_local = true)` outside a transaction block
+/// is silently gone by the next statement, and a borrow whose caller the
+/// database never sees is bound on the borrowed stamp (the defect migration
+/// 389 closes). So the value is read back as a SECOND statement, and a
+/// connection not in a transaction is an error, before anything is written.
+///
+/// # Errors
+/// [`DbError::QueryFailed`] if either statement fails, or if the value did
+/// not survive to the second statement (`tx` is not in a transaction).
+pub async fn stamp_borrow_actor(tx: &mut PgConnection, actor: uuid::Uuid) -> Result<(), DbError> {
+    let actor = actor.to_string();
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(BORROW_ACTOR_GUC)
+        .bind(&actor)
+        .execute(&mut *tx)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+    let observed: Option<String> = sqlx::query_scalar("SELECT current_setting($1, true)")
+        .bind(BORROW_ACTOR_GUC)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+    if observed.as_deref() != Some(actor.as_str()) {
+        return Err(DbError::QueryFailed {
+            source: sqlx::Error::Protocol(format!(
+                "{BORROW_ACTOR_GUC} did not survive to a second statement: the borrowed \
+                 write is not in a transaction, so its caller would not be bound; nothing \
+                 was written"
+            )),
+        });
+    }
+    Ok(())
+}
+
 /// A role spliced into `SET SESSION AUTHORIZATION` (which takes no bind) must
 /// be a plain lower-case identifier.
 #[cfg(feature = "test-support")]
