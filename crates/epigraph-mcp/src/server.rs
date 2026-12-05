@@ -217,9 +217,10 @@ impl EpiGraphMcpFull {
     /// answered in this server's error type (backlog 30133ca8 moved it).
     ///
     /// * `Some(auth)` (the HTTP listener): the caller, `auth.agent_id`. A token
-    ///   with no agent principal is refused, as `request_viewer` refuses it. So
-    ///   is a principal-less caller (`auth::is_principal_less`, the
-    ///   `--allow-unauthenticated-http` context) without a write scope.
+    ///   with no agent principal is refused, as `request_viewer` refuses it. A
+    ///   principal-less caller (`auth::is_principal_less`, the
+    ///   `--allow-unauthenticated-http` context) is the zero-membership reader,
+    ///   and every write from it is refused, whatever scopes it carries.
     /// * `None` (stdio, and the operator CLIs that drive the tool functions
     ///   directly): this server's own agent, exactly as before batch H-b.
     ///
@@ -3459,11 +3460,10 @@ impl ServerHandler for EpiGraphMcpFull {
         // `--allow-unauthenticated-http` listener) writes NO edge either: no
         // token was presented, so nobody authenticated and "acted on behalf
         // of" would be false. Its injected principal is the listener's own
-        // reader agent (read-only) or the server agent itself (write opt-in;
-        // that edge is a self-loop `edges_no_self_loop` refuses anyway). An
-        // edge to the reader would also give the server agent a second
-        // OPERATED_BY target, which the operator-link functions read as the
-        // fingerprint of a shared HTTP signer and refuse to link.
+        // zero-membership reader agent, which writes nothing. An edge to the
+        // reader would give the server agent a second OPERATED_BY target,
+        // which the operator-link functions read as the fingerprint of a
+        // shared HTTP signer and refuse to link.
         self.record_auth_lineage(
             auth_owned
                 .as_ref()

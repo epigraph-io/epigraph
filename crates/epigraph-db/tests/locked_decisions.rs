@@ -247,7 +247,9 @@
 //!   NARROWED by backlog fe514fc3 (operator decision): the READ-ONLY listener
 //!   now injects a dedicated zero-membership agent
 //!   (`epigraph-mcp/src/unauthenticated_reader.rs`), so it reads public rows
-//!   only; the `--allow-unauthenticated-writes` opt-in keeps the server agent.
+//!   only. Backlog 1646c653 later removed the `--allow-unauthenticated-writes`
+//!   opt-in that kept the server agent, so every principal-less listener now
+//!   injects that zero-membership reader, and every write from it is refused.
 //!
 //! Nothing else in PR-09 is one of the four: the rest is read-path filtering
 //! (viewer predicates spliced into repo functions and into `recall.rs`'s
