@@ -75,10 +75,19 @@
 -- WHAT IT REVEALS. One bit per theme, to a caller who already knows how many
 -- of the theme's members it reads (`list_themes`' `member_count`): whether
 -- the members it cannot read are no more numerous than the ones it can.
--- Never the total, an id, an owner or any content. A caller that could add
--- members to a theme could bisect the hidden count; assigning a claim to a
--- theme is a maintenance act (the theme pipeline's REST routes, claims:admin),
--- so the application login cannot.
+-- Never the total, an id, an owner or any content. The bit is inherent to
+-- the half rule, and a patient caller CAN turn it into the hidden count: the
+-- nightly theme job assigns every unthemed embedded claim to its nearest
+-- theme, the caller's own public claims included, and a caller can retire
+-- and restore its own claims (marking and unmarking a duplicate), which moves
+-- them in and out of the current-member count. So a caller that seeds k
+-- public claims near a theme's topic, waits for the night's assignment, then
+-- retires them one at a time learns the exact number of hidden members from
+-- the step at which the theme leaves its shortlist; with enough seeded
+-- claims it can also lift a mostly-private theme over half and be served its
+-- centroid. Each step costs a night or a visible write under the caller's
+-- own identity. Closing it needs membership that is not assigned
+-- corpus-wide (the clustering residual below), not a different bit.
 --
 -- EXECUTE: revoked from PUBLIC; granted to `epigraph_app`, which runs the
 -- theme reads (role-guarded like 379). A superuser connection needs no grant.
@@ -159,7 +168,9 @@ UPDATE public.tenancy_exempt SET
                'theme leg, diverse retrieval, split and distant candidates) only when it can '
                'read at least half of the current members '
                '(public.epigraph_theme_centroid_servable, one bit per theme). STILL LEARNED: '
-               'that bit; a centroid served to a caller who reads half or '
+               'that bit, which a caller can turn into the hidden member count, and can push '
+               'over half, by seeding its own public claims for the nightly assignment and '
+               'retiring and restoring them; a centroid served to a caller who reads half or '
                'more still averages over the members it cannot read; labels and descriptions '
                'are stored as generated and are not narrowed; membership is assigned '
                'corpus-wide; the claims:admin reassignment read measures a claim against a '
