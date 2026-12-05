@@ -60,7 +60,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("claim_context", "claims:read"),
     ("compare_methods", "claims:read"),
     ("embedding_neighborhood_density", "claims:read"),
-    ("entity_neighborhood", "claims:read"),
     ("evaluate_workflow_promotion", "claims:read"),
     // PROV-O JSON-LD export (backlog 4ba388eb): SELECTs only, on the caller's
     // viewer-stamped read, so a read-scoped principal can export what it can read.
@@ -112,7 +111,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("resolve_claim_id_prefix", "claims:read"),
     ("query_claims_by_methodology", "claims:read"),
     ("query_paper", "claims:read"),
-    ("query_triples", "claims:read"),
     ("query_undecomposed_claims", "claims:read"),
     // The atomicity screen (backlogs 72850d43, c4a8436b): viewer-stamped
     // SELECTs plus a text heuristic; nothing is written.
@@ -124,7 +122,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // nothing (its own description says so); same tier as `sheaf_cohomology`.
     ("reconcile_sheaf", "claims:read"),
     ("scoped_belief", "claims:read"),
-    ("search_triples", "claims:read"),
     ("sheaf_cohomology", "claims:read"),
     ("structure_source", "claims:read"),
     ("suggest_alternative_sets", "claims:read"),

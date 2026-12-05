@@ -2926,47 +2926,6 @@ impl EpiGraphMcpFull {
         crate::tools::themes::get_theme(self, viewer, params).await
     }
 
-    // ── RDF Triple Layer (3 tools) ──
-
-    #[tool(
-        description = "UNPOPULATED INDEX: no pipeline populates the triple/entity index today, so this tool normally returns nothing. Empty results are NOT evidence that the corpus lacks the fact; check the response's index_populated (whether any triple is visible to you) and use recall or query_claims for content questions. Query RDF-style triples extracted from claims. Filter by subject entity, predicate pattern, and/or object entity. All filters optional; an omitted filter matches anything. A subject or object name needs its type (subject_type / object_type), and a name that matches no entity returns no triples and is listed in unresolved. Optional min_confidence threshold (default 0.0, no filtering). Returns triples with source claim references."
-    )]
-    async fn query_triples(
-        &self,
-        Parameters(params): Parameters<QueryTriplesParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        tools::rdf::query_triples(self, viewer, params).await
-    }
-
-    #[tool(
-        description = "UNPOPULATED INDEX: no pipeline populates the triple/entity index today, so this tool normally returns nothing. Empty results are NOT evidence that the corpus lacks the fact; check the response's index_populated (whether any triple is visible to you) and use recall or query_claims for content questions. Get everything known about an entity — all triples where it appears as subject or object, grouped by predicate. Pass entity name (e.g. 'DNA origami') or UUID."
-    )]
-    async fn entity_neighborhood(
-        &self,
-        Parameters(params): Parameters<EntityNeighborhoodParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        tools::rdf::entity_neighborhood(self, viewer, params).await
-    }
-
-    #[tool(
-        description = "UNPOPULATED INDEX: no pipeline populates the triple/entity index today, so this tool normally returns nothing. Empty results are NOT evidence that the corpus lacks the fact; check the response's index_populated (whether any triple is visible to you) and use recall or query_claims for content questions. Search triples via natural language. Uses embedding similarity to find relevant claims, then returns their structured triples. Complements query_triples (structured) with fuzzy discovery."
-    )]
-    async fn search_triples(
-        &self,
-        Parameters(params): Parameters<SearchTriplesParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        tools::rdf::search_triples(self, viewer, params).await
-    }
-
     // ── Cross-source matching (3 tools) ──
 
     #[tool(
