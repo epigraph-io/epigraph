@@ -22,6 +22,17 @@
 //! writers' current claims. That runs on the maintenance connection
 //! afterwards, or is deferred with the act, exactly as for a supersession.
 //!
+//! # Which record is authoritative
+//!
+//! The TYPED RECORD on the row (`retired_kind`, `retired_into`) is the
+//! retraction's authority: 398's deferral check (CX03), the cascade's re-check
+//! ([`ClaimRepository::retraction_recorded_conn`]) and the reader surface
+//! ([`ClaimRepository::retirement_record`], `get_claim`'s `retirement`) all
+//! read it. The `retracted_by` edge is the traversable copy, and the incoming
+//! edge re-point of a later supersession or dedup of the retracting claim may
+//! move it onto that claim's successor; the record keeps naming the claim the
+//! retraction was made against.
+//!
 //! # Refusals (by kind, as every claim act answers them)
 //!
 //! * `Input`: the claim names itself as its retraction;
@@ -49,6 +60,22 @@ pub const RETRACTION_PROPERTY: &str = "retraction";
 
 /// The `claims.retired_kind` the retraction act writes (migration 398).
 pub const RETIRED_KIND_RETRACTION: &str = "retraction";
+
+/// A claim's typed retirement record as one reader sees it (migration 398),
+/// from [`ClaimRepository::retirement_record`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RetirementRecord {
+    /// Which relation the retirement asserts (`retraction`).
+    pub kind: String,
+    /// The claim the retirement points at (for a retraction: the retracting
+    /// claim), or `None` when THIS reader cannot read that claim: by FA04 a
+    /// public retired claim may name a claim private to a group the retiring
+    /// session writes, and its id is not disclosed to anyone else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired_into: Option<Uuid>,
+    /// When the claim was retired.
+    pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
+}
 
 /// What the retraction act wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +271,50 @@ impl ClaimRepository {
             retracted_by: y,
             edge_id,
         })
+    }
+
+    /// The typed retirement record of `claim_id` as `viewer` sees it, or
+    /// `None` when the claim is unreadable to `viewer`, missing, or carries no
+    /// typed record (current, or retired by an act that does not type it
+    /// yet). `retired_into` is filtered by the same viewer predicate as the
+    /// claim itself, so a reader learns the id of the claim a retirement points
+    /// at only when it may read that claim. The retiring agent is not
+    /// returned: on the MCP `claims:admin` borrow it names the caller, and the
+    /// edge's record is where an audit reads it.
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn retirement_record<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<RetirementRecord>, DbError> {
+        let sql = viewer.splice(
+            r#"
+            SELECT c.retired_kind, k.id, c.retired_at
+            FROM claims c
+            LEFT JOIN claims k ON k.id = c.retired_into /* {VISIBILITY:k} */
+            WHERE c.id = $1
+              AND c.retired_kind IS NOT NULL
+              /* {VISIBILITY:c} */
+            "#,
+            2,
+        );
+        let mut q = sqlx::query_as::<
+            _,
+            (String, Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>),
+        >(&sql)
+        .bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor)
+            .await?
+            .map(|(kind, retired_into, retired_at)| RetirementRecord {
+                kind,
+                retired_into,
+                retired_at,
+            }))
     }
 
     /// Whether `retracted` carries a committed retraction record pointing at

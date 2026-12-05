@@ -17,8 +17,9 @@ use epigraph_auth::{AuthContext, ClientType};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools::claims::get_claim;
 use epigraph_mcp::tools::supersede::retract_claim;
-use epigraph_mcp::types::RetractClaimParams;
+use epigraph_mcp::types::{GetClaimParams, RetractClaimParams};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -320,4 +321,79 @@ async fn a_claims_admin_borrow_retracts_and_records_the_caller(pool: PgPool) {
         Some(server_agent),
         "calibration: the stamp was borrowed"
     );
+}
+
+async fn get_claim_as(
+    server: &EpiGraphMcpFull,
+    pool: &PgPool,
+    caller: Uuid,
+    claim: Uuid,
+) -> serde_json::Value {
+    let out = get_claim(
+        server,
+        &viewer(pool, caller).await,
+        GetClaimParams {
+            claim_id: claim.to_string(),
+            frame_id: None,
+            perspective_id: None,
+        },
+    )
+    .await
+    .expect("get_claim");
+    first_text(&out)
+}
+
+/// `get_claim` reads a retraction back: `is_current = false` and a
+/// `retirement` whose `kind` is `retraction` and whose `retired_into` is the
+/// retracting claim (the item's done condition). A public claim retracted by a
+/// claim private to its author's group still answers every reader with the
+/// kind, but names the retracting claim only to a reader of it: the outsider's
+/// answer carries no trace of its id. A current claim carries no `retirement`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn get_claim_shows_the_retraction_and_names_the_retracting_claim_only_to_its_readers(
+    pool: PgPool,
+) {
+    let server = app_role_server(&pool).await;
+    let (h, hg) = fixture::seed_agent_with_group(&pool, "retract-read-author").await;
+    let (o, _) = fixture::seed_agent_with_group(&pool, "retract-read-outsider").await;
+    let x = claim_of(&pool, h, hg, "public", "the finding").await;
+    let y = claim_of(&pool, h, hg, "group", "the group's retraction").await;
+
+    let before = get_claim_as(&server, &pool, h, x).await;
+    assert!(before.get("retirement").is_none(), "{before}");
+
+    retract_claim(
+        &server,
+        &viewer(&pool, h).await,
+        params(x, y),
+        Some(&human(h, &["claims:write"])),
+    )
+    .await
+    .expect("the author retracts");
+
+    let author = get_claim_as(&server, &pool, h, x).await;
+    assert_eq!(author["is_current"], false, "{author}");
+    assert!(author["supersedes"].is_null(), "{author}");
+    assert_eq!(author["retirement"]["kind"], "retraction", "{author}");
+    assert_eq!(
+        author["retirement"]["retired_into"],
+        y.to_string(),
+        "{author}"
+    );
+    assert!(author["retirement"]["retired_at"].is_string(), "{author}");
+
+    let outsider = get_claim_as(&server, &pool, o, x).await;
+    assert_eq!(outsider["is_current"], false, "{outsider}");
+    assert_eq!(outsider["retirement"]["kind"], "retraction", "{outsider}");
+    assert!(
+        outsider["retirement"].get("retired_into").is_none(),
+        "{outsider}"
+    );
+    assert!(
+        !outsider.to_string().contains(&y.to_string()),
+        "the outsider's answer names the private retracting claim: {outsider}"
+    );
+
+    let current = get_claim_as(&server, &pool, h, y).await;
+    assert!(current.get("retirement").is_none(), "{current}");
 }

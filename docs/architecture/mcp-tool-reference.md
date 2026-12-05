@@ -625,6 +625,16 @@ invalidated and those claims' belief re-derived (nothing moves, nothing is
 re-minted). A request-serving server reports `cascade.status = "deferred"`;
 the replay timer applies it.
 
+**Reading it back.** `get_claim` on a retracted claim returns
+`is_current = false` and a `retirement` object: `kind` (`"retraction"`),
+`retired_at`, and `retired_into` (the retracting claim) only when the caller
+may read that claim; a public retracted claim may point at a claim private to
+a group, and its id is not disclosed outside it. The typed record is the
+authority. The `retracted_by` edge is its traversable copy, and a later
+supersession or dedup of the retracting claim may re-point that edge onto its
+successor while `retired_into` keeps naming the claim the retraction was made
+against.
+
 ## resolve_backlog_item
 
 Retires a backlog claim in one call.
