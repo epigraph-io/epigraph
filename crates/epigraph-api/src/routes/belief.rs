@@ -2875,8 +2875,8 @@ pub async fn get_scoped_belief(
 /// The same compute-on-read path as the MCP `get_claim` / `recall` lens
 /// (`epigraph_engine::belief_query::get_perspective_belief_conn`), on the
 /// caller's viewer-stamped connection, so the fold takes only the BBAs whose
-/// every source the reader can read (ruling R-22) and never aggregates two
-/// agents of one human (R-36). Read-only: it writes no belief and never
+/// every source the reader can read and never aggregates two agents of one
+/// human as independent sources. Read-only: it writes no belief and never
 /// `claims.truth_value` (backlog a4fc9750).
 ///
 /// A claim, frame or perspective the reader cannot see is 404, as an absent
