@@ -102,11 +102,16 @@
   tenancy residual (backlog eb8ea9e5), with no code change.
   - Because an operation atom's id is derived from its text alone, and the
     ingest inserts with `ON CONFLICT (id) DO NOTHING`, a writer can learn
-    whether a claim with an exact guessed text already exists, even one
-    private to a group it cannot read: the ingest is refused
-    (`ReusedClaimOutsideCallerGroups`) where the same text held by nobody is
-    ingested. It needs an exact-text guess and yields one bit, never the
-    claim's content, group or author.
+    whether a content-addressed claim with an exact guessed text already
+    exists, even one private to a group it cannot read: the ingest is
+    refused (`ReusedClaimOutsideCallerGroups`) where the same text held by
+    nobody is ingested. It needs an exact-text guess and yields one bit,
+    never the claim's content, group or author.
+  - Only claims whose ids come from their text can be probed: operation
+    atoms, public-ingest document atoms, and step and phase claims when the
+    workflow's `canonical_name` is guessed too. A claim submitted on its own
+    gets a random id, and a non-public document ingest mixes its owning
+    group into its atom ids, so neither collides with a workflow's atoms.
   - Closing it would need tenant-scoped ids (an owner group or a per-tenant
     salt in the id). That changes the id scheme clients recompute locally
     and gives up the cross-group part of this decision's same-text,
