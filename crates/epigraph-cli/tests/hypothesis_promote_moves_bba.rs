@@ -617,3 +617,126 @@ async fn cli_refuses_to_promote_a_hypothesis_that_is_not_ready(pool: PgPool) {
         "the refused promotion does not flip the status"
     );
 }
+
+/// An `analysis -relationship-> target` edge, seeded as superuser.
+async fn seed_analysis_edge(
+    pool: &PgPool,
+    analysis: Uuid,
+    target: Uuid,
+    target_type: &str,
+    relationship: &str,
+) {
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) \
+         VALUES ($1, 'analysis', $2, $3, $4, '{}')",
+    )
+    .bind(analysis)
+    .bind(target)
+    .bind(target_type)
+    .bind(relationship)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("seed {relationship} edge: {e}"));
+}
+
+/// An analysis by `agent` carrying `scope` as its `scope_limitations`.
+async fn seed_analysis(pool: &PgPool, agent: Uuid, scope: serde_json::Value) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, properties) \
+         VALUES ('automated', 'error-derived', 'novel', $1, $2) RETURNING id",
+    )
+    .bind(agent)
+    .bind(serde_json::json!({ "scope_limitations": scope }))
+    .fetch_one(pool)
+    .await
+    .expect("seed analysis")
+}
+
+/// Review of backlog 6e68279f: the CLI's promotion gate (both `status` and
+/// `promote`) counts an analysis's explicit scope only when that analysis
+/// `analyzes` a result of one of the hypothesis's experiments. A `concludes`
+/// edge alone (which `/api/v1/edges` admits from any analysis, filed by
+/// anyone) does not meet the criterion.
+///
+/// The hypothesis has a completed experiment, analyzed by an analysis with NO
+/// scope (so the completed-analysis criterion holds), plus an outsider's
+/// scoped analysis that only `concludes` on it. CONTROL: once the scoped
+/// analysis also `analyzes` the result, the same hypothesis promotes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cli_gate_ignores_a_scoped_analysis_that_analyzed_no_experiment(pool: PgPool) {
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "6e68279f-cli-gate").await;
+    let (outsider, _) = fixture::seed_agent_with_group(&pool, "6e68279f-cli-outsider").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "6e68279f cli gated hypothesis").await;
+    let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
+    binary_frame(&pool, "research_validity").await;
+    store_assessment(
+        &pool,
+        claim,
+        hyp_frame,
+        agent,
+        serde_json::json!({"0": 0.8, "0,1": 0.2}),
+    )
+    .await;
+    let experiment: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, status) \
+         VALUES ($1, $2, 'complete') RETURNING id",
+    )
+    .bind(claim)
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("seed experiment");
+    let result: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source, raw_measurements, measurement_count) \
+         VALUES ($1, 'instrument', '[]'::jsonb, 0) RETURNING id",
+    )
+    .bind(experiment)
+    .fetch_one(&pool)
+    .await
+    .expect("seed result");
+    let unscoped = seed_analysis(&pool, agent, serde_json::json!([])).await;
+    seed_analysis_edge(&pool, unscoped, result, "experiment_result", "analyzes").await;
+    seed_analysis_edge(&pool, unscoped, claim, "claim", "concludes").await;
+    let forged = seed_analysis(
+        &pool,
+        outsider,
+        serde_json::json!([{"type": "small_sample_size"}]),
+    )
+    .await;
+    seed_analysis_edge(&pool, forged, claim, "claim", "concludes").await;
+
+    let url = fixture::database_url_for(&pool).await;
+    let status_out = Command::new(BIN)
+        .args(["status", &claim.to_string()])
+        .env("DATABASE_URL", &url)
+        .env("MAINTENANCE_DATABASE_URL", &url)
+        .env("RUST_LOG", "warn")
+        .output()
+        .expect("spawn hypothesis status");
+    let printed = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_out.status.success(), "status: {printed}");
+    assert!(
+        printed.contains("NoExplicitScope"),
+        "a scoped analysis that analyzed none of the hypothesis's experiments must not meet \
+         the explicit-scope criterion:\n{printed}"
+    );
+    assert!(
+        !printed.contains("NoRealEvidence") && !printed.contains("InsufficientBelief"),
+        "CALIBRATION: the scope is the only failing criterion:\n{printed}"
+    );
+    let out = promote_cmd(&url, claim).output().expect("spawn promote");
+    assert!(
+        !out.status.success(),
+        "promote must refuse: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // CONTROL: the same scoped analysis, once it analyzes the result.
+    seed_analysis_edge(&pool, forged, result, "experiment_result", "analyzes").await;
+    let out = promote_cmd(&url, claim).output().expect("spawn promote");
+    assert!(
+        out.status.success(),
+        "CONTROL: with the analyzes edge the gate passes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

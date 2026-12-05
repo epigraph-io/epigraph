@@ -64,7 +64,7 @@ async fn seed_experiment(pool: &PgPool, hypothesis: Uuid, creator: Uuid) -> (Uui
 }
 
 /// What `analyze` writes against the hypothesis: (error-derived BBAs,
-/// `provides_evidence` edges, the experiment's status).
+/// `concludes` / legacy `provides_evidence` edges, the experiment's status).
 async fn analyze_footprint(
     pool: &PgPool,
     hypothesis: Uuid,
@@ -80,7 +80,7 @@ async fn analyze_footprint(
     .expect("count BBAs");
     let edges: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM edges \
-         WHERE target_id = $1 AND relationship = 'provides_evidence'",
+         WHERE target_id = $1 AND relationship IN ('concludes', 'provides_evidence')",
     )
     .bind(hypothesis)
     .fetch_one(pool)

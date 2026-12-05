@@ -6391,6 +6391,24 @@ the commit that closes it. No block is open.
   'claim.narrowed') AND created_at > now()` must be 0 (the migration also reports it as a NOTICE):
   a row dated in the future was written by hand and would open a window when its date arrives. Acts
   made before 396 applied open no window (they are before the trust line). **Applied to throwaway databases only, NOT to any deployed database.**
+- **397**: `evidence_blob_hash` (backlog 6e68279f). An evidence row can name the blob-store artifact
+  it rests on, so two rows cut from one artifact can be recognised as one source.
+  `evidence.blob_hash bytea NULL`, `CHECK (blob_hash IS NULL OR octet_length(blob_hash) = 32)`
+  (`evidence_blob_hash_is_blake3`): the raw BLAKE3 digest of the blob's bytes, NULL when the row
+  names none (every existing row). A content address only: nothing checks it against the blob
+  store. Catalog-only `ADD COLUMN`, but the CHECK is validated in the same `ALTER`: one sequential
+  scan of `evidence` (every row NULL, so it cannot fail) while the ALTER holds ACCESS EXCLUSIVE,
+  which blocks every read and write of `evidence` for the scan's length. `lock_timeout = '5s'`
+  bounds only the WAIT for that lock, not the scan. Not added `NOT VALID`: no public constraint may
+  stay unvalidated (`tenancy_required.rs`), and validating it in the same transaction would scan
+  under the same lock. **Measure before deploying:** `pg_relation_size('public.evidence')`.
+  No index, function, trigger, policy or grant (table-level privileges and tier-A row security
+  bound the column unchanged). Pinned by `epigraph-db/tests/evidence_blob_hash_397.rs` (the
+  column's shape, a pre-397 row reads NULL, a 32-byte digest is stored and any other width is
+  refused, the undo twice against the catalog below 397, 397 re-applies). Undo:
+  `docs/runbooks/397-undo.sql` (drops the column and every stored digest). **Deploy order:** either
+  order; no binary of this change names the column. **Applied to throwaway databases only, NOT to
+  any deployed database.**
 - **398**: public `claim_retraction_record` (backlog 5f0c974a; the first act of the typed-retirement
   work, K18). A claim RETRACTED by a later claim had no supported retirement: supersede writes new
   content and a `supersedes` link (a revision), dedup writes `supersedes` plus a `same_as` identity

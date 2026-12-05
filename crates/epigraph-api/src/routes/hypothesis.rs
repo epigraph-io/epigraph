@@ -425,8 +425,18 @@ pub async fn hypothesis_status(
                 message: format!("{e}"),
             })?;
 
-    // Check scope: find analyses that provide_evidence to this hypothesis with
-    // scope_limitations.
+    // Check scope: find analyses that conclude on this hypothesis with
+    // scope_limitations. The experiment loop writes `concludes` since backlog
+    // 6e68279f; analyses it filed before that carry `provides_evidence`, so
+    // both are read.
+    //
+    // An analysis counts only when it also `analyzes` a result of one of this
+    // hypothesis's experiments. `/api/v1/edges` admits `concludes` from any
+    // analysis, and `POST /api/v1/analyses` lets any writer file one with
+    // `scope_limitations`, so without this an outsider could clear
+    // `NoExplicitScope` on a hypothesis it may not write. `analyzes` is not in
+    // the edge route's allow-list: only the gated experiment loop (and the
+    // operator CLI) writes it.
     //
     // NO `{VISIBILITY}` MARKER AND NONE TO ADD, stated here in the shape the two
     // `EXECUTOR_WITHOUT_VIEWER` rows this shard wrote use, so a later reader does
@@ -450,9 +460,19 @@ pub async fn hypothesis_status(
                         AND e.source_type = 'analysis'
                         AND e.target_id = $1
                         AND e.target_type = 'claim'
-                        AND e.relationship = 'provides_evidence'
+                        AND e.relationship IN ('concludes', 'provides_evidence')
             WHERE a.properties->>'scope_limitations' IS NOT NULL
               AND a.properties->'scope_limitations' != '[]'::jsonb
+              AND EXISTS (
+                  SELECT 1 FROM edges az
+                  JOIN experiment_results er ON er.id = az.target_id
+                  JOIN experiments x ON x.id = er.experiment_id
+                  WHERE az.source_id = a.id
+                    AND az.source_type = 'analysis'
+                    AND az.target_type = 'experiment_result'
+                    AND az.relationship = 'analyzes'
+                    AND x.hypothesis_id = $1
+              )
         )
         "#,
     )

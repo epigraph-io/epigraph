@@ -1272,14 +1272,31 @@ async fn the_experiment_loop_attests_its_edges() {
     assert_eq!(props, serde_json::json!({}));
     assert_attested(&pool, e, signer_id, "analyzes").await;
 
-    let (e, source, props) = one("analysis", hypothesis, "provides_evidence").await;
-    assert_eq!(
-        source, analysis,
-        "provides_evidence comes from the same analysis"
-    );
+    // Since backlog 6e68279f the analysis concludes on the hypothesis (no
+    // `provides_evidence` edge) and interprets the result's evidence row,
+    // whose own edge to the hypothesis is written by the evidence writer.
+    let (e, source, props) = one("analysis", hypothesis, "concludes").await;
+    assert_eq!(source, analysis, "concludes comes from the same analysis");
     assert_eq!(props["direction"], serde_json::json!("supports"), "{props}");
-    for k in ["precision_ratio", "evidence_strength"] {
+    for k in [
+        "precision_ratio",
+        "evidence_strength",
+        "m_evidence",
+        "m_frame_ignorance",
+        "m_open_world",
+    ] {
         assert!(props[k].is_number(), "{k} in {props}");
     }
-    assert_attested(&pool, e, signer_id, "provides_evidence").await;
+    assert_attested(&pool, e, signer_id, "concludes").await;
+
+    let (e, evidence, props) = one("evidence", hypothesis, "supports").await;
+    assert_eq!(props, serde_json::json!({}));
+    assert_attested(&pool, e, signer_id, "the evidence row's supports").await;
+    let (e, source, props) = one("evidence", analysis, "interpreted_by").await;
+    assert_eq!(
+        source, evidence,
+        "the analysis interprets that evidence row"
+    );
+    assert_eq!(props, serde_json::json!({}));
+    assert_attested(&pool, e, signer_id, "interpreted_by").await;
 }
