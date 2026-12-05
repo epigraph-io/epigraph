@@ -7,8 +7,14 @@
 //! viewer may not read 404s upstream, so `compose` never returns for one:
 //! the page is the ordinary not-found page (`68b8a8b1` — absent, not
 //! blanked).
+//!
+//! A reader may pick a lens (`?frame_id=&perspective_id=`, backlog
+//! a4fc9750): the displayed truth value is then the claim's belief (BetP)
+//! recomputed on read under that lens by the kernel
+//! (`/claims/:id/belief/lensed`), folded only from the BBAs this reader can
+//! trace. Nothing is written; without a lens the stored value is shown.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::relationships::{group_outlinks, Outlinks};
@@ -20,8 +26,8 @@ use crate::error::{not_found_as, AppError};
 use crate::links::{with_centre_claim, Links};
 use crate::upstream::core::{ChallengeList, ClaimEvidence, ClaimProvenance, EvidenceEdgeList};
 use crate::upstream::{
-    degrade, truncate_chars, Api, BeliefResponse, ClaimResponse, Degraded, PlacementResponse,
-    DEFAULT_EGO_DEGREE,
+    degrade, truncate_chars, Api, BeliefResponse, ClaimResponse, Degraded, Lens,
+    LensedBeliefResponse, PlacementResponse, DEFAULT_EGO_DEGREE,
 };
 
 /// Longest evidence / challenge text rendered inline; the entity page has
@@ -42,12 +48,63 @@ pub struct ClaimUrls {
     pub agent: Option<String>,
 }
 
+/// `?frame_id=&perspective_id=` on `/claim/:id` and `/bff/claim/:id`: the
+/// reader's lens, as typed (the lens form submits both, possibly empty).
+#[derive(Debug, Default, Deserialize)]
+pub struct RawLensQuery {
+    #[serde(default)]
+    pub frame_id: Option<String>,
+    #[serde(default)]
+    pub perspective_id: Option<String>,
+}
+
+impl RawLensQuery {
+    /// No lens when both are empty; both are needed otherwise.
+    ///
+    /// # Errors
+    /// 400 for one without the other or an id that is not a UUID.
+    pub fn parse(&self) -> Result<Option<Lens>, AppError> {
+        let field = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let uuid = |name: &str, v: &str| {
+            Uuid::parse_str(v).map_err(|_| AppError::BadRequest(format!("{name} is not a UUID")))
+        };
+        match (field(&self.frame_id), field(&self.perspective_id)) {
+            (None, None) => Ok(None),
+            (Some(f), Some(p)) => Ok(Some(Lens {
+                frame_id: uuid("frame_id", &f)?,
+                perspective_id: uuid("perspective_id", &p)?,
+            })),
+            _ => Err(AppError::BadRequest(
+                "a lens needs both a frame id and a perspective id".to_string(),
+            )),
+        }
+    }
+}
+
+/// The reader's lens and the claim's belief recomputed under it.
+#[derive(Debug, Clone, Serialize)]
+pub struct LensView {
+    pub frame_id: Uuid,
+    pub perspective_id: Uuid,
+    pub frame_href: String,
+    /// The claim page without the lens.
+    pub clear_href: String,
+    pub value: Degraded<LensedBeliefResponse>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ClaimView {
     pub id: Uuid,
     pub claim: ClaimResponse,
     pub urls: ClaimUrls,
     pub belief: Degraded<BeliefResponse>,
+    /// The reader's lens, when one was picked.
+    pub lens: Option<LensView>,
     pub outlinks: Degraded<Outlinks>,
     /// Column-based `/claims/:id/evidence`: the complete list.
     pub evidence: Degraded<Vec<EvidenceRow>>,
@@ -142,7 +199,24 @@ impl ClaimView {
         short_id(self.id)
     }
 
+    /// The displayed truth value: the BetP under the reader's lens when one
+    /// is picked and the kernel answered, else the stored value. A lens the
+    /// kernel could not answer shows no value rather than the stored one, so
+    /// the page never passes the stored value off as the lensed one.
+    pub fn displayed_truth(&self) -> Option<f64> {
+        match &self.lens {
+            Some(l) => l.value.get().map(|v| v.pignistic_prob),
+            None => self.claim.truth_value,
+        }
+        .filter(|t| t.is_finite())
+    }
+
     pub fn truth_display(&self) -> String {
+        fmt_prob(self.displayed_truth())
+    }
+
+    /// The stored truth value, shown beside a lensed one.
+    pub fn stored_truth_display(&self) -> String {
         fmt_prob(self.claim.truth_value)
     }
 
@@ -175,8 +249,14 @@ impl ClaimView {
     }
 }
 
-/// Fetch and compose the claim view for this viewer.
-pub async fn compose(api: &Api<'_>, links: &Links, id: Uuid) -> Result<ClaimView, AppError> {
+/// Fetch and compose the claim view for this viewer, under `lens` when the
+/// reader picked one.
+pub async fn compose(
+    api: &Api<'_>,
+    links: &Links,
+    id: Uuid,
+    lens: Option<Lens>,
+) -> Result<ClaimView, AppError> {
     let claim = api.claim(id).await.map_err(not_found_as("claim"))?;
     let urls = ClaimUrls {
         page: links.claim(id),
@@ -186,8 +266,25 @@ pub async fn compose(api: &Api<'_>, links: &Links, id: Uuid) -> Result<ClaimView
         agent: claim.agent_id.map(|a| links.agent(a)),
     };
 
-    let (belief, ego, evidence, supporting, contradicting, challenges, provenance, placement) = tokio::join!(
+    let lensed = async {
+        match &lens {
+            Some(l) => Some(api.lensed_belief(id, l).await),
+            None => None,
+        }
+    };
+    let (
+        belief,
+        lensed,
+        ego,
+        evidence,
+        supporting,
+        contradicting,
+        challenges,
+        provenance,
+        placement,
+    ) = tokio::join!(
         api.belief(id),
+        lensed,
         api.ego(id, DEFAULT_EGO_DEGREE, None),
         api.claim_evidence_list(id),
         api.claim_supporting_evidence(id),
@@ -202,6 +299,16 @@ pub async fn compose(api: &Api<'_>, links: &Links, id: Uuid) -> Result<ClaimView
         claim,
         urls,
         belief: degrade(belief)?,
+        lens: match (lens, lensed) {
+            (Some(l), Some(value)) => Some(LensView {
+                frame_id: l.frame_id,
+                perspective_id: l.perspective_id,
+                frame_href: links.frame(l.frame_id),
+                clear_href: links.claim(id),
+                value: degrade(value)?,
+            }),
+            _ => None,
+        },
         outlinks: degrade(ego)?.map(|e| group_outlinks(&e, links)),
         evidence: degrade(evidence)?.map(|v| evidence_rows(v, links)),
         supporting: degrade(supporting)?.map(|v| edge_evidence_rows(v, links)),

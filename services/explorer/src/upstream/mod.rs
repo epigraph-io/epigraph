@@ -426,6 +426,17 @@ impl<'a> Api<'a> {
         self.get(&format!("/api/v1/claims/{id}/belief")).await
     }
 
+    /// `GET /api/v1/claims/:id/belief/lensed?frame_id=&perspective_id=`: the
+    /// claim's belief recomputed on read under the reader's lens.
+    pub async fn lensed_belief(
+        &self,
+        id: Uuid,
+        lens: &Lens,
+    ) -> Result<LensedBeliefResponse, UpstreamError> {
+        self.get_query(&format!("/api/v1/claims/{id}/belief/lensed"), lens)
+            .await
+    }
+
     /// `GET /api/v1/claims/:id/ego`; `max_degree` is clamped to
     /// `1..=MAX_EGO_DEGREE`. `relationships` is a comma-separated filter.
     pub async fn ego(
