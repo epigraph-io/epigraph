@@ -6118,6 +6118,35 @@ the commit that closes it. No block is open.
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
   names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+- **393**: `theme_centroid_served_per_viewer` (backlog 408e1f7a). A theme's centroid, and every
+  similarity or routing ranked by it, is served to a caller only when it can read at least one of
+  the theme's current members AND at least half of them. One SECURITY DEFINER,
+  `public.epigraph_theme_centroid_servable(p_theme uuid, p_bypass boolean, p_groups uuid[])
+  RETURNS boolean` (STABLE, `pg_catalog, pg_temp`, owned by `epigraph_maintenance`, EXECUTE revoked
+  from PUBLIC and granted to `epigraph_app`): counts the theme's current members and those the
+  caller reads (the viewer's binds intersected with what the stamped session reads under 077's
+  `claims_tenancy` and 126's elevated read arm, so the arguments cannot widen an application
+  session) and answers `readable > 0 AND 2 * readable >= total`. One bit per theme, never the
+  count. `ClaimThemeRepository::find_similar_visible_themes_at_dim` applies it, and it is now the
+  shortlist of MCP `recall`'s theme leg, MCP `recall_with_context diverse=true`
+  (`run_diverse_pipeline_conn`) and REST `/api/v1/search/semantic?diverse=true` (the two diverse
+  paths ranked every theme row before); REST `/api/v1/themes/split-candidates` and
+  `/distant-claims` (`find_split_candidates`, `find_distant_claims`) apply it in `HAVING`.
+  Updates 069's `claim_themes` tenancy_exempt row from `PENDING` to this control, with the
+  residual still learned (the bit, which a caller can turn into the hidden member count by seeding
+  its own claims for the nightly assignment and retiring and restoring them; a served centroid
+  still averages over hidden members; labels; corpus-wide membership; the `claims:admin` reassign
+  read).
+  Registered in `tenancy_backfill`'s `DEFERRED_DEFINER_FUNCTIONS` and `OPERATOR_FUNCTION_GRANTS`.
+  Pinned by `epigraph-db/tests/theme_centroid_servable_definer.rs` (catalog shape, the answers at
+  0 / a third / a half / two thirds / all readable on the app role, the arguments cannot widen an
+  app session, the privileged-connection answer, the shortlist, split and distant candidates, the
+  registry row, the undo) and
+  `epigraph-mcp/tests/theme_centroid_per_viewer_app_role.rs` (theme leg, diverse shortlist and
+  `corpus_scope.themes_total` on the app role). Undo: `docs/runbooks/393-undo.sql` (roll the API /
+  MCP back FIRST; restores the row's `PENDING`). **Deploy order:** migrate, then deploy the API /
+  MCP; a 393 build's theme leg and diverse shortlist error (42883) on a database without it.
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
