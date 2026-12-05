@@ -396,6 +396,149 @@ async fn a_claim_the_session_cannot_read_is_answered_alike_whoever_wrote_it(pool
     );
 }
 
+/// UPDATE `edges` on `conn` in its own transaction, rolled back either way.
+async fn update(
+    conn: &mut sqlx::PgConnection,
+    sql: &str,
+    edge: Uuid,
+    to: Uuid,
+) -> Result<u64, sqlx::Error> {
+    let mut tx = conn.begin().await.expect("begin");
+    let r = sqlx::query(sql)
+        .bind(edge)
+        .bind(to)
+        .execute(&mut *tx)
+        .await
+        .map(|d| d.rows_affected());
+    tx.rollback().await.expect("rollback");
+    r
+}
+
+/// Seed `source -relationship-> target` on the privileged harness pool.
+async fn seed_edge(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+    properties: serde_json::Value,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES ($1, 'agent', $2, 'claim', $3, $4) RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .bind(properties)
+    .fetch_one(pool)
+    .await
+    .expect("seed edge")
+}
+
+/// The re-point half: on a GROUP claim the principal writes, an `AUTHORED`
+/// edge is owned by the principal's group, so an UPDATE could otherwise move
+/// credit the INSERT guard refused. Each of the three shapes is refused
+/// AUT02 on the application role: re-sourcing the principal's own `AUTHORED`
+/// edge to another agent, turning its `asserts` edge into another agent's
+/// `AUTHORED`, and adding the act marker to another agent's `AUTHORED`.
+/// CONTROLS (the updates the application makes): retiring that edge
+/// (`valid_to`), another `properties` key, and re-sourcing to the principal
+/// itself are admitted; a maintenance session is not judged.
+///
+/// Red with the UPDATE trigger held out: every refused shape updates 1 row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_point_onto_another_agent_is_refused_on_an_application_session(pool: PgPool) {
+    let (p, pg) = fixture::seed_agent_with_group(&pool, "aut-repoint-principal").await;
+    let (v, _) = fixture::seed_agent_with_group(&pool, "aut-repoint-victim").await;
+    let claim = fixture::seed_group_claim(&pool, p, pg, "a group claim the principal writes").await;
+    let own_authored = seed_edge(&pool, p, claim, "AUTHORED", none()).await;
+    let own_asserts = seed_edge(&pool, p, claim, "asserts", none()).await;
+    let victims = seed_edge(&pool, v, claim, "AUTHORED", none()).await;
+
+    let mut app = session(&pool, "epigraph_app", Some(p), &[pg]).await;
+    let r = update(
+        &mut app,
+        "UPDATE edges SET source_id = $2 WHERE id = $1",
+        own_authored,
+        v,
+    )
+    .await;
+    assert_aut02(&r, "re-sourcing the principal's AUTHORED edge to another agent");
+    let r = update(
+        &mut app,
+        "UPDATE edges SET relationship = 'AUTHORED', source_id = $2 WHERE id = $1",
+        own_asserts,
+        v,
+    )
+    .await;
+    assert_aut02(&r, "turning an asserts edge into another agent's AUTHORED");
+    let r = update(
+        &mut app,
+        "UPDATE edges SET properties = properties || \
+             jsonb_build_object('supersede_act', 'supersede_claim', 'by', $2::text) \
+          WHERE id = $1",
+        victims,
+        v,
+    )
+    .await;
+    assert_aut02(&r, "adding the act marker to another agent's AUTHORED edge");
+
+    // CONTROLS: each updates the one row (the premise that row security lets
+    // the principal write these edges at all, so the refusals are the guard's).
+    for (sql, edge, to, what) in [
+        (
+            "UPDATE edges SET valid_to = now() WHERE id = $1 AND $2::uuid IS NOT NULL",
+            victims,
+            v,
+            "retiring another agent's AUTHORED edge",
+        ),
+        (
+            "UPDATE edges SET properties = properties || \
+                 jsonb_build_object('note', $2::text) WHERE id = $1",
+            victims,
+            v,
+            "another properties key",
+        ),
+        (
+            "UPDATE edges SET source_id = $2 WHERE id = $1",
+            own_asserts,
+            p,
+            "an asserts edge re-sourced to the principal (not AUTHORED)",
+        ),
+        (
+            "UPDATE edges SET relationship = 'AUTHORED', source_id = $2 WHERE id = $1",
+            own_asserts,
+            p,
+            "(b) an edge turned into the principal's own AUTHORED",
+        ),
+    ] {
+        let r = update(&mut app, sql, edge, to).await;
+        assert!(matches!(r, Ok(1)), "{what}: expected 1 row updated, got {r:?}");
+    }
+    release(app).await;
+
+    let mut maint = session(&pool, "epigraph_maintenance", Some(p), &[pg]).await;
+    let r = update(
+        &mut maint,
+        "UPDATE edges SET source_id = $2 WHERE id = $1",
+        own_authored,
+        v,
+    )
+    .await;
+    assert!(matches!(r, Ok(1)), "(a) a maintenance re-point: {r:?}");
+    release(maint).await;
+
+    let sources: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT source_id FROM edges WHERE id = ANY($1) ORDER BY source_id",
+    )
+    .bind(vec![own_authored, own_asserts])
+    .fetch_all(&pool)
+    .await
+    .expect("read back");
+    assert!(sources.iter().all(|s| *s == p), "every update was rolled back");
+}
+
 /// The undo runbook drops the guard (twice is a no-op), after which the
 /// forged edge of the first test is written.
 #[sqlx::test(migrations = "../../migrations")]
@@ -415,13 +558,15 @@ async fn the_undo_drops_the_guard_and_is_idempotent(pool: PgPool) {
         sqlx::raw_sql(undo).execute(&pool).await.expect("undo");
     }
     let present: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'edges_authored_source_guard') \
+        "SELECT EXISTS (SELECT 1 FROM pg_trigger \
+                         WHERE tgname IN ('edges_authored_source_guard', \
+                                          'edges_authored_source_guard_update')) \
              OR to_regprocedure('public.epigraph_edges_authored_source_guard()') IS NOT NULL",
     )
     .fetch_one(&pool)
     .await
     .expect("catalog");
-    assert!(!present, "the trigger and its function are gone");
+    assert!(!present, "both triggers and their function are gone");
 
     let mut app = session(&pool, "epigraph_app", Some(p), &[pg]).await;
     let r = insert(&mut app, (other, "agent"), claim, "AUTHORED", none()).await;

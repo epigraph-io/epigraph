@@ -9,7 +9,8 @@
 -- paths write the same shapes.
 --
 -- WHAT GOES: the database's refusal (AUT02) of an `AUTHORED` edge an
--- application session inserts from an agent it does not write as. The
+-- application session inserts, or re-points onto, an agent it does not
+-- write as. The
 -- application's generic edge writers still refuse the relationship, but a
 -- writer that skips that check (the staged promote, a raw INSERT on the
 -- application role) can again credit any agent it can name.
@@ -25,5 +26,6 @@
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 DROP TRIGGER IF EXISTS edges_authored_source_guard ON public.edges;
+DROP TRIGGER IF EXISTS edges_authored_source_guard_update ON public.edges;
 DROP FUNCTION IF EXISTS public.epigraph_edges_authored_source_guard();
 COMMIT;

@@ -76,10 +76,20 @@
 -- cannot read exactly as one whose author differs. `refusal_codes.rs`
 -- registers AUT02 as a guard refusal (REST 403, MCP the coded text).
 --
--- INSERT only. An UPDATE of an existing edge's endpoints or relationship is
--- not checked here: an agent-sourced edge onto a public claim is world-owned
--- (administrative, 120), and the re-points that move edges are the
--- maintenance cascades'.
+-- INSERT AND RE-POINT. A second row trigger on the same function,
+-- `edges_authored_source_guard_update`, judges an UPDATE that turns a row
+-- into, or moves, a guarded `AUTHORED` edge: one that changes `source_id`,
+-- `source_type`, `target_id`, `target_type` or `relationship`, or the value
+-- of `properties->'supersede_act'` (the act marker). An agent-sourced edge
+-- onto a GROUP claim is owned by that group's writers, so without it a
+-- principal could insert its own edge (arm b) and then re-source it to any
+-- agent, or turn an `asserts` edge into another agent's `AUTHORED`. The
+-- updates the application makes to an edge it owns (`valid_to`, the other
+-- `properties` keys, the signature and tenancy columns) change none of these
+-- and do not fire it (`IS DISTINCT FROM` in its WHEN clause, so a no-op
+-- `SET source_id = source_id` touch does not either). The re-point cascades
+-- that move edges between claims exclude agent authorship and run on the
+-- maintenance session, arm (a).
 --
 -- Shape: plpgsql, SECURITY INVOKER, `SET search_path = pg_catalog, pg_temp`
 -- (271's rule), every name schema-qualified; EXECUTE revoked from PUBLIC (a
@@ -97,6 +107,7 @@
 -- ===================================================================
 -- UNDO: docs/runbooks/391-undo.sql
 --   DROP TRIGGER IF EXISTS edges_authored_source_guard ON public.edges;
+--   DROP TRIGGER IF EXISTS edges_authored_source_guard_update ON public.edges;
 --   DROP FUNCTION IF EXISTS public.epigraph_edges_authored_source_guard();
 -- No rows, tables or policies change here.
 -- **Applied to throwaway databases only, NOT to any deployed database.**
@@ -168,7 +179,7 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION public.epigraph_edges_authored_source_guard() FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_edges_authored_source_guard() IS
-    'Migration 391 (backlog 5fb527c4): an application session inserts an AUTHORED edge only '
+    'Migration 391 (backlog 5fb527c4): an application session inserts or re-points an AUTHORED edge only '
     'from its principal, an agent it operates, the target claim''s own author, or as a '
     'supersession''s act edge; AUT02 (42501) otherwise. See the migration header.';
 
@@ -177,4 +188,20 @@ CREATE TRIGGER edges_authored_source_guard
     BEFORE INSERT ON public.edges
     FOR EACH ROW
     WHEN (pg_catalog.upper(NEW.relationship) = 'AUTHORED' AND NEW.relationship <> 'authored')
+    EXECUTE FUNCTION public.epigraph_edges_authored_source_guard();
+
+-- The re-point half (section 2, "INSERT AND RE-POINT"): the same check on an
+-- UPDATE that moves or re-marks a guarded edge, and on no other UPDATE.
+DROP TRIGGER IF EXISTS edges_authored_source_guard_update ON public.edges;
+CREATE TRIGGER edges_authored_source_guard_update
+    BEFORE UPDATE OF source_id, source_type, target_id, target_type, relationship, properties
+    ON public.edges
+    FOR EACH ROW
+    WHEN (pg_catalog.upper(NEW.relationship) = 'AUTHORED' AND NEW.relationship <> 'authored'
+          AND (NEW.source_id IS DISTINCT FROM OLD.source_id
+               OR NEW.source_type IS DISTINCT FROM OLD.source_type
+               OR NEW.target_id IS DISTINCT FROM OLD.target_id
+               OR NEW.target_type IS DISTINCT FROM OLD.target_type
+               OR NEW.relationship IS DISTINCT FROM OLD.relationship
+               OR (NEW.properties -> 'supersede_act') IS DISTINCT FROM (OLD.properties -> 'supersede_act')))
     EXECUTE FUNCTION public.epigraph_edges_authored_source_guard();
