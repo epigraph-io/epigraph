@@ -232,10 +232,25 @@ team-or-private, where it used to write public:
   the legacy `*_privacy` policies, the insert is **refused**: those policies admitted it only
   because it was public. Owner ruling (2026-11-05): keep the private default. The host must
   send `visibility` or get a membership before this deploys
-  (`host_writer_packets_armed.rs` Q0 pins the refusal). The same holds for the egress
-  REVOKE: an admin client's standing `claims:admin` token with no HG membership gets 404 on
-  a private approval (R1). An approval that must stay revocable that way has to be sent
-  `public`.
+  (`host_writer_packets_armed.rs` Q0 pins the refusal). The host's telemetry writes (its
+  recorder and its mirror) name a team explicitly (`visibility: "team"` and a `group_id`) when
+  the host is configured with a telemetry group.
+* **Egress approvals from the host (amended 2026-11-30, backlog d1d7d0af).** This section used
+  to say that the egress REVOKE has the same problem (an admin client's standing
+  `claims:admin` token with no HG membership gets 404 on a private approval, R1), so an
+  approval that must stay revocable that way had to be sent `public`. That no longer holds,
+  and approvals are **not** sent `public`:
+  * Since the host moved egress approval to a host-local approvals table, a `policy:network`
+    approval claim is an **audit record only**. The host's approve command writes the local
+    approval row first, and its egress proxy admits an endpoint from those rows alone, never
+    from a claim. A failed audit-claim write does not undo the approval.
+  * The approval claim names no `visibility` (it is not telemetry), so it lands on the
+    default placement: **private in HG**.
+  * **Revocation is host-local.** The host's revoke command (`/revokedomain`) revokes the local
+    row, and the proxy drops the endpoint on its next refresh. The claim side is best effort:
+    with the admin client, the host also removes `policy:active` from the audit claims, and
+    keeps the claims as the record. A 404 there leaves the audit label stale. It does not
+    leave egress open.
 * The `ingest_git` / `ingest_literature` CLIs post to `/submit`, so they now default to
   team/private too.
 * **The operator `ingest-document` CLI** now defaults to team/private for its acting agent, the
