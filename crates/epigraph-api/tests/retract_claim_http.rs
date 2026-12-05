@@ -539,8 +539,10 @@ async fn a_retracting_claim_the_caller_cannot_see_or_write_is_refused(pool: PgPo
 ///   claim the session cannot write (FA04);
 /// * the shape CHECK refuses a retraction record on a CURRENT row;
 /// * the deferral definer's `retraction` arm (CX03) refuses a deferral for a
-///   claim that carries no retraction record, so nobody can make the replay
-///   invalidate BBAs on a claim it did not retract.
+///   claim that carries no retraction record, and one for a recorded
+///   retraction from a session that does not write the retracted claim, so
+///   nobody can make the replay invalidate BBAs on a claim it did not
+///   retract, nor record a deferral for another writer's retraction.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_database_stamps_and_guards_the_record_and_the_deferral(pool: PgPool) {
     let state = app_role_state(&pool).await;
@@ -649,7 +651,30 @@ async fn the_database_stamps_and_guards_the_record_and_the_deferral(pool: PgPool
     assert!(msg.starts_with("CX03:"), "{msg}");
     drop(tx);
 
-    // ...and admits one for the claim that does carry it.
+    // CX03: the record exists, but the session does not write the retracted
+    // claim (it only reads it: `x` is public). A bystander cannot record a
+    // deferral for someone else's retraction.
+    let ov = viewer(&pool, o).await;
+    let mut tx = state
+        .write_as(&ov, "retract-db-test")
+        .await
+        .expect("stamped");
+    let err = sqlx::query_scalar::<_, Uuid>(
+        "SELECT public.epigraph_record_cascade_deferral('retraction', $1, $2, $3, NULL, NULL, \
+                'test')",
+    )
+    .bind(o)
+    .bind(x)
+    .bind(y)
+    .fetch_one(&mut *tx)
+    .await
+    .expect_err("CX03 for a session that does not write the retracted claim");
+    let (code, msg) = sqlstate(err);
+    assert_eq!(code, "42501", "{msg}");
+    assert!(msg.starts_with("CX03:"), "{msg}");
+    drop(tx);
+
+    // ...and admits one for the claim that does carry it, from its writer.
     let mut tx = state
         .write_as(&v, "retract-db-test")
         .await
