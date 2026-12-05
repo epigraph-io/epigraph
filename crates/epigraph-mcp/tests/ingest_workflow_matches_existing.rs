@@ -1,0 +1,382 @@
+//! MCP `ingest_workflow` matches a reworded goal to the existing hierarchical
+//! workflow instead of minting a new lineage (backlog 1e56802f), as
+//! `store_workflow` does since backlog 5e54282f
+//! (`store_workflow_matches_existing.rs`). Both ask
+//! `epigraph_ingest_executor::matching_workflow_conn`.
+//!
+//! A recurring job that ingests its plan under a slightly reworded
+//! canonical_name and goal used to fork a fresh generation-0 lineage on every
+//! rewording, because only the store path matched.
+//!
+//! # How the paraphrase is made similar in a test process
+//!
+//! `McpEmbedder::with_generator` replaces the provider. The generator here
+//! ([`goal_vector`]) derives the vector from the goal's lower-cased words with
+//! a few stop words removed and the rest sorted, so two wordings of one goal
+//! embed to the SAME vector (cosine 1.0, the geometry a real embedder gives a
+//! close paraphrase), and an unrelated goal to a pseudo-random one (cosine
+//! near 0). The similarity itself is computed by pgvector over the stored
+//! `workflows.goal_embedding`, through the real `ingest_workflow`. The
+//! generator counts its calls, so the tests can assert when NO goal text was
+//! sent to the embedder.
+//!
+//! # Verified to fail
+//!
+//! On the code before this change the reworded ingest minted a second
+//! lineage (two rows, `matched_existing` absent from the response).
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+mod common;
+use common::*;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use epigraph_crypto::AgentSigner;
+use epigraph_ingest::common::schema::ThesisDerivation;
+use epigraph_ingest::workflow::schema::{Phase, Step, WorkflowSource};
+use epigraph_ingest::workflow::WorkflowExtraction;
+use epigraph_mcp::embed::McpEmbedder;
+use epigraph_mcp::types::IngestWorkflowParams;
+use epigraph_mcp::EpiGraphMcpFull;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const DIM: usize = 1536;
+const STOP_WORDS: [&str; 6] = ["the", "a", "an", "to", "on", "of"];
+
+/// A deterministic vector for `text` that depends only on its set of
+/// non-stop words (see the module docs). FNV-1a over the sorted words seeds an
+/// xorshift64 stream; each component is the stream's top 16 bits, centred.
+fn goal_vector(text: &str) -> Vec<f32> {
+    let lower = text.to_lowercase();
+    let mut words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty() && !STOP_WORDS.contains(w))
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in words.join(" ").bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut out = Vec::with_capacity(DIM);
+    for _ in 0..DIM {
+        h ^= h << 13;
+        h ^= h >> 7;
+        h ^= h << 17;
+        let top = u16::try_from(h >> 48).expect("the top 16 bits fit a u16");
+        out.push(f32::from(top) - 32_768.0);
+    }
+    out
+}
+
+/// Every goal text the generator was asked to embed.
+#[derive(Clone, Default)]
+struct GoalCalls {
+    goals: Arc<std::sync::Mutex<Vec<String>>>,
+    all: Arc<AtomicUsize>,
+}
+
+impl GoalCalls {
+    /// How many times `goal` was sent to the embedder.
+    fn of(&self, goal: &str) -> usize {
+        self.goals
+            .lock()
+            .expect("goal calls")
+            .iter()
+            .filter(|g| g.as_str() == goal)
+            .count()
+    }
+}
+
+async fn server_with_goal_embedder(
+    pool: &PgPool,
+) -> (EpiGraphMcpFull, epigraph_db::visibility::Viewer, GoalCalls) {
+    let calls = GoalCalls::default();
+    let seen = calls.clone();
+    let scoped = fixture::scoped_pool(pool).await;
+    let embedder = McpEmbedder::new(pool.clone(), None)
+        .with_scoped_pool(scoped.clone())
+        .with_generator(Arc::new(move |text: &str| {
+            seen.all.fetch_add(1, Ordering::SeqCst);
+            seen.goals
+                .lock()
+                .expect("goal calls")
+                .push(text.to_string());
+            Ok(goal_vector(text))
+        }));
+    let server = EpiGraphMcpFull::new(
+        pool.clone(),
+        AgentSigner::from_bytes(&[0x1Eu8; 32]).expect("signer"),
+        embedder,
+        false,
+    )
+    .with_scoped_pool(scoped);
+    let agent = server.server_agent_id().await.expect("server agent");
+    let viewer = epigraph_db::visibility::Viewer::resolve(pool, agent)
+        .await
+        .expect("viewer");
+    (server, viewer, calls)
+}
+
+fn extraction(canonical: &str, goal: &str) -> WorkflowExtraction {
+    WorkflowExtraction {
+        source: WorkflowSource {
+            canonical_name: canonical.to_string(),
+            goal: goal.to_string(),
+            generation: 0,
+            parent_canonical_name: None,
+            authors: vec![],
+            expected_outcome: None,
+            tags: vec![],
+            metadata: serde_json::json!({}),
+        },
+        thesis: Some(goal.to_string()),
+        thesis_derivation: ThesisDerivation::TopDown,
+        phases: vec![Phase {
+            title: "Body".to_string(),
+            summary: format!("body of {canonical}"),
+            steps: vec![Step {
+                compound: format!("check the queue depth for {canonical}"),
+                rationale: "the job reports it".to_string(),
+                operations: vec![],
+                generality: vec![1],
+                confidence: 0.8,
+                evidence_type: None,
+            }],
+        }],
+        relationships: vec![],
+    }
+}
+
+async fn ingest_raw(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    extraction: WorkflowExtraction,
+    embed: Option<bool>,
+    force_new: Option<bool>,
+) -> Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError> {
+    epigraph_mcp::tools::workflow_ingest::ingest_workflow(
+        server,
+        viewer,
+        IngestWorkflowParams {
+            extraction,
+            tenancy: None,
+            embed,
+            force_new,
+        },
+        None,
+    )
+    .await
+}
+
+async fn ingest(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    extraction: WorkflowExtraction,
+    embed: Option<bool>,
+    force_new: Option<bool>,
+) -> serde_json::Value {
+    let r = ingest_raw(server, viewer, extraction, embed, force_new)
+        .await
+        .expect("ingest_workflow");
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    first_text(&r)
+}
+
+async fn row_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM workflows")
+        .fetch_one(pool)
+        .await
+        .expect("count workflows")
+}
+
+async fn rows_named(pool: &PgPool, canonical: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM workflows WHERE canonical_name = $1")
+        .bind(canonical)
+        .fetch_one(pool)
+        .await
+        .expect("count rows")
+}
+
+/// A reworded goal under a new canonical_name lands on the existing lineage
+/// and stores nothing; `force_new` mints anyway; an unrelated goal mints; the
+/// identical ingest stays the ingest's own idempotent no-op.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reworded_ingest_matches_the_existing_lineage_unless_forced(pool: PgPool) {
+    let (server, viewer, _calls) = server_with_goal_embedder(&pool).await;
+    let tag = Uuid::new_v4().simple().to_string();
+    let name = format!("sync-health-{tag}");
+    let goal = format!("Check the health of the inbox sync {tag}");
+    let reworded_name = format!("inbox-sync-health-check-{tag}");
+    let reworded_goal = format!("Check inbox sync health {tag}");
+    let base = row_count(&pool).await;
+
+    let original = ingest(&server, &viewer, extraction(&name, &goal), None, None).await;
+    assert_eq!(original["matched_existing"], false, "{original}");
+    assert_eq!(row_count(&pool).await, base + 1);
+    let claims_before: i64 = sqlx::query_scalar("SELECT count(*) FROM claims")
+        .fetch_one(&pool)
+        .await
+        .expect("count claims");
+
+    // The rewording stores nothing and names the existing lineage's head.
+    let reworded = ingest(
+        &server,
+        &viewer,
+        extraction(&reworded_name, &reworded_goal),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(reworded["matched_existing"], true, "{reworded}");
+    assert_eq!(
+        reworded["workflow_id"], original["workflow_id"],
+        "{reworded}"
+    );
+    assert_eq!(reworded["canonical_name"], name.as_str(), "{reworded}");
+    assert_eq!(reworded["goal"], goal.as_str(), "{reworded}");
+    assert_eq!(reworded["claims_ingested"], 0, "{reworded}");
+    assert_eq!(reworded["already_ingested"], false, "{reworded}");
+    assert!(
+        reworded["similarity"].as_f64().unwrap_or(0.0) >= 0.9,
+        "{reworded}"
+    );
+    let hint = reworded["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("improve_workflow_hierarchy")
+            && hint.contains(&name)
+            && hint.contains("ingest_workflow"),
+        "{hint}"
+    );
+    assert_eq!(row_count(&pool).await, base + 1, "no lineage was minted");
+    assert_eq!(rows_named(&pool, &reworded_name).await, 0);
+    let claims_after: i64 = sqlx::query_scalar("SELECT count(*) FROM claims")
+        .fetch_one(&pool)
+        .await
+        .expect("count claims");
+    assert_eq!(claims_after, claims_before, "no claim was written");
+
+    // The identical ingest is the ingest's own no-op, not a match.
+    let again = ingest(&server, &viewer, extraction(&name, &goal), None, None).await;
+    assert_eq!(again["matched_existing"], false, "{again}");
+    assert_eq!(again["already_ingested"], true, "{again}");
+    assert_eq!(again["workflow_id"], original["workflow_id"], "{again}");
+    assert_eq!(row_count(&pool).await, base + 1);
+
+    // force_new mints the rewording as its own lineage.
+    let forced = ingest(
+        &server,
+        &viewer,
+        extraction(&reworded_name, &reworded_goal),
+        None,
+        Some(true),
+    )
+    .await;
+    assert_eq!(forced["matched_existing"], false, "{forced}");
+    assert_ne!(forced["workflow_id"], original["workflow_id"], "{forced}");
+    assert_eq!(rows_named(&pool, &reworded_name).await, 1);
+    assert_eq!(row_count(&pool).await, base + 2);
+
+    // An unrelated goal is a new lineage without force_new.
+    let unrelated = ingest(
+        &server,
+        &viewer,
+        extraction(
+            &format!("cert-rotation-{tag}"),
+            &format!("Rotate the TLS certificates on the proxy {tag}"),
+        ),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(unrelated["matched_existing"], false, "{unrelated}");
+    assert_eq!(row_count(&pool).await, base + 3);
+}
+
+/// No goal text reaches the embedder for an ingest that cannot match: one of
+/// an existing canonical_name (a re-ingest), or one with `embed: false`.
+/// `embed: false` therefore also mints, never matches. An explicit
+/// `parent_canonical_name` names its lineage and is never redirected.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_that_cannot_match_sends_no_goal_to_the_embedder(pool: PgPool) {
+    let (server, viewer, calls) = server_with_goal_embedder(&pool).await;
+    let tag = Uuid::new_v4().simple().to_string();
+    let name = format!("nightly-digest-{tag}");
+    let goal = format!("Summarize the nightly digest of open items {tag}");
+    let original = ingest(&server, &viewer, extraction(&name, &goal), None, None).await;
+    assert_eq!(original["matched_existing"], false, "{original}");
+    let after_first = calls.of(&goal);
+    assert!(after_first >= 1, "the first ingest embedded its goal");
+
+    // A re-ingest of the existing name: no goal embedding for a match.
+    let again = ingest(&server, &viewer, extraction(&name, &goal), None, None).await;
+    assert_eq!(again["already_ingested"], true, "{again}");
+    assert_eq!(
+        calls.of(&goal),
+        after_first,
+        "a re-ingest of an existing name sent its goal to the embedder"
+    );
+
+    // embed:false under a new name with a reworded goal: no embedder call at
+    // all, and so no match; a new lineage.
+    let quiet_name = format!("nightly-digest-quiet-{tag}");
+    let quiet_goal = format!("Summarize nightly digest of open items {tag}");
+    let total_before = calls.all.load(Ordering::SeqCst);
+    let quiet = ingest(
+        &server,
+        &viewer,
+        extraction(&quiet_name, &quiet_goal),
+        Some(false),
+        None,
+    )
+    .await;
+    assert_eq!(quiet["matched_existing"], false, "{quiet}");
+    assert_eq!(rows_named(&pool, &quiet_name).await, 1);
+    assert_eq!(
+        calls.all.load(Ordering::SeqCst),
+        total_before,
+        "embed:false sent text to the embedder"
+    );
+
+    // A fork that names its parent lineage is never redirected.
+    let fork_name = format!("nightly-digest-fork-{tag}");
+    let mut fork = extraction(
+        &fork_name,
+        &format!("Summarize the nightly digest of open items {tag}"),
+    );
+    fork.source.generation = 1;
+    fork.source.parent_canonical_name = Some(name.clone());
+    let forked = ingest(&server, &viewer, fork, None, None).await;
+    assert_eq!(forked["matched_existing"], false, "{forked}");
+    assert_eq!(rows_named(&pool, &fork_name).await, 1);
+}
+
+/// A request the ingest itself refuses is refused, never answered with a
+/// match: an author `agent_id` (workflow authors are name-derived only).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_request_is_not_answered_with_a_match(pool: PgPool) {
+    let (server, viewer, _calls) = server_with_goal_embedder(&pool).await;
+    let tag = Uuid::new_v4().simple().to_string();
+    let name = format!("backup-check-{tag}");
+    let goal = format!("Verify the nightly backup restored cleanly {tag}");
+    ingest(&server, &viewer, extraction(&name, &goal), None, None).await;
+
+    let mut bad = extraction(
+        &format!("backup-check-reworded-{tag}"),
+        &format!("Verify nightly backup restored cleanly {tag}"),
+    );
+    bad.source.authors = serde_json::from_value(serde_json::json!([
+        {"name": "A Designer", "agent_id": Uuid::new_v4().to_string()}
+    ]))
+    .expect("authors");
+    let refused = ingest_raw(&server, &viewer, bad, None, None).await;
+    assert!(
+        refused.is_err(),
+        "an agent_id author must be refused, not matched: {refused:?}"
+    );
+}

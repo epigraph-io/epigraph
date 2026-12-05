@@ -125,6 +125,7 @@ impl World {
                 extraction: extraction(&self.canonical, steps),
                 tenancy: Some(common::public_tenancy_for(&self.viewer)),
                 embed: None,
+                force_new: None,
             },
             Some(&self.token),
         )

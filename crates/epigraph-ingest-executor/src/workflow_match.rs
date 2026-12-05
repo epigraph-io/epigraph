@@ -1,7 +1,11 @@
 //! Matching a reworded goal to an existing hierarchical workflow, shared by
 //! both store transports (backlog 51d599a9): MCP `store_workflow`
 //! (`epigraph-mcp/src/tools/workflows.rs`) and REST `POST /api/v1/workflows`
-//! (`epigraph-api/src/routes/workflows.rs::store_workflow`).
+//! (`epigraph-api/src/routes/workflows.rs::store_workflow`), and by both
+//! ingest transports (backlog 1e56802f): MCP `ingest_workflow`
+//! (`epigraph-mcp/src/tools/workflow_ingest.rs`) and REST
+//! `POST /api/v1/workflows/ingest`, for an ingest that would start a new
+//! lineage (no `parent_canonical_name`).
 //!
 //! The rule was written for MCP `store_workflow` (backlog 5e54282f): a goal
 //! whose embedding is at or above [`STORE_WORKFLOW_MATCH_THRESHOLD`] cosine
@@ -53,6 +57,32 @@ impl WorkflowGoalMatch {
             self.canonical_name
         )
     }
+}
+
+/// Whether `canonical_name` already names a workflow lineage, readable or
+/// not: a head the stamp sees, or rows under the name it cannot see. The same
+/// check [`matching_workflow_conn`] makes before it searches, exposed so an
+/// ingest entry point (`ingest_workflow` on both transports, backlog
+/// 1e56802f) can ask it BEFORE it embeds the goal: an ingest of an existing
+/// name is the ingest's own business (a re-ingest, a new generation), never a
+/// match, so it sends no goal text to the embedder for one. That keeps a row's
+/// embed opt-out (migration 382) honoured by a re-ingest that passed no
+/// `embed: false`, and spares a recurring re-ingest an embedder call.
+///
+/// Runs on `conn`, a transaction stamped from the caller; it writes nothing.
+///
+/// # Errors
+/// A database error from either read.
+pub async fn lineage_name_taken_conn(
+    conn: &mut sqlx::PgConnection,
+    canonical_name: &str,
+) -> Result<bool, DbError> {
+    Ok(
+        WorkflowRepository::head_by_canonical(&mut *conn, canonical_name)
+            .await?
+            .is_some()
+            || WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, canonical_name).await?,
+    )
 }
 
 /// The live (not retired, `truth_value >= 0.3`) hierarchical workflow LINEAGE HEAD whose
