@@ -20,7 +20,9 @@ use axum::routing::get;
 use axum::Router;
 use uuid::Uuid;
 
-use self::claim_view::{compose, og_for_claim, og_generic, ClaimView, EdgeEvidenceRow, Og};
+use self::claim_view::{
+    compose, og_for_claim, og_generic, ClaimView, EdgeEvidenceRow, Og, RawLensQuery,
+};
 use self::search_view::{Mode, RawSearchQuery, SearchOutcome, SearchParams};
 use self::vocab::{fmt_count, fmt_datetime, fmt_prob};
 use crate::auth::{Caller, PageCtx, SignedIn};
@@ -274,8 +276,9 @@ impl ClaimPage {
         fmt_prob(self.betp())
     }
 
+    /// The displayed truth value (lensed when the reader picked a lens).
     fn truth(&self) -> Option<f64> {
-        self.view.claim.truth_value.filter(|t| t.is_finite())
+        self.view.displayed_truth()
     }
 
     /// `(key, title, section)` for the two edge-based evidence lists.
@@ -306,6 +309,7 @@ async fn claim(
     State(state): State<AppState>,
     caller: Caller,
     Path(raw): Path<String>,
+    Query(raw_lens): Query<RawLensQuery>,
 ) -> Result<Html<String>, AppError> {
     let id = parse_claim_id(&raw)?;
     let canonical = state.links.absolute(&state.links.claim(id));
@@ -321,8 +325,9 @@ async fn claim(
         });
     }
 
+    let lens = raw_lens.parse()?;
     let api = caller.api(&state);
-    let view = compose(&api, &state.links, id).await?;
+    let view = compose(&api, &state.links, id, lens).await?;
     let og = og_for_claim(&view.claim, view.belief.get(), canonical);
     render(&ClaimPage {
         ctx: caller.ctx,

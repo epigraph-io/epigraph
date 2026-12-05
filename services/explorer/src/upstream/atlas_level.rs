@@ -120,15 +120,16 @@ pub struct Bundle {
 
 /// A claim of a leaf. Like the region and theme routes, it carries no
 /// belief value: no BetP until the evidence behind each claim is filed as
-/// stored edges (a later schema version).
+/// stored edges (a later schema version). Nor a colour value: the stored
+/// `truth_value` it used to carry mirrors the belief cache for a claim
+/// derived from evidence, so the kernel no longer serves it (backlog
+/// a4fc9750). A kernel that still sends it is ignored, as any unknown key.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ClaimNode {
     pub id: Uuid,
     pub label: String,
     pub x: f64,
     pub y: f64,
-    /// The colour value, as at the region and theme levels.
-    pub truth_value: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

@@ -20,8 +20,8 @@
 //!   not drawn. A W4 leaf is a SKELETON of claim nodes only. W3 still counted
 //!   its agents and evidence against the cap before it was written
 //!   ([`super::tree::resolve_tree`]);
-//! * **`truth_value`**: null (W4 reads no belief or truth column; the
-//!   nightly fills each claim's stored value as its colour).
+//! * **no claim value**: W4 reads no belief or truth column, and no stage
+//!   adds one (backlog a4fc9750 retired the stored `truth_value` colour).
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -214,7 +214,6 @@ pub fn level_documents_with_switch(
                             label: claim_label(text),
                             x,
                             y,
-                            truth_value: None,
                         }))
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
@@ -359,7 +358,7 @@ mod tests {
                 .collect();
             assert_eq!(claims, vec![c(1), c(2), c(3)]);
             assert_eq!(deep["nodes"][0]["label"], "claim number 1");
-            assert!(deep["nodes"][0]["truth_value"].is_null());
+            assert!(deep["nodes"][0].get("truth_value").is_none());
             assert_eq!(deep["edges"], serde_json::json!([]));
             match map {
                 AtlasMap::Team(t) => assert_eq!(root["map_group_id"], serde_json::json!(t)),

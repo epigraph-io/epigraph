@@ -320,29 +320,23 @@ const AGENT_RELATIONSHIPS: &[&str] = &["AUTHORED", "authored", "asserts"];
 /// them.
 #[derive(Clone, Copy)]
 pub(crate) struct ClaimValues {
-    /// Over the drawn `truth_value` (the colour value the leaf serves).
-    pub truth: fn(Option<f64>) -> Option<f64>,
     /// Over the drawn belief (which the leaf does not serve).
     pub belief: fn(Option<f64>) -> Option<f64>,
 }
 
 impl ClaimValues {
     /// Every value as drawn: what the committed fixtures use.
-    pub const AS_DRAWN: Self = Self {
-        truth: |t| t,
-        belief: |b| b,
-    };
+    pub const AS_DRAWN: Self = Self { belief: |b| b };
 }
 
 /// A leaf: claims, the agents that asserted them and their evidence, with
 /// `per_claim` claim-to-claim links per claim and `n_outgoing` outside
 /// target groups.
 ///
-/// `vary` maps each claim's drawn values before they are used (the identity
-/// for the committed fixtures): its `truth_value`, which the leaf serves as
-/// the colour value, and its belief, which the leaf never serves. A test can
-/// change either for every claim without moving the seeded stream, and so
-/// show that no edge weight depends on it.
+/// `vary` maps each claim's drawn belief before it is used (the identity for
+/// the committed fixtures); the leaf never serves it. A test can change it
+/// for every claim without moving the seeded stream, and so show that no
+/// edge weight depends on it.
 ///
 /// Returns the leaf and each claim's belief, in claim order.
 pub(crate) fn leaf_level(
@@ -369,12 +363,12 @@ pub(crate) fn leaf_level(
                 label: claim_label(rng),
                 x,
                 y,
-                truth_value: (vary.truth)(if rng.chance(0.05) {
-                    None
-                } else {
-                    Some(r4(rng.unit()))
-                }),
             };
+            // The draws of the retired colour value (backlog a4fc9750), kept
+            // so every other value of the committed fixtures is unchanged.
+            if !rng.chance(0.05) {
+                rng.unit();
+            }
             (
                 node,
                 (vary.belief)(if rng.chance(0.05) { None } else { Some(b) }),
@@ -732,12 +726,17 @@ pub fn worst_case_leaf() -> LevelDocument {
     let mut rng = Rng::new(0xA71A_5F01);
     let f = worst_frame(&mut rng);
     let claims: Vec<ClaimNode> = (0..MAX_LEAF_NODES)
-        .map(|_| ClaimNode {
-            id: rng.uuid(),
-            label: dense_text(&mut rng, MAX_LABEL_CHARS),
-            x: rng.unit() * 2.0 - 1.0,
-            y: rng.unit() * 2.0 - 1.0,
-            truth_value: Some(rng.unit()),
+        .map(|_| {
+            let node = ClaimNode {
+                id: rng.uuid(),
+                label: dense_text(&mut rng, MAX_LABEL_CHARS),
+                x: rng.unit() * 2.0 - 1.0,
+                y: rng.unit() * 2.0 - 1.0,
+            };
+            // The retired colour value's draw (backlog a4fc9750), kept so
+            // the rest of the worst case is unchanged.
+            rng.unit();
+            node
         })
         .collect();
     let ids: Vec<Uuid> = claims.iter().map(|c| c.id).collect();

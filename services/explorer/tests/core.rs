@@ -438,6 +438,147 @@ async fn claim_page_groups_outlinks_by_family_and_direction() {
     )));
 }
 
+/// Backlog a4fc9750: a reader-selected lens changes the displayed truth
+/// value. With `?frame_id=&perspective_id=` the claim page shows the BetP
+/// the kernel recomputes under that lens (`/claims/:id/belief/lensed`, with
+/// the reader's own bearer) and keeps the stored value beside it; without a
+/// lens the lensed read is never made and the stored value is shown. The
+/// BFF serves the same lens section. Half a lens is a 400.
+#[tokio::test]
+async fn a_reader_lens_changes_the_displayed_truth_value() {
+    const FRAME: &str = "c1c1c1c1-0000-4000-8000-0000000000c1";
+    const PERSPECTIVE: &str = "d2d2d2d2-0000-4000-8000-0000000000d2";
+    let app = spawn().await;
+    let sid = app.sign_in("tok");
+    mount_claim_page(&app, 3).await;
+    Mock::given(method("GET"))
+        .and(path(claim_path("/belief/lensed")))
+        .and(query_param("frame_id", FRAME))
+        .and(query_param("perspective_id", PERSPECTIVE))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "claim_id": CLAIM, "frame_id": FRAME, "perspective_id": PERSPECTIVE,
+            "belief": 0.2, "plausibility": 0.4, "pignistic_prob": 0.31
+        })))
+        .expect(2)
+        .mount(&app.upstream)
+        .await;
+
+    // No lens: the stored value (claim_json's 0.8), and no lensed read.
+    let res = app.get_as(&format!("/explorer/claim/{CLAIM}"), &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("<dt>Truth value</dt>"), "{}", res.body);
+    assert!(res.body.contains("<span class=\"num\">0.80</span>"));
+    assert!(!res.body.contains("under your lens"));
+    assert!(
+        !upstream_paths(&app)
+            .await
+            .iter()
+            .any(|p| p.ends_with("/belief/lensed")),
+        "a lensed read without a lens"
+    );
+
+    // The reader's lens: the recomputed value is the displayed one.
+    let q = format!("frame_id={FRAME}&perspective_id={PERSPECTIVE}");
+    let res = app
+        .get_as(&format!("/explorer/claim/{CLAIM}?{q}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(
+        res.body
+            .contains("<dd data-lensed-truth><span class=\"num\">0.31</span>"),
+        "the lensed value is not the displayed truth value: {}",
+        res.body
+    );
+    assert!(res.body.contains("Stored truth value"));
+    assert!(res.body.contains("<span class=\"num\">0.80</span>"));
+    assert!(res.body.contains(&format!("value=\"{PERSPECTIVE}\"")));
+
+    let res = app
+        .get_as(&format!("/explorer/bff/claim/{CLAIM}?{q}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let lens = &res.json()["lens"];
+    assert_eq!(lens["frame_id"], FRAME);
+    assert_eq!(lens["perspective_id"], PERSPECTIVE);
+    assert_eq!(lens["value"]["status"], "ok");
+    assert_eq!(lens["value"]["data"]["pignistic_prob"], 0.31);
+
+    let res = app
+        .get_as(
+            &format!("/explorer/claim/{CLAIM}?frame_id={FRAME}&perspective_id="),
+            &sid,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+}
+
+/// Backlog a4fc9750: when the kernel cannot answer the reader's lens (the
+/// lensed read is a 404, e.g. a frame or perspective the reader cannot see,
+/// or a 5xx), the lensed truth value is a dash and the section says why. The
+/// stored value is never shown under the "under your lens" label, and the
+/// rest of the page still renders.
+#[tokio::test]
+async fn an_unanswered_lens_shows_no_value_never_the_stored_one() {
+    const FRAME: &str = "c1c1c1c1-0000-4000-8000-0000000000c1";
+    const PERSPECTIVE: &str = "d2d2d2d2-0000-4000-8000-0000000000d2";
+    for status in [404_u16, 500] {
+        let app = spawn().await;
+        let sid = app.sign_in("tok");
+        mount_claim_page(&app, 2).await;
+        Mock::given(method("GET"))
+            .and(path(claim_path("/belief/lensed")))
+            .and(query_param("frame_id", FRAME))
+            .and(query_param("perspective_id", PERSPECTIVE))
+            .and(header("authorization", "Bearer tok"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(json!({"error": "NotFound", "message": "not found"})),
+            )
+            .expect(2)
+            .mount(&app.upstream)
+            .await;
+
+        let q = format!("frame_id={FRAME}&perspective_id={PERSPECTIVE}");
+        let res = app
+            .get_as(&format!("/explorer/claim/{CLAIM}?{q}"), &sid)
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{status}: {}", res.body);
+        assert!(
+            res.body
+                .contains("<dd data-lensed-truth><span class=\"num\">\u{2014}</span></dd>"),
+            "an unanswered lens ({status}) must show a dash with no meter, \
+             not the stored value: {}",
+            res.body
+        );
+        assert!(
+            !res.body
+                .contains("<dd data-lensed-truth><span class=\"num\">0.80</span>"),
+            "the stored value was passed off as the lensed one ({status})"
+        );
+        assert!(res.body.contains("Stored truth value"), "{status}");
+        let lens_note = res
+            .body
+            .split_once("Clear the lens</a></p>")
+            .and_then(|(_, rest)| rest.split_once("<form class=\"claim-lens"))
+            .map(|(note, _)| note)
+            .unwrap_or_else(|| panic!("no lens section ({status}): {}", res.body));
+        assert!(
+            lens_note.contains("<p class=\"section-unavailable\">"),
+            "an unanswered lens ({status}) must say the lensed value is unavailable: {}",
+            res.body
+        );
+
+        let res = app
+            .get_as(&format!("/explorer/bff/claim/{CLAIM}?{q}"), &sid)
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{status}: {}", res.body);
+        let lens = &res.json()["lens"];
+        assert_eq!(lens["value"]["status"], "unavailable", "{status}");
+        assert!(lens["value"]["data"].is_null(), "{status}");
+    }
+}
+
 /// Fewer edges than `total_edges` is not, on its own, truncation: `/ego`
 /// counts `total_edges` inside its viewer-filtered read and reserves
 /// `truncated` for its degree cap. Raising the notice anyway offered a dead
