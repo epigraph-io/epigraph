@@ -1585,7 +1585,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Retire a claim as RETRACTED by a current claim (retracted_by); no new content, no supersedes. Records retired_kind=retraction and a retracted_by edge with your reason. Needs claims:write and write authority over its group, or claims:admin. Cascade deferred. Details: docs/architecture/mcp-tool-reference.md#retract_claim"
+        description = "Retire a claim as RETRACTED by a current claim (retracted_by); no new content, no supersedes. Records retired_kind=retraction and a retracted_by edge with your reason. Needs claims:write and write authority over its group, or claims:admin. Details: docs/architecture/mcp-tool-reference.md#retract_claim"
     )]
     async fn retract_claim(
         &self,

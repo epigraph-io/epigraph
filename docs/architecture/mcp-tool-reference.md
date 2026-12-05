@@ -609,21 +609,27 @@ The retracting claim is untouched, and no claim is created.
 either claim missing or unreadable (both answered `claim <id> not found`, so
 the answer is no existence oracle); the claim already retired; the retracting
 claim not current; the retracting claim neither public nor in a group the
-caller writes (FA04: the record would publish its id to every reader of the
-retracted claim).
+acting session writes (FA04). The acting session is the caller's, or on the
+`claims:admin` borrow this server agent's stamp, so a borrowing caller may name
+a private claim it can only read when the server agent writes its group.
 
 **Who may.** Scope `claims:write`, and write authority over the group that
 owns the retracted claim (admin or writer membership; authorship alone is not
-enough), or `claims:admin` for any claim the caller can read. A readable claim
-the caller may not retire is refused with `data.error = "not_owner"`,
-`data.rule = "not_claim_writer"`. A `claims:admin` caller on a claim it does
-not write acts on this server agent's stamp, as `supersede_claim` does.
+enough), or `claims:admin` for a claim the caller can read in a group this
+server agent writes. A readable claim the caller may not retire is refused
+with `data.error = "not_owner"`, `data.rule = "not_claim_writer"`. A
+`claims:admin` caller on a claim it does not write acts on this server agent's
+stamp, as `supersede_claim` does. The HTTP twin has no borrow: it acts on the
+caller's own stamp, so there `claims:admin` does not reach a claim in a group
+the caller does not write (as for `supersede` and `mark_duplicate`); use this
+tool for that case.
 
 **The cascade** (cause `retraction`) is administrative: the mass functions
 the retracted claim's outgoing edges contributed to current claims are
 invalidated and those claims' belief re-derived (nothing moves, nothing is
-re-minted). A request-serving server reports `cascade.status = "deferred"`;
-the replay timer applies it.
+re-minted). A server that holds the maintenance connection applies it with
+the act; one that does not reports `cascade.status = "deferred"`, and the
+replay timer applies it.
 
 **Reading it back.** `get_claim` on a retracted claim returns
 `is_current = false` and a `retirement` object: `kind` (`"retraction"`),
