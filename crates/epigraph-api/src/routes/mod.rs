@@ -1251,6 +1251,10 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/belief/all-scopes",
             get(belief::all_scopes_belief),
         )
+        .route(
+            "/api/v1/claims/:id/belief/lensed",
+            get(belief::get_lensed_belief),
+        )
         .route("/api/v1/perspectives", get(perspective::list_perspectives))
         .route(
             "/api/v1/perspectives/:id",
@@ -1899,6 +1903,10 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/claims/:id/belief/all-scopes",
             get(belief::all_scopes_belief),
+        )
+        .route(
+            "/api/v1/claims/:id/belief/lensed",
+            get(belief::get_lensed_belief),
         )
         .route("/api/v1/perspectives", get(perspective::list_perspectives))
         .route(
