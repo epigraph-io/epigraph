@@ -202,10 +202,16 @@
 //! claim-derived rows follow the claim through the propagation trigger; the
 //! definer re-meets the edges on the claims' evidence, never widening one.
 //!
-//! Nothing is refolded after it: a cached belief, scoped fold or Beta track
-//! built for the wider audience admits only what that audience reads, so it
-//! leaks nothing to a narrower one. (It may under-use evidence the narrower
-//! audience could now admit; the claim's next ordinary recompute folds it.)
+//! Nothing is refolded after it. For `to: group` (public to the owning group)
+//! a cached belief, scoped fold or Beta track built for the wider audience
+//! admits only what that audience reads, so it leaks nothing to the narrower
+//! one. (It may under-use evidence the narrower audience could now admit; the
+//! claim's next ordinary recompute folds it.) `to: private` (team to home) is
+//! not a pure narrowing of every row: the home group's readers need not be a
+//! subset of the team's, so a team-stamped row the claim carries home that the
+//! person did not write (a teammate's evidence or trace, a fold over them)
+//! becomes readable to a home reader outside the team
+//! (`docs/tenancy/share-with-team.md` section 4.5).
 
 use std::collections::{HashMap, HashSet};
 

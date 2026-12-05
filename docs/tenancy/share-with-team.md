@@ -457,8 +457,8 @@ The roles:
 | share private → team | a **human** (R1) who is a live admin of the home group (in practice, the human whose personal group it is) and who writes the target by **own** membership (`via = 'own'`) | author **or** home admin; the target is any team in `epigraph_writable_teams(caller)`, including `via = 'operator'`. An operated agent passed until migration 242, which refuses it (`refused_not_human`) and takes the target by `via = 'own'` only; the author arm remains. |
 | move A → B | a **human** (R1) with its own live admin membership of A and writer membership of B; refused when `readers_losing > 0` (R2) | not app-callable |
 | publicize | a **human** (R1) with its own live admin membership of the owning group (D-V2) | D-V2; since migration 242 an operated agent is refused (`refused_not_human`), an unlinked agent is not yet |
-| undo a publicize | inside the window (R3): a **human** live admin of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | none |
-| undo a share or move | inside the window (R7): a **human** live admin of the source group (home, or team A); refused if anyone outside that group has built on it (R8). After the window, or when refused: maintenance only (`reown-reverse`), which keeps attached claims in the team (R4). | none |
+| undo a publicize | inside the window (R3): the **person** who publicized, on their own claims, with a live membership (any role; admin is not required) of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | `narrow_claims` with `to: group` (migration 396, row below) |
+| undo a share or move | undo a share, inside the window (R7): the **person** who shared, on their own claims, back to their home group (no admin role of the team is required); refused if anyone outside the home group has built on it (R8). A move is not app-callable, so neither is its undo. After the window, or when refused: maintenance only (`reown-reverse`), which keeps attached claims in the team (R4). | share: `narrow_claims` with `to: private` (migration 396, row below); move: none |
 | narrow own claims (`narrow_claims`, migration 396) | a **person** (a human principal, not an operated agent) on a claim it wrote or an agent it operates wrote; `group` (public → its owning group) needs a live membership of that group, `private` (team → home) goes to the caller's home group; admitted when `readers_losing = 0`, or inside the undo window of the caller's own act naming the claim, unless built on (R8) | claims only, one call of up to 500 ids, all or nothing |
 
 * **Operated agents (verified at `55b524f37`).** 206's classification together with
@@ -561,8 +561,17 @@ The roles:
     future opens nothing.
   * **Dependent rows** narrow with the claim through 070 arm (d); the edges on the claims'
     evidence are re-met by the act (declared edges by 284's rule; an edge off its meet keeps
-    the intersection of its tuple and the new meet). Nothing is widened, and nothing is refolded
-    (a value folded for the wider audience leaks nothing to a narrower one).
+    the intersection of its tuple and the new meet). Nothing is refolded.
+  * **What "narrowing" guarantees per direction.** `to: group` (public → the owning group) is a
+    pure narrowing: the group's readers are a subset of the public audience, so no row is
+    widened and a value folded for the wider audience leaks nothing to the narrower one.
+    `to: private` (team → home) is a narrowing for the claim's audience, but the home group's
+    readers need not be a subset of the team's (an agent with its own membership of the
+    person's home group that does not read the team). Rows the claim carries from the team to
+    home that the person did not write (a teammate's evidence or trace R8 does not see, a
+    cached fold over the team's evidence) become readable to such an agent. The undo window
+    bounds this to what was added while the claim was in the team; when that matters, the
+    operator's `regroup-claims` is the alternative.
 * **Private → team** is a narrowing only for readers of the home group who are not in the team.
   A personal group's readers are the human and its role-attached agents. The human must write
   the target (R1), so the set is normally empty. When it is not, R2 applies. Open question 20
