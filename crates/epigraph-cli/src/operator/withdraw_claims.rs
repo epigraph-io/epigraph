@@ -69,13 +69,20 @@
 //! record is stamped reverted, in one statement; any other claim is HELD and
 //! named. Then the deleted BBA rows of revived claims (an edge whose source
 //! is current again) are re-inserted from their images where their id and
-//! key are still free ([`crate::k10_retro::reinsert_rows`]), one
+//! key are still free ([`crate::k10_retro::reinsert_rows`]). A holder that
+//! got a row back but whose cache the compare-and-set below would not put
+//! back is re-derived from its live rows in the same transaction, in its own
+//! savepoint, the way the withdrawal's sweep derived it: a holder some of
+//! whose rows stay out (a held claim's, a row taken since), and a holder whose
+//! cache was written since the withdrawal. One
 //! `operator.claims_withdrawal_reversed` audit row is written, and the
-//! transaction commits; then each holder whose every row came back gets its
-//! cache back by compare-and-set ([`crate::belief_cache::restore_wave`]); a
-//! cache written since is left alone and reported. A revived claim has no
-//! embedding (the withdrawal nulled it): run `reembed` after a reversal.
-//! Running the reversal again changes nothing.
+//! transaction commits; then each other holder whose every row came back gets
+//! its cache back by compare-and-set ([`crate::belief_cache::restore_wave`]).
+//! A holder that got a row back and that the compare-and-set still finds
+//! written since (a write between the COMMIT and it) is named and makes the
+//! exit status 3. A
+//! revived claim has no embedding (the withdrawal nulled it): run `reembed`
+//! after a reversal. Running the reversal again changes nothing.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
@@ -89,6 +96,7 @@ use sqlx::{Acquire, PgConnection};
 use uuid::Uuid;
 
 use epigraph_db::{ClaimRepository, ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome};
+use epigraph_engine::edge_factor::recompute_claim_belief_binary;
 use epigraph_engine::retraction_cascade::{sweep_retired_source_bbas, DeletedEdgeBba};
 use epigraph_engine::supersede_delta::retired_source_edge_bbas;
 
@@ -593,6 +601,19 @@ pub fn validate_reverse(opts: &ReverseOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The holders a reversal re-derived from their live rows instead of putting
+/// their cache back (see the module doc). Each holder is in exactly one list.
+#[derive(Clone, Debug, Default)]
+pub struct HolderRepair {
+    /// The cache was rewritten from the holder's live rows.
+    pub recomputed: Vec<Uuid>,
+    /// The fold wrote nothing (no row on the binary frame, or a write the
+    /// database declined): the cache is left as it was.
+    pub unchanged: Vec<Uuid>,
+    /// The recompute failed (rolled back to its savepoint), with the error.
+    pub failed: Vec<(Uuid, String)>,
+}
+
 /// What a reversal did (or, dry, would do).
 #[derive(Clone, Debug, Default)]
 pub struct ReverseReport {
@@ -601,7 +622,12 @@ pub struct ReverseReport {
     /// run's record no longer holds live: revived before, or never withdrawn).
     pub held: Vec<(Uuid, String)>,
     pub rows: RowRestoreReport,
+    pub repair: HolderRepair,
     pub caches: RestoreReport,
+    /// Holders that got a row back whose cache the compare-and-set found
+    /// written since (or whose recorded frame is gone): their cache may not
+    /// fold the row. Re-run the reversal, or recompute them.
+    pub stale_caches: Vec<Uuid>,
     pub reversal_run_id: Uuid,
 }
 
@@ -615,7 +641,11 @@ impl ReverseReport {
             .held
             .iter()
             .any(|(_, why)| why != ReviveOutcome::NotWithdrawnByRun.as_str());
-        if held || !self.rows.failed.is_empty() {
+        if held
+            || !self.rows.failed.is_empty()
+            || !self.repair.failed.is_empty()
+            || !self.stale_caches.is_empty()
+        {
             3
         } else {
             0
@@ -623,15 +653,46 @@ impl ReverseReport {
     }
 }
 
+/// Re-derive each of `holders` from its live rows, each in its own
+/// savepoint on `tx`, as the withdrawal's sweep derived it (the binary
+/// frame's fold).
+async fn repair_holders(
+    tx: &mut PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    holders: &[Uuid],
+) -> anyhow::Result<HolderRepair> {
+    let mut repair = HolderRepair::default();
+    for id in holders {
+        let mut sp = Acquire::begin(&mut *tx).await?;
+        match recompute_claim_belief_binary(&mut sp, viewer, *id).await {
+            Ok(wrote) => {
+                sp.commit().await?;
+                if wrote {
+                    repair.recomputed.push(*id);
+                } else {
+                    repair.unchanged.push(*id);
+                }
+            }
+            Err(e) => {
+                sp.rollback().await?;
+                repair.failed.push((*id, e));
+            }
+        }
+    }
+    Ok(repair)
+}
+
 /// Reverse one manifest (see the module doc). `conn` is the maintenance
-/// session's connection; `pool` must have a connection free for the cache
-/// step.
+/// session's connection and `viewer` its viewer; `pool` must have a
+/// connection free for the cache step.
 ///
 /// # Errors
-/// A refused operator, or a database error outside a claim's or row's
-/// savepoint; a failed cache step is returned after the rows committed.
+/// A refused operator, or a database error outside a claim's, row's or
+/// holder's savepoint; a failed cache step is returned after the rows
+/// committed.
 pub async fn reverse<W: Write>(
     conn: &mut PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
     pool: &sqlx::PgPool,
     opts: &ReverseOptions,
     manifest: &Manifest,
@@ -705,6 +766,46 @@ pub async fn reverse<W: Write>(
         report.rows.failed.len(),
         manifest.deleted_bbas.len() - rows.len()
     )?;
+
+    // The holders whose cache the compare-and-set will not put back although
+    // a row of theirs came back in THIS run: re-derive them here, atomic with
+    // the rows. Every row back -> `whole`; the compare-and-set restores a
+    // whole holder only if its cache is still what the withdrawal wrote (or
+    // already what it found).
+    let whole = report.rows.holders_whole(&manifest.deleted_bbas);
+    let restored_rows: HashSet<Uuid> = report.rows.restored.iter().copied().collect();
+    let back: BTreeSet<Uuid> = manifest
+        .deleted_bbas
+        .iter()
+        .filter(|d| restored_rows.contains(&d.id))
+        .map(|d| d.holder_id)
+        .collect();
+    let back_ids: Vec<Uuid> = back.iter().copied().collect();
+    let now = read_cache_columns(&mut *tx, &back_ids).await?;
+    let recorded: BTreeMap<Uuid, &WaveRecord> =
+        manifest.caches.iter().map(|r| (r.claim_id, r)).collect();
+    let to_repair: Vec<Uuid> = back
+        .iter()
+        .filter(|h| {
+            !whole.contains(h)
+                || match (recorded.get(h), now.get(h)) {
+                    (Some(r), Some(c)) => *c != r.written && *c != r.before,
+                    _ => true,
+                }
+        })
+        .copied()
+        .collect();
+    report.repair = repair_holders(&mut tx, viewer, &to_repair).await?;
+    writeln!(
+        out,
+        "REPAIR	recomputed={}	unchanged={}	failed={}",
+        report.repair.recomputed.len(),
+        report.repair.unchanged.len(),
+        report.repair.failed.len()
+    )?;
+    for (id, e) in &report.repair.failed {
+        writeln!(out, "REPAIR FAILED	{id}	{e}")?;
+    }
     if opts.apply {
         if !report.revived.is_empty() || !report.rows.restored.is_empty() {
             audit(
@@ -723,6 +824,9 @@ pub async fn reverse<W: Write>(
                     "rows_already_restored": report.rows.already_restored,
                     "rows_superseded_since": report.rows.superseded_since_sweep,
                     "rows_missing": report.rows.missing,
+                    "holders_recomputed": report.repair.recomputed,
+                    "holders_unchanged": report.repair.unchanged,
+                    "holders_failed": report.repair.failed.iter().map(|(id, _)| id).collect::<Vec<_>>(),
                 }),
             )
             .await?;
@@ -733,9 +837,10 @@ pub async fn reverse<W: Write>(
     }
 
     // Caches: only for holders whose every deleted row is back (a row not
-    // eligible above counts as not back).
-    let whole = report.rows.holders_whole(&manifest.deleted_bbas);
-    let plan = plan_restore(&manifest.caches, Some(&whole));
+    // eligible above counts as not back) and that were not re-derived above.
+    let repaired: HashSet<Uuid> = to_repair.iter().copied().collect();
+    let cas: HashSet<Uuid> = whole.difference(&repaired).copied().collect();
+    let plan = plan_restore(&manifest.caches, Some(&cas));
     report.caches = restore_wave(
         pool,
         &plan,
@@ -751,6 +856,20 @@ pub async fn reverse<W: Write>(
         line.push_str(&format!("\t{name}={}", ids.len()));
     }
     writeln!(out, "{line}")?;
+    report.stale_caches = report
+        .caches
+        .superseded_since_wave
+        .iter()
+        .chain(&report.caches.frame_gone)
+        .filter(|h| back.contains(h))
+        .copied()
+        .collect();
+    for id in &report.stale_caches {
+        writeln!(
+            out,
+            "STALE CACHE	{id}	a row came back but its cache was written since; recompute it"
+        )?;
+    }
     if !report.revived.is_empty() {
         writeln!(
             out,

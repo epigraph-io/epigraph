@@ -2456,9 +2456,15 @@ async fn run_withdraw(
                      its lock; nothing was written. Run again once it has finished"
                 );
             }
-            let result =
-                withdraw_claims::reverse(&mut *conn, db.pool(), &opts, &manifest, &mut stdout)
-                    .await;
+            let result = withdraw_claims::reverse(
+                &mut *conn,
+                viewer,
+                db.pool(),
+                &opts,
+                &manifest,
+                &mut stdout,
+            )
+            .await;
             if opts.apply {
                 let _ =
                     maintenance_lock::release(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY).await;

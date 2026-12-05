@@ -22,7 +22,11 @@
 //!   its truth value, ends its record, re-inserts the BBA row bit-identical
 //!   and puts the holder's cache back; a second reversal changes nothing; a
 //!   claim superseded since the withdrawal is HELD (exit 3) with its row and
-//!   its holder's cache left as the withdrawal left them.
+//!   its holder's cache left as the withdrawal left them;
+//! * a holder the compare-and-set cannot put back although a row of its came
+//!   back is re-derived from its live rows: one a held claim shares (two
+//!   claims withdrawn onto it, one superseded since), and one whose cache was
+//!   written since the withdrawal.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -393,20 +397,47 @@ async fn applied(w: &World, dir: &TempDir, dsn: &str) -> (PathBuf, serde_json::V
     (manifest, v)
 }
 
-fn reverse(dsn: &str, manifest: &Path, operator: Uuid, apply: bool) -> Run {
-    let op = operator.to_string();
-    let mut args = vec![
+fn reverse_args(manifest: &Path, operator: &str, apply: bool) -> Vec<String> {
+    let mut args: Vec<String> = [
         "withdraw-claims-reverse",
         "--manifest",
         manifest.to_str().unwrap(),
         "--operator",
-        &op,
+        operator,
         "--allow-mode-skew",
-    ];
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
     if apply {
-        args.extend(["--apply", "--reason", "fixture reversal"]);
+        args.extend(["--apply", "--reason", "fixture reversal"].map(String::from));
     }
-    run(dsn, &args)
+    args
+}
+
+fn reverse(dsn: &str, manifest: &Path, operator: Uuid, apply: bool) -> Run {
+    let args = reverse_args(manifest, &operator.to_string(), apply);
+    run(dsn, &args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Give `claim` a current successor (`supersedes = claim`).
+async fn supersede(pool: &PgPool, claim: Uuid) {
+    let agent: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("author");
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, is_current, \
+                             supersedes) \
+         VALUES ($1, 'wdr successor', sha256($1::text::bytea), $2, 0.5, true, $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(agent)
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("a successor");
 }
 
 // ── tests ──────────────────────────────────────────────────────────────────
@@ -706,22 +737,7 @@ async fn the_reversal_holds_a_claim_superseded_since(pool: PgPool) {
     let (role, dsn) = maintenance_login(&pool).await;
     let dir = TempDir::new();
     let (manifest, _) = applied(&w, &dir, &dsn).await;
-    let agent: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
-        .bind(w.withdrawn)
-        .fetch_one(&pool)
-        .await
-        .expect("author");
-    sqlx::query(
-        "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, is_current, \
-                             supersedes) \
-         VALUES ($1, 'wdr successor', sha256($1::text::bytea), $2, 0.5, true, $3)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(agent)
-    .bind(w.withdrawn)
-    .execute(&pool)
-    .await
-    .expect("a successor");
+    supersede(&pool, w.withdrawn).await;
     let holder = cache(&pool, w.holder).await;
 
     let r = reverse(&dsn, &manifest, w.operator, true);
@@ -749,6 +765,104 @@ async fn the_reversal_holds_a_claim_superseded_since(pool: PgPool) {
         .await,
         1,
         "its record stays live"
+    );
+    drop_login(&pool, &role).await;
+}
+
+/// Two claims withdrawn onto one holder, one of them superseded since: the
+/// reversal revives the other and puts its row back, and the holder (not
+/// every row of its is back, so no compare-and-set) is re-derived from its
+/// live rows: it ends equal to a twin with exactly those inputs, not at the
+/// withdrawal's fold.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reversal_re_derives_a_holder_a_held_claim_shares(pool: PgPool) {
+    let (_scoped, _bypass) = fixture::bypass(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "wdr-operator").await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "wdr-author").await;
+    let a = believed(&pool, agent, "wdr line a", 0.8, 0.9).await;
+    let b = believed(&pool, agent, "wdr line b", 0.7, 0.8).await;
+    let supporter = believed(&pool, agent, "wdr supporter", 0.6, 0.7).await;
+    let holder = fixture::seed_public_claim(&pool, agent, "wdr shared holder").await;
+    let a_edge = wire(&pool, &public, agent, a, holder, "refutes").await;
+    wire(&pool, &public, agent, b, holder, "supports").await;
+    wire(&pool, &public, agent, supporter, holder, "supports").await;
+    let a_row = row_on(&pool, a_edge, holder).await;
+    // What `holder` holds once `b` stays out: `supporter` and `a`.
+    let twin = fixture::seed_public_claim(&pool, agent, "wdr twin").await;
+    wire(&pool, &public, agent, supporter, twin, "supports").await;
+    wire(&pool, &public, agent, a, twin, "refutes").await;
+    let twin_before = cache(&pool, twin).await;
+
+    let (role, dsn) = maintenance_login(&pool).await;
+    let dir = TempDir::new();
+    let file = ids_file(&dir, &[a, b]);
+    let manifest = dir.path("withdraw-2.json");
+    let op = operator.to_string();
+    let r = run(
+        &dsn,
+        &apply_args(file.to_str().unwrap(), &op, "2", manifest.to_str().unwrap()),
+    );
+    assert!(r.ok() && r.says("BBAS\tremoved=3\tholders=2"), "{r}");
+    let withdrawn = cache(&pool, holder).await;
+    assert!(
+        !close(withdrawn.0, twin_before.0),
+        "PREMISE: `a` moves the holder: {withdrawn:?} vs {twin_before:?}"
+    );
+    supersede(&pool, b).await;
+
+    let r = reverse(&dsn, &manifest, operator, true);
+    assert_eq!(r.code, Some(3), "`b` is held: {r}");
+    assert!(
+        r.stdout.contains(&format!("HELD\t{b}\thas_successor"))
+            && r.stdout.contains(&format!("REVIVED\t{a}")),
+        "{r}"
+    );
+    assert!(
+        r.stdout
+            .contains("REPAIR\trecomputed=1\tunchanged=0\tfailed=0"),
+        "{r}"
+    );
+    assert!(row_image(&pool, a_row).await.is_some(), "`a`'s row is back");
+    let (bel, pl, p) = cache(&pool, holder).await;
+    assert!(
+        close(bel, twin_before.0) && close(pl, twin_before.1) && close(p, twin_before.2),
+        "the holder ({bel:?}, {pl:?}, {p:?}) is not the twin's {twin_before:?} (the \
+         withdrawal left {withdrawn:?})"
+    );
+    assert_eq!(
+        cache(&pool, twin).await,
+        twin_before,
+        "the twin is put back"
+    );
+    let ev = events(&pool, EVENT_REVERSED).await;
+    assert_eq!(ev[0]["holders_recomputed"], serde_json::json!([holder]));
+    drop_login(&pool, &role).await;
+}
+
+/// A holder whose cache was written after the withdrawal gets its row back
+/// and is re-derived from its live rows (the compare-and-set would leave the
+/// later value, which does not fold the row): it ends where it began.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reversal_re_derives_a_holder_written_since(pool: PgPool) {
+    let w = world(&pool).await;
+    let (role, dsn) = maintenance_login(&pool).await;
+    let dir = TempDir::new();
+    let holder_before = cache(&pool, w.holder).await;
+    let (manifest, _) = applied(&w, &dir, &dsn).await;
+    sqlx::query("UPDATE claims SET belief = 0.123 WHERE id = $1")
+        .bind(w.holder)
+        .execute(&pool)
+        .await
+        .expect("a later write");
+
+    let r = reverse(&dsn, &manifest, w.operator, true);
+    assert!(r.ok(), "{r}");
+    assert!(r.stdout.contains("REPAIR\trecomputed=1"), "{r}");
+    let (b, pl, p) = cache(&pool, w.holder).await;
+    assert!(
+        close(b, holder_before.0) && close(pl, holder_before.1) && close(p, holder_before.2),
+        "the holder ({b:?}, {pl:?}, {p:?}) is not where it began {holder_before:?}"
     );
     drop_login(&pool, &role).await;
 }
