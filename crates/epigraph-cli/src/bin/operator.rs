@@ -1532,6 +1532,10 @@ enum Command {
         /// Why, recorded in the audit row. Required under `--apply`.
         #[arg(long, default_value = "")]
         reason: String,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval): a
+        /// claim row another session holds longer is HELD, not waited on.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
         /// Turn a belief-mode refusal into a warning (tests; a recorded
         /// operator override).
         #[arg(long, hide = true)]
@@ -2339,12 +2343,14 @@ async fn withdraw_validate(command: &Command) -> anyhow::Result<Option<WithdrawP
             operator: op,
             apply,
             reason,
+            lock_timeout,
             ..
         } => {
             let opts = withdraw_claims::ReverseOptions {
                 operator: *op,
                 reason: reason.clone(),
                 apply: *apply,
+                lock_timeout: lock_timeout.clone(),
             };
             withdraw_claims::validate_reverse(&opts)?;
             let text = std::fs::read_to_string(manifest)

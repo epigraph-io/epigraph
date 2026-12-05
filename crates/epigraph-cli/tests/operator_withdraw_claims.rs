@@ -26,7 +26,9 @@
 //! * a holder the compare-and-set cannot put back although a row of its came
 //!   back is re-derived from its live rows: one a held claim shares (two
 //!   claims withdrawn onto it, one superseded since), and one whose cache was
-//!   written since the withdrawal.
+//!   written since the withdrawal;
+//! * a claim row another session holds does not stall the reversal: it is
+//!   HELD (exit 3) after `--lock-timeout`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -864,5 +866,65 @@ async fn the_reversal_re_derives_a_holder_written_since(pool: PgPool) {
         close(b, holder_before.0) && close(pl, holder_before.1) && close(p, holder_before.2),
         "the holder ({b:?}, {pl:?}, {p:?}) is not where it began {holder_before:?}"
     );
+    drop_login(&pool, &role).await;
+}
+
+/// A withdrawn claim's row held by another session: the reversal does not
+/// wait on it past `--lock-timeout`; the claim is HELD (exit 3), not revived.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reversal_does_not_wait_on_a_locked_claim(pool: PgPool) {
+    let w = world(&pool).await;
+    let (role, dsn) = maintenance_login(&pool).await;
+    let dir = TempDir::new();
+    let (manifest, _) = applied(&w, &dir, &dsn).await;
+
+    let mut lock = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(w.withdrawn)
+        .execute(&mut *lock)
+        .await
+        .expect("hold the claim row");
+    let mut args = reverse_args(&manifest, &w.operator.to_string(), true);
+    args.extend(["--lock-timeout", "1s"].map(String::from));
+    let mut child = Command::new(BIN)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env(DSN_ENV, &dsn)
+        .env("EPIGRAPH_API", NOTHING_ANSWERS)
+        .env("RUST_LOG", "warn")
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn epigraph-operator");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the child") {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let out = child.wait_with_output().expect("the child's output");
+    lock.rollback().await.expect("release the claim row");
+    let r = Run {
+        code: status.and_then(|s| s.code()),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    assert!(
+        status.is_some(),
+        "the reversal waited on the lock for 60 s: {r}"
+    );
+    assert_eq!(r.code, Some(3), "held: {r}");
+    assert!(
+        r.stdout.contains(&format!("HELD\t{}\tfailed", w.withdrawn)) && r.says("lock timeout"),
+        "{r}"
+    );
+    assert!(!claim_state(&pool, w.withdrawn).await.0, "it stays retired");
     drop_login(&pool, &role).await;
 }

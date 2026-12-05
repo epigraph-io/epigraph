@@ -80,7 +80,8 @@
 //! its cache back by compare-and-set ([`crate::belief_cache::restore_wave`]).
 //! A holder that got a row back and that the compare-and-set still finds
 //! written since (a write between the COMMIT and it) is named and makes the
-//! exit status 3. A
+//! exit status 3. The whole transaction runs under `lock_timeout`, so a claim
+//! row another session holds is HELD and named rather than waited on. A
 //! revived claim has no embedding (the withdrawal nulled it): run `reembed`
 //! after a reversal. Running the reversal again changes nothing.
 
@@ -588,6 +589,8 @@ pub struct ReverseOptions {
     pub reason: String,
     /// Without it every statement runs and is rolled back.
     pub apply: bool,
+    /// `lock_timeout` for the transaction (a PostgreSQL interval).
+    pub lock_timeout: String,
 }
 
 /// Refuse an incomplete reversal before any connection is made.
@@ -704,6 +707,14 @@ pub async fn reverse<W: Write>(
         ..ReverseReport::default()
     };
     let mut tx = conn.begin().await?;
+    // A claim or holder row another session holds fails its own savepoint
+    // (the claim is HELD, the holder's repair failed) instead of stalling the
+    // run while it holds the replay lock.
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(&opts.lock_timeout)
+        .execute(&mut *tx)
+        .await
+        .context("setting lock_timeout")?;
     for c in &manifest.claims {
         let mut sp = Acquire::begin(&mut *tx).await?;
         match ClaimWithdrawalRepository::revive(
