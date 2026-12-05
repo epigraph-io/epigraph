@@ -2372,16 +2372,18 @@ async fn withdraw_validate(command: &Command) -> anyhow::Result<Option<WithdrawP
     Ok(Some(match prep {
         WithdrawPrep::Apply { opts, .. } if opts.apply => {
             let path = opts.manifest_out.clone().expect("validated");
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "--manifest-out {}: {e} (it must not exist); nothing was done",
-                        path.display()
-                    )
-                })?;
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            // Owner-only whatever the umask: the manifest names claims and
+            // holds BBA rows of every group.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+            let file = open.open(&path).map_err(|e| {
+                anyhow::anyhow!(
+                    "--manifest-out {}: {e} (it must not exist); nothing was done",
+                    path.display()
+                )
+            })?;
             WithdrawPrep::Apply {
                 opts,
                 manifest: Some((path, file)),

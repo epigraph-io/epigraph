@@ -23,6 +23,7 @@
 //!   and puts the holder's cache back; a second reversal changes nothing; a
 //!   claim superseded since the withdrawal is HELD (exit 3) with its row and
 //!   its holder's cache left as the withdrawal left them;
+//! * the manifest is owner-only (0600) whatever the umask;
 //! * a holder the compare-and-set cannot put back although a row of its came
 //!   back is re-derived from its live rows: one a held claim shares (two
 //!   claims withdrawn onto it, one superseded since), and one whose cache was
@@ -505,7 +506,16 @@ async fn an_apply_withdraws_records_audits_and_makes_the_claim_inert(pool: PgPoo
     );
     assert!(kept.is_some(), "PREMISE: the retracted row exists");
 
-    let (_, m) = applied(&w, &dir, &dsn).await;
+    let (manifest, m) = applied(&w, &dir, &dsn).await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&manifest)
+            .expect("the manifest")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the manifest is owner-only: {mode:o}");
+    }
 
     // The claim: retired, vectors nulled, no successor, no lineage link.
     let (current, truth, no_vectors, supersedes) = claim_state(&pool, w.withdrawn).await;
