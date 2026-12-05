@@ -2313,12 +2313,18 @@ async fn app_view(
 
 /// Backlog ab53f23d: a seal records which themes it took a member out of, so
 /// the maintenance relabel can re-derive exactly those labels, and records it
-/// where no application session reads it. It writes nothing a reader of the
-/// theme could see: `label`, `description` and `properties` are unchanged.
+/// where no group member's application session reads it. It writes nothing a
+/// reader of the theme could see: `label`, `description` and `properties` are
+/// unchanged.
 ///
-/// Calibrations: the sealing actor's application session reads the theme row
-/// (so "unchanged" is not "unreadable") and reads its OWN security events
-/// (so "no record" is not "no SELECT"); a theme the seal did not touch is not
+/// The session is the seal target group's member (the fixture's author, who
+/// is not an instance admin). An instance admin's session reads every
+/// `security_events` row, this one included (see
+/// `SEAL_THEMES_TOUCHED_EVENT`); that is not covered here.
+///
+/// Calibrations: the member's application session reads the theme row (so
+/// "unchanged" is not "unreadable") and reads its OWN security events (so
+/// "no record" is not "no SELECT"); a theme the seal did not touch is not
 /// recorded, and the maintenance role reads the record.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seal_records_the_themes_it_touched_where_only_maintenance_reads_them(pool: PgPool) {
@@ -2369,7 +2375,7 @@ async fn a_seal_records_the_themes_it_touched_where_only_maintenance_reads_them(
     );
     assert_eq!(
         recorded, 0,
-        "the sealing actor's application session must not read the touched-theme record"
+        "a group member's application session must not read the touched-theme record"
     );
     let (_, own) = app_view(&pool, world.author, touched, CONTROL_EVENT).await;
     assert_eq!(

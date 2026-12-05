@@ -945,10 +945,15 @@ const SEAL_EVIDENCE_DIGEST_SENTINEL: &str =
 /// The row is UNATTRIBUTED (`agent_id` NULL). `security_events_read`
 /// (migration 169) admits a non-bypassing session to a row only through its
 /// own-principal arm, which a NULL `agent_id` never matches, or as an instance
-/// admin (an elevated session once admin scopes are armed). So the sealing
-/// actor's own application session cannot read it, and neither can any other
-/// member; the maintenance role can. An instance admin reads every
-/// `security_events` row; that is the table's posture, not this record's.
+/// admin (an elevated session once admin scopes are armed). So no group
+/// member's application session reads it, and the maintenance role does.
+///
+/// An instance admin's session DOES read it while admin scopes are unarmed
+/// (an elevated one once they are armed), as it reads every `security_events`
+/// row. The seal routes require an instance admin, so that includes the
+/// sealing actor's own session. Closing that needs a SELECT policy that
+/// admits only the maintenance role to this event type, or a maintenance-only
+/// table, either of which is a migration.
 ///
 /// # What it does not prove
 ///

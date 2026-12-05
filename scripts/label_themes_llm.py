@@ -48,7 +48,8 @@ Usage:
 Sealed themes: a seal leaves `claim_themes` alone (changing a label there would
 tell every reader that a member was just sealed) and records the ids of the
 themes it touched in an unattributed `security_events` row
-(SEAL_THEMES_TOUCHED_EVENT) that no application session reads.
+(SEAL_THEMES_TOUCHED_EVENT) that no group member's application session reads
+(an instance admin's does, as it reads every security event).
 --relabel-sealed-since reads those rows on the maintenance connection and
 relabels exactly those themes from their remaining public members, as every
 relabel does (a sealed claim is no longer public, and the seal also takes it
