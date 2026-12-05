@@ -79,11 +79,31 @@ The dry run's `chain` is what the check read; the act reads the canonical's
 chain again when it commits, so `current_canonical_id` in the `--apply`
 report is the one it was restored against.
 
-The sweep does not remember an un-mark. An un-marked claim is current again,
-with no `supersedes`, so once it is embedded again the next
-`sweep_semantic_duplicates --apply` marks it again if its content is still
-identical to another current claim's. Run the un-mark when no sweep will
-undo it, or change one of the two claims first.
+The sweep remembers the pair an un-mark split. An un-marked claim is current
+again, with no `supersedes`, and its retracted identity edge still joins it to
+the claim it was marked onto. `sweep_semantic_duplicates` reads those
+retracted edges: it does not put the two claims in one cluster, and it does
+not forward one at the other, even when a third identical claim close to both
+joins them in one cluster. The report counts each such pair in
+`skipped_unmarked`.
+
+The sweep remembers only the pair the retracted edge joins directly. A claim
+that no identity edge joins to the restored claim can still collapse with it:
+
+- a third identical claim that is the cluster's survivor: the sweep forwards
+  both claims of the un-marked pair at it. No identity edge then joins the
+  two, but both are retired;
+- the claim the old canonical was later marked onto: nothing links the
+  restored claim to it, so the next sweep can collapse the two;
+- the far end of a chain whose every link was un-marked (for example B was
+  marked onto A and A onto A2, and both were un-marked): the sweep skips
+  B and A, and A and A2, but can still collapse B and A2.
+
+To keep the restored claim current in these cases, change one of the claims
+first.
+
+Only the sweep reads the retracted edge. A later `mark_duplicate` of the same
+pair still marks it.
 
 So a mark is not one-way, but undoing one takes an operator. Mark only what
 you are sure of.
