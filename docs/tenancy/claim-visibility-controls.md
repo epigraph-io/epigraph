@@ -245,7 +245,9 @@ team-or-private, where it used to write public:
     approval row first, and its egress proxy admits an endpoint from those rows alone, never
     from a claim. A failed audit-claim write does not undo the approval.
   * The approval claim names no `visibility` (it is not telemetry), so it lands on the
-    default placement: **private in HG**.
+    default placement: **private in HG**. Where the host has no writer membership in HG and
+    the deployment still carries the legacy `*_privacy` policies, the insert is refused (the
+    bullet above) and no audit claim is written; the local approval stands.
   * **Revocation is host-local.** The host's revoke command (`/revokedomain`) revokes the local
     row, and the proxy drops the endpoint on its next refresh. The claim side is best effort:
     with the admin client, the host also removes `policy:active` from the audit claims, and
