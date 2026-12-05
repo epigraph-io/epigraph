@@ -3070,6 +3070,30 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          WITH CHECK.",
     ),
     (
+        "claim_withdrawal.rs",
+        "record",
+        "WRITE of one migration 395 `claim_withdrawals` row (no `visibility` / \
+         `owner_group_id`; maintenance-only, REVOKE ALL from epigraph_app) on the \
+         `epigraph-operator withdraw-claims` maintenance transaction. It reads nothing for \
+         display; an application session is refused 42501.",
+    ),
+    (
+        "claim_withdrawal.rs",
+        "live_among",
+        "READ of migration 395's maintenance-only `claim_withdrawals` (no tenancy columns, no \
+         application privilege) for the operator verb's plan: which listed claims carry a live \
+         withdrawal record. Only the maintenance DSN reaches it; an application session is \
+         refused 42501.",
+    ),
+    (
+        "claim_withdrawal.rs",
+        "revive",
+        "WRITE. `withdraw-claims-reverse` on the maintenance transaction: one statement revives \
+         a claim this run withdrew and stamps its migration 395 record reverted; its probe reads \
+         the claim and the record only to name why nothing was revived. Maintenance-only (the \
+         record table grants the application role nothing).",
+    ),
+    (
         "edge.rs",
         "create_processed_by_stamp_if_absent_conn",
         "WRITE. The paper -processed_by-> agent pipeline stamp on the ingest's own transaction, \

@@ -6118,6 +6118,22 @@ the commit that closes it. No block is open.
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
   names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+- **395**: `claim_withdrawals` (backlog 83f392fd). The record an operator withdrawal leaves: one
+  row per claim `epigraph-operator withdraw-claims --apply` retired with no successor and no
+  `supersedes` link (`retired_kind = 'withdrawal'`, the run id its manifest and its
+  `operator.claims_withdrawn` audit row carry, the registered human operator, reason, ruling, and the
+  claim's prior truth value). `withdraw-claims-reverse` stamps `reverted_at` / `reverted_by` /
+  `reverted_run_id` together on the rows it revives; a row is never deleted (the claim's own delete
+  cascades). At most one live row per claim (`claim_withdrawals_one_live`). Maintenance-only: the
+  application role holds no privilege (REVOKE ALL), the maintenance role SELECT, INSERT and UPDATE
+  of the three revert columns; no row security (272's posture), and a `tenancy_exempt` row
+  (reviewer `PENDING`) because the table has a `claim_id`. No function, trigger or policy. The
+  typed-retirement backfill can read these rows to type each live one `withdrawal`. Pinned by
+  `epigraph-db/tests/claim_withdrawals_395.rs` and `epigraph-cli/tests/operator_withdraw_claims.rs`,
+  and registered in `tenancy_coverage.rs` and `rls_enforcement.rs` (`NO_APP_SELECT`). Undo:
+  `docs/runbooks/395-undo.sql` (roll the operator binary back FIRST; drops the table and its
+  exemption row, discarding every record; the withdrawn claims stay retired). **Deploy order:**
+  migrate, then run the operator binary; no server binary reads the table.
 
 ## `-- no-transaction` migrations
 

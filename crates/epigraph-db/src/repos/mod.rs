@@ -43,6 +43,7 @@ pub mod claim_shift;
 pub mod claim_theme;
 pub mod claim_version;
 pub mod claim_visibility;
+pub mod claim_withdrawal;
 pub mod cluster_run;
 pub mod community;
 pub mod compound_valuation;
@@ -225,6 +226,9 @@ pub use claim_version::{ClaimVersionRepository, ClaimVersionRow};
 pub use claim_visibility::{
     preview_refusal, ChoiceResolution, DefaultGroupSetting, ResolvedWriteDecl, TeamWriteGrant,
     VisibilityActOutcome, WriteTenancyReport,
+};
+pub use claim_withdrawal::{
+    ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND,
 };
 pub use cluster_run::{
     BridgeEdgeRow, ClaimPlacement, ClusterRunRepository, ClusterRunRow, LouvainClaimNode,
