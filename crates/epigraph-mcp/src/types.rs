@@ -1120,6 +1120,66 @@ pub struct RecallParams {
     )]
     #[serde(default)]
     pub include_superseded: Option<bool>,
+
+    #[schemars(
+        description = "Opt-in recency preference in [0, 1] (default 0: off). Each fused score is \
+                       multiplied by (1 - w) + w * 0.5^(age_days / half_life_days), age from \
+                       created_at, AFTER the RRF fusion and BEFORE the cut to limit, over a \
+                       candidate window of at least 50, so a newer claim below the page can enter \
+                       it. rrf_score is reported undecayed. Rejected with offset > 0 when \
+                       positive. Echoed as recency {recency_weight, half_life_days} when either \
+                       is passed. Out of range is rejected, not clamped."
+    )]
+    #[serde(default)]
+    pub recency_weight: Option<f64>,
+
+    #[schemars(
+        description = "Half-life of recency_weight's decay, in days (default 365, must be > 0)."
+    )]
+    #[serde(default)]
+    pub half_life_days: Option<f64>,
+}
+
+/// `recall`'s default `half_life_days` (backlog 86516894).
+pub const DEFAULT_RECENCY_HALF_LIFE_DAYS: f64 = 365.0;
+
+/// Validate `recall`'s `recency_weight` and `half_life_days` and fill their
+/// defaults, returning `(weight, half_life_days)`.
+///
+/// Rejects rather than clamps, as [`validate_diversity_radius`] does: both
+/// change which claims come back, so a silently clamped value serves a page
+/// the caller did not ask for.
+///
+/// # Errors
+/// Returns the caller-facing message when the weight is not finite or not in
+/// `[0, 1]`, or the half-life is not finite or not positive.
+pub(crate) fn validate_recency(
+    weight: Option<f64>,
+    half_life_days: Option<f64>,
+) -> Result<(f64, f64), String> {
+    let w = weight.unwrap_or(0.0);
+    if !w.is_finite() || !(0.0..=1.0).contains(&w) {
+        return Err(format!(
+            "recency_weight must be a finite value in [0.0, 1.0]; got {w}. Omit it (or pass 0) \
+             for no recency preference."
+        ));
+    }
+    let h = half_life_days.unwrap_or(DEFAULT_RECENCY_HALF_LIFE_DAYS);
+    if !h.is_finite() || h <= 0.0 {
+        return Err(format!(
+            "half_life_days must be a finite value above 0; got {h}. Default \
+             {DEFAULT_RECENCY_HALF_LIFE_DAYS}."
+        ));
+    }
+    Ok((w, h))
+}
+
+/// The share of its fused score a hit `age_days` old keeps under recency
+/// weight `w` and half-life `h`: `(1 - w) + w * 0.5^(age_days / h)`. A
+/// negative age (a clock skew, a future `created_at`) counts as zero, so no
+/// hit is lifted above its fused score. `1.0` at every age when `w = 0`.
+pub(crate) fn recency_factor(w: f64, h: f64, age_days: f64) -> f64 {
+    (1.0 - w) + w * 0.5f64.powf(age_days.max(0.0) / h)
 }
 
 /// The spelling of `recall`'s `route` parameter (backlog a47df8ed); see
@@ -4796,6 +4856,45 @@ pub struct SearchTriplesParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Backlog 86516894: defaults fill in, the range edges are accepted, and
+    /// everything outside them (NaN and infinities included) is refused.
+    #[test]
+    fn validate_recency_fills_defaults_and_refuses_out_of_range() {
+        assert_eq!(validate_recency(None, None), Ok((0.0, 365.0)));
+        assert_eq!(validate_recency(Some(1.0), Some(0.5)), Ok((1.0, 0.5)));
+        assert_eq!(validate_recency(Some(0.0), None), Ok((0.0, 365.0)));
+        for (w, h) in [
+            (Some(-0.01), None),
+            (Some(1.01), None),
+            (Some(f64::NAN), None),
+            (Some(f64::INFINITY), None),
+            (None, Some(0.0)),
+            (None, Some(-1.0)),
+            (None, Some(f64::NAN)),
+            (None, Some(f64::INFINITY)),
+        ] {
+            assert!(validate_recency(w, h).is_err(), "{w:?} {h:?}");
+        }
+    }
+
+    /// The decay: one at age zero, `1 - w/2` at one half-life, `1 - w` in the
+    /// limit, exactly one at every age when `w = 0`, and never above one.
+    #[test]
+    fn recency_factor_decays_by_half_life_and_is_flat_at_zero_weight() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(close(recency_factor(1.0, 365.0, 0.0), 1.0));
+        assert!(close(recency_factor(1.0, 365.0, 365.0), 0.5));
+        assert!(close(recency_factor(0.5, 365.0, 730.0), 0.625));
+        assert!(close(recency_factor(0.4, 10.0, 1e9), 0.6));
+        for age in [0.0, 1.0, 365.0, 1e6] {
+            assert_eq!(recency_factor(0.0, 365.0, age), 1.0);
+        }
+        assert!(
+            close(recency_factor(1.0, 365.0, -30.0), 1.0),
+            "a future row is not lifted"
+        );
+    }
 
     #[test]
     fn memorize_tags_accepts_array() {

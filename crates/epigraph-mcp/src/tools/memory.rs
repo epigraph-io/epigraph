@@ -701,6 +701,32 @@ async fn recall_post_embed(
         .transpose()
         .map_err(invalid_params)?;
 
+    // Recency preference (backlog 86516894), validated up front for the same
+    // reason. A positive weight re-ranks a WINDOW of at least
+    // `HYBRID_CANDIDATE_POOL` candidates and cuts it to `limit` after the
+    // decay, so a newer claim ranked below the page can enter it; every leg
+    // that would otherwise cut to `limit` first (the SQL page on both
+    // branches, the theme leg and its fusion) takes `fetch_limit` instead. A
+    // weight of 0 fetches exactly the page as before, so its output cannot
+    // differ by construction. Refused beside an offset: a re-ranked window has
+    // no page continuity, so page 2 could repeat or skip page 1's claims.
+    let (recency_weight, half_life_days) =
+        crate::types::validate_recency(params.recency_weight, params.half_life_days)
+            .map_err(invalid_params)?;
+    let recency_on = recency_weight > 0.0;
+    if recency_on && offset > 0 {
+        return Err(invalid_params(
+            "recency_weight > 0 cannot be combined with offset: the decay re-ranks a candidate \
+             window before the cut, so pages of it are not continuous. Drop offset, or pass \
+             recency_weight 0 to page.",
+        ));
+    }
+    let fetch_limit = if recency_on {
+        limit.max(HYBRID_CANDIDATE_POOL)
+    } else {
+        limit
+    };
+
     let lens = crate::tools::lens::resolve_lens(
         params.frame_id.as_deref(),
         params.perspective_id.as_deref(),
@@ -738,7 +764,7 @@ async fn recall_post_embed(
                 viewer,
                 pgvec,
                 RECALL_QUERY_DIM,
-                limit as usize,
+                fetch_limit as usize,
                 params.since,
             )
             .await
@@ -763,7 +789,7 @@ async fn recall_post_embed(
                     &params.query,
                     HYBRID_CANDIDATE_POOL,
                     HYBRID_RRF_K,
-                    limit,
+                    fetch_limit,
                     offset,
                     tags_opt,
                     agent_filter,
@@ -781,7 +807,7 @@ async fn recall_post_embed(
                     viewer,
                     &params.query,
                     HYBRID_RRF_K,
-                    limit,
+                    fetch_limit,
                     offset,
                     tags_opt,
                     agent_filter,
@@ -799,14 +825,16 @@ async fn recall_post_embed(
     // space). A failed theme read serves the hybrid page as it is.
     if route == RecallRoute::Auto {
         if let Some(pgvec) = pgvec_opt.as_deref() {
-            let ann = ann_view(&hits);
+            // The page's rows only: with a recency window `hits` runs past
+            // `limit`, and the sparse test is about the page the caller gets.
+            let ann = ann_view(&hits[..hits.len().min(limit as usize)]);
             if ann_page_is_sparse(&ann, limit as usize) {
                 match theme_leg_on(
                     &mut read,
                     viewer,
                     pgvec,
                     RECALL_QUERY_DIM,
-                    limit as usize,
+                    fetch_limit as usize,
                     params.since,
                 )
                 .await
@@ -825,7 +853,7 @@ async fn recall_post_embed(
     // like any other claim.
     let theme_on_page: std::collections::HashMap<uuid::Uuid, f64> = match &theme_leg {
         Some(leg) => {
-            let (fused, on_page) = fuse_theme_leg(hits, &leg.members, limit as usize);
+            let (fused, on_page) = fuse_theme_leg(hits, &leg.members, fetch_limit as usize);
             hits = fused;
             on_page
         }
@@ -849,7 +877,9 @@ async fn recall_post_embed(
     // `== limit` is the exact "another page may exist" signal; the post-filtered
     // `results.len()` is not (a page filtered down to zero is not the end of the
     // walk).
-    let sql_page_len = hits.len() as i64;
+    // Capped at `limit`: with a positive `recency_weight` `hits` is the wider
+    // window, and only `limit` of it can reach the page.
+    let sql_page_len = (hits.len() as i64).min(limit);
 
     // Workflows ANN leg (opt-in, backlog 88a09fd2 / Task 6.3). Only runs when
     // BOTH include_workflows=true AND the query embedding succeeded — there is
@@ -910,6 +940,56 @@ async fn recall_post_embed(
         ));
     }
     merged.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    // Recency decay (backlog 86516894), after the RRF order and before the
+    // succession re-rank and the `limit` cut: each item's merged score times
+    // `recency_factor` of its age from `created_at` (never `updated_at`, which
+    // a belief recompute rewrites corpus-wide). A stable sort, so equal
+    // decayed scores keep the RRF order. The decayed value only orders the
+    // list; the tuple keeps the merged score, so a workflow hit's reported
+    // `rrf_score` is undecayed like a claim's.
+    //
+    // Claim ages come from one batched, viewer-scoped read of the window. Its
+    // error propagates: on the transaction-mode read a failed statement would
+    // abort every later read of this page, so it cannot degrade quietly. A
+    // claim the read does not return (deleted, or hidden since the page ran)
+    // decays as if infinitely old; the per-hit fetch below drops it anyway.
+    if recency_on {
+        let claim_ids: Vec<uuid::Uuid> = merged
+            .iter()
+            .filter_map(|(_, h)| match h {
+                MergedHit::Claim(c) => Some(c.claim_id),
+                MergedHit::Workflow(_) => None,
+            })
+            .collect();
+        let created: std::collections::HashMap<uuid::Uuid, chrono::DateTime<chrono::Utc>> =
+            ClaimRepository::get_by_ids_with_labels(&mut *read, viewer, &claim_ids)
+                .await
+                .map_err(internal_error)?
+                .into_iter()
+                .map(|(c, _)| (c.id.as_uuid(), c.created_at))
+                .collect();
+        let now = chrono::Utc::now();
+        let factor = |at: Option<chrono::DateTime<chrono::Utc>>| match at {
+            Some(at) => {
+                let age_days = (now - at).num_seconds() as f64 / 86_400.0;
+                crate::types::recency_factor(recency_weight, half_life_days, age_days)
+            }
+            None => 1.0 - recency_weight,
+        };
+        let mut keyed: Vec<(f64, (f64, MergedHit))> = merged
+            .into_iter()
+            .map(|(score, h)| {
+                let at = match &h {
+                    MergedHit::Claim(c) => created.get(&c.claim_id).copied(),
+                    MergedHit::Workflow(w) => Some(w.created_at),
+                };
+                (score * factor(at), (score, h))
+            })
+            .collect();
+        keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
+        merged = keyed.into_iter().map(|(_, item)| item).collect();
+    }
 
     // Temporal-succession re-rank (backlog 3e52ecff), after the RRF order and
     // before the `limit` cut. A claim hit that is the source of an in-force
@@ -1388,6 +1468,11 @@ async fn recall_post_embed(
             // Recorded because it changes what came back. The retired claims
             // it disclosed are listed here, beside `returned_claim_ids`, which
             // keeps meaning the current page.
+            // Recorded because a positive weight changes which claims come
+            // back (backlog 86516894); the defaults are logged when omitted,
+            // so the row always says what the ranking used.
+            "recency_weight": recency_weight,
+            "half_life_days": half_life_days,
             "include_superseded": include_superseded,
             "historical_claim_ids": historical
                 .as_ref()
@@ -1509,6 +1594,14 @@ async fn recall_post_embed(
         route_used,
         theme_leg: theme_leg_out,
         historical,
+        // Echoed when either parameter was passed, so a recall without them
+        // is byte-identical to before they existed.
+        recency: (params.recency_weight.is_some() || params.half_life_days.is_some()).then_some(
+            RecencyOut {
+                recency_weight,
+                half_life_days,
+            },
+        ),
     })
 }
 
@@ -1829,6 +1922,18 @@ struct RecallEnvelope {
     /// it is byte-identical to before the parameter existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     historical: Option<Vec<HistoricalHit>>,
+    /// The recency preference the page was ranked under (backlog 86516894),
+    /// defaults filled in. Present exactly when the caller passed
+    /// `recency_weight` or `half_life_days`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recency: Option<RecencyOut>,
+}
+
+/// `recency` in a recall response: the weight and half-life applied.
+#[derive(serde::Serialize)]
+struct RecencyOut {
+    recency_weight: f64,
+    half_life_days: f64,
 }
 
 /// The most rows `historical` carries.

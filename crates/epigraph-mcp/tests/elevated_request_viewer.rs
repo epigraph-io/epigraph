@@ -327,6 +327,8 @@ fn recall_params(query: &str) -> epigraph_mcp::types::RecallParams {
         diversity_radius: None,
         route: None,
         include_superseded: None,
+        recency_weight: None,
+        half_life_days: None,
     }
 }
 

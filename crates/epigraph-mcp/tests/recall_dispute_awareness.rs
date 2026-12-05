@@ -100,6 +100,8 @@ fn params(query: &str, exclude_contested: bool) -> RecallParams {
         diversity_radius: None,
         route: None,
         include_superseded: None,
+        recency_weight: None,
+        half_life_days: None,
     }
 }
 
