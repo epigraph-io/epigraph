@@ -604,7 +604,9 @@ pub struct UpdateWithEvidenceParams {
     #[schemars(description = "true if evidence supports the claim, false if it refutes it")]
     pub supports: bool,
 
-    #[schemars(description = "Evidence strength 0.0-1.0")]
+    #[schemars(
+        description = "Evidence strength 0.0-1.0. Wired once as an agent assessment, at the testimonial weight (0.6x), whatever evidence_type is declared"
+    )]
     pub strength: f64,
 
     #[schemars(description = "Source URL or DOI for this evidence (optional)")]
