@@ -235,13 +235,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "must_vacate_cache",
         &["DerivationScopeRepository::cache_admissible"],
     ),
-    // untenanted: `claim_themes`; the candidates in those themes are read
-    // through the viewer (`candidates_in_themes_at_dim`).
-    (
-        "diverse_retrieval.rs",
-        "run_diverse_pipeline_conn",
-        &["ClaimThemeRepository::find_similar_themes_at_dim"],
-    ),
     // narrows
     (
         "ds_divergence.rs",

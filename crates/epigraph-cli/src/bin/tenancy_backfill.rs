@@ -2962,6 +2962,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_admit_pending_passkey_enrollment", 387),
     ("epigraph_passkey_enrollments_guard_insert_pending", 387),
     ("epigraph_person_authenticators_guard_insert_pending", 387),
+    // 393 (backlog 408e1f7a), the per-viewer theme-centroid test the recall
+    // theme leg and both diverse shortlists apply. Its count of a theme's
+    // members reads the FORCEd `claims` through `epigraph_definer_bypass()`
+    // (the owner), so the total includes the members the session cannot
+    // read. Under a non-member owner the total is filtered to what the session
+    // reads, every theme with a readable member looks fully readable, and the
+    // centroid is served again to a caller who reads a minority of the
+    // members: fail OPEN (quiet), which this entry reports.
+    ("epigraph_theme_centroid_servable", 393),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4489,6 +4498,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_admit_pending_passkey_enrollment",
         "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb)",
+        true,
+    ),
+    // 393: the recall theme leg and the diverse shortlists ask it on the
+    // application login. Without the grant every such read errors (42501).
+    // It answers one bit per theme, never a count.
+    (
+        "epigraph_theme_centroid_servable",
+        "public.epigraph_theme_centroid_servable(uuid, boolean, uuid[])",
         true,
     ),
 ];

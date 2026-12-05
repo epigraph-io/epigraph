@@ -977,14 +977,14 @@ async fn split_candidates_count_and_filter_on_readable_members(pool: PgPool) {
         )
     }
 
-    let mut want = vec![(t.public, 1), (t.mixed, 1)];
-    want.sort();
     assert_eq!(
         split(&pool, &stranger, 1).await,
-        want,
-        "the stranger's claim_count is its readable embedded member count: 1 for mixed, \
-         never the stored 9999; public (stored 0) passes a min_claims of 1 on its live count \
-         and its unembedded member does not lift it to 2"
+        vec![(t.public, 1)],
+        "the stranger's claim_count is its readable embedded member count, never the stored \
+         column: public (stored 0) passes a min_claims of 1 on its live count and its \
+         unembedded member does not lift it to 2. mixed is absent although the stranger reads \
+         one of its members: it reads one of three, under half, so it is not served a \
+         distance to mixed's centroid (backlog 408e1f7a)"
     );
     assert_eq!(
         split(&pool, &stranger, 2).await,
@@ -1111,11 +1111,14 @@ async fn scoped_policy_half(pool: PgPool, mode: epigraph_db::SessionGucMode) {
     assert_eq!(
         unstamped,
         Seen {
-            list: public_only.clone(),
+            list: public_only,
             total: 2,
             private_summary: None,
             private_label: vec![],
-            split: public_only,
+            // mixed is listed (one readable member) but not a split candidate:
+            // one of three is under half, so no distance to its centroid is
+            // served (backlog 408e1f7a).
+            split: vec![(t.public, 1)],
         },
         "THE DIFFERENTIAL ({mode:?}): unstamped, the policy hides the private members the \
          $V predicate admits, and with them the private-only theme"
