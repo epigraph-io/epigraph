@@ -472,3 +472,53 @@ async fn the_author_edge_is_admitted_on_the_application_role(pool: PgPool) {
         vec![(h, "agent".to_string(), "claim".to_string())]
     );
 }
+
+/// Backlog 5fb527c4 (b): migration 391's `AUTHORED` source guard admits the
+/// workflow ingest's own edges on the APPLICATION ROLE. An HTTP ingest on a
+/// server whose every connection is `epigraph_app` writes one `AUTHORED` edge
+/// from the caller to each claim it created, each carrying
+/// `{tool: workflow_ingest, was_created: true}`, and lands (a refused edge
+/// would roll the whole ingest back).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_ingest_on_the_application_role_records_its_caller(pool: PgPool) {
+    let (h, _) = fixture::seed_human_operator(&pool, "h-ingest").await;
+    let auth = token(h);
+    let url = fixture::database_url_for(&pool).await;
+    let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &url,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let server = build_scoped_test_server(plain, scoped);
+    let before = all_claims(&pool).await;
+    ingest_as(
+        &server,
+        &auth,
+        "ae-app-role-ingest",
+        &["ae-app-role-ingest op"],
+    )
+    .await;
+    let created: Vec<Uuid> = all_claims(&pool)
+        .await
+        .difference(&before)
+        .copied()
+        .collect();
+    assert!(!created.is_empty(), "PREMISE: the ingest created claims");
+    for claim in created {
+        let edges: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+            "SELECT source_id, properties FROM edges \
+              WHERE relationship = 'AUTHORED' AND target_id = $1",
+        )
+        .bind(claim)
+        .fetch_all(&pool)
+        .await
+        .expect("read AUTHORED edges");
+        assert_eq!(edges.len(), 1, "{claim}: one AUTHORED edge: {edges:?}");
+        assert_eq!(edges[0].0, h, "{claim}: from the caller");
+        assert_eq!(edges[0].1["tool"], "workflow_ingest", "{claim}: {edges:?}");
+        assert_eq!(edges[0].1["was_created"], true, "{claim}: {edges:?}");
+    }
+}
