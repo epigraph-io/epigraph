@@ -15,7 +15,11 @@
 #   4. the six probes whose write arms used to run on the unauthenticated
 #      listener (backlog dcfec6b6) start their write listener through
 #      e2e_writer_exec, send a bearer on every MCP request, and start an
-#      unauthenticated listener only where an arm measures it.
+#      unauthenticated listener only where an arm measures it;
+#   5. probe-unit-e.sh's PERSONAL-REVOKED arms, whose caller is now the writer,
+#      still revoke and watch the SERVER agent (read off `claims.signer_id`),
+#      whose provisioning is the path that used to revive a revoked personal
+#      membership, and put its row back on every exit path.
 #
 # Usage: scripts/e2e/test-auth-lib.sh
 set -euo pipefail
@@ -116,6 +120,27 @@ for p in run-e2e.sh probe-tools.sh probe-embed.sh probe-workflow.sh probe-unit-e
     *) eq "$p: unauthenticated listeners" 0 "$unauth" ;;
   esac
 done
+
+# --- 5. probe-unit-e.sh PERSONAL-REVOKED watches the server agent --------------
+# The section's code lines (its header is an echo, so it is cut from the file).
+sect=$(sed -n '/=== PERSONAL-REVOKED/,/=== RECALL/p' "$here/probe-unit-e.sh" | grep -vE '^[[:space:]]*#')
+has() { grep -qF -- "$1" <<<"$sect"; }
+has "SA=\$(q \"SELECT signer_id FROM claims WHERE content='Unit E register probe parent'" \
+  && pass "unit-e: the server agent is read off the probe write's signer" \
+  || fail "unit-e: the server agent is not read off claims.signer_id"
+has "(agent_id='\$SA' AND group_id='\$SPG')" \
+  && pass "unit-e: each arm revokes the server agent's personal membership" \
+  || fail "unit-e: the arms do not revoke the server agent's personal membership"
+has "FROM group_memberships WHERE agent_id='\$SA' AND group_id='\$SPG'\"; }" \
+  && has 'SAFTER=$(sastate)' && has 'FAIL server agent: its personal membership was REVIVED' \
+  && pass "unit-e: each arm asserts the server agent's row is still revoked" \
+  || fail "unit-e: no per-arm assertion on the server agent's personal row"
+has 'restart:revoked) if [ "$DP" -ge 1 ]' && has 'INCONCLUSIVE server agent' \
+  && pass "unit-e: the restart arm passes only when the new process reached the provisioning call" \
+  || fail "unit-e: the restart arm can pass without reaching the provisioning call"
+has "trap 'restore_personal; kill \$PID" \
+  && pass "unit-e: the revoked rows are restored on every exit path" \
+  || fail "unit-e: a failed arm leaves the server agent revoked"
 
 if ((failures)); then
   echo "$failures failure(s)"
