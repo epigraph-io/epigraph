@@ -1,12 +1,20 @@
-//! Framed and lens atom reads under the legacy fold ignore `attributed_v1`
-//! rows (atom-level belief program, PR-5b3; SPEC §5 "leaves stay on the
-//! legacy fold until W1").
+//! Framed and lens atom reads share the atom evidence fold's item key
+//! (atom-level belief program, PR-5b3; SPEC §3.3 "same grouping on every atom
+//! read", §10.2 `EPIGRAPH_ATOM_FOLD`).
 //!
-//! An attribution re-cites an original BBA's evidence onto an atom. The
-//! legacy fold keys sources by (agent, `source_url`), so it cannot see that
-//! an attribution and the row it re-cites are one paper; only the atom
-//! evidence fold groups them. Until that fold is switched on for an atom, an
-//! attribution must move none of its served reads.
+//! What is pinned here:
+//!
+//! * under `aef` (a leaf atom) and `aef_standalone` (a standalone), the framed
+//!   `get_belief` on `binary_truth`, `get_perspective_belief` under an empty
+//!   lens, its batch form, and the cache the single atom-cache writer leaves
+//!   are one value, including on the shapes where the legacy fold and the AEF
+//!   differ (a seed beside evidence, a compound-source edge row with
+//!   disbelief, one paper read by two agents);
+//! * two `attributed_v1` rows citing one paper are one item on all of them;
+//! * under `legacy` the reads stay the legacy fold, and a leaf under
+//!   `aef_standalone` stays on it too;
+//! * under the legacy fold an `attributed_v1` row moves no framed or lens
+//!   read.
 //!
 //! Expected values are absolute numbers worked from the fixture masses
 //! (every row has reliability exactly 1: `source_strength` 1.0 and no
@@ -16,9 +24,14 @@
 mod fixture;
 
 use epigraph_db::{FrameRepository, MassFunctionRepository, Viewer};
-use epigraph_engine::atom_items::AtomFoldMode;
+use epigraph_engine::atom_items::{AtomFoldMode, CompoundSourceEdges};
+use epigraph_engine::belief_modes::BeliefModes;
 use epigraph_engine::belief_query::{
-    get_belief, get_perspective_belief, get_perspective_belief_batch, BeliefInterval,
+    get_belief, get_framed_belief_conn_under, get_perspective_belief, get_perspective_belief_batch,
+    get_perspective_belief_batch_conn_under, get_perspective_belief_conn_under, BeliefInterval,
+};
+use epigraph_engine::edge_factor::{
+    recompute_atom_cache_with, AtomCacheOutcome, AtomCacheSettings, CacheWriteCause, LegacyFold,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -167,6 +180,70 @@ async fn edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) -> 
     .expect("edge")
 }
 
+async fn edge_factor(pool: &PgPool, edge_id: Uuid, target: Uuid, masses: serde_json::Value) {
+    MassFunctionRepository::store_in_slot(
+        pool,
+        target,
+        binary(pool).await,
+        Some(agent(pool).await),
+        epigraph_db::BbaSlot::Edge(edge_id),
+        &masses,
+        None,
+        Some("edge_factor"),
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("edge factor");
+}
+
+fn modes(fold: &str) -> BeliefModes {
+    let read = BeliefModes::from_lookup(|k| (k == "EPIGRAPH_ATOM_FOLD").then(|| fold.to_string()));
+    assert!(read.unrecognised.is_empty(), "{fold} is a fold mode");
+    read.modes
+}
+
+fn settings(fold: AtomFoldMode) -> AtomCacheSettings {
+    AtomCacheSettings {
+        fold,
+        compound_source_edges: CompoundSourceEdges::Frozen,
+        vacate_on_evidence_removal: true,
+    }
+}
+
+/// The three served framed reads of `id` on `binary_truth` under `m`: the
+/// framed `get_belief`, `get_perspective_belief` under `lens`, and the batch
+/// form's entry for `id`.
+async fn reads_under(
+    pool: &PgPool,
+    id: Uuid,
+    lens: Uuid,
+    m: &BeliefModes,
+) -> [(&'static str, BeliefInterval); 3] {
+    let viewer = fixture::public_viewer(pool).await;
+    let frame = binary(pool).await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let framed = get_framed_belief_conn_under(&mut conn, &viewer, id, frame, m)
+        .await
+        .expect("framed get_belief");
+    let lensed = get_perspective_belief_conn_under(&mut conn, &viewer, id, frame, lens, m)
+        .await
+        .expect("get_perspective_belief");
+    let batch = get_perspective_belief_batch_conn_under(&mut conn, &viewer, &[id], frame, lens, m)
+        .await
+        .expect("get_perspective_belief_batch")
+        .remove(0)
+        .1
+        .expect("batch entry");
+    [
+        ("framed get_belief", framed),
+        ("get_perspective_belief", lensed),
+        ("get_perspective_belief_batch", batch),
+    ]
+}
+
 /// The same three reads through the process-mode entrypoints.
 async fn reads(pool: &PgPool, viewer: &Viewer, id: Uuid, lens: Uuid) -> [BeliefInterval; 3] {
     let frame = binary(pool).await;
@@ -186,8 +263,54 @@ async fn reads(pool: &PgPool, viewer: &Viewer, id: Uuid, lens: Uuid) -> [BeliefI
     ]
 }
 
+/// `(belief, plausibility, pignistic_prob, mass_on_empty, mass_on_missing)`
+/// of the claim's cache.
+type Cache = (f64, f64, f64, f64, f64);
+
+async fn write_and_read_cache(pool: &PgPool, id: Uuid, fold: AtomFoldMode) -> Cache {
+    let viewer = fixture::public_viewer(pool).await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let outcome = recompute_atom_cache_with(
+        &mut conn,
+        &viewer,
+        id,
+        CacheWriteCause::Organic,
+        LegacyFold::OwnerFrame,
+        settings(fold),
+    )
+    .await
+    .expect("recompute_atom_cache");
+    assert!(
+        matches!(
+            outcome,
+            AtomCacheOutcome::Folded { written: true, .. }
+                | AtomCacheOutcome::Legacy { written: true }
+        ),
+        "{fold:?}: the writer must write the cache, got {outcome:?}"
+    );
+    // A NULL Bel, Pl or BetP fails the decode: the writer must have written
+    // all three.
+    sqlx::query_as::<_, Cache>(
+        "SELECT belief, plausibility, pignistic_prob, \
+                COALESCE(mass_on_empty, 0), COALESCE(mass_on_missing, 0) \
+         FROM claims WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("cache")
+}
+
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < TOL
+}
+
+fn same_as_cache(i: &BeliefInterval, c: Cache) -> bool {
+    close(i.belief, c.0)
+        && close(i.plausibility, c.1)
+        && close(i.pignistic_prob, c.2)
+        && close(i.mass_on_conflict, c.3)
+        && close(i.mass_on_missing, c.4)
 }
 
 /// A claim decomposed from a fresh compound: a leaf atom.
@@ -196,6 +319,241 @@ async fn leaf(pool: &PgPool, author: Uuid, what: &str) -> Uuid {
     let id = claim(pool, author, what).await;
     edge(pool, parent, id, "decomposes_to").await;
     id
+}
+
+// ── (1) the three reads and the cache agree under the AEF ──────────────────
+
+/// One fixture shape on `atom`; returns the Bel the AEF folds it to.
+type Shape = for<'a> fn(
+    &'a PgPool,
+    Uuid,
+    Uuid,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = f64> + Send + 'a>>;
+
+/// A lone evidence row: both folds agree.
+fn lone_row(
+    pool: &PgPool,
+    _author: Uuid,
+    atom: Uuid,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = f64> + Send + '_>> {
+    Box::pin(async move {
+        plain(pool, atom, 0.7).await;
+        0.7
+    })
+}
+
+/// A `truth_value` seed (m(T) .4) beside one evidence row (m(T) .5): the
+/// AEF keeps the seed only while it is the sole input, so .5; the legacy
+/// fold multiplies them, 1 − .6·.5 = .7.
+fn seed_beside_evidence(
+    pool: &PgPool,
+    author: Uuid,
+    atom: Uuid,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = f64> + Send + '_>> {
+    Box::pin(async move {
+        store(
+            pool,
+            atom,
+            author,
+            Some("truth_value_seed"),
+            None,
+            None,
+            serde_json::json!({"0": 0.4, "0,1": 0.6}),
+        )
+        .await;
+        plain(pool, atom, 0.5).await;
+        0.5
+    })
+}
+
+/// A frozen `supports` edge row from a compound, {T .5, F .2, Θ .3}, beside
+/// an evidence row m(T) .6. The AEF reads the compound-source row one-sided
+/// (F → Θ), so 1 − .5·.4 = .8 with Pl 1; the legacy fold keeps its F.
+fn compound_source_edge(
+    pool: &PgPool,
+    author: Uuid,
+    atom: Uuid,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = f64> + Send + '_>> {
+    Box::pin(async move {
+        let compound = claim(pool, author, "compound source").await;
+        let its_leaf = claim(pool, author, "compound source leaf").await;
+        edge(pool, compound, its_leaf, "decomposes_to").await;
+        let e = edge(pool, compound, atom, "supports").await;
+        edge_factor(
+            pool,
+            e,
+            atom,
+            serde_json::json!({"0": 0.5, "1": 0.2, "0,1": 0.3}),
+        )
+        .await;
+        plain(pool, atom, 0.6).await;
+        0.8
+    })
+}
+
+/// One paper (one DOI, two spellings, two evidence rows, no `source_url`)
+/// read by two agents, each m(T) .8: one item for the AEF, .8; two observers
+/// for the legacy fold, .96.
+fn one_paper_two_agents(
+    pool: &PgPool,
+    author: Uuid,
+    atom: Uuid,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = f64> + Send + '_>> {
+    Box::pin(async move {
+        let holder = claim(pool, author, "evidence holder").await;
+        for doi in ["10.5555/framed-aef", "https://doi.org/10.5555/FRAMED-AEF"] {
+            let ev = doi_evidence(pool, holder, doi).await;
+            store(
+                pool,
+                atom,
+                agent(pool).await,
+                None,
+                Some(ev),
+                None,
+                serde_json::json!({"0": 0.8, "0,1": 0.2}),
+            )
+            .await;
+        }
+        0.8
+    })
+}
+
+/// An open-world edge row {T .5, ~ .3, Θ .2} from an atom beside an evidence
+/// row m(T) .64: exact CDST Dempster, K .3, Bel .628/.7.
+fn open_world_edge(
+    pool: &PgPool,
+    author: Uuid,
+    atom: Uuid,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = f64> + Send + '_>> {
+    Box::pin(async move {
+        let source = claim(pool, author, "open-world source").await;
+        let e = edge(pool, source, atom, "supports").await;
+        edge_factor(
+            pool,
+            e,
+            atom,
+            serde_json::json!({"0": 0.5, "~0,1": 0.3, "0,1": 0.2}),
+        )
+        .await;
+        plain(pool, atom, 0.64).await;
+        0.628 / 0.7
+    })
+}
+
+const SHAPES: &[(&str, Shape)] = &[
+    ("lone row", lone_row),
+    ("seed beside evidence", seed_beside_evidence),
+    ("compound-source edge row", compound_source_edge),
+    ("one paper, two agents", one_paper_two_agents),
+    ("open-world edge row", open_world_edge),
+];
+
+/// Plan test (1): for every fixture atom under the AEF, the framed
+/// `get_belief(binary_truth)`, `get_perspective_belief` under an empty lens
+/// (and its batch form) and `claims.*` after `recompute_atom_cache` are one
+/// value. A leaf atom is covered under `aef`, a standalone under
+/// `aef_standalone`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn under_the_aef_framed_and_lens_reads_equal_the_atom_cache(pool: PgPool) {
+    let author = agent(&pool).await;
+    let lens = empty_lens(&pool).await;
+    for (shape, build) in SHAPES {
+        for (role, fold, flag) in [
+            ("leaf", AtomFoldMode::Aef, "aef"),
+            ("standalone", AtomFoldMode::AefStandalone, "aef_standalone"),
+        ] {
+            let atom = if role == "leaf" {
+                leaf(&pool, author, shape).await
+            } else {
+                claim(&pool, author, shape).await
+            };
+            let want = build(&pool, author, atom).await;
+            let cache = write_and_read_cache(&pool, atom, fold).await;
+            assert!(
+                close(cache.0, want),
+                "{shape} ({role}, {flag}): the AEF cache is Bel {want}, got {cache:?}"
+            );
+            for (read, got) in reads_under(&pool, atom, lens, &modes(flag)).await {
+                assert!(
+                    same_as_cache(&got, cache),
+                    "{shape} ({role}, {flag}): {read} must equal the atom cache {cache:?}, \
+                     got {got:?}"
+                );
+            }
+        }
+    }
+}
+
+// ── (2) one paper's two attributions ───────────────────────────────────────
+
+/// Plan test (2): two `attributed_v1` rows citing one paper (the same DOI in
+/// two spellings, `source_url` NULL), each m(T) .8, read .8 on all three
+/// reads and in the cache (rev 1 of the plan: the framed read gave .96).
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_papers_two_attributions_read_point_eight_on_every_read(pool: PgPool) {
+    let author = agent(&pool).await;
+    let lens = empty_lens(&pool).await;
+    let holder = claim(&pool, author, "the compound the citations were filed on").await;
+    let atom = leaf(&pool, author, "attributed twice").await;
+    let e1 = doi_evidence(&pool, holder, "10.5555/attributed-once").await;
+    let e2 = doi_evidence(&pool, holder, "https://doi.org/10.5555/ATTRIBUTED-ONCE").await;
+    attributed(&pool, atom, e1, 0.8).await;
+    attributed(&pool, atom, e2, 0.8).await;
+
+    let cache = write_and_read_cache(&pool, atom, AtomFoldMode::Aef).await;
+    assert!(close(cache.0, 0.8), "the cache is .8, got {cache:?}");
+    for (read, got) in reads_under(&pool, atom, lens, &modes("aef")).await {
+        assert!(
+            close(got.belief, 0.8) && same_as_cache(&got, cache),
+            "{read}: one paper attributed twice is one item at .8 (the cache {cache:?}), \
+             got {got:?}"
+        );
+    }
+}
+
+// ── (3) legacy is the legacy fold ──────────────────────────────────────────
+
+/// Plan test (3): under `legacy` the reads are the legacy fold, unchanged:
+/// one paper read by two agents with no `source_url` is two observers
+/// (1 − .2·.2 = .96, what `combine_with_source_dependence` has always given
+/// it), and equals the legacy cache. A leaf under `aef_standalone` is read
+/// the same way. The process-mode entrypoints (`legacy` by default) give the
+/// identical intervals.
+#[sqlx::test(migrations = "../../migrations")]
+async fn under_legacy_the_reads_stay_the_legacy_fold(pool: PgPool) {
+    let author = agent(&pool).await;
+    let lens = empty_lens(&pool).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    for (role, flag) in [("standalone", "legacy"), ("leaf", "aef_standalone")] {
+        let atom = if role == "leaf" {
+            leaf(&pool, author, "two observers").await
+        } else {
+            claim(&pool, author, "two observers").await
+        };
+        one_paper_two_agents(&pool, author, atom).await;
+        let cache = write_and_read_cache(&pool, atom, AtomFoldMode::Legacy).await;
+        assert!(
+            close(cache.0, 0.96),
+            "the legacy cache is .96, got {cache:?}"
+        );
+        let under = reads_under(&pool, atom, lens, &modes(flag)).await;
+        for (read, got) in &under {
+            assert!(
+                close(got.belief, 0.96) && same_as_cache(got, cache),
+                "{role} under {flag}: {read} must stay the legacy fold, .96 (the cache \
+                 {cache:?}), got {got:?}"
+            );
+        }
+        if epigraph_engine::atom_items::modes().atom_fold() == AtomFoldMode::Legacy {
+            let default = reads(&pool, &viewer, atom, lens).await;
+            for ((read, got), served) in under.iter().zip(&default) {
+                assert_eq!(
+                    got, served,
+                    "{role}: {read} under {flag} must equal the process-mode read"
+                );
+            }
+        }
+    }
 }
 
 // ── (4) an attribution moves no legacy read ────────────────────────────────
@@ -236,4 +594,37 @@ async fn under_legacy_an_attribution_on_a_leaf_moves_no_framed_or_lens_read(pool
         "a leaf whose only row is an attribution reads as no evidence"
     );
     assert!(close(after[0].belief, 0.0) && close(after[0].plausibility, 1.0));
+}
+
+/// Plan test (4) for a leaf under `aef_standalone`: the leaf stays on the
+/// legacy fold, and that fold ignores the attribution. A standalone under the
+/// same mode is folded by the AEF and does read it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn under_aef_standalone_an_attribution_on_a_leaf_moves_no_read(pool: PgPool) {
+    let author = agent(&pool).await;
+    let lens = empty_lens(&pool).await;
+    let m = modes("aef_standalone");
+    let holder = claim(&pool, author, "the compound the citation was filed on").await;
+    let ev = doi_evidence(&pool, holder, "10.5555/aef-standalone-leaf").await;
+
+    let a_leaf = leaf(&pool, author, "leaf").await;
+    plain(&pool, a_leaf, 0.6).await;
+    let before = reads_under(&pool, a_leaf, lens, &m).await;
+    attributed(&pool, a_leaf, ev, 0.8).await;
+    let after = reads_under(&pool, a_leaf, lens, &m).await;
+    for ((read, b), (_, a)) in before.iter().zip(&after) {
+        assert_eq!(b, a, "leaf: an attribution must move no {read}");
+        assert!(close(a.belief, 0.6), "leaf: {read} is its own row, .6");
+    }
+
+    let standalone = claim(&pool, author, "standalone").await;
+    plain(&pool, standalone, 0.6).await;
+    attributed(&pool, standalone, ev, 0.8).await;
+    for (read, got) in reads_under(&pool, standalone, lens, &m).await {
+        assert!(
+            close(got.belief, 1.0 - 0.4 * 0.2),
+            "standalone under aef_standalone: {read} folds the attribution as a second \
+             item, 1 - .4·.2 = .92, got {got:?}"
+        );
+    }
 }

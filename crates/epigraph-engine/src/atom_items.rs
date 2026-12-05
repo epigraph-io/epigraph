@@ -9,9 +9,12 @@
 //! Dempster. The result is an [`EvidencedInterval`], which only [`atom_fold`]
 //! can build.
 //!
-//! Nothing on a served path calls this module yet: the single atom-cache
-//! writer [`crate::edge_factor::recompute_atom_cache`] is wired to its call
-//! sites separately, behind `EPIGRAPH_ATOM_FOLD` (default `legacy`).
+//! Under the default `EPIGRAPH_ATOM_FOLD=legacy` nothing on a served path
+//! calls this module: the single atom-cache writer
+//! [`crate::edge_factor::recompute_atom_cache`] is wired to its call sites
+//! separately. Under `aef_standalone` / `aef` the framed and lens reads of
+//! the atoms the mode covers fold through it
+//! ([`crate::belief_query::get_framed_belief_conn_under`]).
 //!
 //! Rollout status: see the crate doc ([`crate`], "Atom-level belief").
 
