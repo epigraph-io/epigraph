@@ -125,7 +125,12 @@ register.
   (CLAUDE.md, "Cleanup paths") delete the claim's rows in the same transaction as the statement
   that sets `is_current = false`, and a constraint trigger on `claims` (DEFERRABLE INITIALLY
   DEFERRED, like 375's) refuses a COMMIT that leaves a non-current claim with a row in
-  `claim_embeddings`. That is the per-space form of `chk_deprecated_no_embedding`.
+  `claim_embeddings`. The same check needs a second constraint trigger, on `claim_embeddings`
+  itself: an INSERT of a vector for a claim that is already retired changes no `claims` row, so the
+  trigger on `claims` never fires for it (a CHECK on `claims` is checked on every row write, which
+  is what `chk_deprecated_no_embedding` relies on today). The `claim_embeddings` trigger refuses a
+  row whose claim is not current, as the Sealing guard below does for a sealed claim. Together they
+  are the per-space form of `chk_deprecated_no_embedding`.
 - **Sealing.** 212's guard is extended to `claim_embeddings`: an INSERT or UPDATE of a row whose
   claim has a `claim_encryption` row is refused, and the seal deletes the claim's rows in its own
   transaction.
