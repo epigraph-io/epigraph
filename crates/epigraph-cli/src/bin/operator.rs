@@ -159,6 +159,10 @@
 //!     epigraph-operator allow-author-binding-client --client <uuid> --operator <uuid> \
 //!         --reason TEXT [--revoke-foreign-writes] [--apply]
 //!     epigraph-operator revoke-author-binding-client --client <uuid> --reason TEXT [--apply]
+//!     epigraph-operator withdraw-claims --claims-file claims.txt --operator <uuid> \
+//!         [--apply --confirm-count N --manifest-out withdraw-1.json --ruling TEXT --reason TEXT]
+//!     epigraph-operator withdraw-claims-reverse --manifest withdraw-1.json --operator <uuid> \
+//!         [--apply --reason TEXT]
 //!     epigraph-operator delete-frames --ids-file frames.txt [--companion-claims-file claims.txt] \
 //!         --reason TEXT [--apply --confirm-delete N]
 //!     epigraph-operator create-group --kind team --name NAME --admin <uuid> --reason TEXT [--apply]
@@ -227,7 +231,7 @@ use epigraph_cli::operator::{
     evidence_edges, factor_audit, group_role, hide, human, legacy, link, passkey, privatization,
     reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
     retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
-    workflow_submitter, write_scopes,
+    withdraw_claims, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1471,6 +1475,68 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Retire listed claims as WITHDRAWN: no successor, no `supersedes` link.
+    /// Each current claim is retired, gets a `claim_withdrawals` record, and
+    /// becomes inert (its outgoing edges' live BBAs on current claims are
+    /// removed and the holders re-derived). Dry run by default; audited;
+    /// reversed by `withdraw-claims-reverse --manifest`.
+    WithdrawClaims {
+        /// One claim UUID per line; only these claims are ever touched.
+        #[arg(long)]
+        claims_file: PathBuf,
+        /// The registered human operator the act is attributed to.
+        #[arg(long)]
+        operator: Uuid,
+        /// Perform the withdrawal. Needs `--confirm-count`, `--manifest-out`,
+        /// `--ruling` and `--reason`. Without it the whole act runs in a
+        /// transaction that is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's withdrawal count, repeated back.
+        #[arg(long)]
+        confirm_count: Option<usize>,
+        /// Where the undo manifest goes. Must not exist. Written and synced
+        /// before the COMMIT.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// The decision this act carries out, recorded in every record and the
+        /// audit row. Required under `--apply`.
+        #[arg(long, default_value = "")]
+        ruling: String,
+        /// Why, recorded in every record and the audit row. Required under
+        /// `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// Turn a belief-mode refusal into a warning (tests; a recorded
+        /// operator override).
+        #[arg(long, hide = true)]
+        allow_mode_skew: bool,
+    },
+    /// Reverse one applied `withdraw-claims` manifest: revive each claim it
+    /// withdrew that is still retired, has no successor and still carries the
+    /// run's live record, put back its removed BBAs and the holders' caches.
+    /// Dry run by default. Exit 3: a claim or row was held.
+    WithdrawClaimsReverse {
+        /// The manifest `withdraw-claims --apply` wrote.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The registered human operator the reversal is attributed to.
+        #[arg(long)]
+        operator: Uuid,
+        /// Perform the reversal. Needs `--reason`.
+        #[arg(long)]
+        apply: bool,
+        /// Why, recorded in the audit row. Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Turn a belief-mode refusal into a warning (tests; a recorded
+        /// operator override).
+        #[arg(long, hide = true)]
+        allow_mode_skew: bool,
+    },
     /// Remove an explicit list of `frames` rows (test or probe frames), with
     /// the rows that cascade from them, refusing any frame a real claim or
     /// another row still depends on. Audited. Exit 3: at least one listed
@@ -2214,6 +2280,194 @@ impl AgentScopesAct {
     }
 }
 
+/// What `withdraw-claims` / `withdraw-claims-reverse` settle before connecting.
+enum WithdrawPrep {
+    Apply {
+        opts: withdraw_claims::Options,
+        /// The manifest file, created new before any database work.
+        manifest: Option<(PathBuf, std::fs::File)>,
+    },
+    Reverse {
+        opts: withdraw_claims::ReverseOptions,
+        manifest: withdraw_claims::Manifest,
+    },
+}
+
+async fn withdraw_validate(command: &Command) -> anyhow::Result<Option<WithdrawPrep>> {
+    use epigraph_cli::belief_mode_check::{enforce_build_fold_or_exit, enforce_or_exit, RunIntent};
+    let (writes, skew) = match command {
+        Command::WithdrawClaims {
+            apply,
+            allow_mode_skew,
+            ..
+        }
+        | Command::WithdrawClaimsReverse {
+            apply,
+            allow_mode_skew,
+            ..
+        } => (*apply, *allow_mode_skew),
+        _ => return Ok(None),
+    };
+    let prep = match command {
+        Command::WithdrawClaims {
+            operator: op,
+            apply,
+            confirm_count,
+            manifest_out,
+            ruling,
+            reason,
+            lock_timeout,
+            ..
+        } => {
+            let opts = withdraw_claims::Options {
+                operator: *op,
+                apply: *apply,
+                confirm_count: *confirm_count,
+                ruling: ruling.clone(),
+                reason: reason.clone(),
+                manifest_out: manifest_out.clone(),
+                lock_timeout: lock_timeout.clone(),
+            };
+            withdraw_claims::validate(&opts)?;
+            WithdrawPrep::Apply {
+                opts,
+                manifest: None,
+            }
+        }
+        Command::WithdrawClaimsReverse {
+            manifest,
+            operator: op,
+            apply,
+            reason,
+            ..
+        } => {
+            let opts = withdraw_claims::ReverseOptions {
+                operator: *op,
+                reason: reason.clone(),
+                apply: *apply,
+            };
+            withdraw_claims::validate_reverse(&opts)?;
+            let text = std::fs::read_to_string(manifest)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", manifest.display()))?;
+            let manifest = withdraw_claims::read_manifest(&text)
+                .map_err(|e| anyhow::anyhow!("--manifest {}: {e:#}", manifest.display()))?;
+            WithdrawPrep::Reverse { opts, manifest }
+        }
+        _ => unreachable!("matched above"),
+    };
+    let intent = if writes {
+        RunIntent::Writes
+    } else {
+        RunIntent::WritesNothing
+    };
+    enforce_or_exit("epigraph-operator withdraw-claims", intent, skew).await;
+    enforce_build_fold_or_exit("epigraph-operator withdraw-claims", intent);
+    // The manifest file last, so no refusal above leaves an empty one behind.
+    Ok(Some(match prep {
+        WithdrawPrep::Apply { opts, .. } if opts.apply => {
+            let path = opts.manifest_out.clone().expect("validated");
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "--manifest-out {}: {e} (it must not exist); nothing was done",
+                        path.display()
+                    )
+                })?;
+            WithdrawPrep::Apply {
+                opts,
+                manifest: Some((path, file)),
+            }
+        }
+        other => other,
+    }))
+}
+
+async fn run_withdraw(
+    db: &operator::OperatorDb,
+    command: &Command,
+    prep: WithdrawPrep,
+) -> anyhow::Result<i32> {
+    use epigraph_db::repos::maintenance_lock;
+    let mut session = db
+        .session(epigraph_db::visibility::SystemReason::BeliefRecomputation)
+        .await?;
+    session.assert_privileged().await.map_err(|e| {
+        anyhow::anyhow!("the maintenance connection cannot bypass row security: {e}")
+    })?;
+    let (conn, viewer) = session.split();
+    let mut stdout = std::io::stdout();
+    match prep {
+        WithdrawPrep::Apply { opts, manifest } => {
+            let Command::WithdrawClaims { claims_file, .. } = command else {
+                unreachable!("an Apply prep comes from withdraw-claims");
+            };
+            let ids = operator::read_ids_file(claims_file)?;
+            if ids.is_empty() {
+                anyhow::bail!("no claim ids in {}", claims_file.display());
+            }
+            if opts.apply
+                && !maintenance_lock::try_take(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY)
+                    .await?
+            {
+                if let Some((path, _)) = &manifest {
+                    let _ = std::fs::remove_file(path);
+                }
+                anyhow::bail!(
+                    "a cascade replay (replay_deferred_cascades) or another maintenance run holds \
+                     its lock; nothing was written. Run again once it has finished"
+                );
+            }
+            let (path, file) = match manifest {
+                Some((p, f)) => (Some(p), Some(f)),
+                None => (None, None),
+            };
+            let mut persisted = false;
+            let result = withdraw_claims::run(&mut *conn, viewer, &opts, &ids, &mut stdout, |m| {
+                let mut file = file.expect("an apply has its manifest file");
+                serde_json::to_writer_pretty(&mut file, m)?;
+                std::io::Write::write_all(&mut file, b"\n")?;
+                file.sync_all()?;
+                persisted = true;
+                Ok(())
+            })
+            .await;
+            if opts.apply {
+                let _ =
+                    maintenance_lock::release(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY).await;
+            }
+            if !persisted {
+                if let Some(p) = &path {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            result?;
+            Ok(0)
+        }
+        WithdrawPrep::Reverse { opts, manifest } => {
+            if opts.apply
+                && !maintenance_lock::try_take(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY)
+                    .await?
+            {
+                anyhow::bail!(
+                    "a cascade replay (replay_deferred_cascades) or another maintenance run holds \
+                     its lock; nothing was written. Run again once it has finished"
+                );
+            }
+            let result =
+                withdraw_claims::reverse(&mut *conn, db.pool(), &opts, &manifest, &mut stdout)
+                    .await;
+            if opts.apply {
+                let _ =
+                    maintenance_lock::release(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY).await;
+            }
+            Ok(result?.exit_code())
+        }
+    }
+}
+
 async fn main_inner() -> anyhow::Result<i32> {
     let cli = Cli::parse();
     // Refuse a blank switch reason before any connection is made.
@@ -2718,11 +2972,18 @@ async fn main_inner() -> anyhow::Result<i32> {
     if let Command::AgentScopes { act } = &cli.command {
         act.validate()?;
     }
+    // withdraw-claims / withdraw-claims-reverse: refused before any connection,
+    // and a writing run checks its belief modes against the API's first (the
+    // holders' repair folds belief).
+    let withdraw = withdraw_validate(&cli.command).await?;
     let db = operator::connect().await?;
     eprintln!(
         "epigraph-operator: connected as {} (member of epigraph_maintenance)",
         db.session_user
     );
+    if let Some(w) = withdraw {
+        return run_withdraw(&db, &cli.command, w).await;
+    }
     let mut conn = db.pool().acquire().await?;
     let mut stdout = std::io::stdout();
     match cli.command {
@@ -3977,6 +4238,9 @@ async fn main_inner() -> anyhow::Result<i32> {
             };
             hide::run_standalone(&mut conn, &opts, &ids, &mut stdout).await?;
             Ok(0)
+        }
+        Command::WithdrawClaims { .. } | Command::WithdrawClaimsReverse { .. } => {
+            unreachable!("dispatched by run_withdraw before the shared connection is taken")
         }
         Command::DeleteFrames {
             ids_file,
