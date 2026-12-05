@@ -116,6 +116,15 @@ use epigraph_db::EdgeRepository;
 /// "supersedes = revision only"): the lineage edge is written only by the
 /// supersession act, which retires the claim it names in the same
 /// transaction. `create_edge` refuses it by name ([`SUPERSEDES_ACT_ONLY`]).
+///
+/// The equivalence pair (backlog c64875db): `SAME_MEANING_AS` is the
+/// belief-neutral identity link and the lower-case `equivalent_to` is evidence
+/// of equivalence (the `edges_auto_factor` trigger gives it an
+/// `evidential_support` BP factor). The legacy `EQUIVALENT_TO`, which differed
+/// from the evidential spelling only by case, is not here: `create_edge`
+/// refuses it, in every spelling but the evidential one, by name
+/// (`epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN`).
+/// Existing `EQUIVALENT_TO` rows are not modified.
 const VALID_RELATIONSHIPS: &[&str] = &[
     "supports",
     "contradicts",
@@ -172,7 +181,8 @@ const VALID_RELATIONSHIPS: &[&str] = &[
     "refines",         // claim → claim (refinement)
     "cites",           // claim → claim (citation link)
     "qualifies",       // claim → claim (scope caveat; belief-neutral, lower-case only)
-    "EQUIVALENT_TO",   // claim → claim (semantic equivalence)
+    "SAME_MEANING_AS", // claim → claim (identity; belief-neutral; upper case only)
+    "equivalent_to",   // claim → claim (evidence of equivalence; BP factor)
     "shifted_to",      // claim → claim (temporal succession; belief-neutral)
     "revises",         // claim → claim (concurrent branch from common ancestor)
     "enables",         // claim → claim (enablement)
@@ -740,6 +750,11 @@ pub struct NeighborhoodResponse {
 /// - source_type and target_type must be valid entity types
 /// - relationship must be from the allowed set; `supersedes`, in any
 ///   spelling, is refused by name ([`SUPERSEDES_ACT_ONLY`])
+/// - `EQUIVALENT_TO`, in every spelling but the evidential lower-case
+///   `equivalent_to`, is refused by name with a pointer to `SAME_MEANING_AS`
+///   (the belief-neutral identity link) and `equivalent_to` (evidence of
+///   equivalence, which gets an `evidential_support` BP factor)
+///   (`epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN`, 400)
 /// - the document ingest's own provenance (a paper's `asserts` or
 ///   `authored`, `authored` into a paper, `ingested_claim`), in any
 ///   spelling, is refused by name (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
@@ -841,6 +856,15 @@ pub async fn create_edge(
         return Err(ApiError::ValidationError {
             field: "relationship".to_string(),
             reason: epigraph_db::OPERATED_BY_REFUSAL.to_string(),
+        });
+    }
+    // The legacy spelling of the identity link, by name and with both choices
+    // (backlog c64875db): it differed from the evidential `equivalent_to`
+    // only by case.
+    if epigraph_core::edge::relationships::is_retired_equivalence_spelling(&request.relationship) {
+        return Err(ApiError::ValidationError {
+            field: "relationship".to_string(),
+            reason: epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN.to_string(),
         });
     }
     if !is_valid_relationship(&request.relationship) {
@@ -3285,7 +3309,8 @@ mod tests {
             "refines",
             "cites",
             "qualifies",
-            "EQUIVALENT_TO",
+            "SAME_MEANING_AS",
+            "equivalent_to",
             "shifted_to",
             "revises",
             "enables",
@@ -3374,7 +3399,7 @@ mod tests {
     /// `qualifies` (backlog 99582af7, a belief-neutral scope caveat) is
     /// accepted in its lower-case canonical spelling ONLY, per the U014 casing
     /// ruling. The whitelist already mixes cases for older relations
-    /// (`EQUIVALENT_TO`, `derived_from`/`DERIVED_FROM`); an
+    /// (`derived_from`/`DERIVED_FROM`); an
     /// upper-case `QUALIFIES` alias would split one relation into two
     /// spellings that readers and the MCP twin treat differently.
     #[test]
@@ -3393,6 +3418,26 @@ mod tests {
         assert!(is_valid_relationship("shifted_to"));
         assert!(!is_valid_relationship("SHIFTED_TO"));
         assert!(!is_valid_relationship("Shifted_To"));
+    }
+
+    /// The equivalence pair (backlog c64875db): the belief-neutral identity
+    /// link `SAME_MEANING_AS` in its one upper-case spelling, and the
+    /// evidential `equivalent_to` in its one lower-case spelling. Every other
+    /// spelling of the equivalence name, the legacy `EQUIVALENT_TO` first, is
+    /// not on the list and is refused by name in `create_edge`.
+    #[test]
+    fn same_meaning_as_and_equivalent_to_are_valid_in_one_spelling_each() {
+        assert!(is_valid_relationship("SAME_MEANING_AS"));
+        assert!(!is_valid_relationship("same_meaning_as"));
+        assert!(!is_valid_relationship("Same_Meaning_As"));
+        assert!(is_valid_relationship("equivalent_to"));
+        for retired in ["EQUIVALENT_TO", "Equivalent_To"] {
+            assert!(!is_valid_relationship(retired), "{retired}");
+            assert!(
+                epigraph_core::edge::relationships::is_retired_equivalence_spelling(retired),
+                "{retired} is refused by name"
+            );
+        }
     }
 
     #[test]

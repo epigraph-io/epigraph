@@ -890,21 +890,21 @@ async fn qualifies_edge_is_created_but_does_not_move_belief(pool: PgPool) {
     assert_eq!(edge_count(&pool, hub, caveat, "qualifies").await, 1);
 }
 
-// ── EQUIVALENT_TO is accepted (belief-neutral equivalence) — backlog f07e9624 ──
+// ── SAME_MEANING_AS is accepted (belief-neutral identity) — backlog c64875db ──
 
-/// `A EQUIVALENT_TO B`: the two claims say the same thing and BOTH stay
-/// current. Before this, no MCP tool wrote the link (only HTTP
-/// `POST /api/v1/edges`), so agents reached for `same_as` or `corroborates`,
-/// and both MOVE belief: the `edges_auto_factor` trigger maps `same_as` (and
-/// the lower-case `equivalent_to`) to a 0.95 `evidential_support` BP factor.
+/// `A SAME_MEANING_AS B`: the two claims say the same thing and BOTH stay
+/// current. It is the identity link that `EQUIVALENT_TO` used to be (backlog
+/// f07e9624) under a name that does not differ from the evidential
+/// `equivalent_to` only by case. `same_as` and `corroborates` both MOVE belief:
+/// the `edges_auto_factor` trigger maps `same_as` (and the lower-case
+/// `equivalent_to`) to a 0.95 `evidential_support` BP factor.
 ///
 /// Pins the three neutral halves on a target that already carries a belief:
 /// no BBA, no change to the target's pignistic probability, and no BP factor
 /// row keyed on the edge. The relationship is stored in its exact upper-case
-/// spelling: a writer that lower-cased it would land on `equivalent_to`, which
-/// the factor trigger DOES map, and this test would see the factor.
+/// spelling. It is directional: the reverse call writes its own edge.
 #[sqlx::test(migrations = "../../migrations")]
-async fn equivalent_to_edge_is_created_without_belief_or_bp_factor(pool: PgPool) {
+async fn same_meaning_as_edge_is_created_without_belief_or_bp_factor(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let evidence = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
@@ -938,7 +938,7 @@ async fn equivalent_to_edge_is_created_without_belief_or_bp_factor(pool: PgPool)
         LinkEpistemicParams {
             source_claim_id: twin.to_string(),
             target_claim_id: hub.to_string(),
-            relationship: "EQUIVALENT_TO".to_string(),
+            relationship: "SAME_MEANING_AS".to_string(),
             properties: None,
         },
         None,
@@ -946,33 +946,28 @@ async fn equivalent_to_edge_is_created_without_belief_or_bp_factor(pool: PgPool)
     .await;
     assert!(
         result.is_ok(),
-        "link_epistemic must accept 'EQUIVALENT_TO', got {result:?}"
+        "link_epistemic must accept 'SAME_MEANING_AS', got {result:?}"
     );
     let resp = parse_response(&result.unwrap());
     assert!(
         resp.was_created,
-        "first EQUIVALENT_TO call must create the edge"
+        "first SAME_MEANING_AS call must create the edge"
     );
-    assert_eq!(resp.relationship, "EQUIVALENT_TO");
+    assert_eq!(resp.relationship, "SAME_MEANING_AS");
     assert!(
         !resp.belief_wired,
-        "EQUIVALENT_TO is belief-neutral — it must NOT wire belief"
+        "SAME_MEANING_AS is belief-neutral — it must NOT wire belief"
     );
     assert_eq!(
-        edge_count(&pool, twin, hub, "EQUIVALENT_TO").await,
+        edge_count(&pool, twin, hub, "SAME_MEANING_AS").await,
         1,
         "stored in the exact upper-case spelling"
-    );
-    assert_eq!(
-        edge_count(&pool, twin, hub, "equivalent_to").await,
-        0,
-        "must not be folded to the lower-case spelling the factor trigger maps"
     );
 
     let after = read_betp(&pool, hub).await.expect("hub keeps its belief");
     assert!(
         (after - before).abs() < 1e-12,
-        "an EQUIVALENT_TO edge must not move the target's belief: {before} -> {after}"
+        "a SAME_MEANING_AS edge must not move the target's belief: {before} -> {after}"
     );
     let bbas: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mass_functions WHERE slot_kind = 'edge' AND slot_id = $1::uuid",
@@ -980,10 +975,10 @@ async fn equivalent_to_edge_is_created_without_belief_or_bp_factor(pool: PgPool)
     .bind(&resp.edge_id)
     .fetch_one(&pool)
     .await
-    .expect("count EQUIVALENT_TO BBAs");
+    .expect("count SAME_MEANING_AS BBAs");
     assert_eq!(
         bbas, 0,
-        "no mass function may be materialized for EQUIVALENT_TO"
+        "no mass function may be materialized for SAME_MEANING_AS"
     );
     let factors: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM factors WHERE properties->>'source_edge_id' = $1")
@@ -993,13 +988,205 @@ async fn equivalent_to_edge_is_created_without_belief_or_bp_factor(pool: PgPool)
             .expect("count BP factors keyed on the edge");
     assert_eq!(
         factors, 0,
-        "no BP factor may be created for an EQUIVALENT_TO edge (it is the neutral link)"
+        "no BP factor may be created for a SAME_MEANING_AS edge (it is the neutral link)"
+    );
+
+    // Directional: the reverse is a second edge, not a dedup onto the first.
+    let reverse = parse_response(
+        &do_link_epistemic(
+            &server,
+            &viewer,
+            LinkEpistemicParams {
+                source_claim_id: hub.to_string(),
+                target_claim_id: twin.to_string(),
+                relationship: "SAME_MEANING_AS".to_string(),
+                properties: None,
+            },
+            None,
+        )
+        .await
+        .expect("the reverse SAME_MEANING_AS is accepted"),
+    );
+    assert!(reverse.was_created, "SAME_MEANING_AS is directional");
+    assert_ne!(reverse.edge_id, resp.edge_id);
+}
+
+/// Every spelling of `equivalent_to` is refused BY NAME, with a pointer to
+/// both choices (backlog c64875db): `SAME_MEANING_AS` for the identity link,
+/// the lower-case `equivalent_to` (HTTP) for evidence of equivalence. Nothing
+/// is written: no edge, no `edge.added` event, no BP factor, no BBA. That
+/// includes the re-hit of a pair that already holds a legacy `EQUIVALENT_TO`
+/// row, which before answered `was_created=false` and now leaves the row
+/// exactly as it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_spelling_of_equivalent_to_is_refused_with_both_choices(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let twin = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let hub = seed_claim(&pool, "restated finding", 0.5).await;
+    let legacy_a = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let legacy_b = seed_claim(&pool, "legacy restatement", 0.5).await;
+    // A legacy EQUIVALENT_TO row as link_epistemic wrote it before the rename:
+    // attested with this server's key.
+    let legacy_edge = {
+        let key = server
+            .edge_signing_key()
+            .await
+            .expect("the server's edge key");
+        let mut conn = pool.acquire().await.expect("conn");
+        let (row, created) = epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+            &mut conn,
+            Some(key),
+            legacy_a,
+            "claim",
+            legacy_b,
+            "claim",
+            "EQUIVALENT_TO",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("seed a signed legacy EQUIVALENT_TO row");
+        assert!(created);
+        row.id
+    };
+    let legacy_check = |pool: PgPool| async move {
+        let (_scoped, admin) = fixture::bypass(&pool).await;
+        let mut conn = pool.acquire().await.expect("conn");
+        epigraph_db::repos::edge_signature::EdgeSignatureRepository::verify_conn(
+            &mut conn,
+            &admin,
+            legacy_edge,
+        )
+        .await
+        .expect("verify")
+        .expect("the legacy edge is readable")
+    };
+    let signed = legacy_check(pool.clone()).await;
+    assert!(
+        signed.signed && signed.signature_valid && signed.content_matches == Some(true),
+        "fixture: the legacy EQUIVALENT_TO edge is attested: {signed:?}"
+    );
+    let legacy_row = |pool: PgPool| async move {
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                Option<chrono::DateTime<chrono::Utc>>,
+                Option<serde_json::Value>,
+            ),
+        >("SELECT relationship, valid_to, properties FROM edges WHERE id = $1")
+        .bind(legacy_edge)
+        .fetch_one(&pool)
+        .await
+        .expect("read the legacy row")
+    };
+    let legacy_before = legacy_row(pool.clone()).await;
+
+    let totals = |pool: PgPool| async move {
+        let edges: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM edges")
+            .fetch_one(&pool)
+            .await
+            .expect("count edges");
+        let events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_type = 'edge.added'")
+                .fetch_one(&pool)
+                .await
+                .expect("count edge.added events");
+        let factors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM factors")
+            .fetch_one(&pool)
+            .await
+            .expect("count factors");
+        let bbas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mass_functions")
+            .fetch_one(&pool)
+            .await
+            .expect("count mass functions");
+        (edges, events, factors, bbas)
+    };
+    let before = totals(pool.clone()).await;
+
+    for (source, target, relationship) in [
+        (twin, hub, "EQUIVALENT_TO"),
+        (twin, hub, "equivalent_to"),
+        (twin, hub, "Equivalent_To"),
+        (legacy_a, legacy_b, "EQUIVALENT_TO"),
+    ] {
+        let err = do_link_epistemic(
+            &server,
+            &viewer,
+            LinkEpistemicParams {
+                source_claim_id: source.to_string(),
+                target_claim_id: target.to_string(),
+                relationship: relationship.to_string(),
+                properties: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("every spelling of equivalent_to must be refused");
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{relationship}: {err:?}"
+        );
+        assert_eq!(
+            err.message,
+            epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN,
+            "{relationship}: the refusal names both choices"
+        );
+        for choice in ["SAME_MEANING_AS", "equivalent_to", "evidential_support"] {
+            assert!(
+                err.message.contains(choice),
+                "{relationship}: {}",
+                err.message
+            );
+        }
+    }
+
+    assert_eq!(
+        totals(pool.clone()).await,
+        before,
+        "a refused equivalent_to write must write nothing (edges, events, factors, BBAs)"
+    );
+    assert_eq!(edge_count(&pool, twin, hub, "EQUIVALENT_TO").await, 0);
+
+    // The identity link over the legacy pair is written under its new name,
+    // beside the legacy row rather than over it.
+    let renamed = parse_response(
+        &do_link_epistemic(
+            &server,
+            &viewer,
+            LinkEpistemicParams {
+                source_claim_id: legacy_a.to_string(),
+                target_claim_id: legacy_b.to_string(),
+                relationship: "SAME_MEANING_AS".to_string(),
+                properties: None,
+            },
+            None,
+        )
+        .await
+        .expect("SAME_MEANING_AS over the legacy pair is accepted"),
+    );
+    assert!(renamed.was_created);
+    assert_ne!(renamed.edge_id, legacy_edge.to_string());
+
+    assert_eq!(
+        legacy_row(pool.clone()).await,
+        legacy_before,
+        "the legacy EQUIVALENT_TO row is not modified"
+    );
+    let still = legacy_check(pool.clone()).await;
+    assert!(
+        still.signed && still.signature_valid && still.content_matches == Some(true),
+        "the legacy EQUIVALENT_TO edge still verifies against its stored row: {still:?}"
     );
 }
 
-/// The contract text an agent reads names the neutral equivalence link.
+/// The contract text an agent reads names the neutral identity link and the
+/// evidential equivalence, and no longer offers `EQUIVALENT_TO`.
 #[test]
-fn the_contract_advertises_equivalent_to_as_belief_neutral() {
+fn the_contract_advertises_same_meaning_as_and_equivalent_to() {
     let tools = epigraph_mcp::EpiGraphMcpFull::all_tools_json();
     let tool = tools
         .as_array()
@@ -1014,8 +1201,19 @@ fn the_contract_advertises_equivalent_to_as_belief_neutral() {
         .expect("relationship parameter has a description");
     for (what, text) in [("description", description), ("relationship", relationship)] {
         assert!(
-            text.contains("EQUIVALENT_TO (the two claims say the same thing and both stay current; moves no belief)"),
-            "link_epistemic's {what} must advertise EQUIVALENT_TO as belief-neutral; got: {text}"
+            text.contains(
+                "SAME_MEANING_AS (an identity assertion: the two claims say the same thing and \
+                 both stay current; moves no belief)"
+            ),
+            "link_epistemic's {what} must advertise SAME_MEANING_AS as belief-neutral; got: {text}"
+        );
+        assert!(
+            text.contains("equivalent_to") && text.contains("evidential_support"),
+            "link_epistemic's {what} must say where the evidential equivalent_to goes; got: {text}"
+        );
+        assert!(
+            !text.contains("EQUIVALENT_TO (the two claims"),
+            "link_epistemic's {what} must no longer offer EQUIVALENT_TO; got: {text}"
         );
     }
 }

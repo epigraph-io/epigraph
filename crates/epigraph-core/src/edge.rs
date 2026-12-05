@@ -116,8 +116,54 @@ pub mod relationships {
         relationship.eq_ignore_ascii_case(SUPERSEDES)
     }
 
-    /// Two claims describe the same entity from different sources
+    /// EVIDENCE OF EQUIVALENCE between two claims (lower case): the
+    /// `edges_auto_factor` trigger maps it to a 0.95 `evidential_support`
+    /// belief-propagation factor, so it moves belief. Written over HTTP
+    /// `POST /api/v1/edges`. Not the identity assertion: that is
+    /// [`SAME_MEANING_AS`].
     pub const EQUIVALENT_TO: &str = "equivalent_to";
+
+    /// The BELIEF-NEUTRAL IDENTITY LINK (backlog c64875db): `A SAME_MEANING_AS
+    /// B` asserts that the two claims say the same thing while BOTH stay
+    /// current. It moves no belief: the DS restriction maps it to `Neutral`
+    /// and `edge_to_factor_type` has no row for it, so no BBA and no BP factor
+    /// is created. Directional (it is not in [`SYMMETRIC_CLAIM_RELATIONSHIPS`])
+    /// and stored in this one upper-case spelling; it is not case-folded.
+    ///
+    /// It replaces [`LEGACY_EQUIVALENT_TO`] for new writes: that spelling
+    /// differed from the evidential [`EQUIVALENT_TO`] only by case, so the
+    /// one relationship name meant two opposite things depending on how it
+    /// was capitalised.
+    pub const SAME_MEANING_AS: &str = "SAME_MEANING_AS";
+
+    /// The legacy spelling of the belief-neutral identity link. Rows written
+    /// with it are kept as they are (and keep their signatures) and readers
+    /// still list them as the neutral link, but no writer creates a new one:
+    /// MCP `link_epistemic` and HTTP `POST /api/v1/edges` answer it with
+    /// [`EQUIVALENT_TO_NOT_WRITTEN`].
+    pub const LEGACY_EQUIVALENT_TO: &str = "EQUIVALENT_TO";
+
+    /// The refusal a writer answers a new `EQUIVALENT_TO` edge with (any
+    /// spelling the writer does not accept as the evidential
+    /// [`EQUIVALENT_TO`]). It names both choices, so the caller can pick the
+    /// one it meant.
+    pub const EQUIVALENT_TO_NOT_WRITTEN: &str =
+        "relationship 'EQUIVALENT_TO' is no longer written: its name differed from the \
+         evidential 'equivalent_to' only by case. Choose one: SAME_MEANING_AS, the identity \
+         assertion (the two claims say the same thing and both stay current; moves no belief), \
+         accepted by MCP link_epistemic and POST /api/v1/edges; or equivalent_to (lower case), \
+         evidence of equivalence that feeds an evidential_support belief-propagation factor, \
+         accepted by POST /api/v1/edges. Existing EQUIVALENT_TO edges are kept and still read \
+         as the identity link; nothing was written";
+
+    /// Whether `relationship` names the equivalence link in a spelling other
+    /// than the lower-case evidential [`EQUIVALENT_TO`] (`EQUIVALENT_TO`,
+    /// `Equivalent_To`, ...). Such a write is refused with
+    /// [`EQUIVALENT_TO_NOT_WRITTEN`].
+    #[must_use]
+    pub fn is_retired_equivalence_spelling(relationship: &str) -> bool {
+        relationship.eq_ignore_ascii_case(EQUIVALENT_TO) && relationship != EQUIVALENT_TO
+    }
 
     /// A product/material is used in an experiment or process
     pub const USED_IN: &str = "used_in";
@@ -214,6 +260,38 @@ mod tests {
         ] {
             assert!(!sym(rel), "{rel} is directional or unknown");
         }
+    }
+
+    /// The neutral identity link and the evidential equivalence differ by
+    /// more than case (backlog c64875db): every spelling of the equivalence
+    /// name except the evidential lower-case one is the retired neutral
+    /// spelling, and the new neutral name is untouched by the case-folding
+    /// helpers, so a writer stores it, and a reader matches it, byte-exactly.
+    #[test]
+    fn same_meaning_as_is_distinct_from_both_equivalence_spellings() {
+        use relationships::{
+            canonical_relationship, is_retired_equivalence_spelling,
+            is_symmetric_claim_relationship, relationship_spellings, EQUIVALENT_TO,
+            LEGACY_EQUIVALENT_TO, SAME_MEANING_AS,
+        };
+        assert_eq!(SAME_MEANING_AS, "SAME_MEANING_AS");
+        assert!(!SAME_MEANING_AS.eq_ignore_ascii_case(EQUIVALENT_TO));
+        for retired in [LEGACY_EQUIVALENT_TO, "Equivalent_To", "EQUIVALENT_to"] {
+            assert!(is_retired_equivalence_spelling(retired), "{retired}");
+        }
+        for kept in [EQUIVALENT_TO, SAME_MEANING_AS, "same_as", "equivalent"] {
+            assert!(!is_retired_equivalence_spelling(kept), "{kept}");
+        }
+        assert_eq!(canonical_relationship(SAME_MEANING_AS), SAME_MEANING_AS);
+        assert_eq!(
+            canonical_relationship(LEGACY_EQUIVALENT_TO),
+            LEGACY_EQUIVALENT_TO
+        );
+        assert_eq!(
+            relationship_spellings(SAME_MEANING_AS),
+            vec![SAME_MEANING_AS.to_string()]
+        );
+        assert!(!is_symmetric_claim_relationship(SAME_MEANING_AS));
     }
 
     #[test]
