@@ -6,14 +6,16 @@
 //! * A lens changes the value: the same claim read under a perspective that
 //!   distrusts one evidence type is served a different BetP than under a
 //!   perspective with no opinion.
-//! * Ruling R-22: the lensed value is folded only from BBAs whose every
-//!   source the reader can read. A BBA citing evidence narrowed to a group
+//! * The lensed value is folded only from BBAs whose every source the
+//!   reader can read. A BBA citing evidence narrowed to a group
 //!   moves the member's lensed value and never a stranger's or the public
 //!   reader's.
 //! * Read-only: no call writes the claim's stored `truth_value` or belief
 //!   cache.
 //! * A claim, frame or perspective the reader cannot see is 404, like an
-//!   absent one; an unknown perspective is never served as "no opinion".
+//!   absent one, including one that exists but is narrowed to a group the
+//!   reader is not in; an unknown perspective is never served as "no
+//!   opinion".
 //!
 //! The handler reads only on `AppState::read_as` (a viewer-stamped
 //! connection on `epigraph_app`), so row security applies to every read under
@@ -300,5 +302,84 @@ async fn an_unreadable_claim_frame_or_perspective_is_not_found(pool: PgPool) {
             "perspective"
         ),
         "an unknown perspective must not be served as the unlensed value"
+    );
+}
+
+/// Narrow a frame or perspective row to `group` (the harness pool seeds it
+/// instance-wide).
+async fn narrow(pool: &PgPool, table: &str, id: Uuid, group: Uuid) {
+    sqlx::query(&format!(
+        "UPDATE {table} SET visibility = 'group', owner_group_id = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(group)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("narrow the {table} row: {e}"));
+}
+
+/// A frame or perspective that EXISTS but is narrowed to another group is the
+/// same 404 as an absent one, for a signed-in non-member and for the public
+/// reader; the public reader's lensed read of a group claim is a 404 too. A
+/// stranger must never fold under another group's private perspective (its
+/// reliability map would shape the value served) nor be served the unlensed
+/// value in its place.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_groups_frame_or_perspective_is_not_found(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (owner, owners_group) = seed_agent_with_group(&pool, "lensx-owner").await;
+    let (stranger, _) = seed_agent_with_group(&pool, "lensx-stranger").await;
+    let open_frame = frame(&pool, "lensed_route_cross_open").await;
+    let neutral = perspective(&pool, "lensx neutral", &[]).await;
+    let target = seed_public_claim(&pool, stranger, "lensx public target").await;
+    bba(&pool, target, open_frame, stranger, None, "empirical", 0.6).await;
+    let private = seed_group_claim(&pool, owner, owners_group, "lensx private").await;
+    bba(&pool, private, open_frame, owner, None, "empirical", 0.7).await;
+
+    // The owner group's private lens parts: a frame, and a perspective that
+    // distrusts the only evidence type on the target.
+    let private_frame = frame(&pool, "lensed_route_cross_private").await;
+    narrow(&pool, "frames", private_frame, owners_group).await;
+    let private_lens = perspective(&pool, "lensx private", &[("empirical", 0.0)]).await;
+    narrow(&pool, "perspectives", private_lens, owners_group).await;
+
+    // PREMISE: the owner can use both, and the private perspective moves the
+    // value, so serving it to a stranger would disclose something.
+    let unlensed = served(&state, &pool, Some(owner), target, open_frame, neutral).await;
+    let owners_view = served(&state, &pool, Some(owner), target, open_frame, private_lens).await;
+    assert!(
+        owners_view.0 + 1e-3 < unlensed.0,
+        "PREMISE: the group's private perspective lowers BetP for its member: \
+         {owners_view:?} vs {unlensed:?}"
+    );
+    assert!(
+        lensed(&state, &pool, Some(owner), target, private_frame, neutral)
+            .await
+            .is_ok(),
+        "PREMISE: the member reads under its group's private frame"
+    );
+
+    let missing = |r: &Result<LensedBeliefResponse, ApiError>, entity: &str| match r {
+        Err(ApiError::NotFound { entity: e, .. }) => e == entity,
+        _ => false,
+    };
+    for caller in [Some(stranger), None] {
+        let r = lensed(&state, &pool, caller, target, open_frame, private_lens).await;
+        assert!(
+            missing(&r, "perspective"),
+            "{caller:?} was served a lensed read under another group's private \
+             perspective (or the unlensed value in its place): {r:?}"
+        );
+        let r = lensed(&state, &pool, caller, target, private_frame, neutral).await;
+        assert!(
+            missing(&r, "frame"),
+            "{caller:?} was served a lensed read under another group's private frame: {r:?}"
+        );
+    }
+    let r = lensed(&state, &pool, None, private, open_frame, neutral).await;
+    assert!(
+        missing(&r, "claim"),
+        "the public reader's lensed read of a group claim must be the same 404 as a \
+         missing claim: {r:?}"
     );
 }
