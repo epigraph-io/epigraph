@@ -137,10 +137,13 @@ pub mod relationships {
     pub const SAME_MEANING_AS: &str = "SAME_MEANING_AS";
 
     /// The legacy spelling of the belief-neutral identity link. Rows written
-    /// with it are kept as they are (and keep their signatures) and readers
-    /// still list them as the neutral link, but no writer creates a new one:
-    /// MCP `link_epistemic` and HTTP `POST /api/v1/edges` answer it with
-    /// [`EQUIVALENT_TO_NOT_WRITTEN`].
+    /// with it are kept as they are (and keep their signatures) and the graph
+    /// view still lists them as the neutral link. New writes use
+    /// `SAME_MEANING_AS`: MCP `link_epistemic` and HTTP `POST /api/v1/edges`
+    /// refuse this spelling with [`EQUIVALENT_TO_NOT_WRITTEN`]. Two writers do
+    /// not refuse it yet and store it as given: the relationships of a
+    /// document ingest, and `POST /api/v1/edges-staging/promote` for a staged
+    /// row.
     pub const LEGACY_EQUIVALENT_TO: &str = "EQUIVALENT_TO";
 
     /// The refusal a writer answers a new `EQUIVALENT_TO` edge with (any

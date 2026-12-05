@@ -32,10 +32,14 @@ opposite things to belief, so the neutral link is now `SAME_MEANING_AS`:
 |---|---|---|---|
 | `SAME_MEANING_AS` | Identity assertion: the two claims say the same thing and both stay current. Directional. | None: no mass function, no belief-propagation factor. | MCP `link_epistemic`, HTTP `POST /api/v1/edges` |
 | `equivalent_to` | Evidence of equivalence. | An `evidential_support` belief-propagation factor (strength 0.95). | HTTP `POST /api/v1/edges` |
-| `EQUIVALENT_TO` (legacy) | The identity link, under its old name. | None. | No writer. A new write is refused with a pointer to both choices above, and nothing is written. |
+| `EQUIVALENT_TO` (legacy) | The identity link, under its old name. | None. | Do not write it. MCP `link_epistemic` and HTTP `POST /api/v1/edges` refuse it with a pointer to both choices above, and write nothing. |
 
 Existing `EQUIVALENT_TO` edges are not rewritten: they keep their signatures,
 and the graph view lists them beside `SAME_MEANING_AS` as the identity link.
+
+Two writers do not refuse `EQUIVALENT_TO` yet and store it as given: the
+`relationships` of a document ingest, and `POST /api/v1/edges-staging/promote`
+for a staged row. Use `SAME_MEANING_AS` there too.
 
 ## An un-mark is an operator job
 
