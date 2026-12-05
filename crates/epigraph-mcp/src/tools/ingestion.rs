@@ -1905,9 +1905,10 @@ async fn walk_document(
     let agent_id_typed = AgentId::from_uuid(agent_id);
     let signer_typed = AgentId::from_uuid(server.signer_agent_id().await?);
     let pub_key = server.signer.public_key();
-    // Every edge the walk INSERTS (authored, asserts, the plan's relationships,
-    // processed_by) is attested at INSERT by this server's key (R-49/R-50); a
-    // dedup hit returns the existing edge unchanged.
+    // Every edge the walk INSERTS (authored, asserts, a created claim's
+    // AUTHORED, the plan's relationships, processed_by) is attested at INSERT
+    // by this server's key (R-49/R-50); a dedup hit returns the existing edge
+    // unchanged.
     let edge_key = Some(server.edge_signing_key().await?);
 
     let paper_title = extraction.source.title.clone();
@@ -2407,6 +2408,23 @@ async fn walk_document(
             &recorded_authors,
             tool_name,
             &pipeline_version,
+        )
+        .await
+        .map_err(internal_error)?;
+        // AUTHORSHIP (backlog 261a3bba): the ingesting agent AUTHORED the
+        // claim this walk created, as an `agent -AUTHORED-> claim` edge, the
+        // convention the submit paths and the workflow ingests already follow.
+        // Before it the ingester was named only inside the record above
+        // (`ingested_by`), so a reader crediting agents through that edge
+        // missed every ingested claim. On this transaction, so the claim never
+        // lands without it; only here, so a converged claim keeps its
+        // creator's edge and gets none from this walk.
+        epigraph_ingest_executor::record_caller_authorship(
+            &mut tx,
+            edge_key,
+            agent_id,
+            &[persisted_id],
+            tool_name,
         )
         .await
         .map_err(internal_error)?;
