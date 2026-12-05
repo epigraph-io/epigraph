@@ -306,6 +306,7 @@ async fn rest_ingest_workflow_embeds_every_claim_it_writes(pool: PgPool) {
             extraction,
             tenancy: None,
             embed: None,
+            force_new: None,
         }),
     )
     .await
