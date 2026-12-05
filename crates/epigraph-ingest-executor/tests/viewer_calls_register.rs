@@ -153,18 +153,21 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // On the caller-stamped transaction (both transports'
     // `begin_caller_workflow_tx`):
-    // * stamped: `head_by_canonical` (twice) returns a head's id, which the
-    //   match then reads through the viewer (`row_as_viewer`,
-    //   `tenancy_as_viewer`) before it reports anything;
-    // * authority: `name_has_hidden_rows_conn` (twice), `resolve_caller_owner`.
+    // * stamped: `head_by_canonical` returns a head's id, which the match then
+    //   reads through the viewer (`row_as_viewer`, `tenancy_as_viewer`) before
+    //   it reports anything;
+    // * authority: `name_has_hidden_rows_conn`, `resolve_caller_owner`, and
+    //   `lineage_name_taken_conn` (the same two reads on the caller's own
+    //   name, one boolean: whether the name is taken, readable or not; since
+    //   2026-12-05 the helper both `ingest_workflow` transports also call,
+    //   backlog 1e56802f).
     (
         "workflow_match.rs",
         "matching_workflow_conn",
         &[
             "WorkflowRepository::head_by_canonical",
-            "WorkflowRepository::head_by_canonical",
             "WorkflowRepository::name_has_hidden_rows_conn",
-            "WorkflowRepository::name_has_hidden_rows_conn",
+            "lineage_name_taken_conn",
             "owner::resolve_caller_owner",
         ],
     ),
@@ -267,10 +270,12 @@ fn the_per_call_scanner_sees_the_whole_executor_viewer_surface() {
         "the executor's viewer-holding fns changed: review the new fn's calls"
     );
     // Floor at the measurement: a scanner regression that stops recognising
-    // calls in the fns above fails here.
+    // calls in the fns above fails here. 47 on 2026-11-26; 46 since
+    // 2026-12-05, when `matching_workflow_conn`'s two name reads became one
+    // `lineage_name_taken_conn` call (backlog 1e56802f).
     assert!(
-        calls >= 47,
-        "found {calls} database calls in them; measured 47 on 2026-11-26"
+        calls >= 46,
+        "found {calls} database calls in them; measured 46 on 2026-12-05"
     );
 }
 

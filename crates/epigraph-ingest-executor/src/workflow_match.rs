@@ -60,7 +60,7 @@ impl WorkflowGoalMatch {
 }
 
 /// Whether `canonical_name` already names a workflow lineage, readable or
-/// not: a head the stamp sees, or rows under the name it cannot see. The same
+/// not: a head the stamp sees, or rows under the name it cannot see. The
 /// check [`matching_workflow_conn`] makes before it searches, exposed so an
 /// ingest entry point (`ingest_workflow` on both transports, backlog
 /// 1e56802f) can ask it BEFORE it embeds the goal: an ingest of an existing
@@ -155,11 +155,7 @@ pub async fn matching_workflow_conn(
         return Ok(None);
     };
 
-    let name_taken = WorkflowRepository::head_by_canonical(&mut *conn, canonical_name)
-        .await?
-        .is_some()
-        || WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, canonical_name).await?;
-    if name_taken {
+    if lineage_name_taken_conn(&mut *conn, canonical_name).await? {
         return Ok(None);
     }
     let hits = WorkflowRepository::search_hierarchical_by_embedding_scored(
