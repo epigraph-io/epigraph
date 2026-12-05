@@ -50,7 +50,7 @@
 # default group, PRIVATE to that group unless the call declares
 # `{"visibility":"public","owner_group_id":G}`. The FOREIGN arm below therefore
 # seeds its claims under a freshly minted agent's group, never under a workflow
-# claim's author (which is now the MCP agent itself).
+# claim's author (which is now the caller itself).
 #
 # This probe therefore seeds through `store_workflow` and then addresses
 # `deprecate_workflow` / `report_workflow_outcome` at the ids `store_workflow`
@@ -263,7 +263,7 @@ echo "# The stamp is the caller's (the writer bearer's agent on this listener), 
 echo "# OWN is the case it can serve and FOREIGN is the case it cannot."
 echo "############################################################################"
 
-# THE SERVER'S OWN AGENT, DERIVED FROM A WRITE IT MADE -- never by display_name.
+# THE CALLER'S AGENT, DERIVED FROM A WRITE IT MADE -- never by display_name.
 # MEASURED TRAP: `agents.display_name = 'mcp-agent'` is NOT unique. Every run of
 # this harness with a different --agent-key mints another row with that same
 # display_name (14 of them on the shared e2e database at the time of writing), so
@@ -276,23 +276,23 @@ echo "##########################################################################
 # `claims.agent_id` back off it is the only identification that cannot drift.
 SUB=$(call '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"submit_claim","arguments":{"content":"Identify the MCP server process agent for the legacy flat arms","methodology":"extraction","evidence_data":"probe","evidence_type":"empirical","confidence":0.9,"novelty_threshold":0.0}}}')
 SUBID=$(echo "$SUB" | grep -oE '"claim_id\\": \\"[0-9a-f-]{36}' | head -1 | grep -oE '[0-9a-f-]{36}')
-MCP_AGENT=$(q "SELECT agent_id FROM claims WHERE id='${SUBID:-00000000-0000-0000-0000-000000000000}'" | head -1)
-if [ -z "$MCP_AGENT" ]; then
-  echo "SKIP arms 3-4: could not identify the server's own agent; submit_claim said: $SUB"
+CALLER_AGENT=$(q "SELECT agent_id FROM claims WHERE id='${SUBID:-00000000-0000-0000-0000-000000000000}'" | head -1)
+if [ -z "$CALLER_AGENT" ]; then
+  echo "SKIP arms 3-4: could not identify the caller's agent; submit_claim said: $SUB"
 else
   echo "mcp-agent rows sharing that display_name: $(q "SELECT count(*) FROM agents WHERE display_name='mcp-agent'")"
-  OWN_GROUP=$(q "SELECT public.epigraph_ensure_personal_group('$MCP_AGENT')")
+  OWN_GROUP=$(q "SELECT public.epigraph_ensure_personal_group('$CALLER_AGENT')")
   # A FOREIGN AGENT, MINTED HERE -- never by display_name (not unique, see
   # `mcp-agent` above) and no longer off a workflow claim: workflow writes are
   # authored by the caller, so the author of the claims `store_workflow` just
-  # wrote is the MCP agent itself, and seeding the FOREIGN arm there would
-  # silently test the OWN case. A fresh agent's personal group is one the MCP
-  # agent is certainly not a member of.
+  # wrote is the caller itself, and seeding the FOREIGN arm there would
+  # silently test the OWN case. A fresh agent's personal group is one the
+  # caller is certainly not a member of.
   FOREIGN_AGENT=$(q "INSERT INTO agents (public_key, display_name)
                      VALUES (decode(md5(random()::text) || md5(random()::text), 'hex'),
                              'probe-workflow-foreign-$LABEL') RETURNING id" | head -1)
   FOREIGN_GROUP=$(q "SELECT public.epigraph_ensure_personal_group('$FOREIGN_AGENT')")
-  echo "mcp-agent=$MCP_AGENT own_group=$OWN_GROUP"
+  echo "caller-agent=$CALLER_AGENT own_group=$OWN_GROUP"
   echo "foreign-agent=$FOREIGN_AGENT foreign_group=$FOREIGN_GROUP"
 
   seed_flat() {   # $1 = label suffix, $2 = owner group, $3 = author agent
@@ -305,7 +305,7 @@ else
                'public', '$2')
        RETURNING id"
   }
-  FLAT_OWN=$(seed_flat own "$OWN_GROUP" "$MCP_AGENT" | head -1)
+  FLAT_OWN=$(seed_flat own "$OWN_GROUP" "$CALLER_AGENT" | head -1)
   FLAT_FOREIGN=$(seed_flat foreign "$FOREIGN_GROUP" "$FOREIGN_AGENT" | head -1)
   echo "flat_own=$FLAT_OWN flat_foreign=$FLAT_FOREIGN"
   q "SELECT 'seeded as_claim_own='||(SELECT count(*) FROM claims WHERE id='$FLAT_OWN')
