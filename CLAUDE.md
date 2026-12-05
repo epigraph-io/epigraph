@@ -415,6 +415,15 @@ What the trigger does not cover, so the path itself must:
   in `claims_to_embed()`). A path that inserts a
   current successor (supersede, `evolve_step`, custodial supersede) is an
   INSERT and is covered.
+- **The trigger's WHEN is evaluated at the INSERT, not at COMMIT** (a
+  PostgreSQL rule for constraint triggers; 375's header). A row INSERTed
+  non-current, `telemetry`-labelled, with a `properties.event` marker or with
+  a vector queues no job at all, even if the same transaction then makes it
+  current, unlabels it or nulls its vector. A path that inserts in one shape
+  and changes it to the embeddable shape before commit must embed the row
+  itself, or insert it in its final shape. (The reverse is covered: the body
+  re-checks the committed row, so a row made non-embeddable after an
+  embeddable INSERT gets no job.)
 - **A caller that cannot update its row after commit** stores the vector in
   the inserting transaction. `submit_bug_report` computes it best-effort
   BEFORE the transaction and migration 207's definer stores it with the row,
