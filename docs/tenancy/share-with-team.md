@@ -45,13 +45,18 @@ PR #784, decisions D-V1..D-V5), [papers-tenancy-followup.md](papers-tenancy-foll
   * that app undo refuses once anyone outside the original audience has built on the item;
   * the maintenance undo keeps attached rows in the team;
   * boundary edges are included at their most private meet.
+* **Operator rulings 2026-11-30** (section 0.1, R9–R10) settle two more, on this spec's own
+  recommendations:
+  * a claim-set share includes the lineage hull by default;
+  * a workflow share takes every generation of the name.
 * **Phases:** seven implementable PRs (section 7.1). **Open
-  questions:** numbered in section 8.
+  questions:** numbered in section 8. Each one still open is ruled with the phase that needs it.
 
-### 0.1 Operator rulings 2026-11-12
+### 0.1 Operator rulings (2026-11-12 and 2026-11-30)
 
-The operator's words are quoted. Each is followed by how this spec applies it, and the sections
-that implement it.
+R1–R8 were ruled on 2026-11-12; the operator's words are quoted. R9 and R10 were ruled on
+2026-11-30 (backlog d622d4af), which adopted this spec's recommended answer for each. Each ruling
+is followed by how this spec applies it, and the sections that implement it.
 
 * **R1 (question 1): "Yes, requires me."**
   * Every share, move and publicize needs the **human**. The session principal must satisfy
@@ -130,6 +135,21 @@ that implement it.
     is readable by the caller, because it hangs off an item the caller's group owns, or is
     public.
   * Section 4.8.
+* **R9 (question 5), 2026-11-30: the lineage hull is included by default.**
+  * A claim-set share includes the lineage hull: the `supersedes` chain and the
+    `step_lineage_id` siblings of every named claim. This is the safe choice: a shared
+    successor whose predecessor stays private hands every reader a `supersedes` UUID that
+    resolves to nothing, an existence oracle on the private corpus.
+  * The caller may still opt out (the `hull?` argument of `share_preview`, 5.1). Hull members that are not in the source group, or are sealed, are held (3.1).
+  * Sections 3.1, 5.1 and 7.1 (P1).
+* **R10 (question 7), 2026-11-30: a workflow share takes every generation.**
+  * A workflow share always moves every generation of its `canonical_name`. A head-only share
+    is not offered: after one, 202's hidden-row check would refuse teammates' `add_step`,
+    `delete_step` and `ingest_workflow` on the name, and `find_workflow` would resolve a stale
+    head for them.
+  * A generation ingested into the source group after the share is brought in by the catch-up
+    (3.2), not by a second partial share.
+  * Sections 3.2 and 7.1 (P3).
 
 ## 1. Where we are
 
@@ -316,7 +336,7 @@ everything in terms of that set.
 * **Items:**
   * each id, after the visibility check (an unreadable id is `not_found`, never "exists but
     forbidden");
-  * plus the **lineage hull**, unless the caller opts out (open question 5).
+  * plus the **lineage hull**, unless the caller opts out (included by default, R9).
 * **The lineage hull.** `epigraph_content_lineage_hull` (080) walks the `supersedes` chain in both
   directions, plus `step_lineage_id` siblings at one hop.
   * The problem it solves: share a successor and leave its predecessor private, and every team
@@ -340,8 +360,7 @@ everything in terms of that set.
   `epigraph_workflow_name_has_hidden_rows` returns true for every teammate. Teammates' `add_step`,
   `delete_step` and `ingest_workflow` on the name are then refused, and `find_workflow` resolves
   the head to the latest generation *they* can read, not the real one. A head-only share would
-  break the lineage for the very team it was shared with. (Open question 7 asks whether to allow
-  it anyway, with a refusal.)
+  break the lineage for the very team it was shared with, so none is offered (R10).
 * **Level-3 operation atoms** are content-addressed (`atom_id`) in the namespace every document
   shares, so they are not the plan's own.
   * An atom whose tenancy is the source group **and** that only this lineage references follows
@@ -847,7 +866,7 @@ registrations listed after the table.
 
 | phase | content | migration |
 |---|---|---|
-| **P1: claim-set hardening** | **R1's human-only gate on both 206 acts** (`refused_not_human`; drop share's author arm; the target writable by own membership); **recompute or vacate the DS cache of every moved claim (the leak in 4.6)**; `preview` mode on the two 206 acts (classification and dependent counts, no write); re-meet of evidence-endpoint edges in share and publicize; `harvester_sources` follow; `shared-fragment` hold; the lineage hull as an option (default per open question 5); the missing HTTP test for `share-with-team` | yes: `CREATE OR REPLACE` of the 206 definers with a new signature, keeping the old one as a wrapper |
+| **P1: claim-set hardening** | **R1's human-only gate on both 206 acts** (`refused_not_human`; drop share's author arm; the target writable by own membership); **recompute or vacate the DS cache of every moved claim (the leak in 4.6)**; `preview` mode on the two 206 acts (classification and dependent counts, no write); re-meet of evidence-endpoint edges in share and publicize; `harvester_sources` follow; `shared-fragment` hold; the lineage hull, on by default with an opt-out (R9); the missing HTTP test for `share-with-team` | yes: `CREATE OR REPLACE` of the 206 definers with a new signature, keeping the old one as a wrapper |
 | **P2: share plans and the windowed undo** | `share_plans`, `share_plan_items`, `share_plan_rows` (FORCE RLS); `share_settings` (maintenance-written, `undo_window` default 48 h); definers `epigraph_share_preview`, `epigraph_share_apply`, `epigraph_share_undo` (R3, R7; refuses all or nothing with `SHR13` when built on, R8); the `share.` prefix policy; MCP and REST surfaces; claim-set unit on plans; boundary edges included at the most restrictive meet (R5) | yes |
 | **P3: workflow unit** | `epigraph_share_workflow_preview/apply`: every generation, level 0–2 claims, siblings, plan edges, exclusive atoms; catch-up; interaction with 202 tested | yes (definers) |
 | **P4: subgraph selection** | the selection grammar, evaluated on the caller's connection, frozen; boundary report (edges included per R5) | yes (one STABLE invoker function; no new table) |
@@ -930,8 +949,9 @@ wrong implementation. A test that only round-trips a happy path does not count.
 8. **Workflow-specific.**
    * After a share, a teammate's `add_step` on the lineage succeeds and `find_workflow` resolves
      the true head.
-   * After a forced head-only share (if open question 7 allows one), the teammate's write is
-     refused by 202 and not silently forked.
+   * No unit offers a head-only share (R10). A generation left behind in the source group (one
+     ingested after the share and not yet caught up) still makes the teammate's write refused
+     by 202, not silently forked.
 9. **DS cache.**
    * Fixture: a claim in the home group whose cached belief folds three things: a pinned
      evidence BBA, an edge-factor BBA from a home-private source, and a public source.
@@ -965,40 +985,44 @@ wrong implementation. A test that only round-trips a happy path does not count.
 
 ## 8. Open questions for the operator
 
-Questions 1–4, 6 and 17–19 were ruled on 2026-11-12 (section 0.1). They keep their numbers so that
-earlier references stay valid.
+Questions 1–4, 6 and 17–19 were ruled on 2026-11-12, and 5 and 7 on 2026-11-30 (section 0.1).
+They keep their numbers so that earlier references stay valid. The 2026-11-30 ruling (backlog
+d622d4af) left the rest to be ruled with the phase that needs each one; that phase is named after
+each open question below.
 
 1. *Resolved by R1:* every act needs the human.
 2. *Resolved by R2:* team → team is allowed in the app; narrowing is maintenance-only.
 3. *Resolved by R3:* app undo within a configurable window, default 48 h; maintenance-only
    after it.
 4. *Resolved by R4:* on the maintenance undo, attached rows and their claims stay in the team.
-5. **Lineage hull for a claim-set share.** Include the `supersedes` chain and `step_lineage`
-   siblings by default (the safe choice), or only on request?
+5. *Resolved by R9:* the lineage hull is included by default; the caller may opt out.
 6. *Resolved by R5:* included, at the most restrictive meet of the endpoints.
-7. **Workflow generations.** Always share every generation of a `canonical_name` (the
-   recommendation, because of 202), or allow a head-only share that teammates cannot then
-   extend?
+7. *Resolved by R10:* a workflow share always takes every generation; no head-only share.
 8. **Level-3 atoms** that only this plan references and that are private in the source group:
-   move them with the plan, or hold?
+   move them with the plan, or hold? *Ruled with P3* (the workflow unit, whose row in 7.1 names
+   the exclusive atoms).
 9. **Papers.** Should sharing or publicizing claims from an ingested document be refused until
    `papers` has tenancy (papers-tenancy-followup option 2)? Or should the existing residual be
-   accepted and named in the preview?
+   accepted and named in the preview? *Ruled with the papers tenancy work* (backlog 34864fb5;
+   [papers-tenancy-followup.md](papers-tenancy-followup.md)).
 10. **`harvester_sources` with mixed fragments.** Hold the whole share, or move the claims and
     leave the source behind, reported?
 11. **Webhook fan-out.** Should a share emit an event that newly admitted subscribers receive?
-    (See section 6.4.)
+    (See section 6.4.) *Ruled with P2.*
 12. **Size.** Keep 500 roots per batch? Is there a cap on a whole plan (privatization's are
-    unbounded but cursor-driven)?
+    unbounded but cursor-driven)? *Ruled with P2.*
 13. **Large publicizes.** D-V2 says there is no second approver. Should that still hold above a
-    size threshold (privatization's four-eyes applies only to narrowing)?
+    size threshold (privatization's four-eyes applies only to narrowing)? *Ruled with P2.*
 14. **Group-owned registry rows** (`frames`, `contexts`, `perspectives`, `communities`). Should
-    they be shareable roots, or only ever instance-wide?
+    they be shareable roots, or only ever instance-wide? *Ruled with P6* (the generic registry,
+    whose row in 7.1 names registries as roots).
 15. **Atlas after a publicize.** `atlas_layout` is a manual operator binary with no schedule.
     Should apply queue a rebuild, or should the layout stay stale until the next manual run?
+    *Ruled with P2.*
 16. **The DS cache fix for claims already shared or publicized under 206.** Should P1 include a
     one-off recompute of every claim named in a `claim.publicized` or `claim.shared_with_team`
-    row, run on the maintenance connection?
+    row, run on the maintenance connection? *Ruled with P1*, the phase it names (tracked as
+    backlog 8ada90ac).
 17. *Resolved by R6:* a move that any source reader cannot follow is a narrowing; the app
     refuses it.
 18. *Resolved by R7:* the undo window also covers shares (and moves).
@@ -1006,4 +1030,5 @@ earlier references stay valid.
     original audience has built on the item.
 20. **The human's own agents as readers.** When a human shares out of their personal group,
     should their own role-attached agents, which read that group, count as readers lost (and so
-    make the app refuse under R2), or be treated as part of the human?
+    make the app refuse under R2), or be treated as part of the human? *Ruled with P5* (the
+    phase that computes `readers_losing` and refuses a narrowing).
