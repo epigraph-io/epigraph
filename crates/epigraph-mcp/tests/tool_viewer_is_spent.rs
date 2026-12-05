@@ -1299,6 +1299,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `record_source_digest` (#1241: migration 377's set-once
     // `papers.source_digest` on the row this transaction got or created, row security admitting
     // only a row the session reads; it returns a digest, never claim content).
+    //
+    // write: `epigraph_ingest_executor::record_caller_authorship` (backlog 261a3bba): the
+    // ingesting agent's `AUTHORED` edge onto each claim this walk created, on the same stamped
+    // transaction, by the id `persist_planned_claim` returned; it returns a count, no rows.
     (
         "ingestion.rs",
         "walk_document",
@@ -1323,6 +1327,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
+            "epigraph_ingest_executor::record_caller_authorship",
             "ingest_plan_for_scope",
             "label_resolved_claim",
             "persist_planned_claim",
