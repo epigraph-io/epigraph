@@ -67,12 +67,10 @@ use std::path::{Path, PathBuf};
 /// names the function, which is the point: an exemption appearing on a READ
 /// path is almost always a leak being annotated instead of fixed.
 const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
-    // `claim_themes` (plan §2.4's registered `tenancy_exempt` table); the
-    // reason is written at the site, and explicitly records that §2.4's stated
-    // control — viewer-scoped clustering — is NOT delivered by PR-09. (`papers`
-    // left this site's exemption with migration 246: its count now carries the
-    // viewer predicate.)
-    ("recall.rs", "compute_corpus_scope"),
+    // (`recall.rs::compute_corpus_scope` left this set with backlog 408e1f7a:
+    // its `claim_themes` count is now scoped through the theme's members, the
+    // static predicate over `claims`, so no row it counts is exempt. `papers`
+    // had left the site's exemption earlier, with migration 246.)
     // (`workflow_hierarchical.rs::do_report_hierarchical_outcome_as` left this
     // set with backlog c34a0643: its `workflows` counter read-modify-write
     // moved to `WorkflowRepository::record_hierarchical_outcome`, which
