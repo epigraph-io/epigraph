@@ -595,6 +595,10 @@ pub fn create_router_with_extensions(
             post(challenge::resolve_challenge),
         )
         .route(
+            "/api/v1/challenges/:id/withdraw",
+            post(challenge::withdraw_challenge),
+        )
+        .route(
             "/api/v1/claims/:id/supersede",
             post(versioning::supersede_claim),
         )
