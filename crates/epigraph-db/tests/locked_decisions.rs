@@ -61,10 +61,10 @@
 //! trait were the two HTTP ownership handlers and the two MCP ownership tools.
 //! All four are deleted here, along with both `require_declassify_authority`
 //! helpers, so the trait has **zero production callers** until PR-16 wires the
-//! write-side predicate. PR-11's group gate is still constructed at all six
-//! `AppState` and both `EpiGraphMcpFull` sites, and D1's floor is still real —
-//! but the assertions that survive are constructor- and type-level, and none of
-//! them exercises a live decision. The three call-site lints that would have
+//! write-side predicate. After PR-14, PR-11's group gate was still constructed
+//! at all six `AppState` and both `EpiGraphMcpFull` sites, and D1's floor was
+//! still real — but the assertions that survived were constructor- and
+//! type-level, and none of them exercised a live decision. The three call-site lints that would have
 //! noticed the gate never coming back
 //! (`write_gate_call_sites.rs`, `write_gate_denies_at_the_route.rs`,
 //! `write_gate_denies_at_the_tool.rs`) were deleted rather than emptied: the
@@ -1795,12 +1795,18 @@ fn d1_the_unconsulted_write_gate_seam_stays_deleted() {
     let crate_name = concat!("epigraph-", "authz");
     let allow_all_feature = concat!("insecure-", "allow-all");
 
-    let crate_dir = std::path::Path::new(root).join("crates").join(crate_name);
+    // Keyed on the crate's manifest, not the directory: a checkout that kept
+    // untracked leftovers there (editor or rust-analyzer files) after the
+    // tracked files were deleted has no crate, and must not fail here.
+    let crate_manifest = std::path::Path::new(root)
+        .join("crates")
+        .join(crate_name)
+        .join("Cargo.toml");
     assert!(
-        !crate_dir.exists(),
+        !crate_manifest.exists(),
         "{} exists again: the write-gate crate was deleted by backlog c7571618 \
          because nothing on the request path called it",
-        crate_dir.display()
+        crate_manifest.display()
     );
 
     // No manifest may name the crate (as a member or a dependency) or the
