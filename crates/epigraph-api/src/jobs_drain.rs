@@ -78,8 +78,10 @@ pub const DEFAULT_MAX_RUNTIME: Duration = Duration::from_secs(50 * 60);
 ///
 /// # The embedding handler is registered CONDITIONALLY
 ///
-/// `embedding_generation`, which `unseal-commit` enqueues once per restored
-/// claim, is registered only when the provider OWNS `claims.embedding`
+/// `embedding_generation` is enqueued for EVERY new claim that commits
+/// without a vector (migration 375's outbox trigger, `claims_enqueue_embedding`)
+/// and once per restored claim by `unseal-commit`. It is registered only when
+/// the provider OWNS `claims.embedding`
 /// ([`EmbeddingProviderKind::may_restore_claim_embeddings`]). The provider
 /// chain falls through to a mock without failing, which is correct for a query
 /// path and destructive for a write path: an unconditional registration would
@@ -87,9 +89,15 @@ pub const DEFAULT_MAX_RUNTIME: Duration = Duration::from_secs(50 * 60);
 /// configured. Declining leaves the jobs pending, and every run reports them
 /// and exits [`EXIT_PENDING_UNREGISTERED`] until a run that registers the type
 /// drains them or an operator cancels them (`drain_jobs --cancel-pending
-/// embedding_generation`, [`drain_cancelling`]). The claims keep a NULL
-/// `claims.embedding` until `embed_backfill` runs with an owning provider;
-/// `epigraph-cli reembed` does not restore them (it writes `embedding_3072`).
+/// embedding_generation`, [`drain_cancelling`]). Since 375 such jobs arrive
+/// with every claim write, so on an instance whose provider does not own the
+/// column that is not a one-off clean-up: its drain must pass
+/// `--cancel-pending embedding_generation` on EVERY run (in the unit's
+/// command line), or every run exits 4. (On an instance whose provider owns the
+/// column the flag is refused, exit 1: the type has a handler there.) The
+/// claims keep a NULL `claims.embedding` until `embed_backfill` runs with an
+/// owning provider; `epigraph-cli reembed` does not restore them (it writes
+/// `embedding_3072`).
 ///
 /// # The privatization handlers are registered together
 ///
@@ -185,8 +193,9 @@ pub struct DrainReport {
     /// Pending jobs of a type this run has NO handler for, counted per type at
     /// the end of the run. The drain never claims them, so they wait until a
     /// run registers their type (an `embedding_generation` job on an instance
-    /// whose embedding provider may not write `claims.embedding`, or a type no
-    /// handler exists for at all). Empty when there are none.
+    /// whose embedding provider may not write `claims.embedding`, which since
+    /// migration 375 every new claim enqueues, or a type no handler exists for
+    /// at all). Empty when there are none.
     pub pending_unregistered: BTreeMap<String, i64>,
     /// Pending jobs this run CANCELLED because the operator named their type
     /// in `--cancel-pending` ([`drain_cancelling`]), per type. Each such type
@@ -318,6 +327,9 @@ pub async fn drain(
 /// instance that will never register a type, such as `embedding_generation`
 /// where the embedding provider may not write `claims.embedding`: without it
 /// those rows keep every run at exit 4 and only raw SQL on `jobs` clears them.
+/// For `embedding_generation` such an instance passes it on EVERY run, not
+/// once: migration 375's outbox trigger enqueues one job per new claim, so the
+/// pending set refills between runs.
 /// The cancelled rows end `cancelled` with [`CANCELLED_UNREGISTERED_MESSAGE`]
 /// and are counted in [`DrainReport::cancelled_unregistered`];
 /// `pending_unregistered` is counted after the cancel, so a run that cancels

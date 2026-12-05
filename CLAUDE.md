@@ -376,36 +376,65 @@ embed stores through the claims' known author
 (`workflow_ingest::store_ingest_embedding`), because the embedder's
 public-reader path cannot resolve a group-private claim's author.
 
-### Write paths (must embed on insert)
+### Write paths (the outbox owes every new claim its vector)
 
-When adding a new code path that inserts a claim, embed inline post-commit,
-best-effort (warn on failure, never block the write). Current call-sites:
+**Invariant:** every claim INSERT that commits a current, embeddable claim
+without a vector enqueues one `embedding_generation` job in the inserting
+transaction. Migration 375's deferred constraint trigger
+`claims_enqueue_embedding` (function `epigraph_enqueue_claim_embedding`)
+writes it at COMMIT for a row that is then current, not telemetry (no
+`telemetry` label, no `properties->>'event'`), not sealed, and still has no
+`embedding`: the `EMBEDDABLE_POPULATION` predicate in
+`crates/epigraph-db/src/repos/claim.rs`, which the trigger re-states clause
+for clause. The `drain_jobs` timer carries the job out
+(`ConfigurableEmbeddingHandler` over `ClaimEmbeddingJobService`), and a job
+whose claim already has a vector completes as an `already_embedded` skip
+without a provider call. A new write path that inserts a claim therefore needs
+nothing extra to be owed its vector, and there is no list of sites to keep.
 
-- **MCP `submit_claim`** — `crates/epigraph-mcp/src/tools/claims.rs::finish_submission` (phase 3 of `submit_claim`, after COMMIT), through `claim_helper::embed_claim_author_stamped`
-- **MCP `memorize`** — `crates/epigraph-mcp/src/tools/memory.rs::memorize`, through `claim_helper::embed_claim_author_stamped`
-- **MCP `batch_submit_claims`** — delegates to `submit_claim`
-- **MCP `submit_bug_report`** — `crates/epigraph-mcp/src/tools/bug_report.rs::submit_bug_report`. The one exception to post-commit: the vector is computed best-effort BEFORE the transaction and stored by migration 207's definer in the same statement sequence as the row, because the reporter cannot update an intake-owned claim after commit (row security hides it from them). The embed runs only after `epigraph_bug_report_preflight` passes, so a caller the write would refuse for who it is or its limit (not configured, system agent, unbound, a role's agent whose role its own human does not hold, over its limit) costs no provider call. The theme scripts never turn an intake-owned claim's text, or any non-public claim's, into a label (`scripts/theme_lib.py::public_label_source`)
-- **MCP `ingest_document`** — `crates/epigraph-mcp/src/tools/ingestion.rs::do_ingest_document_reporting` (the `embed_queue` drained through `embed_and_store` after the write)
-- **MCP `ingest_document_spine`** — `do_ingest_document_spine` in the same file; phase-1 of the two-phase flow, embeds spine claims (thesis + sections + paragraphs) post-write
-- **MCP `workflow_ingest`** — embeds executor output; `crates/epigraph-mcp/src/tools/workflow_ingest.rs`
-- **MCP `store_workflow`** — embeds executor output via `execute_workflow_ingest_with_inserted`; `crates/epigraph-mcp/src/tools/workflows.rs::store_workflow`
-- **MCP `improve_workflow_hierarchy`** — embeds executor output (claims) AND calls `set_goal_embedding` for the new `workflows` row; `crates/epigraph-mcp/src/tools/workflow_ingest.rs`
-- **MCP `add_step`** and **HTTP `POST /api/v1/workflows/steps`** — embed when `AddStepResult::inserted_content` is `Some` (a new step, or a reused one revived from a workflow deprecation)
-- **HTTP `POST /api/v1/claims`** — `crates/epigraph-api/src/routes/claims.rs` (after `tx.commit()` in `create_claim`)
-- **HTTP `POST /api/v1/claims/batch`** — delegates each item to `create_claim_core` in `crates/epigraph-api/src/routes/claims.rs`
-- **HTTP `POST /api/v1/conventions`** — embeds the convention claim after `tx.commit()` on the caller's stamp (`AppState::embed_claim_as`); the claim and everything attached to it are written on that caller's stamped transaction; `crates/epigraph-api/src/routes/conventions.rs::learn_convention`
-- **HTTP `POST /api/v1/skills/share`** — embeds the shared-copy claim after the handler's last write, stored through `ClaimRepository::store_embedding` on the raw pool the handler writes the claim on; `crates/epigraph-api/src/routes/conventions.rs::embed_created_claim`
-- **HTTP `POST /api/v1/policy-challenges`** — embeds a NEW challenge after `tx.commit()` on the caller's stamp (`AppState::store_claim_embedding_as`); a repeat request creates nothing and embeds nothing; `crates/epigraph-api/src/routes/policies.rs::embed_new_challenge`
-- **HTTP `POST /api/v1/submit/packet`** — `crates/epigraph-api/src/routes/submit.rs::submit_packet` (the `if !was_duplicate` block; stored through `AppState::store_claim_embedding_as`)
-- **HTTP `POST /api/v1/workflows/ingest`** (both callsites) — `crates/epigraph-api/src/routes/workflows.rs`
-- **MCP `unmark_duplicate`** and **HTTP `POST /api/v1/claims/:id/undedup`** — not an insert, but they make a marked duplicate CURRENT again, so they re-embed it post-commit the same way (`tools/supersede.rs::unmark_duplicate`, `routes/versioning.rs::unmark_duplicate`; stored through `store_embedding_if_unsealed`)
-- **MCP `supersede_claim`** and **HTTP `POST /api/v1/claims/:id/supersede`** — the act inserts a current replacement with new text and copies no vector, so the replacement is embedded post-commit: MCP on the stamp of the principal whose transaction inserted it (`actor`), not the inherited author, who may not write the claim's group (`tools/supersede.rs::supersede_claim`, `embed_claim_author_stamped`), HTTP on the caller's stamp (`routes/versioning.rs::supersede_claim`, `AppState::embed_claim_as`)
-- **MCP `evolve_step`** and **HTTP `POST /api/v1/workflows/steps/:id/evolve`** — the new step, `supersedes` or `revises`, embedded post-commit through the caller that authored it (`tools/evolve_step.rs`, `embed_created_workflow_claims`; `routes/workflows.rs::evolve_step`, `embed_inserted_workflow_claims`)
-- **CLI `unmark_duplicate`** — the operator's un-mark on the maintenance DSN (request servers refuse one under D9); re-embeds each restored claim post-commit through `store_embedding_if_unsealed`, best-effort (`crates/epigraph-cli/src/bin/unmark_duplicate.rs::embed_restored`)
-- **CLI `epigraph-operator custodial-supersede`** — the custodian's revision of a platform-owned claim inserts a current successor with new text; after the act commits (`--apply`) it embeds the successor on the same maintenance session through `store_embedding_if_unsealed`, best-effort, and prints `embedded=` (`crates/epigraph-cli/src/operator/custodian.rs::embed_successor`)
-- **CLI `hypothesis`** and **CLI `method_search`** — `crates/epigraph-cli/src/bin/hypothesis.rs::create`, `crates/epigraph-cli/src/bin/method_search.rs::insert_unless_hash_exists`. The canonical CLI claim writer: the claim is created through `ClaimRepository` (`create_with_id_if_absent_conn` with a fresh id, then `set_properties_conn`), and its vector is stored by `ClaimRepository::store_embedding_if_unsealed` in the SAME transaction, so the claim never commits without it. Acquire the embedder via `epigraph_cli::embedding_service()` and format the vector with `epigraph_db::pgvector_literal` (the one helper; `embedding_stack_ratchet` refuses a hand-written `[v,v,...]`).
+The inline post-commit embed most write paths do is an OPTIMISATION: the claim
+is recallable at once instead of after the next drain run. A path that embeds
+inline does it best-effort (warn on failure, never block the write), on a
+connection that may write the row, and stores through a seal-checking store
+(`store_embedding_if_unsealed` or the `AppState` helpers).
+
+What the trigger does not cover, so the path itself must:
+
+- **Making an existing row current is not an INSERT.** A path that does it
+  re-embeds the row itself, post-commit: `unmark_duplicate` over MCP, HTTP and
+  the CLI (through `store_embedding_if_unsealed`), and the callers of
+  `revive_workflow_deprecation_retired` (a later generation or `add_step`
+  reusing a claim a workflow deprecation retired, which the executor reports
+  in `claims_to_embed()`). A path that inserts a
+  current successor (supersede, `evolve_step`, custodial supersede) is an
+  INSERT and is covered.
+- **A caller that cannot update its row after commit** stores the vector in
+  the inserting transaction. `submit_bug_report` computes it best-effort
+  BEFORE the transaction and migration 207's definer stores it with the row,
+  because row security hides the intake-owned claim from the reporter after
+  commit; the embed runs only after `epigraph_bug_report_preflight` passes, so
+  a refused caller costs no provider call. (The theme scripts never turn an
+  intake-owned claim's text, or any non-public claim's, into a label:
+  `scripts/theme_lib.py::public_label_source`.)
+- **A declared opt-out** (`embed: false`, `workflows.embed_opt_out`) skips the
+  inline embed; see "Declared opt-out" above for what the trigger still does.
+- **An instance whose embedding provider does not own `claims.embedding`**
+  (`EmbeddingProviderKind::may_restore_claim_embeddings`) registers no
+  `embedding_generation` handler, and since 375 every new claim adds a job it
+  will never claim: its drain must run with
+  `drain_jobs --cancel-pending embedding_generation` on every run, or every run
+  exits 4 (`docs/deploy.md`, the `drain_jobs` row).
 
 CLI claim writers go through `ClaimRepository`, never their own `INSERT INTO claims`. Exemption: maintenance-DSN operator bins classified `one-shot` or `admin` (the README's ceremony class) in `crates/epigraph-cli/README.md` may use reviewed SQL. `crates/epigraph-cli/tests/readme_bin_classification.rs` enforces the class half: it fails on a claim INSERT in the production code of `crates/epigraph-cli/src` (`tests/` and `#[cfg(test)]` module bodies are not scanned) unless the file is the root source of a `[[bin]]` classified `one-shot` or `admin`. That such a bin runs on the maintenance DSN is checked in review, not by the scan.
+The canonical CLI claim writer is `crates/epigraph-cli/src/bin/hypothesis.rs::create`
+(and `method_search.rs::insert_unless_hash_exists`): the claim is created through
+`ClaimRepository` (`create_with_id_if_absent_conn` with a fresh id, then
+`set_properties_conn`), and its vector is stored by
+`ClaimRepository::store_embedding_if_unsealed` in the SAME transaction, so the
+claim never commits without it. Acquire the embedder via
+`epigraph_cli::embedding_service()` and format the vector with
+`epigraph_db::pgvector_literal` (the one helper; `embedding_stack_ratchet`
+refuses a hand-written `[v,v,...]`).
 
 `epigraph-ingest-executor` is pure-DB and does **not** embed itself; it returns
 `WorkflowIngestExecutionResult::claims_to_embed()` (the claims it `inserted`
