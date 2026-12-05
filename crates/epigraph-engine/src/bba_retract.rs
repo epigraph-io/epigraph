@@ -182,7 +182,7 @@ pub async fn refresh_cache_after_retract(
 ///   retraction, so the queue drain meets these routinely);
 /// * it holds a retracted row that would otherwise be a cache-owner candidate
 ///   ([`MassFunctionRepository::has_retracted_owner_candidate`]): a claim that
-///   never had cache-owning input is residue (SPEC §10.5), vacated only
+///   never had cache-owning input is residue (its old cache is served), vacated only
 ///   through the operator accept list, and a claim whose only retracted row
 ///   is the ingest template lost no evidence;
 /// * [`edge_factor::vacate_atom_cache`]'s refusal ladder lets it through

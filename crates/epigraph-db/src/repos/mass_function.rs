@@ -2415,7 +2415,8 @@ impl MassFunctionRepository {
     /// With no owner left, this tells a claim whose last cache-owning BBA was
     /// retracted (whose cache may still hold the retracted fold, backlog
     /// 8b3401d2) from one that never had cache-owning input (the residue,
-    /// SPEC §10.5, vacated only through the operator accept list). It reads
+    /// served from its old cache and vacated only through the operator accept
+    /// list). It reads
     /// retracted rows on purpose, and folds none.
     ///
     /// # Errors

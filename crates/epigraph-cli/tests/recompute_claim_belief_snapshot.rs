@@ -1281,7 +1281,7 @@ async fn template_bba(pool: &PgPool, claim: Uuid, source: Uuid) {
 /// stale columns back. So does a claim whose retracted real BBA sits beside
 /// a live ingest template (the template owns no cache). Beside them, in the
 /// same run, the claims the vacate is not for keep what they had: one that
-/// never had a BBA (residue, SPEC §10.5), one whose only retracted row is the
+/// never had a BBA (residue, served from its old cache), one whose only retracted row is the
 /// ingest template, a compound whose every BBA is retracted (its belief is a
 /// query over its leaves), and one whose last BBA was retracted but that
 /// holds no cache (a vacuous value where there was none would tell readers
