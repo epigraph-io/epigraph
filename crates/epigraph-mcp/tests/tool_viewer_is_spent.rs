@@ -1700,8 +1700,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "epigraph_db::stamp_borrow_actor",
         ],
     ),
-    // write: `ClaimRepository::mark_duplicate_act_attributed_conn`; maintenance:
-    // `admin_session_or_deferral`.
     // maintenance: `admin_session_or_deferral` (the `retraction` cause, recorded on the act's
     // stamped transaction); identity: `Viewer::resolve` of the STAMP on the `claims:admin`
     // borrow only (the server agent whose writable set the borrowed transaction carries), so
@@ -1711,6 +1709,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "retract_claim",
         &["Viewer::resolve", "admin_session_or_deferral"],
     ),
+    // write: `ClaimRepository::mark_duplicate_act_attributed_conn`; maintenance:
+    // `admin_session_or_deferral`.
     (
         "supersede.rs",
         "mark_duplicate_pair",
