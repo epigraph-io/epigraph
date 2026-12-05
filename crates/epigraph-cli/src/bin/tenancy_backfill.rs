@@ -2962,6 +2962,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_admit_pending_passkey_enrollment", 387),
     ("epigraph_passkey_enrollments_guard_insert_pending", 387),
     ("epigraph_person_authenticators_guard_insert_pending", 387),
+    // 392 (backlog bc68d4f8), an operated agent's inherited team writer
+    // grant: the team groups in which the session principal's live human
+    // operator holds a direct writer or admin membership. Its reads of the
+    // FORCEd `group_memberships` and `groups` are filtered under a non-member
+    // owner, so it answers "no team" and the operator-team policies admit
+    // nothing: an operated agent's evidence, label and edge writes on its
+    // human's team claims are refused again, as before 392 (fail CLOSED, loud
+    // for the write). The owner is load-bearing.
+    ("epigraph_session_operator_teams", 392),
     // 393 (backlog 408e1f7a), the per-viewer theme-centroid test the recall
     // theme leg and both diverse shortlists apply. Its count of a theme's
     // members reads the FORCEd `claims` through `epigraph_definer_bypass()`
@@ -4500,6 +4509,15 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb)",
         true,
     ),
+    // 392: the operator-team row-security policies on evidence, edges,
+    // BBAs, frames, combined beliefs, divergences and claims call it on the
+    // application login. Without the grant those application-role writes
+    // can error (42501), an outage of the write paths, not the arm quietly off.
+    (
+        "epigraph_session_operator_teams",
+        "public.epigraph_session_operator_teams(text[])",
+        true,
+    ),
     // 393: the recall theme leg and the diverse shortlists ask it on the
     // application login. Without the grant every such read errors (42501).
     // It answers one bit per theme, never a count.
@@ -5274,6 +5292,12 @@ mod definer_register_tests {
         // `pg_catalog.lower(p_key)`, that `papers_doi_fold_idx` indexes. It
         // reads no table at all; its owner changes no answer.
         "epigraph_document_key_fold",
+        // 392 (backlog bc68d4f8): the operator-team column guard on `claims`
+        // and the BBA source guard on `mass_functions`, AFTER UPDATE triggers
+        // that must see the role the statement runs as (370's row-door
+        // shape); EXECUTE is revoked from PUBLIC and the application role.
+        "epigraph_operator_team_claim_guard",
+        "epigraph_operator_team_bba_guard",
     ];
 
     /// `SECURITY DEFINER` bodies re-owned ONLY by migrations at or below 110,
