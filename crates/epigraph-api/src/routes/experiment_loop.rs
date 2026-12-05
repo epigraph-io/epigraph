@@ -551,8 +551,8 @@ pub async fn analyze_result(
 
     // An analysis files evidence (an evidence row, an analysis node, its
     // `concludes` edge and a BBA) on the hypothesis, so it takes the scope
-    // every other evidence writer takes (operator ruling R-52), before
-    // anything is read.
+    // every other evidence writer takes (see `require_write_scope`),
+    // before anything is read.
     let auth = auth_ctx
         .ok_or_else(|| ApiError::Unauthorized {
             reason: "POST /api/v1/experiments/:eid/results/:rid/analyze requires authentication"
