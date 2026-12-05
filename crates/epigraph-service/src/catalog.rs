@@ -200,6 +200,12 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // Its reversal: the same per-claim rule over the duplicate and the
     // canonical it was marked onto; the reversal itself is administrative.
     ("unmark_duplicate", "claims:write"),
+    // The retraction act (migration 398, backlog 5f0c974a): the same per-claim
+    // rule over the retracted claim (the retracting claim must be readable,
+    // current, and public or written by the caller: the act's FA04); its
+    // cascade (cause `retraction`) is administrative and deferred like the
+    // others.
+    ("retract_claim", "claims:write"),
     ("supersede_claim", "claims:write"),
     ("submit_ds_evidence", "claims:write"),
     // Retracts ONE BBA (ruling R-79). The per-row rule (a writer of the BBA's

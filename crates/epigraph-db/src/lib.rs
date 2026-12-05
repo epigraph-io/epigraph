@@ -165,7 +165,7 @@ pub use repos::{
     ProvenanceEdge, ProvenanceLogRow, ProvenanceNode, ProvenanceRepository,
     ReasoningTraceRepository, RecallEventRepository, RecallEventRow, RefreshCheck,
     RefreshRevokeReason, RefreshRotateOutcome, RefreshTokenRepository, RefreshTokenRow,
-    ReporterStanding, ResolvedStep, RetiredLinkOutcome, RevokeOutcome,
+    ReporterStanding, ResolvedStep, RetiredLinkOutcome, Retraction, RevokeOutcome,
     RevokedAccessTokenRepository, RoleAgentRunGate, RotateOutcome, ScopedBeliefRepository,
     ScoredHierarchicalWorkflowRow, SecurityEventRepository, SecurityEventRow, SemanticFlatPage,
     SemanticSelectedClaim, SheafRepository, SortDirection, StructuralRepository, SupersedeActor,
@@ -176,6 +176,7 @@ pub use repos::{
     WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository, DEDUP_IDENTITY_KEY_RESERVED,
     DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
     EXPANSION_RELATIONSHIPS, PRUNABLE_EVENT_TYPES, RESERVED_EDGE_PROPERTIES,
+    RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
     SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_TOOLS,
 };
 pub use repos::{

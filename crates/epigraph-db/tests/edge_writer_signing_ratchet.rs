@@ -559,6 +559,15 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // The retraction act's `retracted_by` edge (migration 398, backlog
+    // 5f0c974a): attested at INSERT by the transport's key (the MCP server's,
+    // the API's), as the dedup act's identity edge.
+    site(
+        "crates/epigraph-db/src/repos/claim_retraction.rs",
+        "retract_act_conn",
+        1,
+        Signed,
+    ),
     site(
         "crates/epigraph-db/src/repos/edge.rs",
         "create",

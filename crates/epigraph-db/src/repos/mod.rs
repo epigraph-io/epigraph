@@ -39,6 +39,7 @@ pub mod claim_encryption;
 pub mod claim_history;
 pub mod claim_id_prefix;
 pub mod claim_ingest;
+pub mod claim_retraction;
 pub mod claim_role;
 pub mod claim_shift;
 pub mod claim_theme;
@@ -216,6 +217,9 @@ pub use claim_ingest::{
     OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
 pub use claim_ingest::{INGEST_AUTHORS_PROPERTY, MAX_RECORDED_AUTHORS};
+pub use claim_retraction::{
+    Retraction, RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
+};
 pub use claim_shift::ShiftedPair;
 pub use claim_theme::{
     centroid_columns_for_dim, BoundaryClaimRow, ClaimThemeRepository, ClaimThemeRow,

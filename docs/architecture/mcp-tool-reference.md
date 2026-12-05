@@ -584,6 +584,63 @@ evaluate_workflow_promotion / refresh_workflow_promotion.
 for callers that may have either `store_workflow` ids or legacy flat workflow
 claim ids.
 
+## retract_claim
+
+Retires a claim as RETRACTED by a named current claim (backlog 5f0c974a,
+migration 398), without writing new content and without a `supersedes` link:
+`supersedes` means a revision, so restating a claim is `supersede_claim`, and
+one claim restating another is `mark_duplicate`. HTTP twin:
+`POST /api/v1/claims/{id}/retract` (body `retracted_by`, `reason`).
+
+**What it writes**, on one transaction stamped with the caller's authority:
+
+- the claim's row: `is_current = false`, both vectors dropped, and the typed
+  retirement record `retired_kind = 'retraction'`, `retired_into` = the
+  retracting claim, `retired_by` and `retired_at` (stamped by the database:
+  the session principal, or the caller on a `claims:admin` borrow, and its
+  clock, whatever the statement supplied);
+- one `retracted_by` edge, claim -> retracting claim, attested with the
+  server's key, whose `properties.retraction` records `retracted_by_agent`,
+  `tool`, `reason` and `retracted_at`.
+
+The retracting claim is untouched, and no claim is created.
+
+**Refusals** (nothing written): the claim names itself; an empty reason;
+either claim missing or unreadable (both answered `claim <id> not found`, so
+the answer is no existence oracle); the claim already retired; the retracting
+claim not current; the retracting claim neither public nor in a group the
+acting session writes (FA04). The acting session is the caller's, or on the
+`claims:admin` borrow this server agent's stamp, so a borrowing caller may name
+a private claim it can only read when the server agent writes its group.
+
+**Who may.** Scope `claims:write`, and write authority over the group that
+owns the retracted claim (admin or writer membership; authorship alone is not
+enough), or `claims:admin` for a claim the caller can read in a group this
+server agent writes. A readable claim the caller may not retire is refused
+with `data.error = "not_owner"`, `data.rule = "not_claim_writer"`. A
+`claims:admin` caller on a claim it does not write acts on this server agent's
+stamp, as `supersede_claim` does. The HTTP twin has no borrow: it acts on the
+caller's own stamp, so there `claims:admin` does not reach a claim in a group
+the caller does not write (as for `supersede` and `mark_duplicate`); use this
+tool for that case.
+
+**The cascade** (cause `retraction`) is administrative: the mass functions
+the retracted claim's outgoing edges contributed to current claims are
+invalidated and those claims' belief re-derived (nothing moves, nothing is
+re-minted). A server that holds the maintenance connection applies it with
+the act; one that does not reports `cascade.status = "deferred"`, and the
+replay timer applies it.
+
+**Reading it back.** `get_claim` on a retracted claim returns
+`is_current = false` and a `retirement` object: `kind` (`"retraction"`),
+`retired_at`, and `retired_into` (the retracting claim) only when the caller
+may read that claim; a public retracted claim may point at a claim private to
+a group, and its id is not disclosed outside it. The typed record is the
+authority. The `retracted_by` edge is its traversable copy, and a later
+supersession or dedup of the retracting claim may re-point that edge onto its
+successor while `retired_into` keeps naming the claim the retraction was made
+against.
+
 ## resolve_backlog_item
 
 Retires a backlog claim in one call.

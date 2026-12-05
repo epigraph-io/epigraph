@@ -1275,6 +1275,13 @@ pub async fn get_claim(
     let classification = ClaimRepository::get_classification(&mut *read, viewer, id)
         .await
         .map_err(internal_error)?;
+    // The typed retirement record (migration 398; backlog 5f0c974a): which
+    // relation a retired claim's retirement asserts and, for a retraction,
+    // the retracting claim, which is named only when this caller may read it.
+    // Absent for a current claim and for a retirement not yet typed.
+    let retirement = ClaimRepository::retirement_record(&mut *read, viewer, id)
+        .await
+        .map_err(internal_error)?;
 
     // The URLs of the claim's evidence, always (possibly empty): one
     // single-id call to the batched, per-evidence-row-filtered read, so a
@@ -1381,6 +1388,8 @@ pub async fn get_claim(
         datasets_truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         authored_by: Option<epigraph_db::AuthoredBy>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retirement: Option<epigraph_db::repos::claim_retraction::RetirementRecord>,
     }
 
     success_json(&GetClaimResponse {
@@ -1402,6 +1411,7 @@ pub async fn get_claim(
         datasets,
         datasets_truncated,
         authored_by,
+        retirement,
     })
 }
 

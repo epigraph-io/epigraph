@@ -2,6 +2,7 @@
 //!
 //! POST /api/v1/claims/:id/supersede - Create a new claim that supersedes an existing one
 //! GET  /api/v1/claims/:id/history   - Get the full version history for a claim
+//! POST /api/v1/claims/:id/retract   - Retire a claim as retracted by a current claim
 //!
 //! Supersession is the mechanism by which claims evolve over time. Rather than
 //! mutating a claim in-place (which would break cryptographic integrity), a new
@@ -11,7 +12,8 @@
 //! # Tenancy: one raw-pool site remains
 //!
 //! `claim_history` reads on a viewer-stamped connection from
-//! [`AppState::read_as`]. `supersede_claim` and `mark_duplicate` read their
+//! [`AppState::read_as`]. `supersede_claim`, `mark_duplicate` and
+//! `retract_claim` read their
 //! authority target on a stamped connection, run their act on a transaction
 //! stamped with the caller's viewer (`AppState::write_as`), and run their
 //! administrative cascade on the maintenance connection.
@@ -90,6 +92,41 @@ pub struct UndedupResponse {
     #[schema(value_type = Object)]
     pub cascade: epigraph_engine::admin_cascade::CascadeStatus,
     /// The belief re-derivation that followed it.
+    #[schema(value_type = Object)]
+    pub belief_cascade: epigraph_engine::retraction_cascade::CascadeReport,
+}
+
+/// Request body for retiring a claim as RETRACTED (`POST
+/// /api/v1/claims/{id}/retract`).
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct RetractRequest {
+    /// The CURRENT claim that retracts this one. Readable by the caller, and
+    /// public or in a group the caller writes.
+    pub retracted_by: Uuid,
+    /// Why the claim is retracted (required, recorded on the `retracted_by`
+    /// edge).
+    pub reason: String,
+}
+
+/// Response for a successful retraction.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct RetractResponse {
+    /// The claim retired as retracted.
+    pub retracted_id: Uuid,
+    /// The current claim that retracts it.
+    pub retracted_by: Uuid,
+    /// The `retracted_by` edge the act wrote.
+    pub edge_id: Uuid,
+    /// `retraction`.
+    pub mode: &'static str,
+    /// The administrative cascade that follows the retraction (migration
+    /// 398): `applied`, `deferred` (no maintenance connection; the act itself
+    /// committed) or `failed`, with its `security_events` row id.
+    #[schema(value_type = Object)]
+    pub cascade: epigraph_engine::admin_cascade::CascadeStatus,
+    /// What the belief cascade repaired: the edge-keyed BBAs the retracted
+    /// claim's outgoing edges froze onto current claims, invalidated, and
+    /// their holders re-derived. Empty when deferred.
     #[schema(value_type = Object)]
     pub belief_cascade: epigraph_engine::retraction_cascade::CascadeReport,
 }
@@ -1015,6 +1052,229 @@ pub async fn mark_duplicate(
         cascade,
         belief_cascade,
     }))
+}
+
+/// Retire a claim as RETRACTED by a named current claim, without new content
+/// and without a `supersedes` link (backlog 5f0c974a; migration 398).
+///
+/// POST /api/v1/claims/:id/retract
+///
+/// Sets `is_current = false` and the typed retirement record
+/// (`retired_kind = 'retraction'`, `retired_into` = `retracted_by`) on the
+/// claim, and writes a `retracted_by` edge to the retracting claim carrying
+/// who retracted it and why. The retracting claim is untouched. The
+/// administrative cascade (cause `retraction`) then invalidates the edge-keyed
+/// BBAs the retracted claim's outgoing edges froze onto current claims and
+/// re-derives their holders; with no maintenance connection it is deferred
+/// with the act, and the `cascade.deferred` row names the caller.
+///
+/// # Errors
+///
+/// - 400 Bad Request: `retracted_by` is the claim itself, or the reason is
+///   empty or too long
+/// - 401 Unauthorized: no bearer token
+/// - 403 Forbidden: the token lacks `claims:write`; or `not_owner` (rule
+///   `not_claim_writer`): the caller can read the claim but does not write its
+///   owning group and lacks `claims:admin`; or the act's FA04 refusal (the
+///   retracting claim is not public and the caller cannot write it)
+/// - 404 Not Found: either claim does not exist, or the caller cannot read it
+/// - 409 Conflict: the claim is already retired, or the retracting claim is
+///   not current
+/// - 500: the database failed; nothing was written
+/// - 200 OK: retracted
+#[cfg(feature = "db")]
+#[utoipa::path(
+    post,
+    path = "/api/v1/claims/{id}/retract",
+    params(("id" = uuid::Uuid, Path, description = "UUID of the claim to retract")),
+    request_body = RetractRequest,
+    responses(
+        (status = 200, body = RetractResponse),
+        (status = 400),
+        (status = 401),
+        (status = 403),
+        (status = 404),
+        (status = 409),
+        (status = 500),
+    ),
+    security(("ed25519_signature" = [])),
+    tag = "claims"
+)]
+pub async fn retract_claim(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    // `claims:write`, as supersede and dedup (batch OA1, operator decision
+    // D1), checked by the extractor before the body is read: retiring a claim
+    // is the caller's own write to it; who may ask is the per-claim rule
+    // below, and the cascade is administrative.
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
+    Path(claim_id): Path<Uuid>,
+    Json(req): Json<RetractRequest>,
+) -> Result<Json<RetractResponse>, ApiError> {
+    if req.reason.trim().is_empty() {
+        return Err(ApiError::BadRequest {
+            message: "reason is required: say why the claim is retracted".into(),
+        });
+    }
+    if req.reason.len() > MAX_REASON_LENGTH {
+        return Err(ApiError::BadRequest {
+            message: format!("reason exceeds {MAX_REASON_LENGTH} bytes"),
+        });
+    }
+    if claim_id == req.retracted_by {
+        return Err(ApiError::BadRequest {
+            message: "retracted_by cannot equal the retracted claim".into(),
+        });
+    }
+
+    // Both claims, read through the CALLER's viewer: one it cannot read is
+    // 404, exactly like a missing one, whichever it is. Only then is authority
+    // decided over the retracted claim, so a refusal concerns a claim the
+    // caller can see. The retracting claim needs no write authority (the act
+    // writes nothing on it); the act refuses it unless it is CURRENT and
+    // public or written by the caller (FA04).
+    let target = {
+        let mut read = state.read_as(&viewer).await.map_err(|e| {
+            tracing::error!(
+                target: "tenancy.scoped_read",
+                error = %e,
+                handler = "retract_claim",
+                "could not acquire a viewer-stamped connection"
+            );
+            ApiError::InternalError {
+                message: "Failed to acquire a scoped connection".to_string(),
+            }
+        })?;
+        let not_found = |id: Uuid| ApiError::NotFound {
+            entity: "Claim".to_string(),
+            id: id.to_string(),
+        };
+        let db = |e: epigraph_db::DbError| ApiError::InternalError {
+            message: format!("DB error: {e}"),
+        };
+        let target = ClaimRepository::write_target_of(&mut *read, &viewer, claim_id)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| not_found(claim_id))?;
+        ClaimRepository::write_target_of(&mut *read, &viewer, req.retracted_by)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| not_found(req.retracted_by))?;
+        target
+    };
+    let arm = crate::middleware::scopes::require_claim_act_authority(
+        &auth,
+        viewer.principal(),
+        viewer.writable_groups(),
+        epigraph_auth::claim_act::ClaimActTarget {
+            author: target.0,
+            owner_group: target.1,
+        },
+        claim_id,
+        "retract",
+    )?;
+    tracing::info!(
+        handler = "retract_claim",
+        claim = %claim_id,
+        retracted_by = %req.retracted_by,
+        arm = arm.as_str(),
+        "claim act admitted"
+    );
+
+    // THE ACT, on ONE transaction stamped with the CALLER's viewer: the
+    // database decides write authority over the retracted claim. The edge is
+    // attested at INSERT with the API's own key, `None` when none is
+    // configured.
+    let mut tx = state.write_as(&viewer, "retract_claim").await?;
+    let act = ClaimRepository::retract_act_conn(
+        &mut tx,
+        &viewer,
+        state.edge_signing_key(),
+        ClaimId::from_uuid(claim_id),
+        ClaimId::from_uuid(req.retracted_by),
+        "http:retract_claim",
+        &req.reason,
+    )
+    .await
+    .map_err(|e| retract_act_error(e, claim_id))?;
+    let trigger = epigraph_engine::admin_cascade::CascadeTrigger::new(
+        epigraph_engine::admin_cascade::CascadeCause::Retraction,
+        viewer.principal(),
+        Some(epigraph_engine::admin_cascade::OauthPrincipal::from(&auth)),
+        claim_id,
+        Some(req.retracted_by),
+    );
+    let (mut session, deferred) = admin_session_or_deferral(&state, &mut tx, &trigger).await?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the retraction: {e}"),
+    })?;
+
+    // THE CASCADE, with administrative authority on the maintenance
+    // connection: the BBAs it invalidates belong to other writers. Best-effort
+    // and audited; see the supersede handler.
+    let (cascade, belief_cascade) = match (session.as_mut(), deferred) {
+        (Some(session), _) => {
+            let (conn, admin_viewer) = session.split();
+            epigraph_engine::admin_cascade::apply_after_retraction(
+                conn,
+                admin_viewer,
+                &viewer,
+                &trigger,
+                claim_id,
+                req.retracted_by,
+            )
+            .await
+        }
+        (None, status) => (status, Default::default()),
+    };
+
+    Ok(Json(RetractResponse {
+        retracted_id: act.retracted,
+        retracted_by: act.retracted_by,
+        edge_id: act.edge_id,
+        mode: "retraction",
+        cascade,
+        belief_cascade,
+    }))
+}
+
+/// The answer `retract_claim` gives when its act fails, as
+/// [`mark_duplicate_act_error`] answers the dedup's: row security refusing the
+/// write is the group-write 403; a missing or unreadable claim 404; the act's
+/// designed refusals by their kind (FA04 is 403, a retired claim or a retired
+/// retraction 409, a self-retraction 400) and the coded denials as
+/// `From<DbError>` answers them; anything else the redacted 500.
+#[cfg(feature = "db")]
+fn retract_act_error(e: epigraph_db::DbError, claim_id: Uuid) -> ApiError {
+    use epigraph_db::DbError;
+    match e {
+        e if crate::errors::db_is_insufficient_privilege(&e) => {
+            tracing::warn!(
+                target: "tenancy.scoped_write",
+                handler = "retract_claim",
+                claim = %claim_id,
+                error = %e,
+                "the database refused the retraction"
+            );
+            crate::errors::write_refused("claim")
+        }
+        DbError::NotFound { id, .. } => ApiError::NotFound {
+            entity: "Claim".into(),
+            id: id.to_string(),
+        },
+        e @ (DbError::Refused { .. }
+        | DbError::QueryFailed { .. }
+        | DbError::WriteRefused { .. }
+        | DbError::ElevatedReadOnly
+        | DbError::MembershipRevoked { .. }
+        | DbError::PersonalGroupNotOwned { .. }
+        | DbError::OperatorLinkRequired { .. }
+        | DbError::OperatorScopeRefused { .. }
+        | DbError::RoleHolderRequired { .. }) => ApiError::from(e),
+        other => ApiError::DatabaseError {
+            message: other.to_string(),
+        },
+    }
 }
 
 /// The answer `mark_duplicate` gives when the dedup's act fails:

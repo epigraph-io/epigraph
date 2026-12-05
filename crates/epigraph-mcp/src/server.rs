@@ -1545,6 +1545,20 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
+        description = "Retire a claim as RETRACTED by a current claim (retracted_by); no new content, no supersedes. Records retired_kind=retraction and a retracted_by edge with your reason. Needs claims:write and write authority over its group, or claims:admin. Details: docs/architecture/mcp-tool-reference.md#retract_claim"
+    )]
+    async fn retract_claim(
+        &self,
+        Parameters(params): Parameters<crate::types::RetractClaimParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        self.reject_if_read_only()?;
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::supersede::retract_claim(self, viewer, params, auth).await
+    }
+
+    #[tool(
         description = "Reverse a mark_duplicate: the claim is current again (supersedes cleared, re-embedded best-effort), its same_as identity edge is retracted, and the dedup's repair is undone from the record the repair kept (edges re-pointed back onto it, its mass functions returned with their old ownership, edges and mass functions the repair retracted or deleted restored, frame bindings it added to the canonical removed); both claims' belief is then re-derived. Rows a later write has changed are left as they are and counted as drifted. WHO MAY: as mark_duplicate (scope claims:write, and write authority over the duplicate's AND the canonical's owning groups, or claims:admin); the caller's authority is proved on a transaction stamped with its own identity, then the act and the reversal commit together on the server's administrative connection, audited as cause \"undedup\" naming the caller. Only a claim a dedup marked (one with an in-force same_as identity edge to the claim it supersedes, and a recorded repair or a still-pending one, or a legacy fuzzy_dedup_claims mark whose edge backfill_dedup_identity_edges reconstructed: nothing to restore, reported as cascade.touched.legacy_mark) can be un-marked; anything else is refused with nothing written and the reason. A canonical superseded or consolidated since the mark is followed to its current replacement (current_canonical_id) and the duplicate is restored against it; the caller needs the same write authority over every claim of that chain as over the canonical. REQUIRES the administrative connection: an un-mark cannot be deferred to the replay, so a server without it refuses the call before writing anything."
     )]
     async fn unmark_duplicate(

@@ -6350,6 +6350,41 @@ the commit that closes it. No block is open.
   `docs/runbooks/395-undo.sql` (roll the operator binary back FIRST; drops the table and its
   exemption row, discarding every record; the withdrawn claims stay retired). **Deploy order:**
   migrate, then run the operator binary; no server binary reads the table.
+- **398**: public `claim_retraction_record` (backlog 5f0c974a; the first act of the typed-retirement
+  work, K18). A claim RETRACTED by a later claim had no supported retirement: supersede writes new
+  content and a `supersedes` link (a revision), dedup writes `supersedes` plus a `same_as` identity
+  edge. 398 adds the typed retirement record to `claims` (four nullable columns, no default, no FK,
+  `ADD COLUMN IF NOT EXISTS`: `retired_kind`, `retired_into`, `retired_at`, `retired_by`) with two
+  CHECKs added `NOT VALID` only when absent (`claims_retired_kind_known`: the design's revision /
+  replaced / identity / withdrawal / merge plus `retraction`; `claims_retraction_record_shape`: a
+  retraction names another claim, a time and an actor, on a row that is not current); a SECURITY
+  INVOKER guard (`epigraph_claims_retirement_record_guard`, BEFORE INSERT and BEFORE UPDATE OF the
+  four columns, each with a WHEN) that, on a non-privileged session, stamps `retired_by` (the
+  principal; the caller on the MCP `claims:admin` borrow, as 389 binds it) and `retired_at = now()`
+  over whatever the statement supplied and refuses a `retired_into` that is neither public nor
+  written by the session (`FA04`, 42501, as 117's `supersedes` guard); and re-states 267's
+  `epigraph_record_cascade_deferral` with one more cause, `retraction` (subject and object, no
+  sources; CX03 reads the TYPED RECORD, never the edge: the subject is not current,
+  `retired_kind = 'retraction'`, `retired_into` = the object, and the session writes the subject).
+  Behind an md5 precondition on 267's body (`55000` over any other body, nothing changed); owner
+  re-asserted; still registered at 117. Sets `lock_timeout = '3s'`. The act
+  (`ClaimRepository::retract_act_conn`, MCP `retract_claim`, `POST /api/v1/claims/{id}/retract`)
+  retires the claim with the record and writes a signed `retracted_by` edge to the retracting claim;
+  its cascade (cause `retraction`, `apply_after_retraction`) invalidates the edge-keyed BBAs the
+  retired claim's outgoing edges froze onto current claims and re-derives their holders. Pinned by
+  `epigraph-api/tests/retract_claim_http.rs` (success with the record, the edge and the replayed
+  cascade; a reader refused by name and a writer admitted; the state and input refusals; an
+  unreadable retracting claim answered as a missing one and a readable private one refused FA04; the
+  guard's stamp and FA04, the shape CHECK, and CX03 for a claim with no record) and
+  `epigraph-mcp/tests/retract_claim_tool.rs`. Undo: `docs/runbooks/398-undo.sql` (restores 267's
+  body, drops the guard, the CHECKs and the columns, discarding every retraction record; retracted
+  claims stay retired and keep their edges). **Deploy order:** migrate first; a 398 binary on an
+  older database fails the act with 42703 and writes nothing, an older binary on 398 never writes
+  the columns. **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
+  to_regprocedure('public.epigraph_record_cascade_deferral(text, uuid, uuid, uuid, uuid[], jsonb,
+  text)')` must print `ec943302627b18b1bf680997cf435ae9` (267's body); any other value means 398
+  refuses (`55000`, nothing changed). **Applied to throwaway databases only, NOT to any deployed
+  database.**
 
 ## `-- no-transaction` migrations
 

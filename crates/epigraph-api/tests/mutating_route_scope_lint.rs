@@ -274,6 +274,7 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("team_groups::decline_invitation", Scope("groups:write")),
     ("team_groups::invite_to_group", Scope("groups:write")),
     ("versioning::mark_duplicate", Scope("claims:write")),
+    ("versioning::retract_claim", Scope("claims:write")),
     ("versioning::supersede_claim", Scope("claims:write")),
     ("versioning::unmark_duplicate", Scope("claims:write")),
     ("voids::detect_voids", Exempt(READ_ONLY_POST)),
