@@ -969,6 +969,7 @@ async fn stdio_ingest(
             extraction,
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         None,
     )

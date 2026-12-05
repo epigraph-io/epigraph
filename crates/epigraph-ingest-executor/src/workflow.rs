@@ -653,6 +653,72 @@ async fn inherited_generation_tenancy(
     Ok(inherited)
 }
 
+/// The workflow ingest's PAYLOAD refusals, which need no database: blank
+/// claim content ([`IngestExecutorError::InvalidContent`]), then a
+/// content-less generation ([`IngestExecutorError::EmptyGeneration`]), in that
+/// order. The walk runs it before any write and before its idempotency gate;
+/// an entry point that answers a request WITHOUT the walk (the goal match of
+/// `ingest_workflow` on both transports, backlog 1e56802f) runs it first, so a
+/// malformed payload is refused there too rather than answered with a match.
+///
+/// # Errors
+/// [`IngestExecutorError::InvalidContent`] or
+/// [`IngestExecutorError::EmptyGeneration`].
+pub fn refuse_malformed_workflow_plan(
+    plan: &IngestPlan,
+    extraction: &WorkflowExtraction,
+) -> Result<(), IngestExecutorError> {
+    let canonical_name = &extraction.source.canonical_name;
+    let generation = extraction.source.generation as i32;
+    // ── 0. Pre-flight: reject blank claim content before any DB write ────
+    // Catches fields that serde(default) silently turns into "" (e.g.
+    // Phase.summary when omitted from JSON), which would later hit the
+    // claims_content_not_empty DB constraint and leave a zombie workflows row.
+    {
+        let rev_index: std::collections::HashMap<uuid::Uuid, &str> = plan
+            .path_index
+            .iter()
+            .map(|(path, id)| (*id, path.as_str()))
+            .collect();
+        for planned in &plan.claims {
+            if planned.content.trim().is_empty() {
+                let path = rev_index
+                    .get(&planned.id)
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| planned.id.to_string());
+                return Err(crate::error::IngestExecutorError::InvalidContent { path });
+            }
+        }
+    }
+
+    // ── 0b. Pre-flight: refuse a content-less generation (U032) ─────────
+    // `WorkflowExtraction::phases` is `#[serde(default)]` and unknown keys are
+    // ignored, so a payload whose steps sit under an unrecognised key parses
+    // as `phases: []`. As a NEW generation (> 0) that committed the thesis
+    // alone, and `improve_workflow_hierarchy` mints `max + 1` on every call,
+    // so each agent retry minted another empty generation (backlog 28fb40c4 /
+    // 1e6872e7). A plan with no claims at all is refused at every generation:
+    // it writes a bare row that the walk's `executes`-edge gate never treats as
+    // processed. Generation 0 with a thesis and no steps stays legal: that is
+    // the `store_workflow` / `POST /workflows` `steps: []` scaffold `add_step`
+    // fills in place. Runs AFTER the blank-content check (callers assert on
+    // that error for a blank thesis over a step-less phase) and BEFORE the
+    // idempotency gate, so a re-ingest of an empty plan is refused too rather
+    // than reported `already_ingested`.
+    {
+        let level2 = plan.claims.iter().filter(|c| c.level == 2).count();
+        if plan.claims.is_empty() || (generation > 0 && level2 == 0) {
+            return Err(IngestExecutorError::EmptyGeneration {
+                canonical_name: canonical_name.clone(),
+                generation,
+                level2,
+                claims: plan.claims.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The walk both entry points share. `caller` is `None` only for
 /// [`execute_workflow_ingest_plan`], which never declares a group.
 ///
@@ -762,52 +828,11 @@ async fn execute_plan(
 
     let workflow_id = root_workflow_id(extraction);
 
-    // ── 0. Pre-flight: reject blank claim content before any DB write ────
-    // Catches fields that serde(default) silently turns into "" (e.g.
-    // Phase.summary when omitted from JSON), which would later hit the
-    // claims_content_not_empty DB constraint and leave a zombie workflows row.
-    {
-        let rev_index: std::collections::HashMap<uuid::Uuid, &str> = plan
-            .path_index
-            .iter()
-            .map(|(path, id)| (*id, path.as_str()))
-            .collect();
-        for planned in &plan.claims {
-            if planned.content.trim().is_empty() {
-                let path = rev_index
-                    .get(&planned.id)
-                    .map(|s| (*s).to_string())
-                    .unwrap_or_else(|| planned.id.to_string());
-                return Err(crate::error::IngestExecutorError::InvalidContent { path });
-            }
-        }
-    }
-
-    // ── 0b. Pre-flight: refuse a content-less generation (U032) ─────────
-    // `WorkflowExtraction::phases` is `#[serde(default)]` and unknown keys are
-    // ignored, so a payload whose steps sit under an unrecognised key parses
-    // as `phases: []`. As a NEW generation (> 0) that committed the thesis
-    // alone, and `improve_workflow_hierarchy` mints `max + 1` on every call,
-    // so each agent retry minted another empty generation (backlog 28fb40c4 /
-    // 1e6872e7). A plan with no claims at all is refused at every generation:
-    // it writes a bare row that the `executes`-edge gate below never treats as
-    // processed. Generation 0 with a thesis and no steps stays legal: that is
-    // the `store_workflow` / `POST /workflows` `steps: []` scaffold `add_step`
-    // fills in place. Runs AFTER the blank-content check (callers assert on
-    // that error for a blank thesis over a step-less phase) and BEFORE the
-    // idempotency gate, so a re-ingest of an empty plan is refused too rather
-    // than reported `already_ingested`.
-    {
-        let level2 = plan.claims.iter().filter(|c| c.level == 2).count();
-        if plan.claims.is_empty() || (generation > 0 && level2 == 0) {
-            return Err(IngestExecutorError::EmptyGeneration {
-                canonical_name: canonical_name.clone(),
-                generation,
-                level2,
-                claims: plan.claims.len(),
-            });
-        }
-    }
+    // ── 0 / 0b. Pre-flight: the payload's own refusals ──────────────────
+    // Blank claim content, then a content-less generation
+    // ([`refuse_malformed_workflow_plan`]), before any DB write and before the
+    // idempotency gate.
+    refuse_malformed_workflow_plan(plan, extraction)?;
 
     // ── 0c. Declared tenancy: the CALLER must write the group NOW ───────
     // On this transaction: the live membership definer (a membership revoked

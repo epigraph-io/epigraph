@@ -407,8 +407,16 @@ pub async fn store_workflow(
     if !params.force_new.unwrap_or(false) {
         if let Some(qvec) = goal_vec.as_deref() {
             let declared = params.tenancy.map(|t| t.decl());
-            if let Some(hit) =
-                matching_workflow(server, viewer, auth, declared, &canonical_name, qvec).await?
+            if let Some(hit) = matching_workflow(
+                server,
+                viewer,
+                auth,
+                declared,
+                &canonical_name,
+                qvec,
+                "store_workflow",
+            )
+            .await?
             {
                 return success_json(&StoreWorkflowResponse {
                     workflow_id: hit.id.to_string(),
@@ -532,32 +540,30 @@ pub use epigraph_ingest_executor::STORE_WORKFLOW_MATCH_THRESHOLD;
 
 /// [`epigraph_ingest_executor::matching_workflow_conn`] for this store's
 /// caller: the rule (tenancy, heads, an identical goal is no match) lives
-/// there, shared with REST `POST /api/v1/workflows` (backlog 51d599a9). Here
+/// there, shared with REST `POST /api/v1/workflows` (backlog 51d599a9) and
+/// with `ingest_workflow` on both transports (backlog 1e56802f; `tool` names
+/// the calling tool in the stamp and the log). Here
 /// the caller is the write identity (on stdio this server's own agent,
 /// whatever viewer a driver passed), read on a transaction stamped from it
 /// and rolled back. A failed match READ is logged and matches nothing, so the
 /// store goes on as it would without matching, as REST does: one input, one
 /// answer on either transport (review of 51d599a9). Resolving the caller and
 /// opening its transaction still fail the call, as the store itself would.
-async fn matching_workflow(
+pub(crate) async fn matching_workflow(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,
     declared: Option<epigraph_core::TenancyDecl>,
     canonical_name: &str,
     qvec: &[f32],
+    tool: &'static str,
 ) -> Result<Option<epigraph_ingest_executor::WorkflowGoalMatch>, McpError> {
     let caller = server.write_identity(auth, viewer).await?;
-    let resolved = crate::tools::workflow_ingest::caller_viewer(
-        server,
-        viewer,
-        caller.agent_id(),
-        "store_workflow",
-    )
-    .await?;
+    let resolved =
+        crate::tools::workflow_ingest::caller_viewer(server, viewer, caller.agent_id(), tool)
+            .await?;
     let caller_viewer = resolved.as_ref().unwrap_or(viewer);
-    let mut tx =
-        crate::claim_helper::begin_caller_workflow_tx(server, caller, "store_workflow").await?;
+    let mut tx = crate::claim_helper::begin_caller_workflow_tx(server, caller, tool).await?;
     let found = epigraph_ingest_executor::matching_workflow_conn(
         &mut tx,
         caller_viewer,
@@ -569,12 +575,12 @@ async fn matching_workflow(
     .await;
     // Read-only: roll back whatever the read left, before branching on it.
     if let Err(e) = tx.rollback().await {
-        tracing::warn!(error = %e, "store_workflow: could not end the match read");
+        tracing::warn!(error = %e, tool, "could not end the goal match read");
     }
     match found {
         Ok(found) => Ok(found),
         Err(e) => {
-            tracing::warn!(error = %e, "store_workflow: goal match failed; not matching");
+            tracing::warn!(error = %e, tool, "goal match failed; not matching");
             Ok(None)
         }
     }

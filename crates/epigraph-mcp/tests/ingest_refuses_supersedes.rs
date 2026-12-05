@@ -439,6 +439,7 @@ async fn an_ingest_workflow_relationship_of_supersedes_is_refused(pool: PgPool) 
                 extraction: workflow(&canonical, spelling),
                 tenancy: None,
                 embed: Some(false),
+                force_new: None,
             },
             Some(&auth),
         )
@@ -469,6 +470,7 @@ async fn an_ingest_workflow_relationship_of_supersedes_is_refused(pool: PgPool) 
             extraction: workflow("k12a-wf-control", "supports"),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         },
         Some(&auth),
     )

@@ -170,6 +170,7 @@ async fn ingest_as(server: &EpiGraphMcpFull, auth: &AuthContext, canonical: &str
             extraction: extraction(canonical, "gen0", ops),
             tenancy: Some(common::public_tenancy_for(&viewer)),
             embed: None,
+            force_new: None,
         },
         Some(auth),
     )
@@ -196,6 +197,7 @@ async fn a_stdio_add_step_records_the_pinned_agent_as_author(pool: PgPool) {
             extraction: extraction("ae-stdio", "gen0", &["ae-stdio op"]),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         None,
     )
@@ -356,6 +358,7 @@ async fn a_new_generation_records_one_author_edge_per_created_claim(pool: PgPool
             extraction: again,
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&auth),
     )
