@@ -32,7 +32,7 @@ Vector columns in the schema:
 |---|---|---|---|---|
 | `claims` | `embedding` | 1536 (`text-embedding-3-small`) | every online write path, the outbox drain (375), `embed_backfill` | online recall and search, themes, cross-source matching |
 | `claims` | `embedding_3072` (027) | 3072 (`text-embedding-3-large`) | `epigraph-cli reembed` only | offline reads only (CLAUDE.md: "`embedding_3072` is offline-only") |
-| `evidence` | `embedding` (016), `embedding_3072` (027) | 1536, 3072 | evidence writers, `reembed` | evidence search |
+| `evidence` | `embedding` (001), `embedding_3072` (027) | 1536, 3072 | evidence writers, `reembed` | evidence search |
 | `claim_themes`, `cluster_centroids` | `centroid`, `centroid_3072` (027) | 1536, 3072 | theme and cluster jobs | theme leg of recall, diverse retrieval |
 | `workflows` | `goal_embedding` (040) | 1536 | workflow write paths, `embed_backfill` | `find_workflow` and the hierarchical workflow searches |
 | `behavioral_executions` | `goal_embedding` (002) | 1536 | execution recording | execution similarity |
