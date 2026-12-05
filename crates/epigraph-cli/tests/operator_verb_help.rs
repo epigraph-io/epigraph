@@ -17,6 +17,11 @@ fn each_verbs_help_opens_with_its_own_description() {
             "Reverse one applied `factor-audit` manifest",
         ),
         ("reown-workflows", "Move listed workflow LINEAGES"),
+        ("withdraw-claims", "Retire listed claims as WITHDRAWN"),
+        (
+            "withdraw-claims-reverse",
+            "Reverse one applied `withdraw-claims` manifest",
+        ),
     ] {
         let out = Command::new(BIN)
             .args([verb, "--help"])

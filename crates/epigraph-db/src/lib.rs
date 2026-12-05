@@ -201,6 +201,7 @@ pub use repos::{AuthorNaming, AuthorNamingFacts};
 pub use repos::{
     CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, PendingEnrollment, VerifiedPasskey,
 };
+pub use repos::{ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND};
 pub use repos::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use repos::{CountersignDecision, CountersignRepository, CountersignedRow};
 pub use repos::{
