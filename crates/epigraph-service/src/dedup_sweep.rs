@@ -73,10 +73,23 @@
 //!   both brings them into one cluster anyway: the un-marked claim is left out
 //!   of that cluster, and stays current.
 //!
-//! Each such pair is counted once in [`SweepResponse::skipped_unmarked`]. What
-//! the sweep does not prevent: when that third claim is the cluster's
-//! survivor, both halves of the pair are forwarded at IT. No identity edge
-//! joins the two, but both are retired.
+//! Each such pair is counted once in [`SweepResponse::skipped_unmarked`].
+//!
+//! The sweep remembers only the pair the retracted edge joins directly. A
+//! claim that no identity edge joins to the restored claim can still collapse
+//! with it:
+//!
+//! * a third identical claim that is the cluster's survivor: both halves of
+//!   the pair are forwarded at IT (no identity edge joins the two, but both
+//!   are retired);
+//! * the claim the old canonical was later marked onto: nothing links the
+//!   restored claim to it, so the two collapse;
+//! * the far end of a chain whose every link was un-marked: each un-marked
+//!   link is skipped, but the chain's two ends are joined by no edge.
+//!
+//! Closing these means refusing a whole cluster rather than one pair, which
+//! would also leave real restatements uncollapsed; that is left to an operator
+//! decision.
 
 use std::collections::{HashMap, HashSet};
 
