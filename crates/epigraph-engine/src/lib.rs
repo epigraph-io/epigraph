@@ -54,8 +54,11 @@
 //! the rollout completes, a large part of this crate is `pub` but reached
 //! from no request path. Today these are reached ONLY from the CLI
 //! maintenance bins (`recompute_betp`, `backfill_factors` and the other wave
-//! bins) and from MCP `get_belief`'s `shadow` view, which is the one served
-//! consumer and only adds a view beside the served values:
+//! bins) and from MCP `get_belief`'s `shadow` view, which only adds a view
+//! beside the served values. The one exception is the framed and lens reads
+//! ([`belief_query`]): under `EPIGRAPH_ATOM_FOLD=aef_standalone` or `aef`
+//! they fold the atoms the mode covers through [`atom_items`]; under the
+//! default `legacy` they do not reach it:
 //!
 //! - [`atom_items`]: the atom evidence fold (AEF);
 //! - [`compound_belief`]: a compound's belief derived from its leaves;
