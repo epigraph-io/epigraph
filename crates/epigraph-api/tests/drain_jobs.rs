@@ -1525,3 +1525,112 @@ async fn the_binary_refuses_without_a_privileged_maintenance_login_and_yields_to
     drop_login(&pool, &app_role).await;
     drop_login(&pool, &maint_role).await;
 }
+
+/// The pending `embedding_generation` job 375's outbox trigger queued for
+/// `claim` (seeded claims commit one statement at a time, so each has one).
+async fn outbox_job_of(pool: &PgPool, claim: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE job_type = 'embedding_generation' \
+            AND payload #>> '{EmbeddingGeneration,claim_id}' = $1::text",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("CALIBRATION: 375's trigger queued exactly one job for the seeded claim")
+}
+
+async fn has_embedding(pool: &PgPool, claim: Uuid) -> bool {
+    sqlx::query_scalar("SELECT embedding IS NOT NULL FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("read claims.embedding")
+}
+
+/// A `workflows` row, opted out of embedding (migration 382) or not, that
+/// `executes` each of `claims`, as the ingest executor writes it.
+async fn seed_executing_workflow(pool: &PgPool, opted_out: bool, claims: &[Uuid]) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, metadata, embed_opt_out) \
+         VALUES ($1, $2, 0, 'drain opt-out goal', '{}'::jsonb, $3)",
+    )
+    .bind(id)
+    .bind(format!("drain-opt-out-{}", id.simple()))
+    .bind(opted_out)
+    .execute(pool)
+    .await
+    .expect("seed workflow");
+    for claim in claims {
+        sqlx::query(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, $2, 'workflow', $3, 'claim', 'executes')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(id)
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("seed executes edge");
+    }
+    id
+}
+
+/// An `embed: false` workflow plan is not sent to the provider by the drain
+/// (backlog ef753ae9). Migration 375's trigger does not read
+/// `workflows.embed_opt_out`, so each plan claim commits with a pending
+/// `embedding_generation` job; the owning provider's drain, on the
+/// maintenance login, must complete each as a skip and store no vector, while
+/// still embedding a step of a workflow that did not opt out.
+///
+/// The plan covers both arms of the opt-out predicate: a claim the workflow
+/// `executes`, and an `evolve_step` head that shares its lineage with no
+/// `executes` edge of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_drain_embeds_none_of_an_opted_out_plan(pool: PgPool) {
+    let (agent, _group) = viewer_fixture::seed_agent_with_group(&pool, "drain-opt-out").await;
+    let lineage = Uuid::new_v4();
+    let step = viewer_fixture::seed_public_claim(&pool, agent, "private plan step").await;
+    let evolved =
+        viewer_fixture::seed_public_claim(&pool, agent, "private plan step, evolved").await;
+    let control = viewer_fixture::seed_public_claim(&pool, agent, "public plan step").await;
+    sqlx::query("UPDATE claims SET step_lineage_id = $1 WHERE id = ANY($2)")
+        .bind(lineage)
+        .bind(vec![step, evolved])
+        .execute(&pool)
+        .await
+        .expect("give the step and its evolved head one lineage");
+    seed_executing_workflow(&pool, true, &[step]).await;
+    seed_executing_workflow(&pool, false, &[control]).await;
+    let jobs = [
+        outbox_job_of(&pool, step).await,
+        outbox_job_of(&pool, evolved).await,
+        outbox_job_of(&pool, control).await,
+    ];
+
+    let scoped = maintenance_scoped(&pool).await;
+    assert_maintenance_posture(&scoped).await;
+    let (runner, queue) = runner_on(&scoped, EmbeddingProviderKind::OpenAi);
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("the drain ran");
+
+    assert!(
+        report.failures.is_empty(),
+        "an opted-out plan's job must complete as a skip, not fail: {report:?}"
+    );
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    for job in jobs {
+        assert_eq!(job_state(&pool, job).await.0, "completed", "{report:?}");
+    }
+    assert!(
+        has_embedding(&pool, control).await,
+        "CALIBRATION: the drain embeds a step of a workflow that did not opt out"
+    );
+    for claim in [step, evolved] {
+        assert!(
+            !has_embedding(&pool, claim).await,
+            "the drain embedded claim {claim} of an opted-out plan"
+        );
+    }
+}

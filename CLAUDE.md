@@ -367,15 +367,16 @@ claim an opted-out workflow `executes`, and every claim sharing a
 `step_lineage_id` with one, `epigraph_db::NOT_EMBED_OPTED_OUT_PLAN_CLAIM`) are
 not selected by `find_claims_needing_embeddings` (so `embed_backfill`) or by
 `epigraph-cli reembed`, and its goal is not selected by `embed_backfill`'s
-workflows leg. The `live_missing` audit below does not count them. KNOWN GAP:
-migration 375's outbox trigger does not read the flag, so an opted-out ingest
-still enqueues one `embedding_generation` job per plan claim at commit, and a
-drain whose provider owns `claims.embedding` embeds them. Either of two
-changes closes it: a migration that re-states the trigger to skip an opted-out
-plan, or a drain-side skip (`ClaimEmbeddingJobService` completing such a job
-without a provider call, as it does for an `already_embedded` claim; a text
-read that answers nothing would FAIL the job instead, and turn every drain run
-red). A declared-tenancy (`tenancy`) ingest that does
+workflows leg. The `live_missing` audit below does not count them. Migration
+375's outbox trigger does not read the flag, so an opted-out ingest still
+enqueues one `embedding_generation` job per plan claim at commit; the drain
+completes each as an `embed_opt_out` skip with no text read and no provider
+call (`EmbeddingJobService::embedding_declined`, answered by
+`ClaimRepository::claim_in_embed_opted_out_plan`, the same predicate). A
+skip, not a failure: a text read that answered nothing would FAIL the job and
+turn every drain run red. The check is sound because the ingest writes the
+claims, their `executes` edges and the flag in one transaction, which the
+trigger's job commits with. A declared-tenancy (`tenancy`) ingest that does
 embed stores through the claims' known author
 (`workflow_ingest::store_ingest_embedding`), because the embedder's
 public-reader path cannot resolve a group-private claim's author.
@@ -393,8 +394,10 @@ writes it at COMMIT for a row that is then current, not telemetry (no
 for clause. The `drain_jobs` timer carries the job out
 (`ConfigurableEmbeddingHandler` over `ClaimEmbeddingJobService`), and a job
 whose claim already has a vector completes as an `already_embedded` skip
-without a provider call. A new write path that inserts a claim therefore needs
-nothing extra to be owed its vector, and there is no list of sites to keep.
+without a provider call (and one whose claim is an opted-out workflow plan, as
+an `embed_opt_out` skip; see "Declared opt-out" above). A new write path that
+inserts a claim in its final shape therefore needs nothing extra to be owed
+its vector, and there is no list of sites to keep.
 
 The inline post-commit embed most write paths do is an OPTIMISATION: the claim
 is recallable at once instead of after the next drain run. A path that embeds
@@ -421,7 +424,8 @@ What the trigger does not cover, so the path itself must:
   intake-owned claim's text, or any non-public claim's, into a label:
   `scripts/theme_lib.py::public_label_source`.)
 - **A declared opt-out** (`embed: false`, `workflows.embed_opt_out`) skips the
-  inline embed; see "Declared opt-out" above for what the trigger still does.
+  inline embed; the trigger still enqueues its jobs, and the drain skips them
+  (see "Declared opt-out" above).
 - **An instance whose embedding provider does not own `claims.embedding`**
   (`EmbeddingProviderKind::may_restore_claim_embeddings`) registers no
   `embedding_generation` handler, and since 375 every new claim adds a job it

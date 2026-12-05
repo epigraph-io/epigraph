@@ -9436,6 +9436,51 @@ impl ClaimRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Whether the claim `id` is part of the plan of a workflow that opted out
+    /// of embedding: the negation of [`NOT_EMBED_OPTED_OUT_PLAN_CLAIM`] for one
+    /// row (backlog ef753ae9). `false` for no such claim.
+    ///
+    /// The `embedding_generation` job asks this before reading the text, and
+    /// completes an opted-out plan claim's job as a skip with no provider call.
+    /// Migration 375's outbox trigger does not read `embed_opt_out`, so an
+    /// `embed: false` ingest still enqueues one job per plan claim; without
+    /// this check the drain would send the plan to the provider. The ingest
+    /// writes the claims, their `executes` edges and the flag in ONE
+    /// transaction and the trigger's job commits with them, so the drain
+    /// always sees the edges and the flag a job's claim was written with.
+    ///
+    /// Maintenance only (`viewer` must be the bypass viewer, on a connection
+    /// that reads every `workflows` and `edges` row): under row security a
+    /// hidden opted-out workflow would make the answer `false`.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn claim_in_embed_opted_out_plan<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        debug_assert!(
+            viewer.is_bypass(),
+            "claim_in_embed_opted_out_plan reads every workflow's opt-out; a Scoped \
+             viewer's row security would hide an opted-out plan from it"
+        );
+        let sql = viewer.splice(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM claims \
+                                 WHERE id = $1 AND NOT ({NOT_EMBED_OPTED_OUT_PLAN_CLAIM}) \
+                                   /* {{VISIBILITY:claims}} */)"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
     /// Whether the claim `viewer` reads as `id` carries a `claims.embedding`
     /// vector. `false` for no such claim, a claim the viewer cannot read, and a
     /// claim whose vector is `NULL` (a sealed claim's always is).
