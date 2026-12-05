@@ -581,6 +581,107 @@ async fn analyze_files_the_result_as_evidence_and_concludes_on_the_hypothesis(po
     assert_eq!(concludes[0]["direction"], json!("supports"));
 }
 
+/// Whether `body` (a hypothesis status) still lists `NoExplicitScope`.
+fn lacks_explicit_scope(body: &Value) -> bool {
+    body["promotion"]["failures"]
+        .as_array()
+        .unwrap_or_else(|| panic!("failures in {body}"))
+        .iter()
+        .any(|f| f == "NoExplicitScope")
+}
+
+/// The promotion gate's explicit-scope criterion cannot be met by an outsider
+/// who forges a `concludes` edge (review of backlog 6e68279f).
+///
+/// The gate reads `analysis --concludes--> hypothesis` now that `analyze`
+/// writes it, and `concludes` is in `/api/v1/edges`'s allow-list, while
+/// `POST /api/v1/analyses` files an analysis with any `scope_limitations`.
+/// An agent outside the hypothesis's group, with `edges:write`, can therefore
+/// file both. The gate counts an analysis only when it also `analyzes` a
+/// result of one of the hypothesis's experiments, an edge only the gated
+/// experiment loop writes, so the forgery leaves `NoExplicitScope` in place.
+/// `analyze_files_the_result_as_evidence_and_concludes_on_the_hypothesis` is
+/// the CONTROL: the loop's own analysis clears it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_forged_concludes_edge_does_not_clear_the_scope_criterion(pool: PgPool) {
+    let (owner, group) = viewer_fixture::seed_agent_with_group(&pool, "6e68279f-gate-owner").await;
+    let (outsider, _) =
+        viewer_fixture::seed_agent_with_group(&pool, "6e68279f-gate-outsider").await;
+    let hypothesis = public_claim_in(
+        &pool,
+        owner,
+        group,
+        &format!("6e68279f gated hypothesis {}", Uuid::new_v4()),
+    )
+    .await;
+    let (addr, _shutdown) = spawn_app_role(&pool).await;
+    let status_path = format!("/api/v1/hypothesis/{hypothesis}/status");
+
+    let (status, before) = send(addr, owner, reqwest::Method::GET, &status_path, None).await;
+    assert_eq!(status, 200, "status before: {before}");
+    assert!(
+        lacks_explicit_scope(&before),
+        "CALIBRATION: no analysis yet: {before}"
+    );
+
+    // The outsider files an analysis with a scope limitation, then points it
+    // at the hypothesis through the generic edge route.
+    let outsider_token =
+        common::mint_token_with_agent(&["claims:read", "claims:write", "edges:write"], outsider);
+    let client = reqwest::Client::new();
+    let res = client
+        .post(format!("http://{addr}/api/v1/analyses"))
+        .bearer_auth(&outsider_token)
+        .json(&json!({
+            "analysis_type": "forged_scope",
+            "method_description": "none",
+            "inference_path": "none",
+            "agent_id": outsider,
+            "input_evidence_ids": [],
+            "properties": {"scope_limitations": [{"type": "small_sample_size"}]},
+        }))
+        .send()
+        .await
+        .expect("POST analyses");
+    let code = res.status().as_u16();
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    assert_eq!(
+        code, 201,
+        "CALIBRATION: the outsider files an analysis: {body}"
+    );
+    let analysis = uuid_at(&body, "id");
+
+    let res = client
+        .post(format!("http://{addr}/api/v1/edges"))
+        .bearer_auth(&outsider_token)
+        .json(&json!({
+            "source_id": analysis,
+            "source_type": "analysis",
+            "target_id": hypothesis,
+            "target_type": "claim",
+            "relationship": "concludes",
+        }))
+        .send()
+        .await
+        .expect("POST edges");
+    let code = res.status().as_u16();
+    let text = res.text().await.unwrap_or_default();
+    assert_eq!(
+        code, 201,
+        "CALIBRATION: the generic edge route admits the outsider's concludes edge, so the gate \
+         is what must refuse it: {text}"
+    );
+    assert_eq!(edges(&pool, analysis, hypothesis, "concludes").await, 1);
+
+    let (status, after) = send(addr, owner, reqwest::Method::GET, &status_path, None).await;
+    assert_eq!(status, 200, "status after: {after}");
+    assert!(
+        lacks_explicit_scope(&after),
+        "an analysis that analyzed none of the hypothesis's experiments must not meet the \
+         explicit-scope criterion: {after}"
+    );
+}
+
 /// Regression pin: the method catalog's write and search run on the caller's
 /// stamped connection on the application role. Not a defect proof (see the
 /// module doc).
