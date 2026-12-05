@@ -1211,3 +1211,201 @@ async fn a_snapshot_run_records_its_operator_opt_outs_beside_the_wave_file(pool:
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── a claim whose last BBA was retracted (backlog 8b3401d2) ─────────────────
+
+/// Retract every live BBA `source` holds on `claim` the way a retraction
+/// before ruling R-80 left it: the row is retracted and the claim's cache is
+/// NOT touched (the retract-time vacate did not exist yet).
+async fn retract_from(pool: &PgPool, claim: Uuid, source: Uuid) {
+    let n = sqlx::query(
+        "UPDATE mass_functions SET retracted_at = now(), retracted_by = $2, \
+                retract_reason = '8b3401d2 fixture' \
+          WHERE claim_id = $1 AND source_agent_id = $2 AND retracted_at IS NULL",
+    )
+    .bind(claim)
+    .bind(source)
+    .execute(pool)
+    .await
+    .expect("retract the BBA")
+    .rows_affected();
+    assert!(
+        n > 0,
+        "PREMISE: no live BBA of {source} on {claim} to retract"
+    );
+}
+
+/// An ingest template row (`research_validity`, no combination method,
+/// source strength 0.3, 0.9 of the mass on the whole frame) on `claim`.
+async fn template_bba(pool: &PgPool, claim: Uuid, source: Uuid) {
+    let rv: Uuid = sqlx::query_scalar(
+        "WITH ins AS (INSERT INTO frames (name, description, hypotheses) \
+                      VALUES ($1, 'ingest template frame', ARRAY['TRUE', 'FALSE']) \
+                      ON CONFLICT (name) DO NOTHING RETURNING id) \
+         SELECT id FROM ins UNION ALL SELECT id FROM frames WHERE name = $1 LIMIT 1",
+    )
+    .bind(epigraph_db::repos::mass_function::INGEST_TEMPLATE_FRAME_NAME)
+    .fetch_one(pool)
+    .await
+    .expect("research_validity frame");
+    sqlx::query(
+        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) \
+         VALUES ($1, $2, 0) ON CONFLICT DO NOTHING",
+    )
+    .bind(claim)
+    .bind(rv)
+    .execute(pool)
+    .await
+    .expect("assign claim to frame");
+    sqlx::query(
+        "INSERT INTO mass_functions \
+           (claim_id, frame_id, source_agent_id, masses, conflict_k, combination_method, \
+            source_strength, evidence_type, locality_tag) \
+         VALUES ($1, $2, $3, $4, 0.0, NULL, $5, NULL, 'unknown')",
+    )
+    .bind(claim)
+    .bind(rv)
+    .bind(source)
+    .bind(serde_json::json!({ "0": 0.1, "0,1": 0.9 }))
+    .bind(epigraph_db::repos::mass_function::INGEST_TEMPLATE_SOURCE_STRENGTH)
+    .execute(pool)
+    .await
+    .expect("insert the template BBA");
+}
+
+/// A claim whose every BBA was retracted before the retract path learned to
+/// vacate (ruling R-80) still serves the retracted fold. The recompute gives
+/// it the explicit vacuous cache the retraction would give it today (Bel 0,
+/// Pl 1, BetP .5, `binary_truth`, `not_enough_info`; never NULL), records
+/// the change in the wave file and reports it, and the restore puts the
+/// stale value back. Beside it, in the same run, the claims the vacate is not
+/// for keep what they had: one that never had a BBA (residue, SPEC §10.5),
+/// one whose only retracted row is the ingest template, and a compound whose
+/// every BBA is retracted (its belief is a query over its leaves). A claim
+/// with one retracted and one live BBA is refolded, not vacated.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_whose_last_bba_was_retracted_is_vacated_recorded_and_restorable(pool: PgPool) {
+    let db = fixture::database_url_for(&pool).await;
+    let dir = scratch_dir();
+    let owner = agent(&pool).await;
+    let other = agent(&pool).await;
+    let f = frame(&pool).await;
+    let binary = binary_frame(&pool).await;
+
+    // The defect's shape: one BBA, retracted, the cache still on its frame.
+    let lonely = claim(&pool, owner).await;
+    bba(&pool, lonely, f, owner, 0.8).await;
+    retract_from(&pool, lonely, owner).await;
+    let lonely_before = set_sentinel(&pool, lonely, f, 0.0).await;
+
+    // Never had a BBA: residue, not this vacate's to touch.
+    let never = claim(&pool, owner).await;
+    let never_before = set_sentinel(&pool, never, f, 0.01).await;
+
+    // Its only (retracted) row is the ingest template: not cache-owning input.
+    let template = claim(&pool, owner).await;
+    template_bba(&pool, template, owner).await;
+    retract_from(&pool, template, owner).await;
+    let template_before = set_sentinel(&pool, template, f, 0.02).await;
+
+    // A compound whose every BBA is retracted.
+    let compound = claim(&pool, owner).await;
+    let leaf = claim(&pool, owner).await;
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, \
+                            valid_from) \
+         VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', 'decomposes_to', \
+                 now() - interval '1 day')",
+    )
+    .bind(compound)
+    .bind(leaf)
+    .execute(&pool)
+    .await
+    .expect("seed decomposes_to edge");
+    bba(&pool, compound, f, owner, 0.8).await;
+    retract_from(&pool, compound, owner).await;
+    let compound_before = set_sentinel(&pool, compound, f, 0.03).await;
+
+    // One BBA retracted, one live: refolded from the live one.
+    let mixed = claim(&pool, owner).await;
+    bba(&pool, mixed, f, owner, 0.8).await;
+    bba(&pool, mixed, f, other, 0.7).await;
+    retract_from(&pool, mixed, owner).await;
+    let mixed_before = set_sentinel(&pool, mixed, f, 0.04).await;
+
+    let wave = dir.join("wave.jsonl");
+    let list = write_ids(&dir, &[lonely, never, template, compound, mixed]);
+    let r = run(
+        RECOMPUTE,
+        &dir,
+        &db,
+        &["--input", s(&list), "--snapshot", s(&wave)],
+    );
+    r.ok("recompute --snapshot");
+
+    let vacated = cache(&pool, lonely).await;
+    assert_eq!(
+        vacated,
+        CacheColumns {
+            belief: Some(0.0),
+            plausibility: Some(1.0),
+            pignistic_prob: Some(0.5),
+            mass_on_empty: Some(0.0),
+            mass_on_missing: Some(0.0),
+            belief_frame_id: Some(binary),
+            classification: Some("not_enough_info".to_string()),
+        },
+        "a claim whose last BBA was retracted kept its stale cache (was {lonely_before:?})"
+    );
+    assert_eq!(
+        cache(&pool, never).await,
+        never_before,
+        "residue was written"
+    );
+    assert_eq!(
+        cache(&pool, template).await,
+        template_before,
+        "a claim whose only retracted row is the ingest template was written"
+    );
+    assert_eq!(
+        cache(&pool, compound).await,
+        compound_before,
+        "a compound's cache was written"
+    );
+    let refolded = cache(&pool, mixed).await;
+    assert_ne!(refolded, mixed_before, "the mixed claim was not refolded");
+    // Its live BBA supports the claim, so the refold has belief; the vacuous
+    // cache has none (a support-only BBA leaves Pl at 1, so Pl cannot tell).
+    assert!(
+        refolded.belief.is_some_and(|b| b > 0.0),
+        "the mixed claim, which keeps a live BBA, was vacated: {refolded:?}"
+    );
+    assert_eq!(
+        r.count("vacated"),
+        1,
+        "the run reports exactly the one vacated claim\nstdout: {}",
+        r.stdout
+    );
+
+    let records = wave_records(&wave);
+    let rec = records
+        .iter()
+        .find(|r| r.claim_id == lonely)
+        .unwrap_or_else(|| panic!("no wave record for the vacated claim: {records:?}"));
+    assert_eq!(rec.before, lonely_before, "`before` is not the stale cache");
+    assert_eq!(rec.written, vacated, "`written` is not the vacuous cache");
+    assert_eq!(
+        records.len(),
+        2,
+        "one record each for the vacated and the refolded claim: {records:?}"
+    );
+
+    let r = run(RESTORE, &dir, &db, &["--from", s(&wave)]);
+    r.ok("restore --from");
+    assert_eq!(
+        cache(&pool, lonely).await,
+        lonely_before,
+        "the restore did not put the vacated claim's prior cache back"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
