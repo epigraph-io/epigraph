@@ -6258,8 +6258,8 @@ the commit that closes it. No block is open.
   use. Sets `lock_timeout = '3s'`. Pinned by `epigraph-db/tests/praxis_tables_dropped.rs` (applies
   on a fresh database; drops the ten, and any present subset, over stand-ins carrying their
   inter-table foreign keys; refuses one row more in each of the ten and one fewer in a non-empty
-  one, and through the migrator leaves 400 unrecorded; refuses a session row security blinds; the
-  undo's check). Undo: `docs/runbooks/400-undo.sql`. The deployed shape of the tables (columns,
+  one, and through the migrator leaves 400 unrecorded; refuses a session row security blinds; counts
+  a row committed while it runs; the undo's check). Undo: `docs/runbooks/400-undo.sql`. The deployed shape of the tables (columns,
   owners, grants, 166's triggers) is not reproducible from any file here, so the undo restores a
   schema-only `pg_dump` of the ten taken BEFORE 400 runs, reloads the archived rows parents first,
   then runs the file, which refuses (55000) unless all ten are back at the archived counts.

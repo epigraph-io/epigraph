@@ -23,6 +23,9 @@
 //! [`migration_400_refuses_a_session_that_cannot_read_every_row`]: a session
 //! that row security would hide rows from refuses with 42501 rather than
 //! counting what it can see.
+//! [`migration_400_counts_a_row_committed_while_it_runs`]: 400 locks the
+//! present tables before counting, so a writer committing mid-migration is
+//! refused rather than dropped.
 //! [`the_400_undo_verifies_a_complete_restore`]: `docs/runbooks/400-undo.sql`
 //! (the check run after the operator restores the schema dump and the
 //! archived rows) passes over the ten tables at the archived counts and
@@ -454,4 +457,74 @@ async fn the_400_undo_verifies_a_complete_restore(pool: PgPool) {
             "{t} in: {err}"
         );
     }
+}
+
+/// A row whose writer commits while 400 runs is counted, not dropped: 400
+/// holds the present tables before it counts. The writer inserts into a
+/// table archived EMPTY and keeps its transaction open; 400 starts on another
+/// connection and is observed waiting on a lock; the writer then commits.
+/// 400 must refuse with 55000 naming that row, and the row must survive.
+///
+/// Mutation: the `LOCK TABLE` loop removed -> the count runs over the
+/// uncommitted insert and reads 0, the `DROP TABLE` waits on the writer, and
+/// once it commits 400 applies and drops the committed row with its table.
+#[sqlx::test(migrations = false)]
+async fn migration_400_counts_a_row_committed_while_it_runs(pool: PgPool) {
+    use sqlx::Connection;
+    below_400_with_stand_ins(&pool).await;
+    let mut writer = pool.acquire().await.expect("writer connection");
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .expect("writer pid");
+    let mut tx = writer.begin().await.expect("writer begin");
+    sqlx::query(&insert_one("praxis_access_log"))
+        .execute(&mut *tx)
+        .await
+        .expect("an uncommitted access-log row");
+
+    let m400 = through(400);
+    // Wait until 400's session is blocked behind the writer, then commit, so
+    // the row lands while 400 is mid-flight (before the count, with the lock;
+    // between the count and the drop, without it). Well inside 400's 3s
+    // lock_timeout.
+    let release = async {
+        let mut blocked = false;
+        for _ in 0..100 {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                    AND $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(writer_pid)
+            .fetch_one(&pool)
+            .await
+            .expect("blocked sessions");
+            if n > 0 {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tx.commit().await.expect("writer commit");
+        blocked
+    };
+    let (run, blocked) = tokio::join!(migrate(&pool, &m400), release);
+    drop(writer);
+    assert!(
+        blocked,
+        "PREMISE: 400 waited on the writer's open transaction"
+    );
+    let err = run.expect_err("400 must refuse the row committed while it ran");
+    assert!(err.contains("55000"), "{err}");
+    assert!(
+        err.contains("praxis_access_log (found 1, expected 0)"),
+        "{err}"
+    );
+    assert_eq!(recorded_400(&pool).await, None, "400 is not recorded");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM public.praxis_access_log")
+        .fetch_one(&pool)
+        .await
+        .expect("the committed row is still there");
+    assert_eq!(kept, 1);
 }
