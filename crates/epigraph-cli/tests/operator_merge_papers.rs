@@ -14,6 +14,15 @@
 //! one claim, a RETRACTED `asserts` edge onto another, an `authored` edge
 //! and two ingest records (one principal the canonical row has none for,
 //! one it has).
+//!
+//! The canonical row already holds two in-force edges onto the duplicate's
+//! claim, both by the same ingester: an `ingested_claim` record, the same
+//! fact as the duplicate's (so the merge must close the duplicate's as it
+//! re-points it), and a PUBLIC `asserts` edge, which differs in tenancy from
+//! the duplicate's group-private one (so the merge must leave that open).
+//! The duplicate's `ingested_claim` record onto a second claim, by its own
+//! ingester, sits beside the canonical row's record of that claim by ANOTHER
+//! principal: one record per principal, so it too stays open.
 
 mod viewer_fixture;
 
@@ -202,6 +211,30 @@ async fn edge_end(pool: &PgPool, edge: Uuid) -> (Uuid, Uuid, Option<serde_json::
     .unwrap()
 }
 
+/// Whether edge `id` is in force (no `valid_to`, or one in the future).
+async fn in_force(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT valid_to IS NULL OR valid_to > now() FROM edges WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// How many in-force `paper -rel-> claim` edges there are.
+async fn in_force_between(pool: &PgPool, paper: Uuid, claim: Uuid, rel: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+          WHERE source_type = 'paper' AND source_id = $1 AND target_id = $2 \
+            AND relationship = $3 AND (valid_to IS NULL OR valid_to > now())",
+    )
+    .bind(paper)
+    .bind(claim)
+    .bind(rel)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 async fn key_of(pool: &PgPool, paper: Uuid) -> String {
     sqlx::query_scalar("SELECT doi FROM papers WHERE id = $1")
         .bind(paper)
@@ -264,10 +297,12 @@ fn to_move(stdout: &str) -> String {
 }
 
 struct Fx {
+    claim: Uuid,
     canonical: Uuid,
     duplicate: Uuid,
     asserts: Uuid,
     ingested: Uuid,
+    other_record: Uuid,
     retracted: Uuid,
     authored: Uuid,
     lone: Uuid,
@@ -286,6 +321,13 @@ async fn seed(pool: &PgPool) -> Fx {
     let ingested = paper_edge(pool, duplicate, c1, "ingested_claim", agent, false).await;
     let retracted = paper_edge(pool, duplicate, c2, "asserts", agent, true).await;
     paper_edge(pool, canonical, c3, "asserts", other, false).await;
+    // The same facts on the canonical row, by the same ingester.
+    paper_edge(pool, canonical, c1, "ingested_claim", agent, false).await;
+    paper_edge(pool, canonical, c1, "asserts", agent, false).await;
+    // One record per principal: another principal's record of c2 on the
+    // canonical row, the ingester's own on the duplicate.
+    paper_edge(pool, canonical, c2, "ingested_claim", other, false).await;
+    let other_record = paper_edge(pool, duplicate, c2, "ingested_claim", agent, false).await;
     let authored = authored(pool, agent, duplicate).await;
     // One edge private to the ingester's group although both its endpoints
     // are public: the re-point must not widen it.
@@ -303,10 +345,12 @@ async fn seed(pool: &PgPool) -> Fx {
     ingest_record(pool, duplicate, other).await;
     ingest_record(pool, canonical, other).await;
     Fx {
+        claim: c1,
         canonical,
         duplicate,
         asserts,
         ingested,
+        other_record,
         retracted,
         authored,
         lone: agent,
@@ -318,7 +362,13 @@ async fn seed(pool: &PgPool) -> Fx {
 async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
     let (login, dsn) = maintenance_login(&pool).await;
     let fx = seed(&pool).await;
-    let moved = [fx.asserts, fx.ingested, fx.retracted, fx.authored];
+    let moved = [
+        fx.asserts,
+        fx.ingested,
+        fx.other_record,
+        fx.retracted,
+        fx.authored,
+    ];
     let tenancy_before = tenancy(&pool, &moved).await;
     assert!(
         tenancy_before
@@ -340,11 +390,16 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
         &dsn,
     );
     assert_eq!(dry.code, 0, "{}", dry.show());
-    assert_eq!(to_move(&dry.stdout), "4", "{}", dry.show());
+    assert_eq!(to_move(&dry.stdout), "5", "{}", dry.show());
     assert!(!dry.stdout.contains("REFUSED"), "{}", dry.show());
+    assert!(
+        dry.stdout.contains("parallel: 1 in-force edge(s)"),
+        "the dry run counts the one parallel edge: {}",
+        dry.show()
+    );
     assert_eq!(
         edges_naming(&pool, fx.duplicate).await,
-        4,
+        5,
         "dry run moves nothing"
     );
     assert_eq!(key_of(&pool, fx.duplicate).await, DUPLICATE_KEY);
@@ -360,7 +415,7 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
             &canon,
             "--apply",
             "--confirm-count",
-            "3",
+            "4",
             "--manifest-out",
             p(&manifest),
             "--reason",
@@ -370,7 +425,7 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
     );
     assert_eq!(wrong.code, 1, "{}", wrong.show());
     assert!(!manifest.exists(), "a refused run leaves no manifest");
-    assert_eq!(edges_naming(&pool, fx.duplicate).await, 4);
+    assert_eq!(edges_naming(&pool, fx.duplicate).await, 5);
     assert_eq!(events(&pool, "paper.merge").await, 0);
 
     let run = run_with(
@@ -382,7 +437,7 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
             &canon,
             "--apply",
             "--confirm-count",
-            "4",
+            "5",
             "--manifest-out",
             p(&manifest),
             "--reason",
@@ -397,7 +452,7 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
         tenancy_before,
         "the re-point keeps every edge's tenancy"
     );
-    for e in [fx.asserts, fx.ingested, fx.retracted] {
+    for e in [fx.asserts, fx.ingested, fx.other_record, fx.retracted] {
         let (source, _, marker) = edge_end(&pool, e).await;
         assert_eq!(source, fx.canonical, "edge {e} re-pointed");
         assert!(marker.is_some(), "edge {e} keeps its ingest marker");
@@ -410,6 +465,29 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
             .await
             .unwrap();
     assert!(retracted_still, "a retracted edge moves retracted");
+    // The duplicate's record of a fact the canonical row already held for
+    // the same principal and readers is closed, so it is held once in force;
+    // its group-private `asserts` edge differs in tenancy and stays open.
+    assert!(
+        !in_force(&pool, fx.ingested).await,
+        "the parallel edge is closed: {}",
+        run.show()
+    );
+    assert_eq!(
+        in_force_between(&pool, fx.canonical, fx.claim, "ingested_claim").await,
+        1
+    );
+    assert!(in_force(&pool, fx.asserts).await, "{}", run.show());
+    assert!(
+        in_force(&pool, fx.other_record).await,
+        "another principal's record is no parallel: {}",
+        run.show()
+    );
+    assert_eq!(
+        in_force_between(&pool, fx.canonical, fx.claim, "asserts").await,
+        2,
+        "the public and the group-private asserts edge both stay in force"
+    );
     // The ingest record of the principal the canonical row lacked is copied.
     let mut want = vec![fx.lone, fx.both];
     want.sort();
@@ -455,13 +533,25 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
         &dsn,
     );
     assert_eq!(rev.code, 0, "{}", rev.show());
-    assert!(rev.stdout.contains("4 re-pointed back"), "{}", rev.show());
+    assert!(
+        rev.stdout.contains("5 re-pointed back (1 re-opened)"),
+        "{}",
+        rev.show()
+    );
+    assert!(
+        in_force(&pool, fx.ingested).await,
+        "the reversal re-opens the edge the merge closed"
+    );
+    assert!(
+        !in_force(&pool, fx.retracted).await,
+        "a retracted edge stays so"
+    );
     assert_eq!(
         tenancy(&pool, &moved).await,
         tenancy_before,
         "the reversal keeps every edge's tenancy"
     );
-    assert_eq!(edges_naming(&pool, fx.duplicate).await, 4);
+    assert_eq!(edges_naming(&pool, fx.duplicate).await, 5);
     assert_eq!(edge_end(&pool, fx.authored).await.1, fx.duplicate);
     assert_eq!(edge_end(&pool, fx.asserts).await.0, fx.duplicate);
     assert_eq!(key_of(&pool, fx.duplicate).await, DUPLICATE_KEY);

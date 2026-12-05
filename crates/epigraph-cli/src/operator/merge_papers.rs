@@ -18,7 +18,12 @@
 //!    `epigraph.ingest_written_edge` declaration so each edge keeps its ingest
 //!    marker (as `split-paper` does). A maintenance session is a privileged
 //!    writer, so a signed edge keeps its signature columns and reads "changed
-//!    since it was signed" until the reversal moves it back;
+//!    since it was signed" until the reversal moves it back. An in-force
+//!    edge that states a fact the canonical row already holds in force (the
+//!    same end, other endpoint, relationship, ingest principal and tenancy:
+//!    [`PARALLEL_SQL`]; the usual case when one ingester wrote the document
+//!    under both keys) is re-pointed CLOSED (`valid_to = now()`), so no fact
+//!    is held twice in force on the canonical row; the dry run counts these;
 //! 2. each `paper_ingest_records` row of the duplicate is COPIED onto the
 //!    canonical row for a principal the canonical row has no record of (`ON
 //!    CONFLICT DO NOTHING`: the canonical row's own record wins);
@@ -60,8 +65,9 @@
 //! `reverse-merge-papers --manifest <file>` re-points each recorded edge
 //! back, only while it still runs from or to the canonical row at the
 //! recorded end with the recorded relationship (an edge moved since is left
-//! alone and counted), and restores the duplicate's key, only while it still
-//! holds [`retired_key`], with a hand-written `doi.correct` audit row (the
+//! alone and counted), re-opens each edge the merge closed while it still
+//! holds the window the merge set, and restores the duplicate's key, only
+//! while it still holds [`retired_key`], with a hand-written `doi.correct` audit row (the
 //! definer would refuse a case variant of the canonical key as already held),
 //! and, with the key, the unresolved-key mark the merge cleared (its original
 //! `marked_at` and audit row).
@@ -74,7 +80,7 @@
 use anyhow::{anyhow, bail, Context};
 use chrono::Utc;
 use epigraph_db::repos::paper::{canonical_document_key, document_identity_key};
-use epigraph_db::INGEST_WRITTEN_SETTING;
+use epigraph_db::{ingest_written_by_sql, INGESTED_BY_PROPERTY, INGEST_WRITTEN_SETTING};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, Row};
 use std::collections::BTreeMap;
@@ -195,7 +201,35 @@ pub struct PaperEdge {
     pub other_type: String,
     pub relationship: String,
     pub in_force: bool,
+    /// In force, and the canonical row already holds an in-force edge of the
+    /// same fact: the same end, other endpoint, relationship, ingest
+    /// principal and tenancy ([`PARALLEL_SQL`]). The merge closes it
+    /// (`valid_to = now()`) as it re-points it.
+    pub parallel: bool,
 }
+
+/// SQL over the duplicate's edge `e` (`$2` = the canonical row): the
+/// canonical row already holds an in-force edge `c` that states the same fact
+/// as `e` would once re-pointed. The same end names the paper, the same other
+/// endpoint and relationship, the same ingest principal (the marker's `by`
+/// and the `ingested_by` property, each NULL-safe: the ingest writes one row
+/// of a fact PER PRINCIPAL, so two principals' rows are not parallel), and
+/// the same tenancy (visibility, owner and co-owner group: closing an edge
+/// that another reader set relies on would hide the fact from it).
+const PARALLEL_SQL: &str = "EXISTS (SELECT 1 FROM public.edges c \
+     WHERE c.id <> e.id AND c.relationship = e.relationship \
+       AND (c.valid_to IS NULL OR c.valid_to > now()) \
+       AND CASE WHEN e.source_type = 'paper' AND e.source_id = $1 \
+                THEN c.source_type = 'paper' AND c.source_id = $2 \
+                     AND c.target_id = e.target_id AND c.target_type = e.target_type \
+                ELSE c.target_type = 'paper' AND c.target_id = $2 \
+                     AND c.source_id = e.source_id AND c.source_type = e.source_type END \
+       AND ({by_c}) IS NOT DISTINCT FROM ({by_e}) \
+       AND (c.properties ->> '{ingested_by}') IS NOT DISTINCT FROM \
+           (e.properties ->> '{ingested_by}') \
+       AND c.visibility = e.visibility \
+       AND c.owner_group_id IS NOT DISTINCT FROM e.owner_group_id \
+       AND c.co_owner_group_id IS NOT DISTINCT FROM e.co_owner_group_id)";
 
 /// What the merge would do.
 #[derive(Debug, Clone)]
@@ -222,6 +256,13 @@ impl Plan {
     #[must_use]
     pub fn to_move(&self) -> u64 {
         self.edges.len() as u64
+    }
+
+    /// The number of edges the merge closes as it re-points them
+    /// ([`PaperEdge::parallel`]).
+    #[must_use]
+    pub fn to_close(&self) -> u64 {
+        self.edges.iter().filter(|e| e.parallel).count() as u64
     }
 }
 
@@ -264,7 +305,11 @@ async fn read_plan(conn: &mut PgConnection, o: &Options, lock: bool) -> anyhow::
             o.canonical
         );
     };
-    let edges: Vec<PaperEdge> = sqlx::query(
+    let parallel = PARALLEL_SQL
+        .replace("{by_c}", &ingest_written_by_sql("c"))
+        .replace("{by_e}", &ingest_written_by_sql("e"))
+        .replace("{ingested_by}", INGESTED_BY_PROPERTY);
+    let edges: Vec<PaperEdge> = sqlx::query(&format!(
         "SELECT e.id, \
                 CASE WHEN e.source_type = 'paper' AND e.source_id = $1 THEN 'source' \
                      ELSE 'target' END, \
@@ -273,13 +318,15 @@ async fn read_plan(conn: &mut PgConnection, o: &Options, lock: bool) -> anyhow::
                 CASE WHEN e.source_type = 'paper' AND e.source_id = $1 THEN e.target_type \
                      ELSE e.source_type END, \
                 e.relationship::text, \
-                (e.valid_to IS NULL OR e.valid_to > now()) \
+                (e.valid_to IS NULL OR e.valid_to > now()), \
+                ((e.valid_to IS NULL OR e.valid_to > now()) AND {parallel}) \
            FROM public.edges e \
           WHERE (e.source_type = 'paper' AND e.source_id = $1) \
              OR (e.target_type = 'paper' AND e.target_id = $1) \
           ORDER BY e.id",
-    )
+    ))
     .bind(o.duplicate)
+    .bind(o.canonical)
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
@@ -294,6 +341,7 @@ async fn read_plan(conn: &mut PgConnection, o: &Options, lock: bool) -> anyhow::
         other_type: r.get(3),
         relationship: r.get(4),
         in_force: r.get(5),
+        parallel: r.get(6),
     })
     .collect();
     let records: Vec<(Uuid, bool)> = sqlx::query_as(
@@ -399,6 +447,16 @@ fn describe(p: &Plan, out: &mut impl Write) -> anyhow::Result<()> {
             ))
             .collect::<String>()
     )?;
+    if p.to_close() > 0 {
+        writeln!(
+            out,
+            "parallel: {} in-force edge(s) state a fact the canonical row already holds in \
+             force (same end, endpoint, relationship, ingest principal and tenancy); each is \
+             re-pointed CLOSED (valid_to = now()) so the fact is not held twice, and the \
+             reversal re-opens it",
+            p.to_close()
+        )?;
+    }
     writeln!(
         out,
         "ingest records: {} to copy onto the canonical row, {} already on it (kept)",
@@ -487,6 +545,27 @@ async fn repoint(
         .rows_affected())
 }
 
+/// Close the in-force edge `id` (`valid_to = now()`, the transaction's
+/// start). Returns its prior `valid_to` (NULL or a future time) and the value
+/// set, both as `timestamptz` text, for the manifest.
+async fn close(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<(Option<String>, String)> {
+    let prior: Option<String> =
+        sqlx::query_scalar("SELECT valid_to::text FROM public.edges WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let set: String = sqlx::query_scalar(
+        "UPDATE public.edges SET valid_to = now() \
+          WHERE id = $1 AND (valid_to IS NULL OR valid_to > now()) \
+          RETURNING valid_to::text",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| anyhow!("edge {id} was not in force when closed; rolled back"))?;
+    Ok((prior, set))
+}
+
 fn manifest_line(file: &mut File, v: &Value) -> anyhow::Result<()> {
     let mut s = serde_json::to_string(v)?;
     s.push('\n');
@@ -499,6 +578,8 @@ fn manifest_line(file: &mut File, v: &Value) -> anyhow::Result<()> {
 pub struct Report {
     pub to_move: u64,
     pub moved: u64,
+    /// Of `moved`, the parallel edges closed as they were re-pointed.
+    pub closed: u64,
     pub records_copied: u64,
     pub refused: bool,
 }
@@ -601,7 +682,7 @@ async fn apply(
 
     let mut lines = Vec::new();
     declare(&mut tx, true).await?;
-    let mut moved = 0;
+    let (mut moved, mut closed) = (0, 0);
     for e in &p.edges {
         let n = repoint(&mut tx, e.id, e.end, dup, canon, None).await?;
         if n != 1 {
@@ -611,13 +692,19 @@ async fn apply(
             );
         }
         moved += 1;
-        lines.push(json!({
+        let mut line = json!({
             "edge_id": e.id,
             "end": e.end,
             "from": dup,
             "to": canon,
             "relationship": e.relationship,
-        }));
+        });
+        if e.parallel {
+            let (prior, set) = close(&mut tx, e.id).await?;
+            closed += 1;
+            line["closed"] = json!({ "prior_valid_to": prior, "valid_to": set });
+        }
+        lines.push(line);
     }
     declare(&mut tx, false).await?;
 
@@ -695,14 +782,16 @@ async fn apply(
     file.sync_all()?;
     writeln!(
         out,
-        "APPLIED: {moved} edge(s) re-pointed onto paper {canon}; {} ingest record(s) copied; \
-         paper {dup} retired as {retired:?} (audit row {audit}); manifest {}",
+        "APPLIED: {moved} edge(s) re-pointed onto paper {canon} ({closed} closed as parallel); \
+         {} ingest record(s) copied; paper {dup} retired as {retired:?} (audit row {audit}); \
+         manifest {}",
         copied.len(),
         path.display()
     )?;
     Ok(Report {
         to_move: p.to_move(),
         moved,
+        closed,
         records_copied: copied.len() as u64,
         refused: false,
     })
@@ -713,6 +802,9 @@ async fn apply(
 pub struct ReverseReport {
     pub recorded: u64,
     pub restored: u64,
+    /// Of `restored`, the edges the merge closed as parallel and the reversal
+    /// re-opened.
+    pub reopened: u64,
     pub not_matched: u64,
     pub key_restored: bool,
     /// The duplicate's unresolved-key mark was put back.
@@ -727,6 +819,8 @@ struct EdgeLine {
     from: Uuid,
     to: Uuid,
     relationship: String,
+    /// Closed by the merge as parallel: `(prior valid_to, valid_to set)`.
+    closed: Option<(Option<String>, String)>,
 }
 
 #[derive(Debug)]
@@ -793,12 +887,22 @@ fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
             if end != "source" && end != "target" {
                 bail!("manifest line with end {end:?}: {line}");
             }
+            let closed = match v.get("closed") {
+                None => None,
+                Some(c) => Some((
+                    c.get("prior_valid_to")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    str_of(c, "valid_to")?,
+                )),
+            };
             edges.push(EdgeLine {
                 edge: uuid_of(&v, "edge_id")?,
                 end,
                 from: uuid_of(&v, "from")?,
                 to: uuid_of(&v, "to")?,
                 relationship: str_of(&v, "relationship")?,
+                closed,
             });
         } else if v.get("record_copied").is_some() {
             records.push(uuid_of(&v, "record_copied")?);
@@ -896,6 +1000,21 @@ async fn reverse_inner(
         let n = repoint(&mut tx, l.edge, &l.end, l.to, l.from, Some(&l.relationship)).await?;
         if n > 0 {
             r.restored += 1;
+            // Re-open an edge the merge closed, only while it still holds
+            // the window the merge set (one closed or re-opened since is
+            // left alone).
+            if let Some((prior, set)) = &l.closed {
+                r.reopened += sqlx::query(
+                    "UPDATE public.edges SET valid_to = $2::timestamptz \
+                      WHERE id = $1 AND valid_to = $3::timestamptz",
+                )
+                .bind(l.edge)
+                .bind(prior)
+                .bind(set)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            }
         } else {
             r.not_matched += 1;
         }
@@ -974,7 +1093,8 @@ async fn reverse_inner(
     }
     writeln!(
         out,
-        "{}: {} recorded edge(s); {} re-pointed back; {} moved or changed since (left alone); \
+        "{}: {} recorded edge(s); {} re-pointed back ({} re-opened); {} moved or changed since \
+         (left alone); \
          duplicate key {}{}; {} copied ingest record(s) left on the canonical row (the \
          maintenance role holds no DELETE on paper_ingest_records)",
         if apply {
@@ -984,6 +1104,7 @@ async fn reverse_inner(
         },
         r.recorded,
         r.restored,
+        r.reopened,
         r.not_matched,
         if r.key_restored {
             format!("restored to {:?}", m.retired.old_key)
