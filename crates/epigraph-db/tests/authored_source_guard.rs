@@ -445,23 +445,19 @@ async fn an_act_edge_onto_a_successor_of_an_earlier_retire_is_refused(pool: PgPo
 
     let mut app = session(&pool, "epigraph_app", Some(p), &[pg]).await;
     let r =
-        act_onto_a_fresh_successor(&mut app, (p, pg), (retired, false), v, "supersede_claim")
-            .await;
-    assert_aut02(&r, "an act edge from another agent onto a successor of an old retire");
+        act_onto_a_fresh_successor(&mut app, (p, pg), (retired, false), v, "supersede_claim").await;
+    assert_aut02(
+        &r,
+        "an act edge from another agent onto a successor of an old retire",
+    );
     // The custodial marker, on a successor of a claim retired in this very
     // transaction (so only the marker value decides).
-    let r = act_onto_a_fresh_successor(
-        &mut app,
-        (p, pg),
-        (current, true),
-        v,
-        "custodial-supersede",
-    )
-    .await;
+    let r =
+        act_onto_a_fresh_successor(&mut app, (p, pg), (current, true), v, "custodial-supersede")
+            .await;
     assert_aut02(&r, "the custodial marker on an application session");
     let r =
-        act_onto_a_fresh_successor(&mut app, (p, pg), (retired, false), p, "supersede_claim")
-            .await;
+        act_onto_a_fresh_successor(&mut app, (p, pg), (retired, false), p, "supersede_claim").await;
     assert_written(&r, "(b) the principal's own act edge");
     release(app).await;
 }
@@ -559,7 +555,10 @@ async fn a_re_point_onto_another_agent_is_refused_on_an_application_session(pool
         v,
     )
     .await;
-    assert_aut02(&r, "re-sourcing the principal's AUTHORED edge to another agent");
+    assert_aut02(
+        &r,
+        "re-sourcing the principal's AUTHORED edge to another agent",
+    );
     let r = update(
         &mut app,
         "UPDATE edges SET relationship = 'AUTHORED', source_id = $2 WHERE id = $1",
@@ -594,7 +593,10 @@ async fn a_re_point_onto_another_agent_is_refused_on_an_application_session(pool
         v,
     )
     .await;
-    assert_aut02(&r, "a claim-sourced AUTHORED edge re-sourced to another agent");
+    assert_aut02(
+        &r,
+        "a claim-sourced AUTHORED edge re-sourced to another agent",
+    );
 
     // CONTROLS: each updates the one row (the premise that row security lets
     // the principal write these edges at all, so the refusals are the guard's).
@@ -626,7 +628,10 @@ async fn a_re_point_onto_another_agent_is_refused_on_an_application_session(pool
         ),
     ] {
         let r = update(&mut app, sql, edge, to).await;
-        assert!(matches!(r, Ok(1)), "{what}: expected 1 row updated, got {r:?}");
+        assert!(
+            matches!(r, Ok(1)),
+            "{what}: expected 1 row updated, got {r:?}"
+        );
     }
     release(app).await;
 
@@ -641,14 +646,16 @@ async fn a_re_point_onto_another_agent_is_refused_on_an_application_session(pool
     assert!(matches!(r, Ok(1)), "(a) a maintenance re-point: {r:?}");
     release(maint).await;
 
-    let sources: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT source_id FROM edges WHERE id = ANY($1) ORDER BY source_id",
-    )
-    .bind(vec![own_authored, own_asserts])
-    .fetch_all(&pool)
-    .await
-    .expect("read back");
-    assert!(sources.iter().all(|s| *s == p), "every update was rolled back");
+    let sources: Vec<Uuid> =
+        sqlx::query_scalar("SELECT source_id FROM edges WHERE id = ANY($1) ORDER BY source_id")
+            .bind(vec![own_authored, own_asserts])
+            .fetch_all(&pool)
+            .await
+            .expect("read back");
+    assert!(
+        sources.iter().all(|s| *s == p),
+        "every update was rolled back"
+    );
 }
 
 /// The undo runbook drops the guard (twice is a no-op), after which the

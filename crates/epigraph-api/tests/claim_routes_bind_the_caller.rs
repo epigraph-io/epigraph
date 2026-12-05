@@ -988,7 +988,10 @@ async fn the_rest_act_paths_authored_edges_land_on_the_app_role(pool: PgPool) {
     // creates the claim.
     let (y, _) = seed_agent_with_group(&pool, "a-agent-y").await;
     link_live(&pool, y, a).await;
-    let content = format!("5fb527c4: X's packet naming its sibling Y {}", Uuid::new_v4());
+    let content = format!(
+        "5fb527c4: X's packet naming its sibling Y {}",
+        Uuid::new_v4()
+    );
     let viewer = Viewer::resolve(&pool, x).await.expect("viewer");
     let (status, body) = post_packet(&state, viewer, y, &content).await;
     assert_eq!(status, StatusCode::CREATED, "sibling packet: {body}");
@@ -1002,7 +1005,10 @@ async fn the_rest_act_paths_authored_edges_land_on_the_app_role(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .expect("author");
-    assert_eq!(named, y, "PREMISE: the claim records the sibling as its author");
+    assert_eq!(
+        named, y,
+        "PREMISE: the claim records the sibling as its author"
+    );
     assert_eq!(
         authored(y, sibling_claim).await,
         1,
