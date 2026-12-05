@@ -48,10 +48,18 @@
 --       `POST /api/v1/claims` writes a public claim's structural edges after
 --       its commit on the unstamped pool (no principal), and a delegated
 --       `POST /api/v1/submit/packet` is stamped with the token's principal
---       while the packet names its author. Both write the edge from the
+--       while the packet names its author (e.g. a sibling agent of the
+--       caller's human, which 123's attribution rule admits and arm (c) does
+--       not). Both write the edge from the
 --       author the claims row already records, so the edge asserts nothing
 --       the row does not (the claims trigger, 122/185, decides who may be
---       named as a claim's author). A successor (a claim naming
+--       named as a claim's author). It is not bound to the transaction that
+--       wrote the claim: the claim writers bind an application-side
+--       `created_at` (`ClaimRepository::create_strict`), so `created_at =
+--       now()` does not identify that transaction. A stamped principal may
+--       therefore add an edge from a claim's own author later, with
+--       properties of its choosing; the edge still names the true author.
+--       A successor (a claim naming
 --       `supersedes`) is excluded: since 185 its author is INHERITED from
 --       the retired claim, so an edge from it would credit the predecessor's
 --       author with a restatement it did not write;

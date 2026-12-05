@@ -907,12 +907,16 @@ async fn an_authors_resubmit_of_its_private_claim_adds_authored_on_the_app_role(
 ///   author. That write is best-effort (`let _`), so a refusal would only
 ///   show as a missing edge, which is what this counts.
 /// * `POST /api/v1/submit/packet` naming another author (here the caller's
-///   own live agent) writes the edge from the packet's author on the caller's
-///   stamp, inside the submit's transaction.
+///   own live agent, then a sibling agent of the caller's human) writes the
+///   edge from the packet's author on the caller's stamp, inside the
+///   submit's transaction.
 ///
 /// Verified to fail with the guard's principal, operator and claim-author
 /// arms removed together: the public claim gets no `AUTHORED` edge (with no
-/// principal on that session, only the claim-author arm can admit it).
+/// principal on that session, only the claim-author arm can admit it). The
+/// sibling packet fails (500, AUT02 in the log) when the claim-author arm
+/// cannot admit its edge: neither the principal nor the operator arm admits
+/// a sibling.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_rest_act_paths_authored_edges_land_on_the_app_role(pool: PgPool) {
     let (a, _) = seed_human_operator(&pool, "human-a").await;
@@ -975,6 +979,34 @@ async fn the_rest_act_paths_authored_edges_land_on_the_app_role(pool: PgPool) {
         authored(x, packet_claim).await,
         1,
         "the packet's AUTHORED edge, from its author on the caller's stamp"
+    );
+
+    // A SIBLING: X's caller stamp naming Y, another live agent of the same
+    // human. Neither the principal arm (Y is not X) nor the operator arm (Y's
+    // human is A, not X) admits Y's edge on X's stamp; only the claim-author
+    // arm does, and only because the packet writes it in the transaction that
+    // creates the claim.
+    let (y, _) = seed_agent_with_group(&pool, "a-agent-y").await;
+    link_live(&pool, y, a).await;
+    let content = format!("5fb527c4: X's packet naming its sibling Y {}", Uuid::new_v4());
+    let viewer = Viewer::resolve(&pool, x).await.expect("viewer");
+    let (status, body) = post_packet(&state, viewer, y, &content).await;
+    assert_eq!(status, StatusCode::CREATED, "sibling packet: {body}");
+    let sibling_claim: Uuid = sqlx::query_scalar("SELECT id FROM claims WHERE content = $1")
+        .bind(&content)
+        .fetch_one(&pool)
+        .await
+        .expect("sibling packet claim");
+    let named: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(sibling_claim)
+        .fetch_one(&pool)
+        .await
+        .expect("author");
+    assert_eq!(named, y, "PREMISE: the claim records the sibling as its author");
+    assert_eq!(
+        authored(y, sibling_claim).await,
+        1,
+        "the sibling packet's AUTHORED edge, from its author on the caller's stamp"
     );
 }
 
