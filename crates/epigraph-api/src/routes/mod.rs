@@ -600,6 +600,10 @@ pub fn create_router_with_extensions(
         )
         .route("/api/v1/claims/:id/dedup", post(versioning::mark_duplicate))
         .route(
+            "/api/v1/claims/:id/retract",
+            post(versioning::retract_claim),
+        )
+        .route(
             "/api/v1/claims/:id/undedup",
             post(versioning::unmark_duplicate),
         )

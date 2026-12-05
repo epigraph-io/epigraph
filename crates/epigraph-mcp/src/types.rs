@@ -3939,6 +3939,20 @@ pub struct MarkDuplicateParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct RetractClaimParams {
+    #[schemars(description = "UUID of the claim to retire as retracted (must be current)")]
+    pub claim_id: String,
+    #[schemars(
+        description = "UUID of the CURRENT claim that retracts it (public, or in a group you write)"
+    )]
+    pub retracted_by: String,
+    #[schemars(
+        description = "Why the claim is retracted (required; recorded on the retracted_by edge)"
+    )]
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct UnmarkDuplicateParams {
     #[schemars(description = "UUID of the claim to un-mark (a claim mark_duplicate retired)")]
     pub claim_id: String,

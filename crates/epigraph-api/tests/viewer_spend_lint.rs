@@ -1468,6 +1468,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // was registered here only logged a count and is deleted (backlog 79e1f75d).
     // The `claim.superseded` event is one `events` insert on the act's
     // transaction (backlog 8fcc36a0).
+    // gated (`write_target_of`, both claims) then write: the retraction act
+    // takes the viewer; the cascade deferral (migration 398's `retraction`
+    // cause) is recorded on the act's caller-stamped transaction by 117's
+    // definer, which checks the act itself (CX03).
+    (
+        "versioning.rs",
+        "retract_claim",
+        &["admin_session_or_deferral"],
+    ),
     (
         "versioning.rs",
         "supersede_claim",

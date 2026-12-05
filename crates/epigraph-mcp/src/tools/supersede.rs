@@ -2,7 +2,9 @@ use rmcp::model::{CallToolResult, ContentBlock};
 
 use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
-use crate::types::{MarkDuplicateParams, SupersedeClaimParams, UnmarkDuplicateParams};
+use crate::types::{
+    MarkDuplicateParams, RetractClaimParams, SupersedeClaimParams, UnmarkDuplicateParams,
+};
 use epigraph_auth::claim_act::ClaimActRefusal;
 use epigraph_core::{ClaimId, TruthValue};
 use epigraph_db::{ClaimRepository, DuplicateProvenance};
@@ -596,6 +598,155 @@ pub async fn mark_duplicate(
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&out).map_err(internal_error)?,
     )]))
+}
+
+/// Retire a claim as RETRACTED by a named current claim (backlog 5f0c974a;
+/// migration 398): no new content, no `supersedes`; the typed retirement
+/// record on the row and a `retracted_by` edge to the retracting claim. The
+/// HTTP twin is `POST /api/v1/claims/{id}/retract`.
+///
+/// 1. The retracting claim is read through the CALLER's viewer first: one it
+///    cannot read is `claim <id> not found`, as a missing one. It needs no
+///    write authority (the act writes nothing on it); the act refuses it
+///    unless it is current and public or written by the stamp (FA04).
+/// 2. The retracted claim's gate, authority and stamp are
+///    [`begin_claim_act`]'s, as for `supersede_claim`.
+/// 3. The act, then the cascade (cause `retraction`): deferred with the act
+///    when this server holds no maintenance connection, applied on it
+///    otherwise, and filtered to the caller.
+pub async fn retract_claim(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: RetractClaimParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<CallToolResult, McpError> {
+    let claim = parse_uuid(&params.claim_id)?;
+    let retracted_by = parse_uuid(&params.retracted_by)?;
+    if params.reason.trim().is_empty() {
+        return Err(invalid_params(
+            "reason is required: say why the claim is retracted".to_string(),
+        ));
+    }
+    if params.reason.len() > MAX_RETRACT_REASON_LENGTH {
+        return Err(invalid_params(format!(
+            "reason exceeds {MAX_RETRACT_REASON_LENGTH} bytes"
+        )));
+    }
+    if claim == retracted_by {
+        return Err(invalid_params(
+            "retracted_by cannot equal the retracted claim".to_string(),
+        ));
+    }
+    {
+        let mut read = server.read_as(viewer, "retract_claim").await?;
+        ClaimRepository::write_target_of(&mut *read, viewer, retracted_by)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| invalid_params(format!("claim {retracted_by} not found")))?;
+    }
+
+    let edge_key = server.edge_signing_key().await?;
+    let (mut tx, actor, _, _, _) = begin_claim_act(
+        server,
+        viewer,
+        auth,
+        claim,
+        None,
+        "retract_claim",
+        "retract",
+    )
+    .await?;
+    // The write predicate is the STAMP's: the caller's own viewer, or on the
+    // `claims:admin` borrow the server agent's, whose write authority the
+    // borrowed transaction carries.
+    let borrowed_viewer = if viewer.principal() == Some(actor) {
+        None
+    } else {
+        Some(
+            epigraph_db::visibility::Viewer::resolve(&server.pool, actor)
+                .await
+                .map_err(internal_error)?,
+        )
+    };
+    let act = ClaimRepository::retract_act_conn(
+        &mut tx,
+        borrowed_viewer.as_ref().unwrap_or(viewer),
+        Some(edge_key),
+        ClaimId::from_uuid(claim),
+        ClaimId::from_uuid(retracted_by),
+        "retract_claim",
+        &params.reason,
+    )
+    .await
+    .map_err(|e| retract_refusal(claim, e))?;
+
+    let trigger = CascadeTrigger::new(
+        CascadeCause::Retraction,
+        Some(actor),
+        auth.map(OauthPrincipal::from),
+        claim,
+        Some(retracted_by),
+    );
+    let (mut session, deferred) = admin_session_or_deferral(server, &mut tx, &trigger).await?;
+    tx.commit().await.map_err(internal_error)?;
+
+    // THE CASCADE, with administrative authority on the maintenance
+    // connection: the BBAs it invalidates are other writers'. Best-effort and
+    // audited, filtered to the caller, as for a supersession.
+    let (cascade, belief_cascade) = match (session.as_mut(), deferred) {
+        (Some(session), _) => {
+            let (conn, v) = session.split();
+            admin_cascade::apply_after_retraction(conn, v, viewer, &trigger, claim, retracted_by)
+                .await
+        }
+        (None, status) => (status, CascadeReport::default()),
+    };
+
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        serde_json::to_string_pretty(&serde_json::json!({
+            "retracted_id": act.retracted,
+            "retracted_by": act.retracted_by,
+            "edge_id": act.edge_id,
+            "mode": "retraction",
+            "reason": params.reason,
+            "cascade": cascade,
+            "belief_cascade": belief_cascade,
+        }))
+        .map_err(internal_error)?,
+    )]))
+}
+
+/// The longest `reason` `retract_claim` records, in bytes (the HTTP twin's
+/// bound for a supersession reason).
+const MAX_RETRACT_REASON_LENGTH: usize = 32_768;
+
+/// The answer `retract_claim` gives when the database refuses its act on
+/// `claim`: row security's uncoded `42501` (the stamp does not write the
+/// claim's owning group) in the HTTP route's words
+/// ([`SUPERSEDE_GROUP_WRITE_REFUSED`]); a missing or unreadable claim as not
+/// found; the act's own designed refusals (FA04, a retired claim, a retired
+/// retraction) as the caller's `INVALID_REQUEST` with their text; anything
+/// else through [`crate::errors::db_caller_error`].
+fn retract_refusal(claim: uuid::Uuid, e: epigraph_db::DbError) -> McpError {
+    match admin_cascade::supersede_act_refusal(&e) {
+        ClaimActRefusal::NotWriter => {
+            tracing::warn!(
+                target: "tenancy.scoped_write",
+                tool = "retract_claim",
+                claim = %claim,
+                error = %e,
+                "the database refused the retraction"
+            );
+            caller_denial(SUPERSEDE_GROUP_WRITE_REFUSED.to_string())
+        }
+        _ => match e {
+            epigraph_db::DbError::NotFound { id, .. } => {
+                invalid_params(format!("claim {id} not found"))
+            }
+            epigraph_db::DbError::Refused { message, .. } => caller_denial(message),
+            other => crate::errors::db_caller_error(other),
+        },
+    }
 }
 
 /// The gate `mark_duplicate` applies before it writes `dup` onto `canon`,
