@@ -533,11 +533,11 @@ fn every_502_503_text_is_a_literal_a_const_or_a_reviewed_dynamic_site() {
     );
     // Calibration: the scan sees the population it claims to classify (about
     // a hundred sites at the time of writing). A broken scanner finds none
-    // and would pass everything. The floor was 80 literals; 79 after the
+    // and would pass everything. The floor was 80 literals; the
     // `promote_staged_edges` no-db stub's 503 went with its route (backlog
-    // b8f4cb10), so it is 75: a calibration floor, not a ratchet.
+    // b8f4cb10), so it is 79, the count the scan sees today.
     assert!(
-        literal >= 75 && constant >= 2,
+        literal >= 79 && constant >= 2,
         "the scan found only {literal} literal and {constant} const sites; it is not seeing the tree"
     );
     assert!(
