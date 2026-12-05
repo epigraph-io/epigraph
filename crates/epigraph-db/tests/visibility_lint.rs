@@ -850,6 +850,40 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          maintenance role (ADS02) and the table's own trigger audits the change.",
     ),
     (
+        "belief_recompute_queue.rs",
+        "take_next",
+        "READ and row lock of `belief_recompute_queue` (migration 386, backlog d67397eb) for the \
+         maintenance drain `recompute_claim_belief --from-queue` only: a work queue of claim ids \
+         with no `visibility` / `owner_group_id`, on which the application role holds no \
+         privilege at all (an application connection gets 42501), so there is no viewer to \
+         filter by. It returns one queued claim id and its queue row ids, never a claim's content.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "lock_claim_nowait",
+        "Row lock of ONE `claims` row by id (`SELECT id ... FOR UPDATE NOWAIT`, migration 386's \
+         drain) on the MAINTENANCE connection only, before that claim's belief cache is refolded \
+         with the bypass viewer: it returns only whether the id exists and whether the lock was \
+         free, never a column of the claim. The id comes from `belief_recompute_queue`, which \
+         no application session can read.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "dequeue",
+        "DELETE of `belief_recompute_queue` rows by the ids `take_next` locked in the same \
+         transaction (migration 386): a maintenance-only work queue of claim ids with no \
+         `visibility` / `owner_group_id`, on which the application role holds no privilege, so \
+         there is nothing a viewer could scope.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "queued_at_or_before",
+        "COUNT of the distinct claim ids in `belief_recompute_queue` (migration 386) queued at \
+         or before the drain run's start, for the maintenance drain's run header only: a \
+         maintenance-only work queue with no `visibility` / `owner_group_id`, on which the \
+         application role holds no privilege; it returns one number.",
+    ),
+    (
         "bug_report.rs",
         "list_mine_conn",
         "READ through migration 207's principal-bound app-callable definer \

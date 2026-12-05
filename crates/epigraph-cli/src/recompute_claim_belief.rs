@@ -18,6 +18,11 @@
 //! bumped by the write and not put back. Edge-factor BBAs other claims wired
 //! from a recomputed value are the follow-up re-wire's, as for every wave
 //! (`restore_belief_cache`'s downstream list).
+//!
+//! [`drain_one`] is the same per-claim write for the binary's `--from-queue`
+//! mode: one claim of the belief recompute queue (migration 386), its rows
+//! taken, the claim recomputed and recorded, and exactly the taken rows
+//! dequeued, in one transaction.
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -81,16 +86,38 @@ pub async fn recompute_claim_recorded(
     claim_id: Uuid,
     log: Option<&WaveLog>,
 ) -> Result<ClaimRecompute, ClaimRecomputeError> {
-    use ClaimRecomputeError::{Claim, Record};
+    use ClaimRecomputeError::Claim;
     let mut tx = pool.begin().await.map_err(|e| Claim(e.to_string()))?;
-    let Some(before) = lock_cache(&mut tx, claim_id).await.map_err(Claim)? else {
+    let outcome = recompute_claim_recorded_in(&mut tx, viewer, claim_id, log).await?;
+    tx.commit()
+        .await
+        .map_err(|e| Claim(format!("commit: {e}")))?;
+    Ok(outcome)
+}
+
+/// The body of [`recompute_claim_recorded`] on a transaction the caller owns
+/// and commits: lock the claim's row (waiting for it), read its cache,
+/// recompute, read the cache back and, when it changed and `log` is given,
+/// append and sync the record. The caller commits only on `Ok`, so a write
+/// whose record failed is never committed.
+///
+/// # Errors
+/// See [`ClaimRecomputeError`]; the caller rolls the transaction back.
+pub async fn recompute_claim_recorded_in(
+    tx: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+    log: Option<&WaveLog>,
+) -> Result<ClaimRecompute, ClaimRecomputeError> {
+    use ClaimRecomputeError::{Claim, Record};
+    let Some(before) = lock_cache(&mut *tx, claim_id).await.map_err(Claim)? else {
         return Ok(ClaimRecompute {
             recomputed: false,
             changed: false,
         });
     };
     let recomputed =
-        epigraph_engine::edge_factor::recompute_claim_cached_belief(&mut tx, viewer, claim_id)
+        epigraph_engine::edge_factor::recompute_claim_cached_belief(&mut *tx, viewer, claim_id)
             .await
             .map_err(Claim)?;
     let after: CacheColumns = read_cache_columns(&mut *tx, &[claim_id])
@@ -108,11 +135,103 @@ pub async fn recompute_claim_recorded(
             log.record_claim(claim_id, before, after).map_err(Record)?;
         }
     }
-    tx.commit()
-        .await
-        .map_err(|e| Claim(format!("commit: {e}")))?;
     Ok(ClaimRecompute {
         recomputed,
         changed,
+    })
+}
+
+/// What one [`drain_one`] step did with the queue (migration 386).
+#[derive(Debug)]
+pub enum DrainStep {
+    /// No claim is queued at or before the run's start that this run may
+    /// take: every such row is held by another transaction, or in `skip`.
+    Empty,
+    /// The claim was recomputed (as [`recompute_claim_recorded`]) and the
+    /// `rows` queue rows taken for it deleted in the same transaction. A row
+    /// of the claim queued by a writer that committed after they were taken
+    /// stays queued for the next run.
+    Recomputed {
+        claim_id: Uuid,
+        outcome: ClaimRecompute,
+        rows: u64,
+    },
+    /// The claim no longer exists; the rows taken for it were deleted.
+    Gone { claim_id: Uuid, rows: u64 },
+    /// Another transaction holds a lock on the claim's row (a writer of one of
+    /// its BBAs, typically). Nothing was written; the rows stay queued. The
+    /// caller does not take the claim again in this run.
+    Busy { claim_id: Uuid },
+    /// The recompute failed; nothing of this claim was committed and its rows
+    /// stay queued. The caller does not take it again in this run, and stops
+    /// the run on [`ClaimRecomputeError::Record`].
+    Failed {
+        claim_id: Uuid,
+        error: ClaimRecomputeError,
+    },
+}
+
+/// Take one queued claim and recompute it, in ONE transaction: the claim of
+/// the oldest row queued at or before `run_start` that no other transaction
+/// holds and whose claim is not in `skip`, with every visible row of that
+/// claim (`FOR UPDATE SKIP LOCKED`), the claim's row `FOR UPDATE NOWAIT`, the
+/// recompute and its record ([`recompute_claim_recorded_in`]), then the delete
+/// of exactly the rows taken, by id, then commit
+/// (`epigraph_db::repos::belief_recompute_queue` says why by id).
+///
+/// The claim lock never waits ([`DrainStep::Busy`]): a worker steps aside
+/// from a claim a writer holds instead of waiting behind it.
+///
+/// # Errors
+/// A string when the transaction cannot be opened, the queue cannot be read,
+/// or the commit fails: a fault of the run, not of one claim.
+pub async fn drain_one(
+    pool: &PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+    run_start: chrono::DateTime<chrono::Utc>,
+    skip: &[Uuid],
+    log: Option<&WaveLog>,
+) -> Result<DrainStep, String> {
+    use epigraph_db::repos::belief_recompute_queue as queue;
+    let mut tx = pool.begin().await.map_err(|e| format!("begin: {e}"))?;
+    let Some(taken) = queue::take_next(&mut tx, run_start, skip)
+        .await
+        .map_err(|e| format!("take a queued claim: {e}"))?
+    else {
+        return Ok(DrainStep::Empty);
+    };
+    let claim_id = taken.claim_id;
+    match queue::lock_claim_nowait(&mut tx, claim_id)
+        .await
+        .map_err(|e| format!("lock claim {claim_id}: {e}"))?
+    {
+        queue::ClaimLock::Busy => {
+            tx.rollback().await.map_err(|e| format!("rollback: {e}"))?;
+            return Ok(DrainStep::Busy { claim_id });
+        }
+        queue::ClaimLock::Missing => {
+            let rows = queue::dequeue(&mut tx, &taken)
+                .await
+                .map_err(|e| format!("dequeue {claim_id}: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+            return Ok(DrainStep::Gone { claim_id, rows });
+        }
+        queue::ClaimLock::Locked => {}
+    }
+    let outcome = match recompute_claim_recorded_in(&mut tx, viewer, claim_id, log).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tx.rollback().await.map_err(|e| format!("rollback: {e}"))?;
+            return Ok(DrainStep::Failed { claim_id, error });
+        }
+    };
+    let rows = queue::dequeue(&mut tx, &taken)
+        .await
+        .map_err(|e| format!("dequeue {claim_id}: {e}"))?;
+    tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+    Ok(DrainStep::Recomputed {
+        claim_id,
+        outcome,
+        rows,
     })
 }
