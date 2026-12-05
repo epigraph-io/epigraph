@@ -4215,8 +4215,8 @@ restart.
   with 42703); an older `drain_jobs` ignores it; undo only after rolling every
   261 `drain_jobs` back. **Applied to throwaway databases only, NOT to any
   deployed database.**
-- **262**: `stop_decomposes_to_factor_mint` (backlog 444b1f4a; atom-level belief SPEC §6.2,
-  D3). Re-states 217's `auto_create_factor_from_edge` (an md5 precondition refuses to apply
+- **262**: `stop_decomposes_to_factor_mint` (backlog 444b1f4a: a decomposition is a query
+  over its atoms, not a BP coupling). Re-states 217's `auto_create_factor_from_edge` (an md5 precondition refuses to apply
   over any other body) with one addition: an early `RETURN NEW` for a `decomposes_to` edge, so
   the edge trigger mints no BP factor for a decomposition. `edge_to_factor_type` is unchanged
   (graph views, clustering and the atlas flow read it for edge weights). The dedup / supersede

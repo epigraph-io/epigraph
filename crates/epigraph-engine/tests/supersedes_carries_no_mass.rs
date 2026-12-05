@@ -1,5 +1,5 @@
-//! `supersedes` carries no mass (supersede SPEC §11 K12(b); backlog 3ce5e00c,
-//! its `supersedes` part).
+//! `supersedes` carries no mass (K12(b); backlog 3ce5e00c, its `supersedes`
+//! part).
 //!
 //! A `supersedes` edge records lineage: the newer claim replaces the older
 //! one. It is not evidence that the older claim is false, so the restriction

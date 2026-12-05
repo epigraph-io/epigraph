@@ -1,7 +1,7 @@
 //! The atom evidence fold (AEF) and the single atom-cache writer
-//! (atom-level belief program, PR-5; SPEC §3.3 item keys and lens context,
-//! §3.4 Display and Pure, §4.2 the single atom-cache writer, §6.3
-//! compound-source edges, §10.2 `EPIGRAPH_ATOM_FOLD`, §11.4 axiom input).
+//! (atom-level belief program, PR-5: item keys and the lens context, the
+//! `Display` and `Pure` reads, the single atom-cache writer, compound-source
+//! edges, `EPIGRAPH_ATOM_FOLD` and the axiom input).
 //!
 //! What is pinned here, as properties of the rows an atom's fold reads and of
 //! what the writer does with them:
@@ -21,9 +21,9 @@
 //! * the writer never writes a compound, folds only the roles its flag covers,
 //!   stamps `binary_truth`, and never NULLs an atom.
 //!
-//! Expected values are absolute numbers from the SPEC's worked examples or
-//! from sentinels and twin claims; none is computed here by the operator
-//! under test.
+//! Expected values are fixed absolute numbers (the worked examples stated at
+//! each test, sentinels and twin claims); none is computed here by the
+//! operator under test.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -636,7 +636,7 @@ async fn one_papers_two_attributed_items_fold_to_the_max(pool: PgPool) {
 }
 
 /// Plan test (4), second half: an edge-factor row carrying `~` mass plus one
-/// other item. SPEC §3.3's worked example: {T .5, ~ .3, Θ .2} with
+/// other item. The open-world worked example: {T .5, ~ .3, Θ .2} with
 /// {T .64, Θ .36} gives K .3 and Bel .897 (exact CDST Dempster: `~` meets
 /// T and Θ as conflict).
 #[sqlx::test(migrations = "../../migrations")]
@@ -821,7 +821,7 @@ async fn a_seed_counts_only_while_it_is_the_sole_input(pool: PgPool) {
 
 // ── (8) compound-source edge rows ───────────────────────────────────────────
 
-/// Plan test (8), SPEC §6.3. While compound-source edges are `frozen`, a
+/// Plan test (8). While compound-source edges are `frozen`, a
 /// POSITIVE compound-source edge row is read one-sided: its m(F) moves to Θ.
 /// A negative one keeps its F. A row whose edge source is an ancestor
 /// compound of the target is skipped. Under `excluded` none is read, and Pure
@@ -1065,8 +1065,9 @@ async fn atom_fold_never_reads_compound_rows(pool: PgPool) {
 
 // ── (10) lens ───────────────────────────────────────────────────────────────
 
-/// Plan test (10), SPEC §3.3 "Lens context": under a lens {empirical: .2} a
-/// leaf with one empirical item at .8 folds to .16.
+/// Plan test (10), the lens context: a lens discounts each row by the weight
+/// of its evidence type, so under a lens {empirical: .2} a leaf with one
+/// empirical item at .8 folds to .16.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_lens_discounts_each_row_by_its_evidence_type(pool: PgPool) {
     let author = agent(&pool).await;
@@ -1113,7 +1114,7 @@ async fn a_lens_discounts_each_row_by_its_evidence_type(pool: PgPool) {
 
 // ── (11) empty fold after a lifecycle act ───────────────────────────────────
 
-/// Plan test (11), SPEC §4.2 "Empty fold" and ruling O24. An atom whose only
+/// Plan test (11), the empty fold, and ruling O24. An atom whose only
 /// AEF row a lifecycle act removed gets an explicit vacuous cache (Bel 0,
 /// Pl 1, BetP .5, `binary_truth`) when O24 is on, and keeps its cache when it
 /// is off. An organic write with no input leaves the cache alone. No arm
@@ -1212,7 +1213,8 @@ async fn an_atom_that_lost_its_only_input_is_vacated_never_nulled(pool: PgPool) 
 
 // ── role scope of EPIGRAPH_ATOM_FOLD ────────────────────────────────────────
 
-/// SPEC §4.2 / §10.2: `aef_standalone` folds standalones with the AEF and
+/// `EPIGRAPH_ATOM_FOLD` decides which roles the single cache writer folds
+/// with the AEF: `aef_standalone` folds standalones with the AEF and
 /// leaves leaves on their legacy fold; `aef` folds both; `legacy` neither. An
 /// AEF write stamps `binary_truth`.
 ///
@@ -1307,8 +1309,9 @@ async fn the_fold_flag_scopes_the_aef_by_role(pool: PgPool) {
 
 // ── hypothesis promotion and the axis index ─────────────────────────────────
 
-/// SPEC §11.4: a hypothesis reads its `hypothesis_assessment` rows until
-/// promotion and the promoted `research_validity` copy after it, never both.
+/// A hypothesis reads its `hypothesis_assessment` rows until promotion and
+/// the promoted `research_validity` copy after it, never both, so promotion
+/// never counts the same assessment twice.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_hypothesis_reads_one_frame_either_side_of_promotion(pool: PgPool) {
     let author = agent(&pool).await;
@@ -1392,7 +1395,7 @@ async fn an_axis_claim_at_index_one_is_coarsened_with_its_literals_swapped(pool:
 
 // ── review: the residue is never vacated by an evidence-removal write ───────
 
-/// SPEC §4.2 "Empty fold", first case, and §10.5: an atom that NEVER had AEF
+/// The empty fold, first case: an atom that NEVER had AEF
 /// input (the residue: its only row is the ingest template) is left
 /// untouched when a lifecycle act removes that template row. Only an atom
 /// that LOST AEF input is vacated; the residue is vacated only through the
@@ -1451,8 +1454,8 @@ async fn a_residue_atom_is_never_vacated_by_an_evidence_removal_write(pool: PgPo
 
 // ── review: an edge-factor row whose edge the viewer cannot see ─────────────
 
-/// SPEC §6.3: a compound-source edge row is read "through the target's own
-/// viewer splice". A viewer who cannot see the edge cannot tell whether its
+/// A compound-source edge row is read through the target's own viewer
+/// splice. A viewer who cannot see the edge cannot tell whether its
 /// source is a compound, so the row must not be read two-sided as an
 /// atom-source row, and `excluded` must not keep it: it is not in that
 /// viewer's fold at all.
@@ -2099,7 +2102,7 @@ async fn an_aef_write_stores_classification_and_open_world_mass_and_skips_what_i
 
 // ── review: open-world mass through claim_validity and the index-1 swap ─────
 
-/// `~` on `claim_validity` stays `~` (SPEC §3.3's worked example, on the
+/// `~` on `claim_validity` stays `~` (the open-world worked example, on the
 /// three-hypothesis frame: K .3 and Bel .628/.7 beside {T .64}); and an
 /// index-1 axis row swaps its complement elements as well as its positive
 /// ones, so it folds exactly as its swapped twin on `binary_truth`, and not

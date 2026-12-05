@@ -999,7 +999,7 @@ pub async fn apply_after_supersede(
     old_id: Uuid,
     new_id: Uuid,
 ) -> (CascadeStatus, CascadeReport) {
-    // The migration and the BP factors of the edges it moved (SPEC §11 K3)
+    // The migration and the regenerated BP factors of the edges it moved
     // commit together with the applied row: the retirement deleted the
     // predecessor's factors, and the INSERT-only factor trigger never sees the
     // migration's re-points.
