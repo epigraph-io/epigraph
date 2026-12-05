@@ -609,8 +609,10 @@ pub fn combine_with_owner_dependence(
 // The grouping the atom fold, the compound conjunction and the framed reads
 // share once atom-level folding is switched on. It does not replace
 // `SourceKey` / `combine_with_source_dependence`: the legacy fold keeps its
-// (agent, source_url) key unchanged, and nothing on a served path calls the
-// functions below yet.
+// (agent, source_url) key unchanged. Under the default
+// `EPIGRAPH_ATOM_FOLD=legacy` nothing on a served path calls the functions
+// below; under `aef_standalone` / `aef` the framed and lens reads of the
+// atoms the mode covers do, through the atom fold.
 
 /// `combination_method` of an attribution row: an original BBA's evidence
 /// re-cited onto an atom (`perspective_id` = the original evidence id for a
