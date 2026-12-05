@@ -1057,6 +1057,45 @@ async fn supersedes_is_rejected(pool: PgPool) {
     );
 }
 
+// ── validation: AUTHORED is the act's alone (backlog 5fb527c4) ──────────────
+
+/// Backlog 5fb527c4 (a): `link_epistemic` refuses `AUTHORED` by name and code
+/// (AUT01), in every spelling but the lower-case `authored`, rather than with
+/// the allow-list's generic "invalid relationship", and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn authored_is_refused_by_name_and_code(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let source = seed_claim(&pool, "an authored source", 0.5).await;
+    let target = seed_claim(&pool, "an authored target", 0.5).await;
+
+    for relationship in ["AUTHORED", "Authored"] {
+        let err = do_link_epistemic(
+            &server,
+            &viewer,
+            LinkEpistemicParams {
+                source_claim_id: source.to_string(),
+                target_claim_id: target.to_string(),
+                relationship: relationship.to_string(),
+                properties: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("AUTHORED is written only by the act paths");
+        assert_eq!(
+            err.message,
+            epigraph_db::AUTHORED_ACT_ONLY_REFUSAL,
+            "{relationship}: the coded act-only refusal"
+        );
+        assert_eq!(
+            edge_count(&pool, source, target, relationship).await,
+            0,
+            "{relationship}: nothing written"
+        );
+    }
+}
+
 // ── validation: self-loop ───────────────────────────────────────────────────
 
 #[sqlx::test(migrations = "../../migrations")]

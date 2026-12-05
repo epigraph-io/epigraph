@@ -57,6 +57,7 @@
 //!
 //! All migrations are in `/migrations/` and should be run with `sqlx migrate run`.
 
+pub mod authored_act;
 pub mod bba_write_outcome;
 pub mod errors;
 pub mod label_validation;
@@ -76,6 +77,10 @@ pub mod visibility;
 // it, and it re-exported `COARSE_EDGE_TYPES` from `repos::structural` purely to
 // keep that module path resolving. The constant is unaffected and is exported
 // below from where PR-08 actually put it.
+pub use authored_act::{
+    authored_act_only_refusal, is_act_only_authored, AUTHORED_ACT_ONLY_CODE,
+    AUTHORED_ACT_ONLY_REFUSAL, AUTHORED_RELATIONSHIP,
+};
 pub use errors::{
     DbError, RefusalKind, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED,
     PERSONAL_GROUP_NOT_OWNED, PERSONAL_MEMBERSHIP_REVOKED, ROLE_HOLDER_REQUIRED,

@@ -133,10 +133,12 @@ async fn post_edge(
     )
 }
 
-/// An agent-sourced `asserts` or `AUTHORED` edge is the caller's only for
-/// itself or an agent it operates (live). A stranger naming a registered
-/// human, or the human after the binding is retired, is refused and nothing
-/// is written; the self and operated controls are accepted.
+/// An agent-sourced `asserts` edge is the caller's only for itself or an
+/// agent it operates (live). A stranger naming a registered human, or the
+/// human after the binding is retired, is refused and nothing is written; the
+/// self and operated controls are accepted. (`AUTHORED` is refused to every
+/// caller since backlog 5fb527c4: see
+/// `an_authored_edge_is_refused_to_every_caller_in_every_spelling`.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_agent_sourced_attribution_is_accepted_only_for_the_caller_or_its_live_agent(
     pool: PgPool,
@@ -157,7 +159,7 @@ async fn an_agent_sourced_attribution_is_accepted_only_for_the_caller_or_its_liv
         v
     };
 
-    for (n, (source, relationship)) in [(human, "asserts"), (human, "AUTHORED"), (bot, "asserts")]
+    for (n, (source, relationship)) in [(human, "asserts"), (bot, "asserts")]
         .into_iter()
         .enumerate()
     {
@@ -185,9 +187,7 @@ async fn an_agent_sourced_attribution_is_accepted_only_for_the_caller_or_its_liv
     // CONTROLS: the caller itself, and the human for the agent it operates.
     for (n, (caller, source, relationship)) in [
         (stranger, stranger, "asserts"),
-        (stranger, stranger, "AUTHORED"),
         (human, bot, "asserts"),
-        (human, bot, "AUTHORED"),
         (human, human, "asserts"),
     ]
     .into_iter()
@@ -197,7 +197,7 @@ async fn an_agent_sourced_attribution_is_accepted_only_for_the_caller_or_its_liv
             &state,
             caller,
             (source, "agent"),
-            (claims[3 + n.min(4)], "claim"),
+            (claims[3 + n], "claim"),
             relationship,
         )
         .await;
@@ -220,6 +220,59 @@ async fn an_agent_sourced_attribution_is_accepted_only_for_the_caller_or_its_liv
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "after retirement: {body}");
     assert_eq!(edge_count(&pool).await, before, "nothing written");
+}
+
+/// Backlog 5fb527c4 (a): `AUTHORED` onto a claim is the act's alone, so
+/// `POST /api/v1/edges` refuses it by name and code (AUT01, 400) in every
+/// spelling but the lower-case `authored`, from the caller itself and from an
+/// agent it operates alike (both were written before), and nothing is
+/// written. CONTROL: the same callers' `asserts` onto the same claims is
+/// accepted, so the refusal is the relationship's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_authored_edge_is_refused_to_every_caller_in_every_spelling(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (stranger, _) = viewer_fixture::seed_agent_with_group(&pool, "authored-stranger").await;
+    let (human, _) = viewer_fixture::seed_human_operator(&pool, "authored-human").await;
+    let (bot, _) = viewer_fixture::seed_agent_with_group(&pool, "authored-bot").await;
+    link(&pool, bot, human).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, stranger, "an authored target").await;
+
+    for (caller, source) in [(stranger, stranger), (human, bot), (human, human)] {
+        for relationship in ["AUTHORED", "Authored", "aUTHORED"] {
+            let before = edge_count(&pool).await;
+            let (status, body) = post_edge(
+                &state,
+                caller,
+                (source, "agent"),
+                (claim, "claim"),
+                relationship,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{caller}: {relationship} from {source}: {body}"
+            );
+            assert!(
+                body.to_string()
+                    .contains(epigraph_db::AUTHORED_ACT_ONLY_REFUSAL),
+                "{caller}: {relationship} from {source}: the coded act-only refusal: {body}"
+            );
+            assert_eq!(edge_count(&pool).await, before, "nothing written");
+        }
+        let (status, body) = post_edge(
+            &state,
+            caller,
+            (source, "agent"),
+            (claim, "claim"),
+            "asserts",
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "CONTROL: {caller} writes asserts from {source}: {status} {body}"
+        );
+    }
 }
 
 /// `paper -asserts-> claim`, `authored` into a paper and the ingest record are
