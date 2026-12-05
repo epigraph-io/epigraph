@@ -57,8 +57,28 @@
 //! rows). The sweep therefore applies a pair only while it holds the REPLAY's
 //! advisory lock; when a replay run holds it, the pair is left to that timer
 //! and reported in [`SweepResponse::left_to_replay`].
+//!
+//! # An un-mark sticks (backlog 9e9fdef8)
+//!
+//! An un-mark (`unmark_duplicate`) makes the duplicate current again and
+//! retracts the dedup's identity edge; once the claim is re-embedded, the
+//! sweep finds the same pair again. A pair joined, in either direction, by a
+//! retracted dedup identity edge is one an operator ruled distinct, so the
+//! sweep reads those pairs for the page
+//! (`ClaimRepository::unmarked_duplicate_pairs_conn`) and:
+//!
+//! * does not join the pair into one cluster (only that union is skipped;
+//!   each claim still clusters with its other neighbours), and
+//! * does not forward one of them at the other when a third claim close to
+//!   both brings them into one cluster anyway: the un-marked claim is left out
+//!   of that cluster, and stays current.
+//!
+//! Each such pair is counted once in [`SweepResponse::skipped_unmarked`]. What
+//! the sweep does not prevent: when that third claim is the cluster's
+//! survivor, both halves of the pair are forwarded at IT. No identity edge
+//! joins the two, but both are retired.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use uuid::Uuid;
@@ -160,6 +180,16 @@ pub async fn collapse_pair_act(
     Ok((trigger, deferral))
 }
 
+/// The order-free key of the pair `a`, `b`: `(least, greatest)`, the shape
+/// `ClaimRepository::unmarked_duplicate_pairs_conn` returns.
+fn pair_key(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
 /// Disjoint-set over claim ids, so A~B and B~C land in one cluster even when
 /// A and C were never directly compared.
 struct UnionFind {
@@ -219,6 +249,10 @@ pub struct SweepResponse {
     pub merge_candidates: Vec<ClusterOut>,
     /// Pairs whose collapse (the act) committed.
     pub pairs_marked: u64,
+    /// Distinct pairs the sweep found but did not collapse one onto the
+    /// other, because an un-mark ruled them distinct (a retracted dedup
+    /// identity edge joins them). Counted in a dry run too.
+    pub skipped_unmarked: u64,
     /// The `cascade.admin_applied` rows written, one per pair whose
     /// administrative cascade committed.
     pub audit_event_ids: Vec<Uuid>,
@@ -280,7 +314,6 @@ pub async fn sweep(
     .await?;
 
     // Pair discovery: per-claim ANN top-5, keeping pairs under the threshold.
-    let mut uf = UnionFind::new();
     let mut meta: HashMap<Uuid, (f64, chrono::DateTime<chrono::Utc>)> = HashMap::new();
     let mut pair_distance: HashMap<(Uuid, Uuid), f64> = HashMap::new();
 
@@ -294,14 +327,26 @@ pub async fn sweep(
             }
             meta.entry(n.claim_id)
                 .or_insert((n.truth_value, n.created_at));
-            let key = if c.id < n.claim_id {
-                (c.id, n.claim_id)
-            } else {
-                (n.claim_id, c.id)
-            };
-            pair_distance.insert(key, n.distance);
-            uf.union(c.id, n.claim_id);
+            pair_distance.insert(pair_key(c.id, n.claim_id), n.distance);
         }
+    }
+
+    // The pairs an un-mark ruled distinct, among every claim the page
+    // reached (its own and their neighbours), in one read.
+    let all_ids: Vec<Uuid> = meta.keys().copied().collect();
+    let unmarked =
+        ClaimRepository::unmarked_duplicate_pairs_conn(&mut *conn, viewer, &all_ids).await?;
+    let mut skipped: HashSet<(Uuid, Uuid)> = HashSet::new();
+
+    // Cluster: union every pair but the un-marked ones, so neither side of
+    // such a pair is joined to the other through it.
+    let mut uf = UnionFind::new();
+    for &(a, b) in pair_distance.keys() {
+        if unmarked.contains(&(a, b)) {
+            skipped.insert((a, b));
+            continue;
+        }
+        uf.union(a, b);
     }
 
     // Group by root.
@@ -312,7 +357,6 @@ pub async fn sweep(
         clusters.entry(root).or_default().push(m);
     }
 
-    let all_ids: Vec<Uuid> = meta.keys().copied().collect();
     let hashes = ClaimRepository::content_hashes_for(&mut *conn, viewer, &all_ids).await?;
 
     let mut exact_clusters: Vec<(Uuid, Vec<Uuid>, f64)> = Vec::new();
@@ -330,18 +374,29 @@ pub async fn sweep(
             tb.total_cmp(&ta).then(ca.cmp(&cb)).then(a.cmp(b))
         });
         let survivor = group[0];
-        let duplicates: Vec<Uuid> = group[1..].to_vec();
+        // A claim un-marked from the survivor is not forwarded at it, even
+        // when a third claim brought the two into one cluster: it stays out
+        // of this cluster, and current.
+        let duplicates: Vec<Uuid> = group[1..]
+            .iter()
+            .copied()
+            .filter(|d| {
+                let key = pair_key(survivor, *d);
+                if unmarked.contains(&key) {
+                    skipped.insert(key);
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if duplicates.is_empty() {
+            continue;
+        }
 
         let max_distance = duplicates
             .iter()
-            .filter_map(|d| {
-                let key = if survivor < *d {
-                    (survivor, *d)
-                } else {
-                    (*d, survivor)
-                };
-                pair_distance.get(&key).copied()
-            })
+            .filter_map(|d| pair_distance.get(&pair_key(survivor, *d)).copied())
             .fold(0.0_f64, f64::max);
 
         let survivor_hash = hashes.get(&survivor);
@@ -452,6 +507,7 @@ pub async fn sweep(
         clusters: to_out(exact_clusters, true),
         merge_candidates: to_out(near_clusters, false),
         pairs_marked,
+        skipped_unmarked: skipped.len() as u64,
         audit_event_ids,
         left_to_replay,
         failures,

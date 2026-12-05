@@ -10929,6 +10929,48 @@ impl ClaimRepository {
         }
     }
 
+    /// The pairs among `ids` that an un-mark ruled distinct, read through
+    /// `viewer` in one statement: every pair of claims joined, in either
+    /// direction, by a RETRACTED dedup identity edge
+    /// ([`DUPLICATE_IDENTITY_RELATIONSHIP`] carrying
+    /// [`DUPLICATE_IDENTITY_PROPERTY`], `valid_to` set), as
+    /// `(least, greatest)`. A keyless `same_as` edge is somebody's assertion,
+    /// not a dedup's record, and is not read.
+    ///
+    /// The semantic sweep reads it once per page so that an un-mark sticks:
+    /// it neither joins such a pair into one cluster nor forwards one of them
+    /// at the other (backlog 9e9fdef8).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` on a failed query.
+    pub async fn unmarked_duplicate_pairs_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<(Uuid, Uuid)>, DbError> {
+        if ids.len() < 2 {
+            return Ok(std::collections::HashSet::new());
+        }
+        let sql = viewer.splice(
+            "SELECT DISTINCT LEAST(e.source_id, e.target_id), GREATEST(e.source_id, e.target_id) \
+               FROM edges e \
+              WHERE e.source_id = ANY($1) AND e.source_type = 'claim' \
+                AND e.target_id = ANY($1) AND e.target_type = 'claim' \
+                AND e.source_id <> e.target_id \
+                AND e.relationship = $2 AND e.valid_to IS NOT NULL AND e.properties ? $3 \
+                /* {EDGE_VISIBILITY:e} */",
+            4,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql)
+            .bind(ids)
+            .bind(DUPLICATE_IDENTITY_RELATIONSHIP)
+            .bind(DUPLICATE_IDENTITY_PROPERTY);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?.into_iter().collect())
+    }
+
     /// Whether THIS session may un-mark `dup` from `canonical`: a privileged
     /// writer may; otherwise it writes the duplicate, and it writes the
     /// canonical or the canonical is public (the dedup act's FA04 attach rule,
