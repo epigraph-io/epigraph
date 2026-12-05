@@ -6,7 +6,9 @@
 //!   probability) is above [`ORPHAN_MIN_BETP`] and that has no in-force
 //!   `corroborates` edge (either direction, either spelling of the
 //!   relationship) the viewer can read. A confident claim nothing
-//!   corroborates is the highest-suspicion candidate.
+//!   corroborates is the highest-suspicion candidate. A COMPOUND claim is
+//!   never listed: its BetP is derived from its atoms (SPEC §7.2), not
+//!   evidence of its own, so the atoms are what the screen judges.
 //!
 //! # A read, never a write
 //!
@@ -39,6 +41,7 @@
 
 use anyhow::bail;
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use epigraph_db::repos::claim_role::is_compound_sql;
 use epigraph_db::visibility::Viewer;
 use serde::Serialize;
 use sqlx::{Connection, PgPool};
@@ -104,6 +107,7 @@ pub async fn orphans(
           WHERE c.is_current \
             AND c.pignistic_prob > $1 \
             AND c.pignistic_prob <> 'NaN'::float8 \
+            AND NOT {is_compound} \
             {claim_pred} \
             AND NOT EXISTS ( \
                 SELECT 1 FROM edges e \
@@ -113,6 +117,7 @@ pub async fn orphans(
                         OR (e.target_type = 'claim' AND e.target_id = c.id)) \
                    {edge_pred}) \
           ORDER BY c.pignistic_prob DESC, c.id",
+        is_compound = is_compound_sql("c"),
         claim_pred = viewer.render_predicate("c", 2),
         edge_pred = viewer.render_edge_predicate("e", 2),
     );
