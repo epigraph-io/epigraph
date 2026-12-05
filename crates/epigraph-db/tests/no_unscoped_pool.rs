@@ -601,7 +601,7 @@ const EXEMPT: &[(&str, usize, &str)] = &[
     ),
     (
         "routes/elevate.rs",
-        5,
+        8,
         "Pre-authentication, BY DESIGN rather than by sequence. The passkey enrollment ceremony \
          (elevation plan EL-3, migration 124) is a page the operator opens on the device that \
          holds the authenticator, with no bearer token to present: the enrollment id (random, \
@@ -612,8 +612,11 @@ const EXEMPT: &[(&str, usize, &str)] = &[
          for the enrollment reader, challenge store and completion; the fourth is the one \
          `ceremony_conn` acquire every ticket handler shares. The fifth is the enrollment \
          anchor reader (migration 200, the anchored passkey path), one connection on the same \
-         unauthenticated enrollment page, keyed by the same enrollment id. Each calls one of \
-         124's, 125's or 200's ceremony definers, keyed by that id, which need no stamp: their \
+         unauthenticated enrollment page, keyed by the same enrollment id. The sixth to eighth \
+         are an anchored enrollment's pending credential (migration 387): its reader, the anchor \
+         ceremony's challenge store and the admission, one connection each on the same page, \
+         keyed by the same enrollment id. Each calls one of \
+         124's, 125's, 200's or 387's ceremony definers, keyed by that id, which need no stamp: their \
          SECURITY DEFINER frame is what the tables' policies admit, and the application role \
          holds no DML on either table. Unlike the OAuth entries this is not 'before a principal \
          is minted': no principal is ever minted here, which is why a later shard must not read \
