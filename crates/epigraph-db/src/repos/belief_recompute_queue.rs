@@ -12,11 +12,21 @@
 //!    start that no other transaction holds, then every row of that claim this
 //!    transaction can see, each locked `FOR UPDATE SKIP LOCKED`;
 //! 2. [`lock_claim_nowait`]: the claim's row, `FOR UPDATE NOWAIT`;
-//! 3. the recompute, on the same transaction;
-//! 4. [`dequeue`]: delete EXACTLY the rows step 1 locked, by id;
-//! 5. commit.
+//! 3. [`lock_claim_rows`]: every visible row of the claim again, `FOR UPDATE`,
+//!    waiting this time;
+//! 4. the recompute, on the same transaction;
+//! 5. [`dequeue`]: delete EXACTLY the rows step 3 locked, by id;
+//! 6. commit.
 //!
-//! Why by id (migration 386, section 3): every row step 1 saw belongs to a
+//! Why step 3: two workers can take ONE claim at once in step 1, each with
+//! the rows the other had not locked yet (`SKIP LOCKED`). Only one of them
+//! gets the claim in step 2; the other steps aside and rolls back. Re-taking
+//! the rows after step 2, waiting for that rollback, gives the winner every
+//! row, so the claim does not stay queued on its sibling's rows. The wait is
+//! short and cannot deadlock: a transaction holds a queue row without the
+//! claim's lock only between steps 1 and 2, and step 2 never waits.
+//!
+//! Why by id (migration 386, section 3): every row step 3 saw belongs to a
 //! writer that had committed, so the recompute (later statements, later
 //! snapshots) folds its change. A writer that commits after step 1 has a row
 //! step 1 did not see; deleting by `claim_id` would delete it although the
@@ -136,6 +146,28 @@ pub async fn lock_claim_nowait(
         }
         Err(source) => Err(DbError::QueryFailed { source }),
     }
+}
+
+/// Lock every queue row of `claim_id` this transaction can see, `FOR UPDATE`,
+/// waiting for any other holder, and return their ids. Call it after
+/// [`lock_claim_nowait`] answered [`ClaimLock::Locked`] and before the
+/// recompute: a sibling worker that took some of the claim's rows in
+/// [`take_next`] holds them only until its own claim lock fails, so this wait
+/// ends at that worker's rollback (see the module doc).
+///
+/// # Errors
+/// `DbError::QueryFailed` if the statement fails.
+pub async fn lock_claim_rows(conn: &mut PgConnection, claim_id: Uuid) -> Result<Vec<i64>, DbError> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.belief_recompute_queue \
+          WHERE claim_id = $1 \
+          ORDER BY id \
+          FOR UPDATE",
+    )
+    .bind(claim_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|source| DbError::QueryFailed { source })
 }
 
 /// Delete exactly the queue rows `taken` holds (by id, never by claim: see the

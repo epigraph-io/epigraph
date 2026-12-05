@@ -869,6 +869,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "belief_recompute_queue.rs",
+        "lock_claim_rows",
+        "READ and row lock of `belief_recompute_queue` (migration 386) for the maintenance \
+         drain only, after it holds the claim's lock: the same work queue as `take_next`, with \
+         no `visibility` / `owner_group_id` and no application privilege, so there is no viewer \
+         to filter by. It returns one claim's queue row ids, never a claim's content.",
+    ),
+    (
+        "belief_recompute_queue.rs",
         "dequeue",
         "DELETE of `belief_recompute_queue` rows by the ids `take_next` locked in the same \
          transaction (migration 386): a maintenance-only work queue of claim ids with no \

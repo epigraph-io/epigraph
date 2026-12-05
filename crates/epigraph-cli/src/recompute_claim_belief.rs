@@ -174,9 +174,11 @@ pub enum DrainStep {
 /// Take one queued claim and recompute it, in ONE transaction: the claim of
 /// the oldest row queued at or before `run_start` that no other transaction
 /// holds and whose claim is not in `skip`, with every visible row of that
-/// claim (`FOR UPDATE SKIP LOCKED`), the claim's row `FOR UPDATE NOWAIT`, the
-/// recompute and its record ([`recompute_claim_recorded_in`]), then the delete
-/// of exactly the rows taken, by id, then commit
+/// claim (`FOR UPDATE SKIP LOCKED`), the claim's row `FOR UPDATE NOWAIT`,
+/// every visible row of the claim again (`FOR UPDATE`, waiting for a sibling
+/// worker that took some of them to step aside), the recompute and its record
+/// ([`recompute_claim_recorded_in`]), then the delete of exactly the rows
+/// taken, by id, then commit
 /// (`epigraph_db::repos::belief_recompute_queue` says why by id).
 ///
 /// The claim lock never waits ([`DrainStep::Busy`]): a worker steps aside
@@ -218,6 +220,12 @@ pub async fn drain_one(
         }
         queue::ClaimLock::Locked => {}
     }
+    let taken = queue::Taken {
+        claim_id,
+        row_ids: queue::lock_claim_rows(&mut tx, claim_id)
+            .await
+            .map_err(|e| format!("lock the queue rows of {claim_id}: {e}"))?,
+    };
     let outcome = match recompute_claim_recorded_in(&mut tx, viewer, claim_id, log).await {
         Ok(outcome) => outcome,
         Err(error) => {
