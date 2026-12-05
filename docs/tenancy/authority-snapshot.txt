@@ -441,7 +441,6 @@ table | ds_bayesian_divergence | owner=<migrator> | rls=true | force_rls=true
 table | ds_combined_beliefs | owner=<migrator> | rls=true | force_rls=true
 table | edge_encryption | owner=<migrator> | rls=true | force_rls=true
 table | edges | owner=<migrator> | rls=true | force_rls=true
-table | edges_staging | owner=<migrator> | rls=false | force_rls=false
 table | elevated_access | owner=<migrator> | rls=true | force_rls=true
 table | elevation_sessions | owner=<migrator> | rls=true | force_rls=true
 table | elevation_tickets | owner=<migrator> | rls=true | force_rls=true
@@ -1486,8 +1485,6 @@ grant | table | edge_encryption | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | edge_encryption | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | edges | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | edges | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
-grant | table | edges_staging | epigraph_app | DELETE,INSERT,SELECT,UPDATE
-grant | table | edges_staging | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | elevated_access | epigraph_app | SELECT
 grant | table | elevated_access | epigraph_maintenance | INSERT,SELECT
 grant | table | elevation_sessions | epigraph_app | SELECT

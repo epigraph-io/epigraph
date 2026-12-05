@@ -490,8 +490,8 @@ pub struct CardRole {
 ///   pending authorship backs nothing.
 ///
 /// Not counted, by design: edges written before the marker existed (until an
-/// operator backfills them), any edge written over `POST /api/v1/edges` or
-/// the staged promote, and the workflow executor's `agent -asserts-> claim`
+/// operator backfills them), any edge written over `POST /api/v1/edges`, and
+/// the workflow executor's `agent -asserts-> claim`
 /// attributions (no document, no countersign state behind them).
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CardCounts {

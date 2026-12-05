@@ -606,7 +606,7 @@ For the others, anything else is off.
 | `EPIGRAPH_MIGRATE_ON_BOOT` | off | `1`/`true`/`yes` → the server applies migrations at boot, on a short-lived pool on `MIGRATION_DATABASE_URL` (falling back to `DATABASE_URL` with a WARN, as `epigraph-migrate` does), closed before it serves. A migration DSN it cannot reach → exit 1, naming the variable; a failed migration panics. The DDL credential is then in the server's environment for as long as it runs, so the supported path is `epigraph-migrate`. |
 | `EPIGRAPH_MIGRATE_ALLOW_DB_AHEAD` | off | The deliberate-rollback opt-in, for any entry point that migrates (section 4). |
 | `EPIGRAPH_REQUIRE_SIGNATURES` | off | Enforces Ed25519 payload signatures on `POST /api/v1/submit/packet` only (section 7). |
-| `EPIGRAPH_API_SIGNING_KEY_FILE` | unset | A file holding the API's own 32-byte Ed25519 signing key, as 64 hex characters. The API attests the edges its routes write and the claims `POST /api/v1/claims` and `/api/v1/claims/batch` write with it. Unset → those edges and claims are written unsigned, logged once. Set but unusable → the server refuses to start. The module doc of `crates/epigraph-api/src/edge_signer.rs` covers rotation. |
+| `EPIGRAPH_API_SIGNING_KEY_FILE` | unset | A file holding the API's own 32-byte Ed25519 signing key, as 64 hex characters. The API attests the edges its routes write and the claims `POST /api/v1/claims` writes with it. Unset → those edges and claims are written unsigned, logged once. Set but unusable → the server refuses to start. The module doc of `crates/epigraph-api/src/edge_signer.rs` covers rotation. |
 | `EPIGRAPH_API_ALLOW_BORROWED_SIGNER` | unset | Set to exactly `1` to let the API start when `EPIGRAPH_API_SIGNING_KEY_FILE` holds a BORROWED key: one that is another agent's public key (the MCP server's, an author's), not a dedicated `epigraph-api-signer` agent's or an active `signing` row's. Unset, or any other value, refuses the boot with `is not a dedicated API signer agent`. Under the override the API signs its edges and claims as that agent and logs a WARNING naming the override. Not yet detected: a key that is ANOTHER agent's active `signing` row (for example the MCP server's separate signing key) is used as-is with no refusal and no warning, because the database does not tell the API's own provisioned signer from another server's; keep the API's key distinct from every other key. Backlog d03c7e78. |
 | `EPIGRAPH_API_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the edge verifier still admits its signing key (clamped to 1..=300). A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within the stop lead, logs an ERROR and stops the server; a revocation is seen at the next check, so a shorter interval narrows the window in which edges and claims carry a refused signature. Only read with `EPIGRAPH_API_SIGNING_KEY_FILE` set. |
 | `EPIGRAPH_WEBAUTHN_RP_ID`, `EPIGRAPH_WEBAUTHN_ORIGIN` | unset | The passkey relying party. Both unset → passkeys off, and the ceremonies answer 503. A partial or malformed configuration → exit 1. The RP id is effectively permanent: a passkey registered under one never asserts under another. |
@@ -1514,52 +1514,18 @@ given, and it skips two steps that the MCP submission tools (`submit_claim`,
 
 This split is intended: the gate and the seeding are MCP-side steps. A client
 that wants either one calls MCP or applies it before posting.
-`POST /api/v1/claims/batch` has the same contract.
 
-### `POST /api/v1/claims/batch`
+### `POST /api/v1/claims/batch` (removed)
 
-Each item goes through the same code as `POST /api/v1/claims`, on its own
-transaction, and the response ids name real rows.
+The route is no longer mounted (backlog b8f4cb10): a POST to it answers 405,
+because the path now matches `/api/v1/claims/:id`, which takes no POST. Post
+each claim to `POST /api/v1/claims` (with `if_not_exists: true` to make a
+re-run safe), or use the MCP `batch_submit_claims` tool.
 
-- An item may carry any `POST /api/v1/claims` field. An item without
-  `agent_id` is authored by the caller. `truth_value` is accepted as
-  `initial_truth`, but giving both is refused.
-- `if_not_exists: true` makes re-running a batch safe. Matched items return
-  the existing id with `was_created: false` and are counted in `existing`.
-- A matched item writes nothing. Its `AUTHORED`, `HAS_TRACE` (`trace_id`)
-  and `DERIVED_FROM` (`evidence_id`) edges and its "create" provenance row are
-  written only for a claim the call created. The same holds for
-  `POST /api/v1/claims` with `if_not_exists: true`. A client that wants new
-  evidence attached to an existing claim must link it with
-  `POST /api/v1/edges`.
-- Each failed item's result carries `status` (the code the single route
-  would return, for example 400 or 409) next to `error`.
-- The request needs an authenticated agent with `claims:write`, the same as
-  the single route.
-- No `ClaimSubmitted` event is published, the same as `POST /api/v1/claims`.
-  `start_webhook_dispatcher` is the only wired `EventBus` consumer, and
-  `GET /api/v1/events` reads the database, not the in-memory ring.
-- Once operator binding is armed (migration 122), the database checks each
-  item as it checks a single claim. An item that names an author the caller
-  may not write as, and any item from an unbound caller, is refused in its own
-  slot with 403 (`OPL01`/`OPL02`). The other items are unaffected.
-- An item's owner group is chosen as on the single route, from its
-  `visibility` and `group_id` (docs/tenancy/claim-visibility-controls.md).
-  `privacy_tier: "fully_private"` is refused in the item's slot with 400 and
-  writes nothing (backlog 900c2cb0): create the claim, then seal it through
-  the privatization seal flow (`POST /api/v1/admin/privatization/plans` in
-  `seal` mode, apply, `seal-manifest`, `seal-commit`; or
-  `epigraph-privatize seal`). Unlike the retired tier, which took a
-  client-encrypted body, this flow sends the plaintext to the server: until
-  the seal commits it is stored in `claims.content` and its search index and
-  sent to the embedding provider, as for any new claim, so a client that must
-  keep the text from the server should not create it here. Under an armed
-  binding, an allowlisted service
-  client's items owned by its personal group are refused with `OPL02`,
-  because that is not a group its operator writes. Fleet agents cannot call
-  this route over HTTP, because their token mint is refused.
-- A batch embeds its items one after another, so a large public batch can
-  take tens of seconds. The rate limiter counts the request, not its items.
+### `POST /api/v1/edges-staging/promote` (removed)
+
+The route is no longer mounted (404), and migration 394 drops the
+`edges_staging` table it read. Write an edge through `POST /api/v1/edges`.
 
 ### Absent, not blanked
 
@@ -1686,10 +1652,9 @@ crates/` finds no other production site):
 
 **Everything else publishes nothing**, so a subscriber does not hear about it:
 
-* `POST /api/v1/claims` (with or without `if_not_exists`) and
-  `POST /api/v1/claims/batch`;
+* `POST /api/v1/claims` (with or without `if_not_exists`);
 * every other HTTP write, for example edges, evidence, challenge resolution,
-  duplicate marking, staging promotion, ingestion, and `POST /api/v1/events`
+  duplicate marking, ingestion, and `POST /api/v1/events`
   (which writes the durable `events` table, not the bus);
 * **every MCP tool**. `epigraph-mcp` has no event bus (only `epigraph-api`
   depends on `epigraph-events`), so a claim created, challenged or superseded

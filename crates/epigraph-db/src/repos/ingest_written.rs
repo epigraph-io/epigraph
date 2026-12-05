@@ -40,7 +40,7 @@
 //!
 //! There is no privileged arm. A database login can set the setting itself, as
 //! it can write any row; the guarantee is against application callers (HTTP,
-//! MCP, the staged promote, any future edge writer), and the application layer
+//! MCP, any future edge writer), and the application layer
 //! refuses the key as well ([`crate::RESERVED_EDGE_PROPERTIES`]) so a caller
 //! gets a 400 rather than a database error.
 //!
