@@ -6238,6 +6238,36 @@ the commit that closes it. No block is open.
   `d020b941751e59019c46a284e6ff6d98` (185's body); any other value means 389 refuses (`55000`,
   nothing changed) and the migration run stops there. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **400**: `drop_praxis_tables` (backlog 79c0fb86). Drops the ten parked Praxis tables
+  (`praxis_access_log`, `praxis_agent_affiliations`, `praxis_claims`,
+  `praxis_compliance_requirements`, `praxis_conflict_scans`, `praxis_corroboration_targets`,
+  `praxis_counterfactuals`, `praxis_departments`, `praxis_interviews`,
+  `praxis_surfaced_topics`). This ledger never created them (the separate Praxis service's own
+  migrations did, on the deployed database only), and no code here names them; the operator decided
+  on 2026-12-04 to drop them after archiving every row offline with a count per table. One `DO`
+  block, nothing changed on any refusal: (a) for each table present, the session reads every row
+  (superuser, BYPASSRLS, row security off, or the owner of a table that does not FORCE it; 42501);
+  (b) `LOCK` ACCESS EXCLUSIVE every present table, then (c) each holds exactly its archived count
+  (`praxis_claims` 98, `praxis_conflict_scans` 30, `praxis_corroboration_targets` 1,
+  `praxis_departments` 8, `praxis_interviews` 28, the other five 0; 55000 naming every mismatch as
+  `<table> (found N, expected M)`); (d) `DROP TABLE IF EXISTS ... RESTRICT` children before parents
+  (conflict scans, counterfactuals, corroboration targets, agent affiliations, access log,
+  compliance requirements, claims, interviews, surfaced topics, departments). An absent table is
+  skipped, so on a database built from this ledger alone 400 is a no-op. Leaves 001's
+  `update_updated_at_column()` and 166's `epigraph_role_agent_write_check()`, which other tables
+  use. Sets `lock_timeout = '3s'`. Pinned by `epigraph-db/tests/praxis_tables_dropped.rs` (applies
+  on a fresh database; drops the ten, and any present subset, over stand-ins carrying their
+  inter-table foreign keys; refuses one row more in each of the ten and one fewer in a non-empty
+  one, and through the migrator leaves 400 unrecorded; refuses a session row security blinds; the
+  undo's check). Undo: `docs/runbooks/400-undo.sql`. The deployed shape of the tables (columns,
+  owners, grants, 166's triggers) is not reproducible from any file here, so the undo restores a
+  schema-only `pg_dump` of the ten taken BEFORE 400 runs, reloads the archived rows parents first,
+  then runs the file, which refuses (55000) unless all ten are back at the archived counts.
+  **Measure first**, right before the deploy: `SELECT count(*)` of each of the ten as a superuser
+  against the counts above (a difference makes 400 refuse, which stops the migration run there),
+  and the tables' owner (`DROP TABLE` needs it); then take the schema dump. **Deploy order:**
+  either order (no binary names the tables). **Applied to throwaway databases only, NOT to any
+  deployed database.**
 
 ## `-- no-transaction` migrations
 
