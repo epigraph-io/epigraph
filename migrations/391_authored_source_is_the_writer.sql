@@ -55,18 +55,24 @@
 --       `supersedes`) is excluded: since 185 its author is INHERITED from
 --       the retired claim, so an edge from it would credit the predecessor's
 --       author with a restatement it did not write;
---   (e) a SUPERSESSION'S ACT EDGE: `properties` carries `supersede_act`, the
---       target is a current claim this transaction inserted
---       (`created_at = now()`, the act's own INSERT) naming a `supersedes`
---       predecessor that is now retired, on a session with a principal. The
---       act records its ACTOR, which is the principal except on the MCP
---       `claims:admin` borrow, where the transaction is stamped with the
---       server's agent and the actor is the calling admin. The database
---       cannot see that caller, so this arm is only as tight as the
---       application's reservation of the `supersede_act` key
---       (`epigraph_db::RESERVED_EDGE_PROPERTIES`: every application surface
---       that writes caller edge properties refuses it). A recorded,
---       definer-written borrow arm is the follow-up that replaces it.
+--   (e) a SUPERSESSION'S ACT EDGE: `properties->>'supersede_act'` is
+--       `supersede_claim` (the custodial supersede runs on the maintenance
+--       session, arm a), the target is a current claim this transaction
+--       inserted (`created_at = now()`, the act's own INSERT) naming a
+--       `supersedes` predecessor that is retired and that this transaction
+--       updated (`updated_at = now()`; the act's retire sets it, and so does
+--       any other UPDATE of that row in the same transaction), on a session
+--       with a principal. The act records its ACTOR, which is the principal
+--       except on the MCP `claims:admin` borrow, where the transaction is
+--       stamped with the server's agent and the actor is the calling admin.
+--       The database cannot see that caller, so the arm cannot check the
+--       source: it is only as tight as the application's reservation of the
+--       `supersede_act` key (`epigraph_db::RESERVED_EDGE_PROPERTIES`: every
+--       application surface that writes caller edge properties refuses it).
+--       KNOWN GAP: a principal that supersedes a claim it writes can, by raw
+--       SQL in that same transaction, write the act edge from ANY agent. A
+--       recorded, definer-written borrow actor is the follow-up that
+--       replaces this arm (backlog 5fb527c4 stays open for it).
 --
 -- AUT02 is raised with SQLSTATE 42501 and a message that opens `AUT02: ` and
 -- names only the source and the principal (both the caller's own): never the
@@ -152,15 +158,17 @@ BEGIN
                    AND NOT COALESCE(NEW.properties ? 'supersede_act', false) THEN
                     RETURN NEW;
                 END IF;
-                -- (e) a supersession's act edge, onto the current successor
-                -- this transaction inserted, whose predecessor it retired.
-                IF COALESCE(NEW.properties ? 'supersede_act', false)
+                -- (e) a `supersede_claim` act edge, onto the current
+                -- successor this transaction inserted, naming a retired
+                -- predecessor this transaction updated.
+                IF COALESCE(NEW.properties ->> 'supersede_act' = 'supersede_claim', false)
                    AND v_principal IS NOT NULL
                    AND v_supersedes IS NOT NULL AND v_current
                    AND v_created = pg_catalog.now()
                    AND EXISTS (SELECT 1 FROM public.claims p
                                 WHERE p.id = v_supersedes
-                                  AND NOT COALESCE(p.is_current, true)) THEN
+                                  AND NOT COALESCE(p.is_current, true)
+                                  AND p.updated_at = pg_catalog.now()) THEN
                     RETURN NEW;
                 END IF;
             END IF;

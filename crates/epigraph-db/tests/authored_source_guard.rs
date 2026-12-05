@@ -372,6 +372,98 @@ async fn a_supersede_act_lands_on_a_borrowed_stamp_inside_a_savepoint(pool: PgPo
     release(app).await;
 }
 
+/// In one transaction on `conn` (rolled back): retire `predecessor` first
+/// when `retire_here`, INSERT a successor of it authored by `principal` in
+/// `group`, then an `AUTHORED` edge from `source` onto it carrying the act
+/// `marker`.
+async fn act_onto_a_fresh_successor(
+    conn: &mut sqlx::PgConnection,
+    (principal, group): (Uuid, Uuid),
+    (predecessor, retire_here): (Uuid, bool),
+    source: Uuid,
+    marker: &str,
+) -> Result<Uuid, sqlx::Error> {
+    let mut tx = conn.begin().await.expect("begin");
+    if retire_here {
+        let n = sqlx::query("UPDATE claims SET is_current = false WHERE id = $1 AND is_current")
+            .bind(predecessor)
+            .execute(&mut *tx)
+            .await
+            .expect("retire the predecessor in this transaction")
+            .rows_affected();
+        assert_eq!(n, 1, "PREMISE: the principal retires its own claim");
+    }
+    let successor: Uuid = sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, \
+                             owner_group_id, visibility, supersedes) \
+         VALUES ('a successor of an old retire', \
+                 sha256(gen_random_uuid()::text::bytea), 0.5, $1, $2, 'group', $3) \
+         RETURNING id",
+    )
+    .bind(principal)
+    .bind(group)
+    .bind(predecessor)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("PREMISE: the claims triggers admit the successor");
+    let r = insert(
+        &mut tx,
+        (source, "agent"),
+        successor,
+        "AUTHORED",
+        serde_json::json!({"tool": marker, "was_created": true, "supersede_act": marker}),
+    )
+    .await;
+    tx.rollback().await.expect("rollback");
+    r
+}
+
+/// Arm (e) is bound to the act that retired the predecessor: a principal that
+/// inserts a successor naming a claim retired in an EARLIER transaction (any
+/// earlier supersede leaves one) cannot hang an act-marked `AUTHORED` edge
+/// from another agent on it, and the custodial marker (written only on the
+/// maintenance session) is not admitted on an application session, even in
+/// the transaction that retired the predecessor. CONTROL:
+/// the same successor gets the principal's own act edge (arm b).
+///
+/// Red on the first 391 (arm e checked only that the predecessor is not
+/// current, and any `supersede_act` value): the forged act edge was written.
+/// Each new condition removed alone turns its own assertion red.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_edge_onto_a_successor_of_an_earlier_retire_is_refused(pool: PgPool) {
+    let (p, pg) = fixture::seed_agent_with_group(&pool, "aut-probe-principal").await;
+    let (v, _) = fixture::seed_agent_with_group(&pool, "aut-probe-victim").await;
+    let retired = fixture::seed_group_claim(&pool, p, pg, "a claim retired long ago").await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(retired)
+        .execute(&pool)
+        .await
+        .expect("retire it in an earlier transaction");
+    let current = fixture::seed_group_claim(&pool, p, pg, "a claim the principal retires").await;
+
+    let mut app = session(&pool, "epigraph_app", Some(p), &[pg]).await;
+    let r =
+        act_onto_a_fresh_successor(&mut app, (p, pg), (retired, false), v, "supersede_claim")
+            .await;
+    assert_aut02(&r, "an act edge from another agent onto a successor of an old retire");
+    // The custodial marker, on a successor of a claim retired in this very
+    // transaction (so only the marker value decides).
+    let r = act_onto_a_fresh_successor(
+        &mut app,
+        (p, pg),
+        (current, true),
+        v,
+        "custodial-supersede",
+    )
+    .await;
+    assert_aut02(&r, "the custodial marker on an application session");
+    let r =
+        act_onto_a_fresh_successor(&mut app, (p, pg), (retired, false), p, "supersede_claim")
+            .await;
+    assert_written(&r, "(b) the principal's own act edge");
+    release(app).await;
+}
+
 /// The guard reads the target as the caller: on a claim the session cannot
 /// read, an edge from the claim's real author and one from a stranger get the
 /// same AUT02 text (the source id masked), so the guard discloses nothing

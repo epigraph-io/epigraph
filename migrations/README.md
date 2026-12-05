@@ -6133,11 +6133,14 @@ the commit that closes it. No block is open.
   naming no `supersedes`, by an edge without the act marker (REST `POST /api/v1/claims` writes a
   public claim's edge after its commit on the unstamped pool, and a delegated packet is stamped
   with the token's principal while the packet names its author; neither is principal equality),
-  or (e) a supersession's act edge (`properties ? 'supersede_act'`) onto a current successor this
-  transaction inserted (`created_at = now()`) whose predecessor is retired, on a stamped session:
-  the MCP `claims:admin` borrow stamps the server's agent while the act records the calling
-  admin, which the database cannot see, so this arm is as tight as the application's
-  reservation of the `supersede_act` key; a recorded borrow arm is the follow-up. Otherwise
+  or (e) a supersession's act edge (`properties->>'supersede_act' = 'supersede_claim'`) onto a
+  current successor this transaction inserted (`created_at = now()`) naming a retired predecessor
+  this transaction updated (`updated_at = now()`), on a stamped session: the MCP `claims:admin`
+  borrow stamps the server's agent while the act records the calling admin, which the database
+  cannot see, so this arm does not check the source and is as tight as the application's
+  reservation of the `supersede_act` key. Known gap: a principal superseding a claim it writes
+  can, by raw SQL in that transaction, write the act edge from any agent; a recorded,
+  definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open). Otherwise
   `AUT02` (42501; `refusal_codes.rs`, `Answer::Guard(Authority)`: REST 403, MCP the coded text),
   naming only the principal and the source. The claim is read as the caller, so a claim it cannot
   see is never compared. INSERT only. Existing rows are untouched; to measure edges a generic
