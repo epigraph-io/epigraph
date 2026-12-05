@@ -370,8 +370,12 @@ not selected by `find_claims_needing_embeddings` (so `embed_backfill`) or by
 workflows leg. The `live_missing` audit below does not count them. KNOWN GAP:
 migration 375's outbox trigger does not read the flag, so an opted-out ingest
 still enqueues one `embedding_generation` job per plan claim at commit, and a
-drain whose provider owns `claims.embedding` embeds them; closing it needs a
-migration that re-states the trigger. A declared-tenancy (`tenancy`) ingest that does
+drain whose provider owns `claims.embedding` embeds them. Either of two
+changes closes it: a migration that re-states the trigger to skip an opted-out
+plan, or a drain-side skip (`ClaimEmbeddingJobService` completing such a job
+without a provider call, as it does for an `already_embedded` claim; a text
+read that answers nothing would FAIL the job instead, and turn every drain run
+red). A declared-tenancy (`tenancy`) ingest that does
 embed stores through the claims' known author
 (`workflow_ingest::store_ingest_embedding`), because the embedder's
 public-reader path cannot resolve a group-private claim's author.
