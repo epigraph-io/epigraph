@@ -6118,6 +6118,41 @@ the commit that closes it. No block is open.
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
   names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+- **388**: `prompt_snapshot_group_scope` (backlog 699e4d60). A non-admin operator reads only the
+  prompt snapshots of groups it writes; admins read all. (1) `agent_prompt_snapshots.group_id uuid
+  NULL`, FK to `groups(id)` ON DELETE RESTRICT, partial index `idx_agent_prompt_snapshots_group_id`;
+  NULL = the host named no group (every row written before 388). (2) 161's
+  `epigraph_agent_prompt_snapshots_guard()` re-stated: a recorded group never changes or clears
+  (55000); NULL to a group is allowed. (3) 195's `epigraph_register_agent_identity` re-stated
+  (signature, owner, ACL unchanged): the snapshot document may carry `group_id` (absent or null =
+  unknown; a uuid string naming no group, or anything else, is 22023 with nothing written); a new
+  snapshot records it, a group-less snapshot of the same state takes it once, a recorded one is kept;
+  recording a group, or a host naming a group other than the recorded one (kept), writes the audit
+  row (`group_id` = the stored group, `group_sent`, `group_recorded`, `group_mismatch`). `IdentityRegistration`
+  gains `group_id: Option<Uuid>`, sent only when `Some`. (4) The three request-path readers (161
+  `epigraph_agent_prompt_history`, 268 `epigraph_agent_prompt_history_meta`, 276
+  `epigraph_agent_prompt_history_blob`) re-stated with one filter on the snapshot for a non-admin:
+  `v_admin OR public.epigraph_operator_writes_group(v_principal, s.group_id)` (false for a NULL
+  group). Gate, AID06, per-member readable mark and walk unchanged; a readable member whose snapshots
+  are all filtered is listed with no snapshot, and a file named only by a filtered snapshot is not
+  served. (5) `epigraph_maintenance` gets UPDATE on `group_id` (the registration runs as it; also the
+  operator's backfill path). The migration refuses 55000 unless each of the five bodies has the md5
+  it was written from. Not changed: 199's `epigraph_agent_prompt_snapshot_at` and 366's
+  `epigraph_paper_ingest_records` (snapshot id, model, prompt hash and time; no folder, no file).
+  Pinned by
+  `epigraph-db/tests/prompt_snapshot_group_scope.rs` (each reader on an app-role session: A only for
+  the operator who writes A and only reads B, all for an admin, AID06 for a stranger; a member with
+  only hidden snapshots; the registration's record, fill-once, keep and refusals; the guard; the md5
+  precondition; the undo) and `epigraph-api/tests/agent_prompt_history_route.rs`
+  (`a_non_admin_operator_reads_only_snapshots_of_groups_it_writes`). Undo:
+  `docs/runbooks/388-undo.sql` (restores the five bodies, drops the column and every recorded
+  group). **Deploy order:** migrate before any host that sends `group_id`. **Operator-visible:**
+  from the moment 388 applies every existing snapshot has no group, so a non-admin operator's
+  prompt-history listing shows no snapshots and every file read is a 404. Once the host sends each
+  folder's group, re-registering fills only the snapshot of the identity's CURRENT state per folder;
+  every older snapshot stays NULL (admins only) until an operator backfills `group_id` on the
+  maintenance DSN, so restoring history needs that backfill. **Applied to throwaway databases only,
+  NOT to any deployed database.**
 - **389**: public `supersede_borrow_binds_the_caller` (backlog 199f9c76). The MCP server's
   `claims:admin` borrow (`supersede_claim` on a claim whose owning group the caller does not write)
   runs the act on a transaction stamped as the server's own agent, so 185's claims trigger bound
