@@ -794,7 +794,10 @@ pub async fn assess_claim(
     }
 
     // ── 9. Generate embedding ────────────────────────────────────────────
-    let embedded = if let Some(ref embedding_service) = state.embedding_service {
+    // Only the provider that owns claims.embedding embeds here (backlog
+    // 211bd623): a mock or Jina process skips the provider call, where
+    // before it embedded and then had the store refused by the backstop.
+    let embedded = if let Some(embedding_service) = state.storing_embedding_service() {
         match embedding_service.generate_query(&claim_content).await {
             Ok(embedding) => {
                 let pgvector_str = epigraph_db::pgvector_literal(&embedding);

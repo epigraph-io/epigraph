@@ -225,8 +225,11 @@ async fn embed_new_challenge(
     id: Uuid,
     content: &str,
 ) {
-    let Some(embedder) = state.embedding_service() else {
-        tracing::debug!(claim_id = %id, "no embedding service; challenge not embedded");
+    // The storing accessor (backlog 211bd623): a non-owning provider makes no
+    // provider call here, where `store_claim_embedding_as` would refuse its
+    // vector anyway.
+    let Some(embedder) = state.storing_embedding_service() else {
+        tracing::debug!(claim_id = %id, "no embedding service that may store claim vectors; challenge not embedded");
         return;
     };
     let embedding = match embedder.generate(content).await {
