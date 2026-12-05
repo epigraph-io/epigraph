@@ -3043,8 +3043,13 @@ fn extracts_uuid_and_pr_references() {
 fn server_accepts(packet: &EpistemicPacket, signer: &AgentSigner) -> bool {
     // The request body as bytes, parsed the way axum's `Json` parses it.
     let wire = serde_json::to_vec(packet).expect("client packet serializes");
+    server_accepts_wire(&wire, signer)
+}
+
+/// [`server_accepts`] on a request body as it went over the wire.
+fn server_accepts_wire(wire: &[u8], signer: &AgentSigner) -> bool {
     let server: epigraph_api::routes::submit::EpistemicPacket =
-        serde_json::from_slice(&wire).expect("server parses the client packet");
+        serde_json::from_slice(wire).expect("server parses the client packet");
     let canonical = server.signable_bytes().expect("canonical bytes");
     let Ok(sig) = <[u8; 64]>::try_from(hex::decode(&server.signature).unwrap()) else {
         return false;
@@ -3257,4 +3262,178 @@ fn the_key_files_agent_is_read_from_the_public_key_lookup() {
     let err = agent_id_from_key_lookup(&none).unwrap_err();
     assert!(err.contains("no registered agent"), "{err}");
     assert!(agent_id_from_key_lookup(&serde_json::json!({"items": [{"id": "x"}]})).is_err());
+}
+
+// -------------------------------------------------------------------------
+// run_pr_ingest end to end against a stub API (review of 7d9e60c6): the PR
+// node `run_pr_ingest` actually SENDS is the one that must verify, so a call
+// site that drops the held key fails here even though `pr_node_packet` is
+// right.
+// -------------------------------------------------------------------------
+
+/// A throwaway git repository with two commits; `HEAD~1..HEAD` is one PR's
+/// range. Host git config is kept out (no signing, no hooks, no identity).
+struct ScratchRepo(std::path::PathBuf);
+
+impl ScratchRepo {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("ingest-git-pr-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Self(dir);
+        repo.git(&["init", "-q"]);
+        for (file, msg) in [
+            ("a.txt", "feat(cli): first change"),
+            ("b.txt", "fix(cli): second change"),
+        ] {
+            std::fs::write(repo.0.join(file), msg).unwrap();
+            repo.git(&["add", file]);
+            repo.git(&["commit", "-q", "-m", msg]);
+        }
+        repo
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.0)
+            .args([
+                "-c",
+                "user.name=Probe Author",
+                "-c",
+                "user.email=probe@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// Write a file in the scratch directory (outside the work tree's commits).
+    fn key_file(&self, name: &str, text: &str) -> std::path::PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+impl Drop for ScratchRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pr_ingest_args(repo: &ScratchRepo, endpoint: String, orchestrator_id: Uuid) -> Args {
+    Args {
+        repo: repo.0.clone(),
+        endpoint,
+        agent_key: "generate".into(),
+        dry_run: false,
+        since: None,
+        limit: None,
+        enricher: EnricherMode::Noop,
+        token: None,
+        pr_mode: true,
+        repo_slug: Some("epigraph-io/epigraph".into()),
+        pr_number: Some(4242),
+        pr_title: Some("fix(cli): sign the PR node".into()),
+        pr_body: Some("Signs the PR node.".into()),
+        merge_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        merged_at: Some("2026-12-05T12:00:00Z".into()),
+        pr_author: Some("someone".into()),
+        rev_range: Some("HEAD~1..HEAD".into()),
+        orchestrator_id: Some(orchestrator_id),
+        author_key_file: Some(repo.key_file("author.key", &"a5".repeat(32))),
+        orchestrator_key_file: Some(repo.key_file("orchestrator.key", &"5a".repeat(32))),
+    }
+}
+
+/// A stub of the routes `run_pr_ingest` calls. The public-key lookup answers
+/// with `lookup` for the test orchestrator key.
+async fn stub_api(lookup: wiremock::ResponseTemplate) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .and(query_param(
+            "public_key",
+            hex::encode(test_orchestrator_signer().public_key()),
+        ))
+        .respond_with(lookup)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/agents"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": Uuid::new_v4(), "public_key": "00"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/submit/packet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "claim_id": Uuid::new_v4(), "truth_value": 0.5, "was_duplicate": false
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/edges"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/claims"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// The bodies of the PR-node packets the run submitted.
+async fn submitted_pr_nodes(server: &wiremock::MockServer) -> Vec<Vec<u8>> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/v1/submit/packet")
+        .filter(|r| {
+            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            v["claim"]["labels"]
+                .as_array()
+                .is_some_and(|l| l.iter().any(|x| x == "node:pr"))
+        })
+        .map(|r| r.body)
+        .collect()
+}
+
+#[tokio::test]
+async fn run_pr_ingest_submits_the_pr_node_signed_by_the_held_orchestrator_key() {
+    let orchestrator_id = Uuid::new_v4();
+    let server = stub_api(
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"items": [{"id": orchestrator_id}], "total": 1})),
+    )
+    .await;
+    let repo = ScratchRepo::new();
+    run_pr_ingest(&pr_ingest_args(&repo, server.uri(), orchestrator_id))
+        .await
+        .expect("the PR ingest runs against the stub");
+
+    let nodes = submitted_pr_nodes(&server).await;
+    assert_eq!(nodes.len(), 1, "one PR node is submitted");
+    let v: serde_json::Value = serde_json::from_slice(&nodes[0]).unwrap();
+    assert_eq!(v["claim"]["agent_id"], orchestrator_id.to_string());
+    assert_ne!(v["signature"], "0".repeat(128), "no placeholder signature");
+    assert!(
+        server_accepts_wire(&nodes[0], &test_orchestrator_signer()),
+        "the PR node as sent must pass require_packet_signatures verification"
+    );
 }
