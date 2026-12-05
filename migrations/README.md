@@ -6243,7 +6243,12 @@ the commit that closes it. No block is open.
   `evidence.blob_hash bytea NULL`, `CHECK (blob_hash IS NULL OR octet_length(blob_hash) = 32)`
   (`evidence_blob_hash_is_blake3`): the raw BLAKE3 digest of the blob's bytes, NULL when the row
   names none (every existing row). A content address only: nothing checks it against the blob
-  store. Catalog-only `ADD COLUMN`; the CHECK's validation scan runs under `lock_timeout = '5s'`.
+  store. Catalog-only `ADD COLUMN`, but the CHECK is validated in the same `ALTER`: one sequential
+  scan of `evidence` (every row NULL, so it cannot fail) while the ALTER holds ACCESS EXCLUSIVE,
+  which blocks every read and write of `evidence` for the scan's length. `lock_timeout = '5s'`
+  bounds only the WAIT for that lock, not the scan. Not added `NOT VALID`: no public constraint may
+  stay unvalidated (`tenancy_required.rs`), and validating it in the same transaction would scan
+  under the same lock. **Measure before deploying:** `pg_relation_size('public.evidence')`.
   No index, function, trigger, policy or grant (table-level privileges and tier-A row security
   bound the column unchanged). Pinned by `epigraph-db/tests/evidence_blob_hash_397.rs` (the
   column's shape, a pre-397 row reads NULL, a 32-byte digest is stored and any other width is
