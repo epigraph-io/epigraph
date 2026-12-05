@@ -6118,6 +6118,24 @@ the commit that closes it. No block is open.
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
   names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+- **394**: `drop_edges_staging` (backlog b8f4cb10). Drops `edges_staging` (001), the review
+  queue an external matching script filled and whose one in-tree reader,
+  `POST /api/v1/edges-staging/promote` (`routes/crud.rs::promote_staged_edges`), is removed by
+  the same change (with `POST /api/v1/claims/batch`). Guards (55000, nothing changed): the table
+  has no row level security (001 gave it none, so the count below sees every row), and it is
+  EMPTY, counted under an ACCESS EXCLUSIVE lock held to commit. Then `DROP TABLE ... RESTRICT`
+  (no foreign key, view, policy, function body or `tenancy_exempt` row names it), which takes
+  its indexes, its CHECK, 166's `role_agent_write_check` trigger, its comment and its grants. A
+  database without the table passes and the drop is a no-op. Pinned by
+  `epigraph-db/tests/edges_staging_dropped_394.rs` (absent on the full chain; a staged row makes
+  394 refuse with the table, the row and the catalog unchanged and no ledger row; the emptied
+  table drops and nothing else does; the undo twice against the catalog below 394, including the
+  trigger, grants, owner and comment; 394 re-applies). Undo: `docs/runbooks/394-undo.sql`
+  re-creates the table EMPTY in its 001 shape with the trigger and the migrated-from-empty grants.
+  **Measure first:** `SELECT count(*) FROM edges_staging;` on the deployed database (any row
+  refuses 394; export or rule on them first). **Deploy order:** migrate, then deploy the binary;
+  an older binary boots on the migrated schema and its promote route answers 500 (42P01) until
+  replaced. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
