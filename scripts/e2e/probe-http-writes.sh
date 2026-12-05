@@ -227,10 +227,12 @@ if want propagate; then
   }
   bp owner/own-factor "$T_OWNER" "$P2"
   # A factor naming an id that is not a claim (`factors.variable_ids` has no
-  # foreign key): it is not loaded (backlog 073d24a3; it names no edge either,
-  # backlog afc304eb), and the apply still writes the real claims.
+  # foreign key): it is not loaded (backlog 073d24a3), and the apply still
+  # writes the real claims. It is keyed to a readable edge of its own, so the
+  # not-a-claim check is the ONLY reason it is refused (a row naming no edge
+  # would be refused for that alone, backlog afc304eb).
   q "UPDATE claims SET pignistic_prob = 0.9 WHERE id = '$P1'; UPDATE claims SET pignistic_prob = 0.2 WHERE id = '$P2'" >/dev/null
-  q "INSERT INTO factors (factor_type, variable_ids, potential) VALUES ('evidential_support', ARRAY['$P2', gen_random_uuid()]::uuid[], '{\"strength\":0.9}')" >/dev/null
+  q "WITH e AS (INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) VALUES ('$P2', 'claim', '$P1', 'claim', 'elaborates') RETURNING id) INSERT INTO factors (factor_type, variable_ids, potential, properties) SELECT 'evidential_support', ARRAY['$P2', gen_random_uuid()]::uuid[], '{\"strength\":0.9}', jsonb_build_object('source_edge_id', e.id) FROM e" >/dev/null
   bp owner/own+stale-factor "$T_OWNER" "$P2"
   # A second factor into a STRANGER's claim: the owner cannot write it.
   S1="$(claim "$STRANGER" public "$STRANGER_G" bp-stranger)"
