@@ -165,7 +165,14 @@ async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
 /// The fixture claims' authored truth. NOT 0.5: at 0.5 the truth-value seed
 /// is the vacuous BBA, which `ds_auto` does not file, so a 0.5 fixture would
 /// hide the seed BBA the first evidence attach files under the author.
-const SEED_TRUTH: f64 = 0.8;
+/// Also BELOW what the operated agent's supporting evidence carries: the seed
+/// is filed under the human, the evidence under its operated agent, and
+/// across agents of one human the fold keeps the stronger of two supports
+/// (the same-human rule's cautious combine). At 0.8 the seed is m(true) =
+/// 0.6, which outweighs the evidence's 0.9 strength after the
+/// `agent_assessment` discount (0.6 x 0.9 = 0.54), so the truth would not
+/// move; at 0.7 the seed is m(true) = 0.4 and the evidence moves it.
+const SEED_TRUTH: f64 = 0.7;
 
 /// A group-visible claim owned by `group`, authored by `agent`, labelled
 /// `backlog`, `truth_value = SEED_TRUTH`.
