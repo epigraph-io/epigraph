@@ -2180,6 +2180,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          through the epigraph_my_bug_reports definer and by the maintenance-DSN theme scripts",
     ),
     (
+        "claim_withdrawals",
+        "migration 395 (backlog 83f392fd): which claims an operator withdrew, by whom and \
+         why; REVOKE ALL from epigraph_app, written and read only by the epigraph-operator \
+         withdraw verbs on the maintenance DSN",
+    ),
+    (
         "mass_function_masses_writes",
         "migration 250 (backlog a278f16d): which transaction last wrote each mass function's \
          masses; REVOKE ALL from epigraph_app, written by the masses-write trigger definer and \

@@ -117,6 +117,17 @@
 //!   frame a real claim's BBA, a factor, a child frame, a cached belief or an
 //!   edge still depends on. Audited (`operator.frames_deleted`).
 //!
+//! And a claim retirement (backlog 83f392fd; migration 395; see
+//! [`withdraw_claims`]):
+//!
+//! * `withdraw-claims` — retire listed claims as WITHDRAWN (no successor, no
+//!   `supersedes` link): each current claim is retired through the
+//!   deprecation helper, gets a `claim_withdrawals` record, and is made inert
+//!   (its outgoing edges' live BBAs on current claims removed, the holders
+//!   re-derived), dry run by default, with a manifest and an audit row
+//!   (`operator.claims_withdrawn`); `withdraw-claims-reverse` revives exactly
+//!   what a manifest's run withdrew.
+//!
 //! And keyless team groups (migration 164; see [`team_group`]):
 //!
 //! * `create-group --kind team --name N --admin <person>` — a group with no
@@ -273,6 +284,7 @@ pub mod split_paper;
 pub mod system_agent;
 pub mod tables;
 pub mod team_group;
+pub mod withdraw_claims;
 pub mod workflow_submitter;
 pub mod write_scopes;
 
