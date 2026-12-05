@@ -699,8 +699,9 @@ pub const BORROW_ACTOR_GUC: &str = "epigraph.borrow_actor_id";
 /// connection not in a transaction is an error, before anything is written.
 ///
 /// # Errors
-/// [`DbError::QueryFailed`] if either statement fails, or if the value did
-/// not survive to the second statement (`tx` is not in a transaction).
+/// [`DbError::QueryFailed`] if either statement fails;
+/// [`DbError::Refused`] (`State`) if the value did not survive to the second
+/// statement (`tx` is not in a transaction).
 pub async fn stamp_borrow_actor(tx: &mut PgConnection, actor: uuid::Uuid) -> Result<(), DbError> {
     let actor = actor.to_string();
     sqlx::query("SELECT set_config($1, $2, true)")
@@ -715,12 +716,14 @@ pub async fn stamp_borrow_actor(tx: &mut PgConnection, actor: uuid::Uuid) -> Res
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
     if observed.as_deref() != Some(actor.as_str()) {
-        return Err(DbError::QueryFailed {
-            source: sqlx::Error::Protocol(format!(
+        // State: the connection is not in a transaction, so the setting is gone.
+        return Err(DbError::Refused {
+            kind: crate::RefusalKind::State,
+            message: format!(
                 "{BORROW_ACTOR_GUC} did not survive to a second statement: the borrowed \
                  write is not in a transaction, so its caller would not be bound; nothing \
                  was written"
-            )),
+            ),
         });
     }
     Ok(())
