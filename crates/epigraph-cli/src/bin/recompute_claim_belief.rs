@@ -27,15 +27,16 @@
 //! A claim with no owner frame is left as it was (no BBA, only ingest
 //! templates, or a compound), with one exception (backlog 8b3401d2): a claim
 //! whose last cache-owning BBA was RETRACTED, and which still holds a cache,
-//! gets the explicit vacuous cache the retraction gives it today (ruling
-//! R-80: Bel 0, Pl 1, BetP .5 on `binary_truth`, `not_enough_info`; never
-//! NULL), through `epigraph_engine::bba_retract::vacate_if_last_owner_input_retracted`.
+//! gets the explicit vacuous cache the retraction gives it today (Bel 0,
+//! Pl 1, BetP .5 on `binary_truth`, `not_enough_info`; never NULL), through
+//! `epigraph_engine::bba_retract::vacate_if_last_owner_input_retracted`.
 //! That repairs a claim retracted before the retract path learned to vacate,
 //! which otherwise keeps serving the retracted fold. It is recorded in the
-//! wave file like any other change, so `restore_belief_cache` undoes it, and
-//! counted on the `vacated:` line. A claim that never had cache-owning input
-//! (the residue), and one whose cache is already the vacuous value, are not
-//! vacated here.
+//! wave file like any other change, so `restore_belief_cache` puts the
+//! recorded cache columns back (not `open_world_mass`, which no wave record
+//! carries), and counted on the `vacated:` line. A claim that never had
+//! cache-owning input (the residue), and one whose cache is already the
+//! vacuous value, are not vacated here.
 //!
 //! Reads claim_ids from a file (one UUID per line) or `--stdin`, or takes them
 //! from the belief recompute queue (`--from-queue`, below).
@@ -689,9 +690,9 @@ fn finish(
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "done: {} claims recomputed across {} (claim, frame) writes, {} vacated (last \
-         cache-owning BBA retracted; explicit vacuous cache, ruling R-80), {} had no recomputable \
-         input (no BBA, only ingest templates, a compound, or already vacuous; cache left as it \
-         was), {} errors (of {})",
+         cache-owning BBA retracted; explicit vacuous cache), {} had no recomputable input (no \
+         BBA, only ingest templates, a compound, or already vacuous; cache left as it was), {} \
+         errors (of {})",
         tally.claims_with_work.load(Ordering::Relaxed),
         tally.frame_writes.load(Ordering::Relaxed),
         tally.claims_vacated.load(Ordering::Relaxed),

@@ -156,7 +156,7 @@ pub async fn refresh_cache_after_retract(
     })
 }
 
-/// The ruling R-80 vacate, for a claim that a recompute just left alone
+/// The retract-time vacate, for a claim that a recompute just left alone
 /// because it has no cache-owner frame, when that is because its last
 /// cache-owning BBA was RETRACTED (backlog 8b3401d2): the retract-time
 /// vacate of [`refresh_cache_after_retract`], applied later. A claim whose
@@ -239,7 +239,7 @@ fn is_vacuous_cache(cache: &epigraph_db::repos::compound_valuation::AtomCache) -
         && cache.mass_on_missing.is_some_and(|m| near(m, 0.0))
 }
 
-/// The R-80 vacate write both retraction paths share: the claim's last
+/// The vacate write both retraction paths share: the claim's last
 /// cache-owning BBA is retracted and no owner is left, so its cache takes
 /// the explicit vacuous value through [`edge_factor::vacate_atom_cache`]'s
 /// refusal ladder, logged when the cache took it. Returns whether it did.

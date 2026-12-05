@@ -38,8 +38,8 @@ pub struct ClaimRecompute {
     /// template-only rows; the cache was left as it was unless `vacated`.
     pub recomputed: bool,
     /// The claim had no owner frame because its last cache-owning BBA was
-    /// retracted, and its cache took the explicit vacuous value (ruling R-80,
-    /// `epigraph_engine::bba_retract::vacate_if_last_owner_input_retracted`,
+    /// retracted, and its cache took the explicit vacuous value
+    /// (`epigraph_engine::bba_retract::vacate_if_last_owner_input_retracted`,
     /// backlog 8b3401d2). Never with `recomputed`; never for a cache that
     /// already held the vacuous value.
     pub vacated: bool,
@@ -130,7 +130,7 @@ pub async fn recompute_claim_recorded_in(
             .await
             .map_err(Claim)?;
     // A claim left alone for want of an owner frame, because its last
-    // cache-owning BBA was retracted, gets the R-80 vacate here: inside this
+    // cache-owning BBA was retracted, gets the retract-time vacate here: inside this
     // transaction and before the cache is read back, so the record below
     // carries it (`before` the retracted fold, `written` the vacuous value).
     let vacated = !recomputed

@@ -1215,8 +1215,8 @@ async fn a_snapshot_run_records_its_operator_opt_outs_beside_the_wave_file(pool:
 // ── a claim whose last BBA was retracted (backlog 8b3401d2) ─────────────────
 
 /// Retract every live BBA `source` holds on `claim` the way a retraction
-/// before ruling R-80 left it: the row is retracted and the claim's cache is
-/// NOT touched (the retract-time vacate did not exist yet).
+/// before the retract-time vacate left it: the row is retracted and the
+/// claim's cache is NOT touched.
 async fn retract_from(pool: &PgPool, claim: Uuid, source: Uuid) {
     let n = sqlx::query(
         "UPDATE mass_functions SET retracted_at = now(), retracted_by = $2, \
