@@ -4,8 +4,9 @@
 //! `POST /api/v1/claims/publicize`, `PUT /api/v1/agents/me/default-group` and
 //! (migration 209) `PUT /api/v1/agents/:id/default-group`,
 //! each on a transaction stamped from the caller as `epigraph_app`
-//! (`connect_downgraded_for_tests`), and (migration 215) the publicize refold
-//! of the published claim's cached belief. The raw `db_pool` is the harness
+//! (`connect_downgraded_for_tests`), (migration 215) the publicize refold
+//! of the published claim's cached belief, and (migration 396)
+//! `POST /api/v1/claims/narrow`. The raw `db_pool` is the harness
 //! superuser, used only to seed and to read state back.
 #![cfg(feature = "db")]
 
@@ -707,4 +708,66 @@ async fn share_a_selection_over_http_with_a_dry_run(pool: PgPool) {
         .collect();
     named.sort();
     assert_eq!(named, ra);
+}
+
+/// `POST /api/v1/claims/narrow` (migration 396): a person narrows their own
+/// team claim to private when no reader loses it (200, `no_reader_loses`);
+/// once a teammate reads the team, the same narrowing of another such claim is
+/// 403 SHR11 with nothing changed; a `to` other than group / private is 400.
+#[sqlx::test(migrations = "../../migrations")]
+async fn narrow_over_http_admits_no_reader_losing_and_refuses_shr11(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-narrow").await;
+    let (h, home) = fixture::seed_human_operator(&pool, "http-narrow-person").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "http-narrow-bob").await;
+    add_member(&pool, t, h, "admin").await;
+    let post = |content: &'static str| {
+        let body = claim_body(h, content, json!({"group_id": t}));
+        async move {
+            let (status, body) = send(addr, reqwest::Method::POST, "/api/v1/claims", h, body).await;
+            assert!(status == 200 || status == 201, "{status} {body}");
+            body["id"].as_str().expect("id").parse::<Uuid>().unwrap()
+        }
+    };
+
+    let solo = post("http narrow solo").await;
+    let (status, body) = send(
+        addr,
+        reqwest::Method::POST,
+        "/api/v1/claims/narrow",
+        h,
+        json!({"claim_ids": [solo], "to": "private", "reason": "not ready"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["results"][0]["outcome"], "narrowed", "{body}");
+    assert_eq!(
+        body["results"][0]["admitted_by"], "no_reader_loses",
+        "{body}"
+    );
+    assert_eq!(tenancy(&pool, solo).await, ("group".to_string(), home));
+
+    add_member(&pool, t, bob, "reader").await;
+    let read_by_bob = post("http narrow with a reader").await;
+    let (status, body) = send(
+        addr,
+        reqwest::Method::POST,
+        "/api/v1/claims/narrow",
+        h,
+        json!({"claim_ids": [read_by_bob], "to": "private", "reason": "not ready"}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.to_string().contains("SHR11"), "{body}");
+    assert_eq!(tenancy(&pool, read_by_bob).await, ("group".to_string(), t));
+
+    let (status, body) = send(
+        addr,
+        reqwest::Method::POST,
+        "/api/v1/claims/narrow",
+        h,
+        json!({"claim_ids": [read_by_bob], "to": "nowhere", "reason": "x"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
 }

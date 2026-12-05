@@ -1,0 +1,630 @@
+//! A person narrows the visibility of their OWN claims (migration 396,
+//! backlog c83619e4) on the APPLICATION ROLE.
+//!
+//! Every server here is built from ONE `ScopedPool` downgraded to `epigraph_app`
+//! (NOSUPERUSER, NOBYPASSRLS), and every "who can read it" question is asked on
+//! a connection of that pool stamped as the reader. Seeding runs on the
+//! superuser pool.
+//!
+//! What is pinned (the backlog item's DONE list, then the guards around it):
+//! * a person's narrowing of their own claim that removes no reader
+//!   (`readers_losing = 0`) is admitted;
+//! * a narrowing that removes a reader, outside any undo window, is refused
+//!   with SHR11 and changes nothing (no window at all, and a window the
+//!   settings row closed);
+//! * inside the undo window of the caller's OWN share or publicize, the same
+//!   narrowing is admitted, and the reader it removes no longer reads the
+//!   claim, its evidence or an edge on that evidence;
+//! * another agent's claim is refused, and so is an operated agent narrowing
+//!   its human's claim;
+//! * the window cannot be forged: an application session may not write the
+//!   acts' audit rows itself;
+//! * inside the window, a claim someone outside the narrower audience has
+//!   built on since the act is refused with SHR13 (ruling R8).
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+mod common;
+use common::*;
+
+use epigraph_auth::{AuthContext, ClientType};
+use epigraph_core::ClaimId;
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode};
+use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools::claims::submit_claim;
+use epigraph_mcp::tools::visibility::{narrow_claims, publicize_claims, share_claims_with_team};
+use epigraph_mcp::types::{
+    NarrowClaimsParams, PublicizeClaimsParams, ShareClaimsWithTeamParams, SubmitClaimParams,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+struct AppRole {
+    server: EpiGraphMcpFull,
+    scoped: ScopedPool,
+}
+
+async fn app_role(pool: &PgPool) -> AppRole {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: every arm here is vacuous"
+    );
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let server = build_scoped_test_server(plain, scoped.clone());
+    server.server_agent_id().await.expect("server agent");
+    AppRole { server, scoped }
+}
+
+fn token(agent: Uuid) -> AuthContext {
+    AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: ClientType::Human,
+        scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+async fn viewer(pool: &PgPool, agent: Uuid) -> Viewer {
+    Viewer::resolve(pool, agent).await.expect("resolve")
+}
+
+/// A keyed TEAM group (kind 'team' carries a 32-byte key), with no members.
+async fn team(pool: &PgPool, label: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let key: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, $2, 'did:epigraph:test-team:' || $1::text, $3, 'team')",
+    )
+    .bind(id)
+    .bind(label)
+    .bind(&key)
+    .execute(pool)
+    .await
+    .expect("seed team");
+    id
+}
+
+async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+fn submit(content: &str, visibility: &str, group: Option<Uuid>) -> SubmitClaimParams {
+    SubmitClaimParams {
+        content: content.to_string(),
+        methodology: "direct_observation".to_string(),
+        evidence_data: format!("evidence for {content}"),
+        evidence_type: "empirical".to_string(),
+        confidence: 0.8,
+        source_url: None,
+        reasoning: None,
+        labels: vec![],
+        novelty_threshold: Some(0.0),
+        visibility: Some(visibility.to_string()),
+        group_id: group.map(|g| g.to_string()),
+        dataset: None,
+    }
+}
+
+/// `agent` submits; the new claim's id.
+async fn write_as(pool: &PgPool, s: &AppRole, agent: Uuid, params: SubmitClaimParams) -> Uuid {
+    let body = submit_claim(
+        &s.server,
+        &viewer(pool, agent).await,
+        params,
+        Some(&token(agent)),
+    )
+    .await
+    .map(|r| first_text(&r))
+    .expect("submit");
+    parse_uuid_field(&body, "claim_id")
+}
+
+/// `(visibility, owner_group_id)` as stored.
+async fn tenancy(pool: &PgPool, table: &str, id: Uuid) -> (String, Uuid) {
+    sqlx::query_as(&format!(
+        "SELECT visibility::text, owner_group_id FROM {table} WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("tenancy")
+}
+
+/// Every evidence and trace row of `claim`: `(visibility, owner)`.
+async fn derived_tenancy(pool: &PgPool, claim: Uuid) -> Vec<(String, Uuid)> {
+    sqlx::query_as(
+        "SELECT visibility::text, owner_group_id FROM evidence WHERE claim_id = $1 \
+         UNION ALL \
+         SELECT visibility::text, owner_group_id FROM reasoning_traces WHERE claim_id = $1",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("derived rows")
+}
+
+/// Can `agent` read `claim` on an app-role connection stamped as `agent`?
+async fn reads(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid) -> bool {
+    let v = viewer(pool, agent).await;
+    let mut conn = s.scoped.acquire_as(&v).await.expect("stamped connection");
+    ClaimRepository::get_by_id(&mut *conn, &v, ClaimId::from_uuid(claim))
+        .await
+        .expect("read")
+        .is_some()
+}
+
+async fn narrow(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    ids: &[Uuid],
+    to: &str,
+) -> Result<serde_json::Value, epigraph_mcp::errors::McpError> {
+    narrow_claims(
+        &s.server,
+        &viewer(pool, agent).await,
+        NarrowClaimsParams {
+            claim_ids: ids.iter().map(Uuid::to_string).collect(),
+            to: to.to_string(),
+            reason: "pulled back: not ready".to_string(),
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .map(|r| first_text(&r))
+}
+
+async fn share(pool: &PgPool, s: &AppRole, agent: Uuid, ids: &[Uuid], team: Uuid) {
+    share_claims_with_team(
+        &s.server,
+        &viewer(pool, agent).await,
+        ShareClaimsWithTeamParams {
+            claim_ids: ids.iter().map(Uuid::to_string).collect(),
+            group_id: team.to_string(),
+            reason: "share the draft".to_string(),
+            ..Default::default()
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .expect("shared");
+}
+
+async fn publicize(pool: &PgPool, s: &AppRole, agent: Uuid, ids: &[Uuid]) {
+    publicize_claims(
+        &s.server,
+        &viewer(pool, agent).await,
+        PublicizeClaimsParams {
+            claim_ids: ids.iter().map(Uuid::to_string).collect(),
+            reason: "ready for the open-science core".to_string(),
+            ..Default::default()
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .expect("publicized");
+}
+
+async fn narrowed_events(pool: &PgPool) -> Vec<(Option<Uuid>, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT agent_id, details FROM security_events WHERE event_type = 'claim.narrowed'",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("events")
+}
+
+/// The one result row of a single-claim narrowing.
+fn only_result(body: &serde_json::Value) -> &serde_json::Value {
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "{body}");
+    &results[0]
+}
+
+/// DONE (1): a person narrows their own TEAM claim to private when the team's
+/// only reader is the person: `readers_losing = 0`, no share act behind it,
+/// admitted as `no_reader_loses`. The claim and its evidence land in the
+/// person's home group, and one audit row names them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_person_narrows_their_own_claim_when_no_reader_loses_it(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "solo team").await;
+    let (h, home) = fixture::seed_human_operator(&pool, "narrow-solo").await;
+    add_member(&pool, t, h, "admin").await;
+    let c = write_as(&pool, &s, h, submit("a solo finding", "team", Some(t))).await;
+    assert_eq!(tenancy(&pool, "claims", c).await, ("group".to_string(), t));
+
+    let body = narrow(&pool, &s, h, &[c], "private")
+        .await
+        .expect("no reader loses it: admitted");
+    let r = only_result(&body);
+    assert_eq!(r["outcome"], "narrowed", "{body}");
+    assert_eq!(r["admitted_by"], "no_reader_loses", "{body}");
+    assert_eq!(r["readers_losing"], 0, "{body}");
+    assert_eq!(
+        tenancy(&pool, "claims", c).await,
+        ("group".to_string(), home)
+    );
+    let derived = derived_tenancy(&pool, c).await;
+    assert!(!derived.is_empty(), "the write made evidence to follow");
+    assert!(
+        derived.iter().all(|d| *d == ("group".to_string(), home)),
+        "{derived:?}"
+    );
+    assert!(reads(&pool, &s, h, c).await, "the person still reads it");
+    let events = narrowed_events(&pool).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, Some(h));
+    assert_eq!(events[0].1["to"], "private");
+    assert_eq!(events[0].1["readers_losing"], 0);
+    assert_eq!(events[0].1["admitted_no_reader_loses"], 1);
+}
+
+/// DONE (2): a narrowing that drops a reader outside any undo window is
+/// refused with SHR11 and changes nothing. First with no act behind it (the
+/// claim was written into the team), then with the person's own share behind
+/// it but the window closed by the settings row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrowing_that_drops_a_reader_outside_the_window_is_refused_shr11(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (h, home) = fixture::seed_human_operator(&pool, "narrow-h").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "narrow-bob").await;
+    add_member(&pool, t, h, "writer").await;
+    add_member(&pool, t, bob, "reader").await;
+
+    let written = write_as(
+        &pool,
+        &s,
+        h,
+        submit("written into the team", "team", Some(t)),
+    )
+    .await;
+    let err = narrow(&pool, &s, h, &[written], "private")
+        .await
+        .expect_err("bob would lose it, and no act of h's opens a window");
+    assert!(err.message.contains("SHR11"), "{err:?}");
+    assert!(err.message.contains("1 reader(s) would lose it"), "{err:?}");
+    assert_eq!(
+        tenancy(&pool, "claims", written).await,
+        ("group".to_string(), t)
+    );
+    assert!(reads(&pool, &s, bob, written).await, "bob still reads it");
+
+    // h's own share, but a window of zero.
+    let shared = write_as(
+        &pool,
+        &s,
+        h,
+        submit("shared, window closed", "private", None),
+    )
+    .await;
+    share(&pool, &s, h, &[shared], t).await;
+    sqlx::query("UPDATE share_settings SET undo_window = interval '0'")
+        .execute(&pool)
+        .await
+        .expect("close the window");
+    let err = narrow(&pool, &s, h, &[shared], "private")
+        .await
+        .expect_err("the window is closed");
+    assert!(err.message.contains("SHR11"), "{err:?}");
+    assert_eq!(
+        tenancy(&pool, "claims", shared).await,
+        ("group".to_string(), t)
+    );
+    assert_ne!(t, home);
+    assert!(narrowed_events(&pool).await.is_empty(), "nothing audited");
+}
+
+/// DONE (3): inside the undo window of the person's OWN share, and of their
+/// own publicize, the narrowing that drops a reader is admitted as
+/// `undo_window`; the reader it drops no longer reads the claim, and no edge
+/// on the claim or its evidence stays public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn inside_the_undo_window_of_their_own_act_the_person_narrows(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (h, home) = fixture::seed_human_operator(&pool, "narrow-window").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "narrow-window-bob").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "narrow-window-carol").await;
+    add_member(&pool, t, h, "admin").await;
+    add_member(&pool, t, bob, "reader").await;
+
+    // Undo a share: team back to home.
+    let c = write_as(&pool, &s, h, submit("shared then pulled", "private", None)).await;
+    share(&pool, &s, h, &[c], t).await;
+    assert!(reads(&pool, &s, bob, c).await, "shared: bob reads it");
+    let body = narrow(&pool, &s, h, &[c], "private")
+        .await
+        .expect("inside the window of h's own share");
+    let r = only_result(&body);
+    assert_eq!(r["admitted_by"], "undo_window", "{body}");
+    assert_eq!(r["readers_losing"], 1, "{body}");
+    assert_eq!(
+        tenancy(&pool, "claims", c).await,
+        ("group".to_string(), home)
+    );
+    assert!(!reads(&pool, &s, bob, c).await, "bob lost it");
+
+    // Undo a publicize: public back to the team.
+    let p = write_as(
+        &pool,
+        &s,
+        h,
+        submit("published then pulled", "team", Some(t)),
+    )
+    .await;
+    let other = fixture::seed_public_claim(&pool, carol, "a public neighbour").await;
+    fixture::seed_edge(&pool, other, p).await;
+    publicize(&pool, &s, h, &[p]).await;
+    assert!(reads(&pool, &s, carol, p).await, "public: carol reads it");
+    // An edge from the published claim's EVIDENCE to the public neighbour:
+    // stamped public by the edges trigger (both endpoints public). The claims
+    // propagation does not reach it; the act's own evidence re-meet must.
+    let ev: Uuid = sqlx::query_scalar("SELECT id FROM evidence WHERE claim_id = $1 LIMIT 1")
+        .bind(p)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim's evidence");
+    let ev_edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'evidence', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(ev)
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .expect("seed evidence edge");
+    assert_eq!(tenancy(&pool, "edges", ev_edge).await.0, "public");
+    let public_edges = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM edges e \
+              WHERE e.visibility = 'public' \
+                AND (e.source_id = $1 OR e.target_id = $1 \
+                     OR e.source_id IN (SELECT id FROM evidence WHERE claim_id = $1) \
+                     OR e.target_id IN (SELECT id FROM evidence WHERE claim_id = $1))",
+        )
+        .bind(p)
+        .fetch_one(&pool)
+        .await
+        .expect("edges")
+    };
+    assert!(
+        public_edges(pool.clone()).await > 0,
+        "the publicize widened an edge: the narrowing has one to narrow"
+    );
+    let body = narrow(&pool, &s, h, &[p], "group")
+        .await
+        .expect("inside the window of h's own publicize");
+    let r = only_result(&body);
+    assert_eq!(r["admitted_by"], "undo_window", "{body}");
+    assert_eq!(tenancy(&pool, "claims", p).await, ("group".to_string(), t));
+    assert!(!reads(&pool, &s, carol, p).await, "carol lost it");
+    assert!(reads(&pool, &s, bob, p).await, "the team still reads it");
+    assert!(
+        derived_tenancy(&pool, p)
+            .await
+            .iter()
+            .all(|d| d.0 == "group"),
+        "evidence and traces narrowed with it"
+    );
+    assert_eq!(
+        public_edges(pool.clone()).await,
+        0,
+        "no edge on the claim or its evidence stays public"
+    );
+    assert_eq!(
+        tenancy(&pool, "edges", ev_edge).await,
+        ("group".to_string(), t),
+        "the evidence edge is re-met to the narrowed evidence's group"
+    );
+    let events = narrowed_events(&pool).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events.iter().all(|e| e.1["admitted_undo_window"] == 1));
+}
+
+/// DONE (4): another agent's claim is refused, even to a member of its team
+/// and with no reader losing it; and an operated agent may not narrow its
+/// human's claim (a person makes the call). Nothing changes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_agents_claim_is_refused(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "narrow-owner").await;
+    let (other, _) = fixture::seed_human_operator(&pool, "narrow-other").await;
+    let (crew, _) = fixture::seed_agent_with_group(&pool, "narrow-crew").await;
+    add_member(&pool, t, h, "admin").await;
+    add_member(&pool, t, other, "writer").await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, crew, h)
+            .await
+            .expect("live link");
+    }
+
+    let theirs = write_as(&pool, &s, other, submit("other's claim", "team", Some(t))).await;
+    let err = narrow(&pool, &s, h, &[theirs], "private")
+        .await
+        .expect_err("not h's claim");
+    assert!(err.message.contains("not yours"), "{err:?}");
+    assert_eq!(
+        tenancy(&pool, "claims", theirs).await,
+        ("group".to_string(), t)
+    );
+
+    let mine = write_as(&pool, &s, h, submit("h's claim", "team", Some(t))).await;
+    let err = narrow(&pool, &s, crew, &[mine], "private")
+        .await
+        .expect_err("an operated agent is not a person");
+    assert!(err.message.contains("only a person"), "{err:?}");
+    assert_eq!(
+        tenancy(&pool, "claims", mine).await,
+        ("group".to_string(), t)
+    );
+    assert!(narrowed_events(&pool).await.is_empty(), "nothing audited");
+}
+
+/// The window cannot be forged: an application session stamped as the person
+/// may not write a `claim.shared_with_team` (or `claim.publicized`, or
+/// `claim.narrowed`) row itself, so the only rows that open a window are the
+/// ones the acts wrote.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_application_session_cannot_write_the_acts_audit_rows(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (h, _) = fixture::seed_human_operator(&pool, "narrow-forger").await;
+    let v = viewer(&pool, h).await;
+    for event in [
+        "claim.shared_with_team",
+        "claim.publicized",
+        " Claim.Narrowed ",
+    ] {
+        let mut conn = s.scoped.acquire_as(&v).await.expect("stamped connection");
+        let r = sqlx::query(
+            "INSERT INTO security_events (event_type, agent_id, success, details) \
+             VALUES ($1, $2, true, '{}'::jsonb)",
+        )
+        .bind(event)
+        .bind(h)
+        .execute(&mut *conn)
+        .await;
+        let code = r
+            .expect_err("the definers' event types are theirs")
+            .as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()));
+        assert_eq!(code.as_deref(), Some("42501"), "{event}");
+    }
+    // Any other attributed event of its own is still writable (077).
+    let mut conn = s.scoped.acquire_as(&v).await.expect("stamped connection");
+    sqlx::query(
+        "INSERT INTO security_events (event_type, agent_id, success, details) \
+         VALUES ('claim.viewed', $1, true, '{}'::jsonb)",
+    )
+    .bind(h)
+    .execute(&mut *conn)
+    .await
+    .expect("an ordinary own event");
+}
+
+/// R8: inside the window, once someone outside the narrower audience has
+/// built on the claim since the act (here a challenge by an outsider to a
+/// claim h published), the narrowing is refused with SHR13 and changes
+/// nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_built_on_since_the_act_is_refused_shr13(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "narrow-r8").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "narrow-r8-carol").await;
+    add_member(&pool, t, h, "admin").await;
+    let p = write_as(
+        &pool,
+        &s,
+        h,
+        submit("published, then challenged", "team", Some(t)),
+    )
+    .await;
+    publicize(&pool, &s, h, &[p]).await;
+    sqlx::query(
+        "INSERT INTO challenges (claim_id, challenger_id, challenge_type, explanation) \
+         VALUES ($1, $2, 'factual_error', 'carol disagrees')",
+    )
+    .bind(p)
+    .bind(carol)
+    .execute(&pool)
+    .await
+    .expect("seed challenge");
+
+    let err = narrow(&pool, &s, h, &[p], "group")
+        .await
+        .expect_err("carol built on it");
+    assert!(err.message.contains("SHR13"), "{err:?}");
+    assert_eq!(tenancy(&pool, "claims", p).await, ("public".to_string(), t));
+    assert!(reads(&pool, &s, carol, p).await, "carol still reads it");
+}
+
+/// `docs/runbooks/396-undo.sql` removes the act, its helpers, the policy and
+/// the settings row, leaves a narrowed claim narrowed, and is a no-op when run
+/// again; after it the MCP tool answers a database error, not a narrowing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_undo_runbook_removes_the_act_and_is_idempotent(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "solo team").await;
+    let (h, home) = fixture::seed_human_operator(&pool, "narrow-undo").await;
+    add_member(&pool, t, h, "admin").await;
+    let c = write_as(
+        &pool,
+        &s,
+        h,
+        submit("narrowed before the undo", "team", Some(t)),
+    )
+    .await;
+    narrow(&pool, &s, h, &[c], "private")
+        .await
+        .expect("narrowed");
+
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/396-undo.sql"),
+    )
+    .expect("the runbook");
+    for _ in 0..2 {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .expect("the undo applies, twice");
+    }
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                  WHERE n.nspname = 'public' AND p.proname IN ('epigraph_narrow_claims', \
+                        'epigraph_narrowing_built_on', 'epigraph_narrowing_readers_losing', \
+                        'epigraph_reads_group')) \
+              + (SELECT count(*) FROM pg_policies \
+                  WHERE policyname = 'security_events_visibility_act_privileged') \
+              + (SELECT count(*) FROM pg_class WHERE oid = to_regclass('public.share_settings'))",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("catalog");
+    assert_eq!(left, 0, "396's objects are gone");
+    assert_eq!(
+        tenancy(&pool, "claims", c).await,
+        ("group".to_string(), home),
+        "a narrowed claim stays narrowed"
+    );
+    let mine = write_as(&pool, &s, h, submit("after the undo", "team", Some(t))).await;
+    narrow(&pool, &s, h, &[mine], "private")
+        .await
+        .expect_err("no act after the undo");
+    assert_eq!(
+        tenancy(&pool, "claims", mine).await,
+        ("group".to_string(), t)
+    );
+}

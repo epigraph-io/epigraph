@@ -1716,6 +1716,20 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
+        description = "Narrow YOUR OWN claims (ones you wrote, or an agent you operate wrote): to: \"group\" takes PUBLIC claims back to their owning group (you must be a live member of it), to: \"private\" takes TEAM claims back to your home group. Only a person may do this; an operated agent or a service is refused. Allowed only when no current reader loses the claim, or inside the undo window (48 hours by default) of your OWN publicize_claims or share_claims_with_team of those same claims, and only while nobody outside the narrower audience has built on them since (a BBA, a challenge, a signed edge, a writer-owned row). Anything else is refused with SHR11 (readers would lose it; an operator narrows it) or SHR13 (built on), and nothing changes. Leaving public always removes readers, so it is the undo window or an operator. Sealed claims are refused. All or nothing. Evidence, BBAs and traces narrow with the claims; edges are narrowed, never widened. Audited (claim.narrowed, with your reason). Returns {results: [{claim_id, outcome: narrowed, readers_losing, admitted_by: no_reader_loses | undo_window}]}."
+    )]
+    async fn narrow_claims(
+        &self,
+        Parameters(params): Parameters<NarrowClaimsParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        self.reject_if_read_only()?;
+        crate::tools::visibility::narrow_claims(self, viewer, params, auth).await
+    }
+
+    #[tool(
         description = "Set where claim writes go when they name no visibility (submit_claim, memorize, batch_submit_claims, ingest_document*): a team (group_id; one you, or your human operator, may write), private (private: true; your home group, ahead of your human's default team and of the only-team fallback), or neither (omit both: clear, inherit your human's default). With no default, a write goes to your human's default, else your only team, else private. Your operated agents use your default when they have none of their own. A live human operator may set the default of an agent it operates (agent_id; a live, not retired, operator link). An explicit visibility on a write always wins. Audited (agent.default_group_set). Returns {agent_id, default_group_id, default_private, set_by: self | operator, writable_teams: [{group_id, via: own | operator}]}."
     )]
     async fn set_default_group(

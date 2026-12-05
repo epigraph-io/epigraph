@@ -6238,6 +6238,44 @@ the commit that closes it. No block is open.
   `d020b941751e59019c46a284e6ff6d98` (185's body); any other value means 389 refuses (`55000`,
   nothing changed) and the migration run stops there. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **396**: public `narrow_own_claims` (backlog c83619e4). A person narrows the visibility of their
+  OWN claims from the app: `epigraph_narrow_claims(claim_ids, to, reason)` (SECURITY DEFINER, owner
+  `epigraph_maintenance`, EXECUTE for `epigraph_app`), called by the MCP tool `narrow_claims` and
+  `POST /api/v1/claims/narrow` through `epigraph_engine::visibility_act::narrow_claims`. `to =
+  'group'` takes a public claim back to its owning group (the inverse of publicize; the caller must
+  be a live member of that group), `to = 'private'` takes a team claim back to the caller's home
+  group (the inverse of share). Admitted only for a person (309's human principal, not an operated
+  agent) on a claim written by the caller or by an agent whose human is the caller, and only when
+  the act removes no current reader (`readers_losing = 0`) or falls inside the undo window of the
+  caller's OWN `claim.publicized` / `claim.shared_with_team` act naming the claim and its current
+  groups, while nobody outside the narrower audience has built on it since (R8: a writer-owned
+  evidence row, BBA, trace or challenge, a BBA or challenge by a non-reader of the target, a signed
+  edge by one). Otherwise refused, all or nothing, nothing changed: SHR11 (readers would lose it),
+  SHR13 (built on), and per-claim reasons (not a person, not the caller's own, not narrowable from
+  its state, not a member, sealed, no home). `readers_losing` counts the candidate readers of the
+  source group (unrevoked members and the agents they operate) that read it and not the target
+  (`epigraph_reads_group`, the resolved viewer's rule), plus one per live role binding on the source
+  with no binding of the same role on the target; leaving public adds the guest audience and every
+  agent that does not read the target, so it is never 0. The claims UPDATE narrows every derived row
+  through 072's propagation; the act re-meets the edges on the claims' evidence itself (on its meet
+  before, or declared: the 284 rule; off its meet: its current tuple intersected with the meet), and
+  never widens one. New: `share_settings` (one row, `undo_window` default 48 hours, maintenance
+  writes, app SELECT; no row = no window), and a RESTRICTIVE INSERT policy on `security_events`
+  reserving `claim.publicized`, `claim.shared_with_team` and `claim.narrowed` to the definers (an
+  application session could otherwise forge its own window). Audit: one `claim.narrowed` row
+  (`claim_ids`, `to`, `from_group_ids`, `to_group_ids`, `readers_losing`, admissions by kind,
+  `undo_event_ids`, `reason`, evidence edges narrowed, `migration: 396`). Pinned by
+  `epigraph-mcp/tests/claim_narrowing_app_role.rs` (on the application role: no reader loses it;
+  SHR11 with no window and with the window closed; inside the window of the caller's own share and
+  publicize, the dropped reader loses the claim, its evidence and an evidence edge; another agent's
+  claim and an operated agent refused; the audit rows cannot be forged; SHR13; the undo twice).
+  Undo: `docs/runbooks/396-undo.sql` (drops the act, its helpers, the policy and the settings row;
+  narrowed claims stay narrowed). **Deploy order:** migrate first (a 396 binary calls the definer
+  and gets 42883 without it; an older binary never calls it). **Predeploy check:** `SELECT count(*)
+  FROM security_events WHERE event_type IN ('claim.publicized', 'claim.shared_with_team') AND
+  created_at > now() - interval '48 hours'` lists the acts whose window is open at deploy; a row an
+  application session appended itself before 396 would open a window too (the policy stops new
+  ones). **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

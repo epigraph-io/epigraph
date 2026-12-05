@@ -184,8 +184,8 @@ pub use repos::{
     INGEST_WRITTEN_SETTING, INGEST_WRITTEN_SHAPES, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
 pub use repos::{
-    preview_refusal, ChoiceResolution, DefaultGroupSetting, ResolvedWriteDecl, TeamWriteGrant,
-    VisibilityActOutcome, WriteTenancyReport,
+    preview_refusal, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
+    ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
 };
 pub use repos::{
     record_standing_refusal, AssertedCredential, CeremonyTicket, Confirmation, ElevationCeremony,

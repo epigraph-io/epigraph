@@ -2962,6 +2962,22 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_admit_pending_passkey_enrollment", 387),
     ("epigraph_passkey_enrollments_guard_insert_pending", 387),
     ("epigraph_person_authenticators_guard_insert_pending", 387),
+    // 396 (backlog c83619e4), a person narrows their own claims. The act
+    // locks and updates the FORCEd `claims` and `edges`, reads the FORCEd
+    // `security_events` (the window's audit row) and writes its own
+    // `claim.narrowed` row past 396's restrictive policy, all admitted only
+    // from a maintenance-owned definer frame; the three helpers read the
+    // FORCEd `group_memberships`, `operator_links`, `group_role_bindings`
+    // and the claim-derived tables the same way. Under a non-member owner the
+    // window's audit row is not seen (only `readers_losing = 0` admits:
+    // closed), the membership reads see only the caller's own rows (fewer
+    // readers counted: a narrowing that drops a reader could be admitted,
+    // OPEN), and the audit INSERT is refused by the restrictive policy (every
+    // narrowing fails, loud).
+    ("epigraph_reads_group", 396),
+    ("epigraph_narrowing_readers_losing", 396),
+    ("epigraph_narrowing_built_on", 396),
+    ("epigraph_narrow_claims", 396),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4490,6 +4506,31 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_admit_pending_passkey_enrollment",
         "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb)",
         true,
+    ),
+    // 396: the MCP tool narrow_claims and POST /api/v1/claims/narrow call the
+    // act on the request DSN; without the grant every narrowing is 42501. The
+    // three helpers are called only by the act: an application-callable one
+    // would answer "does agent X read group G" (a roster oracle) or count a
+    // group's readers.
+    (
+        "epigraph_narrow_claims",
+        "public.epigraph_narrow_claims(uuid[], text, text)",
+        true,
+    ),
+    (
+        "epigraph_reads_group",
+        "public.epigraph_reads_group(uuid, uuid)",
+        false,
+    ),
+    (
+        "epigraph_narrowing_readers_losing",
+        "public.epigraph_narrowing_readers_losing(boolean, uuid, uuid)",
+        false,
+    ),
+    (
+        "epigraph_narrowing_built_on",
+        "public.epigraph_narrowing_built_on(uuid, uuid, timestamptz)",
+        false,
     ),
 ];
 
