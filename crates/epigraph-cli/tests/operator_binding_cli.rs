@@ -631,6 +631,14 @@ async fn census_ignores_an_authored_edge_added_after_the_act(pool: PgPool) {
     let (c, _) = fixture::seed_agent_with_group(&pool, "census-later-c").await;
     let v0 = submitted_claim(&pool, human, group, 0).await;
     let v1 = supersede_as(&pool, v0, human, b).await;
+    // A later act-shaped edge, declared as the act declares it (migration 399
+    // refuses the marker otherwise): the census must still not count it.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+        .bind(epigraph_db::SUPERSEDE_ACT_SETTING)
+        .execute(&mut *tx)
+        .await
+        .expect("declare the supersede act");
     sqlx::query(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
                             properties, created_at) \
@@ -641,9 +649,10 @@ async fn census_ignores_an_authored_edge_added_after_the_act(pool: PgPool) {
     )
     .bind(c)
     .bind(v1)
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .expect("a later AUTHORED edge from C");
+    tx.commit().await.expect("commit");
 
     let dry = run_op(&pool, &["arm-operator-binding"]).await;
     assert_eq!(dry.code, 0, "{}", dry.show());

@@ -130,6 +130,22 @@ pub const INGEST_WRITTEN_BY_FIELD: &str = "by";
 /// [`INGEST_WRITTEN_PROPERTY`]. Migration 198's guard reads it.
 pub const INGEST_WRITTEN_SETTING: &str = "epigraph.ingest_written_edge";
 
+/// The transaction-local setting this module's writer
+/// ([`create_ingest_written_edge_if_absent_conn`]) declares (`on`) beside
+/// [`INGEST_WRITTEN_SETTING`] when it writes an author's
+/// `agent -authored-> paper` edge, and clears again. Migration 399's
+/// `edges_reserved_act_keys_guard` refuses (`REK03`) an INSERT carrying the
+/// authorship's [`crate::AUTHORED_INGESTED_BY_KEY`] (who named a pending
+/// author) or [`crate::AUTHORED_REPLACES_KEY`] (which name-derived author a
+/// replacement removed), or an UPDATE that adds one or changes its value,
+/// unless it is declared. Declared for that shape only, so a key smuggled
+/// into the walk's other marked edges is refused. No privileged arm; a
+/// database login can set it itself (`crate::RESERVED_EDGE_PROPERTIES`).
+pub const INGEST_AUTHORSHIP_SETTING: &str = "epigraph.ingest_authorship_edge";
+
+/// The ingest-written shape [`INGEST_AUTHORSHIP_SETTING`] is declared for.
+const INGEST_AUTHORSHIP_SHAPE: (&str, &str, &str) = ("agent", "authored", "paper");
+
 /// The refusal for an application edge write whose `properties` carry
 /// [`INGEST_WRITTEN_PROPERTY`].
 pub const INGEST_WRITTEN_KEY_RESERVED: &str =
@@ -320,11 +336,21 @@ pub async fn create_ingest_written_edge_if_absent_conn(
         INGEST_WRITTEN_PROPERTY.to_string(),
         serde_json::json!({ "tool": tool, INGEST_WRITTEN_BY_FIELD: by.to_string() }),
     );
+    // An author's `authored` edge is also the authorship the ingest records
+    // (its pending `ingested_by`, a replacement's `replaces_author`):
+    // declared to migration 399's guard for this shape only.
+    let authorship = (source_type, relationship, target_type) == INGEST_AUTHORSHIP_SHAPE;
     let mut sp = conn.begin().await?;
     sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
         .bind(INGEST_WRITTEN_SETTING)
         .execute(&mut *sp)
         .await?;
+    if authorship {
+        sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+            .bind(INGEST_AUTHORSHIP_SETTING)
+            .execute(&mut *sp)
+            .await?;
+    }
     let out = EdgeRepository::create_if_absent_for_ingest_principal_signed_conn(
         &mut sp,
         key,
@@ -337,6 +363,12 @@ pub async fn create_ingest_written_edge_if_absent_conn(
         Some(serde_json::Value::Object(props)),
     )
     .await?;
+    if authorship {
+        sqlx::query("SELECT pg_catalog.set_config($1, '', true)")
+            .bind(INGEST_AUTHORSHIP_SETTING)
+            .execute(&mut *sp)
+            .await?;
+    }
     sqlx::query("SELECT pg_catalog.set_config($1, '', true)")
         .bind(INGEST_WRITTEN_SETTING)
         .execute(&mut *sp)

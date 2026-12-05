@@ -92,6 +92,17 @@ pub const CREATED_CLAIM_PROPERTY: &str = "created_claim";
 /// them, an array of agent-id strings in the extraction's order. On the
 /// creating record, the claim's primary authors.
 pub const INGEST_AUTHORS_PROPERTY: &str = "ingest_authors";
+/// The transaction-local setting the record's writer
+/// ([`ClaimIngestRepository::record_signed_conn`]) declares (`on`) around its
+/// INSERT, inside its own savepoint, and clears again. Migration 399's
+/// `edges_reserved_act_keys_guard` refuses (`REK02`) an INSERT carrying
+/// [`INGESTED_BY_PROPERTY`], [`CREATED_CLAIM_PROPERTY`] or
+/// [`INGEST_AUTHORS_PROPERTY`], or an UPDATE that adds one or changes its
+/// value, unless it is declared (an authorship's `ingested_by` is admitted
+/// under its own setting too, `crate::INGEST_AUTHORSHIP_SETTING`). No
+/// privileged arm; a database login can set it itself
+/// (`crate::RESERVED_EDGE_PROPERTIES`).
+pub const INGEST_RECORD_SETTING: &str = "epigraph.ingest_record_edge";
 /// Most authors one record names (the rest of a longer author list is not
 /// recorded; readers list at most `authored_by::MAX_PAPER_AUTHORS` anyway).
 pub const MAX_RECORDED_AUTHORS: usize = 500;
@@ -213,7 +224,10 @@ impl ClaimIngestRepository {
         // under the declaration, for this INSERT alone), so a record that a
         // cascade later re-points onto another claim loses the mark and stops
         // counting (the read contract).
+        // And as the record's writer (migration 399's guard admits the
+        // record's keys only under its own declaration, for this INSERT).
         crate::repos::ingest_written::declare_ingest_written(&mut tx, true).await?;
+        declare_ingest_record(&mut tx, true).await?;
         EdgeRepository::create_signed_conn(
             &mut tx,
             key,
@@ -235,6 +249,7 @@ impl ClaimIngestRepository {
             None,
         )
         .await?;
+        declare_ingest_record(&mut tx, false).await?;
         crate::repos::ingest_written::declare_ingest_written(&mut tx, false).await?;
         tx.commit().await?;
         Ok(true)
@@ -364,6 +379,18 @@ impl ClaimIngestRepository {
             .remove(&claim_id)
             .unwrap_or_default())
     }
+}
+
+/// Declare [`INGEST_RECORD_SETTING`] on `conn`'s transaction (`on`) or clear
+/// it. Only [`ClaimIngestRepository::record_signed_conn`] calls it, around its
+/// one INSERT inside its own savepoint.
+async fn declare_ingest_record(conn: &mut sqlx::PgConnection, on: bool) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+        .bind(INGEST_RECORD_SETTING)
+        .bind(if on { "on" } else { "" })
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// The relationships a generic edge writer (`POST /api/v1/edges`, the

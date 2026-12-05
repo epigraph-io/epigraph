@@ -171,7 +171,7 @@ pub use repos::{
     WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository, DEDUP_IDENTITY_KEY_RESERVED,
     DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
     EXPANSION_RELATIONSHIPS, PRUNABLE_EVENT_TYPES, RESERVED_EDGE_PROPERTIES,
-    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_TOOLS,
+    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
 };
 pub use repos::{
     create_ingest_written_edge_if_absent_conn, credited_agent_end, ingest_only_edge_refusal,
@@ -179,9 +179,10 @@ pub use repos::{
     same_ingest_sql, staged_provenance_refusal_sql, without_ingest_marker, ClaimIngestRecord,
     ClaimIngestRepository, ClaimIngests, CreditedEnd, AGENT_ATTRIBUTION_REFUSAL,
     AGENT_SOURCE_AUTHORSHIP, AGENT_TARGET_AUTHORSHIP, CREATED_CLAIM_PROPERTY, INGESTED_BY_PROPERTY,
-    INGEST_ONLY_REFUSAL, INGEST_RECORD_KEYS_RESERVED, INGEST_RECORD_RELATIONSHIP,
-    INGEST_WRITTEN_BY_FIELD, INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY,
-    INGEST_WRITTEN_SETTING, INGEST_WRITTEN_SHAPES, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
+    INGEST_AUTHORSHIP_SETTING, INGEST_ONLY_REFUSAL, INGEST_RECORD_KEYS_RESERVED,
+    INGEST_RECORD_RELATIONSHIP, INGEST_WRITTEN_BY_FIELD, INGEST_WRITTEN_KEY_RESERVED,
+    INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING, INGEST_WRITTEN_SHAPES, OPERATED_BY_REFUSAL,
+    OPERATED_BY_RELATIONSHIP,
 };
 pub use repos::{
     preview_refusal, ChoiceResolution, DefaultGroupSetting, ResolvedWriteDecl, TeamWriteGrant,
@@ -214,7 +215,7 @@ pub use repos::{
 pub use repos::{RoleAssignmentRepository, RoleAssignmentRow};
 pub use repos::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use repos::{CLIENT_ALLOWLIST_BINDING, HUMAN_OPERATOR_BINDING, LIVE_LINK_BINDING};
-pub use repos::{INGEST_AUTHORS_PROPERTY, MAX_RECORDED_AUTHORS};
+pub use repos::{INGEST_AUTHORS_PROPERTY, INGEST_RECORD_SETTING, MAX_RECORDED_AUTHORS};
 // The Atlas layout reads and the operator build (migration 197).
 pub use repos::AtlasLayoutRepository;
 pub use repos::AtlasMapRepository;

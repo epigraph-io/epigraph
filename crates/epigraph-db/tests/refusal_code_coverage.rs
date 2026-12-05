@@ -267,6 +267,11 @@ const REDACTED: &[(&[&str], &str)] = &[
         &["RDR01", "RDR02"],
         "the unauthenticated reader key and membership reservations",
     ),
+    (
+        &["REK01", "REK02", "REK03"],
+        "the reserved act keys edges guard (399); the application surfaces refuse the keys \
+         first (RESERVED_EDGE_PROPERTIES), so only a writer that skipped that check reaches it",
+    ),
     (&["RLE01"], "the legacy edge re-owner"),
     (
         &["ROL02", "ROL03", "ROL04"],

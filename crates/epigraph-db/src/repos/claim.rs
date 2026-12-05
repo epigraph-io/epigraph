@@ -1514,9 +1514,22 @@ pub const SUPERSEDE_ACT_TOOLS: &[&str] = &[
 /// `POST /api/v1/claims/:id/relate`, `PATCH /api/v1/edges/:id` and the staged
 /// promote; over MCP `link_epistemic`, `link_hierarchical` and `patch_edge`
 /// (the link tools and the hierarchical and relate routes since backlog
-/// 3676c459). No database guard refuses it, so a new writer of caller
-/// `properties` must call the refusal.
+/// 3676c459). Migration 399's `edges_reserved_act_keys_guard` refuses it in
+/// the database too (`REK01`) on any write that is not the act's
+/// ([`SUPERSEDE_ACT_SETTING`]); a new writer of caller `properties` still
+/// calls the refusal, so its caller reads a 400 rather than a 42501.
 pub const SUPERSEDE_ACT_PROPERTY: &str = "supersede_act";
+
+/// The transaction-local setting the supersede act declares (`on`) around its
+/// act edge's INSERT ([`ClaimRepository::supersede_act_conn`], every
+/// supersede path's act), inside a savepoint of its own that clears it again.
+/// Migration 399's `edges_reserved_act_keys_guard` refuses (`REK01`) an
+/// INSERT carrying [`SUPERSEDE_ACT_PROPERTY`], an UPDATE that adds it or
+/// changes its value, and an UPDATE that moves an act edge (the key kept at a
+/// [`SUPERSEDE_ACT_TOOLS`] value), unless it is declared. There is no
+/// privileged arm; a database login can set it itself (see
+/// [`RESERVED_EDGE_PROPERTIES`]).
+pub const SUPERSEDE_ACT_SETTING: &str = "epigraph.supersede_act_edge";
 
 /// The refusal text for a body carrying [`SUPERSEDE_ACT_PROPERTY`].
 pub const SUPERSEDE_ACT_KEY_RESERVED: &str =
@@ -1525,13 +1538,34 @@ pub const SUPERSEDE_ACT_KEY_RESERVED: &str =
 
 /// The edge `properties` keys only an act or the document ingest writes:
 /// [`DUPLICATE_IDENTITY_PROPERTY`], [`SUPERSEDE_ACT_PROPERTY`],
-/// [`crate::INGEST_WRITTEN_PROPERTY`] (which migration 198's guard also
-/// refuses in the database, for every writer), and the document ingest
-/// record's [`crate::INGESTED_BY_PROPERTY`], [`crate::CREATED_CLAIM_PROPERTY`]
-/// and [`crate::INGEST_AUTHORS_PROPERTY`] (an ingest record on a
-/// group-private claim is owned by that group, whose writers could otherwise
-/// patch a convergence into a creation, rewrite who ingested it, or rewrite
-/// the primary authors the creating ingest recorded).
+/// [`crate::INGEST_WRITTEN_PROPERTY`], the document ingest record's
+/// [`crate::INGESTED_BY_PROPERTY`], [`crate::CREATED_CLAIM_PROPERTY`] and
+/// [`crate::INGEST_AUTHORS_PROPERTY`] (an ingest record on a group-private
+/// claim is owned by that group, whose writers could otherwise patch a
+/// convergence into a creation, rewrite who ingested it, or rewrite the
+/// primary authors the creating ingest recorded), and an ingest authorship's
+/// [`crate::AUTHORED_REPLACES_KEY`].
+///
+/// Every application surface that writes caller edge `properties` refuses a
+/// body carrying one ([`reserved_edge_property_refusal`]). The database
+/// refuses each of them too, on every write that is not its owning act's,
+/// whoever the writer is (no privileged arm):
+///
+/// | key | guard | owning act's transaction-local setting |
+/// |---|---|---|
+/// | `dedup` | 369 `edges_dedup_identity_guard`, `DIE01` | [`DEDUP_IDENTITY_SETTING`] |
+/// | `ingest_written` | 198/208 `edges_ingest_written_guard`, `IWE01` | [`crate::INGEST_WRITTEN_SETTING`] |
+/// | `supersede_act` | 399 `edges_reserved_act_keys_guard`, `REK01` | [`SUPERSEDE_ACT_SETTING`] |
+/// | `ingested_by`, `created_claim`, `ingest_authors` on `paper -ingested_claim-> claim` | 399, `REK02` | [`crate::INGEST_RECORD_SETTING`] |
+/// | `ingested_by`, `replaces_author` on `agent -authored-> paper` | 399, `REK03` | [`crate::INGEST_AUTHORSHIP_SETTING`] |
+///
+/// Each owning act declares its setting with `set_config(.., true)` around its
+/// own INSERT, inside a savepoint of its own, and clears it again. KNOWN
+/// LIMIT: a setting is not a privilege. Any database login can set one
+/// itself, as it can write any row, so the database guarantee is against
+/// every writer that does not declare itself the act (a later route, a
+/// workflow step, a maintenance tool, a raw INSERT), not against a deliberate
+/// forger holding a database login.
 pub const RESERVED_EDGE_PROPERTIES: &[&str] = &[
     DUPLICATE_IDENTITY_PROPERTY,
     SUPERSEDE_ACT_PROPERTY,
@@ -7807,23 +7841,35 @@ impl ClaimRepository {
         // this edge apart from any other `AUTHORED` edge. Tenancy comes from the endpoints (`epigraph_edges_tenancy`).
         // A failure is an error: the act rolls back rather than land a
         // successor with no record of who wrote it.
-        crate::repos::edge::EdgeRepository::create_if_not_exists_signed_conn(
-            &mut *conn,
-            key,
-            actor.agent,
-            "agent",
-            new_uuid,
-            "claim",
-            "AUTHORED",
-            Some(serde_json::json!({
-                "tool": actor.tool.as_str(),
-                "was_created": true,
-                SUPERSEDE_ACT_PROPERTY: actor.tool.as_str(),
-            })),
-            None,
-            None,
-        )
-        .await?;
+        // The act declares itself to migration 399's guard
+        // (`SUPERSEDE_ACT_SETTING`) for this INSERT alone, inside a savepoint
+        // of its own: an error rolls the declaration back with it, and it is
+        // cleared before the savepoint is released, so no other write of the
+        // caller's transaction can carry the key.
+        {
+            use sqlx::Acquire;
+            let mut sp = conn.begin().await?;
+            declare_supersede_act(&mut sp, true).await?;
+            crate::repos::edge::EdgeRepository::create_if_not_exists_signed_conn(
+                &mut sp,
+                key,
+                actor.agent,
+                "agent",
+                new_uuid,
+                "claim",
+                "AUTHORED",
+                Some(serde_json::json!({
+                    "tool": actor.tool.as_str(),
+                    "was_created": true,
+                    SUPERSEDE_ACT_PROPERTY: actor.tool.as_str(),
+                })),
+                None,
+                None,
+            )
+            .await?;
+            declare_supersede_act(&mut sp, false).await?;
+            sp.commit().await?;
+        }
 
         Ok((new_uuid, old_uuid))
     }
@@ -14426,6 +14472,19 @@ async fn mark_duplicate_act(
     declare_dedup_identity(&mut sp, false).await?;
     sp.commit().await?;
     Ok(edge)
+}
+
+/// Declare [`SUPERSEDE_ACT_SETTING`] on `conn`'s transaction (`on`) or clear
+/// it. Only the supersede act's act-edge INSERT
+/// ([`ClaimRepository::supersede_act_conn`]) calls it, inside a savepoint of
+/// its own.
+async fn declare_supersede_act(conn: &mut sqlx::PgConnection, on: bool) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+        .bind(SUPERSEDE_ACT_SETTING)
+        .bind(if on { "on" } else { "" })
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// Declare [`DEDUP_IDENTITY_SETTING`] on `conn`'s transaction (`on`) or clear
