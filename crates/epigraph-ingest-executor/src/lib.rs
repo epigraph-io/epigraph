@@ -24,7 +24,8 @@ pub use system_agent::{
 };
 pub use workflow::{
     execute_workflow_ingest_plan, execute_workflow_ingest_plan_in_group,
-    require_caller_writes_group, InsertedPlanEdge, ReusedClaim, WorkflowIngestExecutionResult,
+    refuse_malformed_workflow_plan, require_caller_writes_group, InsertedPlanEdge, ReusedClaim,
+    WorkflowIngestExecutionResult,
 };
 pub use workflow_match::{
     lineage_name_taken_conn, matching_workflow_conn, WorkflowGoalMatch,

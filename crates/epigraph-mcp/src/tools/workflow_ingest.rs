@@ -912,11 +912,16 @@ pub(crate) async fn embed_created_workflow_claims(
 ///   of embedding (migration 382) must get no embedder call from a re-ingest
 ///   that passed no `embed: false`.
 ///
-/// The request is first refused exactly as the ingest itself would refuse it
-/// (a `supersedes` relationship, an author `agent_id`, a declared group the
-/// caller does not write), so a request the ingest refuses is never answered
-/// with a match. A failed name read or embedding matches nothing, and the
-/// ingest goes on as it would without matching.
+/// The request is first refused exactly as the ingest itself would refuse its
+/// PAYLOAD, with the same errors: a `supersedes` relationship, an author
+/// `agent_id` and a declared group the caller does not write before anything
+/// is read, then blank claim content or a content-less plan
+/// ([`epigraph_ingest_executor::refuse_malformed_workflow_plan`]) once the
+/// name is known to be free and before the goal is embedded. So a payload the
+/// ingest refuses is never answered with a match. A refusal that is not the
+/// payload's (the server's own edge-signing key) is left to the ingest. A
+/// failed name read or embedding matches nothing, and the ingest goes on as it
+/// would without matching.
 async fn ingest_goal_match(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -967,6 +972,15 @@ async fn ingest_goal_match(
             return Ok((None, None));
         }
     }
+    // The walk's own payload pre-flight, before the goal is embedded, with
+    // the walk's error. For a new name with no parent none of the walk's
+    // earlier refusals (a hidden name or parent, an inherited group) applies,
+    // so the request is refused exactly as the walk would refuse it.
+    epigraph_ingest_executor::refuse_malformed_workflow_plan(
+        &epigraph_ingest::workflow::builder::build_ingest_plan(extraction),
+        extraction,
+    )
+    .map_err(|e| crate::errors::executor_caller_error("workflow ingest", e))?;
 
     let qvec = match server.embedder.generate(&extraction.source.goal).await {
         Ok(v) => v,

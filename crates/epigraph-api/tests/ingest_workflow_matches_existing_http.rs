@@ -334,7 +334,10 @@ async fn an_ingest_that_cannot_match_sends_no_goal_to_the_embedder(pool: PgPool)
 }
 
 /// A request the ingest itself refuses is refused, never answered with a
-/// match: an author `agent_id` (workflow authors are name-derived only).
+/// match: an author `agent_id` (workflow authors are name-derived only), blank
+/// claim content (`InvalidContent`) and a plan with no claims
+/// (`EmptyGeneration`). Each reworded payload is refused with the same answer
+/// as with `force_new: true`, where the walk itself refuses it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_refused_request_is_not_answered_with_a_match(pool: PgPool) {
     let (caller, _) = fixture::seed_agent_with_group(&pool, "ingest-match-refused").await;
@@ -359,5 +362,42 @@ async fn a_refused_request_is_not_answered_with_a_match(pool: PgPool) {
         status,
         StatusCode::BAD_REQUEST,
         "an agent_id author must be refused, not matched: {refused}"
+    );
+
+    // Blank step content and an empty plan, each under a new name with a goal
+    // reworded from the existing lineage's: refused as the walk refuses them.
+    let reworded = format!("Verify nightly backup restored cleanly {tag}");
+    let mut blank = extraction(&format!("backup-check-blank-{tag}"), &reworded);
+    blank["phases"][0]["steps"][0]["compound"] = json!("   ");
+    let mut empty = extraction(&format!("backup-check-empty-{tag}"), &reworded);
+    empty["thesis"] = Value::Null;
+    empty["phases"] = json!([]);
+    for (what, payload, needle) in [
+        ("blank step content", blank, "blank claim content"),
+        ("an empty plan", empty, "empty workflow generation"),
+    ] {
+        let (status, refused) = ingest(&router, caller, &payload).await;
+        let mut forced = payload.clone();
+        forced["force_new"] = json!(true);
+        let (forced_status, forced) = ingest(&router, caller, &forced).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{what} must be refused, not matched: {refused}"
+        );
+        assert_eq!(forced_status, StatusCode::BAD_REQUEST, "{what}: {forced}");
+        assert_eq!(
+            refused, forced,
+            "{what}: the match path refuses as the walk does"
+        );
+        assert!(refused.to_string().contains(needle), "{what}: {refused}");
+    }
+    assert_eq!(
+        rows_named(&pool, &format!("backup-check-blank-{tag}")).await,
+        0
+    );
+    assert_eq!(
+        rows_named(&pool, &format!("backup-check-empty-{tag}")).await,
+        0
     );
 }

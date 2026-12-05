@@ -2641,13 +2641,18 @@ pub struct IngestWorkflowRequest {
 /// a re-ingest that passed no `embed: false`. The goal is embedded with the
 /// STORING embedding service only, for the reason [`store_workflow`] gives. A
 /// failed read or embedding matches nothing, and the ingest goes on as it
-/// would without matching. Called after the request's own refusals, so a
-/// request the ingest refuses is never answered with a match.
+/// would without matching. Called after the request's own refusals (a
+/// `supersedes` relationship, an author `agent_id`, a declared group the
+/// caller does not write), and it runs the walk's payload pre-flight (blank
+/// claim content, a content-less plan,
+/// [`epigraph_ingest_executor::refuse_malformed_workflow_plan`]) before it
+/// embeds, so a payload the ingest refuses is never answered with a match.
 #[cfg(feature = "db")]
 async fn ingest_goal_match(
     state: &AppState,
     viewer: &epigraph_db::Viewer,
     extraction: &epigraph_ingest::workflow::WorkflowExtraction,
+    plan: &epigraph_ingest::common::plan::IngestPlan,
     declared: Option<epigraph_core::TenancyDecl>,
     embed: bool,
     force_new: bool,
@@ -2680,6 +2685,12 @@ async fn ingest_goal_match(
             return Ok((None, None));
         }
     }
+    // The walk's own payload pre-flight, before the goal is embedded, with
+    // the walk's error. For a new name with no parent none of the walk's
+    // earlier refusals (a hidden name or parent, an inherited group) applies,
+    // so the request is refused exactly as the walk would refuse it.
+    epigraph_ingest_executor::refuse_malformed_workflow_plan(plan, extraction)
+        .map_err(workflow_ingest_error)?;
     let qvec = match embedder.generate(&extraction.source.goal).await {
         Ok(v) => v,
         Err(e) => {
@@ -2810,14 +2821,22 @@ pub async fn ingest_workflow(
         epigraph_ingest_executor::require_caller_writes_group(&viewer, caller, group)
             .map_err(workflow_ingest_error)?;
     }
+    // H3 (batch H-b): the submitter key is this route's to write, never the
+    // caller's; see `workflow_ingest_submitter`.
+    if let Some(obj) = extraction.source.metadata.as_object_mut() {
+        obj.remove(epigraph_db::WorkflowRepository::SUBMITTER_KEY);
+    }
+    let plan = epigraph_ingest::workflow::builder::build_ingest_plan(&extraction);
     // A reworded goal for a workflow already in the tenancy this ingest would
     // use lands on that workflow instead of minting a lineage (backlog
-    // 1e56802f), unless `force_new`. After the refusals above, so a request
-    // the ingest refuses is never answered with a match.
+    // 1e56802f), unless `force_new`. After the refusals above, and the match
+    // runs the walk's payload pre-flight itself: a payload the ingest refuses
+    // is refused, never answered with a match.
     let (hit, goal_vec) = ingest_goal_match(
         &state,
         &viewer,
         &extraction,
+        &plan,
         declared,
         embed.unwrap_or(true),
         force_new.unwrap_or(false),
@@ -2840,12 +2859,6 @@ pub async fn ingest_workflow(
             "hint": hit.hint("POST /api/v1/workflows/ingest"),
         })));
     }
-    // H3 (batch H-b): the submitter key is this route's to write, never the
-    // caller's; see `workflow_ingest_submitter`.
-    if let Some(obj) = extraction.source.metadata.as_object_mut() {
-        obj.remove(epigraph_db::WorkflowRepository::SUBMITTER_KEY);
-    }
-    let plan = epigraph_ingest::workflow::builder::build_ingest_plan(&extraction);
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows/ingest").await?;
     let auth = Some(auth);
     let mut decision = workflow_ingest_submitter(&mut tx, auth, &viewer, &extraction).await?;

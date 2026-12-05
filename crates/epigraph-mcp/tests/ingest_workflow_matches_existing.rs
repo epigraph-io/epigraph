@@ -357,7 +357,10 @@ async fn an_ingest_that_cannot_match_sends_no_goal_to_the_embedder(pool: PgPool)
 }
 
 /// A request the ingest itself refuses is refused, never answered with a
-/// match: an author `agent_id` (workflow authors are name-derived only).
+/// match: an author `agent_id` (workflow authors are name-derived only), blank
+/// claim content (`InvalidContent`) and a plan with no claims
+/// (`EmptyGeneration`). Each reworded payload is refused with the same error
+/// as with `force_new: true`, where the walk itself refuses it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_refused_request_is_not_answered_with_a_match(pool: PgPool) {
     let (server, viewer, _calls) = server_with_goal_embedder(&pool).await;
@@ -378,5 +381,46 @@ async fn a_refused_request_is_not_answered_with_a_match(pool: PgPool) {
     assert!(
         refused.is_err(),
         "an agent_id author must be refused, not matched: {refused:?}"
+    );
+
+    // Blank step content and an empty plan, each under a new name with a goal
+    // reworded from the existing lineage's: refused as the walk refuses them.
+    let mut blank = extraction(
+        &format!("backup-check-blank-{tag}"),
+        &format!("Verify nightly backup restored cleanly {tag}"),
+    );
+    blank.phases[0].steps[0].compound = "   ".to_string();
+    let mut empty = extraction(
+        &format!("backup-check-empty-{tag}"),
+        &format!("Verify nightly backup restored cleanly {tag}"),
+    );
+    empty.thesis = None;
+    empty.phases = vec![];
+    for (what, payload, needle) in [
+        ("blank step content", blank, "blank claim content"),
+        ("an empty plan", empty, "empty workflow generation"),
+    ] {
+        let refused = ingest_raw(&server, &viewer, payload.clone(), None, None).await;
+        let forced = ingest_raw(&server, &viewer, payload, None, Some(true)).await;
+        let (Err(refused), Err(forced)) = (refused, forced) else {
+            panic!("{what} must be refused, not matched or ingested");
+        };
+        assert_eq!(
+            refused.message, forced.message,
+            "{what}: the match path refuses as the walk does"
+        );
+        assert!(
+            refused.message.contains(needle),
+            "{what}: {}",
+            refused.message
+        );
+    }
+    assert_eq!(
+        rows_named(&pool, &format!("backup-check-blank-{tag}")).await,
+        0
+    );
+    assert_eq!(
+        rows_named(&pool, &format!("backup-check-empty-{tag}")).await,
+        0
     );
 }
