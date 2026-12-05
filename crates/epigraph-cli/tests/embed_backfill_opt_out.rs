@@ -25,11 +25,15 @@
 mod viewer_fixture;
 
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use epigraph_cli::reembed::{run, ReembedConfig, ReembedTarget};
-use epigraph_embeddings::{EmbeddingConfig, MockProvider};
-use sqlx::PgPool;
+use epigraph_embeddings::{
+    EmbeddingConfig, EmbeddingError, EmbeddingService, MockProvider, TokenUsage,
+};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_embed_backfill");
@@ -271,5 +275,139 @@ async fn reembed_writes_nothing_of_an_opted_out_plan(pool: PgPool) {
         summary.rows_written,
         f.owed_claims.len(),
         "exactly the owed claims are written"
+    );
+}
+
+/// A provider that, on its first batch, makes `victim` a claim of an
+/// opted-out plan (an `executes` edge from `workflow`), between reembed's
+/// fetch and its write.
+struct OptsOutMidBatch {
+    inner: MockProvider,
+    pool: PgPool,
+    workflow: Uuid,
+    victim: Uuid,
+    fired: AtomicBool,
+}
+
+#[async_trait]
+impl EmbeddingService for OptsOutMidBatch {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        self.inner.generate(text).await
+    }
+
+    async fn batch_generate(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            executes(&self.pool, self.workflow, self.victim).await;
+        }
+        self.inner.batch_generate(texts).await
+    }
+
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+
+    fn token_usage(&self) -> TokenUsage {
+        self.inner.token_usage()
+    }
+
+    fn reset_token_usage(&self) {
+        self.inner.reset_token_usage();
+    }
+
+    async fn health_check(&self) -> Result<(), EmbeddingError> {
+        self.inner.health_check().await
+    }
+}
+
+/// reembed re-checks the opt-out in its UPDATE, not only in its fetch: a
+/// claim that joins an opted-out plan while its batch is at the provider gets
+/// no `embedding_3072`, and the run still writes the rest of the batch.
+#[sqlx::test(migrations = "../../migrations")]
+async fn reembed_rechecks_the_opt_out_at_write_time(pool: PgPool) {
+    let f = seed(&pool).await;
+    // The control step joins the opted-out plan during the provider call.
+    let victim = f.owed_claims[0];
+    let provider = Arc::new(OptsOutMidBatch {
+        inner: MockProvider::new(EmbeddingConfig::openai(3072)),
+        pool: pool.clone(),
+        workflow: f.opted_out_workflow,
+        victim,
+        fired: AtomicBool::new(false),
+    });
+
+    let summary = run(
+        &pool,
+        ReembedConfig {
+            target: ReembedTarget::Claims,
+            batch_size: 50,
+            embedding_provider: provider,
+            checkpoint_path: None,
+        },
+    )
+    .await
+    .expect("reembed run");
+
+    assert!(
+        !has(&pool, "embedding_3072", victim).await,
+        "a claim that joined an opted-out plan during the provider call was written"
+    );
+    assert!(
+        has(&pool, "embedding_3072", f.owed_claims[1]).await,
+        "CALIBRATION: the rest of the batch is written"
+    );
+    assert_eq!(
+        summary.rows_written, 1,
+        "only the still-owed claim is written"
+    );
+}
+
+/// The `live_missing` audit query in CLAUDE.md ("Auditing the gap"), read
+/// from the file and executed, does not count an opted-out plan: on the
+/// fixture it counts the two owed claims, not the 4 of the opted-out plan.
+///
+/// The trigger-queued jobs are cancelled first: the audit's own clause skips
+/// a claim with a pending `embedding_generation` job younger than 24 h, and
+/// every seeded claim has one, so without the cancel every claim would be
+/// skipped and the count would be 0 whatever the opt-out clauses did.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_live_missing_audit_does_not_count_an_opted_out_plan(pool: PgPool) {
+    let _f = seed(&pool).await;
+    sqlx::query(
+        "UPDATE jobs SET state = 'cancelled' \
+          WHERE job_type = 'embedding_generation' AND state = 'pending'",
+    )
+    .execute(&pool)
+    .await
+    .expect("cancel the outbox jobs");
+
+    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../CLAUDE.md"))
+        .expect("read CLAUDE.md");
+    let start_marker = "### Auditing the gap\n\n```sql\n";
+    let start = doc
+        .find(start_marker)
+        .expect("CLAUDE.md has the audit block under \"Auditing the gap\"")
+        + start_marker.len();
+    let end_marker = "FROM claims;";
+    let end = doc[start..]
+        .find(end_marker)
+        .expect("the audit statement ends with `FROM claims;`")
+        + start
+        + end_marker.len()
+        - 1;
+    let audit = &doc[start..end];
+    assert!(
+        audit.contains("AS live_missing"),
+        "CALIBRATION: the extracted statement is the live_missing audit"
+    );
+
+    let row = sqlx::query(audit)
+        .fetch_one(&pool)
+        .await
+        .expect("the CLAUDE.md audit query runs");
+    let live_missing: i64 = row.get("live_missing");
+    assert_eq!(
+        live_missing, 2,
+        "live_missing counts the other workflow's step and the unexecuted claim, not the \
+         opted-out plan"
     );
 }
