@@ -299,10 +299,7 @@ async fn a_group_writer_runs_the_experiment_loop_on_the_application_role(pool: P
     let analysis = uuid_at(&body, "analysis_id");
     assert_eq!(uuid_at(&body, "hypothesis_id"), hypothesis);
     assert_eq!(edges(&pool, analysis, result, "analyzes").await, 1);
-    assert_eq!(
-        edges(&pool, analysis, hypothesis, "provides_evidence").await,
-        1
-    );
+    assert_eq!(edges(&pool, analysis, hypothesis, "concludes").await, 1);
     let bbas: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM mass_functions WHERE claim_id = $1 AND frame_id = $2 \
          AND source_agent_id = $3 AND combination_method = 'error_derived'",
@@ -347,6 +344,241 @@ async fn a_group_writer_runs_the_experiment_loop_on_the_application_role(pool: P
         vec![experiment.to_string().as_str()],
         "list: {body}"
     );
+}
+
+/// The evidence rows on `claim`: (id, stored type, raw content, content hash,
+/// owner group, visibility), read as superuser.
+async fn evidence_on(
+    pool: &PgPool,
+    claim: Uuid,
+) -> Vec<(Uuid, String, String, Vec<u8>, Uuid, String)> {
+    sqlx::query_as(
+        "SELECT id, evidence_type, raw_content, content_hash, owner_group_id, visibility::text \
+           FROM evidence WHERE claim_id = $1 ORDER BY created_at",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("read evidence")
+}
+
+/// The `properties` of every `source -relationship-> target` edge.
+async fn edge_properties(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT properties FROM edges WHERE source_id = $1 AND target_id = $2 \
+         AND relationship = $3",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .fetch_all(pool)
+    .await
+    .expect("read edge properties")
+}
+
+/// Backlog 6e68279f: `analyze` files the result it analyzes as an EVIDENCE
+/// row on the hypothesis, records it as the analysis's input with an
+/// `evidence --interpreted_by--> analysis` edge, and concludes on the
+/// hypothesis with an `analysis --concludes--> claim` edge carrying the
+/// direction and the error-derived masses. It no longer writes the
+/// `analysis --provides_evidence--> claim` edge (a relationship the edge
+/// route does not admit, and no evidence row behind it).
+///
+/// On the application role, on a group-private hypothesis, so the evidence
+/// row must take the hypothesis's tenancy under the caller's stamp. A second
+/// analysis of the SAME result interprets the SAME evidence row (the data is
+/// one observation, whatever reads it) rather than filing it twice, and the
+/// hypothesis status still finds the analysis's explicit scope through the
+/// new edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn analyze_files_the_result_as_evidence_and_concludes_on_the_hypothesis(pool: PgPool) {
+    ensure_frame(&pool, "hypothesis_assessment").await;
+    let (owner, group) = viewer_fixture::seed_agent_with_group(&pool, "6e68279f-owner").await;
+    let hypothesis = viewer_fixture::seed_group_claim(
+        &pool,
+        owner,
+        group,
+        &format!("6e68279f hypothesis {}", Uuid::new_v4()),
+    )
+    .await;
+    let (addr, _shutdown) = spawn_app_role(&pool).await;
+
+    let (status, body) = post(
+        addr,
+        owner,
+        "/api/v1/experiments/new",
+        json!({ "hypothesis_id": hypothesis, "protocol": "6e68279f protocol" }),
+    )
+    .await;
+    assert_eq!(status, 200, "create: {body}");
+    let experiment = uuid_at(&body, "experiment_id");
+    let (status, body) = post(
+        addr,
+        owner,
+        &format!("/api/v1/experiments/{experiment}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "start: {body}");
+    let (status, body) = post(
+        addr,
+        owner,
+        &format!("/api/v1/experiments/{experiment}/results"),
+        json!({
+            "data_source": "instrument",
+            "measurements": [
+                {"value": 1.2, "random_error": 0.05, "systematic_error": 0.02},
+                {"value": 1.1, "random_error": 0.05, "systematic_error": 0.02},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "results: {body}");
+    let result = uuid_at(&body, "result_id");
+
+    let status_path = format!("/api/v1/hypothesis/{hypothesis}/status");
+    let (status, before) = send(addr, owner, reqwest::Method::GET, &status_path, None).await;
+    assert_eq!(status, 200, "status before: {before}");
+    assert!(
+        before["promotion"]["failures"]
+            .as_array()
+            .expect("failures")
+            .iter()
+            .any(|f| f == "NoExplicitScope"),
+        "CALIBRATION: before any analysis the scope is not explicit: {before}"
+    );
+    assert!(
+        evidence_on(&pool, hypothesis).await.is_empty(),
+        "CALIBRATION: no evidence on the hypothesis before analyze"
+    );
+
+    let analyze_path = format!("/api/v1/experiments/{experiment}/results/{result}/analyze");
+    let (status, body) = post(
+        addr,
+        owner,
+        &analyze_path,
+        json!({
+            "direction": "refutes",
+            "scope_limitations": [{"type": "small_sample_size"}],
+            "expected_value": 0.0,
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "analyze: {body}");
+    let analysis = uuid_at(&body, "analysis_id");
+
+    // The evidence row: the result's measurements, on the hypothesis, in its
+    // tenancy, hashed as every evidence row is.
+    let rows = evidence_on(&pool, hypothesis).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "one evidence row on the hypothesis: {rows:?}"
+    );
+    let (evidence, ev_type, raw, hash, owner_group, visibility) = rows[0].clone();
+    assert_eq!(ev_type, "observation");
+    assert_eq!(
+        hash,
+        epigraph_crypto::ContentHasher::hash(raw.as_bytes()).to_vec(),
+        "content_hash is BLAKE3 of raw_content"
+    );
+    let filed: Value = serde_json::from_str(&raw).expect("raw_content is JSON");
+    assert_eq!(filed["experiment_id"], json!(experiment), "{filed}");
+    assert_eq!(filed["result_id"], json!(result), "{filed}");
+    assert_eq!(filed["data_source"], json!("instrument"), "{filed}");
+    assert_eq!(
+        filed["measurements"].as_array().map(Vec::len),
+        Some(2),
+        "{filed}"
+    );
+    assert_eq!(
+        (owner_group, visibility.as_str()),
+        (group, "group"),
+        "the evidence takes the group-private hypothesis's tenancy"
+    );
+    assert_eq!(
+        edges(&pool, evidence, hypothesis, "refutes").await,
+        1,
+        "the evidence row's own edge to its claim carries the analysis's direction"
+    );
+
+    // The analysis interprets it, and concludes on the hypothesis.
+    assert_eq!(edges(&pool, evidence, analysis, "interpreted_by").await, 1);
+    let concludes = edge_properties(&pool, analysis, hypothesis, "concludes").await;
+    assert_eq!(concludes.len(), 1, "one concludes edge: {concludes:?}");
+    let props = &concludes[0];
+    assert_eq!(props["direction"], json!("refutes"), "{props}");
+    for k in [
+        "precision_ratio",
+        "evidence_strength",
+        "m_evidence",
+        "m_frame_ignorance",
+        "m_open_world",
+    ] {
+        assert!(props[k].is_number(), "{k} in {props}");
+    }
+    assert_eq!(
+        props["m_evidence"], body["mass_function"]["m_evidence"],
+        "the edge carries the mass the analysis reported"
+    );
+    assert_eq!(
+        edges(&pool, analysis, hypothesis, "provides_evidence").await,
+        0,
+        "the analysis no longer writes a provides_evidence edge"
+    );
+    let record = epigraph_db::AnalysisRepository::get(&pool, analysis)
+        .await
+        .expect("read the analysis")
+        .expect("the analysis exists");
+    assert_eq!(
+        record.input_evidence_ids,
+        vec![evidence],
+        "the analysis's input is the evidence row, through its interpreted_by edge"
+    );
+
+    // The hypothesis status finds the analysis's explicit scope through the
+    // concludes edge.
+    let (status, after) = send(addr, owner, reqwest::Method::GET, &status_path, None).await;
+    assert_eq!(status, 200, "status after: {after}");
+    assert!(
+        !after["promotion"]["failures"]
+            .as_array()
+            .expect("failures")
+            .iter()
+            .any(|f| f == "NoExplicitScope"),
+        "the analysis's scope limitations are found: {after}"
+    );
+
+    // A second analysis of the same result interprets the same evidence row.
+    let (status, body) = post(
+        addr,
+        owner,
+        &analyze_path,
+        json!({
+            "direction": "supports",
+            "scope_limitations": [],
+            "expected_value": 0.0,
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "re-analyze: {body}");
+    let second = uuid_at(&body, "analysis_id");
+    assert_ne!(second, analysis);
+    let rows = evidence_on(&pool, hypothesis).await;
+    assert_eq!(
+        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        vec![evidence],
+        "the same result is one evidence row, not two"
+    );
+    assert_eq!(edges(&pool, evidence, second, "interpreted_by").await, 1);
+    let concludes = edge_properties(&pool, second, hypothesis, "concludes").await;
+    assert_eq!(concludes.len(), 1, "{concludes:?}");
+    assert_eq!(concludes[0]["direction"], json!("supports"));
 }
 
 /// Regression pin: the method catalog's write and search run on the caller's

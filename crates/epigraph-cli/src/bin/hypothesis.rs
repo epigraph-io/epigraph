@@ -381,7 +381,10 @@ async fn status(
             SELECT 1 FROM analyses a
             JOIN edges e ON e.source_id = a.id AND e.source_type = 'analysis'
                         AND e.target_id = $1 AND e.target_type = 'claim'
-                        AND e.relationship = 'provides_evidence'
+                        -- `concludes` from the API's analyze since backlog
+                        -- 6e68279f; `provides_evidence` before it and from
+                        -- this CLI's `experiment analyze`.
+                        AND e.relationship IN ('concludes', 'provides_evidence')
             WHERE a.properties->>'scope_limitations' IS NOT NULL
               AND a.properties->'scope_limitations' != '[]'::jsonb
         )
@@ -490,7 +493,10 @@ async fn promote(
             SELECT 1 FROM analyses a
             JOIN edges e ON e.source_id = a.id AND e.source_type = 'analysis'
                         AND e.target_id = $1 AND e.target_type = 'claim'
-                        AND e.relationship = 'provides_evidence'
+                        -- `concludes` from the API's analyze since backlog
+                        -- 6e68279f; `provides_evidence` before it and from
+                        -- this CLI's `experiment analyze`.
+                        AND e.relationship IN ('concludes', 'provides_evidence')
             WHERE a.properties->>'scope_limitations' IS NOT NULL
               AND a.properties->'scope_limitations' != '[]'::jsonb
         )

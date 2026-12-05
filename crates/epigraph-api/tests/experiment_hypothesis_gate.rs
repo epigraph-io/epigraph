@@ -485,7 +485,8 @@ async fn analyze(
     .await
 }
 
-/// (error-derived BBAs and `provides_evidence` edges on the hypothesis, the
+/// (error-derived BBAs and `concludes` / legacy `provides_evidence` edges on
+/// the hypothesis, the
 /// experiment's status).
 async fn analyze_footprint(w: &World, experiment: Uuid) -> (i64, i64, String) {
     analyze_footprint_on(&w.pool, w.hypothesis, experiment).await
@@ -506,7 +507,8 @@ async fn analyze_footprint_on(
     .await
     .expect("count BBAs");
     let edges: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM edges WHERE target_id = $1 AND relationship = 'provides_evidence'",
+        "SELECT count(*) FROM edges WHERE target_id = $1 \
+         AND relationship IN ('concludes', 'provides_evidence')",
     )
     .bind(hypothesis)
     .fetch_one(pool)
@@ -669,7 +671,7 @@ async fn a_writer_member_who_did_not_author_the_hypothesis_may_write_it() {
     let (bbas, edges, exp_status) = analyze_footprint(&w, experiment).await;
     assert!(
         bbas == before.0 + 1 && edges == before.1 + 1 && exp_status == "complete",
-        "the writer's analyze lands one BBA and one provides_evidence edge and completes the \
+        "the writer's analyze lands one BBA and one concludes edge and completes the \
          experiment (bbas {bbas}, edges {edges}, status {exp_status})"
     );
 }

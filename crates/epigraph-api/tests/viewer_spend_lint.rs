@@ -906,6 +906,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_signed_conn",
+            "EdgeRepository::create_signed_conn",
             "ExperimentRepository::update_status",
             "ExperimentRepository::update_status",
             "ExperimentResultRepository::get",
@@ -913,6 +914,17 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "MassFunctionRepository::store",
             "sqlx::query_as(INSERT).fetch_one",
         ],
+    ),
+    // stamped / write (backlog 6e68279f): `analyze_result`'s helper filing the
+    // analyzed result as an evidence row on the hypothesis, on the handler's
+    // stamped transaction after its hypothesis gate. The INSERT is decided by
+    // `evidence`'s `WITH CHECK` against the caller's writable set (the row
+    // takes the hypothesis's tenancy); the duplicate lookup receives the
+    // viewer.
+    (
+        "experiment_loop.rs",
+        "file_result_evidence",
+        &["EvidenceRepository::create"],
     ),
     // gated (R-51: `require_hypothesis` reads the body's hypothesis through
     // the viewer and requires it writable) then write: the untenanted

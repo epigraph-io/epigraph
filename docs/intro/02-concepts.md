@@ -537,9 +537,13 @@ A hypothesis is a claim. An experiment tests it, a result records the data, and 
 ```
 experiment ──tests_hypothesis──▶ hypothesis (claim)
 result     ──result_of─────────▶ experiment
+evidence   ──supports/refutes──▶ hypothesis    (the result's measurements, filed as an evidence row)
+evidence   ──interpreted_by────▶ analysis
 analysis   ──analyzes──────────▶ result
-analysis   ──provides_evidence─▶ hypothesis    + an error-derived mass function on the hypothesis
+analysis   ──concludes─────────▶ hypothesis    + an error-derived mass function on the hypothesis
 ```
+
+Analyses filed before the `concludes` edge carry an `analysis ──provides_evidence──▶ hypothesis` edge instead; the readers of an analysis's scope read both.
 
 **The steps.** Every route is in `crates/epigraph-api/src/routes/` and is registered in `routes/mod.rs`.
 
@@ -550,7 +554,7 @@ analysis   ──provides_evidence─▶ hypothesis    + an error-derived mass f
 | Design | `POST /api/v1/experiments/new` (`experiment_loop.rs`) | an `experiments` row (status `designed`) and its `tests_hypothesis` edge |
 | Run | `POST /api/v1/experiments/:id/start` | experiment status `running` |
 | Collect | `POST /api/v1/experiments/:id/results`, then `POST /api/v1/experiments/:eid/results/:rid/measurements` | an `experiment_results` row holding the raw measurements and its `result_of` edge (experiment status `collecting`); further measurements on that result |
-| Analyze | `POST /api/v1/experiments/:eid/results/:rid/analyze` | an `analyses` row, its `analyzes` and `provides_evidence` edges, and a mass function on the hypothesis built from the measurements' error budget and the declared scope limitations; result and experiment status `complete` |
+| Analyze | `POST /api/v1/experiments/:eid/results/:rid/analyze` | an `evidence` row on the hypothesis holding the result's measurements (one per result, however often it is analyzed), an `analyses` row that interprets it (`interpreted_by`), its `analyzes` edge and its `concludes` edge (direction and masses in the edge's properties), and a mass function on the hypothesis built from the measurements' error budget and the declared scope limitations; result and experiment status `complete` |
 | Check | `GET /api/v1/hypothesis/:id/status`, `GET /api/v1/experiments?hypothesis_id=` | nothing: the hypothesis's belief, its experiments and whether it may be promoted |
 | Promote | `POST /api/v1/hypothesis/:id/promote` | `hypothesis_status = "promoted"`; the hypothesis's evidence moves from `hypothesis_assessment` to `research_validity` |
 
