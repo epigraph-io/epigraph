@@ -1612,6 +1612,25 @@ impl ClaimThemeRepository {
     /// filtered on nor returned: it is corpus-wide, so it disclosed the size
     /// of themes the caller cannot read, and it is stale besides (see
     /// [`ThemeSummaryRow`]).
+    ///
+    /// Both distances are measured against the theme's centroid, so a theme is
+    /// listed only when `viewer` may be served that centroid (backlog
+    /// 408e1f7a): it reads at least half of the theme's current members,
+    /// migration 393's `public.epigraph_theme_centroid_servable` (see
+    /// [`Self::find_similar_visible_themes_at_dim`]). Without it a caller that
+    /// reads one public member of a theme of mostly private claims, and sets
+    /// `min_claims` to 1, would be told that member's distance to a centroid
+    /// that mostly encodes claims it cannot read. The test is in `HAVING`, so
+    /// it runs once per theme that already passed the floor and the variance
+    /// threshold, never per joined member.
+    ///
+    /// Fixed-arity statement, not a splice, as in
+    /// [`Self::find_similar_visible_themes_at_dim`]: the definer takes the
+    /// viewer's binds unconditionally (`$4` `bypass_bind()`, `$5`
+    /// `group_bind()` or empty), so the in-query predicate is the static form
+    /// of the same two binds. It admits exactly what the spliced fragment did:
+    /// everything for a bypass or elevated viewer, public rows and the
+    /// viewer's groups' rows for a scoped one.
     pub async fn find_split_candidates<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
@@ -1619,7 +1638,7 @@ impl ClaimThemeRepository {
         min_claims: i64,
         limit: i64,
     ) -> Result<Vec<SplitCandidateRow>, DbError> {
-        let sql = viewer.splice(
+        let rows = sqlx::query(
             "SELECT ct.id, ct.label, COUNT(*)::int8 AS claim_count, \
                     avg(ct.centroid <=> c.embedding)::float8 AS avg_distance, \
                     max(ct.centroid <=> c.embedding)::float8 AS max_distance \
@@ -1627,22 +1646,23 @@ impl ClaimThemeRepository {
              JOIN claims c ON c.theme_id = ct.id AND c.is_current \
                           AND c.embedding IS NOT NULL \
              WHERE ct.centroid IS NOT NULL \
-               /* {VISIBILITY:c} */ \
+               AND ($4::bool OR c.visibility = 'public' \
+                    OR c.owner_group_id = ANY($5::uuid[])) \
              GROUP BY ct.id, ct.label \
              HAVING COUNT(*) >= $1 \
                 AND avg(ct.centroid <=> c.embedding) > $2 \
+                AND public.epigraph_theme_centroid_servable(ct.id, $4::bool, $5::uuid[]) \
              ORDER BY avg(ct.centroid <=> c.embedding) DESC, ct.id ASC \
              LIMIT $3",
-            4,
-        );
-        let mut vq = sqlx::query(&sql)
-            .bind(min_claims)
-            .bind(variance_threshold)
-            .bind(limit);
-        if let Some(g) = viewer.group_bind() {
-            vq = vq.bind(g);
-        }
-        let rows = vq.fetch_all(executor).await.map_err(DbError::from)?;
+        )
+        .bind(min_claims) // $1
+        .bind(variance_threshold) // $2
+        .bind(limit) // $3
+        .bind(viewer.bypass_bind()) // $4
+        .bind(viewer.group_bind().unwrap_or(&[])) // $5
+        .fetch_all(executor)
+        .await
+        .map_err(DbError::from)?;
 
         let results = rows
             .iter()
@@ -1658,6 +1678,14 @@ impl ClaimThemeRepository {
     }
 
     /// Find themes with many claims far from their centroid (new theme candidates).
+    ///
+    /// Counts and distances are over the embedded members `viewer` can read,
+    /// and a theme is listed only when `viewer` may be served its centroid
+    /// (backlog 408e1f7a; the half rule of
+    /// [`Self::find_split_candidates`]): with `min_cluster_size` 1 the
+    /// threshold would otherwise let a caller bisect its own claim's distance
+    /// to a centroid made mostly of claims it cannot read. Fixed-arity, with
+    /// the binds of [`Self::find_split_candidates`].
     pub async fn find_distant_claims<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
@@ -1665,7 +1693,7 @@ impl ClaimThemeRepository {
         min_cluster_size: i64,
         limit: i64,
     ) -> Result<Vec<DistantClaimsRow>, DbError> {
-        let sql = viewer.splice(
+        let rows = sqlx::query(
             "SELECT ct.label, COUNT(*)::int8 AS n_distant, \
                     avg(ct.centroid <=> c.embedding)::float8 AS avg_dist \
              FROM claims c \
@@ -1673,21 +1701,22 @@ impl ClaimThemeRepository {
              WHERE c.embedding IS NOT NULL \
                AND ct.centroid IS NOT NULL \
                AND (ct.centroid <=> c.embedding) > $1 \
-               /* {VISIBILITY:c} */ \
+               AND ($4::bool OR c.visibility = 'public' \
+                    OR c.owner_group_id = ANY($5::uuid[])) \
              GROUP BY ct.id, ct.label \
              HAVING COUNT(*) >= $2 \
+                AND public.epigraph_theme_centroid_servable(ct.id, $4::bool, $5::uuid[]) \
              ORDER BY COUNT(*) DESC \
              LIMIT $3",
-            4,
-        );
-        let mut vq = sqlx::query(&sql)
-            .bind(distance_threshold)
-            .bind(min_cluster_size)
-            .bind(limit);
-        if let Some(g) = viewer.group_bind() {
-            vq = vq.bind(g);
-        }
-        let rows = vq.fetch_all(executor).await.map_err(DbError::from)?;
+        )
+        .bind(distance_threshold) // $1
+        .bind(min_cluster_size) // $2
+        .bind(limit) // $3
+        .bind(viewer.bypass_bind()) // $4
+        .bind(viewer.group_bind().unwrap_or(&[])) // $5
+        .fetch_all(executor)
+        .await
+        .map_err(DbError::from)?;
 
         let results = rows
             .iter()

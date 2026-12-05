@@ -6130,13 +6130,15 @@ the commit that closes it. No block is open.
   count. `ClaimThemeRepository::find_similar_visible_themes_at_dim` applies it, and it is now the
   shortlist of MCP `recall`'s theme leg, MCP `recall_with_context diverse=true`
   (`run_diverse_pipeline_conn`) and REST `/api/v1/search/semantic?diverse=true` (the two diverse
-  paths ranked every theme row before). Updates 069's `claim_themes` tenancy_exempt row from
+  paths ranked every theme row before); REST `/api/v1/themes/split-candidates` and
+  `/distant-claims` (`find_split_candidates`, `find_distant_claims`) apply it in `HAVING`. Updates 069's `claim_themes` tenancy_exempt row from
   `PENDING` to this control, with the residual still learned (the bit; a served centroid still
-  averages over hidden members; labels; corpus-wide membership; the REST theme-maintenance reads).
+  averages over hidden members; labels; corpus-wide membership; the `claims:admin` reassign read).
   Registered in `tenancy_backfill`'s `DEFERRED_DEFINER_FUNCTIONS` and `OPERATOR_FUNCTION_GRANTS`.
   Pinned by `epigraph-db/tests/theme_centroid_servable_definer.rs` (catalog shape, the answers at
   0 / a third / a half / two thirds / all readable on the app role, the arguments cannot widen an
-  app session, the privileged-connection answer, the shortlist, the registry row, the undo) and
+  app session, the privileged-connection answer, the shortlist, split and distant candidates, the
+  registry row, the undo) and
   `epigraph-mcp/tests/theme_centroid_per_viewer_app_role.rs` (theme leg, diverse shortlist and
   `corpus_scope.themes_total` on the app role). Undo: `docs/runbooks/393-undo.sql` (roll the API /
   MCP back FIRST; restores the row's `PENDING`). **Deploy order:** migrate, then deploy the API /

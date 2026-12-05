@@ -23,6 +23,9 @@
 //! * on a privileged connection the arguments decide, so the answer agrees
 //!   with a scoped viewer's in-query predicate there too;
 //! * the shortlist returns exactly the servable themes, per viewer;
+//! * the REST split- and distant-candidate reads
+//!   (`find_split_candidates`, `find_distant_claims`), which measure members
+//!   against the centroid, list exactly the servable themes, per viewer;
 //! * 069's `claim_themes` tenancy_exempt row is reviewed and names the
 //!   control;
 //! * the undo runbook drops the function, restores the row's `PENDING`, is
@@ -325,6 +328,80 @@ async fn the_shortlist_holds_only_servable_themes(pool: PgPool) {
             .collect();
         want.sort();
         assert_eq!(got, want, "{who}: the shortlist is the servable themes");
+    }
+}
+
+/// A 1536-d vector orthogonal to every `centroid` above (alternating signs
+/// sum to zero over each 96-wide bucket): cosine distance 1.0, so every
+/// embedded member clears any split or distance threshold.
+fn far_vec() -> String {
+    let v: Vec<&str> = (0..1536)
+        .map(|i| if i % 2 == 0 { "1" } else { "-1" })
+        .collect();
+    format!("[{}]", v.join(","))
+}
+
+/// The two REST reads that measure members against a theme's centroid list
+/// exactly the themes whose centroid the viewer may be served. With
+/// `min_claims` / `min_cluster_size` at 1 and every member far from its
+/// centroid, the only thing that can keep a theme with a readable member out
+/// is the half rule: the outsider reads one of the "a-third" theme's three
+/// members, and must not be told that member's distance to it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn split_and_distant_candidates_list_only_servable_themes(pool: PgPool) {
+    let c = seed(&pool).await;
+    let members: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM claims WHERE theme_id = ANY($1::uuid[])")
+            .bind(c.themes.iter().map(|(_, t, _)| *t).collect::<Vec<_>>())
+            .fetch_all(&pool)
+            .await
+            .expect("members");
+    for m in members {
+        fixture::set_claim_embedding(&pool, m, &far_vec()).await;
+    }
+    let scoped = app_pool(&pool).await;
+    for (who, agent) in [("outsider", c.outsider), ("team", c.team_author)] {
+        let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+        let mut want: Vec<&str> = c
+            .themes
+            .iter()
+            .filter(|(l, _, a)| {
+                if who == "team" {
+                    *l != "no-members"
+                } else {
+                    *a
+                }
+            })
+            .map(|(l, _, _)| *l)
+            .collect();
+        want.sort_unstable();
+
+        let mut read = scoped.read_as(&viewer).await.expect("stamped read");
+        let who_am_i: String = sqlx::query_scalar("SELECT session_user::text")
+            .fetch_one(&mut *read)
+            .await
+            .expect("session_user");
+        assert_eq!(
+            who_am_i, "epigraph_app",
+            "CALIBRATION: the application role"
+        );
+
+        let split = ClaimThemeRepository::find_split_candidates(&mut *read, &viewer, 0.35, 1, 50)
+            .await
+            .expect("find_split_candidates");
+        let mut got: Vec<String> = split.into_iter().map(|r| r.label).collect();
+        got.sort_unstable();
+        assert_eq!(got, want, "{who}: split candidates are the servable themes");
+
+        let distant = ClaimThemeRepository::find_distant_claims(&mut *read, &viewer, 0.5, 1, 50)
+            .await
+            .expect("find_distant_claims");
+        let mut got: Vec<String> = distant.into_iter().map(|r| r.source_theme).collect();
+        got.sort_unstable();
+        assert_eq!(
+            got, want,
+            "{who}: distant-claim themes are the servable themes"
+        );
     }
 }
 

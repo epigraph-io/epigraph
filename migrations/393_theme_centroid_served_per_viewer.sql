@@ -20,6 +20,11 @@
 --   * MCP `recall_with_context diverse=true` and REST
 --     `/api/v1/search/semantic?diverse=true` shortlisted EVERY theme row,
 --     including a theme made only of private claims the caller cannot read;
+--   * REST `/api/v1/themes/split-candidates` and `/distant-claims` (scope
+--     `claims:read`, caller-chosen thresholds) returned the distance from
+--     the caller's readable members to the centroid of any theme it read one
+--     member of, so a caller reading one public member of a mostly-private
+--     theme could be told, or bisect, that member's distance to it;
 --   * `corpus_scope.themes_total` counted every theme row (fixed in Rust, no
 --     schema change; recorded here because it is the same residual).
 --
@@ -86,11 +91,14 @@
 -- 069's `claim_themes` row is updated from `PENDING` to the control it now
 -- has, with the residual that is left stated. The table keeps its exemption:
 -- it still carries no tenancy columns, because a theme spans tenants by
--- construction. NOT covered, and named in the residual: the REST theme
--- maintenance routes (`/api/v1/themes/split-candidates`, `/distant-claims`,
--- `/reassign`, and `/api/v1/clusters/boundary-claims`) still rank or measure
--- against a centroid over the members the caller reads without the half
--- test; they are maintenance reads and are left to a follow-up.
+-- construction. Every `claims:read` route that measures against a theme
+-- centroid applies the half test (split and distant candidates in their
+-- HAVING clause, the shortlists through `find_similar_visible_themes_at_dim`).
+-- NOT covered, and named in the residual: `/api/v1/themes/reassign`'s
+-- claim-to-centroid distance, which needs `claims:admin`. Out of this
+-- table's scope: `/api/v1/clusters/boundary-claims` serves a stored distance
+-- to a k-means cluster centroid (`claim_clusters`), not a `claim_themes`
+-- centroid; that table's own aggregate residual is separate.
 --
 -- ===================================================================
 -- 5. DEPLOY ORDER AND UNDO
@@ -147,16 +155,16 @@ END $$;
 UPDATE public.tenancy_exempt SET
     residual = 'Served per viewer since migration 393. Every theme read counts only the '
                'members the caller can read, lists a theme only when it can read at least '
-               'one, and serves a centroid or anything ranked by one (the recall theme leg, '
-               'diverse retrieval) only when it can read at least half of the current '
-               'members (public.epigraph_theme_centroid_servable, one bit per theme). STILL '
-               'LEARNED: that bit; a centroid served to a caller who reads half or more '
-               'still averages over the members it cannot read; labels and descriptions '
+               'one, and serves a centroid or anything ranked or measured by one (the recall '
+               'theme leg, diverse retrieval, split and distant candidates) only when it can '
+               'read at least half of the current members '
+               '(public.epigraph_theme_centroid_servable, one bit per theme). STILL LEARNED: '
+               'that bit; a centroid served to a caller who reads half or '
+               'more still averages over the members it cannot read; labels and descriptions '
                'are stored as generated and are not narrowed; membership is assigned '
-               'corpus-wide; the REST theme-maintenance reads (split, distant and boundary '
-               'candidates, reassignment) rank or measure against centroids without the '
-               'half test. The table carries no tenancy columns because a theme spans '
-               'tenants by construction.',
+               'corpus-wide; the claims:admin reassignment read measures a claim against a '
+               'centroid without the half test. The table carries no tenancy columns because '
+               'a theme spans tenants by construction.',
     reviewed_by = 'migration 393 (backlog 408e1f7a)',
     reviewed_at = now()
  WHERE table_name = 'claim_themes';
