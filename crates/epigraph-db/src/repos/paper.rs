@@ -2061,6 +2061,16 @@ pub fn canonical_document_key(raw: &str) -> String {
     if let Some(id) = arxiv_id(t) {
         return format!("{ARXIV_DOI_PREFIX}{id}");
     }
+    doi_prefix_stripped(t)
+}
+
+/// `t` trimmed, with one [`DOI_KEY_PREFIXES`] entry (case-insensitively)
+/// removed when what follows is a bare DOI; anything else trimmed and
+/// otherwise unchanged. The key every writer stored before arXiv keys were
+/// canonicalized, and [`canonical_document_key`] for every key that is not
+/// an arXiv identifier.
+fn doi_prefix_stripped(t: &str) -> String {
+    let t = t.trim();
     for prefix in DOI_KEY_PREFIXES {
         let Some(head) = t.get(..prefix.len()) else {
             continue;
@@ -2176,10 +2186,18 @@ fn legacy_arxiv_spellings(id: &str) -> [String; 9] {
 /// Every stored spelling a lookup for `raw` must match, most preferred first:
 /// the [`canonical_document_key`], then the key as given (trimmed), then, for
 /// a bare DOI, each [`DOI_KEY_PREFIXES`] spelling of it, and, for an arXiv
-/// DOI, each legacy raw arXiv spelling of its id (an abs or pdf link,
-/// `arXiv:<id>`, the bare id; backlog 82ae05b3), so a row stored under one
-/// before arXiv keys were canonicalized stays findable until it is merged
-/// (`epigraph-operator merge-papers`). Distinct, in that order.
+/// DOI, every key a writer stored for it before arXiv keys were canonicalized
+/// (backlog 82ae05b3), so such a row stays findable until it is merged
+/// (`epigraph-operator merge-papers`): the key as given with only its
+/// resolver prefix removed (the arXiv DOI in the caller's letter case), the
+/// arXiv DOI spelled `ARXIV.` and `arxiv.`, bare and behind each
+/// [`DOI_KEY_PREFIXES`] spelling, and each raw arXiv spelling of its id (an
+/// abs or pdf link, `arXiv:<id>`, the bare id). Distinct, in that order.
+///
+/// The arXiv DOI's letter-case variants are listed because the case-variant
+/// arm ([`document_key_rows_sql`]) folds only the resolver PREFIX: it needs
+/// the stored key to end in the canonical key byte for byte, and
+/// `10.48550/ARXIV.<id>` does not end in `10.48550/arXiv.<id>`.
 ///
 /// The legacy spellings are what make a row written under a resolver URL
 /// before keys were canonicalized findable by the bare DOI. On their own
@@ -2206,9 +2224,18 @@ pub fn document_key_spellings(raw: &str) -> Vec<String> {
             }
         }
         if let Some(id) = arxiv_id(&canonical) {
-            for legacy in legacy_arxiv_spellings(&id) {
-                if !out.contains(&legacy) {
-                    out.push(legacy);
+            let mut legacy = vec![doi_prefix_stripped(raw)];
+            for doi in [
+                format!("10.48550/ARXIV.{id}"),
+                format!("10.48550/arxiv.{id}"),
+            ] {
+                legacy.extend(DOI_KEY_PREFIXES.iter().map(|p| format!("{p}{doi}")));
+                legacy.push(doi);
+            }
+            legacy.extend(legacy_arxiv_spellings(&id));
+            for l in legacy {
+                if !out.contains(&l) {
+                    out.push(l);
                 }
             }
         }
@@ -2717,6 +2744,43 @@ mod document_key_tests {
         assert!(!document_key_spellings(BARE)
             .iter()
             .any(|x| x.to_ascii_lowercase().contains("arxiv")));
+    }
+
+    /// The arXiv DOI as an older writer stored it keeps the caller's letter
+    /// case (`10.48550/ARXIV.<id>` from DataCite, `10.48550/arxiv.<id>` from
+    /// arXiv's BibTeX), which the canonical `10.48550/arXiv.<id>` neither
+    /// equals nor ends in; every spelling of the document must still list it.
+    #[test]
+    fn an_arxiv_doi_lookup_covers_the_stored_letter_case_of_the_arxiv_doi() {
+        let id = "2401.00001";
+        for raw in [
+            "https://doi.org/10.48550/ARXIV.2401.00001",
+            "doi:10.48550/arxiv.2401.00001",
+            "10.48550/Arxiv.2401.00001",
+            "arXiv:2401.00001",
+            "https://arxiv.org/abs/2401.00001v3",
+            "10.48550/arXiv.2401.00001",
+        ] {
+            let s = document_key_spellings(raw);
+            assert_eq!(s[0], format!("10.48550/arXiv.{id}"), "{raw:?}");
+            for stored in [
+                format!("10.48550/ARXIV.{id}"),
+                format!("10.48550/arxiv.{id}"),
+                format!("https://doi.org/10.48550/ARXIV.{id}"),
+                format!("doi:10.48550/arxiv.{id}"),
+            ] {
+                assert_eq!(
+                    s.iter().filter(|x| **x == stored).count(),
+                    1,
+                    "{raw:?} must list {stored:?} exactly once: {s:?}"
+                );
+            }
+        }
+        // The caller's own letter case, whatever it is, behind its prefix.
+        assert!(
+            document_key_spellings("https://doi.org/10.48550/ArXiV.2401.00001")
+                .contains(&"10.48550/ArXiV.2401.00001".to_string())
+        );
     }
 
     #[test]
