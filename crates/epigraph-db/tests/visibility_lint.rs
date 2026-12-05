@@ -2301,6 +2301,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "narrow_conn",
+        "WRITE through 396's definer `epigraph_narrow_claims` on a STAMPED transaction: the \
+         definer classifies every id against the session's own readable groups (an unreadable \
+         id is `not_found`), the principal's personhood, authorship and memberships, and the \
+         window of its own audited acts, all or nothing, audited. The viewer is spent on the \
+         stamp.",
+    ),
+    (
+        "claim_visibility.rs",
         "preview_publicize_conn",
         "CLASSIFY through 206's definer `epigraph_publicize_claims` on a STAMPED transaction, \
          never acting (backlog 02d9e9a1): `preview_conn` adds one id that names no claim, so \

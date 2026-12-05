@@ -229,8 +229,8 @@ pub use claim_theme::{
 };
 pub use claim_version::{ClaimVersionRepository, ClaimVersionRow};
 pub use claim_visibility::{
-    preview_refusal, ChoiceResolution, DefaultGroupSetting, ResolvedWriteDecl, TeamWriteGrant,
-    VisibilityActOutcome, WriteTenancyReport,
+    preview_refusal, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
+    ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
 };
 pub use claim_withdrawal::{
     ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND,

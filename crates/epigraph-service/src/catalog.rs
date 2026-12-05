@@ -223,6 +223,10 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // writes. Every act is audited in its own transaction.
     ("publicize_claims", "claims:write"),
     ("share_claims_with_team", "claims:write"),
+    // Narrowing (migration 396): a person takes their OWN claims back from
+    // public or from a team, decided by the definer (no reader loses them, or
+    // inside the undo window of their own publicize or share).
+    ("narrow_claims", "claims:write"),
     ("set_default_group", "claims:write"),
     // Human-identity visibility (migration 310): a person sets whether their
     // own name is shown to everyone. Self only, decided by the definer; the

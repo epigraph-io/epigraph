@@ -103,6 +103,10 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("challenge::resolve_challenge", Scope("claims:write")),
     ("challenge::submit_challenge", Scope("claims:write")),
     (
+        "claim_visibility::narrow_claims",
+        Via("claims:write", "require_write"),
+    ),
+    (
         "claim_visibility::publicize_claims",
         Via("claims:write", "require_write"),
     ),

@@ -445,7 +445,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // viewer to `set_default_for`, which spends it on `write_as` and calls 209's
     // setter definer on that stamped transaction; the definer decides whether
     // the caller is the agent or its live operator. `writable_teams` reports
-    // the agent's teams back.
+    // the agent's teams back. The narrow handler (migration 396) spends its
+    // viewer on `write_as` and calls 396's definer on that stamped transaction
+    // through `visibility_act::narrow_claims`; the definer decides whose
+    // claims the caller may narrow.
+    (
+        "claim_visibility.rs",
+        "narrow_claims",
+        &["visibility_act::narrow_claims"],
+    ),
     (
         "claim_visibility.rs",
         "set_default_for",

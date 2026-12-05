@@ -37,7 +37,9 @@ PR #784, decisions D-V1..D-V5), [papers-tenancy-followup.md](papers-tenancy-foll
   * An edge whose other endpoint stays private becomes **co-owned**, so the team cannot read it.
   * Pinned evidence, writer-owned rows and outsiders' challenges **never** move with the claim.
   * Sealed rows are refused.
-  * Anything that removes a current reader is a **narrowing**, and is maintenance-only (R2).
+  * Anything that removes a current reader is a **narrowing**, and is maintenance-only (R2),
+    except a person narrowing their own claims when no reader loses them or inside the undo
+    window of their own publicize or share (migration 396, section 4.5).
 * **Operator rulings 2026-11-12** (section 0.1, R1–R8) settle eight questions:
   * a human is required for every act;
   * team → team is allowed, but any narrowing is maintenance-only;
@@ -440,7 +442,7 @@ everything in terms of that set.
 | private (home) → team | `share` | no, for practical purposes: readers go from the home group to the team (section 4.5) | claims: 206. Others: new. |
 | team A → team B | `move` | only if some reader of A cannot read B (`readers_losing > 0`); then maintenance-only (R2) | CLI `regroup-claims` / `reown-workflows` only. **R2:** app-callable when nothing narrows. |
 | team → public, private → public | `publicize` | no | claims: 206 (D-V2). Others: new. |
-| public → group, team → private | privatization | yes | **Maintenance-only (R2)**: CLI `restrict-claims`, admin privatization pipeline. Out of scope except as the undo of this feature's own acts (4.8). The one app exception is the undo window (R3, R7), refused once others have built on the item (R8). |
+| public → group, team → private | privatization | yes | **Maintenance-only (R2)**: CLI `restrict-claims`, admin privatization pipeline. The app exception (migration 396, section 4.5): a person's own claims, by `narrow_claims`, when `readers_losing = 0` or inside the undo window of the person's own publicize or share (R3, R7), refused once others have built on them (R8). |
 
 ### 4.2 Who may do it
 
@@ -455,8 +457,9 @@ The roles:
 | share private → team | a **human** (R1) who is a live admin of the home group (in practice, the human whose personal group it is) and who writes the target by **own** membership (`via = 'own'`) | author **or** home admin; the target is any team in `epigraph_writable_teams(caller)`, including `via = 'operator'`. An operated agent passed until migration 242, which refuses it (`refused_not_human`) and takes the target by `via = 'own'` only; the author arm remains. |
 | move A → B | a **human** (R1) with its own live admin membership of A and writer membership of B; refused when `readers_losing > 0` (R2) | not app-callable |
 | publicize | a **human** (R1) with its own live admin membership of the owning group (D-V2) | D-V2; since migration 242 an operated agent is refused (`refused_not_human`), an unlinked agent is not yet |
-| undo a publicize | inside the window (R3): a **human** live admin of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | none |
-| undo a share or move | inside the window (R7): a **human** live admin of the source group (home, or team A); refused if anyone outside that group has built on it (R8). After the window, or when refused: maintenance only (`reown-reverse`), which keeps attached claims in the team (R4). | none |
+| undo a publicize | inside the window (R3): the **person** who publicized, on their own claims, with a live membership (any role; admin is not required) of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | `narrow_claims` with `to: group` (migration 396, row below) |
+| undo a share or move | undo a share, inside the window (R7): the **person** who shared, on their own claims, back to their home group (no admin role of the team is required); refused if anyone outside the home group has built on it (R8). A move is not app-callable, so neither is its undo. After the window, or when refused: maintenance only (`reown-reverse`), which keeps attached claims in the team (R4). | share: `narrow_claims` with `to: private` (migration 396, row below); move: none |
+| narrow own claims (`narrow_claims`, migration 396) | a **person** (a human principal, not an operated agent) on a claim it wrote or an agent it operates wrote; `group` (public → its owning group) needs a live membership of that group, `private` (team → home) goes to the caller's home group; admitted when `readers_losing = 0`, or inside the undo window of the caller's own act naming the claim, unless built on (R8) | claims only, one call of up to 500 ids, all or nothing |
 
 * **Operated agents (verified at `55b524f37`).** 206's classification together with
   `epigraph_writable_teams`'s `operator` arm lets an operated epiclaw agent move work it authored
@@ -518,12 +521,57 @@ The roles:
   read it after.
 * **The preview computes `readers_losing`**: the count of live readers of the source group who
   are not readers of the target.
-* **R2: an app session never narrows.** A nonzero `readers_losing` refuses with `SHR11
-  narrowing: maintenance only` and names the CLI verb that does the move. There is no
+* **R2, as amended by the operator's ruling recorded in backlog c83619e4: an app session
+  narrows only a person's own claims, and only when nobody loses them or inside the undo window
+  of the person's own act.** Every other narrowing is maintenance-only: a nonzero
+  `readers_losing` outside the window refuses with `SHR11 narrowing: maintenance only` and names
+  the CLI verbs that do the move (`restrict-claims`, `regroup-claims`). There is no
   acknowledgement flag in the app. A maintenance verb (`regroup-claims`, `restrict-claims`,
   `reown-reverse`) may narrow, and it still prints the count and requires
   `--acknowledge-readers-losing`, which is privatization's `acknowledge_author_loss` applied
   to readers.
+* **The person's narrowing (migration 396, `epigraph_narrow_claims`; MCP `narrow_claims`, REST
+  `POST /api/v1/claims/narrow`).** Claims only, by explicit ids (1 to 500), all or nothing, one
+  `claim.narrowed` audit row:
+  * `to: group` takes PUBLIC claims back to `('group', owner)`, the inverse of publicize; the
+    caller must be a live member of the owning group. `to: private` takes TEAM claims back to
+    the caller's home group, the inverse of share. A public claim goes to `group` first, so each
+    call is the inverse of exactly one widening act.
+  * **Who:** a person (309's human principal) that is not an operated agent, on a claim it
+    wrote or an agent it operates wrote. Another agent's claim is refused (`refused_not_own`).
+  * **`readers_losing`**, computed in the definer: group S → group T counts the candidate
+    readers of S (its unrevoked members and the agents they operate) that read S and do not
+    read T by the resolved viewer's rule (live memberships with their lapse and role-derived
+    arms, and the operated-agent team arm), plus one per live role binding on S with no binding
+    of the same role on T (role-derived readers are not enumerated). Leaving public counts the
+    guest audience and every agent that does not read T, so it is never 0.
+  * **Admitted** when `readers_losing = 0` (`admitted_by: no_reader_loses`), or when a
+    `claim.publicized` (for `group`) or `claim.shared_with_team` (for `private`) audit row by the
+    caller names the claim and its current groups and is younger than
+    `share_settings.undo_window` (default 48 h, maintenance-written; no row, no window), and
+    nobody outside the narrower audience has built on the claim since (R8: a writer-owned
+    evidence row, BBA, trace or challenge, or a BBA, challenge or signed edge by an agent that
+    does not read the target); `admitted_by: undo_window`. Inside the window but built on, the
+    refusal is `SHR13 built on: maintenance only`. Residual: an unsigned edge, or an evidence row
+    or trace a member of the source group wrote through its membership, is not seen by R8.
+  * Those audit rows are written by the definers only (a restrictive policy on
+    `security_events`, whose privileged arms also pin `created_at = now()`), so an app session
+    cannot forge a window; and a row counts only when dated between 396's apply time
+    (`share_settings.audit_trusted_from`) and now, so one appended before 396 or dated in the
+    future opens nothing.
+  * **Dependent rows** narrow with the claim through 070 arm (d); the edges on the claims'
+    evidence are re-met by the act (declared edges by 284's rule; an edge off its meet keeps
+    the intersection of its tuple and the new meet). Nothing is refolded.
+  * **What "narrowing" guarantees per direction.** `to: group` (public → the owning group) is a
+    pure narrowing: the group's readers are a subset of the public audience, so no row is
+    widened and a value folded for the wider audience leaks nothing to the narrower one.
+    `to: private` (team → home) is a narrowing for the claim's audience, but the home group's
+    readers need not be a subset of the team's (an agent with its own membership of the
+    person's home group that does not read the team). Rows the claim carries from the team to
+    home that the person did not write (a teammate's evidence or trace R8 does not see, a
+    cached fold over the team's evidence) become readable to such an agent. The undo window
+    bounds this to what was added while the claim was in the team; when that matters, the
+    operator's `regroup-claims` is the alternative.
 * **Private → team** is a narrowing only for readers of the home group who are not in the team.
   A personal group's readers are the human and its role-attached agents. The human must write
   the target (R1), so the set is normally empty. When it is not, R2 applies. Open question 20
@@ -531,9 +579,10 @@ The roles:
 * **Team → team** is always computed this way. Under R2 and R6 the app performs it only when
   the target's readers include every reader of the source.
 * **Publicize** never narrows.
-* **The one app exception is the undo window (R3, R7).** Undoing a share, move or publicize
-  inside the window is allowed, and only while nobody outside the original audience has built
-  on it (R8). See 4.8.
+* **The app exceptions are a person's own claims with no reader losing them, and the undo window
+  (R3, R7).** Undoing a share, move or publicize inside the window is allowed, and only while
+  nobody outside the original audience has built on it (R8). For claims this is
+  `narrow_claims` (above); for the plan units, 4.8.
 
 ### 4.6 How dependent rows follow
 
@@ -604,7 +653,8 @@ The roles:
   * `share.claims_shared`, `share.workflow_shared`, `share.selection_shared`, `share.moved`,
     `share.publicized`, `share.reversed`;
   * plus 206's existing `claim.shared_with_team` and `claim.publicized`, kept for the one-shot
-    tools.
+    tools, and 396's `claim.narrowed`. Since 396 all three are written by the definers only (a
+    RESTRICTIVE INSERT policy), because the first two open a person's undo window.
 * **`details`:**
   * `plan_id`, `plan_digest`, `batch`, `from_group_id`, `to_group_id`, `reason`;
   * counts per dependent class: moved, held, `evidence_kept_private`, `edges_rewritten`,
@@ -703,6 +753,7 @@ The same rules apply on all three surfaces:
 | `share_status` | `plan_id` | `claims:read` | the plan's state, cursor and per-batch outcomes; readable by the actor and by admins of either group |
 | `share_undo` | `plan_id`, `reason` | `claims:write` | Undoes a share, move or publicize inside the window (R3, R7). Callable by a human live admin of the source group (share, move) or of the owning group (publicize). Outside the window it answers `SHR12 window closed: maintenance only`. If anyone outside the original audience has built on the plan, it answers `SHR13 built on: maintenance only` and lists the blocking rows (R8). All or nothing. |
 | `share_claims_with_team`, `publicize_claims` (206) | unchanged, plus `dry_run: bool`, **default true** after P1 | `claims:write` | human only after P1 (R1); kept for one-shot use of up to 500 ids; internally a one-batch plan, so each gets the windowed undo too |
+| `narrow_claims` (396, built) | `claim_ids`, `to: group\|private`, `reason` | `claims:write` | a person's own claims; admitted when `readers_losing = 0` or inside the undo window of the caller's own act, else `SHR11` / `SHR13` (section 4.5) |
 
 Past the window, or after an R8 refusal, an undo is maintenance-only (section 5.3).
 
@@ -715,6 +766,7 @@ Past the window, or after an R8 refusal, an undo is maintenance-only (section 5.
 | `GET /api/v1/shares/{plan_id}` | `share_status` |
 | `POST /api/v1/shares/{plan_id}/undo` | `share_undo` |
 | `POST /api/v1/claims/share-with-team`, `POST /api/v1/claims/publicize` (206) | unchanged, plus `?dry_run=` |
+| `POST /api/v1/claims/narrow` (396, built) | `narrow_claims` |
 
 * Refusals map as in 206: input → 400, authority → 403, state (held, digest mismatch,
   `VIS04` / `SHR04`) → 409.

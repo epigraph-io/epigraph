@@ -4289,6 +4289,40 @@ pub struct ShareClaimsWithTeamParams {
     pub reason: String,
 }
 
+/// `narrow_claims` (migration 396, backlog c83619e4).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct NarrowClaimsParams {
+    #[schemars(
+        description = "UUIDs of YOUR OWN claims to narrow (1 to 500): claims you wrote, or an agent you operate wrote. All or nothing."
+    )]
+    pub claim_ids: Vec<String>,
+
+    #[schemars(
+        description = "\"group\": take PUBLIC claims back to their owning group (the inverse of publicize_claims; you must be a live member of that group). \"private\": take TEAM claims back to your home group (the inverse of share_claims_with_team). A public claim goes to \"group\" first."
+    )]
+    pub to: String,
+
+    #[schemars(description = "Why. Required, and recorded in the claim.narrowed audit event.")]
+    pub reason: String,
+}
+
+/// The response of `narrow_claims`.
+#[derive(Debug, Serialize)]
+pub struct NarrowClaimsResponse {
+    pub results: Vec<NarrowClaimsItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NarrowClaimsItem {
+    pub claim_id: String,
+    /// `narrowed`.
+    pub outcome: String,
+    /// The readers the act removed.
+    pub readers_losing: Option<i64>,
+    /// `no_reader_loses` or `undo_window`.
+    pub admitted_by: Option<String>,
+}
+
 /// A subgraph for `publicize_claims` / `share_claims_with_team` (backlog
 /// 02d9e9a1).
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]

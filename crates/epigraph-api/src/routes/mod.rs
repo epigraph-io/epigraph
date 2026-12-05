@@ -674,6 +674,11 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/share-with-team",
             post(claim_visibility::share_claims_with_team),
         )
+        // Migration 396: a person narrows their own claims.
+        .route(
+            "/api/v1/claims/narrow",
+            post(claim_visibility::narrow_claims),
+        )
         .route(
             "/api/v1/agents/me/default-group",
             put(claim_visibility::set_default_group),

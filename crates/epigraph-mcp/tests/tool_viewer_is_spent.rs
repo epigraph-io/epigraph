@@ -1818,6 +1818,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "PersonTeamGroupRepository::my_invitations_conn",
         ],
     ),
+    // write: `visibility_act::narrow_claims` (396's definer, on the stamped transaction: it
+    // classifies against the session's own readable groups and principal); opener:
+    // `claim_helper::begin_author_stamped_tx`.
+    (
+        "visibility.rs",
+        "narrow_claims",
+        &[
+            "claim_helper::begin_author_stamped_tx",
+            "visibility_act::narrow_claims",
+        ],
+    ),
     // opener: `claim_helper::begin_author_stamped_tx`.
     (
         "visibility.rs",
