@@ -17,7 +17,10 @@
 //!   read;
 //! * the AEF read decides the seed over the rows it folds: never dropped for
 //!   a row whose source the viewer cannot read (which would disclose that
-//!   row) nor for input on another frame.
+//!   row) nor for input on another frame;
+//! * a frame of more than two hypotheses keeps the legacy fold, a claim at
+//!   hypothesis index 1 reads its own hypothesis, and a lens that expresses
+//!   a reliability discounts the AEF read as it discounts the legacy one.
 //!
 //! Expected values are absolute numbers worked from the fixture masses
 //! (every row has reliability exactly 1: `source_strength` 1.0 and no
@@ -26,7 +29,9 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_db::{FrameRepository, MassFunctionRepository, Viewer};
+use std::collections::HashMap;
+
+use epigraph_db::{FrameRepository, MassFunctionRepository, PerspectiveRepository, Viewer};
 use epigraph_engine::atom_items::{
     atom_axiom_rows_under, AtomFoldMode, AxiomMode, CompoundSourceEdges,
 };
@@ -842,6 +847,175 @@ async fn a_framed_read_decides_the_seed_over_its_own_frame(pool: PgPool) {
             close(got.belief, 0.9) && close(got.plausibility, 1.0) && got == old,
             "{read}: the seed is binary_truth's sole input, so the read is (.9, 1) as under \
              legacy ({old:?}), got {got:?}"
+        );
+    }
+}
+
+/// A frame of more than two hypotheses keeps the legacy fold under the AEF
+/// modes: the AEF coarsens to `binary_truth`, which would change what a read
+/// of `claim_validity` measures. One paper read by two agents on
+/// `claim_validity` (m(supported) .8 each) reads .96 under `aef`, as under
+/// `legacy`; the AEF would give .8.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_frame_of_more_than_two_hypotheses_keeps_the_legacy_fold(pool: PgPool) {
+    let author = agent(&pool).await;
+    let lens = empty_lens(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let holder = claim(&pool, author, "evidence holder").await;
+    let atom = claim(&pool, author, "two observers on claim_validity").await;
+    for doi in ["10.5555/three-way", "https://doi.org/10.5555/THREE-WAY"] {
+        let ev = doi_evidence(&pool, holder, doi).await;
+        store_on(
+            &pool,
+            atom,
+            CLAIM_VALIDITY_FRAME_ID,
+            agent(&pool).await,
+            None,
+            None,
+            Some(ev),
+            None,
+            serde_json::json!({"0": 0.8, "0,1,2": 0.2}),
+        )
+        .await;
+    }
+    let legacy = reads_as(
+        &pool,
+        &public,
+        atom,
+        CLAIM_VALIDITY_FRAME_ID,
+        lens,
+        &modes("legacy"),
+    )
+    .await;
+    let aef = reads_as(
+        &pool,
+        &public,
+        atom,
+        CLAIM_VALIDITY_FRAME_ID,
+        lens,
+        &modes("aef"),
+    )
+    .await;
+    for ((read, got), (_, old)) in aef.iter().zip(&legacy) {
+        assert!(
+            close(got.belief, 0.96) && got == old,
+            "{read} on claim_validity under aef must stay the legacy fold, .96 ({old:?}), \
+             got {got:?}"
+        );
+    }
+}
+
+/// A claim at hypothesis index 1 of `binary_truth` reads its own
+/// hypothesis under the AEF: one paper read by two agents, each m({1}) .8,
+/// is one item at .8 on every read and in the cache (the legacy fold gives
+/// .96).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_at_hypothesis_index_one_reads_its_own_hypothesis(pool: PgPool) {
+    let author = agent(&pool).await;
+    let lens = empty_lens(&pool).await;
+    let holder = claim(&pool, author, "evidence holder").await;
+    let atom = claim(&pool, author, "the second hypothesis").await;
+    let binary_frame = binary(&pool).await;
+    FrameRepository::assign_claim(&pool, atom, binary_frame, Some(1))
+        .await
+        .expect("assign at index 1");
+    for doi in ["10.5555/index-one", "https://doi.org/10.5555/INDEX-ONE"] {
+        let ev = doi_evidence(&pool, holder, doi).await;
+        store(
+            &pool,
+            atom,
+            agent(&pool).await,
+            None,
+            Some(ev),
+            None,
+            serde_json::json!({"1": 0.8, "0,1": 0.2}),
+        )
+        .await;
+    }
+    let cache = write_and_read_cache(&pool, atom, AtomFoldMode::AefStandalone).await;
+    assert!(
+        close(cache.0, 0.8),
+        "PREMISE: the AEF cache of the claim's own hypothesis is .8, got {cache:?}"
+    );
+    for (read, got) in reads_under(&pool, atom, lens, &modes("aef_standalone")).await {
+        assert!(
+            close(got.belief, 0.8) && same_as_cache(&got, cache),
+            "{read}: a claim at index 1 reads its own hypothesis, one item at .8 (the cache \
+             {cache:?}), got {got:?}"
+        );
+    }
+}
+
+/// A lens that expresses a reliability discounts the AEF read as it
+/// discounts the legacy read: one `practitioner_interview` row m(T) .8,
+/// under a lens trusting that evidence type at .3, reads the same lensed
+/// value under `aef_standalone` as under `legacy`, and less than under a
+/// lens with no opinion.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lens_discounts_the_aef_read_as_it_discounts_the_legacy_read(pool: PgPool) {
+    let author = agent(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let no_opinion = empty_lens(&pool).await;
+    let skeptic = PerspectiveRepository::create(
+        &pool,
+        "framed aef skeptic",
+        None,
+        None,
+        Some("analytical"),
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("skeptic")
+    .id;
+    PerspectiveRepository::set_source_reliability(
+        &pool,
+        skeptic,
+        &HashMap::from([("practitioner_interview".to_string(), 0.3)]),
+    )
+    .await
+    .expect("skeptic map");
+    let atom = claim(&pool, author, "one interview").await;
+    let binary_frame = binary(&pool).await;
+    store_on(
+        &pool,
+        atom,
+        binary_frame,
+        agent(&pool).await,
+        None,
+        Some("practitioner_interview"),
+        None,
+        None,
+        serde_json::json!({"0": 0.8, "0,1": 0.2}),
+    )
+    .await;
+
+    let aef = modes("aef_standalone");
+    let lensed = reads_as(&pool, &public, atom, binary_frame, skeptic, &aef).await;
+    let legacy_lensed = reads_as(
+        &pool,
+        &public,
+        atom,
+        binary_frame,
+        skeptic,
+        &modes("legacy"),
+    )
+    .await;
+    let unlensed = reads_as(&pool, &public, atom, binary_frame, no_opinion, &aef).await;
+    // [1] and [2]: the lens reads (`[0]` is the framed `get_belief`, no lens).
+    for i in [1, 2] {
+        let (read, got) = &lensed[i];
+        let (_, old) = &legacy_lensed[i];
+        let (_, plain) = &unlensed[i];
+        assert!(
+            close(got.belief, old.belief) && close(got.pignistic_prob, old.pignistic_prob),
+            "{read}: the lens discounts the AEF read as the legacy read ({old:?}), got {got:?}"
+        );
+        assert!(
+            got.belief < plain.belief - 1e-3,
+            "{read}: a lens trusting the row at .3 reads less ({got:?}) than a lens with no \
+             opinion ({plain:?})"
         );
     }
 }
