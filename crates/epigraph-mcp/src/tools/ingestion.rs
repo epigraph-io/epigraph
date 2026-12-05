@@ -1861,8 +1861,9 @@ async fn walk_document(
     let signer_typed = AgentId::from_uuid(server.signer_agent_id().await?);
     let pub_key = server.signer.public_key();
     // Every edge the walk INSERTS (authored, asserts, a created claim's
-    // AUTHORED, the plan's relationships, processed_by) is attested at INSERT by this server's key (R-49/R-50); a
-    // dedup hit returns the existing edge unchanged.
+    // AUTHORED, the plan's relationships, processed_by) is attested at INSERT
+    // by this server's key (R-49/R-50); a dedup hit returns the existing edge
+    // unchanged.
     let edge_key = Some(server.edge_signing_key().await?);
 
     let paper_title = extraction.source.title.clone();
