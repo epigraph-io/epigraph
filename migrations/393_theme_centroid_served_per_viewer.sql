@@ -1,0 +1,162 @@
+-- 393: a theme's centroid, and every similarity or routing derived from it,
+-- is served per viewer (backlog 408e1f7a).
+--
+-- ===================================================================
+-- 1. WHY
+--
+-- `claim_themes.centroid` is a mean over a theme's member embeddings, and
+-- theme membership is assigned corpus-wide (`assign_unthemed_batch` gives a
+-- private claim a theme_id like any other). So a theme whose members are
+-- mostly another team's private claims has a centroid that mostly encodes
+-- those claims. Migration 069 registers `claim_themes` as tenancy_exempt with
+-- the residual "a centroid computed over a mixed public/private set reveals
+-- topical adjacency" and `reviewed_by = 'PENDING'`: no control was in place.
+--
+-- The application reads that ranked themes by centroid had three shapes:
+--   * MCP `recall`'s theme leg (route auto / hierarchical) shortlisted every
+--     theme with at least ONE member the caller reads, so one public member
+--     in a theme of a hundred private ones put the private centroid in charge
+--     of the caller's routing (and named the theme in `theme_leg.themes`);
+--   * MCP `recall_with_context diverse=true` and REST
+--     `/api/v1/search/semantic?diverse=true` shortlisted EVERY theme row,
+--     including a theme made only of private claims the caller cannot read;
+--   * `corpus_scope.themes_total` counted every theme row (fixed in Rust, no
+--     schema change; recorded here because it is the same residual).
+--
+-- The rule this file supports (owner decision for backlog 408e1f7a): a
+-- caller is served a theme's centroid, or anything ranked by it, only when
+-- the caller can read at least one of the theme's current members AND at
+-- least half of them. Counts are over the members the caller can read.
+--
+-- ===================================================================
+-- 2. WHY A DEFINER
+--
+-- "At least half" needs the theme's TOTAL current member count, and on the
+-- application login row security hides every member the caller cannot read,
+-- so no statement the caller runs can count them. The stored
+-- `claim_themes.claim_count` is not a substitute: the assignment writers do
+-- not maintain it, and serving it is the cardinality oracle backlog 06f5c5b2
+-- removed. So the comparison is made inside a SECURITY DEFINER that answers
+-- one bit and never the total.
+--
+-- ===================================================================
+-- 3. THE FUNCTION
+--
+-- `public.epigraph_theme_centroid_servable(p_theme uuid, p_bypass boolean,
+-- p_groups uuid[]) RETURNS boolean`: SECURITY DEFINER, owned by
+-- `epigraph_maintenance` (whose frame passes every tenancy policy through
+-- `epigraph_definer_bypass()`), STABLE, path `pg_catalog, pg_temp`, every
+-- name schema-qualified.
+--
+-- It counts the current members of `p_theme` (`claims.theme_id = p_theme AND
+-- is_current`) and the subset READABLE by the caller, and returns
+-- `readable > 0 AND 2 * readable >= total`. "Readable" is the caller's
+-- in-query viewer predicate INTERSECTED with what the session itself may read
+-- under 077's `claims_tenancy` and 126's `claims_elevated_read`:
+--   * `visibility = 'public'`; or
+--   * `p_bypass` (the viewer's `bypass_bind()`), honoured only when the
+--     SESSION is maintenance (`epigraph_bypass()`) or elevated
+--     (`epigraph_is_elevated()`); or
+--   * `owner_group_id = ANY (p_groups)` (the viewer's `group_bind()`),
+--     honoured only for a group the session itself reads
+--     (`epigraph_session_groups()`), or on a maintenance or elevated session.
+-- So the arguments can only NARROW what the stamped session reads: an
+-- application connection that names a group it is not stamped with, or
+-- claims bypass, is answered as if it had not. The arguments exist so the
+-- answer agrees with the in-query viewer on a maintenance or superuser
+-- connection serving a scoped viewer, where the session alone would count
+-- every member as readable.
+--
+-- WHAT IT REVEALS. One bit per theme, to a caller who already knows how many
+-- of the theme's members it reads (`list_themes`' `member_count`): whether
+-- the members it cannot read are no more numerous than the ones it can.
+-- Never the total, an id, an owner or any content. A caller that could add
+-- members to a theme could bisect the hidden count; assigning a claim to a
+-- theme is a maintenance act (the theme pipeline's REST routes, claims:admin),
+-- so the application login cannot.
+--
+-- EXECUTE: revoked from PUBLIC; granted to `epigraph_app`, which runs the
+-- theme reads (role-guarded like 379). A superuser connection needs no grant.
+-- REGISTERED in `crates/epigraph-cli/src/bin/tenancy_backfill.rs`
+-- `DEFERRED_DEFINER_FUNCTIONS` and `OPERATOR_FUNCTION_GRANTS` at 393.
+--
+-- ===================================================================
+-- 4. THE tenancy_exempt ROW
+--
+-- 069's `claim_themes` row is updated from `PENDING` to the control it now
+-- has, with the residual that is left stated. The table keeps its exemption:
+-- it still carries no tenancy columns, because a theme spans tenants by
+-- construction. NOT covered, and named in the residual: the REST theme
+-- maintenance routes (`/api/v1/themes/split-candidates`, `/distant-claims`,
+-- `/reassign`, and `/api/v1/clusters/boundary-claims`) still rank or measure
+-- against a centroid over the members the caller reads without the half
+-- test; they are maintenance reads and are left to a follow-up.
+--
+-- ===================================================================
+-- 5. DEPLOY ORDER AND UNDO
+--
+-- Apply BEFORE the API / MCP build that calls the function: without it every
+-- theme-leg and diverse shortlist read errors (42883). The theme leg is
+-- savepointed and serves the similarity page with a warning; a diverse
+-- request fails. An older build ignores it.
+--
+-- UNDO, only AFTER rolling the API / MCP back to a build that does not call
+-- it: `docs/runbooks/393-undo.sql`. Undoing re-opens section 1's residual and
+-- restores the row's `PENDING`.
+SET LOCAL lock_timeout = '3s';
+
+CREATE OR REPLACE FUNCTION public.epigraph_theme_centroid_servable(
+    p_theme uuid,
+    p_bypass boolean,
+    p_groups uuid[])
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+    WITH s AS (
+        SELECT (public.epigraph_bypass() OR public.epigraph_is_elevated()) AS wide,
+               public.epigraph_session_groups() AS groups
+    ), m AS (
+        SELECT pg_catalog.count(*) AS total,
+               pg_catalog.count(*) FILTER (
+                   WHERE c.visibility = 'public'
+                      OR (COALESCE(p_bypass, false) AND s.wide)
+                      OR (c.owner_group_id = ANY (COALESCE(p_groups, ARRAY[]::uuid[]))
+                          AND (s.wide OR c.owner_group_id = ANY (s.groups)))) AS readable
+          FROM public.claims c
+          CROSS JOIN s
+         WHERE c.theme_id = p_theme
+           AND c.is_current
+    )
+    SELECT m.readable > 0 AND 2 * m.readable >= m.total FROM m
+$$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_theme_centroid_servable(uuid, boolean, uuid[])
+    FROM PUBLIC;
+
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
+        EXECUTE 'ALTER FUNCTION public.epigraph_theme_centroid_servable(uuid, boolean, uuid[]) '
+                'OWNER TO epigraph_maintenance';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN
+        EXECUTE 'GRANT EXECUTE ON FUNCTION '
+                'public.epigraph_theme_centroid_servable(uuid, boolean, uuid[]) '
+                'TO epigraph_app';
+    END IF;
+END $$;
+
+UPDATE public.tenancy_exempt SET
+    residual = 'Served per viewer since migration 393. Every theme read counts only the '
+               'members the caller can read, lists a theme only when it can read at least '
+               'one, and serves a centroid or anything ranked by one (the recall theme leg, '
+               'diverse retrieval) only when it can read at least half of the current '
+               'members (public.epigraph_theme_centroid_servable, one bit per theme). STILL '
+               'LEARNED: that bit; a centroid served to a caller who reads half or more '
+               'still averages over the members it cannot read; labels and descriptions '
+               'are stored as generated and are not narrowed; membership is assigned '
+               'corpus-wide; the REST theme-maintenance reads (split, distant and boundary '
+               'candidates, reassignment) rank or measure against centroids without the '
+               'half test. The table carries no tenancy columns because a theme spans '
+               'tenants by construction.',
+    reviewed_by = 'migration 393 (backlog 408e1f7a)',
+    reviewed_at = now()
+ WHERE table_name = 'claim_themes';

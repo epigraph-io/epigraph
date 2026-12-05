@@ -1413,9 +1413,12 @@ pub async fn semantic_search(
                 // Pre-flight: cheap theme lookup ONLY to determine whether
                 // the corpus has themes at all. If empty, fall through to
                 // flat ANN (matching pre-helper behaviour); otherwise run
-                // the shared pipeline.
-                let themes = epigraph_db::ClaimThemeRepository::find_similar_themes_at_dim(
+                // the shared pipeline. The shortlist is ranked by centroid,
+                // so it holds only themes whose centroid this viewer may be
+                // served (backlog 408e1f7a), as MCP's diverse pipeline does.
+                let themes = epigraph_db::ClaimThemeRepository::find_similar_visible_themes_at_dim(
                     &mut *read,
+                    &viewer,
                     &embedding_str,
                     max_themes,
                     centroid_dim_used,

@@ -2936,6 +2936,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // row-security probe already answered and a hidden decomposition is
     // missed again: fail OPEN (quiet, the parent is decomposed twice).
     ("epigraph_decomposition_exists", 379),
+    // 393 (backlog 408e1f7a), the per-viewer theme-centroid test the recall
+    // theme leg and both diverse shortlists apply. Its count of a theme's
+    // members reads the FORCEd `claims` through `epigraph_definer_bypass()`
+    // (the owner), so the total includes the members the session cannot
+    // read. Under a non-member owner the total is filtered to what the session
+    // reads, every theme with a readable member looks fully readable, and the
+    // centroid is served again to a caller who reads a minority of the
+    // members: fail OPEN (quiet), which this entry reports.
+    ("epigraph_theme_centroid_servable", 393),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4426,6 +4435,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_decomposition_exists",
         "public.epigraph_decomposition_exists(uuid, uuid)",
+        true,
+    ),
+    // 393: the recall theme leg and the diverse shortlists ask it on the
+    // application login. Without the grant every such read errors (42501).
+    // It answers one bit per theme, never a count.
+    (
+        "epigraph_theme_centroid_servable",
+        "public.epigraph_theme_centroid_servable(uuid, boolean, uuid[])",
         true,
     ),
 ];

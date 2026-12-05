@@ -691,6 +691,14 @@ impl ClaimThemeRepository {
     /// It takes no `&Viewer` because `claim_themes` carries no tenancy to filter
     /// on — see the `EXECUTOR_WITHOUT_VIEWER` entry in
     /// `epigraph-db/tests/visibility_lint.rs`, which records the measurement.
+    ///
+    /// It ranks EVERY theme row, including themes whose members the caller
+    /// cannot read, so no request path that answers a viewer uses it any more
+    /// (backlog 408e1f7a): REST `semantic_search` and the engine's diverse
+    /// pipeline rank with [`Self::find_similar_visible_themes_at_dim`]. Its
+    /// callers are the `claims:admin` theme reassignment route (via
+    /// [`Self::find_similar_themes`]) and the engine's pool wrapper, whose only
+    /// caller is a test.
     pub async fn find_similar_themes_at_dim<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         query_vec: &str,
@@ -729,17 +737,39 @@ impl ClaimThemeRepository {
         Ok(results)
     }
 
-    /// The query's nearest themes by centroid that `viewer` can see, as
-    /// `(theme_id, label, similarity)`, nearest first.
+    /// The query's nearest themes by centroid whose centroid `viewer` may be
+    /// served, as `(theme_id, label, similarity)`, nearest first.
     ///
-    /// "Can see" is [`Self::list_summaries`]' rule (backlog 06f5c5b2): at
-    /// least one current member the viewer can read.
-    /// [`Self::find_similar_themes_at_dim`] ranks every theme row, so a caller
-    /// that names its shortlist (MCP `recall`'s `theme_leg.themes`, backlog
-    /// a47df8ed) would publish the id and label of a theme made only of
-    /// another team's private claims, and such a theme would also take a
-    /// shortlist slot from a theme the viewer can read. The predicate sits
-    /// before `LIMIT`, so the `limit` slots go to visible themes.
+    /// A theme qualifies when the viewer can read at least one of its current
+    /// members (backlog 06f5c5b2, [`Self::list_summaries`]' rule) AND at least
+    /// half of them (backlog 408e1f7a). A centroid is a mean over every member's
+    /// embedding, and membership is assigned corpus-wide, so a theme whose
+    /// members are mostly claims the viewer cannot read has a centroid that
+    /// mostly encodes those claims; ranking by it would route the viewer by
+    /// them, and a caller that names its shortlist (MCP `recall`'s
+    /// `theme_leg.themes`, backlog a47df8ed) would publish the theme's id and
+    /// label besides. [`Self::find_similar_themes_at_dim`] ranks every theme
+    /// row and is for maintenance callers only.
+    ///
+    /// The half test needs the theme's total member count, which row security
+    /// hides from the application login, so it is migration 393's SECURITY
+    /// DEFINER `public.epigraph_theme_centroid_servable(theme, bypass,
+    /// groups)`: one bit per theme, never the count. It is given the viewer's
+    /// own binds and intersects them with what the stamped session reads, so
+    /// it answers the same viewer the in-query predicate does on a maintenance
+    /// connection serving a scoped viewer, and the arguments cannot widen an
+    /// application session. The in-query `EXISTS` is kept beside it, so the
+    /// "at least one readable member" half holds by this statement's own
+    /// predicate as well as by the definer's.
+    ///
+    /// Both predicates sit OUTSIDE the ordered subquery (fenced by `OFFSET 0`,
+    /// which also keeps the planner from pushing them into it), so they run on
+    /// the nearest themes first and stop at `limit` qualifying rows; the
+    /// `limit` slots go to themes the viewer may be served.
+    ///
+    /// Fixed-arity statement, not a splice: the definer takes the viewer's
+    /// binds unconditionally, so the in-query predicate is the static form
+    /// with the same two binds (`$3` bypass, `$4` groups).
     ///
     /// `centroid_dim` selects the column as in
     /// [`Self::find_similar_themes_at_dim`]; any other value is
@@ -759,26 +789,35 @@ impl ClaimThemeRepository {
         // `c.is_current`, not `COALESCE(c.is_current, true)`: the column is
         // `NOT NULL DEFAULT true`; the bare form is `list_summaries`' predicate.
         let sql = format!(
-            "SELECT t.id, t.label, (1 - (t.{theme_col} <=> $1::vector))::float8 AS similarity \
-             FROM claim_themes t \
-             WHERE t.{theme_col} IS NOT NULL \
-               AND EXISTS ( \
-                   SELECT 1 FROM claims c \
-                   WHERE c.theme_id = t.id AND c.is_current \
-                     /* {{VISIBILITY:c}} */ \
-               ) \
-             ORDER BY t.{theme_col} <=> $1::vector \
+            "SELECT s.id, s.label, s.similarity \
+             FROM ( \
+                 SELECT t.id, t.label, \
+                        (t.{theme_col} <=> $1::vector) AS distance, \
+                        (1 - (t.{theme_col} <=> $1::vector))::float8 AS similarity \
+                 FROM claim_themes t \
+                 WHERE t.{theme_col} IS NOT NULL \
+                 ORDER BY t.{theme_col} <=> $1::vector, t.id \
+                 OFFSET 0 \
+             ) s \
+             WHERE EXISTS ( \
+                       SELECT 1 FROM claims c \
+                       WHERE c.theme_id = s.id AND c.is_current \
+                         AND ($3::bool OR c.visibility = 'public' \
+                              OR c.owner_group_id = ANY($4::uuid[])) \
+                   ) \
+               AND public.epigraph_theme_centroid_servable(s.id, $3::bool, $4::uuid[]) \
+             ORDER BY s.distance, s.id \
              LIMIT $2"
         );
-        // Doubled braces above: this is a `format!` template, so `{{` emits the
-        // single brace `Viewer::splice` looks for.
-        let sql = viewer.splice(&sql, 3);
 
-        let mut q = sqlx::query(&sql).bind(query_vec).bind(limit);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g); // $3
-        }
-        let rows = q.fetch_all(executor).await.map_err(DbError::from)?;
+        let rows = sqlx::query(&sql)
+            .bind(query_vec) // $1
+            .bind(limit) // $2
+            .bind(viewer.bypass_bind()) // $3
+            .bind(viewer.group_bind().unwrap_or(&[])) // $4
+            .fetch_all(executor)
+            .await
+            .map_err(DbError::from)?;
 
         let results = rows
             .iter()
