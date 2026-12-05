@@ -102,27 +102,6 @@ pub struct EpiGraphMcpFull {
     /// with [`Self::with_auth_lineage_ttl`]. It bounds how long a retracted or
     /// deleted lineage edge stays missing while its principal keeps calling.
     pub(crate) auth_lineage_ttl: std::time::Duration,
-    /// Write-authorization gate — the MCP twin of `epigraph_api::AppState`'s
-    /// `policy_gate` field, and injected for the same reason.
-    ///
-    /// PR-11's first pass constructed `epigraph_authz::GroupPolicyGate::new()`
-    /// *inline* inside `tools::perspectives::require_declassify_authority`,
-    /// which made `AppState::with_policy_gate` — the documented seam for a
-    /// deployment that installs its own policy — reach the HTTP surface and
-    /// silently not the MCP one. The two surfaces would have diverged the first
-    /// time anyone exercised the override.
-    ///
-    /// **No tool consults it at present.** PR-14 deleted that helper together
-    /// with the `assign_ownership` / `update_partition` tools it guarded (see
-    /// the note in `tools/perspectives.rs`), and nothing else reads this field:
-    /// it is only assigned, by the constructors and by
-    /// [`Self::with_policy_gate`]. It is therefore not an authorization that
-    /// runs on stdio or on HTTP; a tool's writes are authorized by row
-    /// security and by the tool's own checks.
-    ///
-    /// Defaults to `GroupPolicyGate` in every constructor;
-    /// [`Self::with_policy_gate`] replaces it.
-    pub(crate) policy_gate: Arc<dyn epigraph_interfaces::PolicyGate>,
     /// Whether an HTTP request whose token carries NO elevation claim may
     /// still resolve ELEVATED through a CONNECTOR-mode session on its refresh
     /// family (elevation plan EL-6, the MCP `sudo` path).
@@ -1099,7 +1078,6 @@ impl EpiGraphMcpFull {
             signer_identity_declared: true,
             seen_auth_lineage: Arc::new(Mutex::new(HashMap::new())),
             auth_lineage_ttl: DEFAULT_AUTH_LINEAGE_TTL,
-            policy_gate: Arc::new(epigraph_authz::GroupPolicyGate::new()),
             connector_elevation: false,
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
@@ -1267,7 +1245,6 @@ impl EpiGraphMcpFull {
             signer_identity_declared: true,
             seen_auth_lineage: Arc::new(Mutex::new(HashMap::new())),
             auth_lineage_ttl: DEFAULT_AUTH_LINEAGE_TTL,
-            policy_gate: Arc::new(epigraph_authz::GroupPolicyGate::new()),
             connector_elevation: false,
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
@@ -1322,23 +1299,6 @@ impl EpiGraphMcpFull {
     #[must_use]
     pub fn identity_key(&self) -> [u8; 32] {
         self.ctx.identity_key()
-    }
-
-    /// Inject a deployment's own write-authorization gate (builder pattern).
-    ///
-    /// The MCP counterpart of `epigraph_api::AppState::with_policy_gate`. Both
-    /// exist so a deployment installs **one** policy and gets it on **both**
-    /// surfaces; a gate installed on only one of them is a fail-open relative to
-    /// the configured policy on whichever surface was missed.
-    ///
-    /// Consumed-self builder rather than a seventh constructor parameter, for
-    /// the same reason as [`Self::with_generated_signer_identity`]: both
-    /// `new_*_with_federation` signatures already carry six arguments and every
-    /// caller except a deployment with its own policy wants the default.
-    #[must_use]
-    pub fn with_policy_gate(mut self, gate: Arc<dyn epigraph_interfaces::PolicyGate>) -> Self {
-        self.policy_gate = gate;
-        self
     }
 
     // ── Claims ──
@@ -3703,67 +3663,6 @@ mod instructions_tests {
     fn instructions_reflect_mode_label() {
         assert!(EpiGraphMcpFull::server_instructions(true).contains("read-only"));
         assert!(EpiGraphMcpFull::server_instructions(false).contains("full"));
-    }
-}
-
-/// The MCP half of the write-gate wiring ratchet.
-///
-/// PR-11 installed `epigraph_authz::GroupPolicyGate` at six `AppState`
-/// constructors and both `EpiGraphMcpFull` constructors, and pinned the count —
-/// but only for the six, in
-/// `epigraph-api/src/state.rs::the_default_gate_is_installed_at_every_constructor`.
-/// The two here were asserted in prose only, in `locked_decisions.rs`'s module
-/// doc.
-///
-/// PR-14 deletes the tools that were the gate's only MCP-side callers
-/// (`assign_ownership`, `update_partition`), so `PolicyGate::authorize` has no
-/// production call site on either transport until PR-16 restores one
-/// (`D-PR16-reestablish-the-write-gate-call-site-lint`). A dormant mechanism
-/// with no lint over it is a mechanism that gets deleted as dead code, and the
-/// three call-site lints that would have objected went with the tools. This is
-/// the residual: the gate must still be CONSTRUCTED and fail-closed at both
-/// entry points when PR-16 comes to consult it.
-#[cfg(test)]
-mod policy_gate_wiring_tests {
-    /// Both `EpiGraphMcpFull` constructors install the fail-closed default.
-    ///
-    /// Counted from the source rather than from a built server because the
-    /// field is `pub(crate)` and `Arc<dyn PolicyGate>` has no equality — there
-    /// is nothing to compare two instances with. The needle is split so this
-    /// assertion is not itself a third occurrence of the thing it counts.
-    #[test]
-    fn the_default_gate_is_installed_at_both_mcp_constructors() {
-        let src = include_str!("server.rs");
-        let needle = concat!(
-            "policy_gate: Arc::new(epigraph_authz::",
-            "GroupPolicyGate::new())"
-        );
-        let installs = src.matches(needle).count();
-        assert_eq!(
-            installs, 2,
-            "expected the fail-closed default at both `policy_gate:` assignment \
-             sites — `new_with_federation` and `new_shared_with_federation`, \
-             which `new` and `new_shared` delegate to, so two assignments cover \
-             four public entry points — found {installs}. \
-             Since PR-14 the gate has no production caller here — see \
-             D-PR16-reestablish-the-write-gate-call-site-lint — so it is this \
-             test, and only this test, that stops it being removed as dead \
-             code before PR-16 revives it."
-        );
-    }
-
-    /// `with_policy_gate` is the documented injection seam and must survive the
-    /// dormant period: PR-16 needs it, and a deployment that swaps in a
-    /// stricter gate needs it now.
-    #[test]
-    fn the_injection_seam_survives() {
-        let src = include_str!("server.rs");
-        assert!(
-            src.contains("pub fn with_policy_gate("),
-            "EpiGraphMcpFull::with_policy_gate is the MCP counterpart of \
-             AppState::with_policy_gate; removing it would make the gate \
-             unswappable"
-        );
     }
 }
 

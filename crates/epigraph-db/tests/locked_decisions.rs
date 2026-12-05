@@ -57,11 +57,11 @@
 //! its evidence.
 //!
 //! **What PR-14 leaves dormant, stated because a passing test can be read as
-//! coverage when it is not.** PR-11's four `PolicyGate::authorize` call sites
-//! were the two HTTP ownership handlers and the two MCP ownership tools. All
-//! four are deleted here, along with both `require_declassify_authority`
-//! helpers, so `authorize` has **zero production callers** until PR-16 wires the
-//! write-side predicate. `GroupPolicyGate` is still constructed at all six
+//! coverage when it is not.** PR-11's four call sites of its Rust write-gate
+//! trait were the two HTTP ownership handlers and the two MCP ownership tools.
+//! All four are deleted here, along with both `require_declassify_authority`
+//! helpers, so the trait has **zero production callers** until PR-16 wires the
+//! write-side predicate. PR-11's group gate is still constructed at all six
 //! `AppState` and both `EpiGraphMcpFull` sites, and D1's floor is still real —
 //! but the assertions that survive are constructor- and type-level, and none of
 //! them exercises a live decision. The three call-site lints that would have
@@ -76,6 +76,12 @@
 //! which is the MCP half of the constructor count that `state.rs` only ever
 //! pinned for the six API sites — see the D1 bullet below, which asserted those
 //! two in prose alone.
+//!
+//! **Superseded by backlog c7571618.** 16b delivered the write gate in SQL
+//! (`Viewer::splice_write` plus row security), and the Rust trait never got a
+//! production caller back. Backlog c7571618 deleted the trait, its crate, the
+//! `AppState` / `EpiGraphMcpFull` fields and both constructor-count tests;
+//! [`d1_the_unconsulted_write_gate_seam_stays_deleted`] pins the deletion.
 //!
 //! ## Status at PR-13
 //!
@@ -131,30 +137,29 @@
 //!
 //! * **D1 (nothing is public by absence, omission, or default-on-error)** —
 //!   extended from reads to writes. Three mechanisms, all in
-//!   `crates/epigraph-interfaces/src/policy.rs` and
-//!   `crates/epigraph-authz/src/lib.rs`:
-//!   - The kernel's type-level floor is `DenyAllPolicyGate`. It replaces
-//!     `NoOpPolicyGate`, whose `check()` returned `Ok(true)` unconditionally —
+//!   `crates/epigraph-interfaces/src/policy.rs` and a new write-gate crate
+//!   (backlog c7571618 deleted both; this bullet is the PR-11 record):
+//!   - The kernel's type-level floor became a deny-all gate. It replaced the
+//!     no-op gate, whose `check()` returned `Ok(true)` unconditionally —
 //!     *public by default*, one layer up from `access_control.rs:68`.
-//!     **Say "floor", not "the default a deployment gets":**
-//!     `DenyAllPolicyGate` has zero production install sites. All six
-//!     `AppState` constructors and both `EpiGraphMcpFull` constructors install
-//!     `epigraph_authz::GroupPolicyGate`, and the tests that pin *that* are
+//!     **Say "floor", not "the default a deployment gets":** the deny-all
+//!     floor had zero production install sites. All six `AppState`
+//!     constructors and both `EpiGraphMcpFull` constructors installed the
+//!     group gate, pinned by
 //!     `epigraph-api/src/state.rs::the_default_gate_is_installed_at_every_constructor`
 //!     (the six) and, since PR-14,
 //!     `epigraph-mcp/src/server.rs::the_default_gate_is_installed_at_both_mcp_constructors`
-//!     (the two — asserted in this comment alone until then).
-//!     [`d1_the_kernel_write_gate_is_not_an_allow_all`] below is a source scan
-//!     over `policy.rs`; it proves no allow-all is reachable in a production
-//!     build, which is a weaker and different claim than "a running process
-//!     denies by default". Both are needed; neither substitutes for the other.
-//!   - `PolicyGate::authorize` maps `Err(_)` to `Decision::Deny` inside the
-//!     trait, so no call site can spell *default-on-error*. This is the direct
+//!     (the two — asserted in this comment alone until then). A source scan
+//!     over `policy.rs`, `d1_the_kernel_write_gate_is_not_an_allow_all`,
+//!     proved no allow-all was reachable in a production build.
+//!   - The trait's `authorize` mapped `Err(_)` to a denial inside the trait,
+//!     so no call site could spell *default-on-error*. This was the direct
 //!     analogue of PR-10's three-branch `retain_visible_subscriptions`.
-//!   - `GroupPolicyGate` denies a `ResourceRef` that names neither an owning
-//!     group nor an owning agent — *absence* is a denial, not a pass.
+//!   - The group gate denied a resource that named neither an owning group
+//!     nor an owning agent — *absence* was a denial, not a pass.
 //!
-//!   Asserted by [`d1_the_kernel_write_gate_is_not_an_allow_all`].
+//!   Now asserted by [`d1_the_unconsulted_write_gate_seam_stays_deleted`],
+//!   which pins that the uncalled seam, and its allow-all feature, stay gone.
 //! * **D3 (`public` means any authenticated agent; no anonymous shape)** —
 //!   unchanged. PR-11 adds no `Viewer` constructor and no `SystemReason`. Its
 //!   two HTTP call sites take `middleware::bearer::ViewerExtractor`, which is
@@ -605,7 +610,7 @@
 //!   instead. Deleting `repos/ownership.rs` removes SIX viewer-taking functions
 //!   from that lint's population and no exemption from its register.
 //! * **No write-side predicate.** PR-22 adds no `WITH CHECK`, no RLS policy and
-//!   no write-side SQL predicate, and no `PolicyGate::authorize` call site. The
+//!   no write-side SQL predicate, and no call site of the Rust write gate. The
 //!   `-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate`
 //!   markers in `repos/claim.rs` are unchanged. What PR-22 deletes is write
 //!   CODE that cannot survive its table — `OwnershipRepository` and
@@ -708,14 +713,6 @@ const ROUTES_MOD_RS: &str = concat!(
 const MCP_VIEWER_RS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../epigraph-mcp/src/tools/viewer.rs"
-);
-
-/// D1's write half (PR-11). `crates/epigraph-interfaces/src/policy.rs` is
-/// where the kernel decides what an unconfigured deployment permits. Same
-/// cross-crate rationale as [`ROUTES_MOD_RS`].
-const INTERFACES_POLICY_RS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../epigraph-interfaces/src/policy.rs"
 );
 
 fn read(path: &str) -> String {
@@ -1770,80 +1767,86 @@ fn rust_sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 // D1 — nothing is authorized by absence, omission, or default-on-error
 // ===========================================================================
 
-/// D1, write half: the kernel's default write gate is a **denial**, and the
-/// allow-all is not compiled into a production binary.
+/// D1, write half: the unconsulted Rust write-gate seam stays deleted
+/// (backlog c7571618).
 ///
-/// Before PR-11 the default was `NoOpPolicyGate`, whose `check()` returned
-/// `Ok(true)` for every `(agent, action, resource)`. That is "public by
-/// omission" for writes — the same defect D1 names at `access_control.rs:68`,
-/// one layer up — and it went unnoticed for as long as it did precisely because
-/// nothing ever called it, so no test could observe the verdict.
+/// PR-11 added a Rust write-authorization trait to `epigraph-interfaces`, a
+/// crate implementing it, and a trait-object field on `AppState` and
+/// `EpiGraphMcpFull`. PR-14 deleted its only callers, and the write gate that
+/// shipped in 16b is SQL: `Viewer::splice_write` plus row security. From then
+/// on the field was installed by every constructor and consulted by no
+/// handler. A control nobody calls cannot be told apart from a live one in a
+/// grep or a threat model, which is how the pre-PR-11 allow-all went unnoticed
+/// for as long as it did. Backlog c7571618 deleted the trait, the crate, the
+/// fields, their builders and the allow-all feature, leaving one write
+/// authorization mechanism.
+///
+/// This test keeps it that way. It does not forbid a future Rust-side gate:
+/// one that ships WITH its production call sites replaces this test in the
+/// same PR, and says so in its body. The needles are split with `concat!` so
+/// this file does not match itself.
 ///
 /// A text scan is the right instrument for the same reason as
-/// [`d3_viewer_has_no_infallible_constructor`]: the assertions are about what
-/// must be ABSENT, and there is no type to name when the point is that a
-/// production build must not contain one.
+/// [`d3_viewer_has_no_infallible_constructor`]: what is asserted is an
+/// ABSENCE.
 #[test]
-fn d1_the_kernel_write_gate_is_not_an_allow_all() {
-    let raw = read(INTERFACES_POLICY_RS);
-    let code = strip_line_comments(&raw);
-
-    assert!(
-        code.contains("pub struct DenyAllPolicyGate"),
-        "the kernel default write gate must be a deny-all; if it was renamed, \
-         update this assertion in the same commit and say in the PR body which \
-         way the default now falls"
-    );
-    assert!(
-        !code.contains("pub struct NoOpPolicyGate"),
-        "`NoOpPolicyGate` returned Ok(true) unconditionally and was the \
-         kernel default. It must not come back under that name or any other \
-         un-cfg'd allow-all."
-    );
-
-    // The allow-all survives, and is reachable only under a cfg. The assertion
-    // is on the ATTRIBUTE immediately preceding the definition, not merely on
-    // the presence of the string somewhere in the file.
-    let at = code
-        .find("pub struct AllowAllPolicyGate")
-        .expect("AllowAllPolicyGate must still exist — plan §2.7 keeps it for tests");
-    let preceding = &code[..at];
-    assert!(
-        preceding
-            .rfind("#[cfg(any(test, feature = \"insecure-allow-all\"))]")
-            .is_some_and(|c| preceding[c..].matches('\n').count() <= 3),
-        "`AllowAllPolicyGate` must be immediately preceded by \
-         #[cfg(any(test, feature = \"insecure-allow-all\"))]"
-    );
-
-    // Nothing in the workspace may turn that feature on. A cargo feature CAN be
-    // enabled from a dependent crate's build graph — the hazard
-    // `Viewer::test_scoped` avoids by using `#[cfg(test)]` on its definition —
-    // so the cfg alone is not the control; this is.
+fn d1_the_unconsulted_write_gate_seam_stays_deleted() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-    let mut enablers = Vec::new();
-    for entry in walk_manifests(std::path::Path::new(root)) {
-        let text = read(entry.to_str().expect("utf-8 path"));
+    let crate_name = concat!("epigraph-", "authz");
+    let allow_all_feature = concat!("insecure-", "allow-all");
+
+    let crate_dir = std::path::Path::new(root).join("crates").join(crate_name);
+    assert!(
+        !crate_dir.exists(),
+        "{} exists again: the write-gate crate was deleted by backlog c7571618 \
+         because nothing on the request path called it",
+        crate_dir.display()
+    );
+
+    // No manifest may name the crate (as a member or a dependency) or the
+    // allow-all feature. Comment lines are skipped; a comment is not a build
+    // input.
+    let mut manifest_hits = Vec::new();
+    for manifest in walk_manifests(std::path::Path::new(root)) {
+        let text = read(manifest.to_str().expect("utf-8 path"));
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
                 continue;
             }
-            // The declaration in epigraph-interfaces' own [features] table is
-            // the definition, not an enablement.
-            if line.starts_with("insecure-allow-all = ") {
-                continue;
-            }
-            if line.contains("insecure-allow-all") {
-                enablers.push(format!("{}: {line}", entry.display()));
+            if line.contains(crate_name) || line.contains(allow_all_feature) {
+                manifest_hits.push(format!("{}: {line}", manifest.display()));
             }
         }
     }
     assert!(
-        enablers.is_empty(),
-        "\n\nA manifest in this workspace enables `insecure-allow-all`, which \
-         compiles an allow-everything write gate:\n{}\n",
-        enablers.join("\n")
+        manifest_hits.is_empty(),
+        "\n\nA manifest names the deleted write-gate crate or its allow-all \
+         feature:\n{}\n",
+        manifest_hits.join("\n")
+    );
+
+    // No Rust code under crates/ may name the trait, the field, or the crate.
+    let needles = [
+        concat!("Policy", "Gate"),
+        concat!("policy", "_gate"),
+        concat!("epigraph", "_authz"),
+    ];
+    let mut code_hits = Vec::new();
+    for path in rust_sources(&std::path::Path::new(root).join("crates")) {
+        let code = strip_line_comments(&read(path.to_str().expect("utf-8 path")));
+        for needle in needles {
+            if code.contains(needle) {
+                code_hits.push(format!("{}: {needle}", path.display()));
+            }
+        }
+    }
+    assert!(
+        code_hits.is_empty(),
+        "\n\nThe unconsulted write-gate seam is back. A Rust-side write gate \
+         must ship with its production call sites and replace this test in the \
+         same PR:\n{}\n",
+        code_hits.join("\n")
     );
 }
 

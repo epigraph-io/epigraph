@@ -1418,7 +1418,6 @@ dependencies = [
  "ed25519-dalek",
  "epigraph-atlas-contract",
  "epigraph-auth",
- "epigraph-authz",
  "epigraph-core",
  "epigraph-crypto",
  "epigraph-db",
@@ -1428,7 +1427,6 @@ dependencies = [
  "epigraph-events",
  "epigraph-ingest",
  "epigraph-ingest-executor",
- "epigraph-interfaces",
  "epigraph-jobs",
  "epigraph-mcp",
  "epigraph-passkey",
@@ -1498,18 +1496,6 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
- "uuid",
-]
-
-[[package]]
-name = "epigraph-authz"
-version = "0.3.0"
-dependencies = [
- "async-trait",
- "epigraph-db",
- "epigraph-interfaces",
- "sqlx",
- "tokio",
  "uuid",
 ]
 
@@ -1585,7 +1571,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "thiserror 1.0.69",
- "tokio",
  "uuid",
 ]
 
@@ -1751,7 +1736,6 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -1786,7 +1770,6 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "epigraph-auth",
- "epigraph-authz",
  "epigraph-core",
  "epigraph-crypto",
  "epigraph-db",

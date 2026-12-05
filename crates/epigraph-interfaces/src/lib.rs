@@ -5,7 +5,6 @@
 //!
 //! | Trait | Kernel default | Replacement |
 //! |---|---|---|
-//! | [`PolicyGate`] | [`DenyAllPolicyGate`] — **deny all** | `epigraph_authz::GroupPolicyGate` (installed by every `AppState` constructor) |
 //! | [`LlmProvider`] | [`NoOpLlmProvider`] — error on use | Anthropic API, `OpenAI`, vLLM, private extensions, … |
 //!
 //! The kernel holds each as `Arc<dyn Trait>`. For [`LlmProvider`], multiple
@@ -17,11 +16,9 @@
 //!
 //! # Design principles
 //!
-//! - **Fail closed on the write side.** [`PolicyGate`]'s kernel default denies.
-//!   The allow-all gate is `policy::AllowAllPolicyGate` and is compiled only
-//!   under `#[cfg(any(test, feature = "insecure-allow-all"))]`.
-//! - **Open by default on everything else.** The `LlmProvider` no-op is correct
-//!   and complete for a deployment with no model configured.
+//! - **The no-op is correct and complete.** The `LlmProvider` no-op errors on
+//!   use, which is the right behaviour for a deployment with no model
+//!   configured.
 //! - **No downstream code in the kernel.** The trait definitions live here.
 //!
 //! # PR-11 removed two of the original four
@@ -35,17 +32,23 @@
 //! `repos/re_encryption_key.rs`, `epigraph-crypto/src/proxy_re.rs`) PR-01
 //! already deleted. A dead trait in a struct field is indistinguishable, in a
 //! grep or a threat model, from a live control.
+//!
+//! # Backlog c7571618 removed the third
+//!
+//! The write-authorization trait PR-11 added here went the same way. PR-14
+//! deleted its only callers, and the write gate that shipped is SQL
+//! (`Viewer::splice_write` plus row security), so the trait object on
+//! `AppState` and `EpiGraphMcpFull` was installed by every constructor and
+//! consulted by no handler. The trait, its deny-all and allow-all
+//! implementations, the `insecure-allow-all` feature and the crate that
+//! implemented it are gone. `epigraph-db/tests/locked_decisions.rs` pins that
+//! they stay gone unless a replacement ships with its call sites.
 
 pub mod llm;
-pub mod policy;
 
 pub use llm::{
     default_llm_provider, llm_provider_by_name, register_llm_provider, registered_llm_providers,
     LlmError, LlmProvider, NoOpLlmProvider,
-};
-pub use policy::{
-    Action, Decision, DenyAllPolicyGate, PolicyError, PolicyGate, Principal, ResourceKind,
-    ResourceRef,
 };
 
 /// A generic, opaque backend error for wrapping provider-specific failures.

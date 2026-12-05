@@ -42,8 +42,7 @@
 //! across groups.
 //!
 //! [`canonical_scopes`] holds the scope sets of the service roles, and
-//! [`extensions`] re-exports the [`PolicyGate`] extension point (deny-all by
-//! default).
+//! [`extensions`] re-exports [`InterfaceError`] from `epigraph-interfaces`.
 //!
 //! # Relationship vocabulary
 //!
@@ -80,10 +79,7 @@ pub use challenge::{
     auto_create_challenge, Challenge, ChallengeError, ChallengeId, ChallengeResolution,
     ChallengeService, ChallengeState, ChallengeType,
 };
-pub use extensions::{
-    Action, Decision, DenyAllPolicyGate, InterfaceError, PolicyError, PolicyGate, Principal,
-    ResourceKind, ResourceRef,
-};
+pub use extensions::InterfaceError;
 
 // Re-export domain types for convenience
 pub use domain::{
