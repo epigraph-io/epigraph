@@ -986,7 +986,8 @@ wrong implementation. A test that only round-trips a happy path does not count.
 ## 8. Open questions for the operator
 
 Questions 1–4, 6 and 17–19 were ruled on 2026-11-12, and 5 and 7 on 2026-11-30 (section 0.1).
-They keep their numbers so that earlier references stay valid. The 2026-11-30 ruling (backlog
+Question 10 is moot since migration 354. They keep their numbers so that earlier references stay
+valid. The 2026-11-30 ruling (backlog
 d622d4af) left the rest to be ruled with the phase that needs each one; that phase is named after
 each open question below.
 
@@ -1005,8 +1006,9 @@ each open question below.
    `papers` has tenancy (papers-tenancy-followup option 2)? Or should the existing residual be
    accepted and named in the preview? *Ruled with the papers tenancy work* (backlog 34864fb5;
    [papers-tenancy-followup.md](papers-tenancy-followup.md)).
-10. **`harvester_sources` with mixed fragments.** Hold the whole share, or move the claims and
-    leave the source behind, reported?
+10. *Moot since migration 354:* `harvester_sources` with mixed fragments (hold the whole share, or
+    move the claims and leave the source behind, reported?) no longer arises, because 354 drops
+    the harvester tables (see the note at the top of this spec).
 11. **Webhook fan-out.** Should a share emit an event that newly admitted subscribers receive?
     (See section 6.4.) *Ruled with P2.*
 12. **Size.** Keep 500 roots per batch? Is there a cap on a whole plan (privatization's are
