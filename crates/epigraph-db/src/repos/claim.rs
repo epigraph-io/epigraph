@@ -2355,6 +2355,39 @@ impl ClaimRepository {
         Ok(q.fetch_all(&mut *conn).await?)
     }
 
+    /// [`Self::tenancy_of_conn`] with each row's author: the
+    /// `(id, visibility, owner_group_id, agent_id)` of each of `ids` that
+    /// `viewer` may read (and `conn`'s stamp may read), in no particular
+    /// order. An id missing from the answer is a claim that does not exist or
+    /// that one of the two may not read.
+    ///
+    /// The document ingest asks it about the atoms it converged on BY ID (a
+    /// row whose author and scope the by-id write does not report), before it
+    /// gives one a BBA a lost earlier walk left missing: only the ingesting
+    /// agent's own non-public atoms in the ingest's own group qualify.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    pub async fn tenancy_and_author_of_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, String, Uuid, Uuid)>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = viewer.splice(
+            "SELECT id, visibility::text, owner_group_id, agent_id FROM claims \
+              WHERE id = ANY($1) /* {VISIBILITY:claims} */",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, String, Uuid, Uuid)>(&sql).bind(ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
     /// The `(id, visibility, owner_group_id)` of each of `ids` that `conn`'s own
     /// session may read, in no particular order.
     ///

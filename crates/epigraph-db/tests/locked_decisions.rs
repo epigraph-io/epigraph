@@ -874,7 +874,8 @@ fn d3_the_only_unrestricted_shape_costs_a_lease() {
 /// D3, half three: the set of routes reachable with no `Authorization` header is
 /// an allowlist, in **both** `create_router` variants: two application routes,
 /// plus, in the `db` variant only, the passkey enrollment ceremony (elevation
-/// plan EL-3), the elevation ceremony (EL-5) and the admin-act confirmation
+/// plan EL-3, with an anchored enrollment's anchor confirmation, migration
+/// 387), the elevation ceremony (EL-5) and the admin-act confirmation
 /// (EL-12b), which are anonymous by design (the enrollment, ticket or act id
 /// and the authenticator are their credentials; they need the database), and
 /// the four public-only guest reads (backlog `1deb9dbf`), which read as
@@ -893,6 +894,8 @@ fn d3_anonymous_route_surface_is_the_allowlist() {
             "/elevate/enroll/:id",
             "/elevate/enroll/:id/challenge",
             "/elevate/enroll/:id/finish",
+            "/elevate/enroll/:id/anchor/challenge",
+            "/elevate/enroll/:id/anchor/finish",
             "/elevate/assets/enroll.js",
             "/elevate/assets/elevate.css",
             "/elevate/:ticket",

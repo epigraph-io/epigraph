@@ -574,6 +574,10 @@ pub fn build_ingest_plan_scoped(
         });
     }
 
+    // A relationship whose path names no node is skipped here, because this
+    // builder is infallible. Every write path refuses such an extraction
+    // first ([`unresolved_relationship_paths`]), so a skip here means a caller
+    // bypassed that check.
     for rel in &extraction.relationships {
         let src_path = normalize_claim_path(&rel.source_path);
         let tgt_path = normalize_claim_path(&rel.target_path);
@@ -634,6 +638,20 @@ pub fn build_ingest_plan_scoped(
         edges,
         path_index,
     }
+}
+
+/// The relationship paths of `extraction` that name no thesis, section,
+/// paragraph or atom of it, which [`build_ingest_plan`] would skip. Looked up
+/// in the builder's own `path_index`, so the two cannot disagree; the keys do
+/// not depend on the ingest's scope.
+#[must_use]
+pub fn unresolved_relationship_paths(
+    extraction: &DocumentExtraction,
+) -> Vec<crate::common::paths::UnresolvedRelationshipPath> {
+    crate::common::paths::unresolved_paths(
+        &extraction.relationships,
+        &build_ingest_plan(extraction).path_index,
+    )
 }
 
 /// Re-use, claim by claim, the ids an earlier ingest of the same document in

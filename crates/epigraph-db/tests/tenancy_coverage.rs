@@ -401,6 +401,10 @@ async fn the_registry_is_exactly_the_measured_rows(pool: PgPool) {
         "agents",
         "alt_set_decisions",
         "alternative_set",
+        // Migration 386 (backlog d67397eb): the belief recompute queue, a
+        // trigger-written, maintenance-drained work queue with a `claim_id`
+        // and no tenancy columns.
+        "belief_recompute_queue",
         // Migration 272 (backlog e690866c): the bug-report intake marker, a
         // definer-only ledger with a `claim_id` and no tenancy columns.
         "bug_report_intake_marks",
@@ -433,6 +437,10 @@ async fn the_generated_exemptions_are_exactly_the_measured(pool: PgPool) {
     const GENERATED_EXEMPT: &[&str] = &[
         "alt_set_decisions",
         "alternative_set",
+        // Migration 386 (backlog d67397eb): the belief recompute queue, a
+        // trigger-written, maintenance-drained work queue with a `claim_id`
+        // and no tenancy columns.
+        "belief_recompute_queue",
         // Migration 272 (backlog e690866c), registered there with its residual.
         "bug_report_intake_marks",
         "claim_encryption",
@@ -789,11 +797,11 @@ async fn migration_068_and_069_apply_twice(pool: PgPool) {
         "the 069 seed must not double on replay"
     );
     assert_eq!(
-        exempt, 12,
+        exempt, 13,
         "069 seeds twelve rows, 173 covers the two tables it once registered, 240 \
-         covers behavioral_executions and 272 registers bug_report_intake_marks; a new \
-         tenancy_exempt row anywhere is a visible diff to this number and to \
-         the_registry_is_exactly_the_measured_rows"
+         covers behavioral_executions, 272 registers bug_report_intake_marks and 386 \
+         belief_recompute_queue; a new tenancy_exempt row anywhere is a visible diff to \
+         this number and to the_registry_is_exactly_the_measured_rows"
     );
 }
 

@@ -177,6 +177,8 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("edges::relate_claims", Scope("edges:write")),
     ("elevate::act_assert", Exempt(ELEVATE_CEREMONY)),
     ("elevate::act_challenge", Exempt(ELEVATE_CEREMONY)),
+    ("elevate::enroll_anchor_challenge", Exempt(ELEVATE_CEREMONY)),
+    ("elevate::enroll_anchor_finish", Exempt(ELEVATE_CEREMONY)),
     ("elevate::enroll_challenge", Exempt(ELEVATE_CEREMONY)),
     ("elevate::enroll_finish", Exempt(ELEVATE_CEREMONY)),
     ("elevate::ticket_assert", Exempt(ELEVATE_CEREMONY)),

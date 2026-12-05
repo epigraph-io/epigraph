@@ -68,12 +68,12 @@ pub async fn memorize(
     )
     .await?;
 
-    // The served testimonial weight (`CALIBRATION_PATH`, else the compiled-in
-    // copy), as `submit_claim` resolves its own: a literal here ignored an
-    // operator's retune of `testimonial` (backlog 26a12f41). The evidence row
-    // below is `EvidenceType::Testimony` (DB tag `testimony`).
-    let weight = epigraph_engine::calibration::CalibrationConfig::cached()
-        .get_evidence_type_weight("testimony");
+    // The served agent-assessment weight (`CALIBRATION_PATH`, else the
+    // compiled-in copy), as `submit_claim` resolves its own: a literal here
+    // ignored an operator's retune (backlog 26a12f41). The caller's confidence
+    // is an agent assessment (backlog 331f7e57); the evidence row below is
+    // `EvidenceType::Testimony` (DB tag `testimony`).
+    let weight = epigraph_engine::calibration::agent_assessment_weight();
     let raw_truth = (confidence * weight).clamp(0.01, 0.99);
     let truth_value = TruthValue::clamped(raw_truth);
 
@@ -182,7 +182,6 @@ pub async fn memorize(
                 evidence: &evidence,
                 source_url: None,
                 strength: confidence,
-                evidence_type: "testimony",
                 tenancy: &tenancy,
                 distance,
                 tool: "memorize",
@@ -370,12 +369,13 @@ pub async fn memorize(
                     confidence,
                     weight,
                     supports: true,
-                    // The evidence row this call wrote above is
-                    // `EvidenceType::Testimony` (DB tag `testimony`), and DS runs
-                    // only on first create, when that row always exists. ds_auto
-                    // resolves the tag to its canonical key, `testimonial`, whose
-                    // served weight is `weight` above (bc06ec6f, 26a12f41).
-                    evidence_type: Some("testimony"),
+                    // The caller's confidence is an agent assessment (backlog
+                    // 331f7e57), whose served weight is `weight` above. The
+                    // evidence row this call wrote is still
+                    // `EvidenceType::Testimony` (DB tag `testimony`).
+                    evidence_type: Some(
+                        epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE,
+                    ),
                     // memorize takes no source_url, so its evidence row can
                     // carry no source identity; the BBA stays unkeyed.
                     evidence_id: None,

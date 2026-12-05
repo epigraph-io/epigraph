@@ -281,6 +281,43 @@ async fn get_or_create_reuses_a_legacy_url_keyed_row_instead_of_twinning(pool: P
     );
 }
 
+/// Backlog 82ae05b3: arXiv keys are canonicalized onto `10.48550/arXiv.<id>`,
+/// but a row an older writer stored under the arXiv DOI in another letter
+/// case (`10.48550/ARXIV.<id>`, `10.48550/arxiv.<id>`: the old key kept the
+/// caller's case) must still be found by every spelling of the document,
+/// not twinned by the next ingest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn get_or_create_reuses_an_arxiv_doi_row_stored_in_another_letter_case(pool: PgPool) {
+    for (n, stored_doi) in ["ARXIV", "arxiv"].into_iter().enumerate() {
+        let id = format!("2401.0000{}", n + 1);
+        let legacy_key = format!("10.48550/{stored_doi}.{id}");
+        let legacy_id = seed_raw_paper(&pool, &legacy_key, "legacy").await;
+        for spelling in [
+            format!("https://doi.org/10.48550/ARXIV.{id}"),
+            format!("doi:10.48550/arxiv.{id}"),
+            format!("arXiv:{id}"),
+            format!("https://arxiv.org/abs/{id}v2"),
+            format!("10.48550/arXiv.{id}"),
+        ] {
+            let got = PaperRepository::get_or_create(
+                &mut pool.acquire().await.expect("acquire"),
+                &spelling,
+                Some("re-ingested"),
+                None,
+                epigraph_core::TenancyDecl::instance_wide(),
+            )
+            .await
+            .expect("get_or_create");
+            assert_eq!(got, legacy_id, "{spelling} -> {legacy_key}");
+            assert_eq!(
+                rows_ending_in(&pool, &id).await,
+                vec![(legacy_id, legacy_key.clone())],
+                "{spelling} must reuse the {legacy_key:?} row, not mint a twin"
+            );
+        }
+    }
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn get_or_create_prefers_the_canonical_row_over_a_legacy_twin(pool: PgPool) {
     let bare = "10.5555/repo-twin-order";

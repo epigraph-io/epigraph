@@ -87,10 +87,11 @@ pub use pool::{
     apply_statement_timeout, assert_maintenance_privilege, create_pool, create_pool_from_options,
     create_pool_with_options, maintenance_database_url, maintenance_verdict,
     probe_maintenance_privilege, probe_maintenance_privilege_conn,
-    request_unit_maintenance_dsn_check, resolve_maintenance_url, MaintenanceConn,
-    MaintenanceDsnSource, MaintenancePrivilege, MaintenanceSession, MaintenanceVerdict, ScopedConn,
-    ScopedPool, ScopedPoolOptions, ScopedRead, ScopedTx, SessionGucMode, ACCESS_RECORDER_GUC,
-    MAINTENANCE_DATABASE_URL, MAINTENANCE_SURFACE_NOT_SERVED, REQUEST_UNIT_HOLDS_MAINTENANCE_DSN,
+    request_unit_maintenance_dsn_check, resolve_maintenance_url, stamp_borrow_actor,
+    MaintenanceConn, MaintenanceDsnSource, MaintenancePrivilege, MaintenanceSession,
+    MaintenanceVerdict, ScopedConn, ScopedPool, ScopedPoolOptions, ScopedRead, ScopedTx,
+    SessionGucMode, ACCESS_RECORDER_GUC, BORROW_ACTOR_GUC, MAINTENANCE_DATABASE_URL,
+    MAINTENANCE_SURFACE_NOT_SERVED, REQUEST_UNIT_HOLDS_MAINTENANCE_DSN,
 };
 pub use refusal_codes::{
     caller_refusal_code, supersede_refusal_code, CALLER_REFUSAL_CODES, SUPERSEDE_REFUSAL_CODES,
@@ -197,7 +198,9 @@ pub use repos::{
 };
 pub use repos::{AtomicityScreenRepository, ScreenPopulation, ScreenRow};
 pub use repos::{AuthorNaming, AuthorNamingFacts};
-pub use repos::{CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, VerifiedPasskey};
+pub use repos::{
+    CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, PendingEnrollment, VerifiedPasskey,
+};
 pub use repos::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use repos::{CountersignDecision, CountersignRepository, CountersignedRow};
 pub use repos::{

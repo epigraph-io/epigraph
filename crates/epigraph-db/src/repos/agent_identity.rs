@@ -22,7 +22,9 @@
 //!   change.
 //! * [`AgentIdentityRepository::prompt_history`] calls
 //!   `epigraph_agent_prompt_history`, which reads the session principal
-//!   (operator or admin, else `AID06`), then decompresses every returned file
+//!   (operator or admin, else `AID06`; a non-admin operator gets only the
+//!   snapshots of groups it writes, migration 388, and the same holds for
+//!   the page and file reads below), then decompresses every returned file
 //!   and re-checks its hash. A stored blob that no longer matches its key is
 //!   WITHHELD (named in [`PromptSnapshot::withheld_files`]), never returned as
 //!   someone else's text; and since blobs are shared across agents, one bad
@@ -100,6 +102,11 @@ pub struct IdentityRegistration {
     /// The identity prompt hash: 64 lowercase hex characters.
     pub prompt_hash: String,
     pub group_folder: String,
+    /// The tenancy group `group_folder` belongs to, when the host knows it
+    /// (migration 388). A non-admin operator reads a snapshot only if it
+    /// writes this group, so a snapshot registered with `None` is readable
+    /// by admins only.
+    pub group_id: Option<Uuid>,
     /// The agent's signing public key: bound if it has no active one, a no-op
     /// if it is the bound one, refused [`SIGNING_KEY_CONFLICT`] otherwise.
     pub signing_pubkey: Option<[u8; 32]>,
@@ -428,7 +435,7 @@ impl AgentIdentityRepository {
                 }
             })
         };
-        Ok(json!({
+        let mut doc = json!({
             "identity_md": file(&reg.identity_md)?,
             "global_claude_md": file(&reg.global_claude_md)?,
             "group_claude_md": file(&reg.group_claude_md)?,
@@ -436,7 +443,12 @@ impl AgentIdentityRepository {
             "in_prompt": reg.in_prompt,
             "runner_version": reg.runner_version,
             "host_sha": reg.host_sha,
-        }))
+        });
+        // Only when known: a definer before migration 388 refuses the key.
+        if let Some(group) = reg.group_id {
+            doc["group_id"] = json!(group.to_string());
+        }
+        Ok(doc)
     }
 
     /// Check a snapshot document's stored files before they are sent: each
@@ -802,6 +814,7 @@ mod tests {
             model: "m".into(),
             prompt_hash: "0".repeat(64),
             group_folder: "g".into(),
+            group_id: None,
             signing_pubkey: None,
             identity_md: PromptFile::Absent,
             global_claude_md: PromptFile::Absent,
@@ -811,6 +824,23 @@ mod tests {
             runner_version: None,
             host_sha: None,
         }
+    }
+
+    /// The document names the snapshot's group only when the host knows it:
+    /// a registration with no group sends no `group_id` key at all, which a
+    /// definer before migration 388 would refuse as unknown.
+    #[test]
+    fn the_document_names_the_group_only_when_known() {
+        let none =
+            AgentIdentityRepository::snapshot_document(&reg(PromptFile::Absent)).expect("document");
+        assert!(none.get("group_id").is_none(), "{none}");
+        let group = Uuid::new_v4();
+        let some = AgentIdentityRepository::snapshot_document(&IdentityRegistration {
+            group_id: Some(group),
+            ..reg(PromptFile::Absent)
+        })
+        .expect("document");
+        assert_eq!(some["group_id"], json!(group.to_string()));
     }
 
     /// The document carries the BLAKE3 of the RAW bytes (not of the frame) and

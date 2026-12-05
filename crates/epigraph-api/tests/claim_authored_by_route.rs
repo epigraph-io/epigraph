@@ -97,6 +97,7 @@ async fn registered_agent(pool: &PgPool, operator: Uuid) -> (Uuid, Uuid) {
         model: "test-model-7".to_string(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
         group_folder: "g-authored".to_string(),
+        group_id: None,
         signing_pubkey: Some(random32()),
         identity_md: PromptFile::Absent,
         global_claude_md: PromptFile::Absent,

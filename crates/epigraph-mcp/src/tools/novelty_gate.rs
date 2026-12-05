@@ -349,10 +349,10 @@ pub struct CorroboratingEvidence<'a> {
     pub evidence: &'a epigraph_core::Evidence,
     /// The source identity stored in `evidence.source_url`.
     pub source_url: Option<&'a str>,
-    /// The submission's confidence (the BBA's strength).
+    /// The submission's confidence (the BBA's strength). Wired as an agent
+    /// assessment (backlog 331f7e57): the declared evidence type is on
+    /// `evidence`, and does not weight this number.
     pub strength: f64,
-    /// The calibration key of the evidence type (`empirical`, `testimony`, ..).
-    pub evidence_type: &'a str,
     /// Where the submission asked to be written.
     pub tenancy: &'a epigraph_db::ResolvedWriteDecl,
     /// The cosine distance the gate measured, recorded on the AUTHORED edge.
@@ -635,7 +635,6 @@ pub async fn corroborate(
         evidence_id,
         ev.strength,
         true,
-        ev.evidence_type,
         /* seed_truth */ false,
         ev.tool,
     )

@@ -78,6 +78,7 @@ async fn register(pool: &PgPool, group: &str, parent: Option<Uuid>) -> (Uuid, Uu
         model: "model-x".into(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
         group_folder: group.into(),
+        group_id: None,
         signing_pubkey: Some(random32()),
         identity_md: PromptFile::Absent,
         global_claude_md: PromptFile::Absent,
@@ -95,6 +96,23 @@ async fn register(pool: &PgPool, group: &str, parent: Option<Uuid>) -> (Uuid, Uu
     .await
     .map(|r| (r.agent_id, r.snapshot_id))
     .expect("the attestor registers")
+}
+
+/// Since migration 388 a non-admin operator reads a snapshot only when it
+/// writes the snapshot's group, and a snapshot registered with no group is
+/// readable by admins only. Put every group-less snapshot in one team group
+/// all of `writers` write (the first as its admin), so the comparisons below
+/// keep exercising the gate and the walk.
+async fn scope_snapshots_to_writers(pool: &PgPool, writers: &[Uuid]) {
+    let g = fixture::verb_team_group(pool, "prompt history writers", writers[0]).await;
+    for w in &writers[1..] {
+        fixture::verb_team_group_add(pool, g, *w, "writer").await;
+    }
+    sqlx::query("UPDATE agent_prompt_snapshots SET group_id = $1 WHERE group_id IS NULL")
+        .bind(g)
+        .execute(pool)
+        .await
+        .expect("scope the snapshots");
 }
 
 /// A snapshot row written directly (superuser) at a chosen `first_seen`.
@@ -403,6 +421,7 @@ async fn as_the_operator_268_lists_and_marks_exactly_161s_rows(pool: PgPool) {
     link(&pool, parent, other).await;
     let (_child, _) = register(&pool, "g-mark", Some(agent)).await;
     let hidden = snapshot_row(&pool, parent, "hidden", Utc::now() - Duration::days(2)).await;
+    scope_snapshots_to_writers(&pool, &[operator, other]).await;
 
     let as_operator = rows_as(&pool, ROWS_161, operator, agent).await;
     assert!(
@@ -612,6 +631,7 @@ async fn pages_followed_by_cursor_are_the_whole_listing_once_in_order(pool: PgPo
         .expect("instant");
     let t1 = snapshot_row(&pool, agent, "tie-1", tie).await;
     let t2 = snapshot_row(&pool, agent, "tie-2", tie).await;
+    scope_snapshots_to_writers(&pool, &[operator, other]).await;
 
     let whole: Vec<_> = page_as(&pool, Some(operator), agent, None, 1000)
         .await

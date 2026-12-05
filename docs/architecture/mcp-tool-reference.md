@@ -29,6 +29,34 @@ The mass functions are wired after the claims commit, best-effort. Every claim
 the walk writes or converges on gets a `paper -ingested_claim-> claim` record
 naming the ingester and whether this ingest CREATED the claim.
 
+**Atom mass functions on a retry.** When the post-commit wiring is lost (a
+dropped connection, a failed commit), the atoms are stored without a mass
+function and `claims_missing_bba` counts them. Re-ingesting the same document
+as the same agent, into the same scope, gives each such atom its mass
+function: `atom_bbas_backfilled` counts them, and the retry still reports
+`already_ingested: true`. No ingest repairs another agent's atom. A private or
+team ingest repairs only the agent's non-public atoms in the ingest's own
+group, never a public atom (its mass function would be public). A retracted
+mass function is never re-added. The
+repair covers atom mass functions only. An epistemic edge (`supports`,
+`contradicts`, ...) whose source atom had no belief when it was written stays
+unwired after the retry, and `claims_missing_bba` does not count it.
+
+**Relationship paths.** Every `relationships[].source_path` and
+`target_path` must name a node of THIS extraction (zero-based indices, slash
+or bracket form: `sections/0/paragraphs/1/atoms/2` or
+`sections[0].paragraphs[1].atoms[2]`). One that names none (an index past
+the last section, paragraph or atom) is refused with INVALID_PARAMS before
+anything is written, with `wait: false` too, before the `queued` answer. The
+message lists each bad path as written, as `relationships[<i>].<side>`. In the
+two-phase flow, a call that carries atoms only for `new_paragraph_paths` must
+also drop the relationships that name atoms of the paragraphs whose atoms it
+omits: they name no node of that call, and they are refused, not skipped.
+
+**Internal errors.** An internal error from the walk carries a correlation id,
+in its message and as `data.correlation_id`; the server log line holding the
+cause carries the same id. Quote it to the operator.
+
 **Who writes it.** Every claim is authored by the calling agent: your own
 OAuth agent over HTTP, where a caller with no authenticated principal cannot
 write, or this server's own agent on stdio. It is owned by that agent's
@@ -173,8 +201,9 @@ server's working directory. It is the same writer, with the same contract, as
 applies, with these differences:
 
 - A synchronous error means nothing was written, the paper row included. The
-  errors are a write-authority refusal, the verbatim guard, a malformed axis,
-  or a rejected row.
+  errors are a write-authority refusal, a relationship path that names no node
+  (see [ingest_document_inline](#ingest_document_inline)), the verbatim guard,
+  a malformed axis, or a rejected row.
 - With `wait: false` a write-authority refusal is still a synchronous error
   with nothing written. Otherwise the call returns
   `{status: 'queued', paper_id, document_key}` and the walk runs in the
@@ -267,7 +296,10 @@ workflow root to every planned claim (recording plan order), and resolves
 author identities.
 
 **Atomicity and idempotence.** All-or-nothing: on any error nothing is
-written, and a refusal writes nothing. Re-ingesting the same
+written, and a refusal writes nothing. A `relationships[]` path that names no
+node of the extraction is refused with INVALID_PARAMS, listing each such path,
+rather than skipped. `POST /api/v1/workflows/ingest` applies the same rule and
+answers 400 with the same message. Re-ingesting the same
 `canonical_name` + `generation` is a no-op: it writes nothing at all, not
 even the goal embedding.
 

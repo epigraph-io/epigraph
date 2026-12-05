@@ -1515,12 +1515,13 @@ pub async fn report_workflow_outcome(
     let before = claim.truth_value.value();
 
     // CDST update: replace Bayesian update with calibration-weighted DS combination.
-    // Evidence type "observation" (matches the EvidenceType::Observation created above).
     // quality is the confidence signal; success determines supports/refutes direction.
-    // The served calibration (`CALIBRATION_PATH`, else the compiled-in copy),
-    // never a cwd file with a 0.7 fallback (backlog d83b998a).
-    let weight = epigraph_engine::calibration::CalibrationConfig::cached()
-        .get_evidence_type_weight("observation");
+    // `quality` is the REPORTING agent's own number, so its BBA is an agent
+    // assessment (backlog 331f7e57), weighted as testimony, not as the
+    // `observation` its evidence row above is typed (that tag describes the
+    // row). The served calibration (`CALIBRATION_PATH`, else the compiled-in
+    // copy), never a cwd file with a 0.7 fallback (backlog d83b998a).
+    let weight = epigraph_engine::calibration::agent_assessment_weight();
     let ds = ds_auto::auto_wire_ds_update(
         &mut tx,
         viewer,
@@ -1529,7 +1530,7 @@ pub async fn report_workflow_outcome(
         quality,
         weight,
         params.success,
-        Some("observation"),
+        Some(epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE),
         Some(evidence.id.as_uuid()), // unique perspective per evidence submission
         !foreign_claim, // seed the authored truth_value only on a claim this caller writes
     )

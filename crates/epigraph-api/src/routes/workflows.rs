@@ -2222,8 +2222,10 @@ pub async fn evolve_step(
     // best-effort, on the caller's stamp, as the ingest routes above embed
     // theirs (CLAUDE.md "Embedding policy"; backlog 7628ab2c). A lineage a
     // workflow that opted out of embedding executes sends no text at all.
+    // The STORING accessor: the vector lands in `claims.embedding`, so only
+    // the provider that owns that column may produce it (backlog 211bd623).
     let mut embedded = false;
-    if let (Some(embedder), false) = (state.embedding_service(), embed_opt_out) {
+    if let (Some(embedder), false) = (state.storing_embedding_service(), embed_opt_out) {
         embedded = embed_inserted_workflow_claims(
             &state,
             &viewer,
@@ -2690,6 +2692,15 @@ pub async fn ingest_workflow(
             field: "relationships".to_string(),
             reason,
         })?;
+    // A relationship path that names no phase, step or operation would be
+    // skipped by the plan builder without a word (backlog cb063a98).
+    epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(
+        &epigraph_ingest::workflow::builder::unresolved_relationship_paths(&extraction),
+    )
+    .map_err(|reason| ApiError::ValidationError {
+        field: "relationships".to_string(),
+        reason,
+    })?;
     // Workflow authors are name-derived only: an `agent_id` (a document-ingest
     // field on the shared `AuthorEntry`, backlog 94cc12db) is refused rather
     // than silently ignored.
@@ -2975,6 +2986,17 @@ async fn embed_inserted_workflow_claims(
     inserted: &[(Uuid, String)],
 ) -> usize {
     if inserted.is_empty() {
+        return 0;
+    }
+    // Backstop behind the callers' `storing_embedding_service()`: the
+    // embedder arrives as an argument, so the provider rule (backlog
+    // 211bd623) is re-checked here rather than trusted to every caller.
+    if !state.may_store_embeddings() {
+        tracing::debug!(
+            route = route,
+            "this process's embedding provider does not own claims.embedding; \
+             workflow claims not embedded"
+        );
         return 0;
     }
 
