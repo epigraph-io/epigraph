@@ -35,8 +35,14 @@ use crate::recompute_betp::{lock_cache, WaveLog};
 pub struct ClaimRecompute {
     /// The claim has an owner frame with input, so its cache was recomputed
     /// (the binary's `claims_recomputed`). `false`: no input, a compound, or
-    /// template-only rows; the cache was left as it was.
+    /// template-only rows; the cache was left as it was unless `vacated`.
     pub recomputed: bool,
+    /// The claim had no owner frame because its last cache-owning BBA was
+    /// retracted, and its cache took the explicit vacuous value
+    /// (`epigraph_engine::bba_retract::vacate_if_last_owner_input_retracted`,
+    /// backlog 8b3401d2). Never with `recomputed`; never for a cache that
+    /// already held the vacuous value.
+    pub vacated: bool,
     /// The cache columns differ from what the run found; with a wave log, the
     /// change was recorded before it committed.
     pub changed: bool,
@@ -66,9 +72,11 @@ impl std::error::Error for ClaimRecomputeError {}
 
 /// Recompute `claim_id`'s cached belief from its owner frame
 /// (`edge_factor::recompute_claim_cached_belief`) in ONE transaction:
-/// lock the claim's row, read its cache, recompute, read the cache back and,
-/// when it changed and `log` is given, append and sync the
-/// `{before, written}` record, then commit.
+/// lock the claim's row, read its cache, recompute (or, for a claim with no
+/// owner frame whose last cache-owning BBA was retracted, vacate:
+/// [`ClaimRecompute::vacated`]), read the cache back and, when it changed and
+/// `log` is given, append and sync the `{before, written}` record, then
+/// commit.
 ///
 /// The record names the value the write produced, so it is taken after the
 /// `UPDATE` and before the `COMMIT`: a write whose record cannot be written is
@@ -113,6 +121,7 @@ pub async fn recompute_claim_recorded_in(
     let Some(before) = lock_cache(&mut *tx, claim_id).await.map_err(Claim)? else {
         return Ok(ClaimRecompute {
             recomputed: false,
+            vacated: false,
             changed: false,
         });
     };
@@ -120,6 +129,16 @@ pub async fn recompute_claim_recorded_in(
         epigraph_engine::edge_factor::recompute_claim_cached_belief(&mut *tx, viewer, claim_id)
             .await
             .map_err(Claim)?;
+    // A claim left alone for want of an owner frame, because its last
+    // cache-owning BBA was retracted, gets the retract-time vacate here: inside this
+    // transaction and before the cache is read back, so the record below
+    // carries it (`before` the retracted fold, `written` the vacuous value).
+    let vacated = !recomputed
+        && epigraph_engine::bba_retract::vacate_if_last_owner_input_retracted(
+            &mut *tx, viewer, claim_id,
+        )
+        .await
+        .map_err(Claim)?;
     let after: CacheColumns = read_cache_columns(&mut *tx, &[claim_id])
         .await
         .map_err(|e| Claim(format!("read cache: {e}")))?
@@ -137,6 +156,7 @@ pub async fn recompute_claim_recorded_in(
     }
     Ok(ClaimRecompute {
         recomputed,
+        vacated,
         changed,
     })
 }

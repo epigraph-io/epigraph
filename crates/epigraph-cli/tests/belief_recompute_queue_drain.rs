@@ -514,6 +514,116 @@ async fn a_deleted_claim_is_dequeued_as_gone(pool: PgPool) {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The cache columns plus `updated_at`, which a rewrite of the same value
+/// still moves.
+async fn cache_and_stamp(pool: &PgPool, claim: Uuid) -> (CacheColumns, String) {
+    let stamp: String = sqlx::query_scalar("SELECT updated_at::text FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("read updated_at");
+    (cache(pool, claim).await, stamp)
+}
+
+/// Backlog 8b3401d2 through the queue: a retraction queues its claim
+/// (migration 386 counts every UPDATE), and a claim whose last BBA was
+/// retracted while it kept the retracted fold is vacated by the drain,
+/// recorded and reported on `vacated:`. A claim whose cache is ALREADY the
+/// vacuous value (what the retract path writes today, and what the first
+/// drain wrote here), queued again, is left exactly as it is: not rewritten
+/// (`updated_at` does not move), not recorded and not counted as vacated.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_drain_vacates_a_claim_whose_last_bba_was_retracted_once(pool: PgPool) {
+    let db = fixture::database_url_for(&pool).await;
+    let dir = scratch_dir();
+    let waves = dir.join("waves");
+    let (x, b, _) = queued_claim(&pool, 0.7).await;
+    sqlx::query("DELETE FROM belief_recompute_queue")
+        .execute(&pool)
+        .await
+        .expect("start from an empty queue");
+
+    sqlx::query(
+        "UPDATE mass_functions SET retracted_at = now(), retracted_by = source_agent_id, \
+                retract_reason = '8b3401d2 fixture' \
+          WHERE id = $1",
+    )
+    .bind(b)
+    .execute(&pool)
+    .await
+    .expect("retract the BBA");
+    assert_eq!(
+        queued(&pool).await,
+        vec![x],
+        "PREMISE: the retraction queued its claim"
+    );
+    // The retracted fold the claim kept (a retraction before the retract
+    // path learned to vacate left the cache alone).
+    let stale = set_sentinel(&pool, x, frame(&pool).await).await;
+
+    let r = drain(&db, &dir, &["--snapshot-dir", waves.to_str().unwrap()]);
+    r.ok("drain");
+    let (vacuous, stamp) = cache_and_stamp(&pool, x).await;
+    assert_eq!(
+        (
+            vacuous.belief,
+            vacuous.plausibility,
+            vacuous.pignistic_prob,
+            vacuous.classification.as_deref()
+        ),
+        (Some(0.0), Some(1.0), Some(0.5), Some("not_enough_info")),
+        "the drain did not vacate a claim whose last BBA was retracted (was {stale:?})"
+    );
+    assert_eq!(r.count("vacated"), 1, "stdout: {}", r.stdout);
+    assert_eq!(queued(&pool).await, Vec::<Uuid>::new());
+    let first = files_in(&waves);
+    let wave_files: Vec<&PathBuf> = first
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .filter(|p| !p.to_string_lossy().ends_with(".scoped.jsonl"))
+        .collect();
+    assert_eq!(wave_files.len(), 1, "one wave file: {first:?}");
+    let records = read_wave(std::io::BufReader::new(
+        std::fs::File::open(wave_files[0]).unwrap(),
+    ))
+    .expect("parse the wave file");
+    assert_eq!(records.len(), 1, "one record, for x: {records:?}");
+    assert_eq!(records[0].claim_id, x);
+    assert_eq!(records[0].before, stale, "`before` is not the stale cache");
+
+    sqlx::query("INSERT INTO belief_recompute_queue (claim_id, reason) VALUES ($1, 'operator')")
+        .bind(x)
+        .execute(&pool)
+        .await
+        .expect("queue the vacated claim again");
+    let r = drain(&db, &dir, &["--snapshot-dir", waves.to_str().unwrap()]);
+    r.ok("second drain");
+    assert_eq!(
+        cache_and_stamp(&pool, x).await,
+        (vacuous, stamp),
+        "an already-vacuous cache was rewritten"
+    );
+    assert_eq!(
+        r.count("vacated"),
+        0,
+        "an already-vacuous claim was counted as vacated again\nstdout: {}",
+        r.stdout
+    );
+    assert_eq!(queued(&pool).await, Vec::<Uuid>::new());
+    for f in files_in(&waves)
+        .into_iter()
+        .filter(|p| !first.contains(p) && p.extension().is_some_and(|e| e == "jsonl"))
+    {
+        let records = read_wave(std::io::BufReader::new(std::fs::File::open(&f).unwrap()))
+            .expect("parse the wave file");
+        assert!(
+            records.is_empty(),
+            "the second drain recorded a change: {records:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ── the relationship pin ───────────────────────────────────────────────────
 
 /// The quoted literals of `src` (double quotes in Rust, single in SQL).

@@ -2405,6 +2405,55 @@ impl MassFunctionRepository {
         Ok(owner)
     }
 
+    /// Whether `claim_id` holds a RETRACTED row (migration 184) that, were it
+    /// live, would be a cache-owner candidate of
+    /// [`Self::cache_owner_frame_for_claim`]: the owner query's exclusions (no
+    /// cached combination row, no ingest template row, not a frozen compound,
+    /// only rows and frames `viewer` can read), with the retraction test
+    /// flipped.
+    ///
+    /// With no owner left, this tells a claim whose last cache-owning BBA was
+    /// retracted (whose cache may still hold the retracted fold, backlog
+    /// 8b3401d2) from one that never had cache-owning input (the residue,
+    /// SPEC §10.5, vacated only through the operator accept list). It reads
+    /// retracted rows on purpose, and folds none.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn has_retracted_owner_candidate<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            &with_frozen_compound_excluded(&with_ingest_template_excluded(
+                &r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM mass_functions mf
+                JOIN frames f ON f.id = mf.frame_id
+                WHERE mf.claim_id = $1
+                  AND mf.retracted_at IS NOT NULL
+                  AND NOT {CACHED_COMBINATION}
+                  /* {NOT_INGEST_TEMPLATE} */
+                  /* {NOT_FROZEN_COMPOUND} */
+                  /* {VISIBILITY:mf} */ /* {VISIBILITY:f} */
+            )
+            "#
+                .replace("{CACHED_COMBINATION}", &cached_combination_predicate("mf.")),
+                "mf.",
+                "f.",
+            )),
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
     /// List distinct `claim_id`s of **current** claims that have at least one
     /// BBA, ordered by `claim_id` for stable pagination. Used by bulk
     /// belief-recompute to enumerate the rebuild population when no explicit
