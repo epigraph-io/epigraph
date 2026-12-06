@@ -6238,6 +6238,19 @@ the commit that closes it. No block is open.
   `d020b941751e59019c46a284e6ff6d98` (185's body); any other value means 389 refuses (`55000`,
   nothing changed) and the migration run stops there. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **401**: `belief_profile_override_check` (backlog 8773a687). The database refuses a
+  `belief_profile` override object the read path would ignore: `epigraph_belief_profile_shape()` (the
+  profile's parameter tree as jsonb; KEEP IN STEP with `epigraph_engine::belief_profile::BeliefProfile`),
+  `epigraph_belief_profile_override_problem(jsonb)` (NULL when valid, else why; IMMUTABLE invoker, the
+  merge-patch rules of `with_overrides`; stricter than Rust in two documented corners only, never
+  looser) and the invoker guard `epigraph_belief_profile_override_guard()`, BEFORE INSERT OR UPDATE OF
+  properties on `frames` and `perspectives`, raising `23514` when the row's object changed and is
+  refused. A row holding a refused object from before 401 is left as it is (its other keys stay
+  writable); the migration prints their count as a NOTICE and its header gives the query that lists
+  them. Pinned by `epigraph-engine/tests/belief_profile_override_db_check.rs` (the shape against the
+  served profile field by field, a differential corpus over every parameter, raw SQL on both tables,
+  the legacy row). Undo: `docs/runbooks/401-undo.sql`. **Deploy order:** either order.
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
