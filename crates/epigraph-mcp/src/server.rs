@@ -1913,14 +1913,9 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::GetProvenanceChainParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        use tools::provenance_chain::{chain_alias_verdict, AliasVerdict};
-        // Decided before the viewer is resolved, so a retired call touches nothing.
-        if chain_alias_verdict(chrono::Utc::now().date_naive()) == AliasVerdict::Refuse {
-            return Err(tools::provenance_chain::retired_refusal());
-        }
         let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        tools::provenance_chain::chain_alias_forward(self, viewer, params).await
+        let today = chrono::Utc::now().date_naive();
+        tools::provenance_chain::get_provenance_chain_alias(self, auth, today, params).await
     }
 
     #[tool(

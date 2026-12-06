@@ -15,8 +15,8 @@ mod fixture;
 use chrono::NaiveDate;
 use epigraph_mcp::tools::provenance::get_provenance;
 use epigraph_mcp::tools::provenance_chain::{
-    chain_alias_forward, chain_alias_verdict, chain_response, retired_refusal, AliasVerdict,
-    GET_PROVENANCE_CHAIN_REFUSES_FROM,
+    chain_alias_forward, chain_alias_verdict, chain_response, get_provenance_chain_alias,
+    retired_refusal, AliasVerdict, GET_PROVENANCE_CHAIN_REFUSES_FROM,
 };
 use epigraph_mcp::types::{GetProvenanceChainParams, GetProvenanceParams};
 use rmcp::model::{CallToolResult, ErrorCode};
@@ -495,4 +495,79 @@ async fn get_provenance_shape_chain_honours_max_depth(pool: PgPool) {
         "depth 1 stops at mid: {shallow}"
     );
     assert_eq!(shallow["truncated"], json!(true), "{shallow}");
+}
+
+/// The served alias on its last forwarding day (stdio caller): the chain
+/// with the `deprecated` notice, equal to shape=chain apart from it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_served_alias_forwards_with_the_notice_on_2027_01_30(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let (root, ..) = seed_mixed_chain(&pool).await;
+    let server = build_test_server(pool);
+    let last_day = NaiveDate::from_ymd_opt(2027, 1, 30).unwrap();
+
+    let mut alias = json_of(
+        &get_provenance_chain_alias(&server, None, last_day, chain_params(root, None))
+            .await
+            .expect("the alias forwards on 2027-01-30"),
+    );
+    assert_eq!(
+        alias["deprecated"],
+        json!({"use": "get_provenance with shape=\"chain\"", "refuses_from": "2027-01-31"}),
+        "{alias}"
+    );
+    alias.as_object_mut().unwrap().remove("deprecated");
+    let shaped = json_of(
+        &get_provenance(&server, &viewer, provenance(root, Some("chain"), None))
+            .await
+            .expect("shape=chain ok"),
+    );
+    assert_eq!(edges_sorted(alias), edges_sorted(shaped));
+}
+
+/// The served alias from the retirement date refuses before it resolves the
+/// caller: a token with no agent principal, which resolution would refuse
+/// with its own -32600, still gets the retired refusal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_served_alias_refuses_from_2027_01_31_before_resolving_the_caller(pool: PgPool) {
+    let (root, ..) = seed_mixed_chain(&pool).await;
+    let server = build_test_server(pool);
+    let unresolvable = epigraph_auth::AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: None,
+        owner_id: None,
+        client_type: epigraph_auth::ClientType::Human,
+        scopes: vec!["claims:read".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+    let retired = NaiveDate::from_ymd_opt(2027, 1, 31).unwrap();
+
+    let before = get_provenance_chain_alias(
+        &server,
+        Some(&unresolvable),
+        retired.pred_opt().unwrap(),
+        chain_params(root, None),
+    )
+    .await
+    .expect_err("CALIBRATION: the day before, this caller fails to resolve");
+    assert!(before.data.is_none(), "CALIBRATION: {before:?}");
+
+    for (today, caller) in [(retired, Some(&unresolvable)), (retired, None)] {
+        let err = get_provenance_chain_alias(&server, caller, today, chain_params(root, None))
+            .await
+            .expect_err("retired");
+        assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+        let data = err.data.as_ref().expect("retired data");
+        assert_eq!(data["status"], json!("retired"), "{err:?}");
+        assert_eq!(
+            data["replacement"],
+            json!("get_provenance shape=chain"),
+            "{err:?}"
+        );
+    }
 }

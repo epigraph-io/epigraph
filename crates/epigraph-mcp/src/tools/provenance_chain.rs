@@ -151,6 +151,28 @@ pub async fn chain_alias_forward(
     chain_result(server, viewer, params, "get_provenance_chain", Some(notice)).await
 }
 
+/// The served `get_provenance_chain` tool, with the day (UTC) injected so the
+/// dated contract is testable: from [`GET_PROVENANCE_CHAIN_REFUSES_FROM`] it
+/// returns [`retired_refusal`] BEFORE the caller is resolved, so a retired
+/// call reads and writes nothing; until then it resolves the caller and
+/// answers with [`chain_alias_forward`].
+///
+/// # Errors
+/// [`retired_refusal`] from the retirement date; otherwise a caller that
+/// does not resolve, or as [`chain_response`].
+pub async fn get_provenance_chain_alias(
+    server: &EpiGraphMcpFull,
+    auth: Option<&epigraph_auth::AuthContext>,
+    today: NaiveDate,
+    params: GetProvenanceChainParams,
+) -> Result<CallToolResult, McpError> {
+    if chain_alias_verdict(today) == AliasVerdict::Refuse {
+        return Err(retired_refusal());
+    }
+    let viewer = crate::tools::viewer::request_viewer(server, auth).await?;
+    chain_alias_forward(server, &viewer, params).await
+}
+
 async fn chain_result(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
