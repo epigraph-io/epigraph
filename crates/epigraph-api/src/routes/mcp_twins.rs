@@ -10,6 +10,7 @@
 //! | `GET /api/v1/alternative-sets/suggestions?target_claim_id=&min_pair_strength=&exclude_settled=&surface_reconsiderations=` | `suggest_alternative_sets` |
 //! | `POST /api/v1/admin/agents/:id/identity-links` (in `routes::agents`) | `link_agent_identity` |
 //! | `DELETE /api/v1/admin/agents/:id/identity-links/:link_id` (in `routes::agents`) | `unlink_agent_identity` |
+//! | `GET /api/v1/claims/:id/compare-methods?frame_id=&hypothesis_index=&perspective_id=` | `compare_methods` |
 //!
 //! # One implementation, two surfaces
 //!
@@ -20,11 +21,16 @@
 //! own parameter type and serializes the tool's own response type. A field
 //! added on one side is therefore on the other, and the answer cannot drift
 //! the way `recall` and `/search/semantic` did (spec section 8.3).
+//! `compare_methods` goes one step further: tool and route both call the
+//! engine's `rule_comparison::compare_rules_conn` and serialize its
+//! `RuleComparison`, so neither surface holds the computation; its claim is
+//! the path's, so its query ([`CompareMethodsQuery`]) is the tool's other
+//! parameters.
 //!
 //! Each read runs on ONE connection stamped with the caller's viewer
 //! (`routes::open_scoped_read`), as the tool's runs on
 //! `EpiGraphMcpFull::read_as`, and each handler requires the scope the tool's
-//! `epigraph_mcp::scope_map` entry names (`claims:read` for all five, pinned by
+//! `epigraph_mcp::scope_map` entry names (`claims:read` for all six here, pinned by
 //! a unit test below), checked before anything is read.
 //!
 //! # Errors
@@ -34,7 +40,8 @@
 //! `invalid_request` (a denial) a 403, anything else a 500 whose detail stays
 //! in the server log. One deliberate difference: `verify_claim` reports a
 //! claim the caller cannot read (or that does not exist) as `invalid_params`
-//! "not found"; the route answers 404, the same for both cases.
+//! "not found"; the route answers 404, the same for both cases. So does
+//! `compare_methods` (its engine error `CompareRulesError::ClaimNotFound`).
 //!
 //! The module is `#[cfg(feature = "db")]` as a whole and registered only in
 //! the db router, so it needs no `cfg(not(db))` stub.
@@ -47,6 +54,9 @@ use axum::{
 use crate::errors::ApiError;
 use crate::middleware::bearer::{AuthContext, ViewerExtractor};
 use crate::state::AppState;
+use epigraph_engine::rule_comparison::{
+    compare_rules_conn, parse_id, CompareRulesError, RuleComparison,
+};
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::errors::{http_class, HttpClass, McpError};
 use epigraph_mcp::tools::alternative_sets::{
@@ -88,6 +98,9 @@ pub const TWINS: &[(&str, &str)] = &[
         "DELETE /api/v1/admin/agents/:id/identity-links/:link_id",
         "unlink_agent_identity",
     ),
+    // Backlog 171acd37: the combination-rule comparison, on the engine
+    // function the tool calls.
+    ("GET /api/v1/claims/:id/compare-methods", "compare_methods"),
 ];
 
 /// The scope every twin requires: its tool's (`epigraph_mcp::scope_map`).
@@ -209,6 +222,68 @@ pub async fn suggest_alternative_sets(
     .map_err(from_tool)?;
     super::finish_scoped_read(read, "suggest_alternative_sets").await?;
     Ok(Json(answer))
+}
+
+/// The query of `GET /api/v1/claims/:id/compare-methods`: the tool's
+/// parameters other than the claim, which is the path's.
+#[derive(Debug, serde::Deserialize)]
+pub struct CompareMethodsQuery {
+    pub frame_id: String,
+    pub hypothesis_index: i32,
+    #[serde(default)]
+    pub perspective_id: Option<String>,
+}
+
+/// A refused comparison over HTTP: a claim the caller cannot read is a 404
+/// exactly as one that does not exist; a request the tool refuses as invalid
+/// is a 400 with the tool's text.
+fn from_compare(e: CompareRulesError) -> ApiError {
+    match e {
+        CompareRulesError::ClaimNotFound(id) => ApiError::NotFound {
+            entity: "Claim".to_string(),
+            id: id.to_string(),
+        },
+        CompareRulesError::Invalid(message) => ApiError::BadRequest { message },
+        // Logged by `ApiError`'s responder; the body is a fixed literal.
+        CompareRulesError::Internal(inner) => ApiError::InternalError {
+            message: inner.to_string(),
+        },
+    }
+}
+
+/// `GET /api/v1/claims/:id/compare-methods`: MCP `compare_methods`. Every
+/// combination rule on the claim's BBAs the caller may read, under an
+/// optional perspective lens; Dempster's row is the served value, the others
+/// a read-only research lens (see `epigraph_engine::rule_comparison`).
+pub async fn compare_methods(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Path(claim_id): Path<String>,
+    Query(query): Query<CompareMethodsQuery>,
+) -> Result<Json<RuleComparison>, ApiError> {
+    require_claims_read(auth_ctx, "compare_methods")?;
+    let claim_id = parse_id(&claim_id).map_err(from_compare)?;
+    let frame_id = parse_id(&query.frame_id).map_err(from_compare)?;
+    let perspective_id = query
+        .perspective_id
+        .as_deref()
+        .map(parse_id)
+        .transpose()
+        .map_err(from_compare)?;
+    let mut read = super::open_scoped_read(&state, &viewer, "compare_methods").await?;
+    let comparison = compare_rules_conn(
+        &mut read,
+        &viewer,
+        claim_id,
+        frame_id,
+        perspective_id,
+        query.hypothesis_index,
+    )
+    .await
+    .map_err(from_compare)?;
+    super::finish_scoped_read(read, "compare_methods").await?;
+    Ok(Json(comparison))
 }
 
 #[cfg(test)]
