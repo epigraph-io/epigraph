@@ -230,3 +230,53 @@ async fn a_vector_written_during_the_provider_call_is_not_overwritten(pool: PgPo
         result.output
     );
 }
+
+/// A claim of a workflow plan ingested with `embed: false` (backlog ef753ae9)
+/// costs no provider call and gets no vector: the job completes as an
+/// `embed_opt_out` skip. Migration 375's trigger queued it without seeing the
+/// opt-out.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_opted_out_plan_claim_costs_no_provider_call_and_gets_no_vector(pool: PgPool) {
+    let claim = seed(
+        &pool,
+        "a step of a plan whose author opted out of embedding",
+    )
+    .await;
+    let workflow = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, metadata, embed_opt_out) \
+         VALUES ($1, $2, 0, 'opted-out goal', '{}'::jsonb, true)",
+    )
+    .bind(workflow)
+    .bind(format!("embed-job-opt-out-{}", workflow.simple()))
+    .execute(&pool)
+    .await
+    .expect("seed the opted-out workflow");
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, 'workflow', $3, 'claim', 'executes')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(workflow)
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("seed the executes edge");
+
+    let provider = Arc::new(CountingProvider::new(None));
+    let result = run_job(&pool, claim, Arc::clone(&provider))
+        .await
+        .expect("the job for an opted-out plan claim must complete, not fail");
+
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        0,
+        "the job sent an opted-out plan claim's text to the embedding provider"
+    );
+    assert_eq!(embedding_text(&pool, claim).await, None);
+    assert_eq!(
+        result.output["skipped"], "embed_opt_out",
+        "the job must report the skip, got {}",
+        result.output
+    );
+}
