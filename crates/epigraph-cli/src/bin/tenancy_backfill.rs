@@ -3017,6 +3017,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // candidate paper (fail CLOSED: the paper stays private) or refuses the
     // act (42501, loud).
     ("epigraph_widen_act_papers", 406),
+    // 406: the merged-paper redirect. Under a non-member owner it reads only
+    // what `paper_merges`' privileges let the owner read (none for a
+    // non-maintenance owner: 42501, loud) and the session's papers (fail
+    // CLOSED: an old id resolves to nothing).
+    ("epigraph_paper_merged_into", 406),
+    // 406: the merge revert. Under a non-member owner its writes of `papers`
+    // and `edges` are RLS-filtered: it refuses (PTM05) or leaves edges
+    // unmoved, counted in its report (loud).
+    ("epigraph_revert_paper_merge", 406),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4609,6 +4618,20 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_widen_act_papers",
         "public.epigraph_widen_act_papers(uuid[], uuid[], uuid, text, text)",
+        false,
+    ),
+    // 406: a merged paper's old id resolves through it on the request DSN,
+    // for a caller who may read both rows.
+    (
+        "epigraph_paper_merged_into",
+        "public.epigraph_paper_merged_into(uuid)",
+        true,
+    ),
+    // 406: reverting a merge is a maintenance act; an app grant would let the
+    // request DSN move a public paper's edges back onto a group's row.
+    (
+        "epigraph_revert_paper_merge",
+        "public.epigraph_revert_paper_merge(uuid, text)",
         false,
     ),
 ];

@@ -2264,6 +2264,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          maintenance definers and read on the maintenance DSN",
     ),
     (
+        "paper_merges",
+        "migration 406 (backlog 34864fb5): each merge of a group paper into the target \
+         scope's row by publicize or share (audit, revert record, redirect); REVOKE ALL from \
+         epigraph_app, written by the widening definer, read through the 406 redirect definer",
+    ),
+    (
         "paper_key_unresolved",
         "migration 376 (backlog 8173292a): the papers whose key an operator marked \
          unresolved; REVOKE ALL from epigraph_app, written and cleared by the 376 \

@@ -431,3 +431,481 @@ async fn the_restated_acts_are_370s_bodies_plus_one_statement(pool: PgPool) {
         assert_eq!(stripped, md5_370, "{signature}: otherwise 370's body");
     }
 }
+
+// ===========================================================================
+// 3. The merge into the target scope's row, the redirect and the revert
+// ===========================================================================
+
+/// `by`'s ingest's `paper -asserts-> claim` edge, written as the walk writes
+/// it (ingest-written, marked by `by`).
+async fn ingest_asserts(pool: &PgPool, paper: Uuid, claim: Uuid, by: Uuid) -> Uuid {
+    let mut conn = pool.acquire().await.expect("conn");
+    epigraph_db::create_ingest_written_edge_if_absent_conn(
+        &mut conn,
+        None,
+        "ingest_document",
+        by,
+        paper,
+        "paper",
+        claim,
+        "claim",
+        "asserts",
+        None,
+    )
+    .await
+    .expect("asserts")
+    .0
+    .id
+}
+
+/// `by`'s ingest record of `claim` through `paper` (`paper -ingested_claim->
+/// claim`), written by the walk's own writer.
+async fn ingest_record(pool: &PgPool, paper: Uuid, claim: Uuid, by: Uuid, created: bool) {
+    let mut conn = pool.acquire().await.expect("conn");
+    assert!(epigraph_db::ClaimIngestRepository::record_signed_conn(
+        &mut conn,
+        None,
+        paper,
+        claim,
+        by,
+        created,
+        &[],
+        "ingest_document",
+        "test-pipeline",
+    )
+    .await
+    .expect("record"));
+}
+
+/// The 366 record of `by`'s ingest of `paper`.
+async fn paper_record(pool: &PgPool, paper: Uuid, by: Uuid) {
+    sqlx::query(
+        "INSERT INTO paper_ingest_records (paper_id, ingested_by, tool) \
+         VALUES ($1, $2, 'ingest_document')",
+    )
+    .bind(paper)
+    .bind(by)
+    .execute(pool)
+    .await
+    .expect("paper ingest record");
+}
+
+/// The distinct documents whose ingest records of `claim` `viewer` reads
+/// (`ClaimIngestRepository::for_claim`, the reader of `get_claim`'s
+/// `corroborated_by` and `ingesters`).
+async fn recording_papers(
+    pool: &PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim: Uuid,
+) -> Vec<Uuid> {
+    let mut conn = pool.acquire().await.expect("conn");
+    let got = epigraph_db::ClaimIngestRepository::for_claim(&mut conn, viewer, claim)
+        .await
+        .expect("for_claim");
+    let mut papers: Vec<Uuid> = got.records.iter().map(|r| r.paper_id).collect();
+    papers.sort();
+    papers.dedup();
+    papers
+}
+
+async fn doi_of(pool: &PgPool, paper: Uuid) -> String {
+    sqlx::query_scalar("SELECT doi FROM papers WHERE id = $1")
+        .bind(paper)
+        .fetch_one(pool)
+        .await
+        .expect("doi")
+}
+
+/// Edges naming `paper` as either end.
+async fn edges_naming(pool: &PgPool, paper: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE (source_type = 'paper' AND source_id = $1) \
+            OR (target_type = 'paper' AND target_id = $1)",
+    )
+    .bind(paper)
+    .fetch_one(pool)
+    .await
+    .expect("edges naming the paper")
+}
+
+/// `epigraph_paper_merged_into(paper)` on the application role, read set
+/// `groups`.
+async fn merged_into(pool: &PgPool, groups: &[Uuid], paper: Uuid) -> Option<Uuid> {
+    let groups = csv(groups);
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        set_gucs(&mut conn, &groups, "", "").await;
+        let r: Option<Uuid> = sqlx::query_scalar("SELECT public.epigraph_paper_merged_into($1)")
+            .bind(paper)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("redirect on the app role");
+        (conn, r)
+    })
+    .await
+}
+
+struct Merged {
+    a: Uuid,
+    ga: Uuid,
+    s: Uuid,
+    t: Uuid,
+    x: Uuid,
+    p: Uuid,
+}
+
+/// A's private copy S of a document whose public row T another ingester O
+/// wrote. O's ingest created the public claim P; A's private ingest created
+/// the private claim X and converged onto P (so a member of A's group reads
+/// two documents recording P: S and T, one document twice). A also ingested
+/// the document publicly earlier (A's own assertion of P on T), so A's
+/// converged assertion of P is parallel to one T already holds.
+async fn seed_private_copy_of_a_public_document(pool: &PgPool) -> Merged {
+    let (a, ga) = fixture::seed_agent_with_group(pool, "merge-a").await;
+    let (o, go) = fixture::seed_agent_with_group(pool, "merge-o").await;
+    let doi = "10.5555/merge-doc";
+    let t = paper(pool, doi, "public", go).await;
+    let s = paper(pool, doi, "group", ga).await;
+    sqlx::query("UPDATE papers SET title = 'A working title' WHERE id = $1")
+        .bind(s)
+        .execute(pool)
+        .await
+        .expect("title the private copy");
+
+    let p = fixture::seed_public_claim(pool, o, "the public finding").await;
+    ingest_asserts(pool, t, p, o).await;
+    ingest_record(pool, t, p, o, true).await;
+    ingest_asserts(pool, t, p, a).await;
+    ingest_record(pool, t, p, a, false).await;
+    paper_record(pool, t, o).await;
+
+    let x = fixture::seed_group_claim(pool, a, ga, "the private finding").await;
+    ingest_asserts(pool, s, x, a).await;
+    ingest_record(pool, s, x, a, true).await;
+    edge(pool, (a, "agent"), (s, "paper"), "authored").await;
+    paper_record(pool, s, a).await;
+    Merged { a, ga, s, t, x, p }
+}
+
+/// Publicizing the last private claim of A's private copy of a document the
+/// public already holds MERGES the copy into the public row: every edge that
+/// named the copy names the public row (an assertion it already held, by the
+/// same principal, is closed rather than doubled), A's ingest record is
+/// copied, the copy is retired under a key no lookup reaches, the title
+/// disagreement is recorded, and the document is counted ONCE among P's
+/// recording documents. Before 406 the copy stayed private and a member of
+/// A's group read P as recorded by two documents, S and T.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicizing_a_private_copy_merges_it_into_the_public_row(pool: PgPool) {
+    let m = seed_private_copy_of_a_public_document(&pool).await;
+    // A's private ingest converged onto the public claim P too.
+    ingest_asserts(&pool, m.s, m.p, m.a).await;
+    ingest_record(&pool, m.s, m.p, m.a, false).await;
+    let member = epigraph_db::visibility::Viewer::resolve(&pool, m.a)
+        .await
+        .expect("member viewer");
+    let mut both = vec![m.s, m.t];
+    both.sort();
+    assert_eq!(
+        recording_papers(&pool, &member, m.p).await,
+        both,
+        "CALIBRATION: one document, two rows"
+    );
+
+    assert_eq!(
+        publicize(&pool, m.a, &[m.x]).await,
+        vec![(m.x, "publicized".to_string())]
+    );
+
+    assert_eq!(
+        recording_papers(&pool, &member, m.p).await,
+        vec![m.t],
+        "the merged document is counted once"
+    );
+    let public = fixture::public_viewer(&pool).await;
+    assert_eq!(recording_papers(&pool, &public, m.x).await, vec![m.t]);
+    assert_eq!(edges_naming(&pool, m.s).await, 0, "every edge moved");
+    assert_eq!(
+        doi_of(&pool, m.s).await,
+        format!("urn:epigraph:merged:{}", m.s)
+    );
+    assert_eq!(tenancy(&pool, m.s).await, ("group".to_string(), m.ga));
+    let in_force_a_on_p: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'asserts' AND (valid_to IS NULL OR valid_to > now()) \
+            AND properties -> 'ingest_written' ->> 'by' = $3::text",
+    )
+    .bind(m.t)
+    .bind(m.p)
+    .bind(m.a)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(
+        in_force_a_on_p, 1,
+        "A's parallel assertion is closed, not doubled"
+    );
+    let copied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM paper_ingest_records WHERE paper_id = $1 AND ingested_by = $2",
+    )
+    .bind(m.t)
+    .bind(m.a)
+    .fetch_one(&pool)
+    .await
+    .expect("records");
+    assert_eq!(copied, 1, "A's ingest provenance is kept on the survivor");
+
+    let (merge_id, dis): (Uuid, serde_json::Value) = sqlx::query_as(
+        "SELECT id, disagreements FROM paper_merges WHERE merged_paper_id = $1 \
+            AND merged_into = $2 AND reverted_at IS NULL",
+    )
+    .bind(m.s)
+    .bind(m.t)
+    .fetch_one(&pool)
+    .await
+    .expect("one live merge record");
+    assert_eq!(dis["title"]["merged"], "A working title");
+    let ev = events(&pool, "paper.widened").await;
+    assert_eq!(
+        ev.last().expect("event")["papers_merged"][0]["merge_id"],
+        merge_id.to_string()
+    );
+
+    // The redirect: A's group resolves the old id; a stranger learns nothing.
+    assert_eq!(merged_into(&pool, &[m.ga], m.s).await, Some(m.t));
+    assert_eq!(merged_into(&pool, &[], m.s).await, None);
+    assert_eq!(merged_into(&pool, &[m.ga], m.t).await, None, "not merged");
+}
+
+/// The merge reverts cleanly: the copy's key, every moved edge and the closed
+/// assertion come back, the redirect stops answering, a second revert is
+/// refused, and the application role cannot call it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_paper_merge_reverts_cleanly(pool: PgPool) {
+    let m = seed_private_copy_of_a_public_document(&pool).await;
+    ingest_asserts(&pool, m.s, m.p, m.a).await;
+    ingest_record(&pool, m.s, m.p, m.a, false).await;
+    let before_s = edges_naming(&pool, m.s).await;
+    let before_t = edges_naming(&pool, m.t).await;
+    publicize(&pool, m.a, &[m.x]).await;
+    let (merge_id, closed): (Uuid, i64) = sqlx::query_as(
+        "SELECT id, (SELECT count(*) FROM jsonb_object_keys(closed_edges)) \
+           FROM paper_merges WHERE merged_paper_id = $1",
+    )
+    .bind(m.s)
+    .fetch_one(&pool)
+    .await
+    .expect("merge record");
+    assert!(
+        closed >= 1,
+        "CALIBRATION: A's parallel assertion was closed"
+    );
+
+    let refused = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        let r = sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'no')")
+            .bind(merge_id)
+            .execute(&mut *conn)
+            .await;
+        (conn, r.is_err())
+    })
+    .await;
+    assert!(refused, "the application role may not revert a merge");
+
+    let report: serde_json::Value =
+        sqlx::query_scalar("SELECT public.epigraph_revert_paper_merge($1, 'merged by mistake')")
+            .bind(merge_id)
+            .fetch_one(&pool)
+            .await
+            .expect("revert");
+    assert_eq!(report["edges_left"], 0, "{report}");
+    assert_eq!(report["edges_reopened"], closed, "{report}");
+    assert_eq!(doi_of(&pool, m.s).await, "10.5555/merge-doc");
+    assert_eq!(edges_naming(&pool, m.s).await, before_s);
+    assert_eq!(edges_naming(&pool, m.t).await, before_t);
+    let in_force_on_s: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND (valid_to IS NULL OR valid_to > now())",
+    )
+    .bind(m.s)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(
+        in_force_on_s,
+        before_s - 1,
+        "all but the authorship edge are the paper's own"
+    );
+    assert_eq!(merged_into(&pool, &[m.ga], m.s).await, None);
+
+    let err = sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'again')")
+        .bind(merge_id)
+        .execute(&pool)
+        .await
+        .expect_err("a second revert is refused");
+    assert!(format!("{err:?}").contains("PTM03"), "{err:?}");
+}
+
+/// A licensed private copy is never moved onto another row's key: the act
+/// still publicizes its claims, and keeps the copy, saying why.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_licensed_private_copy_is_kept(pool: PgPool) {
+    let m = seed_private_copy_of_a_public_document(&pool).await;
+    sqlx::query("UPDATE papers SET licence = 'CC-BY-4.0' WHERE id = $1")
+        .bind(m.s)
+        .execute(&pool)
+        .await
+        .expect("licence the copy");
+    assert_eq!(
+        publicize(&pool, m.a, &[m.x]).await,
+        vec![(m.x, "publicized".to_string())]
+    );
+    assert_eq!(doi_of(&pool, m.s).await, "10.5555/merge-doc");
+    assert_eq!(tenancy(&pool, m.s).await, ("group".to_string(), m.ga));
+    let ev = events(&pool, "paper.widened").await;
+    assert_eq!(
+        ev.last().expect("event")["papers_kept"][0]["why"],
+        "licensed"
+    );
+}
+
+/// A share into a team that already holds the document merges the sharer's
+/// personal copy into the team's row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn sharing_into_a_team_that_holds_the_document_merges_into_its_row(pool: PgPool) {
+    let (a, home) = fixture::seed_agent_with_group(&pool, "merge-share-a").await;
+    let team = team_with_writer(&pool, a).await;
+    let doi = "10.5555/merge-team-doc";
+    let team_row = paper(&pool, doi, "group", team).await;
+    let s = paper(&pool, doi, "group", home).await;
+    let c = fixture::seed_group_claim(&pool, a, home, "a draft finding").await;
+    let e = edge(&pool, (s, "paper"), (c, "claim"), "asserts").await;
+
+    let out = share(&pool, a, &[c], team).await;
+    assert_eq!(out, vec![(c, "shared".to_string())]);
+    let moved: (Uuid, String, Uuid) = sqlx::query_as(
+        "SELECT source_id, visibility::text, owner_group_id FROM edges WHERE id = $1",
+    )
+    .bind(e)
+    .fetch_one(&pool)
+    .await
+    .expect("edge");
+    assert_eq!(moved, (team_row, "group".to_string(), team));
+    assert_eq!(doi_of(&pool, s).await, format!("urn:epigraph:merged:{s}"));
+    assert_eq!(merged_into(&pool, &[home, team], s).await, Some(team_row));
+}
+
+// ===========================================================================
+// 4. The undo
+// ===========================================================================
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+fn up_to(max: i64) -> sqlx::migrate::Migrator {
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= max)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    }
+}
+
+/// Run `migrator` on one connection and reset it: 001's pg_dump header leaves
+/// session-level SETs behind.
+async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    migrator.run(&mut *conn).await.expect("migrate");
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+}
+
+/// The `public` catalog by name: relations, functions (whole definition,
+/// owner and ACL), policies, triggers and constraints.
+async fn catalog(pool: &PgPool) -> std::collections::BTreeSet<String> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT 'rel ' || c.relname || ' ' || c.relkind::text \
+           FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT 'fn ' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ') ' \
+                || CASE WHEN p.prokind IN ('f', 'p') THEN md5(pg_get_functiondef(p.oid)) \
+                        ELSE md5(p.prosrc) END \
+                || ' ' || p.proowner::regrole::text || ' ' \
+                || COALESCE(p.proacl::text, '-') \
+           FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT 'pol ' || c.relname || '.' || pol.polname \
+           FROM pg_policy pol JOIN pg_class c ON c.oid = pol.polrelid \
+          WHERE c.relnamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT 'trg ' || c.relname || '.' || t.tgname \
+           FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+          WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT 'con ' || c.relname || '.' || k.conname \
+           FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid \
+          WHERE c.relnamespace = 'public'::regnamespace",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("catalog");
+    rows.into_iter().collect()
+}
+
+fn repo_file(rel: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel),
+    )
+    .unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+/// `docs/runbooks/406-undo.sql` returns the catalog to what it was below 406
+/// (370's two acts byte for byte with owner and ACL, everything 406 added
+/// dropped), and a second run changes nothing. Mutation: a re-statement or a
+/// DROP removed from the undo, or one character of a re-stated body edited,
+/// leaves an entry in the diff.
+#[sqlx::test(migrations = false)]
+async fn the_406_undo_returns_the_catalog_below_406(pool: PgPool) {
+    migrate(&pool, &up_to(405)).await;
+    let before = catalog(&pool).await;
+    migrate(&pool, &MIGRATOR).await;
+    let through = catalog(&pool).await;
+    assert!(
+        through.iter().any(|e| e.starts_with("rel paper_merges ")),
+        "CALIBRATION: 406 is applied"
+    );
+    let undo = repo_file("docs/runbooks/406-undo.sql");
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
+        let after = catalog(&pool).await;
+        assert_eq!(
+            after.symmetric_difference(&before).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "after the {run} run the catalog is exactly the one below 406"
+        );
+    }
+}
+
+/// The undo refuses, changing nothing, while a merge is not reverted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_406_undo_refuses_while_a_merge_is_live(pool: PgPool) {
+    let m = seed_private_copy_of_a_public_document(&pool).await;
+    publicize(&pool, m.a, &[m.x]).await;
+    let before = catalog(&pool).await;
+    let err = sqlx::raw_sql(&repo_file("docs/runbooks/406-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect_err("a live merge blocks the undo");
+    assert!(format!("{err:?}").contains("not reverted"), "{err:?}");
+    assert_eq!(catalog(&pool).await, before, "nothing was changed");
+}
