@@ -1826,3 +1826,35 @@ atomicity {sentences, clause_joins, quantities, conjunct_count, note} when the
 text appears to assert several independent things (see
 screen_claim_atomicity); it is a warning only, the claim is written as
 submitted.
+## get_provenance
+
+One provenance read with two response shapes (backlog 20e616ce). The served
+description carries the contract; this section has the parameter rules and
+the retirement of the old chain tool.
+
+**`shape`.** `"bundle"` (the default, and what an omitted `shape` means) or
+`"chain"`. Any other value, including a different case, is refused as
+invalid params before anything is read.
+
+| | `shape="bundle"` | `shape="chain"` |
+|---|---|---|
+| Output | `{root_claim, entities, topological_order, cycle_detected, max_depth_reached, truncated, budget_exhausted, ..._count, limits}` | `{root, nodes, edges, truncated, cycles}`, nodes in topological order (evidence first, the conclusion last) |
+| Edges walked | supports, elaborates, decomposes_to (incoming); supersedes to the predecessor | supports, corroborates, elaborates, decomposes_to (incoming); supersedes (outgoing) |
+| `max_depth` | default 5, clamped to 1..=20 | default 4, clamped to 1..=8 |
+| `relationships` | refused (invalid params): the bundle walks a fixed set | optional filter over the set above; the direction per relationship is fixed |
+| `max_nodes`, `max_content_chars`, `max_output_chars` | applied | ignored; the chain walk has its own 500-node cap and returns full claim content |
+
+The chain shape is the derivation walk the `get_provenance_chain` tool served,
+with the same output. Cycles are reported in `cycles`, not raised as errors,
+and superseded ancestors are included with `is_current: false`.
+
+**`get_provenance_chain` (deprecated alias).** It keeps its own parameters
+(`claim_id`, `max_depth` default 4 clamped to 1..=8, `relationships`) and
+returns the chain shape plus
+`deprecated: {"use": "get_provenance with shape=\"chain\"", "refuses_from": "2027-01-31"}`.
+From 2027-01-31 (the server's UTC date) it is refused before the caller is
+resolved, so nothing is read or written: JSON-RPC `-32600` (invalid request)
+with `data = {"status": "retired", "surface": "get_provenance_chain",
+"replacement": "get_provenance shape=chain", "retryable": false}`. The HTTP
+route `GET /api/v1/claims/:id/provenance-chain` is not affected. Both tool
+names need `claims:read` over HTTP.

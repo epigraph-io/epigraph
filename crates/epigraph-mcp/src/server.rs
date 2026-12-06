@@ -1866,7 +1866,7 @@ impl EpiGraphMcpFull {
     // ── Provenance (3 tools) ──
 
     #[tool(
-        description = "Get the provenance lineage for a claim — all ancestor claims, evidence, and reasoning traces in topological order. Walks derivation edges only: supports/elaborates/decomposes_to (incoming) and supersedes (to the predecessor the claim replaced). Contradicts, refutes and cross-source corroborations are not ancestry and are not walked — use get_neighborhood for those. See docs/architecture/mcp-tool-overlaps.md."
+        description = "Get the provenance lineage for a claim. shape=\"bundle\" (default): all ancestor claims, evidence, and reasoning traces in topological order. Walks derivation edges only: supports/elaborates/decomposes_to (incoming) and supersedes (to the predecessor the claim replaced). Contradicts, refutes and cross-source corroborations are not ancestry and are not walked — use get_neighborhood for those. shape=\"chain\": the derivation chain {root, nodes (evidence first), edges, truncated, cycles}, also walking corroborates. See docs/architecture/mcp-tool-overlaps.md."
     )]
     async fn get_provenance(
         &self,
@@ -1892,11 +1892,8 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Trace the full derivation chain behind a conclusion claim in ONE call \
-                       — walks supports/corroborates/elaborates/decomposes_to backwards and \
-                       supersedes forwards, returning nodes in topological order (evidence \
-                       first, conclusion last) plus the connecting edges. Cycles are reported, \
-                       not errors; superseded ancestors are included and flagged."
+        description = "DEPRECATED: use get_provenance with shape=\"chain\"; refuses from 2027-01-31. \
+                       Details: docs/architecture/mcp-tool-reference.md#get_provenance"
     )]
     async fn get_provenance_chain(
         &self,
@@ -1904,8 +1901,8 @@ impl EpiGraphMcpFull {
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        tools::provenance_chain::get_provenance_chain(self, viewer, params).await
+        let today = chrono::Utc::now().date_naive();
+        tools::provenance_chain::get_provenance_chain_alias(self, auth, today, params).await
     }
 
     #[tool(

@@ -699,10 +699,29 @@ pub struct GetProvenanceParams {
     pub claim_id: String,
 
     #[schemars(
-        description = "Maximum ancestor depth to walk. Default 5, clamped to 1..=20. \
-                       The bundle reports `truncated: true` when the walk stopped early."
+        description = "Response shape: \"bundle\" (the default; the lineage bundle) or \
+                       \"chain\" (the derivation chain {root, nodes, edges, truncated, \
+                       cycles}). Any other value is refused. max_nodes, max_content_chars \
+                       and max_output_chars apply to bundle only."
+    )]
+    #[serde(default)]
+    pub shape: Option<String>,
+
+    #[schemars(
+        description = "Maximum ancestor depth to walk. Bundle: default 5, clamped to \
+                       1..=20. Chain: default 4, clamped to 1..=8. The response reports \
+                       `truncated: true` when the walk stopped early."
     )]
     pub max_depth: Option<i32>,
+
+    #[schemars(
+        description = "shape=\"chain\" only (refused with bundle): restrict the walk to \
+                       these relationships. Default: supports, corroborates, elaborates, \
+                       decomposes_to, supersedes. Direction per relationship is fixed \
+                       (supersedes outgoing, the rest incoming)."
+    )]
+    #[serde(default)]
+    pub relationships: Option<Vec<String>>,
 
     #[schemars(
         description = "Maximum number of claim nodes kept in the bundle. Default 50, \
