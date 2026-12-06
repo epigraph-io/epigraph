@@ -127,6 +127,7 @@
 //!   re-derived), dry run by default, with a manifest and an audit row
 //!   (`operator.claims_withdrawn`); `withdraw-claims-reverse` revives exactly
 //!   what a manifest's run withdrew.
+//!
 //! And a frame's belief tier (backlog 8773a687; see [`frame_belief_profile`]):
 //!
 //! * `frame-belief-profile set` — write a frame's `belief_profile` override

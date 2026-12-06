@@ -247,8 +247,7 @@ use epigraph_cli::operator::{
     human, legacy, link, merge_papers, paper_correct, passkey, privatization, reciprocal_edges,
     regroup, reown, reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse,
     role_agent, role_restore, split_paper, system_agent, team_group, withdraw_claims,
-    workflow_submitter,
-    write_scopes,
+    workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
