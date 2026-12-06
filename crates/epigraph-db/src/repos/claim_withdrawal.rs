@@ -76,20 +76,40 @@ impl ReviveOutcome {
 /// ended. Only a claim that is not current and that no claim supersedes is
 /// revived. The vectors were nulled at the withdrawal; the claim is current
 /// with no embedding until `reembed` runs.
+///
+/// The recorded prior truth value is restored when there is one; with none
+/// the claim keeps the value it has. That is two UPDATEs keyed on whether the
+/// record holds a value (at most one row of `w`, so exactly one of them can
+/// match), so neither reads the claim's own `truth_value`: the statement only
+/// writes it.
 const REVIVE_SQL: &str = "\
 WITH w AS (
     SELECT id, prior_truth_value FROM public.claim_withdrawals
      WHERE claim_id = $1 AND run_id = $2 AND reverted_at IS NULL
 ),
-revived AS (
+revived_to_prior AS (
     UPDATE public.claims c
        SET is_current = true,
-           truth_value = COALESCE(w.prior_truth_value, c.truth_value),
+           truth_value = w.prior_truth_value,
            updated_at = now()
       FROM w
-     WHERE c.id = $1 AND NOT c.is_current
+     WHERE c.id = $1 AND NOT c.is_current AND w.prior_truth_value IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM public.claims s WHERE s.supersedes = c.id)
     RETURNING c.id
+),
+revived_as_is AS (
+    UPDATE public.claims c
+       SET is_current = true,
+           updated_at = now()
+      FROM w
+     WHERE c.id = $1 AND NOT c.is_current AND w.prior_truth_value IS NULL
+       AND NOT EXISTS (SELECT 1 FROM public.claims s WHERE s.supersedes = c.id)
+    RETURNING c.id
+),
+revived AS (
+    SELECT id FROM revived_to_prior
+    UNION ALL
+    SELECT id FROM revived_as_is
 ),
 ended AS (
     UPDATE public.claim_withdrawals r
