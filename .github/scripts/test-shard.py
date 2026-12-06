@@ -275,6 +275,11 @@ WALKERS = {
     # The stamp-borrow and server-agent-resolution ratchets scan every member's
     # src since the Ctx move (#1163, #1177).
     "crates/epigraph-mcp/tests/write_identity_ratchet.rs": ("crates/*/src/*", "tests/*/src/*"),
+    # No comment may describe the removed write opt-in as current (backlog
+    # b6bcaf8b). It walks every Rust file under crates/; declared as src only,
+    # as ignored_tests_have_a_lane.rs is, so a test-only change does not run
+    # source-scans. A stale mention in a test file is caught by a full run.
+    "crates/epigraph-mcp/tests/write_opt_in_docs_are_current.rs": ("crates/*/src/*",),
     # `Ctx` is defined once; the `test-support` feature is enabled by
     # dev-dependencies only: every member's src and every manifest (#1163).
     # One home each for the claim write helpers (#1248) and the LLM client
