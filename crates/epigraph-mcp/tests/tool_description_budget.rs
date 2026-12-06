@@ -74,7 +74,6 @@ const PER_TOOL_CAP: usize = 1_500;
 const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
     ("add_step", 1_900),
     ("apply_label_dedup", 2_000),
-    ("batch_submit_claims", 1_800),
     ("check_already_ingested", 1_800),
     ("consolidate_claims", 1_600),
     ("delete_step", 1_900),
@@ -104,7 +103,6 @@ const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
     ("store_workflow", 1_700),
     ("submit_claim", 2_000),
     ("submit_ds_evidence", 1_700),
-    ("supersede_claim", 1_700),
     ("unmark_duplicate", 1_700),
     ("update_with_evidence", 1_700),
 ];

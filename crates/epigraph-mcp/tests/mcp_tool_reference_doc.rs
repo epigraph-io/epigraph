@@ -44,6 +44,10 @@ const POINTED: &[&str] = &[
     "verify_claim",
     "submit_claim",
     "memorize",
+    // Trimmed under the per-tool cap when the 2026-12-06 staging merge
+    // combined batches that grew them past their ceilings.
+    "supersede_claim",
+    "batch_submit_claims",
 ];
 
 fn doc() -> String {

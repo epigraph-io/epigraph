@@ -2069,3 +2069,76 @@ upsert, the belief wire and the event each run in one), until it commits. A
 large batch therefore keeps many subtransactions open at once; prefer
 several batches of a few hundred rows over one of 1000 when other writers
 are busy.
+
+## supersede_claim
+
+The full contract the description summarizes, as served before it was
+trimmed to fit the description budget:
+
+Create a new claim that supersedes an existing one (semantic versioning).
+Old claim's is_current flips to false; new claim's supersedes column points
+at the old. NEW CLAIM INHERITS THE OLD CLAIM'S agent_id. NEW CLAIM INHERITS
+THE OLD CLAIM'S LABELS, except near-duplicate (the novelty gate's flag on
+the old submission); properties are not carried. WHO MAY: scope
+claims:write, and the caller must WRITE the group that owns the claim (admin
+or writer membership; being its author is not enough), or hold claims:admin
+(which admits any claim it can read). A claim the caller cannot read is
+reported as not found, exactly like a missing one; one it can read but may
+not retire is refused with data.error="not_owner",
+data.rule="not_claim_writer" and nothing written. The retirement and the new
+claim commit together on one transaction stamped with the CALLER's own
+authority (your own OAuth agent over HTTP, where a caller with no
+authenticated principal cannot write; this server's own agent on stdio);
+only a claims:admin caller on a claim it does not write acts with this
+server's agent's authority instead, and only while its token's own client
+record still grants claims:admin (a de-scoped or revoked client's token, and
+the injected context of an --allow-unauthenticated-http listener, which has
+no client record, are refused there with ADM02 and nothing written). The
+database refuses a row the stamp cannot write. The follow-on cascade (moving
+other writers' edges onto the replacement, invalidating their frozen BBAs)
+is administrative: it is reported as cascade.status="deferred" and applied
+by the replay timer. dependents lists, on every path (applied or deferred),
+each current claim the retired claim supports or corroborates that you can
+read, through an edge you can read, read before the cascade: claim_id,
+edge_id, relationship, role (a compound's cached belief folds its own BBAs),
+truth_value and its cached belief, plausibility and pignistic_prob;
+belief_cascade.targets names only those the cascade found a BBA or cache to
+repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
+
+`dependents` is computed on every path, whether the cascade was applied or
+deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`
+(a compound's cached belief folds its own BBAs), `truth_value` and the cached
+`belief`, `plausibility` and `pignistic_prob`.
+
+## batch_submit_claims
+
+The full contract the description summarizes, as served before it was
+trimmed to fit the description budget:
+
+Submit multiple claims in a single batch (max 100). Each entry accepts every
+submit_claim field: content, evidence_data and evidence_type are required;
+methodology, confidence, source_url, reasoning, labels and novelty_threshold
+are optional. An entry with no methodology is submitted as
+inductive_generalization and one with no confidence at 0.5, as before these
+fields existed. Entries are submitted one at a time, exactly as
+submit_claim, each on its own transaction. The response keeps submitted (a
+count), errors (a count) and error_details, and adds results: one object per
+entry in input order, either {index, status: 'ok', ...} carrying that
+entry's full submit_claim response (claim_id, truth_value, content_hash,
+embedded, and belief, plausibility, pignistic_prob, frame_id when a belief
+was wired, and the deduplicated block when the entry matched an existing
+claim, as submit_claim documents), or {index, status: 'error', error, kind,
+code}, error_details carrying the same {index, error, kind, code} (error the
+message, kind one of forbidden, not_found, conflict, invalid, unavailable,
+internal, code the refusal code or null). An entry that repeats an earlier
+entry of the same batch, or an existing claim, is reported with deduplicated
+rather than as a new insert; its inputs_applied / inputs_discarded name only
+fields the entry supplied, so an omitted (defaulted) methodology or
+confidence appears in neither. A refused entry (an unknown methodology or
+evidence_type, a bad label, a refused write) writes nothing, and the other
+entries still land. If an operator has revoked the personal-group membership
+of the calling agent (your own OAuth agent over HTTP, where a caller with no
+authenticated principal cannot write; this server's own agent on stdio), or
+(HTTP) the caller's agent has no live writable membership at all, every
+entry is refused that way. The membership is never restored or created; that
+is an operator action.
