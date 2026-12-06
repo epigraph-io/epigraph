@@ -31,6 +31,9 @@ class FakeApi:
         self.ignore_requested_scope = ignore_requested_scope or misreport_scope
         self.misreport_scope = misreport_scope
         self.write_on_search = False
+        # count_hides_group_claims: GET /api/v1/claims `total` leaves out
+        # group claims, so a before/after count cannot see the bench's writes.
+        self.count_hides_group_claims = False
         self.tokens = {}
         self.claims = []
         self.groups = {}
@@ -134,8 +137,10 @@ class FakeApi:
                     return self._json(200, {"agent_id": api.agent_id, "display_name": "bench"})
                 if parsed.path == "/api/v1/claims":
                     limit = int(parse_qs(parsed.query).get("limit", ["20"])[0])
-                    return self._json(200, {"claims": api.claims[:limit],
-                                            "total": len(api.claims), "limit": limit,
+                    visible = [c for c in api.claims
+                                if not (api.count_hides_group_claims and c["group_id"])]
+                    return self._json(200, {"claims": visible[:limit],
+                                            "total": len(visible), "limit": limit,
                                             "offset": 0})
                 return self._json(404, {"error": "not found"})
 

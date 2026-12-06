@@ -53,7 +53,8 @@ def observe_request(sc, turn_index):
 class Bench:
     """A fake API, a state dir with bench.env, and a test config (k = 2)."""
 
-    def __init__(self, tc, k=2, harness_commit=None, concurrency=1, **api_kwargs):
+    def __init__(self, tc, k=2, harness_commit=None, concurrency=1, read_scope=None,
+                 **api_kwargs):
         self.tc = tc
         self.tmp = tempfile.TemporaryDirectory()
         self.state = os.path.join(self.tmp.name, "state")
@@ -67,6 +68,8 @@ class Bench:
         cfg["llm"]["command"] = f"{sys.executable} {FAKE_LLM}"
         cfg["harness"]["command"] = [sys.executable, FAKE_HARNESS]
         cfg["benchmark"]["concurrency"] = concurrency
+        if read_scope is not None:
+            cfg["scopes"]["read"] = read_scope
         if harness_commit:
             cfg["harness"]["commit"] = harness_commit
         self.config = os.path.join(self.tmp.name, "config.json")
@@ -168,6 +171,26 @@ class InitTest(unittest.TestCase):
                 ea.check_read_only("http://127.0.0.1:9",
                                    {"token": "t", "scopes": ["claims:read", scope]},
                                    "agent", "group")
+
+    def test_init_refuses_a_config_whose_answer_scope_is_not_exactly_claims_read(self):
+        for scope in ("claims:read claims:write", "claims:read groups:read", ""):
+            b = Bench(self, read_scope=scope)
+            self.addCleanup(b.close)
+            proc = b.adapter("init", "--config", b.config, "--state-dir", b.state,
+                             "--bench-env", b.bench_env)
+            self.assertEqual(proc.returncode, 2, scope)
+            self.assertIn("scopes.read", proc.stderr)
+            self.assertEqual(b.api.log, [], scope)
+
+    def test_the_answer_phase_client_refuses_every_write_before_any_request(self):
+        # Port 9 (discard) is closed: a request would raise URLError.
+        api = ea.ReadOnlyApi("http://127.0.0.1:9", "t")
+        for method, path in (("POST", "/api/v1/claims"), ("POST", "/api/v1/groups"),
+                             ("PUT", ea.SEARCH_PATH), ("PATCH", "/api/v1/claims/x"),
+                             ("DELETE", "/api/v1/claims/x")):
+            with self.assertRaises(ea.AnswerPhaseWrote, msg=(method, path)):
+                api._call(method, path, body={})
+        self.assertEqual(api.reads, 0)
 
     def test_init_refuses_an_api_that_is_not_on_loopback(self):
         b = Bench(self)
@@ -309,6 +332,57 @@ class RunTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         with open(self.score + ".epigraph.json") as f:
             self.assertFalse(json.load(f)["no_answer_phase_writes"])
+
+    def test_a_count_that_cannot_see_the_bench_writes_fails_the_run(self):
+        # GET /api/v1/claims `total` leaves out group claims: every answer
+        # event's before/after count reads 0 and 0. Only the run's delta
+        # check (the API gained what seed and observe wrote) catches it.
+        b = Bench(self, harness_commit=self.sha)
+        self.addCleanup(b.close)
+        b.init()
+        b.api.count_hides_group_claims = True
+        proc = self.run_bench(b)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        with open(self.score + ".epigraph.json") as f:
+            audit = json.load(f)
+        self.assertEqual(audit["answer_phase_writes_total"], 0)
+        self.assertEqual(audit["answer_events_unmeasured"], 0)
+        self.assertEqual(audit["claims_delta"], 0)
+        self.assertEqual(audit["seed_and_observe_writes"], 2 * 4 + 4)
+        self.assertFalse(audit["no_answer_phase_writes"])
+
+    def test_an_answer_event_that_was_not_measured_fails_the_run(self):
+        # The LLM fails, so each answer event stops before its after-count
+        # and its ledger entry reads answer_phase_writes: null. The harness
+        # records the errors and exits 0; the seed writes match the delta.
+        b = Bench(self, harness_commit=self.sha)
+        self.addCleanup(b.close)
+        b.init()
+        b.env["FAKE_LLM_FAIL"] = "1"
+        proc = self.run_bench(b)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        with open(self.score + ".epigraph.json") as f:
+            audit = json.load(f)
+        self.assertEqual(audit["harness_exit_code"], 0)
+        self.assertEqual(audit["answer_events"], 4)
+        self.assertEqual(audit["answer_events_unmeasured"], 4)
+        self.assertEqual(audit["answer_phase_writes_total"], 0)
+        self.assertEqual(audit["claims_delta"], audit["seed_and_observe_writes"])
+        self.assertFalse(audit["no_answer_phase_writes"])
+
+    def test_a_config_edited_after_init_is_refused(self):
+        b = Bench(self, harness_commit=self.sha)
+        self.addCleanup(b.close)
+        b.init()
+        with open(b.config) as f:
+            cfg = json.load(f)
+        cfg["recall"]["k"] = 5
+        with open(b.config, "w") as f:
+            json.dump(cfg, f)
+        proc = self.run_bench(b)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("re-run init", proc.stderr)
+        self.assertFalse(os.path.exists(self.score))
 
     def test_a_harness_checkout_off_the_pinned_commit_is_refused(self):
         b = Bench(self, harness_commit="0" * 40)

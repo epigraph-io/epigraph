@@ -161,8 +161,11 @@ The events work as follows:
    - the claims the seed and observe phases created;
    - the change in the visible claim count over the run.
 
-`no_answer_phase_writes` is true only when the answer phases added nothing
-AND the claim count grew by exactly the seed and observe writes. If it is
+`no_answer_phase_writes` is true only when every answer phase was measured
+(an event that failed before its second count is unmeasured), the answer
+phases added nothing, AND the claim count grew by exactly the seed and
+observe writes. The last condition also catches a count that cannot see the
+bench group's claims: the per-event counts would then read 0 and 0. If it is
 false, `run` exits 1.
 
 Limits:
