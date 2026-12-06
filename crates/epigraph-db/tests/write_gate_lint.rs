@@ -169,6 +169,13 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
         "caller-supplied id (the act half of `supersede_conn`, split by batch W10; not a new write)",
     ),
     (
+        "claim_retraction.rs::retract_act_conn",
+        "caller-supplied id; takes no viewer and relies on the stamped session's \
+         row security (claims_tenancy's UPDATE policy), as `supersede_act_conn` \
+         does, so the claims:admin borrow needs no raw-pool viewer resolve \
+         (operator ruling of 2026-12-06, option a)",
+    ),
+    (
         "claim.rs::migrate_superseded_edges",
         "caller-supplied ids, privileged session only (the edge half of `supersede_conn`, split by batch W10; not a new write)",
     ),
