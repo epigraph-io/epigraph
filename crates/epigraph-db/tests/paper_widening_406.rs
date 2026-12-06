@@ -891,6 +891,36 @@ async fn a_paper_merge_reverts_cleanly(pool: PgPool) {
         "all but the authorship edge are the paper's own"
     );
     assert_eq!(merged_into(&pool, &[m.ga], m.s).await, None);
+    // The edges moved back onto the private copy are narrowed with it: none
+    // stays public (the re-point trigger meets each with the group row).
+    let public_on_s: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+          WHERE ((source_type = 'paper' AND source_id = $1) \
+              OR (target_type = 'paper' AND target_id = $1)) \
+            AND visibility <> 'group'",
+    )
+    .bind(m.s)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(
+        public_on_s, 0,
+        "no edge on the restored private copy is public"
+    );
+    let owners_on_s: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT owner_group_id FROM edges \
+          WHERE (source_type = 'paper' AND source_id = $1) \
+             OR (target_type = 'paper' AND target_id = $1)",
+    )
+    .bind(m.s)
+    .fetch_all(&pool)
+    .await
+    .expect("owners");
+    assert_eq!(
+        owners_on_s,
+        vec![m.ga],
+        "every edge on the copy is A's again"
+    );
 
     let err = sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'again')")
         .bind(merge_id)
@@ -921,6 +951,32 @@ async fn a_licensed_private_copy_is_kept(pool: PgPool) {
         ev.last().expect("event")["papers_kept"][0]["why"],
         "licensed"
     );
+}
+
+/// A private copy with an edge to the target row is kept, not merged: the
+/// re-point would make that edge a self-edge on the survivor, and its revert
+/// could not tell which end moved.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_copy_with_an_edge_to_the_target_row_is_kept(pool: PgPool) {
+    let m = seed_private_copy_of_a_public_document(&pool).await;
+    edge(&pool, (m.s, "paper"), (m.t, "paper"), "cites").await;
+    let before_s = edges_naming(&pool, m.s).await;
+    assert_eq!(
+        publicize(&pool, m.a, &[m.x]).await,
+        vec![(m.x, "publicized".to_string())]
+    );
+    assert_eq!(doi_of(&pool, m.s).await, "10.5555/merge-doc");
+    assert_eq!(tenancy(&pool, m.s).await, ("group".to_string(), m.ga));
+    assert_eq!(edges_naming(&pool, m.s).await, before_s, "no edge moved");
+    let merges: i64 = sqlx::query_scalar("SELECT count(*) FROM paper_merges")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(merges, 0);
+    let ev = events(&pool, "paper.widened").await;
+    let kept = &ev.last().expect("event")["papers_kept"][0];
+    assert_eq!(kept["why"], "edge_to_target", "{kept}");
+    assert_eq!(kept["target_paper_id"], m.t.to_string(), "{kept}");
 }
 
 /// A share into a team that already holds the document merges the sharer's
