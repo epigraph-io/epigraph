@@ -43,6 +43,19 @@ pub async fn supersede_claim(
     )
     .await?;
 
+    // THE DEPENDENTS (backlog 80ab341f): every current claim the retired claim
+    // supports or corroborates, with its cached belief, read BEFORE the act and
+    // the cascade move those edges onto the replacement. The cascade's report
+    // names only the dependents it found a derived record to repair on, and a
+    // deferred cascade names none, so this is the caller's one complete list.
+    // Read through the CALLER's viewer (edge and claim predicates both) on the
+    // act's own transaction: on the `claims:admin` borrow that transaction is
+    // stamped as this server's agent, and the caller's predicate still bounds
+    // what is named. A failed read fails the call before anything commits.
+    let dependents = epigraph_db::EdgeRepository::claim_dependents(&mut *tx, viewer, old)
+        .await
+        .map_err(internal_error)?;
+
     // THE ACT (migration 117): retire the claim, insert the replacement and the
     // `supersedes` edge. It does NOT migrate the old claim's other edges: an
     // incoming edge is its source writer's assertion, and re-pointing another
@@ -128,6 +141,7 @@ pub async fn supersede_claim(
             "embedded": embedded,
             "cascade": cascade,
             "belief_cascade": belief_cascade,
+            "dependents": dependents,
         }))
         .map_err(internal_error)?,
     )]))
