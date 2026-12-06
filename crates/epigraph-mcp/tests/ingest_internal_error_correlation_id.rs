@@ -167,7 +167,11 @@ async fn only_internal_errors_get_an_id_and_each_call_its_own() {
     .expect_err("passes the error through");
     assert_eq!(refusal.code, ErrorCode::INVALID_PARAMS);
     assert_eq!(refusal.message, "relationships[0].source_path \"x\"");
-    assert!(refusal.data.is_none(), "{refusal:?}");
+    assert_eq!(
+        refusal.data,
+        invalid_params("relationships[0].source_path \"x\"").data,
+        "the caller error's data is returned as built, with no id: {refusal:?}"
+    );
 
     let fault = || {
         with_correlation_id("ingest_document", async {

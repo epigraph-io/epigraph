@@ -2344,19 +2344,20 @@ pub(crate) async fn require_owner_or_admin(
         if allow_actor && delegate_arm_allows(&mut *conn, caller_agent, target_agent_id).await? {
             return Ok(OwnershipGrant::Delegate);
         }
-        return Err(McpError {
-            code: rmcp::model::ErrorCode::INVALID_PARAMS,
-            message: format!(
+        // INVALID_PARAMS as it always was; the kind says what it is, a
+        // denial of authority (backlog 63e7fa8d).
+        return Err(crate::errors::mcp_error(
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            crate::errors::McpErrorKind::Forbidden,
+            format!(
                 "claim is owned by agent {target_agent_id}; \
                  caller agent {caller_agent} (client {client}) cannot retire it \
                  (requires claims:admin scope or ownership: authorship, being the author's \
                  operator, or, through a live delegated run token, acting for the author or \
                  its operator through a live operator link)",
                 client = auth.client_id,
-            )
-            .into(),
-            data: None,
-        });
+            ),
+        ));
     }
 
     if caller_agent == target_agent_id {
@@ -2393,9 +2394,10 @@ pub(crate) async fn require_owner_or_admin(
         return Ok(OwnershipGrant::Delegate);
     }
 
-    Err(McpError {
-        code: rmcp::model::ErrorCode::INVALID_PARAMS,
-        message: format!(
+    Err(crate::errors::mcp_error(
+        rmcp::model::ErrorCode::INVALID_PARAMS,
+        crate::errors::McpErrorKind::Forbidden,
+        format!(
             "claim is owned by agent {target_agent_id}; \
              caller agent {caller_agent} cannot retire it. This transport carries no \
              AuthContext, and {caller_agent} is this server's declared signer identity \
@@ -2404,10 +2406,8 @@ pub(crate) async fn require_owner_or_admin(
              author's operator through a live operator link, may. Use an \
              authenticated HTTP listener with a claims:admin token, or run this server \
              under the owning agent's key."
-        )
-        .into(),
-        data: None,
-    })
+        ),
+    ))
 }
 
 /// Which arm of [`require_owner_or_admin`] admitted a caller.

@@ -621,22 +621,14 @@ impl EpiGraphMcpFull {
         tool_name: &str,
     ) -> Result<(), McpError> {
         let Some(auth) = auth else {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Borrowed(
-                    "Unauthorized: no auth context (Bearer token required)",
-                ),
-                data: None,
-            });
+            return Err(crate::errors::denied(
+                "Unauthorized: no auth context (Bearer token required)",
+            ));
         };
         let Some(required) = crate::scope_map::required_scope(tool_name) else {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Owned(format!(
-                    "Forbidden: tool '{tool_name}' is not authorized (no scope mapping)"
-                )),
-                data: None,
-            });
+            return Err(crate::errors::denied(format!(
+                "Forbidden: tool '{tool_name}' is not authorized (no scope mapping)"
+            )));
         };
         if !auth.has_scope(required) {
             // Batch HTTP-id: on the principal-less listener the missing scope is
@@ -647,13 +639,9 @@ impl EpiGraphMcpFull {
             } else {
                 ""
             };
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Owned(format!(
-                    "Forbidden: tool '{tool_name}' requires scope '{required}'{why}"
-                )),
-                data: None,
-            });
+            return Err(crate::errors::denied(format!(
+                "Forbidden: tool '{tool_name}' requires scope '{required}'{why}"
+            )));
         }
         Ok(())
     }
@@ -699,11 +687,13 @@ impl EpiGraphMcpFull {
                 unhealthy_extensions.join(", ")
             ));
         }
-        McpError {
-            code: rmcp::model::ErrorCode::INVALID_REQUEST,
-            message: std::borrow::Cow::Owned(message),
-            data: None,
-        }
+        // INVALID_REQUEST as before; the kind is `not_found` (nothing routes
+        // the name), not the `forbidden` the code would read as.
+        crate::errors::mcp_error(
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            crate::errors::McpErrorKind::NotFound,
+            message,
+        )
     }
 
     /// Scope gate for FEDERATED tools, kept deliberately separate from
@@ -722,36 +712,24 @@ impl EpiGraphMcpFull {
         required: &str,
     ) -> Result<(), McpError> {
         let Some(auth) = auth else {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Borrowed(
-                    "Unauthorized: federated tools require a Bearer token (no auth context; \
-                     not available over stdio)",
-                ),
-                data: None,
-            });
+            return Err(crate::errors::denied(
+                "Unauthorized: federated tools require a Bearer token (no auth context; not \
+                 available over stdio)",
+            ));
         };
         // A DELEGATED run token never reaches a federated tool, whatever its
         // scopes: the call would forward its bearer to the extension, which
         // runs no delegation check of its own.
         if auth.delegated_by.is_some() {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Owned(format!(
-                    "Forbidden: federated tool '{tool_name}' is unavailable to a delegated run \
-                     token (its bearer is never forwarded to an extension)"
-                )),
-                data: None,
-            });
+            return Err(crate::errors::denied(format!(
+                "Forbidden: federated tool '{tool_name}' is unavailable to a delegated run \
+                 token (its bearer is never forwarded to an extension)"
+            )));
         }
         if !auth.has_scope(required) {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Owned(format!(
-                    "Forbidden: federated tool '{tool_name}' requires scope '{required}'"
-                )),
-                data: None,
-            });
+            return Err(crate::errors::denied(format!(
+                "Forbidden: federated tool '{tool_name}' requires scope '{required}'"
+            )));
         }
         Ok(())
     }
@@ -769,14 +747,11 @@ impl EpiGraphMcpFull {
         if !elevated {
             return Ok(());
         }
-        Err(McpError::invalid_request(
-            format!(
-                "ELEVATED READ-ONLY: federated tool '{tool_name}' is unavailable to an elevated \
-                 request (a federated call is neither recorded nor held read-only); call it \
-                 with an unelevated token"
-            ),
-            None,
-        ))
+        Err(crate::errors::denied(format!(
+            "ELEVATED READ-ONLY: federated tool '{tool_name}' is unavailable to an elevated \
+             request (a federated call is neither recorded nor held read-only); call it with \
+             an unelevated token"
+        )))
     }
 
     /// Refuse a WRITE tool to an ELEVATED request, at dispatch (elevation plan
@@ -1030,13 +1005,9 @@ impl EpiGraphMcpFull {
     /// Return an error if the server is in read-only mode.
     pub(crate) fn reject_if_read_only(&self) -> Result<(), McpError> {
         if self.read_only {
-            Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Borrowed(
-                    "Server is in read-only mode. Write operations are disabled.",
-                ),
-                data: None,
-            })
+            Err(crate::errors::denied(
+                "Server is in read-only mode. Write operations are disabled.",
+            ))
         } else {
             Ok(())
         }
@@ -2592,7 +2563,7 @@ impl EpiGraphMcpFull {
     // ── Batch / Stats (2 tools) ──
 
     #[tool(
-        description = "Submit multiple claims in a single batch (max 100). Each entry accepts every submit_claim field: content, evidence_data and evidence_type are required; methodology, confidence, source_url, reasoning, labels and novelty_threshold are optional. An entry with no methodology is submitted as inductive_generalization and one with no confidence at 0.5, as before these fields existed. Entries are submitted one at a time, exactly as submit_claim, each on its own transaction. The response keeps submitted (a count), errors (a count) and error_details, and adds results: one object per entry in input order, either {index, status: 'ok', ...} carrying that entry's full submit_claim response (claim_id, truth_value, content_hash, embedded, and belief, plausibility, pignistic_prob, frame_id when a belief was wired, and the deduplicated block when the entry matched an existing claim, as submit_claim documents), or {index, status: 'error', error}. An entry that repeats an earlier entry of the same batch, or an existing claim, is reported with deduplicated rather than as a new insert; its inputs_applied / inputs_discarded name only fields the entry supplied, so an omitted (defaulted) methodology or confidence appears in neither. A refused entry (an unknown methodology or evidence_type, a bad label, a refused write) writes nothing, and the other entries still land. If an operator has revoked the personal-group membership of the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio), or (HTTP) the caller's agent has no live writable membership at all, every entry is refused that way. The membership is never restored or created; that is an operator action."
+        description = "Submit multiple claims in a single batch (max 100). Each entry accepts every submit_claim field: content, evidence_data and evidence_type are required; methodology, confidence, source_url, reasoning, labels and novelty_threshold are optional. An entry with no methodology is submitted as inductive_generalization and one with no confidence at 0.5, as before these fields existed. Entries are submitted one at a time, exactly as submit_claim, each on its own transaction. The response keeps submitted (a count), errors (a count) and error_details, and adds results: one object per entry in input order, either {index, status: 'ok', ...} carrying that entry's full submit_claim response (claim_id, truth_value, content_hash, embedded, and belief, plausibility, pignistic_prob, frame_id when a belief was wired, and the deduplicated block when the entry matched an existing claim, as submit_claim documents), or {index, status: 'error', error, kind, code}, error_details carrying the same {index, error, kind, code} (error the message, kind one of forbidden, not_found, conflict, invalid, unavailable, internal, code the refusal code or null). An entry that repeats an earlier entry of the same batch, or an existing claim, is reported with deduplicated rather than as a new insert; its inputs_applied / inputs_discarded name only fields the entry supplied, so an omitted (defaulted) methodology or confidence appears in neither. A refused entry (an unknown methodology or evidence_type, a bad label, a refused write) writes nothing, and the other entries still land. If an operator has revoked the personal-group membership of the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio), or (HTTP) the caller's agent has no live writable membership at all, every entry is refused that way. The membership is never restored or created; that is an operator action."
     )]
     async fn batch_submit_claims(
         &self,
@@ -3167,7 +3138,7 @@ impl ServerHandler for EpiGraphMcpFull {
                         ToolCaller::of(is_http_call, auth_owned.as_ref()),
                     )
                     .await;
-                    return Err(err);
+                    return Err(crate::errors::with_kind(err));
                 }
             };
         // THE CHECK CHOKEPOINT's switch (elevation plan EL-10): whether the
@@ -3200,7 +3171,9 @@ impl ServerHandler for EpiGraphMcpFull {
         let elevated = if tools::elevation::acts_on_the_elevation(&request.name) {
             None
         } else {
-            self.elevation_at_dispatch(auth_owned.as_mut()).await?
+            self.elevation_at_dispatch(auth_owned.as_mut())
+                .await
+                .map_err(crate::errors::with_kind)?
         };
         if let (Some(viewer), Some(auth)) = (elevated.as_ref(), auth_owned.as_mut()) {
             auth.elevation = viewer.elevation().map(|e| epigraph_auth::ElevationRef {
@@ -3261,14 +3234,10 @@ impl ServerHandler for EpiGraphMcpFull {
                         ToolCaller::of(is_http_call, auth_owned.as_ref()),
                     )
                     .await;
-                    return Err(McpError {
-                        code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                        message: std::borrow::Cow::Borrowed(
-                            "Unauthorized: no Bearer token to forward to the downstream \
-                             extension (federated tools are unavailable over stdio)",
-                        ),
-                        data: None,
-                    });
+                    return Err(crate::errors::denied(
+                        "Unauthorized: no Bearer token to forward to the downstream extension \
+                         (federated tools are unavailable over stdio)",
+                    ));
                 };
                 // (c) durable audit event, namespaced by the owning extension.
                 self.emit_tool_invoked(
@@ -3329,7 +3298,7 @@ impl ServerHandler for EpiGraphMcpFull {
                     ToolCaller::of(is_http_call, auth_owned.as_ref()),
                 )
                 .await;
-                return Err(err);
+                return Err(crate::errors::with_kind(err));
             }
             // An elevated request is read-only: every write tool is refused
             // here, before dispatch (elevation plan §1.4).
@@ -3342,7 +3311,7 @@ impl ServerHandler for EpiGraphMcpFull {
                     ToolCaller::of(is_http_call, auth_owned.as_ref()),
                 )
                 .await;
-                return Err(err);
+                return Err(crate::errors::with_kind(err));
             }
             // An HTTP listener must never serve as an operator-linked signer
             // (migration 107): it authors every caller's claims as this one
@@ -3359,7 +3328,7 @@ impl ServerHandler for EpiGraphMcpFull {
                     ToolCaller::of(is_http_call, auth_owned.as_ref()),
                 )
                 .await;
-                return Err(err);
+                return Err(crate::errors::with_kind(err));
             }
         }
 
@@ -3430,7 +3399,7 @@ impl ServerHandler for EpiGraphMcpFull {
             self.tool_router.call(tcc),
         )
         .await;
-        match (elevated, recording) {
+        let answer = match (elevated, recording) {
             (Some(viewer), Some((tool, arguments, jti))) => {
                 // An elevated call is recorded from its COMPLETE result. rmcp
                 // 3.x lets a tool answer with an intermediate result instead
@@ -3440,11 +3409,9 @@ impl ServerHandler for EpiGraphMcpFull {
                 // unrecorded.
                 let complete = match result {
                     Ok(rmcp::model::CallToolResponse::Complete(r)) => Ok(r),
-                    Ok(_) => Err(McpError::internal_error(
+                    Ok(_) => Err(crate::errors::internal_error_text(
                         "an elevated tool call must complete in one round trip; \
-                         the intermediate result is withheld"
-                            .to_string(),
-                        None,
+                         the intermediate result is withheld",
                     )),
                     Err(e) => Err(e),
                 };
@@ -3460,7 +3427,13 @@ impl ServerHandler for EpiGraphMcpFull {
                 .map(rmcp::model::CallToolResponse::from)
             }
             _ => result,
-        }
+        };
+        // Every kernel tool error leaves with its kind in `data` (backlog
+        // 63e7fa8d): a helper in `errors` has set it already; this names it
+        // for an error built elsewhere (rmcp's argument refusal, a tool's own
+        // `data` body). A federated answer returned above and is not touched:
+        // a downstream's refusal reaches the caller unchanged.
+        answer.map_err(crate::errors::with_kind)
     }
 
     async fn list_tools(

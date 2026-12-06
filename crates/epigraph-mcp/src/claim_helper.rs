@@ -33,11 +33,7 @@ pub fn visibility_caller_error(e: epigraph_db::DbError) -> McpError {
             kind: RefusalKind::Input,
             message,
         } => crate::errors::invalid_params(message),
-        epigraph_db::DbError::Refused { message, .. } => McpError {
-            code: rmcp::model::ErrorCode::INVALID_REQUEST,
-            message: std::borrow::Cow::from(message),
-            data: None,
-        },
+        epigraph_db::DbError::Refused { kind, message } => crate::errors::refused(kind, message),
         epigraph_db::DbError::NotFound { entity, id } => {
             crate::errors::invalid_params(format!("{entity} {id} not found"))
         }

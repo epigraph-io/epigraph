@@ -143,11 +143,7 @@ pub async fn entity_neighborhood(
                  miss is not evidence that the corpus lacks the entity)",
             );
         }
-        McpError {
-            code: rmcp::model::ErrorCode::INVALID_PARAMS,
-            message: std::borrow::Cow::Owned(message),
-            data: None,
-        }
+        crate::errors::invalid_params(message)
     })?;
 
     let canonical_id = if entity.is_canonical {
