@@ -297,6 +297,7 @@ pub mod hallucination_screen;
 pub mod hide;
 pub mod human;
 pub mod legacy;
+pub mod legacy_dedup_residue;
 pub mod link;
 pub mod manifest;
 pub mod merge_papers;

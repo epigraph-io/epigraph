@@ -32,6 +32,8 @@
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
+//! * dedup repairs: `legacy-dedup-residue` / `reverse-legacy-dedup-residue`
+//!   (a conversion is reversed by `unmark_duplicate`);
 //! * report-only screens: `hallucination-screen orphans`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
 //!
@@ -74,6 +76,9 @@
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
 //! is changed for any listed agent then.
+//! `legacy-dedup-residue --apply` exits 2 when a batch failed or a pair's act
+//! or cascade failed (earlier batches and pairs stand); `reverse-legacy-dedup-residue` exits 3 when it
+//! held at least one claim (changed since the strip; not fully restored).
 //! `merge-papers` exits 1 when its dry run reports a REFUSED line (the pair may
 //! not be merged; nothing is written).
 //!
@@ -127,6 +132,12 @@
 //!     epigraph-operator backfill-evidence-edges [--batch-size N] [--max-batches N] \
 //!         [--apply --confirm-count N --manifest-out ev-edges-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-evidence-edges --manifest ev-edges-1.jsonl [--apply]
+//!     epigraph-operator legacy-dedup-residue [--sample N] [--sample-p1 N] [--limit N] \
+//!         [--batch-size N] [--apply --confirm-count N --manifest-out ldr-strip-1.jsonl \
+//!          --reason TEXT]
+//!     epigraph-operator legacy-dedup-residue --convert-exact [--acting-agent <uuid>] \
+//!         [--limit N] [--apply --confirm-count N --manifest-out ldr-p1-1.jsonl --reason TEXT]
+//!     epigraph-operator reverse-legacy-dedup-residue --manifest ldr-strip-1.jsonl [--apply]
 //!     epigraph-operator register-system-agent --role legacy-ingest --create-agent \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator register-human-operator --agent <uuid> --client <uuid> --reason TEXT [--apply]
@@ -244,10 +255,10 @@ use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
     evidence_edges, factor_audit, frame_belief_profile, group_role, hallucination_screen, hide,
-    human, legacy, link, merge_papers, paper_correct, passkey, privatization, reciprocal_edges,
-    regroup, reown, reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse,
-    role_agent, role_restore, split_paper, system_agent, team_group, withdraw_claims,
-    workflow_submitter, write_scopes,
+    human, legacy, legacy_dedup_residue, link, merge_papers, paper_correct, passkey, privatization,
+    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
+    retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
+    withdraw_claims, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1482,6 +1493,72 @@ enum Command {
     /// holds the backfill's advisory lock. Dry run rolls back.
     ReverseEvidenceEdges {
         /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, every batch is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for each batch.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Classify the current claims that still carry the legacy fuzzy-dedup
+    /// residue (`properties.deduped_by = fuzzy_dedup_claims`, no supersedes,
+    /// no retired claim's canonical) by what their `deduped_into` names
+    /// (backlog cfc7ee0a). `--apply` STRIPS the stale `deduped` label and
+    /// `deduped_*` properties from classes P2..P6 (the un-mark's own strip,
+    /// reversed by `reverse-legacy-dedup-residue`), or with `--convert-exact`
+    /// CONVERTS class P1 (into a current claim with the same content hash)
+    /// into real dedup marks through the audited act and cascade (reversed by
+    /// `unmark_duplicate`). Rows with a dedup identity edge, P1 pairs across
+    /// owner groups or visibilities, and P1 chain cycles are held. Dry run
+    /// (default) is read-only.
+    LegacyDedupResidue {
+        /// Perform the writes. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Convert class P1 instead of stripping P2..P6.
+        #[arg(long)]
+        convert_exact: bool,
+        /// Under `--apply`, the dry run's count for this mode, repeated back.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the manifest (must not exist). Required under
+        /// `--apply`.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit rows). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// The agent every conversion is attributed to. Required under
+        /// `--apply --convert-exact`.
+        #[arg(long)]
+        acting_agent: Option<Uuid>,
+        /// Rows (strip) or pairs (convert) per batch.
+        #[arg(long, default_value_t = 500)]
+        batch_size: usize,
+        /// Act on at most this many rows or pairs; a re-run continues.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Sample ids printed per class.
+        #[arg(long, default_value_t = 5)]
+        sample: usize,
+        /// P1 pairs printed (the precision sample); default `--sample`.
+        #[arg(long)]
+        sample_p1: Option<usize>,
+        /// `lock_timeout` for each strip batch.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the census.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+    },
+    /// Reverse a `legacy-dedup-residue` strip from its manifest: put back
+    /// each claim's labels and `deduped_*` properties exactly, only while the
+    /// claim still lacks them (a changed claim is held, exit 3). Dry run rolls
+    /// back.
+    ReverseLegacyDedupResidue {
+        /// The strip run's manifest.
         #[arg(long)]
         manifest: PathBuf,
         /// Commit. Without it, every batch is rolled back.
@@ -2980,6 +3057,41 @@ async fn main_inner() -> anyhow::Result<i32> {
     } else {
         None
     };
+    // legacy-dedup-residue's options, likewise refused before any connection.
+    let residue_opts = if let Command::LegacyDedupResidue {
+        apply,
+        convert_exact,
+        confirm_count,
+        manifest_out,
+        reason,
+        acting_agent,
+        batch_size,
+        limit,
+        sample,
+        sample_p1,
+        lock_timeout,
+        statement_timeout,
+    } = &cli.command
+    {
+        let o = legacy_dedup_residue::Options {
+            apply: *apply,
+            convert_exact: *convert_exact,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            acting_agent: *acting_agent,
+            batch_size: *batch_size,
+            limit: *limit,
+            sample: *sample,
+            sample_p1: *sample_p1,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
+        };
+        legacy_dedup_residue::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
     // retract-reciprocal-edges' options, likewise refused before any connection.
     let reciprocal_opts = if let Command::RetractReciprocalEdges {
         relationship,
@@ -4438,6 +4550,38 @@ async fn main_inner() -> anyhow::Result<i32> {
             )
             .await?;
             Ok(0)
+        }
+        Command::LegacyDedupResidue { .. } => {
+            let opts = residue_opts.expect("built above");
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::DedupSweep)
+                .await?;
+            let report =
+                legacy_dedup_residue::run(&mut session, &opts, &db.session_user, &mut stdout)
+                    .await?;
+            Ok(
+                if report.batch_failure.is_none() && report.failures.is_empty() {
+                    0
+                } else {
+                    2
+                },
+            )
+        }
+        Command::ReverseLegacyDedupResidue {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            let r = legacy_dedup_residue::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(if r.held == 0 { 0 } else { 3 })
         }
         Command::RestrictClaims { claims_file, .. } => {
             let opts = restrict_opts.expect("built above");
