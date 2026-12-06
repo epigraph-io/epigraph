@@ -1321,6 +1321,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `epigraph_ingest_executor::record_caller_authorship` (backlog 261a3bba): the
     // ingesting agent's `AUTHORED` edge onto each claim this walk created, on the same stamped
     // transaction, by the id `persist_planned_claim` returned; it returns a count, no rows.
+    //
+    // write: `write_decomposition_edge` (backlog bf139ec8): the plan's claim-to-claim
+    // `decomposes_to` edge, between ids this walk wrote or converged on, on the same stamped
+    // transaction under a savepoint, so migration 407's root-attach refusal (DCR01) skips that
+    // one edge; it returns the edge row it wrote or found, or `None` when refused.
     (
         "ingestion.rs",
         "walk_document",
@@ -1352,6 +1357,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_source_digest",
             "resolve_ingest_visibility",
             "spawn_ingest_embeds",
+            "write_decomposition_edge",
         ],
     ),
     // opener: `begin_ingest_tx`; authority: `resolve_ingest_visibility`; stamped:
