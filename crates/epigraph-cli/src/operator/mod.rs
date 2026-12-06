@@ -127,6 +127,13 @@
 //!   re-derived), dry run by default, with a manifest and an audit row
 //!   (`operator.claims_withdrawn`); `withdraw-claims-reverse` revives exactly
 //!   what a manifest's run withdrew.
+//! And a frame's belief tier (backlog 8773a687; see [`frame_belief_profile`]):
+//!
+//! * `frame-belief-profile set` — write a frame's `belief_profile` override
+//!   object through the engine's validated writer, refusing the write unless
+//!   migration 401's trigger queued the recompute of every claim folded on
+//!   the frame (ruling a2162099). Audited
+//!   (`operator.frame_belief_profile_set`).
 //!
 //! And keyless team groups (migration 164; see [`team_group`]):
 //!
@@ -283,6 +290,7 @@ pub mod delete_frames;
 pub mod elevation;
 pub mod evidence_edges;
 pub mod factor_audit;
+pub mod frame_belief_profile;
 pub mod group_role;
 pub mod hallucination_screen;
 pub mod hide;
