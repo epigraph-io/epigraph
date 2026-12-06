@@ -1877,7 +1877,7 @@ impl EpiGraphMcpFull {
     // ── Provenance (3 tools) ──
 
     #[tool(
-        description = "Get the provenance lineage for a claim — all ancestor claims, evidence, and reasoning traces in topological order. Walks derivation edges only: supports/elaborates/decomposes_to (incoming) and supersedes (to the predecessor the claim replaced). Contradicts, refutes and cross-source corroborations are not ancestry and are not walked — use get_neighborhood for those. See docs/architecture/mcp-tool-overlaps.md."
+        description = "Get the provenance lineage for a claim. shape=\"bundle\" (default): all ancestor claims, evidence, and reasoning traces in topological order. Walks derivation edges only: supports/elaborates/decomposes_to (incoming) and supersedes (to the predecessor the claim replaced). Contradicts, refutes and cross-source corroborations are not ancestry and are not walked — use get_neighborhood for those. shape=\"chain\": the derivation chain {root, nodes (evidence first), edges, truncated, cycles}, also walking corroborates. See docs/architecture/mcp-tool-overlaps.md. Details: docs/architecture/mcp-tool-reference.md#get_provenance"
     )]
     async fn get_provenance(
         &self,
@@ -1916,7 +1916,7 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        tools::provenance_chain::get_provenance_chain(self, viewer, params).await
+        tools::provenance_chain::chain_tool_response(self, viewer, params).await
     }
 
     #[tool(

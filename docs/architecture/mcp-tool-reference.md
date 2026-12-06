@@ -657,3 +657,25 @@ parameter's own schema text states it too.
 **Paging under writes.** Offsets are positional: a claim created or
 back-dated into the window mid-walk shifts later pages, repeating or skipping
 one row; narrow created_before to a past instant for a stable walk.
+
+## get_provenance
+
+One provenance read with two response shapes (backlog 20e616ce). The served
+description carries the contract; this section has the parameter rules.
+
+**`shape`.** `"bundle"` (the default, and what an omitted `shape` means) or
+`"chain"`. Any other value, including a different case, is refused as
+invalid params before anything is read.
+
+| | `shape="bundle"` | `shape="chain"` |
+|---|---|---|
+| Output | `{root_claim, entities, topological_order, cycle_detected, max_depth_reached, truncated, budget_exhausted, ..._count, limits}` | `{root, nodes, edges, truncated, cycles}`, nodes in topological order (evidence first, the conclusion last) |
+| Edges walked | supports, elaborates, decomposes_to (incoming); supersedes to the predecessor | supports, corroborates, elaborates, decomposes_to (incoming); supersedes (outgoing) |
+| `max_depth` | default 5, clamped to 1..=20 | default 4, clamped to 1..=8 |
+| `relationships` | refused (invalid params): the bundle walks a fixed set | optional filter over the set above; the direction per relationship is fixed |
+| `max_nodes`, `max_content_chars`, `max_output_chars` | applied | ignored; the chain walk has its own 500-node cap and returns full claim content |
+
+The chain shape is the derivation walk the `get_provenance_chain` tool serves,
+with the same output. Cycles are reported in `cycles`, not raised as errors,
+and superseded ancestors are included with `is_current: false`.
+

@@ -1,10 +1,12 @@
-//! `get_provenance_chain` MCP tool (backlog 3216b086 / design F2).
+//! The derivation-chain walk (backlog 3216b086 / design F2), served as
+//! `get_provenance` with `shape="chain"` (backlog 20e616ce) and as
+//! `get_provenance_chain`.
 //!
-//! Distinct from the existing `get_provenance`, which emits a PROV-O JSON-LD
-//! document over `LineageRepository`. This tool answers the narrower
-//! compositional-reasoning question — "what derivation supports this
-//! conclusion, in order" — in a single call, so an agent no longer has to run
-//! `recall` → `get_neighborhood` per node → `get_claim` per neighbour to
+//! Distinct from `get_provenance`'s default bundle shape, which emits a
+//! PROV-O style JSON-LD document over `LineageRepository`. The chain answers
+//! the narrower compositional-reasoning question — "what derivation supports
+//! this conclusion, in order" — in a single call, so an agent no longer has to
+//! run `recall` → `get_neighborhood` per node → `get_claim` per neighbour to
 //! reconstruct a chain.
 
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -46,15 +48,44 @@ struct ChainResponse {
     cycles: Vec<Vec<String>>,
 }
 
-pub async fn get_provenance_chain(
+/// The chain response: `{root, nodes, edges, truncated, cycles}`.
+///
+/// `get_provenance` calls this for `shape="chain"`, after it has validated
+/// the shape and clamped `max_depth`.
+///
+/// # Errors
+/// `invalid_params` for a malformed `claim_id`; an internal error when the
+/// walk fails.
+pub async fn chain_response(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: GetProvenanceChainParams,
 ) -> Result<CallToolResult, McpError> {
+    chain_result(server, viewer, params, "get_provenance").await
+}
+
+/// The same response for the `get_provenance_chain` tool.
+///
+/// # Errors
+/// As [`chain_response`].
+pub async fn chain_tool_response(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: GetProvenanceChainParams,
+) -> Result<CallToolResult, McpError> {
+    chain_result(server, viewer, params, "get_provenance_chain").await
+}
+
+async fn chain_result(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: GetProvenanceChainParams,
+    tool: &'static str,
+) -> Result<CallToolResult, McpError> {
     let claim_id = parse_uuid(&params.claim_id)?;
     let max_depth = params.max_depth.unwrap_or(4);
 
-    let mut read = server.read_as(viewer, "get_provenance_chain").await?;
+    let mut read = server.read_as(viewer, tool).await?;
     let chain = ProvenanceChainRepository::chain_conn(
         &mut read,
         viewer,
