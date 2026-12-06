@@ -48,8 +48,45 @@
 //!
 //! The bypass sits in [`decide`], the one function every gated write path
 //! (`submit_claim`, `batch_submit_claims` through it, `memorize`) calls, and
-//! `labels` is a required argument there. No HTTP claim-write route runs this
-//! gate, so there is nothing to bypass on that transport.
+//! `labels` is a required argument there.
+//!
+//! # The gate is MCP policy (backlog 9cd904df)
+//!
+//! `POST /api/v1/claims` (and `POST /api/v1/claims/batch`, which runs it once
+//! per item) is a deliberate raw write surface, by the decision recorded under
+//! backlog 9cd904df (the "Transport contract" on
+//! `epigraph_api::routes::claims::create_claim`): it runs no novelty gate and
+//! no calibrated truth seeding, and deduplicates only on the exact
+//! `(content_hash, agent_id)`. The gate is MCP policy; a client that wants it
+//! over HTTP applies it itself. So there is nothing to bypass on that
+//! transport, and an HTTP insert of a paraphrase is the documented contract,
+//! not a gap in this module.
+//!
+//! # Outcomes: the corroboration contract
+//!
+//! A submission the exact-resubmit probe did not answer ends in one of these:
+//!
+//! - **corroborate**: `dist < novelty_threshold` and the caller may attach to
+//!   the match in the audience it asked for. No claim row is written; the
+//!   submission's evidence row, its BBA and an `AUTHORED` edge marked
+//!   `corroboration: true` land on the existing claim ([`corroborate`]), and
+//!   the response carries `deduplicated.by = "novelty_gate"` and
+//!   `corroboration {claim_id, evidence_id}`. The matched claim's
+//!   `truth_value`, labels and content stay its owner's.
+//! - **flagged insert**: `novelty_threshold <= dist < 0.15` inserts the claim
+//!   with a `near-duplicate` label. A match within `novelty_threshold` the
+//!   caller may not attach to (`corroboration.refused` says why) inserts the
+//!   caller's own claim too, labelled only when its readers can read the match
+//!   ([`neighbour_covers_write`]).
+//! - **insert with `gate_skipped`**: the embedder or the neighbour read
+//!   failed, so the gate failed open and the response reports
+//!   `gate_skipped {reason}` ([`GateSkip`]).
+//!
+//! Anything else is a plain insert. Corroborate is the answer to the
+//! cross-agent loss backlog 1d462f08 recorded: the gate used to drop a second
+//! agent's paraphrase with nothing written, losing the independent
+//! corroboration a Dempster-Shafer belief is built to count; that evidence now
+//! counts on the existing claim.
 
 use epigraph_db::{ClaimRepository, EvidenceRepository, NearestClaimHit};
 use uuid::Uuid;

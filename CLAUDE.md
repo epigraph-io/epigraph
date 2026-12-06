@@ -348,6 +348,16 @@ have an embedding; every claim with `is_current = false` should have
 semantic path) reads from `embedding`, so violations either hide live claims
 or surface stale ones.
 
+**Retired claims in recall:** because a retired row has no embedding, no
+dense (vector) leg can return it. `recall`'s `include_superseded: true` is the
+recall path that reaches retired claims: it adds a separate `historical` list
+(up to 10 the caller may read, each scored below the page's lowest hit), found
+by lineage (a predecessor of a claim on the page) or by lexical match on the
+retired claim's own text. `results` still holds current claims only. Outside
+recall, `get_claim` reads a retired claim by id and `query_claims` /
+`query_claims_by_label` with `currency=superseded` list them. Do not "fix" a
+retired row by embedding it: that breaks the invariant above.
+
 **Telemetry exception:** host-provenance claims (epiclaw-host's
 `ProvenanceRecorder` — container/task lifecycle, agent output, messages) are
 intentionally NOT embedded (no semantic value, one OpenAI call each). They carry

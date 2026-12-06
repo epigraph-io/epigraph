@@ -26,7 +26,24 @@ const POINTED: &[&str] = &[
     "report_hierarchical_outcome",
     "resolve_backlog_item",
     "narrow_claims",
+    // Trimmed to at most 2,000 characters by backlog 12244c11 (split 3/4).
+    "link_epistemic",
+    "submit_ds_evidence",
+    "mark_duplicate",
+    "recall_with_context",
     "find_agent",
+    "improve_workflow_hierarchy",
+    "get_claim",
+    "evolve_step",
+    "store_workflow",
+    "update_with_evidence",
+    "consolidate_claims",
+    "recall",
+    "link_hierarchical",
+    "get_workflow_plan",
+    "verify_claim",
+    "submit_claim",
+    "memorize",
 ];
 
 fn doc() -> String {

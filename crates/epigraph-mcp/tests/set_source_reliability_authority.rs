@@ -105,7 +105,7 @@ async fn a_foreign_perspective_is_refused_over_http_and_the_owner_writes(pool: P
     );
 }
 
-/// A principal-less context (the `--allow-unauthenticated-writes` listener's,
+/// A principal-less context (the `--allow-unauthenticated-http` listener's,
 /// `client_id` nil, no `owner_id`) does not own an OWNERLESS perspective
 /// (backlog 8d878778 review).
 ///
