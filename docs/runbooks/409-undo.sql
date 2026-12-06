@@ -1,37 +1,36 @@
 -- ===================================================================
--- 409-undo.sql: take migration 409 (workflow endpoints in
--- `epigraph_edge_writer_scope`) back out, in ONE transaction, on the
--- migration (superuser) DSN.
+-- 409-undo.sql: take migration 409 (an edge with a workflow end owned by
+-- its source end's group) back out, in ONE transaction, on the migration
+-- (superuser) DSN.
 --
 -- READ FIRST: roll the binaries back to a build before 409 FIRST. A 409
 -- binary no longer refuses a reference touching a non-public workflow; that
 -- stays correct below 409 (219's meet gives such an edge the workflow's
--- group), but its tool text reports public workflow references as the
--- writer's, which below 409 they are not.
+-- group), but its tool text reports public workflow references as owned,
+-- which below 409 they are not.
 --
--- WHAT IT DOES: re-states 120's body of
--- `epigraph_edge_writer_scope(text, text)` (claim / evidence ends, a
--- synthesis source) with CREATE OR REPLACE, keeping the signature, LANGUAGE
--- sql, IMMUTABLE, 271's search path (`pg_catalog, pg_temp`), owner and ACL.
--- Never DROP: the edges trigger, the publicize definer and the legacy re-own
--- name it.
+-- WHAT IT DOES: re-states 284's `epigraph_edges_tenancy` body and 370's
+-- `epigraph_publicize_claims` body (CREATE OR REPLACE keeps owner and ACL),
+-- then drops `epigraph_edge_source_owned(text, text)`, which nothing else
+-- names once those two bodies are back.
 --
--- GUARD: it refuses (55000, nothing changed) unless the body is 409's or
--- already 120's (a no-op then), so it never reverts a later re-statement.
+-- GUARD: it refuses (55000, nothing changed) unless both bodies are 409's,
+-- or both already 284's / 370's (then the re-statements are no-ops), so it
+-- never reverts a later re-statement.
 --
 -- WHAT IT LEAVES:
---   * Edges written writer-owned while 409 was applied (a both-public edge
---     with a workflow end) stay their writers' and public. Nothing widens.
---     If they must go back to world, measure them first
+--   * Edges written source-owned while 409 was applied (a both-public edge
+--     with a workflow end), and those `reown-workflow-edges` moved, stay
+--     their groups' and public. Nothing widens. Reverse the backfill with
+--     `epigraph-operator reverse-workflow-edges --manifest <file>` first if
+--     they must go back to world; measure the rest with
 --       SELECT relationship, count(*) FROM edges
 --        WHERE visibility = 'public'
 --          AND owner_group_id <> '00000000-0000-0000-0000-000000000000'::uuid
 --          AND 'workflow' IN (source_type, target_type)
 --        GROUP BY 1;
---     and restamp them to world as a maintenance login (that is an operator
+--     and restamp them to world as a maintenance login (an operator
 --     decision, not part of this undo).
---   * Group-private workflow references written by a 409 binary keep their
---     meet's tenancy (correct below 409 too).
 --   * 409's `_sqlx_migrations` row; delete it as well if 409 is to be
 --     re-applied by `epigraph-migrate`:
 --       DELETE FROM _sqlx_migrations WHERE version = 409;
@@ -41,26 +40,333 @@ BEGIN;
 SET LOCAL lock_timeout = '3s';
 
 DO $$
-DECLARE v text;
+DECLARE v_edges text; v_pub text;
 BEGIN
-    SELECT md5(p.prosrc) INTO v FROM pg_catalog.pg_proc p
-     WHERE p.oid = 'public.epigraph_edge_writer_scope(text, text)'::regprocedure;
-    -- 409's body, or 120's (already undone).
-    IF v IS DISTINCT FROM '451928649aaa9d96b18197ac7893e45e'
-       AND v IS DISTINCT FROM '0b969be2cba076e02f352d0613a20260' THEN
-        RAISE EXCEPTION '409-undo: epigraph_edge_writer_scope (prosrc md5 %) is neither 409''s '
-                        'nor 120''s body; a later migration re-stated it, undo that first', v
+    SELECT md5(p.prosrc) INTO v_edges FROM pg_catalog.pg_proc p
+     WHERE p.oid = 'public.epigraph_edges_tenancy()'::regprocedure;
+    SELECT md5(p.prosrc) INTO v_pub FROM pg_catalog.pg_proc p
+     WHERE p.oid = 'public.epigraph_publicize_claims(uuid[], text)'::regprocedure;
+    IF NOT ((v_edges = '3b322c30fad11298afee0c3cd3093661' AND v_pub = 'e7f8899658a186e85644a5313be6f40a')
+            OR (v_edges = '83dbb7a19239ba6ec80d7b9094612e29'
+                AND v_pub = 'deba7e2e4683b737c5a6f21ce3a4bb72')) THEN
+        RAISE EXCEPTION '409-undo: epigraph_edges_tenancy (prosrc md5 %) and '
+                        'epigraph_publicize_claims (prosrc md5 %) are neither 409''s nor '
+                        '284''s / 370''s bodies; a later migration re-stated them, undo that first',
+                        v_edges, v_pub
             USING ERRCODE = '55000';
     END IF;
 END $$;
 
-CREATE OR REPLACE FUNCTION public.epigraph_edge_writer_scope(src_type text, tgt_type text)
-RETURNS boolean
-LANGUAGE sql IMMUTABLE
+CREATE OR REPLACE FUNCTION public.epigraph_edges_tenancy() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE sg uuid; sv varchar(16); tg uuid; tv varchar(16);
+        dg uuid; dv varchar(16); dco uuid;
+BEGIN
+    SELECT g, v INTO sg, sv FROM public.epigraph_node_tenancy(NEW.source_id, NEW.source_type);
+    SELECT g, v INTO tg, tv FROM public.epigraph_node_tenancy(NEW.target_id, NEW.target_type);
+
+    -- 120: the author record, from the SESSION, never from the caller.
+    IF TG_OP = 'INSERT' THEN
+        NEW.writer_group_id := CASE WHEN public.epigraph_principal_id() IS NOT NULL
+                                    THEN public.epigraph_writer_group() END;
+    END IF;
+
+    -- No-widening. Explicitly declared private, endpoints both public: the meet
+    -- would WIDEN it. Keep the declaration, co-ownership included.
+    IF NEW.visibility = 'group'
+       AND NEW.owner_group_id <> '00000000-0000-0000-0000-000000000000'::uuid
+       AND NOT (sv = 'group' OR tv = 'group') THEN
+        RETURN NEW;
+    END IF;
+
+    IF sv = 'public' AND tv = 'public' THEN
+        NEW.visibility := 'public';
+        NEW.co_owner_group_id := NULL;
+        IF TG_OP = 'UPDATE' AND OLD.visibility = 'public' THEN
+            -- (u) a re-point keeps the owner it had.
+            NEW.owner_group_id := OLD.owner_group_id;
+        ELSIF public.epigraph_edge_writer_scope(NEW.source_type, NEW.target_type) THEN
+            -- (i) D8: the writer owns it; world when there is no writer.
+            NEW.owner_group_id := COALESCE(NEW.writer_group_id,
+                                           '00000000-0000-0000-0000-000000000000'::uuid);
+        ELSE
+            -- A structural edge (an agent, paper, workflow ... endpoint): as before.
+            NEW.owner_group_id := '00000000-0000-0000-0000-000000000000'::uuid;
+        END IF;
+    ELSIF sv = 'public' THEN
+        NEW.owner_group_id := tg; NEW.visibility := 'group';
+        NEW.co_owner_group_id := NULL;
+    ELSIF tv = 'public' THEN
+        NEW.owner_group_id := sg; NEW.visibility := 'group';
+        NEW.co_owner_group_id := NULL;
+    ELSIF sg = tg THEN
+        NEW.owner_group_id := sg; NEW.visibility := 'group';
+        NEW.co_owner_group_id := NULL;
+    ELSE
+        -- Expressible now. The edge is owned by BOTH groups and, under the
+        -- INTERSECTION read fragment, visible to neither group alone.
+        NEW.owner_group_id := sg; NEW.visibility := 'group';
+        NEW.co_owner_group_id := tg;
+    END IF;
+
+    -- 284: a re-point of a DECLARED edge only narrows it. The declaration is
+    -- the row's RECORD (OLD; 260's trigger, which fires after this one, puts
+    -- back any value the UPDATE bound), and the tuple is the meet just
+    -- computed intersected with it, the privatization re-meet's rule
+    -- (`epigraph_edge_declared_meet`). An INSERT has no record yet: 260's
+    -- trigger records the declaration from the no-widening arm above.
+    IF TG_OP = 'UPDATE' AND OLD.declared_owner_group_id IS NOT NULL THEN
+        SELECT d.g, d.v, d.co INTO dg, dv, dco
+          FROM public.epigraph_edge_declared_meet(OLD.declared_owner_group_id,
+                                                  OLD.declared_co_owner_group_id,
+                                                  NEW.visibility, NEW.owner_group_id,
+                                                  NEW.co_owner_group_id) d;
+        NEW.owner_group_id := dg;
+        NEW.visibility := dv;
+        NEW.co_owner_group_id := dco;
+    END IF;
+    RETURN NEW;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_edges_tenancy() FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION public.epigraph_publicize_claims(p_claim_ids uuid[], p_reason text)
+RETURNS TABLE (claim_id uuid, outcome text)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-    SELECT COALESCE(src_type IN ('claim', 'evidence', 'synthesis')
-                    AND tgt_type IN ('claim', 'evidence'), false)
-$$;
-REVOKE EXECUTE ON FUNCTION public.epigraph_edge_writer_scope(text, text) FROM PUBLIC;
+DECLARE
+    v_principal uuid := public.epigraph_principal_id();
+    v_readable uuid[] := public.epigraph_session_groups();
+    v_ids uuid[];
+    v_cls_ids uuid[];
+    v_cls_out text[];
+    v_cls_own uuid[];
+    v_todo uuid[];
+    v_evidence uuid[];
+    v_meet_edges uuid[];
+    v_bad boolean;
+    v_edges bigint := 0;
+    v_ev_edges bigint := 0;
+    v_scoped bigint := 0;
+    v_divergence bigint := 0;
+    v_pinned bigint := 0;
+    v_owners uuid[];
+    v_moved bigint := 0;
+    v_human uuid;
+    v_operated boolean;
+    v_decl_held bigint := 0;
+BEGIN
+    IF v_principal IS NULL THEN
+        RAISE EXCEPTION 'VIS01: publicize needs an authenticated principal; nothing was changed'
+            USING ERRCODE = '42501';
+    END IF;
+    IF p_reason IS NULL OR length(btrim(p_reason)) = 0 THEN
+        RAISE EXCEPTION 'VIS03: publicize needs a non-empty reason; nothing was changed'
+            USING ERRCODE = '22023';
+    END IF;
+    SELECT array_agg(DISTINCT x) INTO v_ids FROM unnest(p_claim_ids) x WHERE x IS NOT NULL;
+    IF v_ids IS NULL OR cardinality(v_ids) > 500 THEN
+        RAISE EXCEPTION 'VIS03: publicize takes 1 to 500 claim ids; nothing was changed'
+            USING ERRCODE = '22023';
+    END IF;
+
+    -- Section 1: an operated agent acts on no authority of its own.
+    v_human := public.epigraph_human_of(v_principal, false);
+    v_operated := v_human IS NOT NULL AND v_human <> v_principal;
+
+    -- Lock what may be acted on before classifying it (206's header: DECIDED
+    -- ON THE ROWS IT WRITES).
+    PERFORM 1 FROM public.claims c
+      WHERE c.id = ANY(v_ids) AND c.visibility::text = 'group'
+        AND c.owner_group_id = ANY(COALESCE(v_readable, ARRAY[]::uuid[]))
+      ORDER BY c.id FOR NO KEY UPDATE;
+
+    SELECT array_agg(i.id ORDER BY i.id),
+           array_agg(CASE
+             WHEN c.id IS NULL
+                  OR NOT (c.visibility::text = 'public'
+                          OR c.owner_group_id = ANY(COALESCE(v_readable, ARRAY[]::uuid[])))
+               THEN 'not_found'
+             WHEN v_operated THEN 'refused_not_human'
+             WHEN c.visibility::text = 'public' THEN 'already_public'
+             WHEN NOT EXISTS (SELECT 1 FROM public.epigraph_live_memberships(v_principal) m
+                               WHERE m.group_id = c.owner_group_id AND m.role = 'admin')
+               THEN 'refused_not_admin'
+             WHEN EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = c.id)
+               THEN 'refused_sealed'
+             ELSE 'publicize'
+           END ORDER BY i.id),
+           array_agg(c.owner_group_id ORDER BY i.id)
+      INTO v_cls_ids, v_cls_out, v_cls_own
+      FROM unnest(v_ids) AS i(id)
+      LEFT JOIN public.claims c ON c.id = i.id;
+
+    SELECT COALESCE(bool_or(u.o NOT IN ('publicize', 'already_public')), false),
+           array_agg(u.id ORDER BY u.id) FILTER (WHERE u.o = 'publicize'),
+           array_agg(DISTINCT u.g) FILTER (WHERE u.o = 'publicize')
+      INTO v_bad, v_todo, v_owners
+      FROM unnest(v_cls_ids, v_cls_out, v_cls_own) AS u(id, o, g);
+    IF v_bad OR v_todo IS NULL THEN
+        RETURN QUERY SELECT u.id, u.o FROM unnest(v_cls_ids, v_cls_out) AS u(id, o) ORDER BY u.id;
+        RETURN;
+    END IF;
+
+    -- 370: once armed, an agent widens only a group it holds a live declared
+    -- share_publicize scope in (a no-op disarmed).
+    PERFORM public.epigraph_require_agent_scope(v_principal, o.g, 'share_publicize')
+       FROM unnest(v_owners) AS o(g) ORDER BY o.g;
+
+    -- The moved claims' evidence, read before the claims UPDATE moves it
+    -- (section 1).
+    SELECT COALESCE(array_agg(ev.id ORDER BY ev.id), ARRAY[]::uuid[]) INTO v_evidence
+      FROM public.evidence ev WHERE ev.claim_id = ANY(v_todo);
+
+    -- The edges whose tuple is their endpoint meet NOW, before anything moves:
+    -- those incident to a moved claim (206) and those incident to its
+    -- evidence (section 1). 284: and every DECLARED edge incident to them
+    -- (260's record), on or off its meet; it is recomputed below by the
+    -- privatization re-meet's rule, never widened to the meet.
+    SELECT array_agg(m.id) INTO v_meet_edges
+      FROM (
+        SELECT e.id, e.visibility, e.owner_group_id, e.co_owner_group_id,
+               e.declared_owner_group_id AS dg,
+               COALESCE(s.v, 'public')::text AS sv,
+               COALESCE(s.g, '00000000-0000-0000-0000-000000000000'::uuid) AS sg,
+               COALESCE(t.v, 'public')::text AS tv,
+               COALESCE(t.g, '00000000-0000-0000-0000-000000000000'::uuid) AS tg,
+               CASE WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
+                         AND EXISTS (SELECT 1 FROM public.groups wg WHERE wg.id = e.writer_group_id)
+                    THEN e.writer_group_id END AS wg
+          FROM public.edges e
+          CROSS JOIN LATERAL public.epigraph_node_tenancy(e.source_id, e.source_type) s
+          CROSS JOIN LATERAL public.epigraph_node_tenancy(e.target_id, e.target_type) t
+         WHERE e.source_id = ANY(v_todo) OR e.target_id = ANY(v_todo)
+            OR (e.source_type = 'evidence' AND e.source_id = ANY(v_evidence))
+            OR (e.target_type = 'evidence' AND e.target_id = ANY(v_evidence))
+      ) m
+     WHERE m.dg IS NOT NULL
+        OR (m.visibility::text, m.owner_group_id, m.co_owner_group_id) IS NOT DISTINCT FROM (
+             CASE WHEN m.sv = 'public' AND m.tv = 'public' THEN 'public' ELSE 'group' END,
+             CASE WHEN m.sv = 'public' AND m.tv = 'public'
+                       THEN COALESCE(m.wg, '00000000-0000-0000-0000-000000000000'::uuid)
+                  WHEN m.sv = 'public' THEN m.tg
+                  ELSE m.sg END,
+             CASE WHEN m.sv = 'group' AND m.tv = 'group' AND m.sg <> m.tg
+                       THEN m.tg ELSE NULL END);
+
+    SELECT count(*) INTO v_pinned
+      FROM public.evidence ev
+      JOIN public.evidence_visibility_pins vp ON vp.evidence_id = ev.id
+     WHERE ev.claim_id = ANY(v_todo);
+
+    PERFORM pg_catalog.set_config('search_path', 'public, pg_temp', true);  -- see 206's header
+    -- THE widening statement, and the only one the GUC is armed around.
+    PERFORM set_config('epigraph.allow_declassify', 'yes', true);
+    UPDATE public.claims c
+       SET visibility = 'public', updated_at = now()
+      FROM unnest(v_cls_ids, v_cls_out, v_cls_own) AS u(id, o, g)
+     WHERE c.id = u.id AND u.o = 'publicize'
+       AND c.visibility::text = 'group' AND c.owner_group_id = u.g;
+    GET DIAGNOSTICS v_moved = ROW_COUNT;
+    PERFORM set_config('epigraph.allow_declassify', '', true);
+    IF v_moved <> cardinality(v_todo) THEN
+        RAISE EXCEPTION 'VIS04: % of % claim(s) changed owner or visibility while publicize ran; '
+                        'nothing was changed, retry', cardinality(v_todo) - v_moved,
+                        cardinality(v_todo) USING ERRCODE = '40001';
+    END IF;
+
+    IF v_meet_edges IS NOT NULL THEN
+        WITH ep AS (
+          SELECT e.id,
+                 e.declared_owner_group_id AS dg, e.declared_co_owner_group_id AS dco,
+                 COALESCE(s.v, 'public')::text AS sv,
+                 COALESCE(s.g, '00000000-0000-0000-0000-000000000000'::uuid) AS sg,
+                 COALESCE(t.v, 'public')::text AS tv,
+                 COALESCE(t.g, '00000000-0000-0000-0000-000000000000'::uuid) AS tg,
+                 CASE WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
+                           AND EXISTS (SELECT 1 FROM public.groups wg
+                                        WHERE wg.id = e.writer_group_id)
+                      THEN e.writer_group_id END AS wg
+            FROM public.edges e
+            CROSS JOIN LATERAL public.epigraph_node_tenancy(e.source_id, e.source_type) s
+            CROSS JOIN LATERAL public.epigraph_node_tenancy(e.target_id, e.target_type) t
+           WHERE e.id = ANY(v_meet_edges)
+           ORDER BY e.id
+        ), meet AS (
+          SELECT ep.id, ep.dg, ep.dco,
+                 (CASE WHEN ep.sv = 'public' AND ep.tv = 'public'
+                       THEN 'public' ELSE 'group' END)::varchar(16) AS v,
+                 CASE WHEN ep.sv = 'public' AND ep.tv = 'public'
+                           THEN COALESCE(ep.wg, '00000000-0000-0000-0000-000000000000'::uuid)
+                      WHEN ep.sv = 'public' THEN ep.tg
+                      ELSE ep.sg END AS g,
+                 CASE WHEN ep.sv = 'group' AND ep.tv = 'group' AND ep.sg <> ep.tg
+                           THEN ep.tg ELSE NULL END AS co
+            FROM ep
+        ), decided AS (
+          -- 284: a derived edge takes the meet; a DECLARED one the meet
+          -- intersected with its declaration (`epigraph_edge_declared_meet`,
+          -- the privatization re-meet's rule): its exact declaration when
+          -- the meet is public, so publicize never widens it.
+          SELECT m.id, m.dg, m.v AS mv, m.g AS mg, m.co AS mco,
+                 d.v, d.g, d.co, d.unmet
+            FROM meet m
+            CROSS JOIN LATERAL public.epigraph_edge_declared_meet(m.dg, m.dco, m.v, m.g, m.co) d
+        ), held AS (
+          -- The declared edges kept off their meet (or `unmet`), for the
+          -- audit row.
+          SELECT count(*) AS n FROM decided h
+           WHERE h.dg IS NOT NULL
+             AND (h.unmet OR (h.v, h.g, h.co) IS DISTINCT FROM (h.mv, h.mg, h.mco))
+        ), upd AS (
+          UPDATE public.edges e
+             SET visibility = m.v, owner_group_id = m.g, co_owner_group_id = m.co
+            FROM decided m
+           WHERE m.id = e.id
+             AND m.g IS NOT NULL
+             AND (e.visibility, e.owner_group_id, e.co_owner_group_id)
+                 IS DISTINCT FROM (m.v, m.g, m.co)
+          RETURNING e.source_id, e.source_type, e.target_id, e.target_type
+        )
+        -- `evidence_edges_rewritten` counts the edges reached ONLY through a
+        -- moved claim's evidence (section 1), as share's count does: an edge
+        -- between a moved claim and its own evidence is a 206 edge.
+        SELECT count(*),
+               count(*) FILTER (WHERE (upd.source_type = 'evidence'
+                                       OR upd.target_type = 'evidence')
+                                  AND NOT (upd.source_id = ANY(v_todo)
+                                           OR upd.target_id = ANY(v_todo))),
+               (SELECT h.n FROM held h)
+          INTO v_edges, v_ev_edges, v_decl_held
+          FROM upd;
+    END IF;
+
+    -- 215 section 3: the moved claims' stored scoped folds are stale.
+    DELETE FROM public.ds_combined_beliefs d WHERE d.claim_id = ANY(v_todo);
+    GET DIAGNOSTICS v_scoped = ROW_COUNT;
+    DELETE FROM public.ds_bayesian_divergence dv WHERE dv.claim_id = ANY(v_todo);
+    GET DIAGNOSTICS v_divergence = ROW_COUNT;
+
+    INSERT INTO public.security_events (event_type, agent_id, success, details)
+    VALUES ('claim.publicized', v_principal, true,
+            jsonb_build_object('claim_ids', to_jsonb(v_todo),
+                               'owner_group_ids', to_jsonb(v_owners),
+                               'reason', p_reason,
+                               'edges_widened', v_edges,
+                               'declared_edges_held', v_decl_held,
+                               'evidence_edges_rewritten', v_ev_edges,
+                               'scoped_beliefs_cleared', v_scoped,
+                               'divergence_rows_cleared', v_divergence,
+                               'evidence_kept_private', v_pinned,
+                               'migration', 354,
+                               'session_user', session_user::text));
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
+
+    RETURN QUERY
+        SELECT u.id, CASE WHEN u.o = 'publicize' THEN 'publicized' ELSE u.o END
+          FROM unnest(v_cls_ids, v_cls_out) AS u(id, o) ORDER BY u.id;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_publicize_claims(uuid[], text) FROM PUBLIC;
+
+DROP FUNCTION IF EXISTS public.epigraph_edge_source_owned(text, text);
 
 COMMIT;

@@ -2196,6 +2196,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // error, which a green pre-flight must not hide.
     ("epigraph_edge_writer_scope", 120),
     ("epigraph_reown_legacy_edges_to_signer", 120),
+    // 409, an edge with a workflow end owned by its source end's group. The
+    // predicate is IMMUTABLE SQL and reads no table, registered for the same
+    // EXECUTE-grant reason as 120's scope: the tenancy trigger and the
+    // publicize definer (maintenance-owned) call it.
+    ("epigraph_edge_source_owned", 409),
     // 122, operator binding. The four reads fail OPEN in the dangerous
     // direction under a non-member owner, which is why they are registered:
     // `operator_links` is FORCEd and admits only a definer frame, so an
@@ -3386,6 +3391,14 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
+    // 409: the source-end ownership predicate. Read by the tenancy trigger and
+    // the publicize definer as their (maintenance) owner; the application
+    // role never calls it.
+    (
+        "epigraph_edge_source_owned",
+        "public.epigraph_edge_source_owned(text, text)",
+        false,
+    ),
     (
         "epigraph_operator_actor",
         "public.epigraph_operator_actor(uuid)",
@@ -5302,8 +5315,9 @@ mod definer_register_tests {
     /// reason: a later redefinition as `SECURITY DEFINER` fails it, and the
     /// function must then be registered with its stake.
     ///
-    /// (`epigraph_edge_writer_scope`, 120, is also an invoker body but IS
-    /// registered, for the EXECUTE-grant reason its register entry gives.)
+    /// (`epigraph_edge_writer_scope`, 120, and `epigraph_edge_source_owned`,
+    /// 409, are also invoker bodies but ARE registered, for the EXECUTE-grant
+    /// reason their register entries give.)
     const INVOKER_EXEMPT: &[&str] = &[
         // 114: the privileged-session predicate, read as the caller (or the
         // maintenance owner of a calling definer), which is its purpose.

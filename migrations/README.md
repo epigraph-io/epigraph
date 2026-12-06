@@ -6578,63 +6578,61 @@ the commit that closes it. No block is open.
   `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
   **Applied to throwaway databases only, NOT to any deployed database.**
-- **409**: `workflow_edges_writer_owned` (backlog 0239f852). 120's
-  `epigraph_edge_writer_scope(src_type, tgt_type)` re-stated (CREATE OR REPLACE; same signature,
-  LANGUAGE sql, IMMUTABLE, SECURITY INVOKER, 271's search path `pg_catalog, pg_temp`, owner and
-  ACL; 120's REVOKE and maintenance re-own and GRANT repeated): `workflow` joins both sides, so a
-  both-public edge with a workflow end written by a stamped session is owned by its writer's group
-  (`writer_group_id`), as a both-public claim edge is, instead of `('public', world)`. The type
-  pairs now in scope cover `executes`, `invokes`, `depends_on`, `related_to`, `alternative_of`,
-  `variant_of` and `supersedes`; `agent` ends (`AUTHORED`) stay out. Every reader follows: the
-  write-time stamp (284's `epigraph_edges_tenancy`), 354's `epigraph_publicize_claims`, the
-  privatization revert and 253's legacy re-own (operator-run; workflow-end legacy edges become
-  candidates under its server-signer exclusions). No row is rewritten; no index names the function.
-  Refuses (55000, nothing changed) unless the body is still 120's by `md5(prosrc)`. With it the MCP
-  `link_hierarchical` and `link_alternative` no longer refuse a reference touching a non-public
-  workflow (219's meet gives that edge the workflow's group); they refuse a group-private workflow
-  end in a group the caller's stamp cannot write, the co-owned meet row security would admit
-  included (the HTTP edges route has no such check, a gap since 219 that this file does not
-  widen). Stated, not changed: existing world-owned workflow-end edges stay world-owned (re-owning
-  them with a before-image is a separate maintenance step); and such an edge written by a stamped
-  session after 120 carries a `writer_group_id`, so a publicize or privatization revert that re-meets
-  it to both-public now gives it to that writer rather than back to world (never a widening).
-  **Measure** before deploy: public world-owned edges with a workflow end in the widened type pairs,
-  by relationship and `writer_group_id IS NULL` (the query is in the migration header).
-  **Deploy-time step (backlog 367c0615):** after the migration, `epigraph-operator
-  reown-workflow-edges --operator <uuid>` (dry run: that measure, and the eligible edges by
-  relationship and target group kind), then `--apply --confirm-count <ELIGIBLE-EDGES> --manifest-out
-  <file> --ruling <text> --reason <text>`: each existing world-owned public edge with a workflow end
-  moves to its WORKFLOW's owning group (a workflow source's own group, else the target workflow's;
-  edges with a workflow end follow the workflow's owning group, ownership belongs to the owning team,
-  not the author), in one transaction with a before-image manifest and one `security_events` row;
-  an edge with a non-public or dangling endpoint, or whose workflow is world- or seed-owned, is held
-  and counted. Undo: `epigraph-operator reverse-workflow-edges --manifest <file> --operator <uuid>
-  --apply --reason <text>` (compare-and-swap per edge; one moved since is held). Pinned by
-  `epigraph-cli/tests/operator_reown_workflow_edges.rs` (dry count, apply, a refused count, the
-  reversal compared row by row with the before-image). Pinned by
-  `epigraph-db/tests/workflow_edge_writer_scope.rs` (a stamped writer's both-public workflow edges
-  on the application role, a principal-less one world, an agent end still world; attributes kept;
-  the refusal over a foreign body; the undo twice and its refusal),
-  `writer_owned_edges.rs::the_scope_is_two_epistemic_or_workflow_endpoints_or_a_synthesis_source`
-  and `epigraph-mcp/tests/workflow_reference_writer_owned.rs` (application role: public references
-  and `store_workflow`'s `executes` edges are the writer's, patched and retracted by it, refused
-  `not_owner` to a bystander; a private-to-private reference admitted and invisible to a
-  non-member; a reference into a group the caller only reads refused with nothing written, then
-  admitted once it writes; a public plan's `executes` edges are refused `WEX01` to the generic
-  `patch_edge` / `delete_edge`, their owner included, and leave the plan through `delete_step`).
-  **Guard (backlog 526f35fd, ships with this file):** since the scope makes a public plan's
-  `executes` edge owned rather than administrative, `EdgeRepository::update_valid_to_and_properties`
-  and `retract_by_id` (the path the HTTP `PATCH`/`DELETE /api/v1/edges/:id` routes and the MCP
+- **409**: `workflow_edges_source_owned` (backlog 0239f852; operator ruling 2026-12-06, option 1).
+  A both-public edge with a WORKFLOW end is owned by the owning group of its SOURCE end: a plan's
+  group owns its `executes`, the source workflow owns a reference between workflows (`invokes`,
+  `depends_on`, `related_to`, `alternative_of`, `variant_of`, `supersedes`), a step claim's group
+  owns its `invokes` of a workflow; the world when that end's group is the world or seed group.
+  Ownership belongs to the owning team, not the author: `writer_group_id` stays provenance only.
+  (1) `epigraph_edge_source_owned(src_type, tgt_type)`, a new IMMUTABLE SQL predicate (search path
+  `pg_catalog, pg_temp`, maintenance-owned, EXECUTE revoked from PUBLIC, granted to the maintenance
+  role): `workflow` -> `claim` | `workflow`, `claim` -> `workflow`. (2) 284's `epigraph_edges_tenancy`
+  re-stated with an arm ahead of 120's writer arm: such an INSERT takes the source end's group (the
+  edges policy's WITH CHECK, unchanged, then requires the session to write it). (3) 370's
+  `epigraph_publicize_claims` re-stated, its two `wg` reads by the same rule; the privatization
+  revert (`PrivatizationRepository::recompute_boundary_meet_conn`) reads it the same way. 120's
+  `epigraph_edge_writer_scope` is NOT re-stated, so 253's legacy re-own never hands a workflow-end
+  edge to a signer. Refuses (55000, nothing changed) unless both bodies are still 284's / 370's by
+  `md5(prosrc)`. With it the MCP `link_hierarchical` and `link_alternative` no longer refuse a
+  reference touching a non-public workflow (219's meet gives that edge the workflow's group); they
+  refuse a group-private end in a group the caller cannot write, the co-owned meet row security
+  would admit included, and a public source end in a group the caller cannot write (the HTTP edges
+  route has no such check, a gap since 219). `reown-workflows` carries a moving plan's
+  source-owned workflow-end edges (its `executes`, its outgoing references, a moving step claim's
+  `invokes`) and leaves an edge whose moving row is only its target with its source.
+  **Guard (backlog 526f35fd):** `EdgeRepository::update_valid_to_and_properties` and
+  `retract_by_id` (the path the HTTP `PATCH`/`DELETE /api/v1/edges/:id` routes and the MCP
   `patch_edge` / `delete_edge` tools share) refuse a public `executes` edge whose source is a PUBLIC
-  workflow, whoever owns it (a group-private edge stays its group's), with `WEX01` (`refusal_codes::PUBLIC_PLAN_EXECUTES_REFUSED`; HTTP 403,
-  MCP a coded `INVALID_REQUEST`), nothing written; a public plan's membership changes only through
-  `delete_step` / `add_step` under live workflow authority. Pinned by
-  `epigraph-api/tests/workflow_delegate_authority.rs::a_lapsed_delegate_cannot_rewrite_a_public_plans_executes_edge`
-  (a delegate whose link ended still writes the edge's group; refused on MCP and, for the
-  submitter, 403 over HTTP; the submitter's `delete_step` retires it). Group-private plans are
-  unchanged. Undo: `docs/runbooks/409-undo.sql` (roll the binary back first;
-  re-states 120's body; writer-owned edges written in between stay their writers'). **Deploy
-  order:** either. **Applied to throwaway databases only, NOT to any deployed database.**
+  workflow, whoever owns it (a group-private edge stays its group's), with `WEX01`
+  (`refusal_codes::PUBLIC_PLAN_EXECUTES_REFUSED`; HTTP 403, MCP a coded `INVALID_REQUEST`), nothing
+  written; a public plan's membership changes only through `delete_step` / `add_step`.
+  **Measure** before deploy: public world-owned edges in the predicate's pairs, by relationship and
+  `writer_group_id IS NULL` (the query is in the migration header).
+  **Deploy-time step (backlog 367c0615):** after the migration, `epigraph-operator
+  reown-workflow-edges --operator <uuid>` (dry run, read-only and lock-free: that measure, and the
+  eligible edges by relationship and target group kind), then `--apply --confirm-count
+  <ELIGIBLE-EDGES> --manifest-out <file> --ruling <text> --reason <text>`: each existing world-owned
+  public edge in the predicate's pairs moves to its SOURCE end's group, in one transaction with a
+  before-image manifest and one `security_events` row; an edge with a non-public or dangling
+  endpoint, or whose source end is world- or seed-owned, is held and counted. Undo:
+  `epigraph-operator reverse-workflow-edges --manifest <file> --operator <uuid> --apply --reason
+  <text>` (compare-and-swap per edge; one moved since is held).
+  Pinned by `epigraph-db/tests/workflow_edge_source_owned.rs` (on the application role each pair
+  lands in its source end's group, not the writer's or the target's; a claim -> workflow edge from
+  a claim the writer cannot write is refused; an agent end stays world; the refusal over a foreign
+  body; the undo twice and its refusal), `writer_owned_edges.rs` (120's scope unchanged),
+  `epigraph-mcp/tests/workflow_reference_writer_owned.rs` (application role: public references and
+  `store_workflow`'s `executes` edges are the source workflow's group's; the referrer owns its
+  reference; a public plan's `executes` edges refused `WEX01` to the generic tools and taken out by
+  `delete_step`), `epigraph-api/tests/workflow_delegate_authority.rs` (a lapsed delegate refused
+  `WEX01`; a delegate passes the gate but not tenancy on a team plan it does not write),
+  `epigraph-cli/tests/operator_reown_workflow_edges.rs` (dry count with a candidate locked
+  elsewhere, apply, a refused count, the reversal compared row by row) and
+  `operator_reown_workflows.rs::a_keep_move_carries_its_source_owned_workflow_references`.
+  Undo: `docs/runbooks/409-undo.sql` (roll the binary back first; re-states 284's and 370's bodies
+  and drops the predicate; source-owned edges written in between stay their groups'). **Deploy
+  order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
+  database.**
 
 ## `-- no-transaction` migrations
 

@@ -121,10 +121,11 @@ A claim INSERT passes every one of these; none widens another.
    agent with a live attachment in `role_agents` writes only while its own
    human holds the role (`ROL01`).
 
-`claims_block_widening` (`epigraph_claims_block_widening`) refuses a
-group-to-public widening without `epigraph.allow_declassify`, an interlock,
-not an authorization boundary (`docs/tenancy.md`, "What actually controls
-it"). Edges take their endpoints' tenancy (`edges_tenancy`).
+`claims_block_widening` refuses a group-to-public widening without
+`epigraph.allow_declassify` (an interlock). Edges take their endpoints' tenancy
+(`edges_tenancy`); between two public ends, one with a workflow end
+(`epigraph_edge_source_owned`) is owned by its SOURCE end's group (409, ruling
+2026-12-06 option 1), an epistemic one (`epigraph_edge_writer_scope`) its writer's.
 
 ## 6. Instance admin, the custodian role, and elevation
 

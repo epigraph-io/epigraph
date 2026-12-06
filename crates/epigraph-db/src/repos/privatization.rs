@@ -3270,6 +3270,15 @@ impl PrivatizationRepository {
     /// `paper` or `task` has no tenancy, contributes `public` to the meet, and
     /// must never BLOCK a privatization.
     ///
+    /// # Two public endpoints: the SOURCE end's group for a workflow end (migration 409)
+    ///
+    /// An edge with a workflow end in `epigraph_edge_source_owned`'s scope
+    /// (`workflow` -> claim | workflow, `claim` -> `workflow`) is owned by the
+    /// owning group of its SOURCE end when both ends are public (migration
+    /// 409, operator ruling 2026-12-06, option 1), as the INSERT stamps it; the
+    /// world when that group is the world or the seed group. Every other
+    /// both-public edge follows the rule below.
+    ///
     /// # Two public endpoints: the WRITER's edge again, or the world's (migration 120)
     ///
     /// Operator decision D8 owns an edge between two public claims by its
@@ -3344,7 +3353,10 @@ impl PrivatizationRepository {
                      COALESCE(s.g, '00000000-0000-0000-0000-000000000000'::uuid) AS sg,
                      COALESCE(t.v, 'public')::text AS tv,
                      COALESCE(t.g, '00000000-0000-0000-0000-000000000000'::uuid) AS tg,
-                     CASE WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
+                     CASE WHEN public.epigraph_edge_source_owned(e.source_type, e.target_type)
+                          THEN NULLIF(NULLIF(s.g, '00000000-0000-0000-0000-000000000000'::uuid),
+                                      '00000000-0000-0000-0000-00000000dead'::uuid)
+                          WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
                                AND EXISTS (SELECT 1 FROM public.groups wg
                                             WHERE wg.id = e.writer_group_id)
                           THEN e.writer_group_id END AS wg

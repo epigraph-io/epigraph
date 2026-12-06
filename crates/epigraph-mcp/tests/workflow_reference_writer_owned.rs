@@ -1,20 +1,24 @@
 //! Workflow references and `executes` edges after migration 409 (backlog
-//! 0239f852), driven through the MCP tools on the APPLICATION ROLE, where row
-//! security is in force (a superuser pool bypasses every policy).
+//! 0239f852; operator ruling 2026-12-06, option 1), driven through the MCP
+//! tools on the APPLICATION ROLE, where row security is in force (a
+//! superuser pool bypasses every policy). A both-public edge with a workflow
+//! end is owned by its SOURCE end's group.
 //!
 //! Before: a reference between two public workflows, and a public plan's
 //! `executes` edge onto a public step, were world-owned (outside
-//! `epigraph_edge_writer_scope`), so their writer could neither patch nor
-//! retract them; and `link_hierarchical` / `link_alternative` refused every
-//! reference touching a non-public workflow ("is not public"), a refusal
-//! written when the edges trigger met a workflow end as public.
+//! `epigraph_edge_writer_scope`), so nobody but a maintenance session could
+//! patch or retract them; and `link_hierarchical` / `link_alternative`
+//! refused every reference touching a non-public workflow ("is not public"),
+//! a refusal written when the edges trigger met a workflow end as public.
 //!
 //! Two MCP servers with different signing agents share one database, both on
 //! `epigraph_app`: A (the writer) and Z (a bystander in no group of A's).
 //!
 //! 1. A's public -> public references (`invokes`, `depends_on`, `related_to`,
 //!    `alternative_of`) and `store_workflow`'s `executes` edges are owned by
-//!    A's group; Z is refused `not_owner`; A patches and retracts its own.
+//!    the source workflow's group, A's; Z is refused `not_owner`; A patches
+//!    and retracts its own. Z's reference FROM its own workflow TO A's is
+//!    Z's group's (the source end), not A's.
 //! 2. A group-private -> group-private reference between two workflows of A's
 //!    group is admitted, owned by that group, and Z cannot find it.
 //! 3. A reference to a workflow private to a group A only READS is refused by
@@ -299,6 +303,20 @@ async fn a_writers_public_workflow_references_are_its_own(pool: PgPool) {
                 .expect("note");
         assert_eq!(note.as_deref(), Some("patched"), "{rel}");
     }
+
+    // The source end decides, not the target: Z's reference from its own
+    // public workflow to A's is Z's group's.
+    let wa = store(&a, "public", &["a referenced step"]).await;
+    let wz = store(&z, "public", &["a referring step"]).await;
+    let linked = write(&z, wz, wa, "invokes")
+        .await
+        .unwrap_or_else(|e| panic!("Z references A's public workflow from its own: {e}"));
+    assert_eq!(
+        state(&pool, linked.edge).await,
+        (z.group, "public".to_string(), None, true),
+        "the referrer (source end) owns its reference"
+    );
+    assert_eq!(linked.owned_by_caller, Some(true), "{linked:?}");
 }
 
 /// (2) A group-private -> group-private reference between two workflows of
