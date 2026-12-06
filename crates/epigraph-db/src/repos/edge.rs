@@ -183,6 +183,11 @@ pub struct ClaimDependentRow {
     pub edge_id: Uuid,
     /// That edge's relationship, lower-cased (`supports` or `corroborates`).
     pub relationship: String,
+    /// The dependent's role (`claim_role::CLAIM_ROLE_SQL`): `atom`,
+    /// `compound`, `standalone`, `procedural` or `rule`. A compound's cached
+    /// belief below is a fold of its OWN BBAs, not a value derived from its
+    /// leaves, so a reader of it needs the role.
+    pub role: String,
     /// The dependent's `truth_value`.
     pub truth_value: f64,
     /// The dependent's cached DS belief, `None` when it has none.
@@ -2080,6 +2085,10 @@ impl EdgeRepository {
     /// far endpoint must not name a claim the viewer cannot read. Ordered by
     /// `(claim_id, edge_id)`.
     ///
+    /// Each row carries the dependent's role
+    /// ([`crate::repos::claim_role::claim_role_sql`]) beside its cached belief
+    /// columns: a compound's cache folds its own BBAs (SPEC §7.3).
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer))]
@@ -2093,6 +2102,7 @@ impl EdgeRepository {
                 r#"
             SELECT d.dependent AS claim_id, e.id AS edge_id,
                    lower(e.relationship) AS relationship,
+                   {role} AS role,
                    c.truth_value, c.belief, c.plausibility, c.pignistic_prob
             FROM edges e
             CROSS JOIN LATERAL (
@@ -2110,7 +2120,8 @@ impl EdgeRepository {
               AND {EDGE_IN_FORCE}
               /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:c}} */
             ORDER BY d.dependent, e.id
-            "#
+            "#,
+                role = crate::repos::claim_role::claim_role_sql("c"),
             ),
             2,
         );

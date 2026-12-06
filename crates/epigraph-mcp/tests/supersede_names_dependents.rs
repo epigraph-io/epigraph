@@ -147,6 +147,11 @@ async fn a_deferred_supersede_names_every_readable_dependent(pool: PgPool) {
         b_row["truth_value"].as_f64().is_some(),
         "each dependent carries its belief state; got {b_row}"
     );
+    assert_eq!(
+        b_row["role"].as_str(),
+        Some("standalone"),
+        "each dependent carries its role; got {b_row}"
+    );
     assert!(
         b_row["edge_id"].as_str().is_some(),
         "each dependent names its edge"
