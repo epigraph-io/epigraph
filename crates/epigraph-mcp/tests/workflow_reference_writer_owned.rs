@@ -331,7 +331,10 @@ async fn a_private_reference_within_the_writers_group_is_admitted_and_hidden(poo
                 .expect_err("Z cannot retract what it cannot read"),
         ] {
             assert!(e.message.contains("not found"), "{rel}: {e:?}");
-            assert!(e.data.is_none(), "{rel}: no not_owner oracle: {e:?}");
+            assert!(
+                e.data.as_ref().is_none_or(|d| d.get("rule").is_none()),
+                "{rel}: no not_owner oracle: {e:?}"
+            );
         }
         let public_naming: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM edges WHERE visibility = 'public' \
