@@ -173,6 +173,55 @@ pub fn supersede_deferral_refusal(claim: uuid::Uuid, e: epigraph_db::DbError) ->
     claim_act_refusal(kind, claim, e)
 }
 
+/// A refusal that rolled back `mark_duplicates_onto`'s one transaction of
+/// `n` marks, as the caller's error, its message saying nothing was marked.
+///
+/// * A source another writer changed (or removed) since the gates is a
+///   `State` refusal: `INVALID_PARAMS` as before, its kind `conflict`
+///   (backlog 63e7fa8d), what [`crate::errors::refused`] names the same
+///   refusal on every other tool. A malformed pair (`Input`) or a missing row
+///   is `INVALID_PARAMS` with its own kind (`invalid`, `not_found`): the
+///   caller's to re-read, not a fault to retry blindly.
+/// * A denial of the caller's authority the gates do not predict (the act's
+///   FA04 / FA07 refusals, a row-security refusal): the denial class, as
+///   `db_caller_error` answers it on every write tool, not a server fault an
+///   agent would retry.
+fn dedup_rollback_error(n: usize, e: epigraph_db::DbError) -> McpError {
+    let mut err = match e {
+        epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::State,
+            message,
+        } => crate::errors::mcp_error(
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            crate::errors::McpErrorKind::Conflict,
+            message,
+        ),
+        epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::Input,
+            message,
+        } => invalid_params(message),
+        e @ epigraph_db::DbError::NotFound { .. } => invalid_params(e.to_string()),
+        epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::Authority,
+            message,
+        } => crate::errors::refused(epigraph_db::RefusalKind::Authority, message),
+        other
+            if matches!(other, epigraph_db::DbError::WriteRefused { .. })
+                || other.is_write_authority_refusal() =>
+        {
+            crate::errors::db_caller_error(other)
+        }
+        other => internal_error(other),
+    };
+    err.message = format!(
+        "{} (no source was marked: the {n} marks are one transaction, and this refusal \
+         rolled it back)",
+        err.message
+    )
+    .into();
+    err
+}
+
 /// A claim act's refusal of kind `kind` (classified by `epigraph-auth`, once
 /// for both transports) as this transport's error. The HTTP twin maps the
 /// same kinds onto `ApiError`.
@@ -725,40 +774,7 @@ pub(crate) async fn mark_duplicates_onto(
         .await?;
     }
     let n = dups.len();
-    let rolled_back = |e: epigraph_db::DbError| -> McpError {
-        let mut err = match e {
-            // A source another writer changed (or removed) since the gates,
-            // or a malformed pair: the caller's to re-read, not a fault to
-            // retry blindly.
-            epigraph_db::DbError::Refused {
-                kind: epigraph_db::RefusalKind::State | epigraph_db::RefusalKind::Input,
-                message,
-            } => invalid_params(message),
-            e @ epigraph_db::DbError::NotFound { .. } => invalid_params(e.to_string()),
-            // A denial of the caller's authority the gates do not predict
-            // (the act's FA04 / FA07 refusals, a row-security refusal): the
-            // denial class, as `db_caller_error` answers it on every write
-            // tool, not a server fault an agent would retry.
-            epigraph_db::DbError::Refused {
-                kind: epigraph_db::RefusalKind::Authority,
-                message,
-            } => crate::errors::refused(epigraph_db::RefusalKind::Authority, message),
-            other
-                if matches!(other, epigraph_db::DbError::WriteRefused { .. })
-                    || other.is_write_authority_refusal() =>
-            {
-                crate::errors::db_caller_error(other)
-            }
-            other => internal_error(other),
-        };
-        err.message = format!(
-            "{} (no source was marked: the {n} marks are one transaction, and this refusal \
-             rolled it back)",
-            err.message
-        )
-        .into();
-        err
-    };
+    let rolled_back = |e: epigraph_db::DbError| dedup_rollback_error(n, e);
 
     // 3. Lock and re-check every duplicate, then every act.
     ClaimRepository::lock_dedup_sources_conn(&mut tx, dups, canon)
@@ -1230,6 +1246,61 @@ mod tests {
         ));
         assert_eq!(failed.code, ErrorCode::INTERNAL_ERROR, "{failed:?}");
         assert!(!failed.message.contains("lock timeout"), "{failed:?}");
+    }
+
+    /// A refusal that rolls back `mark_duplicates_onto`'s transaction names
+    /// its class in `data.kind` (backlog 63e7fa8d): a source
+    /// another writer changed (`State`) is `conflict`, as `errors::refused`
+    /// names it on every other tool, while the JSON-RPC code stays
+    /// `INVALID_PARAMS`; a malformed pair stays `invalid`; an authority
+    /// refusal stays the `forbidden` denial. Every message says the batch was
+    /// rolled back.
+    ///
+    /// Red before: the `State` row answered `{"kind": "invalid"}`.
+    #[test]
+    fn a_rolled_back_dedup_names_its_refusal_class() {
+        use super::dedup_rollback_error;
+        use epigraph_db::DbError;
+        use serde_json::json;
+        let rows = [
+            (
+                RefusalKind::State,
+                "mark_duplicate: source s is not current; refusing",
+                ErrorCode::INVALID_PARAMS,
+                json!({ "kind": "conflict", "code": null }),
+            ),
+            (
+                RefusalKind::Input,
+                "mark_duplicate: a claim cannot duplicate itself",
+                ErrorCode::INVALID_PARAMS,
+                json!({ "kind": "invalid", "code": null }),
+            ),
+            (
+                RefusalKind::Authority,
+                "FA04: canonical c is not public and this session cannot write it",
+                ErrorCode::INVALID_REQUEST,
+                json!({ "kind": "forbidden", "code": "FA04" }),
+            ),
+        ];
+        for (kind, message, code, data) in rows {
+            let got = dedup_rollback_error(
+                2,
+                DbError::Refused {
+                    kind,
+                    message: message.to_string(),
+                },
+            );
+            assert_eq!(got.code, code, "{kind:?}");
+            assert_eq!(
+                got.message,
+                format!(
+                    "{message} (no source was marked: the 2 marks are one transaction, and \
+                     this refusal rolled it back)"
+                ),
+                "{kind:?}"
+            );
+            assert_eq!(got.data, Some(data), "{kind:?}");
+        }
     }
 
     /// The supersede refusal mappers, pinned byte for byte by refusal kind
