@@ -910,8 +910,15 @@ async fn generate_walk_query_embedding(state: &AppState, text: &str) -> Result<V
 /// Format embedding vector as pgvector string literal
 ///
 /// Converts a Vec<f32> to the format "[0.1,0.2,0.3,...]" expected by pgvector.
-/// Run the diverse-mode theme-coverage probe on the request's viewer-stamped
-/// `read` WITHOUT letting a probe failure poison it.
+/// Run the diverse-mode theme shortlist and its coverage probe on the
+/// request's viewer-stamped `read` WITHOUT letting a failure of either poison
+/// it.
+///
+/// The shortlist is `find_similar_visible_themes_at_dim`: since backlog
+/// 408e1f7a it reads member claims to decide which centroids this viewer may be
+/// served, so it can fail for the same reasons the probe can, and a failure of
+/// either answers flat (operator ruling 2026-12-06 #1). An empty shortlist is
+/// `Ok((vec![], None))`: no probe runs and diverse mode does not apply.
 ///
 /// The guard fails open (see
 /// `epigraph_engine::diverse_retrieval::theme_coverage_allows_diverse`): a
@@ -930,16 +937,20 @@ async fn generate_walk_query_embedding(state: &AppState, text: &str) -> Result<V
 /// the neighbourhood by the ANN-indexed 1536-d column.
 ///
 /// Outer `Err`: the savepoint bracket itself failed, so the transaction can no
-/// longer be trusted — the caller propagates it. Inner `Err`: the probe
-/// failed and the transaction is intact — the caller falls back to flat.
+/// longer be trusted — the caller propagates it. Inner `Err`: the shortlist or
+/// the probe failed and the transaction is intact — the caller falls back to
+/// flat.
 #[cfg(feature = "db")]
 async fn probe_theme_coverage_isolated(
     read: &mut epigraph_db::ScopedRead<'_>,
     viewer: &epigraph_db::Viewer,
     query_vec_1536: &str,
-    shortlist: &[Uuid],
+    max_themes: i32,
     reachable_dim: u32,
-) -> Result<Result<epigraph_db::NeighbourhoodThemeCoverage, epigraph_db::DbError>, ApiError> {
+) -> Result<
+    Result<(Vec<Uuid>, Option<epigraph_db::NeighbourhoodThemeCoverage>), epigraph_db::DbError>,
+    ApiError,
+> {
     use epigraph_engine::diverse_retrieval::THEME_COVERAGE_PROBE_K;
 
     let bracket_failed = |e: sqlx::Error| {
@@ -961,18 +972,40 @@ async fn probe_theme_coverage_isolated(
             .await
             .map_err(bracket_failed)?;
     }
-    let probe = epigraph_db::ClaimThemeRepository::nearest_theme_coverage_since(
-        read,
+    // The shortlist is ranked by centroid, so it holds only themes whose
+    // centroid this viewer may be served (backlog 408e1f7a), as MCP's diverse
+    // pipeline does.
+    let probe = match epigraph_db::ClaimThemeRepository::find_similar_visible_themes_at_dim(
+        &mut **read,
         viewer,
         query_vec_1536,
-        /*neighbourhood_dim=*/ 1536,
-        shortlist,
+        max_themes,
         reachable_dim,
-        THEME_COVERAGE_PROBE_K,
-        /*paragraph_only=*/ false,
-        /*since=*/ None,
     )
-    .await;
+    .await
+    {
+        Err(e) => Err(e),
+        Ok(themes) => {
+            let shortlist: Vec<Uuid> = themes.iter().map(|(id, _, _)| *id).collect();
+            if shortlist.is_empty() {
+                Ok((shortlist, None))
+            } else {
+                epigraph_db::ClaimThemeRepository::nearest_theme_coverage_since(
+                    read,
+                    viewer,
+                    query_vec_1536,
+                    /*neighbourhood_dim=*/ 1536,
+                    &shortlist,
+                    reachable_dim,
+                    THEME_COVERAGE_PROBE_K,
+                    /*paragraph_only=*/ false,
+                    /*since=*/ None,
+                )
+                .await
+                .map(|coverage| (shortlist, Some(coverage)))
+            }
+        }
+    };
     if in_tx {
         let end = if probe.is_ok() {
             "RELEASE SAVEPOINT theme_coverage_probe"
@@ -1413,21 +1446,8 @@ pub async fn semantic_search(
                 // Pre-flight: cheap theme lookup ONLY to determine whether
                 // the corpus has themes at all. If empty, fall through to
                 // flat ANN (matching pre-helper behaviour); otherwise run
-                // the shared pipeline. The shortlist is ranked by centroid,
-                // so it holds only themes whose centroid this viewer may be
-                // served (backlog 408e1f7a), as MCP's diverse pipeline does.
-                let themes = epigraph_db::ClaimThemeRepository::find_similar_visible_themes_at_dim(
-                    &mut *read,
-                    &viewer,
-                    &embedding_str,
-                    max_themes,
-                    centroid_dim_used,
-                )
-                .await
-                .map_err(|e| ApiError::InternalError {
-                    message: format!("Theme search failed: {e}"),
-                })?;
-
+                // the shared pipeline.
+                //
                 // Theme-coverage guard (same rule and verdict function as
                 // `epigraph_engine::diverse_retrieval::run_diverse_pipeline`, which
                 // this route does not call — see the import note at the top of
@@ -1441,26 +1461,31 @@ pub async fn semantic_search(
                 // The neighbourhood is ordered by the 1536-d column, which carries
                 // the ANN index and is also what the flat tail this guard falls
                 // back to searches. Reachability is checked at `centroid_dim_used`.
-                // A probe failure falls back to flat rather than failing the
-                // request; see `probe_theme_coverage_isolated`.
-                let theme_ids: Vec<Uuid> = themes.iter().map(|(id, _, _)| *id).collect();
-                let covered = if themes.is_empty() {
-                    false
-                } else {
-                    let probe_vec = embedding_str.clone();
-                    let probe = probe_theme_coverage_isolated(
-                        &mut read,
-                        &viewer,
-                        &probe_vec,
-                        &theme_ids,
-                        centroid_dim_used,
-                    )
-                    .await?;
-                    epigraph_engine::diverse_retrieval::theme_coverage_allows_diverse(
-                        probe,
-                        "semantic_search",
-                        centroid_dim_used,
-                    )
+                // A shortlist or probe failure falls back to flat rather than
+                // failing the request; see `probe_theme_coverage_isolated`.
+                let probe_vec = embedding_str.clone();
+                let (theme_ids, probe) = match probe_theme_coverage_isolated(
+                    &mut read,
+                    &viewer,
+                    &probe_vec,
+                    max_themes,
+                    centroid_dim_used,
+                )
+                .await?
+                {
+                    Ok((theme_ids, None)) => (theme_ids, None),
+                    Ok((theme_ids, Some(coverage))) => (theme_ids, Some(Ok(coverage))),
+                    Err(e) => (Vec::new(), Some(Err(e))),
+                };
+                let covered = match probe {
+                    None => false,
+                    Some(probe) => {
+                        epigraph_engine::diverse_retrieval::theme_coverage_allows_diverse(
+                            probe,
+                            "semantic_search",
+                            centroid_dim_used,
+                        )
+                    }
                 };
                 (theme_ids, covered)
             };
