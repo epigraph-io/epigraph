@@ -8,10 +8,13 @@
 //!
 //! # A new disclosure surface, held to what the caller could already read
 //!
-//! `agents` rows are readable by every session (migration 077 section 9:
-//! `agents_identity ... USING (true)`), and `GET /api/v1/agents/:id` answers
-//! for any id, so the EXISTENCE of an agent, its `public_key` and
-//! `created_at` are not secrets. Its NAME is shown only when migration 309's
+//! Every `agents` row but a group's author node is readable by every session
+//! (migration 077 section 9's `agents_identity`; since migration 405 a row
+//! with a `scope_group_id` is read by that group's members only, and every
+//! read here is on the caller's stamped connection, so such a row is absent
+//! for anyone else), and `GET /api/v1/agents/:id` answers for any id, so the
+//! EXISTENCE of an unscoped agent, its `public_key` and `created_at` are not
+//! secrets. Its NAME is shown only when migration 309's
 //! `epigraph_agent_disclosure` admits the caller's stamped session (spec
 //! `docs/superpowers/specs/2026-11-24-human-identity-visibility-design.md`):
 //! every non-human agent is named to everyone; a human principal only to
@@ -1026,10 +1029,14 @@ impl AgentLookupRepository {
     }
 
     /// What the document ingest needs to know about each of `ids` it may
-    /// attach as an author: public `agents` columns (`agents_identity` is
-    /// `USING (true)`, so this reveals nothing a caller could not read with
-    /// `GET /api/v1/agents/:id`) and migration 148's registry, which the
-    /// application role may read. Unknown ids are dropped; at most
+    /// attach as an author: `agents` columns read under `agents_identity` on
+    /// `conn` (every unscoped agent, and a group author node only for its
+    /// group's members since migration 405, so this reveals nothing a caller
+    /// could not read with `GET /api/v1/agents/:id`) and migration 148's
+    /// registry, which the application role may read. `public_key` is the
+    /// stored key, so a group author node's (a random one) never equals a
+    /// name-derived key: the name-path comparison in the ingest is against
+    /// the scope's own node, decided in the walk's transaction. Unknown ids are dropped; at most
     /// [`CANDIDATE_POOL`] ids.
     ///
     /// # Errors

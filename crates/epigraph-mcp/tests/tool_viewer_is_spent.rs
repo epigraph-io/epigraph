@@ -825,7 +825,9 @@ fn call_spends_viewer(region: &str) -> bool {
 ///   caller's own rows (its bug reports, its elevation, its memberships), or a
 ///   boolean about an edge the fn just read or wrote. Stamping is not a spend
 ///   (row security only), so each is listed.
-/// * **untenanted** — the table has no tenancy columns: `agents`,
+/// * **untenanted** — the table has no tenancy columns: `agents` (whose
+///   group author nodes, migration 405, are hidden by row security, so a read
+///   of `agents` on a stamped connection is listed as stamped),
 ///   `entities` and `entity_types`, `claim_themes`, `match_candidates`.
 ///   (`papers` carries tenancy since migration 246 and `behavioral_executions`
 ///   since migration 240: a read of either is stamped or viewed.)
@@ -1257,9 +1259,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `AgentRepository::create_seed_derived_conn`,
     // `AgentRepository::create_group_author_conn` (migration 405: a group row the walk's
     // stamped transaction must write); authority: `attributions`,
-    // `check_explicit_author_ids`; untenanted: `AgentLookupRepository::author_nodes`,
-    // `AgentLookupRepository::exact_name_candidates`,
-    // `SystemAgentRepository::registered_agent_ids`; stamped:
+    // `check_explicit_author_ids`; untenanted: `SystemAgentRepository::registered_agent_ids`;
+    // stamped: `AgentLookupRepository::author_nodes`,
+    // `AgentLookupRepository::exact_name_candidates` (`agents` under 405's
+    // `agents_identity` on the walk's stamped transaction),
     // `AgentDisclosureRepository::disclosure` (migration 309's rule on the walk's
     // stamped transaction, a definer that applies its own audience), `paper_name_node`
     // (the name path's node in the ingest's scope, read under `agents_identity` on the

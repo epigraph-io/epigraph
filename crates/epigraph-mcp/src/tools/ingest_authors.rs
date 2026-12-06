@@ -13,9 +13,10 @@
 //!   legacy key (migration 148: a document never names a system identity as
 //!   its author), and it must not be another author's name-derived node in
 //!   the same document. Anything else refuses the whole ingest, naming
-//!   `source.authors[i].agent_id`. `agents` rows are readable by every session
-//!   (`agents_identity ... USING (true)`, as `GET /api/v1/agents/:id` answers
-//!   for any id), so "exists" is "visible to the caller".
+//!   `source.authors[i].agent_id`. The id is read under `agents_identity` on
+//!   the walk's stamped transaction (every unscoped agent, and since
+//!   migration 405 a group's author node only for that group's members), so
+//!   "exists" is "visible to the caller".
 //! * `agent_id` absent: the author is the node `did_key_for_author(None,
 //!   name)` derives (reused, or created), as before, for a PUBLIC ingest. A
 //!   `team` or `private` ingest's author is its owning group's own node for
