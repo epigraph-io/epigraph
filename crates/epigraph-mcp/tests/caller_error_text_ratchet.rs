@@ -288,6 +288,16 @@ fn leaks(message: &str) -> Vec<String> {
 /// 1-based line and the reasons its message carries an error (empty when it
 /// does not).
 fn sites(text: &str, spellings: &[&str]) -> Vec<(usize, Vec<String>)> {
+    site_messages(text, spellings)
+        .into_iter()
+        .map(|(line, _, why)| (line, why))
+        .collect()
+}
+
+/// [`sites`], with each site's message expression as written, whitespace
+/// removed (so a reformat does not change it): what the per-site
+/// [`SERVICE_ALLOWED`] matches a site by.
+fn site_messages(text: &str, spellings: &[&str]) -> Vec<(usize, String, Vec<String>)> {
     let mut out = Vec::new();
     for spelling in spellings {
         let mut from = 0;
@@ -304,11 +314,20 @@ fn sites(text: &str, spellings: &[&str]) -> Vec<(usize, Vec<String>)> {
             }
             let args = call_args(text, from);
             let message = top_level(args).into_iter().next().unwrap_or("");
-            out.push((text[..at].matches('\n').count() + 1, leaks(message)));
+            out.push((
+                text[..at].matches('\n').count() + 1,
+                squash(message),
+                leaks(message),
+            ));
         }
     }
     out.sort();
     out
+}
+
+/// `s` with every whitespace character removed.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 fn strip(text: &str) -> String {
@@ -429,26 +448,60 @@ const SERVICE_MESSAGE_FIELD_EXEMPT: &[(&str, &str)] = &[(
 
 /// Service-crate sites allowed to interpolate an error into a caller-facing
 /// message, per file, with why: the service-crate counterpart of [`ALLOWED`].
-/// Counts are exact: a change in either direction fails. Each is an
-/// `InvalidParams` whose error is a refusal of the caller's OWN input, the
-/// class the module doc calls designed (`invalid UUID: {e}`), which a front-end
-/// file sends unscanned; it moved here with the code that sends it.
-const SERVICE_ALLOWED: &[(&str, usize, &str)] = &[
+/// Each site is named by its exact message expression (whitespace aside), and
+/// each must occur exactly once: a leaking site whose message is not listed
+/// fails, even when it replaces a listed one, and so does a listed message
+/// that is gone. Each is an `InvalidParams` whose error is a refusal of the
+/// caller's OWN input, the class the module doc calls designed
+/// (`invalid UUID: {e}`), which a front-end file sends unscanned; it moved here
+/// with the code that sends it.
+const SERVICE_ALLOWED: &[(&str, &[&str], &str)] = &[
     (
         "errors.rs",
-        1,
+        &[r#"format!("invalid UUID: {e}")"#],
         "parse_uuid's `invalid UUID: {e}` (backlog 36c354e5; the MCP crate's errors::parse_uuid \
          now answers with it): `e` is uuid's parse error, which renders the caller's own input",
     ),
     (
         "ingest.rs",
-        2,
+        &[
+            r#"format!("segmentation failed: {e}")"#,
+            r#"format!("structuring failed: {e}")"#,
+        ],
         "structure_source_extraction's `segmentation failed: {e}` and `structuring failed: {e}` \
          (backlog 22c9321e moved them from the MCP crate's tools/ingestion.rs unchanged): `e` is \
          epigraph_ingest's StructureError, whose every variant renders spans and text of the \
          caller's own source or segmentation, never driver or server text",
     ),
 ];
+
+/// How a file's leaking sites (`found`: line, squashed message, why) differ
+/// from its [`SERVICE_ALLOWED`] messages: the leaking sites no listed message
+/// accounts for, as `line (why)`, and the listed messages not found exactly
+/// once, as `message (found n)`.
+fn against_allowlist(
+    found: &[(usize, String, Vec<String>)],
+    allowed: &[&str],
+) -> (Vec<String>, Vec<String>) {
+    let unlisted = found
+        .iter()
+        .filter(|(_, message, why)| {
+            !why.is_empty() && !allowed.iter().any(|a| squash(a) == *message)
+        })
+        .map(|(line, _, why)| format!("{line} ({})", why.join(", ")))
+        .collect();
+    let miscounted = allowed
+        .iter()
+        .filter_map(|a| {
+            let n = found
+                .iter()
+                .filter(|(_, message, why)| !why.is_empty() && squash(a) == *message)
+                .count();
+            (n != 1).then(|| format!("{a} (found {n})"))
+        })
+        .collect();
+    (unlisted, miscounted)
+}
 
 /// The same scan over `crates/epigraph-service/src`, whose `ServiceError`
 /// messages this server forwards to its callers as written
@@ -460,7 +513,7 @@ fn no_caller_facing_service_error_carries_an_error() {
     rust_files(&root, &mut files);
     files.sort();
     let mut offenders = Vec::new();
-    let mut allowed_seen = std::collections::BTreeMap::new();
+    let mut allowed_seen = std::collections::BTreeSet::new();
     let mut in_ctx = 0usize;
     for path in &files {
         let rel = path
@@ -484,19 +537,30 @@ fn no_caller_facing_service_error_carries_an_error() {
                 .copied()
                 .filter(|c| c.starts_with("ServiceError::"))
                 .collect();
-            sites(&text, &typed)
+            site_messages(&text, &typed)
         } else {
-            sites(&text, SERVICE_CONSTRUCTORS)
+            site_messages(&text, SERVICE_CONSTRUCTORS)
         };
         if rel == "ctx.rs" {
             in_ctx = found.len();
         }
-        if SERVICE_ALLOWED.iter().any(|(f, _, _)| *f == rel) {
-            let leaking = found.iter().filter(|(_, why)| !why.is_empty()).count();
-            allowed_seen.insert(rel.clone(), leaking);
+        if let Some((_, allowed, why)) = SERVICE_ALLOWED.iter().find(|(f, _, _)| *f == rel) {
+            let (unlisted, miscounted) = against_allowlist(&found, allowed);
+            offenders.extend(
+                unlisted.into_iter().map(|site| {
+                    format!("epigraph-service/src/{rel}:{site} (not on the allowlist)")
+                }),
+            );
+            assert!(
+                miscounted.is_empty(),
+                "epigraph-service/src/{rel}: each allowlisted message must occur exactly once \
+                 ({why}); update SERVICE_ALLOWED:\n  {}",
+                miscounted.join("\n  ")
+            );
+            allowed_seen.insert(rel.clone());
             continue;
         }
-        for (line, why) in found.into_iter().filter(|(_, why)| !why.is_empty()) {
+        for (line, _, why) in found.into_iter().filter(|(_, _, why)| !why.is_empty()) {
             offenders.push(format!(
                 "epigraph-service/src/{rel}:{line} ({})",
                 why.join(", ")
@@ -516,16 +580,65 @@ fn no_caller_facing_service_error_carries_an_error() {
          as ServiceError::Fault / ServiceError::Repository. Sites:\n  {}",
         offenders.join("\n  ")
     );
-    for (file, allowed, why) in SERVICE_ALLOWED {
-        let found = allowed_seen.get(*file).copied().unwrap_or_else(|| {
-            panic!("allowlisted file epigraph-service/src/{file} was not scanned")
-        });
-        assert_eq!(
-            found, *allowed,
-            "epigraph-service/src/{file} has {found} caller-text sites interpolating an error; \
-             the ratchet allows exactly {allowed} ({why})"
+    for (file, _, _) in SERVICE_ALLOWED {
+        assert!(
+            allowed_seen.contains(*file),
+            "allowlisted file epigraph-service/src/{file} was not scanned"
         );
     }
+}
+
+/// The service allowlist names sites, not a count: swapping an allowlisted
+/// message for another leaking one in the same file fails, though the file's
+/// count of leaking sites is unchanged, and so does dropping one.
+#[test]
+fn the_service_allowlist_matches_each_site_by_its_message() {
+    let allowed: &[&str] = &[r#"format!("invalid UUID: {e}")"#];
+    let scan =
+        |src: &str| against_allowlist(&site_messages(&strip(src), SERVICE_CONSTRUCTORS), allowed);
+
+    let listed =
+        "a.map_err(|e| ServiceError::InvalidParams(format!(\n    \"invalid UUID: {e}\"\n)))?;";
+    assert_eq!(
+        scan(listed),
+        (vec![], vec![]),
+        "the listed site, reformatted, passes"
+    );
+
+    let swapped = "a.map_err(|e| ServiceError::InvalidParams(format!(\"bad row: {e}\")))?;";
+    let (unlisted, miscounted) = scan(swapped);
+    assert_eq!(
+        unlisted.len(),
+        1,
+        "a same-count swap is caught: {unlisted:?}"
+    );
+    assert_eq!(
+        miscounted.len(),
+        1,
+        "and the listed message is gone: {miscounted:?}"
+    );
+
+    let widened =
+        "a.map_err(|e| ServiceError::InvalidParams(format!(\"invalid UUID: {e} {db}\")))?;";
+    assert_eq!(
+        scan(widened).0.len(),
+        1,
+        "an extended listed message is not the listed one"
+    );
+
+    let doubled = format!("{listed}\n{listed}");
+    assert_eq!(
+        scan(&doubled).1.len(),
+        1,
+        "a listed message used twice is caught"
+    );
+
+    let clean = "a.map_err(|_| ServiceError::InvalidParams(\"invalid UUID\".into()))?;";
+    assert_eq!(
+        scan(clean).1.len(),
+        1,
+        "a listed message that is gone is caught"
+    );
 }
 
 /// The service-crate scan catches an interpolated error in each spelling, and
