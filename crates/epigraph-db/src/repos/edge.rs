@@ -198,6 +198,45 @@ pub struct ClaimDependentRow {
     pub pignistic_prob: Option<f64>,
 }
 
+/// One agent's write-path classifications over a window, counted from the
+/// AUTHORED edges its `submit_claim` / `memorize` submissions wrote
+/// ([`EdgeRepository::authored_write_telemetry`], backlog c9e81bb0). Every
+/// count is over the edges (and claims) the viewer can read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct AuthoredWriteTelemetry {
+    /// Submissions: one AUTHORED edge each.
+    pub submissions: i64,
+    /// Submissions that inserted a claim (`was_created`).
+    pub insertions: i64,
+    /// Submissions that corroborated an existing claim instead of inserting.
+    pub corroborated: i64,
+    /// Submissions that found the agent's own claim by exact content and
+    /// inserted nothing (neither inserted nor corroborated).
+    pub content_hash_dedups: i64,
+    /// Submissions whose edge carries a `novelty_band`; the rest were written
+    /// before the band was recorded.
+    pub with_band: i64,
+    /// `novelty_band = 'fresh'`.
+    pub fresh: i64,
+    /// `novelty_band = 'near_duplicate'`.
+    pub near_duplicate: i64,
+    /// `novelty_band = 'duplicate_inserted'`.
+    pub duplicate_inserted: i64,
+    /// `novelty_band = 'exact_resubmit'`.
+    pub exact_resubmit: i64,
+    /// `novelty_band = 'skipped'`.
+    pub skipped: i64,
+    /// Insertions the gate ran on (band `fresh`, `near_duplicate` or
+    /// `duplicate_inserted`): the denominator of the distance-based rates.
+    pub gated_insertions: i64,
+    /// Gated insertions whose nearest readable claim was within the
+    /// false-create band `[min, max)`.
+    pub false_creates: i64,
+    /// Insertions whose claim carries the `near-duplicate` label (a caller may
+    /// set it too; counts edges written before the band was recorded).
+    pub near_duplicate_labelled: i64,
+}
+
 /// A row from the edges table
 #[derive(Debug, Clone)]
 pub struct EdgeRow {
@@ -2064,6 +2103,86 @@ impl EdgeRepository {
         let rows: Vec<(Uuid, Uuid, String)> = q.fetch_all(executor).await?;
 
         Ok(rows)
+    }
+
+    /// `agent`'s write-path classifications since `since`, counted from the
+    /// AUTHORED edges its `submit_claim` and `memorize` submissions wrote
+    /// (backlog c9e81bb0). Every submission writes exactly one such edge:
+    /// `{tool, was_created}`, plus `corroboration: true` for a novelty-gate
+    /// corroboration and, since this telemetry, `novelty_band` and
+    /// `nearest_distance` (`epigraph_mcp::tools::novelty_gate::GateTelemetry`).
+    /// So the counts need no table of their own.
+    ///
+    /// A false create is a gated insertion whose nearest readable claim was at
+    /// a cosine distance in `[false_create_min, false_create_max)`.
+    ///
+    /// Filtered by the edge predicate AND the authored claim's predicate: a
+    /// submission is counted only when the viewer can read both.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn authored_write_telemetry<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        agent: Uuid,
+        since: chrono::DateTime<chrono::Utc>,
+        false_create_min: f64,
+        false_create_max: f64,
+    ) -> Result<AuthoredWriteTelemetry, DbError> {
+        let sql = viewer.splice(
+            r#"
+            SELECT
+              count(*) AS submissions,
+              count(*) FILTER (WHERE w.created) AS insertions,
+              count(*) FILTER (WHERE w.corroboration) AS corroborated,
+              count(*) FILTER (WHERE NOT w.created AND NOT w.corroboration)
+                AS content_hash_dedups,
+              count(*) FILTER (WHERE w.band IS NOT NULL) AS with_band,
+              count(*) FILTER (WHERE w.band = 'fresh') AS fresh,
+              count(*) FILTER (WHERE w.band = 'near_duplicate') AS near_duplicate,
+              count(*) FILTER (WHERE w.band = 'duplicate_inserted') AS duplicate_inserted,
+              count(*) FILTER (WHERE w.band = 'exact_resubmit') AS exact_resubmit,
+              count(*) FILTER (WHERE w.band = 'skipped') AS skipped,
+              count(*) FILTER (WHERE w.gated) AS gated_insertions,
+              count(*) FILTER (WHERE w.gated AND w.distance >= $3 AND w.distance < $4)
+                AS false_creates,
+              count(*) FILTER (WHERE w.created AND 'near-duplicate' = ANY(w.labels))
+                AS near_duplicate_labelled
+            FROM (
+              SELECT
+                coalesce(e.properties->>'was_created' = 'true', false) AS created,
+                coalesce(e.properties->>'corroboration' = 'true', false) AS corroboration,
+                e.properties->>'novelty_band' AS band,
+                coalesce(e.properties->>'was_created' = 'true', false)
+                  AND coalesce(e.properties->>'novelty_band'
+                        IN ('fresh', 'near_duplicate', 'duplicate_inserted'), false)
+                  AS gated,
+                CASE WHEN jsonb_typeof(e.properties->'nearest_distance') = 'number'
+                     THEN (e.properties->>'nearest_distance')::float8 END AS distance,
+                c.labels
+              FROM edges e
+              JOIN claims c ON c.id = e.target_id
+              WHERE e.source_id = $1
+                AND e.source_type = 'agent'
+                AND e.target_type = 'claim'
+                AND e.relationship = 'AUTHORED'
+                AND e.properties->>'tool' IN ('submit_claim', 'memorize')
+                AND e.created_at >= $2
+                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */
+            ) w
+            "#,
+            5,
+        );
+        let mut q = sqlx::query_as::<_, AuthoredWriteTelemetry>(&sql)
+            .bind(agent)
+            .bind(since)
+            .bind(false_create_min)
+            .bind(false_create_max);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
     }
 
     /// The claims that depend on `claim_id` through an in-force edge `viewer`

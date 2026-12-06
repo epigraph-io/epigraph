@@ -1936,6 +1936,31 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
+        description = "Write-path health for one agent (default: you) over the last window_days \
+                       (default 7, max 365): how its submit_claim / memorize submissions were \
+                       classified by the novelty gate. Returns submissions, insertions, \
+                       deduplicated {content_hash, corroborated}, dedup_rate, \
+                       operation_distribution {fresh, near_duplicate, duplicate_inserted, \
+                       corroborated, exact_resubmit, skipped, unrecorded}, gated_insertions, \
+                       near_duplicate_rate and false_create_rate (gated insertions whose nearest \
+                       claim was within false_create_band [0.05, 0.30) of cosine distance; both \
+                       rates over gated_insertions, null when there are none), and \
+                       near_duplicate_labelled. Counted from the AUTHORED edge each submission \
+                       writes, so only submissions whose edge and claim you can read count; \
+                       unrecorded counts submissions written before the classification was \
+                       recorded."
+    )]
+    async fn memory_health_stats(
+        &self,
+        Parameters(params): Parameters<crate::types::MemoryHealthStatsParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::memory_health::memory_health_stats(self, viewer, params).await
+    }
+
+    #[tool(
         description = "Consolidate 2..=20 claims in one of three explicit modes. \
                        mode=identity: the sources restate one of them, named by \
                        survivor_claim_id; every other source is marked a duplicate of the \

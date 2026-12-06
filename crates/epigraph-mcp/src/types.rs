@@ -879,6 +879,20 @@ pub struct GetRecallEventsParams {
     pub offset: Option<i64>,
 }
 
+/// `memory_health_stats` (backlog c9e81bb0).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct MemoryHealthStatsParams {
+    #[schemars(
+        description = "The agent whose submissions to count (UUID). Default: the calling agent."
+    )]
+    #[serde(default)]
+    pub agent_id: Option<String>,
+
+    #[schemars(description = "The window, in days back from now (1..=365). Default 7.")]
+    #[serde(default)]
+    pub window_days: Option<u32>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GetProvenanceChainParams {
     #[schemars(description = "The UUID of the conclusion claim to trace backwards from")]
