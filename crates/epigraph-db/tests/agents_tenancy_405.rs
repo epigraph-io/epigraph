@@ -5,8 +5,8 @@
 //!   (and by no unstamped session), and only a writer of the group creates
 //!   one. Before 405 `agents_identity` was `USING (true)`.
 //! * The shape: no principal (`ed25519` signer, `derived` OAuth placeholder)
-//!   can be a group row, whoever writes it; the application role cannot
-//!   re-tenant an agent at all.
+//!   can be scoped, whoever writes it; the application role cannot re-tenant
+//!   an agent at all.
 //! * Edges: an edge from a group author node takes the node's group, on
 //!   insert (`epigraph_node_tenancy`) and on a claim's re-tenant
 //!   (`epigraph_propagate_tenancy`).
@@ -138,20 +138,19 @@ async fn a_group_author_node_is_read_by_its_group_only(pool: PgPool) {
         node,
         "one node per name per group"
     );
-    let row: (String, Uuid, Vec<u8>, String) = sqlx::query_as(
-        "SELECT visibility::text, owner_group_id, public_key, key_kind FROM agents WHERE id = $1",
-    )
-    .bind(node)
-    .fetch_one(&pool)
-    .await
-    .expect("row");
-    assert_eq!((row.0.as_str(), row.1), ("group", w.g));
+    let row: (Option<Uuid>, Vec<u8>, String) =
+        sqlx::query_as("SELECT scope_group_id, public_key, key_kind FROM agents WHERE id = $1")
+            .bind(node)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+    assert_eq!(row.0, Some(w.g), "scoped to a's group");
     assert_ne!(
-        row.2.as_slice(),
+        row.1.as_slice(),
         key(name).as_slice(),
         "the group node never holds the name-derived key (the public node's)"
     );
-    assert_eq!(row.3, "seed-derived", "not a verifier");
+    assert_eq!(row.2, "seed-derived", "not a verifier");
 
     // Only a writer of the group creates one.
     let mut tx = w.scoped.begin_as(&w.a).await.expect("stamped tx");
@@ -163,13 +162,13 @@ async fn a_group_author_node_is_read_by_its_group_only(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn no_principal_is_ever_a_group_row(pool: PgPool) {
+async fn no_principal_is_ever_scoped(pool: PgPool) {
     let w = app_world(&pool).await;
     let principal = w.a.principal().expect("a");
     for kind in ["ed25519", "derived"] {
         let err = sqlx::query(
-            "UPDATE agents SET key_kind = $2, visibility = 'group', owner_group_id = $3, \
-                    scoped_name_key = $4 WHERE id = $1",
+            "UPDATE agents SET key_kind = $2, scope_group_id = $3, scoped_name_key = $4 \
+              WHERE id = $1",
         )
         .bind(principal)
         .bind(kind)
@@ -177,25 +176,36 @@ async fn no_principal_is_ever_a_group_row(pool: PgPool) {
         .bind(key("anyone").as_slice())
         .execute(&pool)
         .await
-        .expect_err("a principal is never a group row, even for a superuser");
+        .expect_err("a principal is never scoped, even for a superuser");
         assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{kind}: {err}");
     }
-    // A public agent is instance-wide.
-    let err = sqlx::query("UPDATE agents SET owner_group_id = $2 WHERE id = $1")
+    // The control: the same UPDATE on a seed-derived row is admitted, so the
+    // refusals above are the key-kind arm, not the statement.
+    sqlx::query(
+        "UPDATE agents SET key_kind = 'seed-derived', scope_group_id = $2, \
+                scoped_name_key = $3 WHERE id = $1",
+    )
+    .bind(principal)
+    .bind(w.g)
+    .bind(key("anyone").as_slice())
+    .execute(&pool)
+    .await
+    .expect("CALIBRATION: a seed-derived row may be scoped");
+    // A scope comes with its key, and a key with its scope.
+    let err = sqlx::query("UPDATE agents SET scoped_name_key = NULL WHERE id = $1")
         .bind(principal)
-        .bind(w.g)
         .execute(&pool)
         .await
-        .expect_err("a public agent is owned by world");
+        .expect_err("a scope without its key");
     assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{err}");
 
     // The application role re-tenants no agent, not even its own row.
     let mut tx = w.scoped.begin_as(&w.a).await.expect("stamped tx");
-    let err = sqlx::query("UPDATE agents SET visibility = 'public' WHERE id = $1")
+    let err = sqlx::query("UPDATE agents SET scope_group_id = NULL WHERE id = $1")
         .bind(principal)
         .execute(&mut *tx)
         .await
-        .expect_err("no application UPDATE of an agent's visibility");
+        .expect_err("no application UPDATE of an agent's scope");
     assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
 }
 
@@ -347,9 +357,9 @@ async fn the_405_undo_refuses_while_an_author_node_is_private(pool: PgPool) {
     migrate(&pool, &up_to(405)).await;
     let (_, g) = fixture::seed_agent_with_group(&pool, "undo-owner").await;
     sqlx::query(
-        "INSERT INTO agents (public_key, display_name, key_kind, visibility, owner_group_id, \
+        "INSERT INTO agents (public_key, display_name, key_kind, scope_group_id, \
                              scoped_name_key) \
-         VALUES ($1, 'Private Author', 'seed-derived', 'group', $2, $3)",
+         VALUES ($1, 'Private Author', 'seed-derived', $2, $3)",
     )
     .bind(
         epigraph_crypto::AgentSigner::generate()

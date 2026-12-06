@@ -6580,28 +6580,35 @@ the commit that closes it. No block is open.
   **Applied to throwaway databases only, NOT to any deployed database.**
 - **405**: `author_agents_tenancy` (backlog 34864fb5, the author-agent half of
   `docs/tenancy/papers-tenancy-followup.md` section 7). A `team` or `private` document ingest's
-  name-derived author nodes carry its tenancy. (1) `agents.visibility` / `agents.owner_group_id`
-  with a ('public', world) DEFAULT (every principal writer names neither) and
-  `agents.scoped_name_key`, the name-derived key of a GROUP author node, unique per owner group
-  (`agents_group_scoped_name_key`). 001's `UNIQUE (public_key)` is unchanged (077, 241 and 311 infer
+  name-derived author nodes carry its tenancy. (1) `agents.scope_group_id` (nullable, no default,
+  FK ON DELETE RESTRICT): the owning group of a GROUP author node, NULL for every other agent.
+  `agents` stays tier B: the tier-A `visibility` / `owner_group_id` pair would enrol it in 074's
+  no-default rule, a FORCE, the backfill ledger and the operator regroup's node types, which the
+  OAuth mint definers (077, 241, 311) cannot meet without being restated. (2)
+  `agents.scoped_name_key`, the name-derived key of a group node, unique per group
+  (`agents_scope_group_name_key`). 001's `UNIQUE (public_key)` is unchanged (077, 241 and 311 infer
   it): a group node's `public_key` is a fresh keypair's public half, `key_kind = 'seed-derived'`, so
-  nobody can compute it from the name and probe a group's authors by a unique violation. (2) CHECKs
-  (NOT VALID, then VALIDATE): a public agent is owned by world; a group row is a seed-derived author
-  node with a scoped key and a real owner, so no principal (`ed25519`, `derived`) is ever a group
-  row. The application role cannot UPDATE either column (118's column grants). (3) 077's
-  `agents_identity USING (true)` becomes 246's read predicate (public, or a group in the session's
-  read set, or a maintenance / definer session); a RESTRICTIVE INSERT policy
-  `agents_group_row_writable` admits a group row only for a group the session writes. Not FORCEd
-  (as 077 left `agents`). (4) `epigraph_node_tenancy` gains an `agent` arm and
-  `epigraph_propagate_tenancy` meets an `agent` endpoint with its own row (258's and 354's bodies
-  otherwise, md5-guarded); publicize / share are not re-stated. Pinned by
-  `epigraph-db/tests/agents_tenancy_405.rs` (read and write isolation, the principal CHECK, the
-  edge meet on insert and on re-tenant, the undo) and
+  nobody can compute it from the name and probe a group's authors by a unique violation. (3)
+  CHECKs: scope and key together; a scoped row is a seed-derived author node owned by a real group,
+  so no principal (`ed25519`, `derived`) is ever scoped. The application role cannot UPDATE either
+  column (118's column grants). (4) 077's `agents_identity USING (true)` reads an unscoped agent as
+  before and a scoped one only through the session's read groups (or a maintenance / definer
+  session); a RESTRICTIVE INSERT policy `agents_scoped_row_writable` admits a scoped row only for a
+  group the session writes. (5) `epigraph_node_tenancy` gains an `agent` arm for a scoped node and
+  `epigraph_propagate_tenancy` meets a scoped `agent` endpoint with its group (258's and 354's
+  bodies otherwise, md5-guarded); publicize / share are not re-stated (they meet through the
+  oracle). Pinned by `epigraph-db/tests/agents_tenancy_405.rs` (read and write isolation, the
+  principal CHECK, the edge meet on insert and on re-tenant, the undo),
   `epigraph-mcp/tests/ingest_author_tenancy_app_role.rs` (a private ingest's author through
-  `find_agent` / `get_agent`, one node per scope). Undo: `docs/runbooks/405-undo.sql` (refuses
-  while any group author node exists, or over a later re-statement of either function). **Deploy
-  order:** either order; an older binary never writes a group row. **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  `find_agent` / `get_agent`, one node per scope) and
+  `epigraph-api/tests/agents_routes_group_author_nodes.rs`. Undo: `docs/runbooks/405-undo.sql`
+  (refuses while any scoped node exists, or over a later re-statement of either function; run it
+  before 370's and 354's undos). **Locks:** the ADD COLUMN's ACCESS EXCLUSIVE on `agents` is held
+  until commit, over the constraint validation and the (empty) index build; token mints queue
+  behind it. **Measure first:** `count(*)` and the total size of `agents`; migrate in a quiet
+  window with no long transaction on `agents`. **Deploy order:** either order; an older binary
+  never writes a scoped row. **Applied to throwaway databases only, NOT to any deployed
+  database.**
 
 ## `-- no-transaction` migrations
 

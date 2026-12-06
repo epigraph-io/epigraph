@@ -71,9 +71,9 @@ fn ids(body: &Value) -> Vec<String> {
 async fn group_author_node(pool: &PgPool, group: Uuid, name: &str) -> Uuid {
     let key = epigraph_crypto::did_key::did_key_for_author(None, name).1;
     sqlx::query_scalar(
-        "INSERT INTO agents (public_key, display_name, labels, key_kind, visibility, \
-                             owner_group_id, scoped_name_key) \
-         VALUES ($1, $2, ARRAY[$3], 'seed-derived', 'group', $4, $5) RETURNING id",
+        "INSERT INTO agents (public_key, display_name, labels, key_kind, scope_group_id, \
+                             scoped_name_key) \
+         VALUES ($1, $2, ARRAY[$3], 'seed-derived', $4, $5) RETURNING id",
     )
     .bind(
         epigraph_crypto::AgentSigner::generate()

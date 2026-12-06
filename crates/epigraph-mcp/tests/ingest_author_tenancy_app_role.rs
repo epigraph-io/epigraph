@@ -295,16 +295,15 @@ async fn author_nodes_are_one_per_scope(pool: PgPool) {
         "the public node keeps its name-derived key"
     );
 
-    let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
-        "SELECT id, visibility::text, owner_group_id FROM agents WHERE id = ANY($1) ORDER BY id",
-    )
-    .bind(vec![a1, b1, p1])
-    .fetch_all(&pool)
-    .await
-    .expect("rows");
+    let scopes: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT scope_group_id FROM agents WHERE id = ANY($1)")
+            .bind(vec![a1, b1, p1])
+            .fetch_all(&pool)
+            .await
+            .expect("rows");
     assert_eq!(
-        rows.iter().filter(|r| r.1 == "group").count(),
+        scopes.iter().filter(|s| s.is_some()).count(),
         2,
-        "the two private nodes are group rows: {rows:?}"
+        "the two private nodes are scoped to their groups: {scopes:?}"
     );
 }

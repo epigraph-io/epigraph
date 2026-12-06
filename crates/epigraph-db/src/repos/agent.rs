@@ -789,8 +789,7 @@ impl AgentRepository {
         name_key: &[u8; 32],
     ) -> Result<Option<Uuid>, DbError> {
         Ok(sqlx::query_scalar(
-            "SELECT id FROM agents \
-              WHERE visibility = 'group' AND owner_group_id = $1 AND scoped_name_key = $2",
+            "SELECT id FROM agents WHERE scope_group_id = $1 AND scoped_name_key = $2",
         )
         .bind(owner_group_id)
         .bind(name_key.as_slice())
@@ -802,9 +801,9 @@ impl AgentRepository {
     /// `owner_group_id`'s own author node for `display_name`, whose
     /// name-derived key is `name_key` (migration 405), and return its id.
     ///
-    /// The row is `('group', owner_group_id)`: only that group's members
-    /// read it, and the session on `conn` must write that group (405's
-    /// `agents_group_row_writable`). It keeps `name_key` in
+    /// The row is scoped to `owner_group_id` (`agents.scope_group_id`): only
+    /// that group's members read it, and the session on `conn` must write
+    /// that group (405's `agents_scoped_row_writable`). It keeps `name_key` in
     /// `scoped_name_key`, unique per group, and NOT as its `public_key`
     /// (001's `UNIQUE (public_key)` holds the public node of that name). Its
     /// `public_key` is the public half of a freshly generated keypair whose
@@ -829,10 +828,10 @@ impl AgentRepository {
         let public_key = epigraph_crypto::AgentSigner::generate().public_key();
         let inserted: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO agents (id, public_key, display_name, key_kind, \
-                                 visibility, owner_group_id, scoped_name_key) \
-             VALUES ($1, $2, $3, $4, 'group', $5, $6) \
-             ON CONFLICT (owner_group_id, scoped_name_key) \
-                WHERE scoped_name_key IS NOT NULL DO NOTHING \
+                                 scope_group_id, scoped_name_key) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (scope_group_id, scoped_name_key) \
+                WHERE scope_group_id IS NOT NULL DO NOTHING \
              RETURNING id",
         )
         .bind(Uuid::new_v4())

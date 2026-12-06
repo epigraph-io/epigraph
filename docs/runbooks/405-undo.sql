@@ -4,17 +4,17 @@
 -- (superuser) DSN.
 --
 -- READ FIRST: ROLL THE BINARIES BACK BEFORE THIS RUNS. A 405 binary writes
--- `agents.visibility`, `agents.owner_group_id` and `agents.scoped_name_key`
--- for a team or private ingest's authors and names 405's unique index in its
--- `ON CONFLICT`; after this undo every such ingest it serves fails (42703).
+-- `agents.scope_group_id` and `agents.scoped_name_key` for a team or private
+-- ingest's authors and names 405's unique index in its `ON CONFLICT`; after
+-- this undo every such ingest it serves fails (42703).
 --
 -- WHAT IT DOES:
 --   * REFUSES, changing nothing, unless both re-stated functions hold 405's
 --     bodies (or already hold 258's / 354's, a second run): a later migration
 --     that re-stated either one would otherwise be reverted. Undo that first.
---   * REFUSES, changing nothing, while any agent row is a group row: a
---     pre-405 schema has nowhere to keep that, and dropping the columns would
---     publish the author's name to every reader. Re-tenant or delete those
+--   * REFUSES, changing nothing, while any agent row is scoped (a group
+--     author node): a pre-405 schema has nowhere to keep that, and dropping
+--     the columns would publish the author's name to every reader. Re-tenant or delete those
 --     rows (and their edges) first, as a maintenance act of its own.
 --   * re-states 258's `epigraph_node_tenancy(uuid, text)` and 354's
 --     `epigraph_propagate_tenancy()` byte for byte (`CREATE OR REPLACE` keeps
@@ -23,8 +23,8 @@
 --     policy, index, constraints and columns.
 --
 -- WHAT IT LEAVES: 405's `_sqlx_migrations` row, and every edge as it stands
--- (all of them as before while every agent is public, which the refusal
--- above ensures). Re-introducing any of it is a NEW migration, never a
+-- (all of them as before while no agent is scoped, which the refusal above
+-- ensures). Re-introducing any of it is a NEW migration, never a
 -- re-run of 405. Idempotent: a second run changes nothing.
 -- ===================================================================
 BEGIN;
@@ -37,8 +37,8 @@ BEGIN
      WHERE p.oid = 'public.epigraph_node_tenancy(uuid, text)'::regprocedure;
     SELECT md5(p.prosrc) INTO v_prop FROM pg_catalog.pg_proc p
      WHERE p.oid = 'public.epigraph_propagate_tenancy()'::regprocedure;
-    IF (v_node, v_prop) IS DISTINCT FROM ('474fa78830d09ea3e0f8f197b3652c2d',
-                                          '251ea869b1a085f76c91d0c59b296959')
+    IF (v_node, v_prop) IS DISTINCT FROM ('c93127fbae664606bfa2cdd5485dd22b',
+                                          'b9fb73c524f1b5f8a0618b6ed70a96e3')
        AND (v_node, v_prop) IS DISTINCT FROM ('c51b638fb6d943fa599dd2fef68e7892',
                                               '27cbfcdef05f5ef4f9e6930dcb081918') THEN
         RAISE EXCEPTION '405-undo: epigraph_node_tenancy (prosrc md5 %) or '
@@ -56,10 +56,10 @@ DECLARE n bigint;
 BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.columns
                 WHERE table_schema = 'public' AND table_name = 'agents'
-                  AND column_name = 'visibility') THEN
+                  AND column_name = 'scope_group_id') THEN
         -- Dynamic: on a second run the column is gone and a static query
         -- naming it would not even plan.
-        EXECUTE 'SELECT count(*) FROM public.agents WHERE visibility = ''group''' INTO n;
+        EXECUTE 'SELECT count(*) FROM public.agents WHERE scope_group_id IS NOT NULL' INTO n;
         IF n > 0 THEN
             RAISE EXCEPTION '405-undo: % agent row(s) are group author nodes; dropping '
                             '405''s columns would publish them. Re-tenant or delete them '
@@ -307,19 +307,16 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_propagate_tenancy() FROM PUBLIC;
 
-DROP POLICY IF EXISTS agents_group_row_writable ON public.agents;
+DROP POLICY IF EXISTS agents_scoped_row_writable ON public.agents;
 DROP POLICY IF EXISTS agents_identity ON public.agents;
 CREATE POLICY agents_identity ON public.agents FOR SELECT TO PUBLIC
     USING (true);
-DROP INDEX IF EXISTS public.agents_group_scoped_name_key;
+DROP INDEX IF EXISTS public.agents_scope_group_name_key;
 ALTER TABLE public.agents
+    DROP CONSTRAINT IF EXISTS agents_scoped_row_is_an_author_node,
     DROP CONSTRAINT IF EXISTS agents_scoped_name_key_shape,
-    DROP CONSTRAINT IF EXISTS agents_group_row_is_an_author_node,
-    DROP CONSTRAINT IF EXISTS agents_public_is_world,
-    DROP CONSTRAINT IF EXISTS agents_owner_group_fkey,
-    DROP CONSTRAINT IF EXISTS agents_visibility_check,
+    DROP CONSTRAINT IF EXISTS agents_scope_group_fkey,
     DROP COLUMN IF EXISTS scoped_name_key,
-    DROP COLUMN IF EXISTS owner_group_id,
-    DROP COLUMN IF EXISTS visibility;
+    DROP COLUMN IF EXISTS scope_group_id;
 
 COMMIT;

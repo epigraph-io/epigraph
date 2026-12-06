@@ -23,63 +23,71 @@
 -- 1. WHAT IT DOES
 -- ===================================================================
 --
---   1. `agents.visibility` and `agents.owner_group_id` (183's vocabulary),
---      WITH a ('public', world) default, unlike 246's no-default tier-A
---      shape: every principal writer (the OAuth mint definers, 241, 311,
---      `AgentRepository::create*`) names neither column, and each of those
---      rows is and stays instance-wide. Constant defaults: a catalog-only
---      ADD, no table rewrite.
---   2. `agents.scoped_name_key`: the name-derived key of a GROUP author node.
---      001's `UNIQUE (public_key)` is kept exactly as it is (077, 241 and 311
---      infer it in `ON CONFLICT (public_key)`, and a signer is found by its
---      key); so a group node cannot hold the name-derived key the public
---      node of that name holds. Its `public_key` is the public half of a
---      freshly generated keypair whose secret is discarded (not a verifier;
---      `key_kind = 'seed-derived'`, the one non-verifier kind the
---      application role may insert, 230), and the group finds its node again
---      by `(owner_group_id, scoped_name_key)`, unique per group. Why not a
---      key derived from (name, group): `POST /api/v1/agents` accepts any
+--   1. `agents.scope_group_id`: the owning group of a GROUP author node,
+--      NULL for every other agent (an instance-wide identity, as every agent
+--      was before 405). `agents` stays tier B (069's `tenancy_exempt` row):
+--      NOT the tier-A `visibility` / `owner_group_id` pair, which would enrol
+--      the table in the tier-A machinery (074's no-default rule and its
+--      re-application, a FORCE, the backfill ledger, the operator regroup's
+--      node types) that the principal writers cannot meet without restating
+--      the OAuth mint definers (077, 241, 311), which insert agents naming
+--      neither column.
+--   2. `agents.scoped_name_key`: the name-derived key of a group author
+--      node. 001's `UNIQUE (public_key)` is kept exactly as it is (077, 241
+--      and 311 infer it in `ON CONFLICT (public_key)`, and a signer is found
+--      by its key); so a group node cannot hold the name-derived key the
+--      public node of that name holds. Its `public_key` is the public half of
+--      a freshly generated keypair whose secret is discarded (not a verifier;
+--      `key_kind = 'seed-derived'`, the one non-verifier kind the application
+--      role may insert, 230), and the group finds its node again by
+--      `(scope_group_id, scoped_name_key)`, unique per group. Why not a key
+--      derived from (name, group): `POST /api/v1/agents` accepts any
 --      seed-derived key, so a unique violation on a computable key would tell
 --      an outsider that a group holds a private author of that name.
---   3. CHECKs (NOT VALID, then VALIDATE, so the ALTER's exclusive lock is
---      short): a public row is owned by world (instance-wide, as every row
---      is today); a group row is a seed-derived author node with its scoped
---      name key and a real owner group. So no principal can ever be a group
---      row: an OAuth (`derived`) or signer (`ed25519`) row fails the CHECK
---      whoever writes it. The application role cannot UPDATE either column
---      at all (118 grants it named columns only), so no application session
---      re-tenants an agent; a maintenance re-tenant still meets the CHECK.
---   4. Row security: `agents_identity` (077, `USING (true)`) becomes 246's
---      read predicate: a public row, or one owned by a group in the
---      session's read set, or a maintenance / definer session. The mint
---      (`epigraph_provision_oauth_agent`) and `Viewer::resolve` read
---      principals, which are public, and run on their definer paths as
---      before; 126's elevated read arm is untouched. A RESTRICTIVE INSERT
---      policy admits a group row only for a group the session writes. Not
---      FORCEd, as 077 left `agents`: the table owner is the migration role.
---   5. `epigraph_node_tenancy` gets an `agent` arm and
---      `epigraph_propagate_tenancy` meets an `agent` endpoint with its own
---      row, so `authored` and `asserts` edges from a group author node are
+--   3. CHECKs: the scope and the scoped key are set together, and a scoped
+--      row is a seed-derived author node owned by a real group. So no
+--      principal can ever be scoped: an OAuth (`derived`) or signer
+--      (`ed25519`) row fails the CHECK whoever writes it. The application
+--      role cannot UPDATE either column at all (118 grants it named columns
+--      only), so no application session re-tenants an agent.
+--   4. Row security: `agents_identity` (077, `USING (true)`) reads an
+--      unscoped agent as before, and a scoped one only in a session whose
+--      read set holds its group (or a maintenance / definer session). The
+--      mint (`epigraph_provision_oauth_agent`) and `Viewer::resolve` read
+--      principals, which are unscoped, on their definer paths as before;
+--      126's elevated read arm is untouched. A RESTRICTIVE INSERT policy
+--      admits a scoped row only for a group the session writes.
+--   5. `epigraph_node_tenancy` gets an `agent` arm for a scoped node and
+--      `epigraph_propagate_tenancy` meets a scoped `agent` endpoint with its
+--      group, so `authored` and `asserts` edges from a group author node are
 --      group edges owned by that group (retractable by its writers), and a
---      re-tenanted claim's edges keep the author node's group. Every other
---      agent answers ('public', world), exactly the fallback it got before.
---      258's and 354's bodies otherwise byte for byte (md5-guarded below).
+--      re-tenanted claim's edges keep the node's group. Every other agent
+--      answers ('public', world), exactly the fallback it got before. 258's
+--      and 354's bodies otherwise byte for byte (md5-guarded below).
 --      `epigraph_publicize_claims` / `epigraph_share_claims_with_team` are
---      NOT re-stated here.
+--      NOT re-stated: they meet through `epigraph_node_tenancy`.
 --
--- NOT in this file (backlog 34864fb5, still open): merging a group author
--- node into the target scope on widening (strong identifier merges, a
--- name-only match is a match candidate), and the narrowing rule.
+-- NOT in this file (backlog 34864fb5, still open): widening or merging a
+-- group author node into the target scope on publicize / share (a strong
+-- identifier merges, a name-only match is a match candidate), and the
+-- narrowing rule.
 --
 -- ===================================================================
 -- 2. DEPLOY AND UNDO
 -- ===================================================================
 --
--- Either order: an older binary never writes a group row, and every row it
--- writes takes the default. Migrate as the migration role (a superuser or
--- the table owner). Undo: `docs/runbooks/405-undo.sql` (refuses while any
--- group author node exists, and over a later re-statement of either
--- function).
+-- Locks: the ADD COLUMN takes ACCESS EXCLUSIVE on `agents`, held until the
+-- migration commits, so the constraint validation and the (empty) unique
+-- index build that follow it run under it too, each a scan of `agents`.
+-- While it waits for the lock (at most 3s) and holds it, token mints and
+-- every read of `agents` queue behind it. Measure `SELECT count(*),
+-- pg_size_pretty(pg_total_relation_size('public.agents')) FROM agents`
+-- first, and migrate in a quiet window with no long transaction on `agents`.
+-- Either order with the binary: an older binary never writes a scoped row.
+-- A scoped node's group cannot be deleted while the node exists (the FK is
+-- ON DELETE RESTRICT). Migrate as the migration role (a superuser or the
+-- table owner). Undo: `docs/runbooks/405-undo.sql` (refuses while any group
+-- author node exists, and over a later re-statement of either function).
 
 SET LOCAL lock_timeout = '3s';
 
@@ -111,7 +119,7 @@ BEGIN
     FOR r IN SELECT column_name, data_type
                FROM information_schema.columns
               WHERE table_schema = 'public' AND table_name = 'agents'
-                AND column_name IN ('owner_group_id', 'visibility', 'scoped_name_key')
+                AND column_name IN ('scope_group_id', 'scoped_name_key')
     LOOP
         RAISE EXCEPTION
             'public.agents.% already exists (data_type=%). Reconcile by hand, then re-run.',
@@ -123,43 +131,34 @@ END $$;
 -- ===================================================================
 -- 1. COLUMNS AND CONSTRAINTS
 -- ===================================================================
+-- Nullable, no default: a catalog-only ADD, every existing row unscoped.
 ALTER TABLE public.agents
-    ADD COLUMN visibility character varying(16) NOT NULL DEFAULT 'public',
-    ADD COLUMN owner_group_id uuid NOT NULL
-        DEFAULT '00000000-0000-0000-0000-000000000000'::uuid,
+    ADD COLUMN scope_group_id uuid,
     ADD COLUMN scoped_name_key bytea;
 
 ALTER TABLE public.agents
-    ADD CONSTRAINT agents_visibility_check
-        CHECK (visibility IN ('public', 'group')) NOT VALID,
-    ADD CONSTRAINT agents_owner_group_fkey
-        FOREIGN KEY (owner_group_id) REFERENCES public.groups(id) ON DELETE RESTRICT NOT VALID,
-    -- A public agent is instance-wide, as every agent was before 405.
-    ADD CONSTRAINT agents_public_is_world CHECK (
-        visibility <> 'public'
-        OR owner_group_id = '00000000-0000-0000-0000-000000000000'::uuid) NOT VALID,
-    -- Only a name-derived author node may be a group row: never a principal.
-    ADD CONSTRAINT agents_group_row_is_an_author_node CHECK (
-        visibility <> 'group'
-        OR (key_kind = 'seed-derived'
-            AND scoped_name_key IS NOT NULL
-            AND owner_group_id NOT IN (
-                  '00000000-0000-0000-0000-000000000000'::uuid,
-                  '00000000-0000-0000-0000-00000000dead'::uuid))) NOT VALID,
+    ADD CONSTRAINT agents_scope_group_fkey
+        FOREIGN KEY (scope_group_id) REFERENCES public.groups(id) ON DELETE RESTRICT NOT VALID,
+    -- The scope and the scoped name key come together, 32 bytes.
     ADD CONSTRAINT agents_scoped_name_key_shape CHECK (
-        scoped_name_key IS NULL
-        OR (visibility = 'group' AND octet_length(scoped_name_key) = 32)) NOT VALID;
+        (scope_group_id IS NULL) = (scoped_name_key IS NULL)
+        AND (scoped_name_key IS NULL OR octet_length(scoped_name_key) = 32)) NOT VALID,
+    -- Only a name-derived author node may be scoped: never a principal.
+    ADD CONSTRAINT agents_scoped_row_is_an_author_node CHECK (
+        scope_group_id IS NULL
+        OR (key_kind = 'seed-derived'
+            AND scope_group_id NOT IN (
+                  '00000000-0000-0000-0000-000000000000'::uuid,
+                  '00000000-0000-0000-0000-00000000dead'::uuid))) NOT VALID;
 
-ALTER TABLE public.agents VALIDATE CONSTRAINT agents_visibility_check;
-ALTER TABLE public.agents VALIDATE CONSTRAINT agents_owner_group_fkey;
-ALTER TABLE public.agents VALIDATE CONSTRAINT agents_public_is_world;
-ALTER TABLE public.agents VALIDATE CONSTRAINT agents_group_row_is_an_author_node;
+ALTER TABLE public.agents VALIDATE CONSTRAINT agents_scope_group_fkey;
 ALTER TABLE public.agents VALIDATE CONSTRAINT agents_scoped_name_key_shape;
+ALTER TABLE public.agents VALIDATE CONSTRAINT agents_scoped_row_is_an_author_node;
 
--- One author node per name per group. Empty when created (no row has a key).
-CREATE UNIQUE INDEX agents_group_scoped_name_key
-    ON public.agents (owner_group_id, scoped_name_key)
-    WHERE scoped_name_key IS NOT NULL;
+-- One author node per name per group. Empty when created (no row is scoped).
+CREATE UNIQUE INDEX agents_scope_group_name_key
+    ON public.agents (scope_group_id, scoped_name_key)
+    WHERE scope_group_id IS NOT NULL;
 
 -- ===================================================================
 -- 2. ROW SECURITY
@@ -167,21 +166,21 @@ CREATE UNIQUE INDEX agents_group_scoped_name_key
 DROP POLICY IF EXISTS agents_identity ON public.agents;
 CREATE POLICY agents_identity ON public.agents FOR SELECT TO PUBLIC
     USING (
-        visibility = 'public'
+        scope_group_id IS NULL
         OR (SELECT public.epigraph_bypass())
         OR (SELECT public.epigraph_definer_bypass())
-        OR owner_group_id = ANY ((SELECT public.epigraph_session_groups())::uuid[]));
+        OR scope_group_id = ANY ((SELECT public.epigraph_session_groups())::uuid[]));
 
 -- Grants nothing: every insert is still decided by 077's `agents_provision`
--- and 344's consent-stamp policy. A group row needs a group the session writes.
-DROP POLICY IF EXISTS agents_group_row_writable ON public.agents;
-CREATE POLICY agents_group_row_writable ON public.agents
+-- and 344's consent-stamp policy. A scoped row needs a group the session writes.
+DROP POLICY IF EXISTS agents_scoped_row_writable ON public.agents;
+CREATE POLICY agents_scoped_row_writable ON public.agents
     AS RESTRICTIVE FOR INSERT TO PUBLIC
     WITH CHECK (
-        visibility = 'public'
+        scope_group_id IS NULL
         OR (SELECT public.epigraph_bypass())
         OR (SELECT public.epigraph_definer_bypass())
-        OR owner_group_id = ANY ((SELECT public.epigraph_writable_groups())::uuid[]));
+        OR scope_group_id = ANY ((SELECT public.epigraph_writable_groups())::uuid[]));
 
 -- ===================================================================
 -- 3. THE ORACLE: 258's body plus the agent arm
@@ -210,11 +209,13 @@ BEGIN
     ELSIF p_type = 'community' THEN
         RETURN QUERY SELECT m.owner_group_id, m.visibility FROM public.communities m WHERE m.id = p_id;
     ELSIF p_type = 'agent' THEN
-        -- 405: an author node carries its ingest's tenancy; every other agent
-        -- row is ('public', world) by 405's CHECK, exactly the old answer.
-        RETURN QUERY SELECT a.owner_group_id, a.visibility FROM public.agents a WHERE a.id = p_id;
+        -- 405: a group author node carries its ingest's tenancy. Every other
+        -- agent (no scope) finds no row here and gets the old answer below.
+        RETURN QUERY SELECT a.scope_group_id, 'group'::character varying(16)
+                       FROM public.agents a
+                      WHERE a.id = p_id AND a.scope_group_id IS NOT NULL;
     END IF;
-    -- An edge pointing at a task (or a missing row) has no tenancy of its own,
+    -- An edge pointing at an unscoped agent or a task has no tenancy of its own,
     -- so it contributes 'public' to the meet and never BLOCKS privatization.
     IF NOT FOUND THEN
         RETURN QUERY SELECT '00000000-0000-0000-0000-000000000000'::uuid,
@@ -351,7 +352,8 @@ BEGIN
     -- 246: so is a `paper` endpoint (246's columns).
     -- 258: so is a `frame`, `context`, `perspective` or `community` endpoint
     -- (062's columns on the four registries).
-    -- 405: so is an `agent` endpoint (405's columns; a group author node).
+    -- 405: so is a group author node at an `agent` endpoint (its
+    -- `scope_group_id`); an unscoped agent joins nothing and stays public.
     -- 284: a DECLARED edge (260's record) only narrows: `mm` is the meet, and
     -- `epigraph_edge_declared_meet` gives a declared edge the meet intersected
     -- with its declaration (the privatization re-meet's rule) and a derived
@@ -393,7 +395,10 @@ BEGIN
           LEFT JOIN public.contexts     sx ON e2.source_type = 'context'     AND sx.id = e2.source_id
           LEFT JOIN public.perspectives sp ON e2.source_type = 'perspective' AND sp.id = e2.source_id
           LEFT JOIN public.communities  sm ON e2.source_type = 'community'   AND sm.id = e2.source_id
-          LEFT JOIN public.agents       sn ON e2.source_type = 'agent'       AND sn.id = e2.source_id
+          LEFT JOIN (SELECT ag.id, ag.scope_group_id AS owner_group_id,
+                            'group'::character varying(16) AS visibility
+                       FROM public.agents ag WHERE ag.scope_group_id IS NOT NULL) sn
+                 ON e2.source_type = 'agent' AND sn.id = e2.source_id
           LEFT JOIN public.claims   tc ON e2.target_type = 'claim'    AND tc.id = e2.target_id
           LEFT JOIN public.evidence te ON e2.target_type = 'evidence' AND te.id = e2.target_id
           LEFT JOIN public.workflows tw ON e2.target_type = 'workflow' AND tw.id = e2.target_id
@@ -402,7 +407,10 @@ BEGIN
           LEFT JOIN public.contexts     tx ON e2.target_type = 'context'     AND tx.id = e2.target_id
           LEFT JOIN public.perspectives tp ON e2.target_type = 'perspective' AND tp.id = e2.target_id
           LEFT JOIN public.communities  tm ON e2.target_type = 'community'   AND tm.id = e2.target_id
-          LEFT JOIN public.agents       tn ON e2.target_type = 'agent'       AND tn.id = e2.target_id
+          LEFT JOIN (SELECT ag.id, ag.scope_group_id AS owner_group_id,
+                            'group'::character varying(16) AS visibility
+                       FROM public.agents ag WHERE ag.scope_group_id IS NOT NULL) tn
+                 ON e2.target_type = 'agent' AND tn.id = e2.target_id
           CROSS JOIN LATERAL (
             SELECT COALESCE(sc.owner_group_id, se.owner_group_id, sw.owner_group_id,
                             sa.owner_group_id, sf.owner_group_id, sx.owner_group_id, sp.owner_group_id,
