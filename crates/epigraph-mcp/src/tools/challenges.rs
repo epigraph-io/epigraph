@@ -433,3 +433,145 @@ pub async fn resolve_challenge(
         .to_string(),
     )]))
 }
+
+/// The `data.rule` of [`challenge_not_challenger`] and
+/// [`challenge_settled`].
+pub const CHALLENGE_WITHDRAWAL_RULE: &str = "challenge_withdrawal_is_the_challengers_own_act";
+
+/// The named refusal for a caller that did not file the challenge (migration
+/// 170's withdrawal rule: only the challenger withdraws). `INVALID_REQUEST`,
+/// a denial of authority.
+fn challenge_not_challenger(challenge_id: uuid::Uuid) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: std::borrow::Cow::from(format!(
+            "cannot withdraw challenge {challenge_id}: only the challenger withdraws its own \
+             challenge; nothing was written"
+        )),
+        data: Some(serde_json::json!({
+            "error": "not_challenger",
+            "rule": CHALLENGE_WITHDRAWAL_RULE,
+            "challenge_id": challenge_id,
+            "retryable": false,
+        })),
+    }
+}
+
+/// The named refusal for a settled challenge: the claim owner's verdict
+/// stands (migration 170: only a `pending` or `under_review` challenge is
+/// withdrawn).
+fn challenge_settled(challenge_id: uuid::Uuid) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: std::borrow::Cow::from(format!(
+            "cannot withdraw challenge {challenge_id}: it is settled (accepted or rejected) and \
+             its verdict stands; only a pending or under_review challenge is withdrawn; nothing \
+             was written"
+        )),
+        data: Some(serde_json::json!({
+            "error": "challenge_settled",
+            "rule": CHALLENGE_WITHDRAWAL_RULE,
+            "challenge_id": challenge_id,
+            "retryable": false,
+        })),
+    }
+}
+
+/// An admitted withdrawal whose UPDATE matched no row: the challenger no
+/// longer writes the challenge's owning group (an insider whose membership
+/// ended), or the claim's owner settled it between the read and the write.
+fn challenge_not_withdrawn(challenge_id: uuid::Uuid) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: std::borrow::Cow::from(format!(
+            "challenge {challenge_id} was not withdrawn: either the challenger no longer writes \
+             the challenge's owning group, or it was settled meanwhile; nothing was written"
+        )),
+        data: Some(serde_json::json!({
+            "error": "not_withdrawn",
+            "rule": CHALLENGE_WITHDRAWAL_RULE,
+            "challenge_id": challenge_id,
+            "retryable": false,
+        })),
+    }
+}
+
+/// Withdraw a challenge the caller filed (migration 170's withdrawal rule).
+/// The MCP twin of `POST /api/v1/challenges/:id/withdraw`.
+///
+/// One transaction stamped as the request's principal (the caller over HTTP,
+/// this server's agent on stdio) reads the challenge through the viewer and
+/// sets `state = 'withdrawn'` by plain UPDATE (`ChallengeRepository::
+/// withdraw_as_challenger`):
+///
+/// * only the challenger withdraws; another writer of the row's group, the
+///   claim's owner included, gets [`challenge_not_challenger`];
+/// * only a `pending` or `under_review` challenge is withdrawn; a settled one
+///   gets [`challenge_settled`];
+/// * `resolved_by`, `resolved_at` and `resolution_details` are unchanged, and
+///   withdrawing an already-withdrawn challenge changes nothing and succeeds;
+/// * a challenge whose claim the caller cannot read is "not found", in exactly
+///   the text a random id gets: one read decides both.
+///
+/// Both rules are checked by name before the UPDATE, and 170's guard checks
+/// them again against the session principal.
+pub async fn withdraw_challenge(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: WithdrawChallengeParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<CallToolResult, McpError> {
+    use epigraph_db::repos::challenge::ChallengeWithdrawal;
+
+    let challenge_id = parse_uuid(&params.challenge_id)?;
+    let challenger = server.write_identity(auth, viewer).await?;
+    let caller = challenger.agent_id();
+    let mut tx =
+        crate::claim_helper::begin_author_stamped_tx(server, challenger, "withdraw_challenge")
+            .await?;
+
+    let not_found = || invalid_params(format!("challenge {challenge_id} not found"));
+    let row = ChallengeRepository::get(&mut *tx, viewer, challenge_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
+    match ChallengeWithdrawal::decide(row.challenger_id, &row.state, caller) {
+        ChallengeWithdrawal::NotChallenger => return Err(challenge_not_challenger(challenge_id)),
+        ChallengeWithdrawal::Settled => return Err(challenge_settled(challenge_id)),
+        ChallengeWithdrawal::AlreadyWithdrawn => {}
+        ChallengeWithdrawal::Withdraw => {
+            let withdrawn =
+                ChallengeRepository::withdraw_as_challenger(&mut *tx, viewer, challenge_id)
+                    .await
+                    .map_err(|e| {
+                        if is_insufficient_privilege(&e) {
+                            // 170's guard (CR07): the session principal is not
+                            // the challenger.
+                            challenge_not_challenger(challenge_id)
+                        } else {
+                            crate::errors::db_caller_error(e)
+                        }
+                    })?;
+            if !withdrawn {
+                return Err(challenge_not_withdrawn(challenge_id));
+            }
+        }
+    }
+    let row = ChallengeRepository::get(&mut *tx, viewer, challenge_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
+    tx.commit().await.map_err(internal_error)?;
+
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        serde_json::json!({
+            "challenge_id": row.id,
+            "claim_id": row.claim_id,
+            "state": row.state,
+            "resolved_by": row.resolved_by,
+            "resolved_at": row.resolved_at.map(|t| t.to_rfc3339()),
+            "resolution_details": row.resolution_details,
+        })
+        .to_string(),
+    )]))
+}

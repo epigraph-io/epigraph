@@ -2523,7 +2523,7 @@ impl EpiGraphMcpFull {
         tools::graph::traverse(self, viewer, params).await
     }
 
-    // ── Challenges (3 tools) ──
+    // ── Challenges (4 tools) ──
 
     #[tool(
         description = "Submit a typed challenge against a claim. Types: insufficient_evidence, outdated_evidence, flawed_methodology, contradicting_evidence, factual_error. Returns {challenge_id, claim_id, challenge_type, state: 'pending'}. The challenge is filed as the calling principal (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's agent on stdio). Refused with an error, writing nothing, when the claim is owned by a group the caller cannot write."
@@ -2565,6 +2565,20 @@ impl EpiGraphMcpFull {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::challenges::resolve_challenge(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "Withdraw a challenge you filed (state: withdrawn). Only its challenger may, only while it is pending or under_review; a settled verdict stands. Repeating it changes nothing. A challenge you cannot see answers as a nonexistent one. Returns {challenge_id, claim_id, state, resolved_by, resolved_at, resolution_details}."
+    )]
+    async fn withdraw_challenge(
+        &self,
+        Parameters(params): Parameters<WithdrawChallengeParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        self.reject_if_read_only()?;
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::challenges::withdraw_challenge(self, viewer, params, auth).await
     }
 
     // ── Events (2 tools) ──

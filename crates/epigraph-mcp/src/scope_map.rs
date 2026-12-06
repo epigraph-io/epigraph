@@ -164,6 +164,9 @@ mod tests {
         // The claim owner's resolution of a challenge (R-3/R-13): the tool
         // tests call it directly, past the router's scope check.
         assert_eq!(required_scope("resolve_challenge"), Some("claims:write"));
+        // The challenger's withdrawal: the scope that files a challenge, and
+        // the HTTP twin's (`POST /api/v1/challenges/:id/withdraw`).
+        assert_eq!(required_scope("withdraw_challenge"), Some("claims:write"));
         // Retracting one BBA (R-79): the tool tests call it directly too.
         assert_eq!(required_scope("retract_bba"), Some("claims:write"));
         // Un-retracting one BBA (R-103): called directly by its tests too.

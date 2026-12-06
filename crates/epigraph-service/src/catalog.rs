@@ -156,6 +156,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // (ruling R-3): it writes the four resolution columns of a challenge
     // through migration 168's definer, as the calling principal.
     ("resolve_challenge", "claims:write"),
+    // The challenger's twin of `POST /api/v1/challenges/:id/withdraw`: the
+    // same scope that files a challenge (`challenge_claim`).
+    ("withdraw_challenge", "claims:write"),
     ("create_frame", "claims:write"),
     ("create_perspective", "claims:write"),
     ("decide_match_candidate", "claims:write"),

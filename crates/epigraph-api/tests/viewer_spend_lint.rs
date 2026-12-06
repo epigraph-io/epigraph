@@ -437,6 +437,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "resolve_challenge",
         &["ChallengeRepository::resolve_as_claim_owner"],
     ),
+    // no SQL: `ChallengeWithdrawal::decide` classifies the row the handler
+    // read through its viewer (`ChallengeRepository::get`) against the
+    // caller. The read and the `{WRITABLE}`-spliced withdrawal both take the
+    // viewer.
+    (
+        "challenge.rs",
+        "withdraw_challenge",
+        &["ChallengeWithdrawal::decide"],
+    ),
     // write: claim_visibility.rs (docs/tenancy/claim-visibility-controls.md).
     // The publicize and share handlers hand their viewer to
     // `epigraph_engine::visibility_act` (the act plus the moved claims'

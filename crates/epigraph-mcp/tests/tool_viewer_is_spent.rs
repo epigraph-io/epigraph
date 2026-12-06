@@ -922,6 +922,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
         ],
     ),
+    // opener: `claim_helper::begin_author_stamped_tx`. The read
+    // (`ChallengeRepository::get`) and the write
+    // (`ChallengeRepository::withdraw_as_challenger`, `{WRITABLE}`-spliced)
+    // both spend the viewer.
+    (
+        "challenges.rs",
+        "withdraw_challenge",
+        &["claim_helper::begin_author_stamped_tx"],
+    ),
     // no SQL: `submission_evidence` builds the submission's evidence row in memory and signs it
     // with the server's key (the server is handed over for its signer); it reads nothing.
     (

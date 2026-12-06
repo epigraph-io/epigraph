@@ -72,6 +72,44 @@ impl ChallengeAdmission {
     }
 }
 
+/// What a WITHDRAWAL of a challenge the caller can read comes to, per
+/// migration 170's withdrawal rule: only the challenger itself
+/// (`challenger_id` = the caller) withdraws, and only an unresolved
+/// (`pending` / `under_review`) challenge; a settled verdict stands.
+///
+/// The transports decide this BEFORE the UPDATE so each refusal is named;
+/// 170's guard applies the same two rules to the UPDATE itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeWithdrawal {
+    /// The challenger, on an unresolved challenge: withdraw it.
+    Withdraw,
+    /// The challenger, on a challenge it already withdrew: nothing to change.
+    AlreadyWithdrawn,
+    /// The caller did not file this challenge (another agent did, or none is
+    /// recorded). Refused whatever the state, so the answer does not vary
+    /// with it.
+    NotChallenger,
+    /// The challenger, on a settled (`accepted` / `rejected`) challenge: the
+    /// claim owner's verdict stands. Refused.
+    Settled,
+}
+
+impl ChallengeWithdrawal {
+    /// The rule, from the row's `challenger_id` and `state` and the caller.
+    /// Plain equality: a NULL challenger matches no caller.
+    #[must_use]
+    pub fn decide(challenger_id: Option<Uuid>, state: &str, caller: Uuid) -> Self {
+        if challenger_id != Some(caller) {
+            return Self::NotChallenger;
+        }
+        match state {
+            "pending" | "under_review" => Self::Withdraw,
+            "withdrawn" => Self::AlreadyWithdrawn,
+            _ => Self::Settled,
+        }
+    }
+}
+
 pub struct ChallengeRepository;
 
 impl ChallengeRepository {
@@ -351,6 +389,53 @@ impl ChallengeRepository {
         Ok(())
     }
 
+    /// WITHDRAW a challenge as its CHALLENGER (migration 170's withdrawal
+    /// rule): `state` -> `withdrawn`, from `pending` or `under_review`, with
+    /// `resolved_by`, `resolved_at` and `resolution_details` unchanged. It is
+    /// the one change of the resolution columns an application session may make
+    /// by plain SQL.
+    ///
+    /// The transports decide first, by name, with [`ChallengeWithdrawal`] over
+    /// the row [`Self::get`] reads on the same stamped transaction: a row the
+    /// caller cannot read is "not found", a caller that is not the challenger
+    /// and a settled challenge are refused. This statement is what writes, and
+    /// 170's guard re-checks both rules against the SESSION principal, so a
+    /// transport that skipped the preflight would still be refused (`42501`,
+    /// CR07).
+    ///
+    /// Run it on the STAMPED transaction of the request
+    /// (`ScopedPool::begin_as`). The `{WRITABLE}` predicate and 077's row
+    /// security both keep it to rows of a group the caller writes.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the row was withdrawn. `false` when no row matched: the
+    /// challenge is not (or no longer) unresolved, or the caller does not write
+    /// the row's owning group (an insider challenger whose membership ended).
+    ///
+    /// # Errors
+    ///
+    /// `DbError::QueryFailed` with SQLSTATE `42501` when 170's guard refuses
+    /// (CR07: the session principal is not the challenger); any other database
+    /// error as usual.
+    pub async fn withdraw_as_challenger<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        challenge_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice_write(
+            "UPDATE challenges SET state = 'withdrawn' \
+             WHERE id = $1 AND state IN ('pending', 'under_review') \
+             /* {WRITABLE:challenges} */",
+            2,
+        );
+        let mut q = sqlx::query(&sql).bind(challenge_id);
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        Ok(q.execute(executor).await?.rows_affected() == 1)
+    }
+
     /// Insert a gap-originated challenge with event emission.
     pub async fn insert_gap_challenge(
         pool: &PgPool,
@@ -457,6 +542,62 @@ mod admission_tests {
                 ChallengeAdmission::decide(false, vis, Some(g)),
                 ChallengeAdmission::NotWriter,
                 "{vis}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod withdrawal_tests {
+    use super::ChallengeWithdrawal;
+    use uuid::Uuid;
+
+    #[test]
+    fn the_challenger_withdraws_only_an_unresolved_challenge() {
+        let me = Uuid::new_v4();
+        for state in ["pending", "under_review"] {
+            assert_eq!(
+                ChallengeWithdrawal::decide(Some(me), state, me),
+                ChallengeWithdrawal::Withdraw,
+                "{state}"
+            );
+        }
+        for state in ["accepted", "rejected"] {
+            assert_eq!(
+                ChallengeWithdrawal::decide(Some(me), state, me),
+                ChallengeWithdrawal::Settled,
+                "{state}: a settled verdict stands"
+            );
+        }
+        assert_eq!(
+            ChallengeWithdrawal::decide(Some(me), "withdrawn", me),
+            ChallengeWithdrawal::AlreadyWithdrawn
+        );
+    }
+
+    /// Anyone but the challenger is refused in every state, a withdrawn one
+    /// included, and a challenge with no recorded challenger is nobody's to
+    /// withdraw.
+    #[test]
+    fn nobody_but_the_challenger_withdraws_in_any_state() {
+        let me = Uuid::new_v4();
+        let them = Uuid::new_v4();
+        for state in [
+            "pending",
+            "under_review",
+            "accepted",
+            "rejected",
+            "withdrawn",
+        ] {
+            assert_eq!(
+                ChallengeWithdrawal::decide(Some(them), state, me),
+                ChallengeWithdrawal::NotChallenger,
+                "{state}"
+            );
+            assert_eq!(
+                ChallengeWithdrawal::decide(None, state, me),
+                ChallengeWithdrawal::NotChallenger,
+                "{state}: a NULL challenger matches no caller"
             );
         }
     }
