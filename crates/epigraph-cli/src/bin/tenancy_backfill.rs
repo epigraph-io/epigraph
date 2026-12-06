@@ -2962,6 +2962,16 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_admit_pending_passkey_enrollment", 387),
     ("epigraph_passkey_enrollments_guard_insert_pending", 387),
     ("epigraph_person_authenticators_guard_insert_pending", 387),
+    // 401 (backlog 8773a687), the frame-tier enqueue trigger on `frames`: it
+    // reads `mass_functions` and `claims` (FORCEd; admitted whatever the
+    // row's tenancy by `epigraph_definer_bypass()`, the owner) and writes the
+    // queue, on which the application role holds no privilege. Under a
+    // non-superuser owner without the maintenance grants every write of a
+    // frame's belief tier is refused 42501 (loud); under a non-member owner
+    // with them it reads only the rows the writer's session sees and queues
+    // a subset of the frame's claims (quiet: the rest keep a stale cache, and
+    // `epigraph-operator frame-belief-profile` refuses the write).
+    ("epigraph_enqueue_belief_recompute_frame", 401),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4490,6 +4500,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_admit_pending_passkey_enrollment",
         "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb)",
         true,
+    ),
+    // 401: the frame-tier enqueue trigger. Fired by its trigger on every
+    // role's frame writes (a trigger's firing checks no EXECUTE); no role
+    // calls it, and EXECUTE is revoked from PUBLIC.
+    (
+        "epigraph_enqueue_belief_recompute_frame",
+        "public.epigraph_enqueue_belief_recompute_frame()",
+        false,
     ),
 ];
 

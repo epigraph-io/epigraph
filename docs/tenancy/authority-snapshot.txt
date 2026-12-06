@@ -144,6 +144,7 @@ function | epigraph_end_role_assignment(p_id uuid, p_reason text) | owner=epigra
 function | epigraph_end_role_assignment(p_id uuid, p_reason text, p_act uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=fd3e5b5bbc2ab802a41afeb13600dac1 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_enqueue_belief_recompute_bbas() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=231000c014ad037aa80c340ee8b1d121 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_enqueue_belief_recompute_edges() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=35225f9fc58289392573bb39c18f65c6 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_enqueue_belief_recompute_frame() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=3538387e9c036543ce933f635598e7ff | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_enqueue_claim_embedding() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=3221cb7fcb30388b2bc31e6c23d3f3ba | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_enrollment_anchor(p_enrollment uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=26c5b85fb86d65262ca92e88ab9e44e2 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_enrollment_for_ceremony(p_enrollment uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=c98e32b1105f75379f98536520842534 | config=search_path=public, pg_temp | public_execute=false
@@ -1076,6 +1077,7 @@ grant | function | epigraph_end_role_assignment(p_id uuid, p_reason text) | epig
 grant | function | epigraph_end_role_assignment(p_id uuid, p_reason text, p_act uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_enqueue_belief_recompute_bbas() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_enqueue_belief_recompute_edges() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_enqueue_belief_recompute_frame() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_enqueue_claim_embedding() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_enrollment_anchor(p_enrollment uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_enrollment_anchor(p_enrollment uuid) | epigraph_maintenance | EXECUTE

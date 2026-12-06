@@ -1,5 +1,6 @@
--- Migration 401: the database refuses an invalid belief-profile override
--- (backlog 8773a687).
+-- Migration 401: the database refuses an invalid belief-profile override, and
+-- a change to a frame's belief tier queues the frame's cached beliefs for a
+-- recompute (backlog 8773a687; ruling a2162099 on backlog 4d14e902).
 --
 -- ===================================================================
 -- 1. WHY
@@ -14,6 +15,14 @@
 -- stopped a raw SQL write (an operator's `UPDATE frames ...`, a fixture, a
 -- frame or perspective owner's own session under 117's owner-scoped UPDATE)
 -- from storing one, and it then stayed silently inert at every read.
+--
+-- A change of a frame's belief tier is also a cache event: `claims.belief`
+-- and its siblings are folded under the served profile WITH the owner
+-- frame's tier, so a frame override write leaves every cache folded on that
+-- frame stale. The operator ruled (a2162099, on 4d14e902): an override write
+-- must schedule the affected frame's recompute in the same act. 386's queue
+-- covered BBA and edge writes only and named `frames.properties` as NOT
+-- COVERED.
 --
 -- ===================================================================
 -- 2. WHAT
@@ -59,6 +68,29 @@
 --     is not checked, so a row that holds an invalid object from before 401
 --     can still have its other keys written; the object itself can only be
 --     replaced by a valid one or removed.
+-- (d) `public.epigraph_enqueue_belief_recompute_frame()`: AFTER UPDATE OF
+--     properties on `frames`, per row, when the frame's belief tier changed:
+--     `belief_profile`, `intra_evidence_locality_factor` or
+--     `evidence_type_weights` (the three keys
+--     `epigraph_engine::belief_profile::FrameTier` reads; KEEP IN STEP).
+--     It queues, in the writer's transaction, every claim with a BBA on the
+--     frame and every claim whose cache records the frame
+--     (`claims.belief_frame_id`): the owner frame a recompute folds on is
+--     one of a claim's BBA frames, so these are every cache the tier moves.
+--     Reason `frame_profile` (386's reason check is widened to admit it).
+--     A new frame has no claim; a perspective's tier never reaches the
+--     shared cache (lens reads only), so neither queues anything.
+--     SECURITY DEFINER, owner `epigraph_maintenance` (386's, for the same
+--     reason: the application role holds no privilege on the queue), path
+--     `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC.
+--
+-- VOLUME: a world frame (`binary_truth`) carries a BBA of nearly every
+-- claim, so a change of its tier queues nearly the corpus, one row per
+-- claim, in the writer's one statement. That is what the ruling asks (every
+-- such cache is stale); the operator verb `epigraph-operator
+-- frame-belief-profile` prints the count in its dry run and wants it
+-- confirmed.
+--
 -- ===================================================================
 -- 3. DEPLOY AND UNDO
 -- ===================================================================
@@ -76,8 +108,10 @@
 -- The migration prints the two counts as a NOTICE.
 --
 -- LOCK BUDGET: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `frames` and
--- `perspectives` (blocks writes, not reads) for the catalog update only;
--- `lock_timeout` makes a busy table fail this migration fast (re-run it).
+-- `perspectives`; the reason check swap takes ACCESS EXCLUSIVE on
+-- `belief_recompute_queue` (every BBA and edge write enqueues there) and
+-- re-checks its rows. `lock_timeout` makes a busy table fail this migration
+-- fast (re-run it).
 --
 -- Undo: docs/runbooks/401-undo.sql.
 
@@ -399,6 +433,56 @@ CREATE TRIGGER frames_belief_profile_override_guard
 CREATE TRIGGER perspectives_belief_profile_override_guard
     BEFORE INSERT OR UPDATE OF properties ON public.perspectives
     FOR EACH ROW EXECUTE FUNCTION public.epigraph_belief_profile_override_guard();
+
+-- ===================================================================
+-- (d) THE ENQUEUE ON A FRAME'S BELIEF TIER
+-- ===================================================================
+ALTER TABLE public.belief_recompute_queue
+    DROP CONSTRAINT belief_recompute_queue_reason_known,
+    ADD CONSTRAINT belief_recompute_queue_reason_known
+        CHECK (reason IN ('mass_function', 'edge', 'operator', 'frame_profile'));
+
+CREATE FUNCTION public.epigraph_enqueue_belief_recompute_frame()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    -- Every cache the frame's tier moves (section 2 (d)). A plain INSERT,
+    -- never an upsert (386, section 3).
+    INSERT INTO public.belief_recompute_queue (claim_id, reason, enqueued_at)
+    SELECT d.claim_id, 'frame_profile', pg_catalog.clock_timestamp()
+      FROM (SELECT mf.claim_id FROM public.mass_functions mf WHERE mf.frame_id = NEW.id
+            UNION
+            SELECT c.id FROM public.claims c WHERE c.belief_frame_id = NEW.id) d;
+    RETURN NULL;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_enqueue_belief_recompute_frame() FROM PUBLIC;
+COMMENT ON FUNCTION public.epigraph_enqueue_belief_recompute_frame() IS
+    'Migration 401: AFTER UPDATE OF properties on frames when the frame''s belief tier '
+    '(belief_profile, intra_evidence_locality_factor, evidence_type_weights) changed; '
+    'queues every claim with a BBA on the frame or whose cache records it, reason '
+    'frame_profile.';
+
+-- KEEP IN STEP with `epigraph_engine::belief_profile::FrameTier`'s keys.
+CREATE TRIGGER frames_enqueue_belief_recompute_profile
+    AFTER UPDATE OF properties ON public.frames
+    FOR EACH ROW
+    WHEN ((OLD.properties -> 'belief_profile') IS DISTINCT FROM (NEW.properties -> 'belief_profile')
+       OR (OLD.properties -> 'intra_evidence_locality_factor')
+              IS DISTINCT FROM (NEW.properties -> 'intra_evidence_locality_factor')
+       OR (OLD.properties -> 'evidence_type_weights')
+              IS DISTINCT FROM (NEW.properties -> 'evidence_type_weights'))
+    EXECUTE FUNCTION public.epigraph_enqueue_belief_recompute_frame();
+
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
+        EXECUTE 'ALTER FUNCTION public.epigraph_enqueue_belief_recompute_frame() '
+                'OWNER TO epigraph_maintenance';
+    ELSE
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 401 frame '
+                     'enqueue runs as its creator.';
+    END IF;
+END $$;
 
 -- ===================================================================
 -- ROWS THAT ALREADY HOLD A REFUSED OBJECT (section 3)
