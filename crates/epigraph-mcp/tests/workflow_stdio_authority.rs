@@ -883,6 +883,186 @@ async fn a_stdio_server_without_a_declared_signer_cannot_mutate_any_workflow(poo
     .unwrap_or_else(|e| panic!("CALIBRATION: the declared submitter adds: {}", e.message));
 }
 
+/// The host-keyed (separate-signing-key, "rung 0") identity: the agent's
+/// IDENTITY public key, and the random SIGNING key registered for it.
+const RUNG0_IDENTITY_SEED: u8 = 0x5C;
+const RUNG0_SIGNING_SEED: u8 = 0x5D;
+/// A server with neither a rung-0 pair nor `--agent-key`.
+const NEITHER_SEED: u8 = 0x5E;
+
+/// A stdio server in the separate-signing-key mode (`main::select_signer`
+/// rung 0), built as `main`'s stdio path builds it: the identity is
+/// registered for the signing key the way a keyed host registers it (migration
+/// 161's `epigraph_register_agent_identity`, on the attestor role), the boot
+/// check (`signing_identity::check_signing_key`) admits the pair, and the
+/// server signs with the signing key and is named by the identity key. Rung 0
+/// selects `identity_declared = true` (bin unit test
+/// `separate_keys_sign_with_the_signing_key_and_name_the_identity`), so
+/// `main` does NOT mark it generated; this fixture repeats that composition
+/// (it cannot run `main`).
+/// No `--agent-key`: `select_signer` refuses one beside the pair. Returns the
+/// server and the agent registered under the identity key.
+async fn rung0_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
+    use epigraph_db::{AgentIdentityRepository, IdentityRegistration, PromptFile};
+    let identity = epigraph_crypto::AgentSigner::from_bytes(&[RUNG0_IDENTITY_SEED; 32])
+        .expect("identity key")
+        .public_key();
+    let signing =
+        epigraph_crypto::AgentSigner::from_bytes(&[RUNG0_SIGNING_SEED; 32]).expect("signing key");
+    let reg = IdentityRegistration {
+        identity_pubkey: identity,
+        parent_agent_id: None,
+        model: "test-model-rung0".to_string(),
+        prompt_hash: blake3::hash(&identity).to_hex().to_string(),
+        group_folder: "g-stdio-auth-rung0".to_string(),
+        group_id: None,
+        signing_pubkey: Some(signing.public_key()),
+        identity_md: PromptFile::Absent,
+        global_claude_md: PromptFile::Absent,
+        group_claude_md: PromptFile::Absent,
+        learned_md: PromptFile::Absent,
+        in_prompt: json!({}),
+        runner_version: Some("runner-test".to_string()),
+        host_sha: None,
+    };
+    let registered = fixture::as_role(pool, "epigraph_identity_attestor", |mut conn| async move {
+        let r = AgentIdentityRepository::register(&mut conn, &reg).await;
+        (conn, r)
+    })
+    .await
+    .expect("the attestor registers the identity")
+    .agent_id;
+    let booted =
+        epigraph_mcp::signing_identity::check_signing_key(pool, &identity, &signing.public_key())
+            .await
+            .expect("CALIBRATION: the boot check admits the registered pair");
+    assert_eq!(booted, registered);
+
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let embedder =
+        epigraph_mcp::embed::McpEmbedder::new(plain.clone(), None).with_scoped_pool(scoped.clone());
+    let server = EpiGraphMcpFull::new(plain, signing, embedder, false)
+        .with_scoped_pool(scoped)
+        .with_identity_public_key(identity);
+    (server, registered)
+}
+
+/// The declared-signer gate (backlog a37edb42) on a keyed host's container
+/// server: a stdio `epigraph-mcp` in the separate-signing-key mode (its
+/// host-computed identity key plus its own registered signing key, no
+/// `--agent-key`) IS a declared signer, so it writes workflows on stdio:
+///
+/// * its agent is the one registered under the identity key (no agent is
+///   keyed by the signing key), and its stdio ingest records that agent as
+///   the lineage's submitter;
+/// * every stdio mutation tool (`add_step`, `delete_step`,
+///   `improve_workflow_hierarchy`, `evolve_step`, `deprecate_workflow`) is
+///   admitted on that lineage, each recorded as one `workflows.caller_write`
+///   row with `arm = "submitter"`, `transport = "stdio"` and the identity
+///   agent as `acting_agent`. FAILS if the gate refuses this server: every
+///   tool answers with the declared-signer refusal.
+///
+/// And a server with NEITHER (no rung-0 pair and no `--agent-key`, so `main`
+/// marks its per-process agent generated) is still refused every mutation of
+/// its own lineage, with the declared-signer rule's text and nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stdio_server_with_a_host_keyed_identity_passes_the_declared_signer_gate(pool: PgPool) {
+    let (server, agent) = rung0_server(&pool).await;
+    let viewer = tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("the rung-0 stdio viewer");
+    assert_eq!(
+        common::stdio_agent(&server).await,
+        agent,
+        "the stdio agent is the identity's"
+    );
+    let signing_key = epigraph_crypto::AgentSigner::from_bytes(&[RUNG0_SIGNING_SEED; 32])
+        .expect("signing key")
+        .public_key();
+    let keyed_by_signing: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM agents WHERE public_key = $1")
+            .bind(signing_key.as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("agents keyed by the signing key");
+    assert_eq!(keyed_by_signing, 0, "no agent is keyed by the signing key");
+
+    let name = "stdio-auth-rung0";
+    ingest_public(&pool, &server, &viewer, name).await;
+    let submitter: Option<String> = sqlx::query_scalar(
+        "SELECT metadata->>'epigraph_submitted_by' FROM workflows WHERE canonical_name = $1",
+    )
+    .bind(name)
+    .fetch_one(&pool)
+    .await
+    .expect("the submitter");
+    assert_eq!(
+        submitter,
+        Some(agent.to_string()),
+        "the rung-0 ingest records the identity agent"
+    );
+
+    let outcomes = every_tool(&pool, &server, &viewer, name, "rung0", None).await;
+    let refused: Vec<(&str, &String)> = outcomes
+        .iter()
+        .filter_map(|(tool, outcome)| outcome.as_ref().map(|m| (*tool, m)))
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "a host-keyed stdio server must pass the declared-signer gate; refused: {refused:?}"
+    );
+    let records: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT details FROM security_events WHERE event_type = 'workflows.caller_write' \
+          AND details->>'acting_agent' = $1 ORDER BY created_at",
+    )
+    .bind(agent.to_string())
+    .fetch_all(&pool)
+    .await
+    .expect("caller writes");
+    let actions: Vec<&str> = records
+        .iter()
+        .map(|r| r["action"].as_str().expect("action"))
+        .collect();
+    // `improve_workflow_hierarchy` mints the next generation, recorded
+    // against its lineage head as `workflow_ingest`.
+    for action in [
+        "add_step",
+        "delete_step",
+        "workflow_ingest",
+        "evolve_step",
+        "deprecate_workflow",
+    ] {
+        assert!(
+            actions.contains(&action),
+            "{action}: its write is recorded; recorded actions: {actions:?}"
+        );
+    }
+    for record in &records {
+        assert_eq!(record["arm"], "submitter", "{record}");
+        assert_eq!(record["transport"], "stdio", "{record}");
+        assert!(
+            record["client_id"].is_null() && record["token_jti"].is_null(),
+            "{record}"
+        );
+    }
+
+    // NEITHER: the per-process agent `main` builds without a rung-0 pair or
+    // `--agent-key`. Creating its own lineage stays open; mutating it is not.
+    let neither = app_role_server(&pool, NEITHER_SEED)
+        .await
+        .with_generated_signer_identity();
+    let (neither_viewer, neither_agent) = stdio(&pool, &neither, NEITHER_SEED).await;
+    assert_ne!(neither_agent, agent);
+    let own = "stdio-auth-neither-own";
+    ingest_public(&pool, &neither, &neither_viewer, own).await;
+    refused_for_no_declared_signer(&pool, &neither, &neither_viewer, own, "neither", true).await;
+}
+
 /// A stdio server whose ONE pool holds a single connection: its plain pool
 /// is the scoped pool's own, as `main.rs` builds it (`server.pool` is
 /// `scoped.inner()`), on the application role.
