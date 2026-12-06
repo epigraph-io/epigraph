@@ -499,6 +499,46 @@ async fn alternative_sets_twin_returns_the_tool_candidates_for_member_and_strang
     )
     .await;
     assert_eq!(bad_request_message(status, &body), refused.message);
+
+    // A `min_pair_strength` outside [0.0, 1.0] (backlog 41cd11dd / f489f694):
+    // the tool refuses it with invalid_params and the route answers 400 with
+    // the same text. A query string carries NaN and inf, so both are driven.
+    // It used to be clamped on both surfaces.
+    for (v, query) in [
+        (1.5, "1.5"),
+        (-0.1, "-0.1"),
+        (f64::NAN, "NaN"),
+        (f64::INFINITY, "inf"),
+    ] {
+        let refused = tools::alternative_sets::suggest_alternative_sets(
+            &server,
+            &viewer,
+            tools::alternative_sets::SuggestAlternativeSetsParams {
+                target_claim_id: None,
+                min_pair_strength: v,
+                exclude_settled: true,
+                surface_reconsiderations: false,
+            },
+        )
+        .await
+        .expect_err("an out-of-range min_pair_strength");
+        let (status, body) = get(
+            &router,
+            &format!("/api/v1/alternative-sets/suggestions?min_pair_strength={query}"),
+            &bearer(member, &["claims:read"]),
+        )
+        .await;
+        assert_eq!(
+            bad_request_message(status, &body),
+            refused.message,
+            "min_pair_strength={query}"
+        );
+        assert!(
+            refused.message.contains("min_pair_strength"),
+            "{}",
+            refused.message
+        );
+    }
 }
 
 // ── the scope every twin requires ──────────────────────────────────────────
