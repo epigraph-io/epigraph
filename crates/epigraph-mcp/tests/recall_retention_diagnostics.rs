@@ -14,7 +14,11 @@
 //!   changes neither `results` nor whether `historical` is served;
 //! - a retired claim the caller cannot read is neither counted nor named, on
 //!   the application role (row security) and on a superuser connection,
-//!   where the viewer predicate alone holds the line.
+//!   where the viewer predicate alone holds the line;
+//! - `current` is the hybrid pool's well-matched count on the hybrid path and
+//!   the page's claims on the embedder-down fallback, and `saturated` is set
+//!   whenever either side of the ceiling was cut by a cap (a saturated pool,
+//!   a full fallback page), not only when a historical leg was.
 //!
 //! `RecallParams` is built with `serde_json::from_value`, so this file
 //! compiles on a tree without the flag and each failure there is behavioural.
@@ -27,6 +31,7 @@ mod common;
 use common::build_scoped_test_server;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_mcp::tools::memory::__test_only::recall_with_pgvec;
 use epigraph_mcp::tools::memory::recall;
 use epigraph_mcp::EpiGraphMcpFull;
 use serde_json::{json, Value};
@@ -299,4 +304,203 @@ async fn unreadable_evicted_claims_are_not_counted_on_the_app_role(pool: PgPool)
 async fn unreadable_evicted_claims_are_not_counted_by_the_viewer_predicate(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     assert_unreadable_evicted_claims_are_not_counted(&pool, &server).await;
+}
+
+/// A unit vector along dim 0: the query vector, and the embedding of every
+/// embedded claim below, so each is a dense match at similarity 1.
+fn axis_pgvec() -> String {
+    let mut v: Vec<String> = vec!["0.0".to_string(); 1536];
+    v[0] = "1.0".to_string();
+    format!("[{}]", v.join(","))
+}
+
+/// `recall` on the hybrid path, with `axis_pgvec` as the query vector.
+async fn hybrid_envelope(server: &EpiGraphMcpFull, viewer: &Viewer, p: Value) -> Value {
+    let out = recall_with_pgvec(server, viewer, params(p), Some(axis_pgvec()))
+        .await
+        .expect("recall");
+    let text = out
+        .content
+        .iter()
+        .find_map(|c| c.as_text().map(|t| t.text.clone()))
+        .expect("text content");
+    serde_json::from_str(&text).expect("recall envelope")
+}
+
+/// `n` public claims `"{prefix} {i}"`, embedded along `axis_pgvec` when
+/// `embedded`, retired when `retired`.
+async fn bulk_claims(
+    pool: &PgPool,
+    agent: Uuid,
+    prefix: &str,
+    n: i32,
+    embedded: bool,
+    retired: bool,
+) {
+    let world = fixture::world_group(pool).await;
+    let embedding = embedded.then(axis_pgvec);
+    sqlx::query(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, embedding) \
+         SELECT $1 || ' ' || g, sha256(($1 || ' ' || g)::bytea), 0.8, $2, true, 'public', $3, \
+                $4::vector \
+         FROM generate_series(1, $5) AS g",
+    )
+    .bind(prefix)
+    .bind(agent)
+    .bind(world)
+    .bind(embedding)
+    .bind(n)
+    .execute(pool)
+    .await
+    .expect("seed claims");
+    if retired {
+        sqlx::query(
+            "UPDATE claims SET is_current = false, embedding = NULL, updated_at = now() \
+             WHERE content LIKE $1 || ' %'",
+        )
+        .bind(prefix)
+        .execute(pool)
+        .await
+        .expect("retire claims");
+    }
+}
+
+/// The embedder-down fallback has no candidate pool, so `current` is the
+/// page's claims. A one-row page out of three matching current claims
+/// undercounts it, and the diagnostic says so with `saturated`; a page that
+/// holds all three reads both sides in full.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_full_fallback_page_marks_the_ceiling_saturated(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "ret-full-page").await;
+    for i in 0..3 {
+        public_claim(&pool, agent, &format!("quillorb gauge reading {i}")).await;
+    }
+    let old = public_claim(&pool, agent, "quillorb gauge reading withdrawn").await;
+    retire(&pool, old).await;
+    let server = app_role_server(&pool).await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+
+    let full = envelope(
+        &server,
+        &viewer,
+        json!({"query": "quillorb gauge", "min_truth": 0.0, "limit": 10, "retention_diagnostics": true}),
+    )
+    .await;
+    assert_eq!(ids(&full["results"]).len(), 3, "{full}");
+    let d = &full["retention_diagnostics"];
+    assert_eq!(d["n_evicted_relevant"], json!(1), "{d}");
+    let ceiling = d["estimated_retention_ceiling"].as_f64().expect("ceiling");
+    assert!((ceiling - 3.0 / 4.0).abs() < 1e-9, "{d}");
+    assert_eq!(d["saturated"], json!(false), "every row was read: {d}");
+
+    let one = envelope(
+        &server,
+        &viewer,
+        json!({"query": "quillorb gauge", "min_truth": 0.0, "limit": 1, "retention_diagnostics": true}),
+    )
+    .await;
+    assert_eq!(ids(&one["results"]).len(), 1, "{one}");
+    let d = &one["retention_diagnostics"];
+    let ceiling = d["estimated_retention_ceiling"].as_f64().expect("ceiling");
+    assert!(
+        (ceiling - 1.0 / 2.0).abs() < 1e-9,
+        "precondition: the full one-row page undercounts current: {d}"
+    );
+    assert_eq!(
+        d["saturated"],
+        json!(true),
+        "a full fallback page is a capped count, not an exact one: {d}"
+    );
+}
+
+/// On the hybrid path `current` is the pool's well-matched count, the
+/// `n_total_candidates` the response reports, not the page: three matching
+/// current claims behind a one-row page give 3 / (3 + 1).
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_hybrid_ceiling_counts_the_candidate_pool(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "ret-hybrid").await;
+    bulk_claims(&pool, agent, "pellucine drift", 3, true, false).await;
+    bulk_claims(&pool, agent, "pellucine drift retired", 1, false, true).await;
+    let server = app_role_server(&pool).await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+
+    let on = hybrid_envelope(
+        &server,
+        &viewer,
+        json!({"query": "pellucine drift", "min_truth": 0.0, "limit": 1, "retention_diagnostics": true}),
+    )
+    .await;
+    assert_eq!(ids(&on["results"]).len(), 1, "{on}");
+    assert_eq!(on["n_total_candidates"], json!(3), "precondition: {on}");
+    assert_eq!(on["candidate_pool_saturated"], json!(false), "{on}");
+    let d = &on["retention_diagnostics"];
+    assert_eq!(d["n_evicted_relevant"], json!(1), "{d}");
+    let ceiling = d["estimated_retention_ceiling"].as_f64().expect("ceiling");
+    assert!(
+        (ceiling - 3.0 / 4.0).abs() < 1e-9,
+        "current is the pool's count, not the one-row page: {d}"
+    );
+    assert_eq!(d["saturated"], json!(false), "{d}");
+}
+
+/// A saturated hybrid pool undercounts `current`, so the diagnostic is
+/// `saturated` even though neither historical leg hit its cap. The same call
+/// pins that the diagnostic's wider lexical read (200 rows, against 20 for
+/// `include_superseded` alone) leaves `historical` as it was, with more
+/// retired matches than the narrow read takes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_saturated_pool_marks_the_ceiling_saturated(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "ret-pool").await;
+    bulk_claims(&pool, agent, "brontavel sieve", 60, false, false).await;
+    bulk_claims(&pool, agent, "brontavel sieve retired", 25, false, true).await;
+    let server = app_role_server(&pool).await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+
+    let base = json!({"query": "brontavel sieve", "min_truth": 0.0});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        p
+    };
+    let on = hybrid_envelope(
+        &server,
+        &viewer,
+        with(json!({"retention_diagnostics": true})),
+    )
+    .await;
+    assert_eq!(
+        on["candidate_pool_saturated"],
+        json!(true),
+        "precondition: sixty lexical matches saturate the pool: {on}"
+    );
+    let d = &on["retention_diagnostics"];
+    assert_eq!(
+        d["n_evicted_relevant"],
+        json!(25),
+        "precondition: no historical leg is at its cap: {d}"
+    );
+    assert_eq!(
+        d["saturated"],
+        json!(true),
+        "a saturated pool undercounts current, so the ceiling is not exact: {d}"
+    );
+
+    let both = hybrid_envelope(
+        &server,
+        &viewer,
+        with(json!({"retention_diagnostics": true, "include_superseded": true})),
+    )
+    .await;
+    let hist_only =
+        hybrid_envelope(&server, &viewer, with(json!({"include_superseded": true}))).await;
+    assert_eq!(
+        ids(&both["historical"]).len(),
+        10,
+        "precondition: historical is served at its cap: {both}"
+    );
+    assert_eq!(both["historical"], hist_only["historical"]);
+    assert_eq!(ids(&both["results"]), ids(&hist_only["results"]));
 }

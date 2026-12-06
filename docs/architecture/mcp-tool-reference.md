@@ -715,7 +715,14 @@ top_evicted_ids, saturated}`, outside `results`.
     candidate pool), and 1.0 when both are zero.
 - *A lower bound.* The lexical leg reads at most 200 rows and the lineage
   leg is seeded from the page only, so `n_evicted_relevant` is a lower bound.
-  `saturated` is true when a leg returned as many rows as it fetches.
+- *saturated.* True when either side of the ceiling hit a cap, so neither
+  number is exact:
+  - a historical leg returned as many rows as it fetches;
+  - the hybrid pool was saturated (`candidate_pool_saturated`), so `current`
+    undercounts;
+  - on a path with no candidate pool, the page was full (`sql_page_len` equals
+    `limit`) or `offset` was positive, so the page's claims undercount
+    `current`.
 - *Effect on the rest of the response.* `results` and `historical` are
   unchanged by the flag. The audit row records the flag and the ids it
   disclosed.

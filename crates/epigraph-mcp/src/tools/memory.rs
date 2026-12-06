@@ -1414,17 +1414,26 @@ async fn recall_post_embed(
             )
             .await
             .map_err(internal_error)?;
-            let saturated = lineage.len() as i64 >= HISTORICAL_LINEAGE_FETCH
+            // Current relevant claims: the hybrid pool's well-matched count,
+            // the same number `n_total_candidates` reports; on the paths with
+            // no pool (embedder down, hierarchical route), the page's claims.
+            // Either may undercount: the pool when a leg hit its cap, the page
+            // when it is full (more claims match past `limit`) or is not the
+            // first one. That undercount is folded into `saturated` with the
+            // historical legs' own caps, so `saturated: false` means both
+            // sides of the ceiling were read in full.
+            let (current, current_capped) = match candidates {
+                Some(c) => (c.matched.max(0), c.pool_saturated),
+                None => (page_ids.len() as i64, offset > 0 || sql_page_len >= limit),
+            };
+            let saturated = current_capped
+                || lineage.len() as i64 >= HISTORICAL_LINEAGE_FETCH
                 || lexical.len() as i64 >= lexical_fetch;
             let floor = results
                 .iter()
                 .map(|r| r.rrf_score)
                 .fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.min(s))));
             let evicted = merge_historical(&page_ids, lineage, lexical);
-            // Current relevant claims: the hybrid pool's well-matched count,
-            // the same number `n_total_candidates` reports; on the paths with
-            // no pool (embedder down, hierarchical route), the page's claims.
-            let current = candidates.map_or(page_ids.len() as i64, |c| c.matched.max(0));
             let retention =
                 want_retention.then(|| retention_diagnostics(&evicted, current, saturated));
             let historical = include_superseded.then(|| cap_historical(evicted, floor));
@@ -2035,7 +2044,11 @@ struct RetentionDiagnostics {
     estimated_retention_ceiling: f64,
     /// The first [`RETENTION_TOP_IDS`] of them, in `historical` order.
     top_evicted_ids: Vec<String>,
-    /// A leg returned as many rows as it fetches, so more may exist.
+    /// A count behind the diagnostic hit a cap, so neither number is exact:
+    /// a historical leg returned as many rows as it fetches, the hybrid pool
+    /// was saturated (`candidate_pool_saturated`), or, with no candidate
+    /// pool, the page was full or not the first one (its claims undercount
+    /// `current`).
     saturated: bool,
 }
 

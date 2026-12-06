@@ -1147,7 +1147,8 @@ pub struct RecallParams {
                        include_superseded legs), up to 5 of their ids, and current / (current + \
                        evicted), where current is n_total_candidates, or the page's claims on the \
                        lexical fallback (1.0 when both are 0). The count is a lower bound; \
-                       saturated=true when a leg hit its fetch cap. Changes neither results nor \
+                       saturated=true when a count hit a cap (a leg's fetch cap, a saturated \
+                       pool, or a full or offset fallback page). Changes neither results nor \
                        historical. Default false: no key."
     )]
     #[serde(default)]
