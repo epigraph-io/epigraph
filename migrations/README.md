@@ -6578,6 +6578,36 @@ the commit that closes it. No block is open.
   `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **412**: `mass_functions_class_weight_baked` (backlog 71d09b8d, the AD-2 evidence-class slice,
+  shadow-first). Adds `mass_functions.class_weight_baked boolean NOT NULL DEFAULT false`
+  (catalog-only) and flags the rows whose stored masses already carry an evidence-class weight: every
+  `assessment`-slot row (only `/claims/:id/assess` writes that slot), an untyped agent-less,
+  slot-less, perspective-less `discount` row (assess's input before slots; an anonymous
+  `/frames/:id/evidence` input has the same shape), and an untyped agent-less, slot-less,
+  perspective-less unlabelled row on an assess auto-frame (`research_validity`, `paper_validity_*`).
+  The fold (`edge_factor::effective_source_strength_profiled`) reads a flagged row through its untyped
+  chain (stored `source_strength`, else the unknown-type weight) whatever its `evidence_type`, so no
+  class weight of any lens tier reaches it; each row 412 flags is untyped, so its value does not
+  change. The same release stops `build_bba_directed` multiplying the class weight into the masses
+  and has assess record the canonical `evidence_type` (with the class's served weight as
+  `source_strength`), so the fold applies the class weight once and a lens can move it; the repo's
+  upsert clears the flag when it rewrites a flagged row. The UPDATE fires 386's statement trigger,
+  which queues each flagged row's claim for a recompute that rewrites the same values. NOT flagged:
+  `ds_auto` rows written before the single-discount fix (m = c x w, typed, `source_strength` = w,
+  read c x w^2 today): the schema cannot tell them from the raw rows written since, so flagging them
+  is a separate, ruled step (the flagged arm would read them as c x w). Pinned by
+  `epigraph-db/tests/class_weight_baked_migration_412.rs` (the cohorts flagged and the shapes left
+  alone; a written row unflagged; the upsert clears the flag),
+  `epigraph-engine/tests/class_weight_baked_fold.rs` (a lens change of a class weight moves an
+  unflagged row and not a flagged one; a flagged row reads bit for bit as untyped) and
+  `epigraph-api/tests/assess_class_weight_at_fold.rs` (over assess and the cache). Undo:
+  `docs/runbooks/412-undo.sql` (roll the binary back first: it selects the column). **Measure first**:
+  the per-cohort count of the rows 412 flags, split typed and untyped (the query is in the migration
+  header); a typed row in the cohort is the only one whose value 412 changes. **Deploy order:**
+  migrate first (the binary selects the column). New assessments then read `Bel = w x m` where the
+  old route read `0.5 x m'` with `m'` already carrying w, so a new assessment's belief roughly
+  doubles against an old one's on the same inputs. **Applied to throwaway databases only, NOT to any
+  deployed database.**
 
 ## `-- no-transaction` migrations
 
