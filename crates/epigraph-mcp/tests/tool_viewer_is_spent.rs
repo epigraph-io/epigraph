@@ -1635,6 +1635,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "must_own",
         ],
     ),
+    // resolves: `viewer::request_viewer`, the deprecated alias's caller viewer
+    // (the `#[tool]` method has none to hand it, since the retired-date refusal
+    // runs before the caller is resolved); the chain read itself runs on
+    // `read_as(viewer)` in `chain_alias_forward`.
+    (
+        "provenance_chain.rs",
+        "get_provenance_chain_alias",
+        &["viewer::request_viewer"],
+    ),
     // untenanted: `EntityRepository::find_by_name_and_type`, `EntityRepository::get`.
     (
         "rdf.rs",
