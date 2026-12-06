@@ -12,15 +12,20 @@
 //! What is checked, in each file of [`ADOPTERS`] under
 //! `crates/epigraph-api/src/routes/`:
 //!
-//! * no statement both calls `.clamp(` and mentions `limit` (any case), so a
+//! * no expression both bounds a value (`.clamp(`, `.min(`, `.max(`,
+//!   `cmp::min(` or `cmp::max(`) and mentions `limit` (any case), so a
 //!   `MAX_PAGE_LIMIT` bound or a `q.limit` operand both count, including a
 //!   method chain split over several lines;
 //! * no `fn clamp_limit` helper;
 //! * the file names `PageParams` (deleting the clamp is not adopting the rule).
 //!
-//! A statement here is the code between two of `;`, `{` and `}`. Comment lines
-//! are skipped. Static, no database. Other route files are not checked yet:
-//! adopting the rule in one adds it to [`ADOPTERS`].
+//! An expression here is the code between two of `;`, `{` and `}`, or a `,`
+//! outside any parentheses, so a struct literal's `limit` field and its
+//! `offset: x.max(0)` field are judged apart. Comment lines are skipped.
+//! Static, no database. Known gap: a clamp on a variable bound elsewhere
+//! (`if let Some(l) = q.limit { l.clamp(..) }`) does not mention `limit` in
+//! its own expression and is not caught. Other route files are not checked
+//! yet: adopting the rule in one adds it to [`ADOPTERS`].
 
 use std::path::Path;
 
@@ -28,35 +33,51 @@ use std::path::Path;
 /// `PageParams::limit`.
 const ADOPTERS: &[&str] = &["claims.rs", "claims_query.rs", "graph_layout.rs"];
 
-/// A local page-size clamp: `(1-based line of the .clamp( call, statement)`.
+/// Calls that bound a value.
+const BOUNDS: &[&str] = &[".clamp(", ".min(", ".max(", "cmp::min(", "cmp::max("];
+
+/// A local page-size clamp: `(1-based line of the bounding call, expression)`.
 fn local_limit_clamps(src: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let mut stmt = String::new();
-    let mut clamp_lines: Vec<usize> = Vec::new();
-    let mut close = |stmt: &mut String, clamp_lines: &mut Vec<usize>| {
-        if !clamp_lines.is_empty() && stmt.to_ascii_lowercase().contains("limit") {
-            out.push((clamp_lines[0], stmt.trim().to_string()));
+    let mut expr = String::new();
+    let mut bound_lines: Vec<usize> = Vec::new();
+    let mut close = |expr: &mut String, bound_lines: &mut Vec<usize>| {
+        if !bound_lines.is_empty() && expr.to_ascii_lowercase().contains("limit") {
+            out.push((bound_lines[0], expr.trim().to_string()));
         }
-        stmt.clear();
-        clamp_lines.clear();
+        expr.clear();
+        bound_lines.clear();
     };
+    // Parenthesis depth inside the current statement; a `,` at depth 0 ends
+    // an expression (a struct-literal field, a match arm).
+    let mut depth: usize = 0;
     for (i, line) in src.lines().enumerate() {
         if line.trim_start().starts_with("//") {
             continue;
         }
         for c in line.chars() {
-            if matches!(c, ';' | '{' | '}') {
-                close(&mut stmt, &mut clamp_lines);
-            } else {
-                stmt.push(c);
-                if stmt.ends_with(".clamp(") {
-                    clamp_lines.push(i + 1);
+            match c {
+                ';' | '{' | '}' => {
+                    close(&mut expr, &mut bound_lines);
+                    depth = 0;
+                }
+                ',' if depth == 0 => close(&mut expr, &mut bound_lines),
+                _ => {
+                    if c == '(' {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth = depth.saturating_sub(1);
+                    }
+                    expr.push(c);
+                    if BOUNDS.iter().any(|b| expr.ends_with(b)) {
+                        bound_lines.push(i + 1);
+                    }
                 }
             }
         }
-        stmt.push('\n');
+        expr.push('\n');
     }
-    close(&mut stmt, &mut clamp_lines);
+    close(&mut expr, &mut bound_lines);
     out
 }
 
@@ -93,8 +114,9 @@ fn adopters_take_their_page_size_from_page_params() {
     );
 }
 
-/// Calibration: the scanner finds a one-line clamp, a chain split over lines
-/// and a helper body, and ignores comments and clamps of other values.
+/// Calibration: the scanner finds a one-line clamp, a chain split over lines,
+/// a helper body, a `.min(` cap and a `cmp::min(` cap, and ignores comments,
+/// bounds on other values and a struct literal's neighbouring field.
 #[test]
 fn the_scanner_is_not_vacuous() {
     let sample = r"
@@ -112,11 +134,20 @@ fn handler(q: Query) {
 fn helper(limit: Option<i64>, default: i64) -> i64 {
     limit.unwrap_or(default).clamp(1, ATLAS_PAGE_MAX)
 }
+
+fn capped(params: Params) -> Self {
+    let limit = params.limit.unwrap_or(100).min(500);
+    let n = std::cmp::min(q.limit.unwrap_or(100), 500);
+    Self {
+        limit: PageParams { after: None, limit: Some(params.limit) }.limit(20, 100),
+        offset: params.offset.max(0),
+    }
+}
 ";
     let lines: Vec<usize> = local_limit_clamps(sample)
         .into_iter()
         .map(|(l, _)| l)
         .collect();
-    assert_eq!(lines, vec![4, 8, 14]);
+    assert_eq!(lines, vec![4, 8, 14, 18, 19]);
     assert!(local_limit_clamps("let n = p.limit(DEFAULT_LIMIT, MAX_LIMIT);").is_empty());
 }

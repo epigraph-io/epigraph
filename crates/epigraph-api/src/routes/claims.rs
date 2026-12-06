@@ -2006,7 +2006,7 @@ pub async fn list_claim_evidence(
 
 #[derive(Debug, Deserialize)]
 pub struct NeedingEmbeddingsQuery {
-    /// Max claims to return (default 100, max 500)
+    /// Max claims to return (default 100, clamped to `1..=500`)
     pub limit: Option<i64>,
 }
 
@@ -2028,7 +2028,13 @@ pub async fn find_claims_needing_embeddings(
     _admin: crate::middleware::bearer::RequireScopeAdmin,
     Query(params): Query<NeedingEmbeddingsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let limit = params.limit.unwrap_or(100).min(500);
+    // Default 100, max 500, floor 1: a `limit` of 0 or below is served as 1
+    // rather than reaching SQL `LIMIT` (where a negative value is an error).
+    let limit = PageParams {
+        after: None,
+        limit: params.limit,
+    }
+    .limit(100, 500);
     // MAINTENANCE ROUTE, not a content read. A `ViewerExtractor` here would be
     // wrong in the dangerous direction: the caller's group set would decide
     // which rows the embedder is told about, so every claim outside the
