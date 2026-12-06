@@ -962,6 +962,17 @@ fn read_strip_manifest(path: &Path) -> anyhow::Result<Vec<StripLine>> {
             .as_object()
             .cloned()
             .ok_or_else(|| anyhow!("{}:{}: properties", path.display(), n + 2))?;
+        // A strip removes only `deduped_*` keys, so a line naming any other
+        // key is not one it wrote (hand-edited or corrupt): refuse the whole
+        // manifest rather than add arbitrary keys to arbitrary claims.
+        if let Some(k) = properties.keys().find(|k| !k.starts_with("deduped_")) {
+            bail!(
+                "{}:{}: property {k:?} is not a deduped_* key; a strip removes no other key, \
+                 so this manifest was not written by one; nothing was restored",
+                path.display(),
+                n + 2
+            );
+        }
         out.push(StripLine {
             claim,
             labels_before,

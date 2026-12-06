@@ -363,6 +363,36 @@ async fn the_strip_is_exact_idempotent_and_reversible(pool: PgPool) {
         r.show()
     );
 
+    // A manifest line naming a key a strip never removes (hand-edited or
+    // corrupt) refuses the whole reversal: nothing is restored.
+    let stripped = snapshot(&pool).await;
+    let tampered = scratch("tampered.jsonl");
+    let body: Vec<String> = std::fs::read_to_string(&manifest)
+        .expect("manifest")
+        .lines()
+        .map(|l| {
+            let mut v: Value = serde_json::from_str(l).expect("json line");
+            if v["claim_id"] == fx.p3.to_string() {
+                v["properties"]["owner_note"] = json!("not residue");
+            }
+            v.to_string()
+        })
+        .collect();
+    std::fs::write(&tampered, body.join("\n") + "\n").expect("write tampered");
+    let r = run_op(
+        &pool,
+        &[
+            "reverse-legacy-dedup-residue",
+            "--manifest",
+            p(&tampered),
+            "--apply",
+        ],
+    )
+    .await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(r.stderr.contains("is not a deduped_* key"), "{}", r.show());
+    assert_eq!(snapshot(&pool).await, stripped, "a refused reversal wrote");
+
     // A row changed since the strip is held by the reversal.
     sqlx::query(
         "UPDATE claims SET properties = properties || '{\"deduped_by\": \"x\"}' WHERE id = $1",
