@@ -160,6 +160,13 @@ pub enum IngestExecutorError {
     #[error("blank claim content at {path}: claim content must not be empty or whitespace-only")]
     InvalidContent { path: String },
 
+    /// A planned claim's confidence (a step's, which its operations inherit)
+    /// is outside `[0.0, 1.0]`, NaN and infinities included. The error names
+    /// the extraction path (e.g. `"phases[0].steps[1].confidence"`). Raised
+    /// before anything is written; it used to be clamped (backlog 41cd11dd).
+    #[error("{0}")]
+    ConfidenceOutOfRange(epigraph_core::UnitIntervalError),
+
     /// The plan would write a content-less workflow generation: it plans no
     /// claims at all (any generation), or it is a NEW generation (> 0) that
     /// plans no level-2 step claims. Raised before anything is written.

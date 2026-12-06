@@ -2,9 +2,9 @@
 
 use rmcp::model::*;
 
-use crate::errors::{internal_error, parse_uuid, McpError};
+use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
-use crate::types::GetProvenanceParams;
+use crate::types::{GetProvenanceChainParams, GetProvenanceParams};
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +16,50 @@ const DEFAULT_MAX_DEPTH: i32 = 5;
 /// Ceiling on `max_depth`, so a caller cannot ask for an effectively
 /// unbounded walk.
 const MAX_MAX_DEPTH: i32 = 20;
+
+/// `shape="chain"`'s default depth and ceiling: the derivation walk's own
+/// (`ProvenanceChainRepository` clamps to `1..=8` as well).
+const CHAIN_DEFAULT_MAX_DEPTH: u8 = 4;
+const CHAIN_MAX_MAX_DEPTH: u8 = 8;
+
+/// Which response `get_provenance` returns (backlog 20e616ce).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// The bounded lineage bundle (the default).
+    Bundle,
+    /// The derivation chain `{root, nodes, edges, truncated, cycles}`.
+    Chain,
+}
+
+/// Resolve `shape` and check the parameters that depend on it, before any
+/// read: an unknown shape, or `relationships` with the bundle (whose walk has
+/// no relationship filter), is a parameter error rather than a silently
+/// ignored input.
+fn resolve_shape(params: &GetProvenanceParams) -> Result<Shape, McpError> {
+    let shape = match params.shape.as_deref() {
+        None | Some("bundle") => Shape::Bundle,
+        Some("chain") => Shape::Chain,
+        Some(other) => {
+            return Err(invalid_params(format!(
+                "shape must be \"bundle\" or \"chain\", got {other:?}"
+            )))
+        }
+    };
+    if shape == Shape::Bundle && params.relationships.is_some() {
+        return Err(invalid_params(
+            "relationships applies only to shape=\"chain\"; the bundle walks a fixed set of \
+             derivation edges",
+        ));
+    }
+    Ok(shape)
+}
+
+/// `max_depth` for `shape="chain"`: default 4, clamped to `1..=8`.
+fn chain_max_depth(max_depth: Option<i32>) -> u8 {
+    max_depth.map_or(CHAIN_DEFAULT_MAX_DEPTH, |d| {
+        u8::try_from(d.clamp(1, i32::from(CHAIN_MAX_MAX_DEPTH))).unwrap_or(CHAIN_MAX_MAX_DEPTH)
+    })
+}
 
 /// Default cap on claim nodes kept in the bundle.
 ///
@@ -127,6 +171,19 @@ pub async fn get_provenance(
     viewer: &epigraph_db::visibility::Viewer,
     params: GetProvenanceParams,
 ) -> Result<CallToolResult, McpError> {
+    if resolve_shape(&params)? == Shape::Chain {
+        let max_depth = chain_max_depth(params.max_depth);
+        return crate::tools::provenance_chain::chain_response(
+            server,
+            viewer,
+            GetProvenanceChainParams {
+                claim_id: params.claim_id,
+                max_depth: Some(max_depth),
+                relationships: params.relationships,
+            },
+        )
+        .await;
+    }
     let claim_id = parse_uuid(&params.claim_id)?;
     let limits = Limits::from_params(&params);
 
@@ -798,11 +855,66 @@ mod tests {
     ) -> GetProvenanceParams {
         GetProvenanceParams {
             claim_id: uuid(1).to_string(),
+            shape: None,
             max_depth,
+            relationships: None,
             max_nodes,
             max_content_chars,
             max_output_chars,
         }
+    }
+
+    fn shaped(shape: Option<&str>, relationships: Option<Vec<String>>) -> GetProvenanceParams {
+        GetProvenanceParams {
+            shape: shape.map(str::to_string),
+            relationships,
+            ..params(None, None, None, None)
+        }
+    }
+
+    #[test]
+    fn shape_defaults_to_bundle_and_accepts_only_bundle_or_chain() {
+        assert_eq!(resolve_shape(&shaped(None, None)).unwrap(), Shape::Bundle);
+        assert_eq!(
+            resolve_shape(&shaped(Some("bundle"), None)).unwrap(),
+            Shape::Bundle
+        );
+        assert_eq!(
+            resolve_shape(&shaped(Some("chain"), None)).unwrap(),
+            Shape::Chain
+        );
+        for bad in ["", "Chain", "graph"] {
+            let err = resolve_shape(&shaped(Some(bad), None)).expect_err(bad);
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn relationships_are_accepted_with_chain_and_refused_with_bundle() {
+        let rels = Some(vec!["supports".to_string()]);
+        assert_eq!(
+            resolve_shape(&shaped(Some("chain"), rels.clone())).unwrap(),
+            Shape::Chain
+        );
+        for shape in [None, Some("bundle")] {
+            let err =
+                resolve_shape(&shaped(shape, rels.clone())).expect_err("bundle + relationships");
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
+            assert!(err.message.contains("relationships"), "{err:?}");
+        }
+    }
+
+    /// The chain keeps its own depth range (default 4, 1..=8); the bundle's
+    /// (default 5, 1..=20) is pinned in `caller_caps_are_defaulted_and_clamped_into_range`.
+    #[test]
+    fn chain_max_depth_defaults_to_4_and_clamps_to_1_through_8() {
+        assert_eq!(chain_max_depth(None), 4);
+        assert_eq!(chain_max_depth(Some(0)), 1);
+        assert_eq!(chain_max_depth(Some(-3)), 1);
+        assert_eq!(chain_max_depth(Some(6)), 6);
+        assert_eq!(chain_max_depth(Some(9)), 8);
+        assert_eq!(chain_max_depth(Some(20)), 8);
+        assert_eq!(chain_max_depth(Some(i32::MAX)), 8);
     }
 
     /// The applied caps, as the bundle echoes them in `limits`.

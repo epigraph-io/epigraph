@@ -48,8 +48,44 @@
 //!
 //! The bypass sits in [`decide`], the one function every gated write path
 //! (`submit_claim`, `batch_submit_claims` through it, `memorize`) calls, and
-//! `labels` is a required argument there. No HTTP claim-write route runs this
-//! gate, so there is nothing to bypass on that transport.
+//! `labels` is a required argument there.
+//!
+//! # The gate is MCP policy (backlog 9cd904df)
+//!
+//! `POST /api/v1/claims` is a deliberate raw write surface, by the decision
+//! recorded under backlog 9cd904df (the "Transport contract" on the API
+//! crate's `routes::claims::create_claim`): it runs no novelty gate and
+//! no calibrated truth seeding, and deduplicates only on the exact
+//! `(content_hash, agent_id)`. The gate is MCP policy; a client that wants it
+//! over HTTP applies it itself. So there is nothing to bypass on that
+//! transport, and an HTTP insert of a paraphrase is the documented contract,
+//! not a gap in this module.
+//!
+//! # Outcomes: the corroboration contract
+//!
+//! A submission the exact-resubmit probe did not answer ends in one of these:
+//!
+//! - **corroborate**: `dist < novelty_threshold` and the caller may attach to
+//!   the match in the audience it asked for. No claim row is written; the
+//!   submission's evidence row, its BBA and an `AUTHORED` edge marked
+//!   `corroboration: true` land on the existing claim ([`corroborate`]), and
+//!   the response carries `deduplicated.by = "novelty_gate"` and
+//!   `corroboration {claim_id, evidence_id}`. The matched claim's
+//!   `truth_value`, labels and content stay its owner's.
+//! - **flagged insert**: `novelty_threshold <= dist < 0.15` inserts the claim
+//!   with a `near-duplicate` label. A match within `novelty_threshold` the
+//!   caller may not attach to (`corroboration.refused` says why) inserts the
+//!   caller's own claim too, labelled only when its readers can read the match
+//!   ([`neighbour_covers_write`]).
+//! - **insert with `gate_skipped`**: the embedder or the neighbour read
+//!   failed, so the gate failed open and the response reports
+//!   `gate_skipped {reason}` ([`GateSkip`]).
+//!
+//! Anything else is a plain insert. Corroborate is the answer to the
+//! cross-agent loss backlog 1d462f08 recorded: the gate used to drop a second
+//! agent's paraphrase with nothing written, losing the independent
+//! corroboration a Dempster-Shafer belief is built to count; that evidence now
+//! counts on the existing claim.
 
 use epigraph_db::{ClaimRepository, EvidenceRepository, NearestClaimHit};
 use uuid::Uuid;
@@ -147,8 +183,174 @@ pub enum GateSkip {
     NearestQueryFailed,
 }
 
+/// How the write path classified one submission, as its AUTHORED edge records
+/// it under `properties.novelty_band` (backlog c9e81bb0). `memory_health_stats`
+/// aggregates these per agent and window, so no table of its own is needed:
+/// every `submit_claim` / `memorize` submission already writes exactly one
+/// AUTHORED edge.
+///
+/// The three gated insert bands are measured against the nearest claim the
+/// EDGE'S READERS can read, not the caller's nearest
+/// ([`GateTelemetry::of_verdict`]): the edge has the inserted claim's
+/// audience, and a band or distance taken from a claim outside it would tell
+/// that audience a claim they may not read lies near this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoveltyBand {
+    /// The gate ran, and the nearest claim the edge's readers can read is at
+    /// least [`NEAR_DUPLICATE_BAND`] away, or the gate found none: inserted.
+    Fresh,
+    /// The gate ran, and the nearest claim the edge's readers can read is
+    /// inside the near-duplicate band (at or above the threshold, below
+    /// [`NEAR_DUPLICATE_BAND`]): inserted.
+    NearDuplicate,
+    /// The gate ran, and the nearest claim the edge's readers can read is a
+    /// semantic duplicate (below the threshold), yet the caller's own claim was
+    /// inserted: its corroboration was refused
+    /// ([`CorroborationOutcome::Refused`]).
+    DuplicateInserted,
+    /// The gate matched a semantic duplicate and the submission corroborated
+    /// it: no claim was inserted. Written on the corroboration's AUTHORED
+    /// edge by [`corroborate`].
+    Corroborated,
+    /// The content-hash probe found the caller's own claim with this exact
+    /// content, so the gate did not run.
+    ExactResubmit,
+    /// The gate could not run ([`GateSkip`]): inserted unchecked.
+    Skipped,
+}
+
+impl NoveltyBand {
+    /// The stored spelling, as `properties.novelty_band` carries it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::NearDuplicate => "near_duplicate",
+            Self::DuplicateInserted => "duplicate_inserted",
+            Self::Corroborated => "corroborated",
+            Self::ExactResubmit => "exact_resubmit",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// One submission's gate outcome, recorded on its AUTHORED edge
+/// ([`Self::properties`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateTelemetry {
+    /// How the submission was classified.
+    pub band: NoveltyBand,
+    /// The cosine distance to the nearest claim the edge's readers can read,
+    /// when the gate ran and found one ([`Self::of_verdict`]).
+    pub nearest_distance: Option<f64>,
+    /// Why the gate did not run, for [`NoveltyBand::Skipped`].
+    pub gate_skipped: Option<GateSkip>,
+}
+
+impl GateTelemetry {
+    /// The content-hash probe hit: no gate.
+    #[must_use]
+    pub const fn exact_resubmit() -> Self {
+        Self {
+            band: NoveltyBand::ExactResubmit,
+            nearest_distance: None,
+            gate_skipped: None,
+        }
+    }
+
+    /// The gate could not run.
+    #[must_use]
+    pub const fn skipped(skip: GateSkip) -> Self {
+        Self {
+            band: NoveltyBand::Skipped,
+            nearest_distance: None,
+            gate_skipped: Some(skip),
+        }
+    }
+
+    /// The gate ran ([`decide`]), and the claim is written into `tenancy`.
+    ///
+    /// The band and the distance are those of the nearest of the gate's
+    /// neighbours that `tenancy`'s readers can read too
+    /// ([`neighbour_covers_write`], the rule the `near-duplicate` label
+    /// follows), classified at the threshold the gate used. They are written on
+    /// the AUTHORED edge, which has the claim's audience: taken from the
+    /// caller's own nearest, which may be a private or another team's claim,
+    /// they would tell that audience how close a claim it may not read lies to
+    /// this one. A write whose nearest neighbour the audience can read is
+    /// classified exactly as the gate decided.
+    ///
+    /// A readable duplicate is recorded as [`NoveltyBand::DuplicateInserted`]:
+    /// this telemetry is only written on an insert, and a semantic duplicate is
+    /// inserted only when its corroboration was refused (a corroboration's own
+    /// edge is written by [`corroborate`], and only into the claim's own
+    /// audience).
+    ///
+    /// When none of the gate's [`NEAREST_K`] neighbours is readable by the
+    /// audience, the submission is recorded [`NoveltyBand::Fresh`] with no
+    /// distance: the nearest readable claim lies beyond the gate's view.
+    #[must_use]
+    pub fn of_verdict(verdict: &GateVerdict, tenancy: &epigraph_db::ResolvedWriteDecl) -> Self {
+        let readable: Vec<NearestClaimHit> = verdict
+            .neighbours
+            .iter()
+            .filter(|n| {
+                neighbour_covers_write(
+                    tenancy,
+                    n.tenancy
+                        .as_ref()
+                        .map(|(vis, owner)| (vis.as_str(), *owner)),
+                )
+            })
+            .map(|n| n.hit.clone())
+            .collect();
+        Self {
+            band: match classify(&readable, verdict.threshold) {
+                GateDecision::ReturnExisting(_) => NoveltyBand::DuplicateInserted,
+                GateDecision::InsertFlagged => NoveltyBand::NearDuplicate,
+                GateDecision::Insert => NoveltyBand::Fresh,
+            },
+            nearest_distance: readable.first().map(|hit| hit.distance),
+            gate_skipped: None,
+        }
+    }
+
+    /// The AUTHORED-edge properties that carry this outcome: `novelty_band`,
+    /// `nearest_distance` (`null` when there is none) and, for a skip,
+    /// `gate_skipped`.
+    #[must_use]
+    pub fn properties(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        m.insert("novelty_band".into(), self.band.as_str().into());
+        m.insert(
+            "nearest_distance".into(),
+            self.nearest_distance
+                .map_or(serde_json::Value::Null, Into::into),
+        );
+        if let Some(skip) = self.gate_skipped {
+            m.insert(
+                "gate_skipped".into(),
+                serde_json::to_value(skip).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        m
+    }
+}
+
+/// One of the claims [`decide`] found nearest, with its audience as the
+/// caller reads it.
+#[derive(Debug, Clone)]
+pub struct GateNeighbour {
+    /// The claim and its cosine distance.
+    pub hit: NearestClaimHit,
+    /// Its `(visibility, owner_group_id)`, `None` when it could not be read
+    /// (treated as outside every audience but a private write's).
+    pub tenancy: Option<(String, Uuid)>,
+}
+
 /// What [`decide`] answers when the gate ran.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct GateVerdict {
     /// The decision.
     pub decision: GateDecision,
@@ -157,6 +359,11 @@ pub struct GateVerdict {
     /// The cosine distance to the nearest readable neighbour, `None` when there
     /// is none.
     pub nearest_distance: Option<f64>,
+    /// The neighbours the decision was taken over, closest first (at most
+    /// [`NEAREST_K`]), for [`GateTelemetry::of_verdict`].
+    pub neighbours: Vec<GateNeighbour>,
+    /// The threshold the decision used ([`effective_threshold`]).
+    pub threshold: f64,
 }
 
 /// I/O wrapper: embed `content`, look up its nearest `is_current` claims,
@@ -250,14 +457,39 @@ pub async fn decide(
                 return Err(GateSkip::NearestQueryFailed);
             }
         };
+    // Each neighbour's audience, on the same read, so the telemetry recorded on
+    // the write's AUTHORED edge can be kept to neighbours that edge's readers
+    // can read (`GateTelemetry::of_verdict`). Best-effort: the decision does
+    // not depend on it, and a neighbour whose audience is unknown is treated
+    // as unreadable by a team or public write.
+    let ids: Vec<Uuid> = nearest.iter().map(|hit| hit.claim_id).collect();
+    let tenancies = match ClaimRepository::tenancy_of_conn(&mut read, viewer, &ids).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("novelty gate: reading the neighbours' audience failed: {e}");
+            Vec::new()
+        }
+    };
     if let Err(e) = read.commit().await {
         tracing::warn!("novelty gate: closing the caller's read failed: {e}");
     }
     let threshold = effective_threshold(novelty_threshold, labels);
+    let neighbours = nearest
+        .iter()
+        .map(|hit| GateNeighbour {
+            hit: hit.clone(),
+            tenancy: tenancies
+                .iter()
+                .find(|(id, _, _)| *id == hit.claim_id)
+                .map(|(_, vis, owner)| (vis.clone(), *owner)),
+        })
+        .collect();
     Ok(GateVerdict {
         decision: classify(&nearest, threshold),
         embedding: pgvec,
         nearest_distance: nearest.first().map(|hit| hit.distance),
+        neighbours,
+        threshold,
     })
 }
 
@@ -646,11 +878,16 @@ pub async fn corroborate(
         existing_id,
         "claim",
         "AUTHORED",
+        // `novelty_band` / `nearest_distance` are the write telemetry every
+        // gated submission's AUTHORED edge carries ([`GateTelemetry`]);
+        // `distance` is kept for readers of the older spelling.
         Some(serde_json::json!({
             "tool": ev.tool,
             "was_created": false,
             "corroboration": true,
             "distance": ev.distance,
+            "novelty_band": NoveltyBand::Corroborated.as_str(),
+            "nearest_distance": ev.distance,
         })),
         ev.tool,
         Some(edge_key),

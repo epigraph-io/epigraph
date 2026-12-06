@@ -372,6 +372,13 @@ name = "embed_backfill_workflows"
 path = "tests/embed_backfill_workflows.rs"
 required-features = ["db"]
 
+# Drives the `db`-gated `embed_backfill` bin (and the `reembed` library) over
+# a workflow that opted out of embedding (backlog ef753ae9).
+[[test]]
+name = "embed_backfill_opt_out"
+path = "tests/embed_backfill_opt_out.rs"
+required-features = ["db"]
+
 # Atlas W6: positions filled into a synthetic map and stored through W2's
 # `AtlasMapRepository` (a fresh database per test).
 [[test]]

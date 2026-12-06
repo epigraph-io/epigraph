@@ -261,6 +261,18 @@ async fn an_invalid_methodology_refuses_only_its_own_entry(pool: PgPool) {
         msg.contains("unknown methodology") && msg.contains("vibes_based_divination"),
         "the refused entry's error must name the bad methodology; got {msg:?}"
     );
+    // One error shape (backlog 63e7fa8d): `error_details` and `results` carry
+    // the same error, its message as written plus the kind and refusal code
+    // a tool error carries in `data`, never a debug dump of the error.
+    let detail = &json["error_details"][0];
+    for key in ["error", "kind", "code"] {
+        assert_eq!(detail[key], row[key], "{key}: payload: {json}");
+    }
+    assert_eq!(row["kind"], "invalid", "payload: {json}");
+    assert!(
+        row.as_object().is_some_and(|r| r.contains_key("code")),
+        "the code key is always present (null when the message carries none): {json}"
+    );
     assert_eq!(json["results"][0]["status"], "ok", "payload: {json}");
     assert_eq!(json["results"][2]["status"], "ok", "payload: {json}");
 

@@ -24,6 +24,20 @@
 //! plays a part, so two runs against the same population converge to
 //! the same cached value.
 //!
+//! A claim with no owner frame is left as it was (no BBA, only ingest
+//! templates, or a compound), with one exception (backlog 8b3401d2): a claim
+//! whose last cache-owning BBA was RETRACTED, and which still holds a cache,
+//! gets the explicit vacuous cache the retraction gives it today (Bel 0,
+//! Pl 1, BetP .5 on `binary_truth`, `not_enough_info`; never NULL), through
+//! `epigraph_engine::bba_retract::vacate_if_last_owner_input_retracted`.
+//! That repairs a claim retracted before the retract path learned to vacate,
+//! which otherwise keeps serving the retracted fold. It is recorded in the
+//! wave file like any other change, so `restore_belief_cache` puts the
+//! recorded cache columns back (not `open_world_mass`, which no wave record
+//! carries), and counted on the `vacated:` line. A claim that never had
+//! cache-owning input (the residue), and one whose cache is already the
+//! vacuous value, are not vacated here.
+//!
 //! Reads claim_ids from a file (one UUID per line) or `--stdin`, or takes them
 //! from the belief recompute queue (`--from-queue`, below).
 //!
@@ -616,6 +630,7 @@ struct Tally {
     done: AtomicUsize,
     claims_with_work: AtomicUsize,
     claims_empty: AtomicUsize,
+    claims_vacated: AtomicUsize,
     frame_writes: AtomicUsize,
     errors: AtomicUsize,
     recorded: AtomicUsize,
@@ -633,6 +648,8 @@ impl Tally {
         if outcome.recomputed {
             self.claims_with_work.fetch_add(1, Ordering::Relaxed);
             self.frame_writes.fetch_add(1, Ordering::Relaxed);
+        } else if outcome.vacated {
+            self.claims_vacated.fetch_add(1, Ordering::Relaxed);
         } else {
             self.claims_empty.fetch_add(1, Ordering::Relaxed);
         }
@@ -672,14 +689,18 @@ fn finish(
     gate_stop: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!(
-        "done: {} claims recomputed across {} (claim, frame) writes, {} had no recomputable input \
-         (no BBA, only ingest templates, or a compound; cache left as it was), {} errors (of {})",
+        "done: {} claims recomputed across {} (claim, frame) writes, {} vacated (last \
+         cache-owning BBA retracted; explicit vacuous cache), {} had no recomputable input (no \
+         BBA, only ingest templates, a compound, or already vacuous; cache left as it was), {} \
+         errors (of {})",
         tally.claims_with_work.load(Ordering::Relaxed),
         tally.frame_writes.load(Ordering::Relaxed),
+        tally.claims_vacated.load(Ordering::Relaxed),
         tally.claims_empty.load(Ordering::Relaxed),
         tally.errors.load(Ordering::Relaxed),
         tally.done.load(Ordering::Relaxed) + tally.not_attempted.load(Ordering::Relaxed),
     );
+    println!("vacated: {}", tally.claims_vacated.load(Ordering::Relaxed));
     if logged {
         println!("recorded: {}", tally.recorded.load(Ordering::Relaxed));
     }

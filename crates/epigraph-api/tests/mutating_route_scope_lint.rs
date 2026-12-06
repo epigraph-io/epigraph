@@ -94,7 +94,6 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     // prompt (backlog f2973ec9).
     ("analyze::unconstrained_analysis", Scope("claims:admin")),
     ("assess::assess_claim", Scope("claims:write")),
-    ("batch::batch_create_claims", Scope("claims:write")),
     ("bba_retract::retract_bba", Scope("claims:write")),
     ("bba_retract::unretract_bba", Scope("claims:write")),
     ("belief::conflict_batch", Exempt(READ_ONLY_POST)),
@@ -103,6 +102,11 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("belief::submit_evidence", Scope("claims:write")),
     ("challenge::resolve_challenge", Scope("claims:write")),
     ("challenge::submit_challenge", Scope("claims:write")),
+    ("challenge::withdraw_challenge", Scope("claims:write")),
+    (
+        "claim_visibility::narrow_claims",
+        Via("claims:write", "require_write"),
+    ),
     (
         "claim_visibility::publicize_claims",
         Via("claims:write", "require_write"),
@@ -165,7 +169,6 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("crud::create_evidence", Scope("evidence:write")),
     ("crud::create_reasoning_trace", Scope("claims:write")),
     ("crud::create_theme_with_centroid", Scope("claims:admin")),
-    ("crud::promote_staged_edges", Scope("claims:admin")),
     ("crud::reassign_claim", Scope("claims:admin")),
     ("crud::recompute_centroids", Scope("claims:admin")),
     ("crud::update_evidence", Scope("evidence:write")),
@@ -276,6 +279,7 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("team_groups::decline_invitation", Scope("groups:write")),
     ("team_groups::invite_to_group", Scope("groups:write")),
     ("versioning::mark_duplicate", Scope("claims:write")),
+    ("versioning::retract_claim", Scope("claims:write")),
     ("versioning::supersede_claim", Scope("claims:write")),
     ("versioning::unmark_duplicate", Scope("claims:write")),
     ("voids::detect_voids", Exempt(READ_ONLY_POST)),

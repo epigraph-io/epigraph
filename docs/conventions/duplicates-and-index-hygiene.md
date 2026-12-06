@@ -19,8 +19,27 @@ or hides it. Use this page to decide.
 | 2 to 20 complementary claims that should become ONE new, merged claim | `consolidate_claims(mode='merge')` (`rewrite` is accepted as `merge`) | A new claim is written, and the sources supersede into it. Their edges move to it, but their belief inputs do not (no belief cascade follows). There is no identity edge and no un-mark: the sources are not duplicates of each other. Sources spanning two owner groups are refused. |
 | 2 to 20 claims that a new, more general claim should sum up while they stay current | `consolidate_claims(mode='abstract')` | A new claim is written and linked to each source by a `generalizes` edge marked `"moves_belief": false`, so the factor backfill and the sheaf skip it and the abstraction's confidence, which comes from the sources, is not fed back into them. Nothing is retired and no edge moves. |
 | A claim whose content is wrong or out of date | `supersede_claim` | A new version replaces it. |
-| Two claims that say the same thing but should BOTH stay current (two sources, two scopes, two owners) | An `EQUIVALENT_TO` edge: MCP `link_epistemic` with `relationship: "EQUIVALENT_TO"`, or HTTP `POST /api/v1/edges` (scope `edges:write`), in that exact upper-case spelling (the lower-case `equivalent_to` creates a belief-propagation factor). Or `link_epistemic` with `corroborates` when one should support the other's belief. | Nothing is retired. `EQUIVALENT_TO` moves no belief. `corroborates` does. |
+| Two claims that say the same thing but should BOTH stay current (two sources, two scopes, two owners) | A `SAME_MEANING_AS` edge, the identity assertion: MCP `link_epistemic` with `relationship: "SAME_MEANING_AS"`, or HTTP `POST /api/v1/edges` (scope `edges:write`), in that exact upper-case spelling. For EVIDENCE that the two are equivalent, the lower-case `equivalent_to` over HTTP `POST /api/v1/edges`; or `link_epistemic` with `corroborates` when one should support the other's belief. | Nothing is retired. `SAME_MEANING_AS` moves no belief. `equivalent_to` creates a belief-propagation `evidential_support` factor (strength 0.95), and `corroborates` moves belief too. |
 | Items of an operational index family (a lead list, a tracker): duplicates, past-due items, partial retirements | `plan_label_dedup`, then `apply_label_dedup` | Duplicates are marked through `mark_duplicate`'s act, and the rest is label bookkeeping. See [label-dedup.md](label-dedup.md). |
+
+### `SAME_MEANING_AS`, `equivalent_to` and the legacy `EQUIVALENT_TO`
+
+The neutral identity link was first written as `EQUIVALENT_TO`. That name
+differed from the evidential `equivalent_to` only by case, while the two do
+opposite things to belief, so the neutral link is now `SAME_MEANING_AS`:
+
+| Relationship | Meaning | Belief effect | Written by |
+|---|---|---|---|
+| `SAME_MEANING_AS` | Identity assertion: the two claims say the same thing and both stay current. Directional. | None: no mass function, no belief-propagation factor. | MCP `link_epistemic`, HTTP `POST /api/v1/edges` |
+| `equivalent_to` | Evidence of equivalence. | An `evidential_support` belief-propagation factor (strength 0.95). | HTTP `POST /api/v1/edges` |
+| `EQUIVALENT_TO` (legacy) | The identity link, under its old name. | None. | Do not write it. MCP `link_epistemic` and HTTP `POST /api/v1/edges` refuse it with a pointer to both choices above, and write nothing. |
+
+Existing `EQUIVALENT_TO` edges are not rewritten: they keep their signatures,
+and the graph view lists them beside `SAME_MEANING_AS` as the identity link.
+
+Two writers do not refuse `EQUIVALENT_TO` yet and store it as given: the
+`relationships` of a document ingest, and `POST /api/v1/edges-staging/promote`
+for a staged row. Use `SAME_MEANING_AS` there too.
 
 ## An un-mark is an operator job
 
@@ -60,11 +79,31 @@ The dry run's `chain` is what the check read; the act reads the canonical's
 chain again when it commits, so `current_canonical_id` in the `--apply`
 report is the one it was restored against.
 
-The sweep does not remember an un-mark. An un-marked claim is current again,
-with no `supersedes`, so once it is embedded again the next
-`sweep_semantic_duplicates --apply` marks it again if its content is still
-identical to another current claim's. Run the un-mark when no sweep will
-undo it, or change one of the two claims first.
+The sweep remembers the pair an un-mark split. An un-marked claim is current
+again, with no `supersedes`, and its retracted identity edge still joins it to
+the claim it was marked onto. `sweep_semantic_duplicates` reads those
+retracted edges: it does not put the two claims in one cluster, and it does
+not forward one at the other, even when a third identical claim close to both
+joins them in one cluster. The report counts each such pair in
+`skipped_unmarked`.
+
+The sweep remembers only the pair the retracted edge joins directly. A claim
+that no identity edge joins to the restored claim can still collapse with it:
+
+- a third identical claim that is the cluster's survivor: the sweep forwards
+  both claims of the un-marked pair at it. No identity edge then joins the
+  two, but both are retired;
+- the claim the old canonical was later marked onto: nothing links the
+  restored claim to it, so the next sweep can collapse the two;
+- the far end of a chain whose every link was un-marked (for example B was
+  marked onto A and A onto A2, and both were un-marked): the sweep skips
+  B and A, and A and A2, but can still collapse B and A2.
+
+To keep the restored claim current in these cases, change one of the claims
+first.
+
+Only the sweep reads the retracted edge. A later `mark_duplicate` of the same
+pair still marks it.
 
 So a mark is not one-way, but undoing one takes an operator. Mark only what
 you are sure of.
@@ -114,7 +153,7 @@ deferred, and the replay timer applies it.
     the index view nor an un-mark follows it.
   - A plain `same_as` is NOT belief-neutral: between two current claims it
     creates a belief-propagation evidential-support factor (strength 0.95).
-    Use `EQUIVALENT_TO` (MCP `link_epistemic`) for a neutral equivalence link.
+    Use `SAME_MEANING_AS` (MCP `link_epistemic`) for a neutral identity link.
 - **Label dedup is for index families only.**
   - Every family a profile names must declare `family_kind: "index"`, and the
     operator must allowlist it (`EPIGRAPH_LABEL_DEDUP_INDEX_FAMILIES`).

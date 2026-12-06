@@ -2962,6 +2962,50 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_admit_pending_passkey_enrollment", 387),
     ("epigraph_passkey_enrollments_guard_insert_pending", 387),
     ("epigraph_person_authenticators_guard_insert_pending", 387),
+    // 392 (backlog bc68d4f8), an operated agent's inherited team writer
+    // grant: the team groups in which the session principal's live human
+    // operator holds a direct writer or admin membership. Its reads of the
+    // FORCEd `group_memberships` and `groups` are filtered under a non-member
+    // owner, so it answers "no team" and the operator-team policies admit
+    // nothing: an operated agent's evidence, label and edge writes on its
+    // human's team claims are refused again, as before 392 (fail CLOSED, loud
+    // for the write). The owner is load-bearing.
+    ("epigraph_session_operator_teams", 392),
+    // 393 (backlog 408e1f7a), the per-viewer theme-centroid test the recall
+    // theme leg and both diverse shortlists apply. Its count of a theme's
+    // members reads the FORCEd `claims` through `epigraph_definer_bypass()`
+    // (the owner), so the total includes the members the session cannot
+    // read. Under a non-member owner the total is filtered to what the session
+    // reads, every theme with a readable member looks fully readable, and the
+    // centroid is served again to a caller who reads a minority of the
+    // members: fail OPEN (quiet), which this entry reports.
+    ("epigraph_theme_centroid_servable", 393),
+    // 396 (backlog c83619e4), a person narrows their own claims. The act
+    // locks and updates the FORCEd `claims` and `edges`, reads the FORCEd
+    // `security_events` (the window's audit row) and writes its own
+    // `claim.narrowed` row past 396's restrictive policy, all admitted only
+    // from a maintenance-owned definer frame; the three helpers read the
+    // FORCEd `group_memberships`, `operator_links`, `group_role_bindings`
+    // and the claim-derived tables the same way. Under a non-member owner the
+    // window's audit row is not seen (only `readers_losing = 0` admits:
+    // closed), the membership reads see only the caller's own rows (fewer
+    // readers counted: a narrowing that drops a reader could be admitted,
+    // OPEN), and the audit INSERT is refused by the restrictive policy (every
+    // narrowing fails, loud).
+    ("epigraph_reads_group", 396),
+    ("epigraph_narrowing_readers_losing", 396),
+    ("epigraph_narrowing_built_on", 396),
+    ("epigraph_narrow_claims", 396),
+    // 404 (backlog 8773a687), the frame-tier enqueue trigger on `frames`: it
+    // reads `mass_functions` and `claims` (FORCEd; admitted whatever the
+    // row's tenancy by `epigraph_definer_bypass()`, the owner) and writes the
+    // queue, on which the application role holds no privilege. Under a
+    // non-superuser owner without the maintenance grants every write of a
+    // frame's belief tier is refused 42501 (loud); under a non-member owner
+    // with them it reads only the rows the writer's session sees and queues
+    // a subset of the frame's claims (quiet: the rest keep a stale cache, and
+    // `epigraph-operator frame-belief-profile` refuses the write).
+    ("epigraph_enqueue_belief_recompute_frame", 404),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4491,6 +4535,56 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb)",
         true,
     ),
+    // 392: the operator-team row-security policies on evidence, edges,
+    // BBAs, frames, combined beliefs, divergences and claims call it on the
+    // application login. Without the grant those application-role writes
+    // can error (42501), an outage of the write paths, not the arm quietly off.
+    (
+        "epigraph_session_operator_teams",
+        "public.epigraph_session_operator_teams(text[])",
+        true,
+    ),
+    // 393: the recall theme leg and the diverse shortlists ask it on the
+    // application login. Without the grant every such read errors (42501).
+    // It answers one bit per theme, never a count.
+    (
+        "epigraph_theme_centroid_servable",
+        "public.epigraph_theme_centroid_servable(uuid, boolean, uuid[])",
+        true,
+    ),
+    // 396: the MCP tool narrow_claims and POST /api/v1/claims/narrow call the
+    // act on the request DSN; without the grant every narrowing is 42501. The
+    // three helpers are called only by the act: an application-callable one
+    // would answer "does agent X read group G" (a roster oracle) or count a
+    // group's readers.
+    (
+        "epigraph_narrow_claims",
+        "public.epigraph_narrow_claims(uuid[], text, text)",
+        true,
+    ),
+    (
+        "epigraph_reads_group",
+        "public.epigraph_reads_group(uuid, uuid)",
+        false,
+    ),
+    (
+        "epigraph_narrowing_readers_losing",
+        "public.epigraph_narrowing_readers_losing(boolean, uuid, uuid)",
+        false,
+    ),
+    (
+        "epigraph_narrowing_built_on",
+        "public.epigraph_narrowing_built_on(uuid, uuid, timestamptz)",
+        false,
+    ),
+    // 404: the frame-tier enqueue trigger. Fired by its trigger on every
+    // role's frame writes (a trigger's firing checks no EXECUTE); no role
+    // calls it, and EXECUTE is revoked from PUBLIC.
+    (
+        "epigraph_enqueue_belief_recompute_frame",
+        "public.epigraph_enqueue_belief_recompute_frame()",
+        false,
+    ),
 ];
 
 /// The EXECUTE grants to `epigraph_app` of the definers in
@@ -5257,6 +5351,12 @@ mod definer_register_tests {
         // `pg_catalog.lower(p_key)`, that `papers_doi_fold_idx` indexes. It
         // reads no table at all; its owner changes no answer.
         "epigraph_document_key_fold",
+        // 392 (backlog bc68d4f8): the operator-team column guard on `claims`
+        // and the BBA source guard on `mass_functions`, AFTER UPDATE triggers
+        // that must see the role the statement runs as (370's row-door
+        // shape); EXECUTE is revoked from PUBLIC and the application role.
+        "epigraph_operator_team_claim_guard",
+        "epigraph_operator_team_bba_guard",
     ];
 
     /// `SECURITY DEFINER` bodies re-owned ONLY by migrations at or below 110,

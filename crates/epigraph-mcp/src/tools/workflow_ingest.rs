@@ -60,6 +60,47 @@ pub struct IngestWorkflowResponse {
     /// `owner_group_id` are `null` for a claim the caller cannot read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reused_items: Option<Vec<ReusedItem>>,
+    /// `true` when nothing was stored because an existing hierarchical
+    /// workflow under ANOTHER canonical_name, in the tenancy this ingest would
+    /// use, has a near-identical goal (backlog 1e56802f, the rule
+    /// `store_workflow` applies); `workflow_id`, `canonical_name`, `goal` and
+    /// `generation` then describe the head of that workflow's lineage. Pass
+    /// `force_new: true` to mint anyway.
+    pub matched_existing: bool,
+    /// The matched workflow's goal, with `matched_existing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// The matched workflow's goal similarity (cosine), with `matched_existing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f64>,
+    /// What to do instead, with `matched_existing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl IngestWorkflowResponse {
+    /// The answer to an ingest that stored nothing because `hit`, an existing
+    /// lineage head in the tenancy the ingest would use, has a near-identical
+    /// goal (backlog 1e56802f).
+    fn matched(hit: epigraph_ingest_executor::WorkflowGoalMatch) -> Self {
+        Self {
+            workflow_id: hit.id.to_string(),
+            hint: Some(hit.hint("ingest_workflow")),
+            canonical_name: hit.canonical_name,
+            generation: hit.generation,
+            claims_ingested: 0,
+            claims_skipped_dedup: 0,
+            executes_edges: 0,
+            relationships_created: 0,
+            already_ingested: false,
+            row_created: false,
+            embed_opt_out: false,
+            reused_items: None,
+            matched_existing: true,
+            goal: Some(hit.goal),
+            similarity: Some(hit.similarity),
+        }
+    }
 }
 
 /// One entry of [`IngestWorkflowResponse::reused_items`].
@@ -497,6 +538,10 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
                 .map(ReusedItem::from)
                 .collect()
         }),
+        matched_existing: false,
+        goal: None,
+        similarity: None,
+        hint: None,
     };
     Ok((response, inserted))
 }
@@ -529,14 +574,10 @@ async fn record_ingest_embed_opt_out(
                     )
                 })?;
         if set != 1 {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::from(
-                    "workflow ingest: embed:false could not be recorded on the workflow row \
-                     (this caller does not write the row's owner group). Nothing was written.",
-                ),
-                data: None,
-            });
+            return Err(crate::errors::denied(
+                "workflow ingest: embed:false could not be recorded on the workflow row (this \
+                 caller does not write the row's owner group). Nothing was written.",
+            ));
         }
     }
     epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *conn, &[result.workflow_id])
@@ -707,6 +748,10 @@ pub async fn do_ingest_workflow_via_pool(
         // The unstamped fixture records no opt-out and embeds nothing.
         embed_opt_out: false,
         reused_items: None,
+        matched_existing: false,
+        goal: None,
+        similarity: None,
+        hint: None,
     })
 }
 
@@ -852,6 +897,117 @@ pub(crate) async fn embed_created_workflow_claims(
     stored
 }
 
+/// The existing lineage an `ingest_workflow` that would start a NEW lineage
+/// should land on instead (backlog 1e56802f), and the goal vector computed to
+/// decide it (reused as the new row's goal embedding when nothing matched).
+///
+/// `store_workflow` has matched a reworded goal onto the existing lineage since
+/// backlog 5e54282f, but `ingest_workflow` minted a generation-0 lineage for
+/// every new canonical_name, so a recurring job that ingests under a reworded
+/// name forked a fresh lineage on every rewording. The rule is the store's,
+/// [`epigraph_ingest_executor::matching_workflow_conn`] through
+/// `workflows::matching_workflow`, with the same `force_new` escape.
+///
+/// Nothing is matched, and NO goal text reaches the embedder, when:
+/// * `force_new` is set;
+/// * `embed` is false (`embed: false` sends no text to the embedder at all);
+/// * the extraction names a `parent_canonical_name` (an explicit lineage);
+/// * `canonical_name` already names a workflow, readable or not
+///   ([`epigraph_ingest_executor::lineage_name_taken_conn`]): a re-ingest or a
+///   new generation is the ingest's own business, and a row that has opted out
+///   of embedding (migration 382) must get no embedder call from a re-ingest
+///   that passed no `embed: false`.
+///
+/// The request is first refused exactly as the ingest itself would refuse its
+/// PAYLOAD, with the same errors: a `supersedes` relationship, an author
+/// `agent_id` and a declared group the caller does not write before anything
+/// is read, then blank claim content or a content-less plan
+/// ([`epigraph_ingest_executor::refuse_malformed_workflow_plan`]) once the
+/// name is known to be free and before the goal is embedded. So a payload the
+/// ingest refuses is never answered with a match. A refusal that is not the
+/// payload's (the server's own edge-signing key) is left to the ingest. A
+/// failed name read or embedding matches nothing, and the ingest goes on as it
+/// would without matching.
+async fn ingest_goal_match(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    extraction: &WorkflowExtraction,
+    auth: Option<&epigraph_auth::AuthContext>,
+    declared: Option<epigraph_core::TenancyDecl>,
+    embed: bool,
+    force_new: bool,
+) -> Result<
+    (
+        Option<epigraph_ingest_executor::WorkflowGoalMatch>,
+        Option<Vec<f32>>,
+    ),
+    McpError,
+> {
+    if force_new || !embed || extraction.source.parent_canonical_name.is_some() {
+        return Ok((None, None));
+    }
+    epigraph_ingest::common::schema::refuse_lineage_relationships(&extraction.relationships)
+        .map_err(invalid_params)?;
+    epigraph_ingest::common::schema::refuse_author_agent_ids(&extraction.source.authors)
+        .map_err(invalid_params)?;
+    let caller = server.write_identity(auth, viewer).await?;
+    let resolved = caller_viewer(server, viewer, caller.agent_id(), "workflow ingest").await?;
+    let caller_view = resolved.as_ref().unwrap_or(viewer);
+    if let Some(group) = declared.and_then(|d| d.owner_group_bind()) {
+        epigraph_ingest_executor::require_caller_writes_group(
+            caller_view,
+            caller.agent_id(),
+            group,
+        )
+        .map_err(|e| crate::errors::executor_caller_error("workflow ingest", e))?;
+    }
+
+    let canonical_name = &extraction.source.canonical_name;
+    let mut tx =
+        crate::claim_helper::begin_caller_workflow_tx(server, caller, "workflow_ingest").await?;
+    let taken = epigraph_ingest_executor::lineage_name_taken_conn(&mut tx, canonical_name).await;
+    // Read-only: roll back whatever the read left, before branching on it.
+    if let Err(e) = tx.rollback().await {
+        tracing::warn!(error = %e, "workflow ingest: could not end the name read");
+    }
+    match taken {
+        Ok(false) => {}
+        Ok(true) => return Ok((None, None)),
+        Err(e) => {
+            tracing::warn!(error = %e, "workflow ingest: name read failed; not matching");
+            return Ok((None, None));
+        }
+    }
+    // The walk's own payload pre-flight, before the goal is embedded, with
+    // the walk's error. For a new name with no parent none of the walk's
+    // earlier refusals (a hidden name or parent, an inherited group) applies,
+    // so the request is refused exactly as the walk would refuse it.
+    epigraph_ingest_executor::refuse_malformed_workflow_plan(
+        &epigraph_ingest::workflow::builder::build_ingest_plan(extraction),
+        extraction,
+    )
+    .map_err(|e| crate::errors::executor_caller_error("workflow ingest", e))?;
+
+    let qvec = match server.embedder.generate(&extraction.source.goal).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = ?e, "workflow ingest goal embedding failed; not matching");
+            return Ok((None, None));
+        }
+    };
+    let hit = crate::tools::workflows::matching_workflow(
+        server,
+        viewer,
+        auth,
+        declared,
+        canonical_name,
+        &qvec,
+        "workflow_ingest",
+    )
+    .await?;
+    Ok((hit, Some(qvec)))
+}
+
 /// MCP tool: ingest a `WorkflowExtraction` JSON.
 ///
 /// `tenancy`: see [`execute_workflow_ingest_with_inserted`]'s declared group.
@@ -860,6 +1016,11 @@ pub(crate) async fn embed_created_workflow_claims(
 /// workflow row (migration 382) so `add_step` and `evolve_step` honour it. A
 /// row that has opted out (inherited from its parent generation, or stored
 /// earlier) is not embedded either, whatever `embed` says.
+///
+/// An ingest that would start a new lineage with a goal near-identical to an
+/// existing lineage's in the tenancy it would use stores nothing and answers
+/// with that lineage's head, `matched_existing: true`, unless `force_new`
+/// ([`ingest_goal_match`], backlog 1e56802f).
 pub async fn do_ingest_workflow(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -867,16 +1028,17 @@ pub async fn do_ingest_workflow(
     auth: Option<&epigraph_auth::AuthContext>,
     tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
     embed: bool,
+    force_new: bool,
 ) -> Result<CallToolResult, McpError> {
-    let (response, inserted) = execute_workflow_ingest_with_inserted(
-        server,
-        viewer,
-        extraction,
-        auth,
-        tenancy.map(|t| t.decl()),
-        !embed,
-    )
-    .await?;
+    let declared = tenancy.map(|t| t.decl());
+    let (hit, goal_vec) =
+        ingest_goal_match(server, viewer, extraction, auth, declared, embed, force_new).await?;
+    if let Some(hit) = hit {
+        return success_json(&IngestWorkflowResponse::matched(hit));
+    }
+    let (response, inserted) =
+        execute_workflow_ingest_with_inserted(server, viewer, extraction, auth, declared, !embed)
+            .await?;
     let caller = server.write_identity(auth, viewer).await?;
 
     if !embed || response.embed_opt_out {
@@ -890,9 +1052,14 @@ pub async fn do_ingest_workflow(
 
     // Also embed the workflows-table goal for semantic find_workflow_hierarchical.
     // Best-effort: workflow is still findable via ILIKE fallback if this errors.
-    // Only for a row this call WROTE ([`goal_embedding_target`]).
+    // Only for a row this call WROTE ([`goal_embedding_target`]). The vector
+    // the match computed is reused when there is one.
     if let Some(wf_id) = goal_embedding_target(&response) {
-        match server.embedder.generate(&extraction.source.goal).await {
+        let qvec = match goal_vec {
+            Some(v) => Ok(v),
+            None => server.embedder.generate(&extraction.source.goal).await,
+        };
+        match qvec {
             Ok(qvec) => {
                 store_workflow_goal_embedding(server, caller, wf_id, &qvec).await;
             }
@@ -919,6 +1086,7 @@ pub async fn ingest_workflow(
         auth,
         params.tenancy,
         params.embed.unwrap_or(true),
+        params.force_new.unwrap_or(false),
     )
     .await
 }

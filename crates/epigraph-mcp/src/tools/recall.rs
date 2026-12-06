@@ -33,12 +33,12 @@ fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpErro
 /// Corpus cardinality reported alongside every `recall_with_context` response.
 ///
 /// PR-09: the claim counts are viewer-scoped, and since migration 246 the
-/// paper count is too (`papers` carries `owner_group_id`). `claim_themes` is
-/// NOT in migration 062's `tier_a` array and has no `owner_group_id`, so there
-/// is nothing to filter on: it is the table plan §2.4 registers as
-/// `tenancy_exempt`, naming viewer-scoped theme clustering as its control,
-/// which is not yet in the tree. It is annotated in the SQL rather than left
-/// silent.
+/// paper count is too (`papers` carries `owner_group_id`). `claim_themes` has
+/// no tenancy columns (migration 069 registers it `tenancy_exempt`), so the
+/// theme count is scoped through its members instead (backlog 408e1f7a): a
+/// theme counts when the viewer can read at least one of its current members,
+/// the rule `list_themes`' `total` (`ClaimThemeRepository::count_summaries`)
+/// applies, so the two report one population.
 async fn compute_corpus_scope<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     viewer: &epigraph_db::visibility::Viewer,
@@ -62,27 +62,17 @@ async fn compute_corpus_scope<'e, E: sqlx::PgExecutor<'e>>(
           (SELECT COUNT(*) FROM papers p
              WHERE ($1::bool OR p.visibility = 'public'
                     OR p.owner_group_id = ANY($2::uuid[]))) AS paper_total,
-          -- VISIBILITY-EXEMPT: `claim_themes` is the table plan §2.4 registers
-          -- as tenancy_exempt; it has no owner_group_id, so no predicate can
-          -- be written here.
-          --
-          -- §2.4's stated control for that residual is viewer-scoped
-          -- clustering, and it is still not in the tree. The k-means
-          -- prototype an earlier revision named here is retired (backlog
-          -- a0ed0180); themes are now built by the UMAP theme pipeline through
-          -- the `/api/v1/themes/*` routes. Its centroids are averaged only over
-          -- claims the calling viewer reads
-          -- (`ClaimThemeRepository::set_centroid_from_claims`), but theme
-          -- membership (`assign_unthemed_batch`) and the stored labels are
-          -- still derived corpus-wide, so the table stays exempt rather than
-          -- controlled. An exemption whose written reason is false is worse
-          -- than an unannotated one, because `visibility_lint.rs` trains
-          -- reviewers to read exactly these lines.
-          --
-          -- What this line returns is a count of theme rows, a scalar that
-          -- names no claim. Ledgered as D-PR16-theme-cluster-viewer-scope in
-          -- docs/tenancy/progress.json.
-          (SELECT COUNT(*) FROM claim_themes) AS themes_total
+          -- `claim_themes` carries no tenancy columns (069 registers it
+          -- tenancy_exempt), so a theme is counted through its members: only
+          -- when the caller can read at least one current member. An
+          -- unscoped count reported the themes made only of claims the
+          -- caller cannot read, which list_themes hides (backlog 408e1f7a).
+          (SELECT COUNT(*) FROM claim_themes t
+             WHERE EXISTS (
+                 SELECT 1 FROM claims c3
+                  WHERE c3.theme_id = t.id AND c3.is_current
+                    AND ($1::bool OR c3.visibility = 'public'
+                         OR c3.owner_group_id = ANY($2::uuid[])))) AS themes_total
         "#,
         viewer.bypass_bind(),
         viewer.group_bind().unwrap_or(&[])
@@ -782,6 +772,8 @@ pub struct CorpusScope {
     pub claims_total: usize,
     pub paragraph_total: usize,
     pub paper_total: usize,
+    /// Themes with at least one current member the caller can read: the
+    /// population `list_themes` pages through, not every theme row.
     pub themes_total: usize,
 }
 

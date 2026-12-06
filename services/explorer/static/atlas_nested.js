@@ -23,7 +23,9 @@
  *   one from a claim) stays a neutral hairline whatever it is called.
  * - Positions are the precomputed ones: leafPositions and placeChildren are
  *   affine maps into the parent circle, with no simulation and no settle.
- * - Colour still means truth_value, as on the region and theme levels; no
+ * - A leaf claim node carries no colour value (backlog a4fc9750 retired the
+ *   stored truth_value it used to carry, a mirror of the belief cache for a
+ *   claim derived from evidence), so it is drawn in the neutral fill; no
  *   belief figure is read.
  */
 (function (global, factory) {

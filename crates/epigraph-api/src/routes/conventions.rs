@@ -217,6 +217,8 @@ pub async fn learn_convention(
             reason: "Convention content cannot be empty".to_string(),
         });
     }
+    // Refused (400), not clamped, with the other 400s before the transaction.
+    let confidence = epigraph_core::validate_unit_interval("confidence", request.confidence)?;
     // `request.tags` is caller-supplied and is added to the label array below.
     // Refused here, with the other 400s, before the transaction opens.
     epigraph_db::reject_unexpanded_labels(&request.tags).map_err(|e| {
@@ -237,7 +239,6 @@ pub async fn learn_convention(
         });
     };
 
-    let confidence = request.confidence.clamp(0.0, 1.0);
     let agent_id = epigraph_core::AgentId::from_uuid(author);
     let truth = epigraph_core::TruthValue::clamped(confidence);
 

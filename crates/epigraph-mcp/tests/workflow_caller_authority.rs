@@ -116,6 +116,7 @@ async fn an_ingest_records_its_caller_and_strips_a_forged_submitter(pool: PgPool
             ),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&token),
     )
@@ -151,6 +152,7 @@ async fn a_stranger_cannot_add_or_delete_steps_on_a_submitted_workflow(pool: PgP
             extraction: extraction("h3-owned", serde_json::json!({})),
             tenancy: Some(common::public_tenancy_for(&owner_viewer)),
             embed: None,
+            force_new: None,
         },
         Some(&owner_token),
     )
@@ -232,6 +234,7 @@ async fn legacy_workflow(
             extraction: extraction(canonical, serde_json::json!({})),
             tenancy: Some(common::public_tenancy_for(owner_viewer)),
             embed: None,
+            force_new: None,
         },
         Some(owner_token),
     )
@@ -645,6 +648,7 @@ async fn a_reingest_by_another_caller_does_not_take_the_workflow_over(pool: PgPo
                 extraction: extraction("h3-reingest", serde_json::json!({})),
                 tenancy,
                 embed: None,
+                force_new: None,
             },
             Some(token),
         )
@@ -667,6 +671,7 @@ async fn a_reingest_by_another_caller_does_not_take_the_workflow_over(pool: PgPo
             extraction: extraction("h3-reingest-private", serde_json::json!({})),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&owner_token),
     )
@@ -679,6 +684,7 @@ async fn a_reingest_by_another_caller_does_not_take_the_workflow_over(pool: PgPo
             extraction: extraction("h3-reingest-private", serde_json::json!({})),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&other_token),
     )
@@ -711,6 +717,7 @@ async fn a_reingest_by_another_caller_does_not_take_the_workflow_over(pool: PgPo
             extraction: extraction("h3-reingest", serde_json::json!({})),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&other_token),
     )
@@ -735,6 +742,7 @@ async fn improving_someone_elses_workflow_is_refused(pool: PgPool) {
             extraction: extraction("h3-improve", serde_json::json!({})),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&owner_token),
     )
@@ -791,6 +799,7 @@ async fn an_ingest_with_null_metadata_still_records_its_caller(pool: PgPool) {
             extraction: extraction("h3-null-metadata", serde_json::Value::Null),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&token),
     )
@@ -820,6 +829,7 @@ async fn stdio_is_checked_and_a_stdio_ingest_is_still_owned(pool: PgPool) {
             extraction: extraction("h3-http-owned-stdio", serde_json::json!({})),
             tenancy: Some(common::public_tenancy_for(&owner_viewer)),
             embed: None,
+            force_new: None,
         },
         Some(&owner_token),
     )
@@ -852,6 +862,7 @@ async fn stdio_is_checked_and_a_stdio_ingest_is_still_owned(pool: PgPool) {
             extraction: extraction("h3-stdio-owned", serde_json::json!({})),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         None,
     )
@@ -922,6 +933,7 @@ async fn a_new_generation_cannot_take_a_lineage_over_without_naming_a_parent(poo
             extraction: extraction("h3-lineage", serde_json::json!({})),
             tenancy: Some(common::public_tenancy_for(&owner_viewer)),
             embed: None,
+            force_new: None,
         },
         Some(&owner_token),
     )
@@ -939,6 +951,7 @@ async fn a_new_generation_cannot_take_a_lineage_over_without_naming_a_parent(poo
                 extraction: hijack,
                 tenancy: None,
                 embed: None,
+                force_new: None,
             },
             Some(&attacker_token),
         )
@@ -977,6 +990,7 @@ async fn a_new_generation_cannot_take_a_lineage_over_without_naming_a_parent(poo
             extraction: next,
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&owner_token),
     )
@@ -1003,6 +1017,7 @@ async fn a_fork_under_a_new_name_needs_authority_over_the_linked_parent(pool: Pg
             extraction: extraction("h3-fork-parent", serde_json::json!({})),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&owner_token),
     )
@@ -1018,6 +1033,7 @@ async fn a_fork_under_a_new_name_needs_authority_over_the_linked_parent(pool: Pg
             extraction: fork.clone(),
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&stranger_token),
     )
@@ -1035,6 +1051,7 @@ async fn a_fork_under_a_new_name_needs_authority_over_the_linked_parent(pool: Pg
             extraction: fork,
             tenancy: None,
             embed: None,
+            force_new: None,
         },
         Some(&stranger_token),
     )
@@ -1062,6 +1079,7 @@ async fn a_workflow_admin_write_is_audited_and_a_grantless_admin_is_refused(pool
             extraction: extraction("h3-admin", serde_json::json!({})),
             tenancy: Some(common::public_tenancy_for(&owner_viewer)),
             embed: None,
+            force_new: None,
         },
         Some(&owner_token),
     )

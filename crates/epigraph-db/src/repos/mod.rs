@@ -39,11 +39,13 @@ pub mod claim_encryption;
 pub mod claim_history;
 pub mod claim_id_prefix;
 pub mod claim_ingest;
+pub mod claim_retraction;
 pub mod claim_role;
 pub mod claim_shift;
 pub mod claim_theme;
 pub mod claim_version;
 pub mod claim_visibility;
+pub mod claim_withdrawal;
 pub mod cluster_run;
 pub mod community;
 pub mod compound_valuation;
@@ -193,8 +195,9 @@ pub use claim::{
     SemanticSelectedClaim, SortDirection, SupersedeActor, SupersedeEdgeMigration, SupersedeTool,
     SweepCandidate, UnmarkedDuplicate, CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES,
     DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY,
-    DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS, RESERVED_EDGE_PROPERTIES,
-    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_TOOLS,
+    DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM,
+    RESERVED_EDGE_PROPERTIES, SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY,
+    SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
 };
 pub use claim_context::{
     ClaimContextRepository, ContextClaimRow, ContextEdgeRow, ContextEdgeTally, ContextPage,
@@ -208,13 +211,16 @@ pub use claim_id_prefix::{
     MIN_ID_PREFIX_HEX,
 };
 pub use claim_ingest::{
-    credited_agent_end, ingest_only_edge_refusal, is_agent_attribution,
-    staged_provenance_refusal_sql, ClaimIngestRecord, ClaimIngestRepository, ClaimIngests,
-    CreditedEnd, AGENT_ATTRIBUTION_REFUSAL, AGENT_SOURCE_AUTHORSHIP, AGENT_TARGET_AUTHORSHIP,
-    CREATED_CLAIM_PROPERTY, INGESTED_BY_PROPERTY, INGEST_ONLY_REFUSAL, INGEST_RECORD_KEYS_RESERVED,
-    INGEST_RECORD_RELATIONSHIP, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
+    credited_agent_end, ingest_only_edge_refusal, is_agent_attribution, ClaimIngestRecord,
+    ClaimIngestRepository, ClaimIngests, CreditedEnd, AGENT_ATTRIBUTION_REFUSAL,
+    AGENT_SOURCE_AUTHORSHIP, AGENT_TARGET_AUTHORSHIP, CREATED_CLAIM_PROPERTY, INGESTED_BY_PROPERTY,
+    INGEST_ONLY_REFUSAL, INGEST_RECORD_KEYS_RESERVED, INGEST_RECORD_RELATIONSHIP,
+    OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
-pub use claim_ingest::{INGEST_AUTHORS_PROPERTY, MAX_RECORDED_AUTHORS};
+pub use claim_ingest::{INGEST_AUTHORS_PROPERTY, INGEST_RECORD_SETTING, MAX_RECORDED_AUTHORS};
+pub use claim_retraction::{
+    Retraction, RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
+};
 pub use claim_shift::ShiftedPair;
 pub use claim_theme::{
     centroid_columns_for_dim, BoundaryClaimRow, ClaimThemeRepository, ClaimThemeRow,
@@ -224,8 +230,11 @@ pub use claim_theme::{
 };
 pub use claim_version::{ClaimVersionRepository, ClaimVersionRow};
 pub use claim_visibility::{
-    preview_refusal, ChoiceResolution, DefaultGroupSetting, ResolvedWriteDecl, TeamWriteGrant,
-    VisibilityActOutcome, WriteTenancyReport,
+    preview_refusal, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
+    ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
+};
+pub use claim_withdrawal::{
+    ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND,
 };
 pub use cluster_run::{
     BridgeEdgeRow, ClaimPlacement, ClusterRunRepository, ClusterRunRow, LouvainClaimNode,
@@ -267,8 +276,9 @@ pub use graph_view::{
 };
 pub use ingest_written::{
     create_ingest_written_edge_if_absent_conn, ingest_written_by_sql, ingest_written_edge_sql,
-    same_ingest_sql, without_ingest_marker, INGEST_WRITTEN_BY_FIELD, INGEST_WRITTEN_KEY_RESERVED,
-    INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING, INGEST_WRITTEN_SHAPES,
+    same_ingest_sql, without_ingest_marker, INGEST_AUTHORSHIP_SETTING, INGEST_WRITTEN_BY_FIELD,
+    INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING,
+    INGEST_WRITTEN_SHAPES,
 };
 pub use learning_event::{LearningEventRepository, LearningEventRow};
 pub use lineage::LineageRepository;

@@ -1,4 +1,5 @@
-//! The read-only dry-run belief delta (supersede SPEC §11 K0, X-3).
+//! The read-only dry-run belief delta (K0): what the supersede belief fixes
+//! would change, measured without writing.
 //!
 //! * The ORACLE is the real cascade on the same throwaway database: the
 //!   delta runs first, then the fixes' own write paths run over the rows it

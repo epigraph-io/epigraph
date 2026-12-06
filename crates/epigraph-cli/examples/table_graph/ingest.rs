@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::process::Command;
 
-/// Pipeline version string mirrored from `crates/epigraph-mcp/src/tools/ingestion.rs::PIPELINE_VERSION_BASE`.
+/// Pipeline version string mirrored from `crates/epigraph-service/src/ingest.rs::PIPELINE_VERSION_BASE`.
 /// The MCP-side dedup gate keys on (paper.doi, processed_by edge with this `pipeline` property).
 /// Keep this in sync if the MCP constant ever changes.
 const PIPELINE_VERSION: &str = "hierarchical_extraction_v2";

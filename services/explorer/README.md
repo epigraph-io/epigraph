@@ -639,7 +639,9 @@ Then sign in through the browser and open a claim.
   read, so the landing page's numbers are "rows you can see", not the size of
   the corpus, and two signed-in readers get different ones. The page says so.
 - **Sign-in** uses the authorization-code flow with mandatory PKCE S256
-  against the API's own authorization server, with `scope=claims:read`. The
+  against the API's own authorization server, with `scope=claims:read
+  groups:read` (`groups:read` lets the response cache key on the viewer's
+  group memberships; a token without it bypasses that cache). The
   code lives 60 s upstream and is redeemed immediately. No token ever appears
   in a URL.
 - **Session cookie** `epx_session` has `HttpOnly`, `Secure`, `SameSite=Lax`,
@@ -735,14 +737,15 @@ Then sign in through the browser and open a claim.
   per-claim share token, or an explicit `visibility = 'public'` read on the
   allowlist — and the Explorer will not use a service token to get around
   that.
-- **The session store is credential storage.** When a token is refreshed,
-  the API issues it with the user's **full** granted scopes, whatever was
-  requested at sign-in. Those scopes include write scopes such as
-  `claims:write` and `edges:write`. Every session therefore holds a
-  write-capable 30-day refresh credential, even though the Explorer only
-  reads. Sessions live **only in process memory**: they are never written to
-  disk and never logged (`Debug` output redacts them). Treat core dumps and
-  memory access to this process as sensitive.
+- **The session store is credential storage.** Sign-in issues a token with
+  the scopes the Explorer requested (`claims:read groups:read`) that the
+  user is also granted, and a refresh keeps the presented token's scopes,
+  narrowed to whatever the user is still granted; it never adds one. Every
+  session is therefore a read-only credential, but it holds a refresh token
+  that rotates on use and lasts 30 days. Sessions live **only in process
+  memory**: they are never written to disk and never logged (`Debug` output
+  redacts them). Treat core dumps and memory access to this process as
+  sensitive.
 - **Sessions are in memory, so a restart signs everyone out.** They are also
   not shared between processes, so run **one** instance. A second instance
   behind a load balancer would sign users out at random.

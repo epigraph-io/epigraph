@@ -42,7 +42,6 @@ pub mod assess;
 pub mod atlas_maps;
 #[cfg(feature = "db")]
 pub mod audit;
-pub mod batch;
 #[cfg(feature = "db")]
 pub mod bba_retract;
 pub mod belief;
@@ -581,10 +580,6 @@ pub fn create_router_with_extensions(
             "/api/v1/frames/:id/assign-claim",
             post(crud::assign_claim_to_frame),
         )
-        .route(
-            "/api/v1/edges-staging/promote",
-            post(crud::promote_staged_edges),
-        )
         .route("/api/v1/submit/packet", post(submit::submit_packet))
         .route(
             "/api/v1/claims/:id/challenge",
@@ -595,10 +590,18 @@ pub fn create_router_with_extensions(
             post(challenge::resolve_challenge),
         )
         .route(
+            "/api/v1/challenges/:id/withdraw",
+            post(challenge::withdraw_challenge),
+        )
+        .route(
             "/api/v1/claims/:id/supersede",
             post(versioning::supersede_claim),
         )
         .route("/api/v1/claims/:id/dedup", post(versioning::mark_duplicate))
+        .route(
+            "/api/v1/claims/:id/retract",
+            post(versioning::retract_claim),
+        )
         .route(
             "/api/v1/claims/:id/undedup",
             post(versioning::unmark_duplicate),
@@ -607,7 +610,6 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/revoke-signature",
             post(revoke_signature::revoke_claim_signature),
         )
-        .route("/api/v1/claims/batch", post(batch::batch_create_claims))
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
         .route(
             "/api/v1/webhooks",
@@ -675,6 +677,11 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/claims/share-with-team",
             post(claim_visibility::share_claims_with_team),
+        )
+        // Migration 396: a person narrows their own claims.
+        .route(
+            "/api/v1/claims/narrow",
+            post(claim_visibility::narrow_claims),
         )
         .route(
             "/api/v1/agents/me/default-group",
@@ -1251,6 +1258,10 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/belief/all-scopes",
             get(belief::all_scopes_belief),
         )
+        .route(
+            "/api/v1/claims/:id/belief/lensed",
+            get(belief::get_lensed_belief),
+        )
         .route("/api/v1/perspectives", get(perspective::list_perspectives))
         .route(
             "/api/v1/perspectives/:id",
@@ -1365,6 +1376,10 @@ pub fn create_router_with_extensions(
             get(mcp_twins::query_undecomposed_claims),
         )
         .route("/api/v1/claims/:id/verify", get(mcp_twins::verify_claim))
+        .route(
+            "/api/v1/claims/:id/compare-methods",
+            get(mcp_twins::compare_methods),
+        )
         .route(
             "/api/v1/alternative-sets/suggestions",
             get(mcp_twins::suggest_alternative_sets),
@@ -1712,10 +1727,6 @@ pub fn create_router_with_extensions(
             "/api/v1/frames/:id/assign-claim",
             post(crud::assign_claim_to_frame),
         )
-        .route(
-            "/api/v1/edges-staging/promote",
-            post(crud::promote_staged_edges),
-        )
         .route("/api/v1/submit/packet", post(submit::submit_packet))
         .route(
             "/api/v1/claims/:id/challenge",
@@ -1729,7 +1740,6 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/revoke-signature",
             post(revoke_signature::revoke_claim_signature),
         )
-        .route("/api/v1/claims/batch", post(batch::batch_create_claims))
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
         .route(
             "/api/v1/webhooks",
@@ -1899,6 +1909,10 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/claims/:id/belief/all-scopes",
             get(belief::all_scopes_belief),
+        )
+        .route(
+            "/api/v1/claims/:id/belief/lensed",
+            get(belief::get_lensed_belief),
         )
         .route("/api/v1/perspectives", get(perspective::list_perspectives))
         .route(

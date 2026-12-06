@@ -114,6 +114,12 @@ async fn ingest_edges(pool: &PgPool, paper: Uuid, claim: Uuid, by: Uuid) {
         .execute(&mut *tx)
         .await
         .unwrap();
+    // And as the record's writer (migration 399 admits its keys only so).
+    sqlx::query("SELECT set_config($1, 'on', true)")
+        .bind(epigraph_db::INGEST_RECORD_SETTING)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let marker = serde_json::json!({"tool": "ingest_document", "by": by.to_string()});
     sqlx::query(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \

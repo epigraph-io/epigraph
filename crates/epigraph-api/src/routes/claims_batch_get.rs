@@ -62,8 +62,7 @@ use crate::middleware::bearer::ViewerExtractor;
 use crate::routes::claims;
 use crate::state::AppState;
 
-/// Most ids one request may name, counted before de-duplication. Same number
-/// as `POST /api/v1/claims/batch`.
+/// Most ids one request may name, counted before de-duplication.
 pub const MAX_BATCH_GET_IDS: usize = 100;
 
 /// Byte budget for the serialised `claims` array, brackets and commas included

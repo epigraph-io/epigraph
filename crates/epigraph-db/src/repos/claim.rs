@@ -130,6 +130,51 @@ const EMBEDDABLE_POPULATION: &str = "COALESCE(is_current, true) = true \
          SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = claims.id \
      )";
 
+/// The claim (the unaliased `claims` row of the statement that splices it) is
+/// NOT part of the plan of a workflow that opted out of embedding
+/// (`workflows.embed_opt_out`, migration 382; backlog ef753ae9).
+///
+/// An `ingest_workflow` with `embed: false` writes its plan claims current and
+/// unembedded BY REQUEST, which is exactly the shape a backfill selects. So
+/// every statement that picks claims to send to the embedding provider in bulk
+/// splices this predicate: `find_claims_needing_embeddings` (`embed_backfill`
+/// and the MCP `backfill_embeddings` tool) and `epigraph-cli reembed`.
+///
+/// A plan claim is one an opted-out workflow `executes` (the executor writes
+/// that edge to every plan claim at every level, and `add_step` to the step it
+/// adds), or one that shares a `step_lineage_id` with such a claim:
+/// `executes` stays on the frozen step when it is evolved, so an
+/// `evolve_step` head is executed by nothing directly. Retracted edges count,
+/// as in `WorkflowRepository::workflows_executing_step_lineage`: a retraction
+/// does not take the text back from the provider, so it does not lift the
+/// opt-out. A claim also executed by a workflow that did not opt out is still
+/// excluded (any opted-out executor wins, as in
+/// `WorkflowRepository::embed_opt_out_any`).
+///
+/// Run on a connection that reads every `workflows` and `edges` row (the
+/// maintenance login): under row security a hidden opted-out row would make
+/// this predicate admit its plan. Both bulk callers run there.
+///
+/// NOT part of `EMBEDDABLE_POPULATION`, deliberately: migration 375's
+/// outbox trigger re-states that constant clause for clause, so adding this
+/// one there needs a migration that re-states the trigger.
+pub const NOT_EMBED_OPTED_OUT_PLAN_CLAIM: &str = "NOT EXISTS ( \
+         SELECT 1 FROM edges oe JOIN workflows ow ON ow.id = oe.source_id \
+          WHERE oe.target_id = claims.id \
+            AND oe.relationship = 'executes' \
+            AND oe.source_type = 'workflow' AND oe.target_type = 'claim' \
+            AND ow.embed_opt_out \
+     ) \
+     AND NOT EXISTS ( \
+         SELECT 1 FROM claims lm \
+           JOIN edges oe ON oe.target_id = lm.id \
+           JOIN workflows ow ON ow.id = oe.source_id \
+          WHERE lm.step_lineage_id = claims.step_lineage_id \
+            AND oe.relationship = 'executes' \
+            AND oe.source_type = 'workflow' AND oe.target_type = 'claim' \
+            AND ow.embed_opt_out \
+     )";
+
 /// Whether a claim with these `labels` and `properties` is telemetry-shaped,
 /// and so outside the embedded population: it carries the exact label
 /// `telemetry`, or its `properties` is a JSON object with a non-null `event`
@@ -1514,9 +1559,22 @@ pub const SUPERSEDE_ACT_TOOLS: &[&str] = &[
 /// `POST /api/v1/claims/:id/relate`, `PATCH /api/v1/edges/:id` and the staged
 /// promote; over MCP `link_epistemic`, `link_hierarchical` and `patch_edge`
 /// (the link tools and the hierarchical and relate routes since backlog
-/// 3676c459). No database guard refuses it, so a new writer of caller
-/// `properties` must call the refusal.
+/// 3676c459). Migration 399's `edges_reserved_act_keys_guard` refuses it in
+/// the database too (`REK01`) on any write that is not the act's
+/// ([`SUPERSEDE_ACT_SETTING`]); a new writer of caller `properties` still
+/// calls the refusal, so its caller reads a 400 rather than a 42501.
 pub const SUPERSEDE_ACT_PROPERTY: &str = "supersede_act";
+
+/// The transaction-local setting the supersede act declares (`on`) around its
+/// act edge's INSERT ([`ClaimRepository::supersede_act_conn`], every
+/// supersede path's act), inside a savepoint of its own that clears it again.
+/// Migration 399's `edges_reserved_act_keys_guard` refuses (`REK01`) an
+/// INSERT carrying [`SUPERSEDE_ACT_PROPERTY`], an UPDATE that adds it or
+/// changes its value, and an UPDATE that moves an act edge (the key kept at a
+/// [`SUPERSEDE_ACT_TOOLS`] value), unless it is declared. There is no
+/// privileged arm; a database login can set it itself (see
+/// [`RESERVED_EDGE_PROPERTIES`]).
+pub const SUPERSEDE_ACT_SETTING: &str = "epigraph.supersede_act_edge";
 
 /// The refusal text for a body carrying [`SUPERSEDE_ACT_PROPERTY`].
 pub const SUPERSEDE_ACT_KEY_RESERVED: &str =
@@ -1525,13 +1583,34 @@ pub const SUPERSEDE_ACT_KEY_RESERVED: &str =
 
 /// The edge `properties` keys only an act or the document ingest writes:
 /// [`DUPLICATE_IDENTITY_PROPERTY`], [`SUPERSEDE_ACT_PROPERTY`],
-/// [`crate::INGEST_WRITTEN_PROPERTY`] (which migration 198's guard also
-/// refuses in the database, for every writer), and the document ingest
-/// record's [`crate::INGESTED_BY_PROPERTY`], [`crate::CREATED_CLAIM_PROPERTY`]
-/// and [`crate::INGEST_AUTHORS_PROPERTY`] (an ingest record on a
-/// group-private claim is owned by that group, whose writers could otherwise
-/// patch a convergence into a creation, rewrite who ingested it, or rewrite
-/// the primary authors the creating ingest recorded).
+/// [`crate::INGEST_WRITTEN_PROPERTY`], the document ingest record's
+/// [`crate::INGESTED_BY_PROPERTY`], [`crate::CREATED_CLAIM_PROPERTY`] and
+/// [`crate::INGEST_AUTHORS_PROPERTY`] (an ingest record on a group-private
+/// claim is owned by that group, whose writers could otherwise patch a
+/// convergence into a creation, rewrite who ingested it, or rewrite the
+/// primary authors the creating ingest recorded), and an ingest authorship's
+/// [`crate::AUTHORED_REPLACES_KEY`].
+///
+/// Every application surface that writes caller edge `properties` refuses a
+/// body carrying one ([`reserved_edge_property_refusal`]). The database
+/// refuses each of them too, on every write that is not its owning act's,
+/// whoever the writer is (no privileged arm):
+///
+/// | key | guard | owning act's transaction-local setting |
+/// |---|---|---|
+/// | `dedup` | 369 `edges_dedup_identity_guard`, `DIE01` | [`DEDUP_IDENTITY_SETTING`] |
+/// | `ingest_written` | 198/208 `edges_ingest_written_guard`, `IWE01` | [`crate::INGEST_WRITTEN_SETTING`] |
+/// | `supersede_act` | 399 `edges_reserved_act_keys_guard`, `REK01` | [`SUPERSEDE_ACT_SETTING`] |
+/// | `ingested_by`, `created_claim`, `ingest_authors` on `paper -ingested_claim-> claim` | 399, `REK02` | [`crate::INGEST_RECORD_SETTING`] |
+/// | `ingested_by`, `replaces_author` on `agent -authored-> paper` | 399, `REK03` | [`crate::INGEST_AUTHORSHIP_SETTING`] |
+///
+/// Each owning act declares its setting with `set_config(.., true)` around its
+/// own INSERT, inside a savepoint of its own, and clears it again. KNOWN
+/// LIMIT: a setting is not a privilege. Any database login can set one
+/// itself, as it can write any row, so the database guarantee is against
+/// every writer that does not declare itself the act (a later route, a
+/// workflow step, a maintenance tool, a raw INSERT), not against a deliberate
+/// forger holding a database login.
 pub const RESERVED_EDGE_PROPERTIES: &[&str] = &[
     DUPLICATE_IDENTITY_PROPERTY,
     SUPERSEDE_ACT_PROPERTY,
@@ -7807,23 +7886,35 @@ impl ClaimRepository {
         // this edge apart from any other `AUTHORED` edge. Tenancy comes from the endpoints (`epigraph_edges_tenancy`).
         // A failure is an error: the act rolls back rather than land a
         // successor with no record of who wrote it.
-        crate::repos::edge::EdgeRepository::create_if_not_exists_signed_conn(
-            &mut *conn,
-            key,
-            actor.agent,
-            "agent",
-            new_uuid,
-            "claim",
-            "AUTHORED",
-            Some(serde_json::json!({
-                "tool": actor.tool.as_str(),
-                "was_created": true,
-                SUPERSEDE_ACT_PROPERTY: actor.tool.as_str(),
-            })),
-            None,
-            None,
-        )
-        .await?;
+        // The act declares itself to migration 399's guard
+        // (`SUPERSEDE_ACT_SETTING`) for this INSERT alone, inside a savepoint
+        // of its own: an error rolls the declaration back with it, and it is
+        // cleared before the savepoint is released, so no other write of the
+        // caller's transaction can carry the key.
+        {
+            use sqlx::Acquire;
+            let mut sp = conn.begin().await?;
+            declare_supersede_act(&mut sp, true).await?;
+            crate::repos::edge::EdgeRepository::create_if_not_exists_signed_conn(
+                &mut sp,
+                key,
+                actor.agent,
+                "agent",
+                new_uuid,
+                "claim",
+                "AUTHORED",
+                Some(serde_json::json!({
+                    "tool": actor.tool.as_str(),
+                    "was_created": true,
+                    SUPERSEDE_ACT_PROPERTY: actor.tool.as_str(),
+                })),
+                None,
+                None,
+            )
+            .await?;
+            declare_supersede_act(&mut sp, false).await?;
+            sp.commit().await?;
+        }
 
         Ok((new_uuid, old_uuid))
     }
@@ -9015,9 +9106,14 @@ impl ClaimRepository {
             -- `claims.content` and must be embedded, whereas a sealed claim has
             -- no plaintext to embed and calling the embedder on its ciphertext
             -- would both fail and leak length.
+            --
+            -- A workflow's opt-out (`embed: false`) is honoured here too: the
+            -- plan of an opted-out workflow is unembedded by request, and
+            -- selecting it would send it to the provider anyway.
             SELECT id, content FROM claims
             WHERE embedding IS NULL
               AND {EMBEDDABLE_POPULATION}
+              AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM}
             ORDER BY created_at
             LIMIT $1
             "#
@@ -9384,6 +9480,51 @@ impl ClaimRepository {
         let result = q.execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Whether the claim `id` is part of the plan of a workflow that opted out
+    /// of embedding: the negation of [`NOT_EMBED_OPTED_OUT_PLAN_CLAIM`] for one
+    /// row (backlog ef753ae9). `false` for no such claim.
+    ///
+    /// The `embedding_generation` job asks this before reading the text, and
+    /// completes an opted-out plan claim's job as a skip with no provider call.
+    /// Migration 375's outbox trigger does not read `embed_opt_out`, so an
+    /// `embed: false` ingest still enqueues one job per plan claim; without
+    /// this check the drain would send the plan to the provider. The ingest
+    /// writes the claims, their `executes` edges and the flag in ONE
+    /// transaction and the trigger's job commits with them, so the drain
+    /// always sees the edges and the flag a job's claim was written with.
+    ///
+    /// Maintenance only (`viewer` must be the bypass viewer, on a connection
+    /// that reads every `workflows` and `edges` row): under row security a
+    /// hidden opted-out workflow would make the answer `false`.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn claim_in_embed_opted_out_plan<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        debug_assert!(
+            viewer.is_bypass(),
+            "claim_in_embed_opted_out_plan reads every workflow's opt-out; a Scoped \
+             viewer's row security would hide an opted-out plan from it"
+        );
+        let sql = viewer.splice(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM claims \
+                                 WHERE id = $1 AND NOT ({NOT_EMBED_OPTED_OUT_PLAN_CLAIM}) \
+                                   /* {{VISIBILITY:claims}} */)"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
     }
 
     /// Whether the claim `viewer` reads as `id` carries a `claims.embedding`
@@ -10927,6 +11068,48 @@ impl ClaimRepository {
             Some(found) => Ok(Ok(found)),
             None => Ok(Err(no_identity_edge_refusal(conn, viewer, dup).await?)),
         }
+    }
+
+    /// The pairs among `ids` that an un-mark ruled distinct, read through
+    /// `viewer` in one statement: every pair of claims joined, in either
+    /// direction, by a RETRACTED dedup identity edge
+    /// ([`DUPLICATE_IDENTITY_RELATIONSHIP`] carrying
+    /// [`DUPLICATE_IDENTITY_PROPERTY`], `valid_to` set), as
+    /// `(least, greatest)`. A keyless `same_as` edge is somebody's assertion,
+    /// not a dedup's record, and is not read.
+    ///
+    /// The semantic sweep reads it once per page so that an un-mark sticks:
+    /// it neither joins such a pair into one cluster nor forwards one of them
+    /// at the other (backlog 9e9fdef8).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` on a failed query.
+    pub async fn unmarked_duplicate_pairs_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<(Uuid, Uuid)>, DbError> {
+        if ids.len() < 2 {
+            return Ok(std::collections::HashSet::new());
+        }
+        let sql = viewer.splice(
+            "SELECT DISTINCT LEAST(e.source_id, e.target_id), GREATEST(e.source_id, e.target_id) \
+               FROM edges e \
+              WHERE e.source_id = ANY($1) AND e.source_type = 'claim' \
+                AND e.target_id = ANY($1) AND e.target_type = 'claim' \
+                AND e.source_id <> e.target_id \
+                AND e.relationship = $2 AND e.valid_to IS NOT NULL AND e.properties ? $3 \
+                /* {EDGE_VISIBILITY:e} */",
+            4,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql)
+            .bind(ids)
+            .bind(DUPLICATE_IDENTITY_RELATIONSHIP)
+            .bind(DUPLICATE_IDENTITY_PROPERTY);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?.into_iter().collect())
     }
 
     /// Whether THIS session may un-mark `dup` from `canonical`: a privileged
@@ -14426,6 +14609,19 @@ async fn mark_duplicate_act(
     declare_dedup_identity(&mut sp, false).await?;
     sp.commit().await?;
     Ok(edge)
+}
+
+/// Declare [`SUPERSEDE_ACT_SETTING`] on `conn`'s transaction (`on`) or clear
+/// it. Only the supersede act's act-edge INSERT
+/// ([`ClaimRepository::supersede_act_conn`]) calls it, inside a savepoint of
+/// its own.
+async fn declare_supersede_act(conn: &mut sqlx::PgConnection, on: bool) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+        .bind(SUPERSEDE_ACT_SETTING)
+        .bind(if on { "on" } else { "" })
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// Declare [`DEDUP_IDENTITY_SETTING`] on `conn`'s transaction (`on`) or clear

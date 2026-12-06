@@ -565,6 +565,126 @@ async fn decide_match_candidate_promote_distinct_is_refused_and_writes_no_edge(p
     );
 }
 
+/// Set `properties.level` on a claim: 0 thesis, 1 section, 2 paragraph,
+/// 3 atom (the hierarchy `ingest_document` writes).
+async fn set_level(pool: &PgPool, claim: Uuid, level: serde_json::Value) {
+    sqlx::query(
+        "UPDATE claims SET properties = COALESCE(properties, '{}'::jsonb) || \
+         jsonb_build_object('level', $2::jsonb) WHERE id = $1",
+    )
+    .bind(claim)
+    .bind(Json(level))
+    .execute(pool)
+    .await
+    .expect("set level");
+}
+
+/// Backlog 642a3c93: a candidate with a structural endpoint (a thesis,
+/// section or paragraph, `properties.level` 0, 1 or 2) is never promoted.
+/// Such a pair ties two documents through a generic heading or boilerplate
+/// paragraph, and its edge would assert that the documents corroborate.
+///
+/// The refusal carries the named code `STRUCTURAL_ENDPOINT` in `data.code`
+/// and names the structural claim; nothing is written (the row stays
+/// `pending`, no edge). Control in the same run: a candidate between two
+/// level-3 atoms still promotes, so the refusal is the level's and not the
+/// tool's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn decide_match_candidate_refuses_to_promote_a_structural_endpoint(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_server(pool.clone(), false).await;
+    let agent = insert_agent(&pool).await;
+
+    for level in [
+        serde_json::json!(0),
+        serde_json::json!(1),
+        serde_json::json!(2),
+        serde_json::json!("2"),
+    ] {
+        let structural = insert_claim(&pool, agent).await;
+        let atom = insert_claim(&pool, agent).await;
+        set_level(&pool, structural, level.clone()).await;
+        set_level(&pool, atom, serde_json::json!(3)).await;
+        let cand =
+            insert_candidate_with_verdict(&pool, structural, atom, 0.97, "pending", "same").await;
+
+        let err = tools::matching::decide_match_candidate(
+            &server,
+            &viewer,
+            DecideMatchCandidateParams {
+                candidate_id: cand.to_string(),
+                verdict: "promote".into(),
+            },
+            None,
+        )
+        .await
+        .expect_err("promoting a candidate with a structural endpoint must be refused");
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "level {level}: {err:?}"
+        );
+        assert_eq!(
+            err.data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(|c| c.as_str()),
+            Some(epigraph_db::repos::match_candidate::STRUCTURAL_ENDPOINT),
+            "level {level}: the refusal must carry the named code: {err:?}"
+        );
+        assert!(
+            err.message.starts_with("STRUCTURAL_ENDPOINT: ")
+                && err.message.contains(&structural.to_string())
+                && !err.message.contains(&atom.to_string()),
+            "level {level}: the message must open with the code and name only the \
+             structural claim: {err:?}"
+        );
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d.get("claim_ids")),
+            Some(&serde_json::json!([structural])),
+            "level {level}: data.claim_ids names the structural endpoint: {err:?}"
+        );
+
+        let rels = edge_relationships(&pool, structural, atom).await;
+        assert!(
+            rels.is_empty(),
+            "level {level}: refused promote wrote edges: {rels:?}"
+        );
+        let (status,): (String,) =
+            sqlx::query_as("SELECT status FROM match_candidates WHERE id = $1")
+                .bind(cand)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            status, "pending",
+            "level {level}: a refused promote decides nothing"
+        );
+    }
+
+    // Control: two atoms promote as before.
+    let atom_a = insert_claim(&pool, agent).await;
+    let atom_b = insert_claim(&pool, agent).await;
+    set_level(&pool, atom_a, serde_json::json!(3)).await;
+    set_level(&pool, atom_b, serde_json::json!(3)).await;
+    let cand = insert_candidate_with_verdict(&pool, atom_a, atom_b, 0.97, "pending", "same").await;
+    tools::matching::decide_match_candidate(
+        &server,
+        &viewer,
+        DecideMatchCandidateParams {
+            candidate_id: cand.to_string(),
+            verdict: "promote".into(),
+        },
+        None,
+    )
+    .await
+    .expect("an atom-atom candidate still promotes");
+    assert_eq!(
+        edge_relationships(&pool, atom_a, atom_b).await,
+        vec!["corroborates".to_string()]
+    );
+}
+
 /// Corroborating verdicts keep the historical relationship. Pins the
 /// unchanged half of the branch so a future edit can't collapse both arms.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1034,6 +1154,71 @@ async fn find_cross_source_matches_reports_never_swept_for_an_unscanned_claim(po
         serde_json::Value::Null,
         "never swept means no timestamp: {json}"
     );
+}
+
+/// Backlog 642a3c93: a structural claim (thesis, section or paragraph,
+/// `properties.level` 0-2) is never a sweep seed, so it is never stamped.
+/// Reporting it as `never_swept: true` would send the caller to wait for a
+/// sweep that can never cover it. It is reported as `structural: true` with no
+/// `never_swept`; a level-3 atom and an unlevelled claim keep the old answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn find_cross_source_matches_marks_a_structural_claim_instead_of_never_swept(pool: PgPool) {
+    let server = build_server(pool.clone(), false).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = insert_agent(&pool).await;
+
+    let find = |claim: Uuid| {
+        let server = &server;
+        let viewer = &viewer;
+        async move {
+            let out = tools::matching::find_cross_source_matches(
+                server,
+                viewer,
+                FindCrossSourceMatchesParams {
+                    claim_id: claim.to_string(),
+                },
+            )
+            .await
+            .expect("find");
+            serde_json::from_str::<serde_json::Value>(&result_text(out)).expect("json")
+        }
+    };
+
+    for level in [
+        serde_json::json!(0),
+        serde_json::json!(1),
+        serde_json::json!(2),
+        serde_json::json!(" 2"),
+    ] {
+        let claim = insert_claim(&pool, agent).await;
+        set_level(&pool, claim, level.clone()).await;
+        let json = find(claim).await;
+        assert_eq!(
+            json["structural"],
+            serde_json::json!(true),
+            "level {level}: a structural claim is marked: {json}"
+        );
+        assert!(
+            json.get("never_swept").is_none(),
+            "level {level}: a claim no sweep will ever seed must not be reported \
+             as never swept: {json}"
+        );
+        assert_eq!(
+            json["last_swept_at"],
+            serde_json::Value::Null,
+            "level {level}: the stamp is still reported as it stands: {json}"
+        );
+    }
+
+    // Controls: a level-3 atom and an unlevelled claim are sweep seeds.
+    let atom = insert_claim(&pool, agent).await;
+    set_level(&pool, atom, serde_json::json!(3)).await;
+    let unlevelled = insert_claim(&pool, agent).await;
+    for claim in [atom, unlevelled] {
+        let json = find(claim).await;
+        assert_eq!(json["never_swept"], serde_json::json!(true), "{json}");
+        assert!(json.get("structural").is_none(), "{json}");
+    }
 }
 
 /// Scanned claim with no matches: `never_swept: false` plus the stamp. Same

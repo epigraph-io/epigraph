@@ -20,7 +20,12 @@ use crate::types::*;
 ///
 /// `submitted`, `errors` and `error_details` are unchanged. `results` is new:
 /// one object per entry, in input order, `{index, status: "ok", ...the full
-/// submit_claim response}` or `{index, status: "error", error}`.
+/// submit_claim response}` or `{index, status: "error", error, kind, code}`.
+///
+/// A refused entry is reported in ONE shape in both lists ([`entry_error`],
+/// backlog 63e7fa8d): `error` is the message as the tool would have sent it,
+/// and `kind` / `code` are its `data`'s ([`crate::errors::McpErrorKind`]).
+/// `error_details` used to carry a debug dump of the Rust error value instead.
 pub async fn batch_submit_claims(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -67,15 +72,11 @@ pub async fn batch_submit_claims(
                 results.push(row);
             }
             Err(e) => {
-                results.push(serde_json::json!({
-                    "index": i,
-                    "status": "error",
-                    "error": e.message,
-                }));
-                errors.push(serde_json::json!({
-                    "index": i,
-                    "error": format!("{e:?}"),
-                }));
+                let detail = entry_error(i, e);
+                let mut row = detail.clone();
+                row.insert("status".into(), serde_json::json!("error"));
+                results.push(serde_json::Value::Object(row));
+                errors.push(serde_json::Value::Object(detail));
             }
         }
     }
@@ -89,6 +90,28 @@ pub async fn batch_submit_claims(
         })
         .to_string(),
     )]))
+}
+
+/// The one shape a refused batch entry is reported in, in `error_details` and
+/// (with `status: "error"`) in `results`: `{index, error, kind, code}`, the
+/// message the tool would have sent and the kind and refusal code its `data`
+/// names ([`crate::errors::with_kind`], so an error built without a helper
+/// is classified as the dispatcher would classify it).
+fn entry_error(index: usize, e: McpError) -> serde_json::Map<String, serde_json::Value> {
+    let e = crate::errors::with_kind(e);
+    let field = |key: &str| {
+        e.data
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("index".into(), serde_json::json!(index));
+    out.insert("error".into(), serde_json::json!(e.message));
+    out.insert("kind".into(), field("kind"));
+    out.insert("code".into(), field("code"));
+    out
 }
 
 /// Which of the inputs that `From<BatchClaimEntry> for SubmitClaimParams`

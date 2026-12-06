@@ -79,31 +79,6 @@ where
     }
 }
 
-// Defensive deserializer for object-typed parameters like `DocumentSource`.
-//
-// Some MCP clients stringify object-valued arguments (sending the JSON object
-// as a JSON-encoded string) when the schema field isn't explicitly typed as
-// `"type": "object"`. Accept both shapes so a client bug doesn't make the
-// tool uncallable.
-fn deserialize_document_source<'de, D>(
-    d: D,
-) -> Result<epigraph_ingest::document::schema::DocumentSource, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Either {
-        Object(epigraph_ingest::document::schema::DocumentSource),
-        Str(String),
-    }
-
-    match Either::deserialize(d)? {
-        Either::Object(src) => Ok(src),
-        Either::Str(s) => serde_json::from_str(&s).map_err(serde::de::Error::custom),
-    }
-}
-
 fn deserialize_document_extraction<'de, D>(
     d: D,
 ) -> Result<epigraph_ingest::document::schema::DocumentExtraction, D::Error>
@@ -424,19 +399,9 @@ pub struct QueryClaimsParams {
     pub offset: Option<i64>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct QueryUndecomposedClaimsParams {
-    #[schemars(
-        description = "Maximum number of undecomposed claims to return (default 50, max 1000). Claims are ordered created_at ASC (oldest first), so paging with offset is stable. Atomic rows (looks_atomic=true) never leave this list, so the row count is not a progress measure."
-    )]
-    pub limit: Option<i64>,
-
-    #[schemars(
-        description = "Skip the first N matching claims (default 0). Combine with limit to page through the backlog."
-    )]
-    #[serde(default)]
-    pub offset: Option<i64>,
-}
+// `query_undecomposed_claims`'s parameters: defined in the service crate with
+// the core both its MCP tool and its HTTP twin run (backlog 36c354e5).
+pub use epigraph_service::claims_read::QueryUndecomposedClaimsParams;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GetWorkflowPlanParams {
@@ -734,10 +699,29 @@ pub struct GetProvenanceParams {
     pub claim_id: String,
 
     #[schemars(
-        description = "Maximum ancestor depth to walk. Default 5, clamped to 1..=20. \
-                       The bundle reports `truncated: true` when the walk stopped early."
+        description = "Response shape: \"bundle\" (the default; the lineage bundle) or \
+                       \"chain\" (the derivation chain {root, nodes, edges, truncated, \
+                       cycles}). Any other value is refused. max_nodes, max_content_chars \
+                       and max_output_chars apply to bundle only."
+    )]
+    #[serde(default)]
+    pub shape: Option<String>,
+
+    #[schemars(
+        description = "Maximum ancestor depth to walk. Bundle: default 5, clamped to \
+                       1..=20. Chain: default 4, clamped to 1..=8. The response reports \
+                       `truncated: true` when the walk stopped early."
     )]
     pub max_depth: Option<i32>,
+
+    #[schemars(
+        description = "shape=\"chain\" only (refused with bundle): restrict the walk to \
+                       these relationships. Default: supports, corroborates, elaborates, \
+                       decomposes_to, supersedes. Direction per relationship is fixed \
+                       (supersedes outgoing, the rest incoming)."
+    )]
+    #[serde(default)]
+    pub relationships: Option<Vec<String>>,
 
     #[schemars(
         description = "Maximum number of claim nodes kept in the bundle. Default 50, \
@@ -877,6 +861,20 @@ pub struct GetRecallEventsParams {
     #[schemars(description = "Skip this many events (default 0).")]
     #[serde(default)]
     pub offset: Option<i64>,
+}
+
+/// `memory_health_stats` (backlog c9e81bb0).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct MemoryHealthStatsParams {
+    #[schemars(
+        description = "The agent whose submissions to count (UUID). Default: the calling agent."
+    )]
+    #[serde(default)]
+    pub agent_id: Option<String>,
+
+    #[schemars(description = "The window, in days back from now (1..=365). Default 7.")]
+    #[serde(default)]
+    pub window_days: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1120,6 +1118,82 @@ pub struct RecallParams {
     )]
     #[serde(default)]
     pub include_superseded: Option<bool>,
+
+    #[schemars(
+        description = "Opt-in recency preference in [0, 1] (default 0: off). Each fused score is \
+                       multiplied by (1 - w) + w * 0.5^(age_days / half_life_days), age from \
+                       created_at, AFTER the RRF fusion and BEFORE the cut to limit, over a \
+                       candidate window of at least 50, so a newer claim below the page can enter \
+                       it. rrf_score is reported undecayed. Rejected with offset > 0 when \
+                       positive, so paging.more_available is false. Echoed as recency \
+                       {recency_weight, half_life_days} when either is passed. Out of range is \
+                       rejected, not clamped."
+    )]
+    #[serde(default)]
+    pub recency_weight: Option<f64>,
+
+    #[schemars(
+        description = "Half-life of recency_weight's decay, in days (default 365, must be > 0)."
+    )]
+    #[serde(default)]
+    pub half_life_days: Option<f64>,
+
+    #[schemars(
+        description = "When true, also return retention_diagnostics {n_evicted_relevant, \
+                       estimated_retention_ceiling, top_evicted_ids, saturated}: how many RETIRED \
+                       claims you may read are relevant (a predecessor of a claim on this page, or \
+                       own text matching the query within tags/agent_id/since/theme scope: the \
+                       include_superseded legs), up to 5 of their ids, and current / (current + \
+                       evicted), where current is n_total_candidates, or the page's claims on the \
+                       lexical fallback (1.0 when both are 0). The count is a lower bound; \
+                       saturated=true when a count hit a cap (a leg's fetch cap, a saturated \
+                       pool, or a full or offset fallback page). Changes neither results nor \
+                       historical. Default false: no key."
+    )]
+    #[serde(default)]
+    pub retention_diagnostics: Option<bool>,
+}
+
+/// `recall`'s default `half_life_days` (backlog 86516894).
+pub const DEFAULT_RECENCY_HALF_LIFE_DAYS: f64 = 365.0;
+
+/// Validate `recall`'s `recency_weight` and `half_life_days` and fill their
+/// defaults, returning `(weight, half_life_days)`.
+///
+/// Rejects rather than clamps, as [`validate_diversity_radius`] does: both
+/// change which claims come back, so a silently clamped value serves a page
+/// the caller did not ask for.
+///
+/// # Errors
+/// Returns the caller-facing message when the weight is not finite or not in
+/// `[0, 1]`, or the half-life is not finite or not positive.
+pub(crate) fn validate_recency(
+    weight: Option<f64>,
+    half_life_days: Option<f64>,
+) -> Result<(f64, f64), String> {
+    let w = weight.unwrap_or(0.0);
+    if !w.is_finite() || !(0.0..=1.0).contains(&w) {
+        return Err(format!(
+            "recency_weight must be a finite value in [0.0, 1.0]; got {w}. Omit it (or pass 0) \
+             for no recency preference."
+        ));
+    }
+    let h = half_life_days.unwrap_or(DEFAULT_RECENCY_HALF_LIFE_DAYS);
+    if !h.is_finite() || h <= 0.0 {
+        return Err(format!(
+            "half_life_days must be a finite value above 0; got {h}. Default \
+             {DEFAULT_RECENCY_HALF_LIFE_DAYS}."
+        ));
+    }
+    Ok((w, h))
+}
+
+/// The share of its fused score a hit `age_days` old keeps under recency
+/// weight `w` and half-life `h`: `(1 - w) + w * 0.5^(age_days / h)`. A
+/// negative age (a clock skew, a future `created_at`) counts as zero, so no
+/// hit is lifted above its fused score. `1.0` at every age when `w = 0`.
+pub(crate) fn recency_factor(w: f64, h: f64, age_days: f64) -> f64 {
+    (1.0 - w) + w * 0.5f64.powf(age_days.max(0.0) / h)
 }
 
 /// The spelling of `recall`'s `route` parameter (backlog a47df8ed); see
@@ -1278,9 +1352,7 @@ pub struct StoreWorkflowParams {
     #[schemars(description = "Expected outcome when the workflow succeeds")]
     pub expected_outcome: Option<String>,
 
-    #[schemars(
-        description = "Confidence in this workflow's steps (default 0.8; clamped to 0.0-1.0)"
-    )]
+    #[schemars(description = "Confidence in this workflow's steps, 0.0-1.0 (default 0.8)")]
     pub confidence: Option<f64>,
 
     #[schemars(
@@ -1447,10 +1519,16 @@ pub struct IngestWorkflowParams {
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
 
     #[schemars(
-        description = "Whether to embed the created claims and the workflow goal (default true). false sends no text to the embedding provider and stores no vector, so the claims stay out of semantic recall and semantic dedup. false is stored on the workflow: later generations, add_step and evolve_step embed nothing either."
+        description = "Whether to embed the created claims and the workflow goal (default true). false sends no text to the embedding provider and stores no vector, so the claims stay out of semantic recall and semantic dedup. false is stored on the workflow: later generations, add_step and evolve_step embed nothing either. false also skips the existing-workflow goal match (see force_new), which needs the goal's embedding."
     )]
     #[serde(default)]
     pub embed: Option<bool>,
+
+    #[schemars(
+        description = "Mint a new lineage even when an existing hierarchical workflow has a near-identical goal (default false). Applies to an ingest that would start a new lineage: no parent_canonical_name, and a canonical_name that names no workflow yet. Without force_new, such an ingest whose goal embedding is at least 0.90 cosine-similar to a live workflow's goal under a DIFFERENT canonical_name stores nothing and returns the head of that workflow's lineage with matched_existing=true, its similarity and a hint to evolve it with improve_workflow_hierarchy instead (the rule store_workflow applies). Only a workflow in exactly the tenancy this ingest would use is matched: the declared tenancy, else the private default a new lineage gets; a public or other-group plan you can merely read is never matched. An ingest of an existing canonical_name (a re-ingest or a new generation) is never matched."
+    )]
+    #[serde(default)]
+    pub force_new: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1772,6 +1850,18 @@ pub struct CompareMethodsParams {
 
     #[schemars(description = "0-based hypothesis index for Bel/Pl/BetP")]
     pub hypothesis_index: i32,
+
+    #[schemars(
+        description = "Optional perspective UUID. When set, every BBA is discounted by this \
+                       perspective's source/locality-reliability maps before any rule \
+                       combines them, exactly as scoped_belief computes a perspective's \
+                       belief on this frame; when hypothesis_index is the claim's own \
+                       hypothesis on the frame (the one scoped_belief measures), the \
+                       Dempster row then equals that value. An unknown perspective, or one \
+                       you cannot see, is refused."
+    )]
+    #[serde(default)]
+    pub perspective_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1810,28 +1900,10 @@ pub struct EpistemicSummary {
     pub evidence_count: i64,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ClaimResponse {
-    pub id: String,
-    pub content: String,
-    pub truth_value: f64,
-    pub agent_id: String,
-    pub content_hash: String,
-    pub created_at: String,
-    pub labels: Vec<String>,
-    pub is_current: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supersedes: Option<String>,
-    /// The scalar a truth range was compared against (GitHub #395): the
-    /// Dempster-Shafer pignistic probability when the claim carries a DS cache,
-    /// else `truth_value` — the same score `recall`'s `min_truth` gates on.
-    /// Set by `query_claims`, whose `min_truth`/`max_truth` filter on it;
-    /// omitted by tools that apply no truth range. `belief_score !=
-    /// truth_value` means epistemic evidence has moved the claim away from its
-    /// authored value.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub belief_score: Option<f64>,
-}
+// The claim row every claim read answers with, and `query_undecomposed_claims`'
+// row: defined in the service crate with the core both that tool and its HTTP
+// twin run (backlog 36c354e5).
+pub use epigraph_service::claims_read::{ClaimResponse, UndecomposedClaimResponse};
 
 /// A [`ClaimResponse`] with the claim's evidence URLs, for tools that surface
 /// them (`query_claims_by_label`'s `include_source_urls`).
@@ -1847,41 +1919,6 @@ pub struct ClaimWithSources {
     /// (`EvidenceRepository::source_urls_by_claim_ids`). `None` = not requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_urls: Option<Vec<String>>,
-}
-
-/// A [`ClaimResponse`] row of `query_undecomposed_claims`, with whether the
-/// claim is atomic and so terminal.
-///
-/// A flattened wrapper, like [`ClaimWithSources`], so the other tools' claim
-/// literals are untouched and the claim fields serialize as before.
-#[derive(Debug, Serialize)]
-pub struct UndecomposedClaimResponse {
-    #[serde(flatten)]
-    pub claim: ClaimResponse,
-    /// `epigraph_core::atomicity::looks_atomic(content)`: one sentence and at
-    /// most 160 chars. `decompose_claims` skips these by default, and the
-    /// operator ruled them terminal by policy (backlog `5e1debbc`): not a
-    /// backlog and not a defect.
-    pub looks_atomic: bool,
-    /// The claim's conjunct count: `epigraph_core::atomicity::conjunct_screen
-    /// (content).conjunct_count`, the one canonical count of independent
-    /// assertions, the same number `screen_claim_atomicity` and
-    /// `query_compound_claims` report as `conjunct_count` (backlog
-    /// `74580d03`). The field keeps its old name for compatibility; it used
-    /// to carry `conjunct_estimate(content).count`, a second counter with its
-    /// own rules (backlog `72850d43`). Advisory. It does not change
-    /// `looks_atomic` or what `decompose_claims` selects, and the two can
-    /// disagree (`"X rose, but Y fell."` looks atomic and counts 2).
-    pub conjunct_estimate: usize,
-    /// DIAGNOSTIC ONLY: the rules of the retired second counter
-    /// (`epigraph_core::atomicity::conjunct_estimate`) that fire on the text
-    /// (`sentences`, `semicolon`, `coordination`, `enumeration`,
-    /// `respectively`), empty when that counter reads at most 1. They do not
-    /// explain [`Self::conjunct_estimate`], which is `conjunct_screen`'s
-    /// count, and they may fire on a text that count reads as 1 (a
-    /// finite-verb coordination without a comma, `"The test passed and the
-    /// build failed."`).
-    pub conjunct_signals: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2057,149 +2094,9 @@ pub struct Deduplicated {
     pub inputs_discarded: Vec<&'static str>,
 }
 
-/// Outcome of the content-integrity half of MCP `verify_claim`.
-///
-/// Three states, not two, because `claims.content_hash` is NOT `blake3(content)`
-/// for every row. The canonical Tier-1 document pipeline deliberately binds
-/// `compound_content_hash(blake3(text), artifact_seed)` on every level-0/1/2
-/// (thesis / section / paragraph) node —
-/// `epigraph_ingest::common::plan::PlannedClaim::content_hash` states the
-/// contract, and migration 013's `UNIQUE (content_hash, agent_id)` is why it
-/// exists. Collapsing that class into a boolean forces a wrong answer whichever
-/// way the boolean falls: `true` is the always-passing theatre backlog
-/// `49c17386` was filed about, `false` is a confident tampering accusation
-/// against every untampered structural row in the graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HashCheck {
-    /// BLAKE3 over the body reproduces the stored digest. The body is intact
-    /// *with respect to the digest* — who vouched for the digest is
-    /// [`VerifyResponse::signature_valid`]'s question, not this one.
-    Match,
-    /// BLAKE3 over the body does NOT reproduce the stored digest, and this row's
-    /// digest is supposed to be `blake3(content)`. **This is the tampering
-    /// signal** — the body was mutated without rewriting the hash.
-    Mismatch,
-    /// The stored digest is not a function of the body alone, so comparing them
-    /// decides nothing. Reported for document-scoped compound rows (detected
-    /// via `epigraph_ingest::document::stored_content_hash_is_seed_scoped`),
-    /// and for a canonical_name-scoped WORKFLOW row only when no executing
-    /// workflow is visible to recover its seed from — a workflow row whose
-    /// seed is recovered is re-derived and reported [`Self::Match`] or
-    /// [`Self::Mismatch`].
-    ///
-    /// **Undecided, not clean.** Content-hash verification cannot rule tampering
-    /// in *or* out here: the artifact seed that went into the stored digest is
-    /// not carried on the claim, so the digest cannot be recomputed, and a
-    /// guessed seed would manufacture false confidence. Treat this as "no
-    /// integrity evidence available", and use the signature half plus the
-    /// document's own provenance instead.
-    NotApplicable,
-}
-
-/// Result of MCP `verify_claim`.
-///
-/// # A claim is attested only when `signed && signature_valid && hash_check == match`
-///
-/// The two checks are INDEPENDENT and neither implies the other. The signature
-/// attests the digest; the digest attests the body. An attacker who mutates
-/// `claims.content` while leaving `content_hash` and `signature` untouched
-/// yields `{signed: true, signature_valid: true, hash_check: "mismatch"}` — the
-/// signature is genuinely valid over a digest the body no longer matches, so a
-/// caller reading `signature_valid` alone is still fooled. Conversely a
-/// consistent body/digest pair says nothing about who wrote it.
-///
-/// `hash_check: "not_applicable"` is a third outcome and is NOT a failure
-/// report: it means this row's digest is not derivable from its body by
-/// construction (see [`HashCheck::NotApplicable`]), so the body-attests step is
-/// simply unavailable. `{signed: true, signature_valid: true, hash_check:
-/// "not_applicable"}` says a known key vouched for the stored digest and says
-/// nothing at all about whether the body still matches it. Do not read that
-/// combination as attestation of the content.
-#[derive(Debug, Serialize)]
-pub struct VerifyResponse {
-    pub claim_id: String,
-    /// Whether the stored Ed25519 signature verifies over the **stored**
-    /// `content_hash`, under the signer's `agents.public_key` or under an
-    /// attested `agent_keys` key (`signing`, `identity-legacy`) of the claim's
-    /// signer or author. See [`Self::key_bound`] for whether that key vouches
-    /// for the author.
-    ///
-    /// `false` covers two very different states — read it together with
-    /// [`Self::signed`]: `signed = false` means the claim carries no signature
-    /// at all (nothing to verify), `signed = true` with
-    /// `signature_valid = false` means a signature is present and REJECTED.
-    pub signature_valid: bool,
-    /// Whether the claim was signed at all (`claims.signature IS NOT NULL`).
-    ///
-    /// Added with backlog `49c17386`: `signature_valid` alone conflated
-    /// "unsigned" with "bad signature", and while `claim_from_row` hardcoded
-    /// `signature = None` every claim looked like the latter.
-    ///
-    /// The signature belongs to the claim's SIGNER (`claims.signer_id`), which
-    /// is not necessarily its author (`claims.agent_id`). Since batch H-b an MCP
-    /// `submit_claim` / `memorize` / `batch_submit_claims` / resolution claim is
-    /// authored by the calling agent and signed by the MCP server's key, and the
-    /// server's agent is recorded as the signer, so such a claim reports
-    /// `signed = true, signature_valid = true`. Claims written before that, and
-    /// by paths that store no signature, report `signed = false`.
-    pub signed: bool,
-    /// Whether the key that verifies the signature is BOUND to the claim's
-    /// AUTHOR (agent identity lineage design D2): an attested `agent_keys` key
-    /// of `claims.agent_id` (`signing`, or migration 161's `identity-legacy`)
-    /// whose window holds the claim's `created_at` (`[valid_from - 60 s,
-    /// valid_until)`, the 60 s absorbing clock skew; active, or rotated /
-    /// expired with a recorded `valid_until`; never revoked or pending).
-    ///
-    /// `false` with `signature_valid = true` is a real signature by a key that
-    /// does not vouch for the author: a key no attested row carries, a key of
-    /// the SIGNER that is not the author's (an HTTP claim authored by its
-    /// caller and signed by the server), a revoked key, or a claim dated
-    /// outside the key's window.
-    ///
-    /// What `true` does NOT prove:
-    /// * that the author asserted THIS claim. The signature covers
-    ///   `blake3(content)` only: no author and no `created_at`, and under
-    ///   [`Self::signature_scheme`] `legacy` no claim / evidence distinction
-    ///   either. Someone who can write the database directly can copy the
-    ///   author's signature from any claim (or, legacy, evidence) row with the
-    ///   same bytes onto a row naming that author, and it reports bound.
-    /// * the date. `created_at` is set by the writer and is not signed, so the
-    ///   window test trusts it: a backdated row passes it.
-    /// * anything, under an `identity-legacy` key: its private half is
-    ///   computable from public inputs, so such a signature, bound or not, is
-    ///   never evidence of authorship.
-    pub key_bound: bool,
-    /// Which kind of key verified the signature: `"signing"` (a registered
-    /// random signing key), `"identity-legacy"` (an agent's pre-existing
-    /// identity key; under the unkeyed scheme its private half is computable
-    /// from public inputs, so such a signature is forgeable), or
-    /// `"unattested"` (only the signer's `agents.public_key` verifies it, and
-    /// no attested row carries that key). `null` when no key verifies.
-    pub key_kind: Option<&'static str>,
-    /// Which message the verifying signature was made over (ruling R-34):
-    /// `"v1"` (`epigraph-sig-v1:claim:` || digest, bound to the claim type) or
-    /// `"legacy"` (the bare digest, written before v1: it binds no entity
-    /// type, so an evidence row with the same bytes carries an equally valid
-    /// one). `null` when nothing verifies. A v1 signature tagged for evidence
-    /// or an edge never verifies a claim.
-    pub signature_scheme: Option<epigraph_crypto::SignatureScheme>,
-    /// The authoritative integrity verdict. See [`HashCheck`] — in particular,
-    /// only [`HashCheck::Mismatch`] is evidence of tampering.
-    pub hash_check: HashCheck,
-    /// [`Self::hash_check`] as a boolean for callers that only branch two ways:
-    /// `Some(true)` for `match`, `Some(false)` for `mismatch`, and `None` (JSON
-    /// `null`) for `not_applicable`.
-    ///
-    /// Never `false` for the not-applicable class. That is the whole point: a
-    /// `false` here is a positive claim that the body and its digest disagree,
-    /// and emitting it for a row whose digest was never `blake3(content)` would
-    /// libel every thesis/section/paragraph written by `ingest_document`. A
-    /// consumer that treats `null` as untrustworthy fails safe; one that treats
-    /// it as a mismatch is reading a verdict that was not given.
-    pub hash_matches: Option<bool>,
-    pub truth_value: f64,
-}
+// `verify_claim`'s answer: defined in the service crate with the core both the
+// tool and its HTTP twin run (backlog 36c354e5).
+pub use epigraph_service::claims_read::{HashCheck, VerifyResponse};
 
 #[derive(Debug, Serialize)]
 pub struct UpdateResponse {
@@ -2971,32 +2868,9 @@ pub struct SourceDigestMismatch {
     pub computed: String,
 }
 
-/// Parameters for the `structure_source` MCP tool. Deterministically slices raw
-/// markdown/plaintext (or an agent-supplied messy-input `segmentation`) into a
-/// verbatim `DocumentExtraction` — sections + paragraphs as byte-exact source
-/// slices, with `atoms` left EMPTY for the agent to fill and resubmit via
-/// `ingest_document_inline`.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct StructureSourceParams {
-    #[schemars(
-        description = "Raw source text to structure into a verbatim section/paragraph tree."
-    )]
-    pub text: String,
-    #[schemars(
-        description = "Document source metadata (title, doi/uri, source_type, authors, year, …) — same shape as DocumentExtraction.source."
-    )]
-    #[serde(deserialize_with = "deserialize_document_source")]
-    pub source: epigraph_ingest::document::schema::DocumentSource,
-    #[schemars(
-        description = "Format of `text`: \"markdown\" or \"plaintext\". Determines the deterministic parser."
-    )]
-    pub format: String,
-    #[schemars(
-        description = "Optional messy-input boundary segmentation: per-section heading + verbatim paragraph block strings, located in order. When present, overrides deterministic parsing."
-    )]
-    #[serde(default)]
-    pub segmentation: Option<epigraph_ingest::document::structure::SegmentationWire>,
-}
+// `structure_source`'s parameters: defined in the service crate with the core
+// both its MCP tool and its HTTP twin run (backlog 22c9321e).
+pub use epigraph_service::ingest::StructureSourceParams;
 
 /// Parameters for the `link_hierarchical` MCP tool.
 ///
@@ -3231,7 +3105,7 @@ pub struct LinkEpistemicParams {
     pub target_claim_id: String,
 
     #[schemars(
-        description = "Epistemic relationship type. One of: supports, corroborates, elaborates, generalizes, specializes, contradicts, refutes; or the structural relations that move no belief: cites, qualifies (a scope caveat: the source bounds the conditions under which the target applies; moves no belief), EQUIVALENT_TO (the two claims say the same thing and both stay current; moves no belief), in that exact upper-case spelling, and shifted_to (temporal succession: the target's value replaced the source's; moves no belief, and recall ranks the source below the target; a pair carries at most one, so the reversal is refused). Use qualifies, not contradicts, for a caveat that limits where the target holds without saying it is false. (supersedes is intentionally NOT accepted — use supersede_claim.)"
+        description = "Epistemic relationship type. One of: supports, corroborates, elaborates, generalizes, specializes, contradicts, refutes; or the structural relations that move no belief: cites, qualifies (a scope caveat: the source bounds the conditions under which the target applies; moves no belief), SAME_MEANING_AS (an identity assertion: the two claims say the same thing and both stay current; moves no belief), in that exact upper-case spelling (it replaces EQUIVALENT_TO, which is refused for new edges; existing EQUIVALENT_TO edges still read as this link; for evidence of equivalence, which feeds an evidential_support belief-propagation factor, write the lower-case equivalent_to over POST /api/v1/edges), and shifted_to (temporal succession: the target's value replaced the source's; moves no belief, and recall ranks the source below the target; a pair carries at most one, so the reversal is refused). Use qualifies, not contradicts, for a caveat that limits where the target holds without saying it is false. (supersedes is intentionally NOT accepted — use supersede_claim.)"
     )]
     pub relationship: String,
 
@@ -3305,6 +3179,146 @@ pub struct LinkEpistemicResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_contradiction_risk:
         Option<epigraph_engine::contradiction_guard::PartialContradictionRisk>,
+}
+
+/// One edge of a `batch_link_epistemic` call: exactly a `link_epistemic`
+/// request (see [`LinkEpistemicParams`]).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct BatchLinkEpistemicEdge {
+    #[schemars(description = "UUID of the source claim, as link_epistemic's source_claim_id.")]
+    pub source_claim_id: String,
+
+    #[schemars(description = "UUID of the target claim, as link_epistemic's target_claim_id.")]
+    pub target_claim_id: String,
+
+    #[schemars(
+        description = "The relationship, exactly as link_epistemic accepts it (same list, same spellings)."
+    )]
+    pub relationship: String,
+
+    #[schemars(
+        with = "Option<std::collections::BTreeMap<String, serde_json::Value>>",
+        description = "Optional JSON object attached to the edge, as link_epistemic's properties (reserved keys are refused)."
+    )]
+    #[serde(default)]
+    pub properties: Option<serde_json::Value>,
+}
+
+/// How `batch_link_epistemic` treats a row it cannot write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchLinkMode {
+    /// Write every valid row, each in its own savepoint; report the others.
+    #[default]
+    PerEdge,
+    /// Write nothing unless every row is valid and every write succeeds.
+    AllOrNothing,
+}
+
+impl BatchLinkMode {
+    /// The wire spelling, echoed in the response.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerEdge => "per_edge",
+            Self::AllOrNothing => "all_or_nothing",
+        }
+    }
+}
+
+/// Parameters for the `batch_link_epistemic` MCP tool (backlog 2ab4d695).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BatchLinkEpistemicParams {
+    #[schemars(
+        description = "The edges, 1 to 1000, each {source_claim_id, target_claim_id, relationship, properties?} exactly as link_epistemic takes them, written in input order on one transaction. Before any write every row is checked; a row is rejected, with link_epistemic's text for the same request, for a missing or unreadable claim, an invalid relationship or spelling, a self-loop, a reserved property key, a refused compound contradiction target, a repeat of an earlier row (contradicts / corroborates in both directions is one edge) or a shifted_to pair in both directions. The response is {mode, dry_run, committed, totals {requested, created, existing, rejected, failed, belief_wired, refolds}, results (one per edge in input order: status created / existing / rejected / failed, and link_epistemic's edge_id, owned_by_caller, belief_wired, belief_wired_reason, belief_target_claim_id, partial_contradiction_risk, or error), targets (each recomputed claim's belief after the batch)}. Each touched target's belief is recomputed once, after its last edge (earlier only when a later edge reads it as its source), so the result equals the same link_epistemic calls made one by one."
+    )]
+    pub edges: Vec<BatchLinkEpistemicEdge>,
+
+    #[schemars(
+        description = "per_edge (default): write every valid row, each in its own savepoint, and report the others (a write the database refuses is status failed, rolled back alone). all_or_nothing: write nothing unless every row is valid and every write succeeds; otherwise the call is refused with data.rejected (the invalid rows) or data.failed_index (the write that failed)."
+    )]
+    #[serde(default)]
+    pub mode: Option<BatchLinkMode>,
+
+    #[schemars(
+        description = "true: validate and run the whole batch, report what it would do, then roll it back so nothing is written. Default false."
+    )]
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+/// One row of a [`BatchLinkEpistemicResponse`], in input order.
+#[derive(Debug, Serialize)]
+pub struct BatchLinkEpistemicRow {
+    pub index: usize,
+    /// `created`, `existing` (an idempotent re-hit), `rejected` (refused by
+    /// validation, nothing attempted) or `failed` (the write was refused and
+    /// rolled back to the row's savepoint).
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relationship: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owned_by_caller: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief_wired: Option<bool>,
+    /// As `link_epistemic`'s `belief_wired_reason`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief_wired_reason: Option<&'static str>,
+    /// As `link_epistemic`'s: the claim the wire recomputed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief_target_claim_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_contradiction_risk:
+        Option<epigraph_engine::contradiction_guard::PartialContradictionRisk>,
+    /// Why the row was rejected or failed: `link_epistemic`'s own text for
+    /// the same request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The refusal's structured data, when it has one (the compound
+    /// contradiction guard's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_data: Option<serde_json::Value>,
+}
+
+/// The counts of a [`BatchLinkEpistemicResponse`].
+#[derive(Debug, Default, Serialize)]
+pub struct BatchLinkEpistemicTotals {
+    pub requested: usize,
+    pub created: usize,
+    pub existing: usize,
+    pub rejected: usize,
+    pub failed: usize,
+    pub belief_wired: usize,
+    /// Belief recomputes run: one per touched target, plus one for a target
+    /// a later row reads as its source.
+    pub refolds: usize,
+}
+
+/// A target whose belief the batch wired, after the batch.
+#[derive(Debug, Serialize)]
+pub struct BatchLinkEpistemicTarget {
+    pub claim_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief: Option<LinkEpistemicBelief>,
+    /// The end-of-batch recompute of this target failed (`per_edge` only):
+    /// its rows' mass functions are stored, but `belief` is the cache from
+    /// before the batch until the next recompute of the claim.
+    pub refold_failed: bool,
+}
+
+/// Response for the `batch_link_epistemic` MCP tool.
+#[derive(Debug, Serialize)]
+pub struct BatchLinkEpistemicResponse {
+    pub mode: &'static str,
+    pub dry_run: bool,
+    /// Whether the batch's writes were committed: false on a dry run.
+    pub committed: bool,
+    pub totals: BatchLinkEpistemicTotals,
+    pub results: Vec<BatchLinkEpistemicRow>,
+    /// Every claim a written row's belief wire touched, with its cached
+    /// belief after the batch, in first-touched order.
+    pub targets: Vec<BatchLinkEpistemicTarget>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3397,47 +3411,10 @@ pub struct IngestDocumentResponse {
     pub source_digest_mismatch: Option<SourceDigestMismatch>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct CheckAlreadyIngestedParams {
-    #[schemars(
-        description = "Document identity key to check: a real DOI, or the `document_key` \
-                       an ingest call returned for a document with no DOI (a \
-                       `urn:epigraph:doc:*` key). Placeholders like \"unknown\" are \
-                       rejected — they are not an identity."
-    )]
-    pub doi: String,
-    #[schemars(
-        description = "Pipeline version stamp, matched EXACTLY when given (e.g. \
-                       'hierarchical_extraction_v2:ch3' to check one chapter of a chunked ingest; \
-                       each chunk writes its own stamp). Omit to match the current hierarchical \
-                       extraction pipeline's whole family: the whole-document stamp \
-                       'hierarchical_extraction_v2' AND every per-chapter \
-                       'hierarchical_extraction_v2:ch{n}' stamp. A default-mode \
-                       already_ingested=true means AT LEAST ONE stamp in the family exists, not \
-                       that every chapter landed; matched_pipeline_versions lists which were \
-                       found."
-    )]
-    pub pipeline_version: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CheckAlreadyIngestedResponse {
-    pub already_ingested: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub paper_id: Option<String>,
-    pub doi: String,
-    /// The stamp requested, or the base stamp when the caller omitted it.
-    pub pipeline_version: String,
-    /// The `processed_by` stamps actually found: the one exact stamp for an
-    /// explicit `pipeline_version`, or every stamp in the base family
-    /// (`base` and `base:ch{n}`, sorted) when it was omitted. Empty when not
-    /// ingested (backlog 02653c4a). Each chunk of a chunked ingest writes its
-    /// own stamp, so in default mode this is the list of chunks that landed,
-    /// and `already_ingested` is `true` as soon as it holds ONE entry. A
-    /// document chunk-ingested by an older server may list only its first
-    /// chunk.
-    pub matched_pipeline_versions: Vec<String>,
-}
+// `check_already_ingested`'s parameters and answer: defined in the service
+// crate with the core both its MCP tool and its HTTP twin run (backlog
+// 22c9321e).
+pub use epigraph_service::ingest::{CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse};
 
 /// `query_paper`'s answer: the paper, and ONE ingest's own listing of it.
 ///
@@ -3887,23 +3864,11 @@ pub struct FrameEntry {
     pub is_refinable: bool,
 }
 
-#[derive(Debug, Serialize)]
-pub struct CompareMethodResult {
-    pub method: String,
-    pub belief: f64,
-    pub plausibility: f64,
-    pub pignistic_prob: f64,
-    pub mass_on_conflict: f64,
-    pub mass_on_missing: f64,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CompareMethodsResponse {
-    pub claim_id: String,
-    pub frame_id: String,
-    pub hypothesis_index: i32,
-    pub results: Vec<CompareMethodResult>,
-}
+/// `compare_methods`' answer: the engine's comparison, which its REST twin
+/// serializes too.
+pub use epigraph_engine::rule_comparison::{
+    RuleComparison as CompareMethodsResponse, RuleResult as CompareMethodResult,
+};
 
 #[derive(Debug, Serialize)]
 pub struct ScopedBeliefResponse {
@@ -3936,6 +3901,20 @@ pub struct MarkDuplicateParams {
     pub canonical_id: String,
     #[schemars(description = "Reason for marking duplicate")]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RetractClaimParams {
+    #[schemars(description = "UUID of the claim to retire as retracted (must be current)")]
+    pub claim_id: String,
+    #[schemars(
+        description = "UUID of the CURRENT claim that retracts it (public, or in a group you write)"
+    )]
+    pub retracted_by: String,
+    #[schemars(
+        description = "Why the claim is retracted (required; recorded on the retracted_by edge)"
+    )]
+    pub reason: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -4179,6 +4158,15 @@ pub struct ResolveChallengeParams {
     pub resolution_details: Option<serde_json::Value>,
 }
 
+/// `withdraw_challenge`'s parameters. There is no challenger field, and an
+/// unknown field is refused: the challenger is always the calling principal.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawChallengeParams {
+    #[schemars(description = "UUID of the challenge to withdraw")]
+    pub challenge_id: String,
+}
+
 // ── Events ──
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -4267,6 +4255,40 @@ pub struct ShareClaimsWithTeamParams {
         description = "Why. Required, and recorded in the claim.shared_with_team audit event."
     )]
     pub reason: String,
+}
+
+/// `narrow_claims` (migration 396, backlog c83619e4).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct NarrowClaimsParams {
+    #[schemars(
+        description = "UUIDs of YOUR OWN claims to narrow (1 to 500): claims you wrote, or an agent you operate wrote. All or nothing."
+    )]
+    pub claim_ids: Vec<String>,
+
+    #[schemars(
+        description = "\"group\": take PUBLIC claims back to their owning group (the inverse of publicize_claims; you must be a live member of that group). \"private\": take TEAM claims back to your home group (the inverse of share_claims_with_team). A public claim goes to \"group\" first."
+    )]
+    pub to: String,
+
+    #[schemars(description = "Why. Required, and recorded in the claim.narrowed audit event.")]
+    pub reason: String,
+}
+
+/// The response of `narrow_claims`.
+#[derive(Debug, Serialize)]
+pub struct NarrowClaimsResponse {
+    pub results: Vec<NarrowClaimsItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NarrowClaimsItem {
+    pub claim_id: String,
+    /// `narrowed`.
+    pub outcome: String,
+    /// The readers the act removed.
+    pub readers_losing: Option<i64>,
+    /// `no_reader_loses` or `undo_window`.
+    pub admitted_by: Option<String>,
 }
 
 /// A subgraph for `publicize_claims` / `share_claims_with_team` (backlog
@@ -4796,6 +4818,45 @@ pub struct SearchTriplesParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Backlog 86516894: defaults fill in, the range edges are accepted, and
+    /// everything outside them (NaN and infinities included) is refused.
+    #[test]
+    fn validate_recency_fills_defaults_and_refuses_out_of_range() {
+        assert_eq!(validate_recency(None, None), Ok((0.0, 365.0)));
+        assert_eq!(validate_recency(Some(1.0), Some(0.5)), Ok((1.0, 0.5)));
+        assert_eq!(validate_recency(Some(0.0), None), Ok((0.0, 365.0)));
+        for (w, h) in [
+            (Some(-0.01), None),
+            (Some(1.01), None),
+            (Some(f64::NAN), None),
+            (Some(f64::INFINITY), None),
+            (None, Some(0.0)),
+            (None, Some(-1.0)),
+            (None, Some(f64::NAN)),
+            (None, Some(f64::INFINITY)),
+        ] {
+            assert!(validate_recency(w, h).is_err(), "{w:?} {h:?}");
+        }
+    }
+
+    /// The decay: one at age zero, `1 - w/2` at one half-life, `1 - w` in the
+    /// limit, exactly one at every age when `w = 0`, and never above one.
+    #[test]
+    fn recency_factor_decays_by_half_life_and_is_flat_at_zero_weight() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(close(recency_factor(1.0, 365.0, 0.0), 1.0));
+        assert!(close(recency_factor(1.0, 365.0, 365.0), 0.5));
+        assert!(close(recency_factor(0.5, 365.0, 730.0), 0.625));
+        assert!(close(recency_factor(0.4, 10.0, 1e9), 0.6));
+        for age in [0.0, 1.0, 365.0, 1e6] {
+            assert_eq!(recency_factor(0.0, 365.0, age), 1.0);
+        }
+        assert!(
+            close(recency_factor(1.0, 365.0, -30.0), 1.0),
+            "a future row is not lifted"
+        );
+    }
 
     #[test]
     fn memorize_tags_accepts_array() {

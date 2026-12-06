@@ -4,10 +4,11 @@
 //! # What this file has to prove, and why the obvious test does not prove it
 //!
 //! The failure mode this whole PR exists to avoid is a control that *looks*
-//! like a control and gates nothing. `epigraph-interfaces`'
-//! `PolicyGate::authorize` is already in the tree with zero production call
-//! sites; shipping a second mechanism of that kind would be worse than shipping
-//! nothing, because it would retire the finding that says the gate is missing.
+//! like a control and gates nothing. When this file was written,
+//! `epigraph-interfaces` held PR-11's Rust write-gate trait with zero
+//! production call sites (backlog c7571618 later deleted it); shipping a second
+//! mechanism of that kind would be worse than shipping nothing, because it
+//! would retire the finding that says the gate is missing.
 //!
 //! So the bar is not "a test exercises `update_raw_content`". It is: **there
 //! exists a single-token mutation to the production code that a reviewer would

@@ -1660,6 +1660,110 @@ impl PaperRepository {
         Ok(q.fetch_all(&mut *conn).await?)
     }
 
+    /// The operator replacements of authors `creator`'s ingest RECORDED on
+    /// `paper_id` (`recorded`, a claim's creation record), as `viewer` may
+    /// read them: the same replacement [`Self::retracted_author_ids_conn`]
+    /// reads, restricted to what a claim's `authored_by` may substitute.
+    ///
+    /// A pair `(replacing Y, replaced X)` is listed only when all of these
+    /// hold, each on an edge the viewer can read:
+    /// * X is in `recorded`, and `creator`'s own `authored` row of X on the
+    ///   paper was retracted after it was written, with no in-force row of X
+    ///   by `creator` left (X is no longer backed as a primary author);
+    /// * Y's in-force, ingest-written `authored` row on the paper names X
+    ///   under [`AUTHORED_REPLACES_KEY`], which only the maintenance
+    ///   replacement writes, and was written by one of `writers` (the
+    ///   ingests that recorded the claim through this document);
+    /// * Y's row was written at or after EVERY retraction of `creator`'s rows
+    ///   of X: the replacement writes the key only once its own retraction
+    ///   retracted X (in the same transaction, so at the same `now()`), so a
+    ///   row written before X's latest retraction records an earlier state
+    ///   (X restored and retracted again since) and is no replacement.
+    ///
+    /// Y's row may await Y's countersignature (the replacing ingest did not
+    /// speak for Y): the reader still lists such an author as pending, never
+    /// as primary. A `replaces_author` naming an author whose row is still in
+    /// force, or one the record never named, is no replacement here.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn recorded_author_replacements_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        paper_id: Uuid,
+        creator: Uuid,
+        recorded: &[Uuid],
+        writers: &[Uuid],
+    ) -> Result<Vec<AuthorReplacement>, DbError> {
+        if recorded.is_empty() || writers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_force =
+            |alias: &str| crate::repos::edge::EDGE_IN_FORCE.replace("e.", &format!("{alias}."));
+        let written = crate::repos::ingest_written::ingest_written_by_sql;
+        let authored = |alias: &str| {
+            format!(
+                "{alias}.target_id = $1 AND {alias}.target_type = 'paper' \
+                 AND {alias}.source_type = 'agent' AND {alias}.relationship = 'authored'"
+            )
+        };
+        let sql = viewer.splice(
+            &format!(
+                "SELECT DISTINCT rp.source_id, e.source_id, {written_rp} \
+                   FROM edges e \
+                   JOIN edges rp \
+                     ON {authored_rp} AND {in_force_rp} AND {marked_rp} \
+                    AND rp.properties ->> '{replaces}' = e.source_id::text \
+                    AND {written_rp} = ANY($4::text[]) \
+                  WHERE {authored_e} \
+                    AND NOT {in_force_e} AND e.valid_to > e.created_at \
+                    AND e.source_id = ANY($3::uuid[]) \
+                    AND {written_e} = $2::text \
+                    AND NOT EXISTS (SELECT 1 FROM edges k \
+                                     WHERE {authored_k} AND k.source_id = e.source_id \
+                                       AND {written_k} = $2::text \
+                                       AND ({in_force_k} OR k.valid_to > rp.created_at) \
+                                       /* {{EDGE_VISIBILITY:k}} */) \
+                    /* {{EDGE_VISIBILITY:e}} */ \
+                    /* {{EDGE_VISIBILITY:rp}} */",
+                written_rp = written("rp"),
+                written_e = written("e"),
+                written_k = written("k"),
+                authored_rp = authored("rp"),
+                authored_e = authored("e"),
+                authored_k = authored("k"),
+                in_force_rp = in_force("rp"),
+                in_force_e = in_force("e"),
+                in_force_k = in_force("k"),
+                marked_rp = crate::repos::ingest_written::ingest_written_edge_sql("rp"),
+                replaces = AUTHORED_REPLACES_KEY,
+            ),
+            5,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, Option<String>)>(&sql)
+            .bind(paper_id)
+            .bind(creator.to_string())
+            .bind(recorded)
+            .bind(writers.iter().map(Uuid::to_string).collect::<Vec<String>>());
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let mut out: Vec<AuthorReplacement> = q
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .filter_map(|(replacing, replaced, by)| {
+                Some(AuthorReplacement {
+                    replacing,
+                    replaced,
+                    written_by: by?.parse().ok()?,
+                })
+            })
+            .collect();
+        out.sort_by_key(|r| (r.replaced, r.replacing, r.written_by));
+        Ok(out)
+    }
+
     /// Take `agent_id` off `paper_id` as an author: retract its in-force
     /// `authored` edge into the paper and its in-force `asserts` edges onto
     /// the claims THIS paper asserts, except a claim that another paper the
@@ -1803,6 +1907,18 @@ pub const AUTHORED_REPLACES_KEY: &str = "replaces_author";
 pub const AUTHORED_REPLACES_KEY_RESERVED: &str =
     "properties.replaces_author is reserved for the operator's author replacement \
      (the document ingest on the maintenance connection); nothing was written";
+
+/// One operator replacement of a recorded author
+/// ([`PaperRepository::recorded_author_replacements_conn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorReplacement {
+    /// The agent whose in-force `authored` row names [`Self::replaced`].
+    pub replacing: Uuid,
+    /// The recorded author whose row the replacement retracted.
+    pub replaced: Uuid,
+    /// The principal whose ingest wrote the replacing row (its marker).
+    pub written_by: Uuid,
+}
 
 /// One in-force `authored` edge into a paper
 /// ([`PaperRepository::author_edges_conn`]).

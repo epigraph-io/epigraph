@@ -1,6 +1,7 @@
-//! `publicize_claims`, `share_claims_with_team` and `set_default_group`: the
-//! MCP side of the user-level claim visibility controls
-//! (`docs/tenancy/claim-visibility-controls.md`, migration 206).
+//! `publicize_claims`, `share_claims_with_team`, `narrow_claims` and
+//! `set_default_group`: the MCP side of the user-level claim visibility
+//! controls (`docs/tenancy/claim-visibility-controls.md`, migration 206;
+//! narrowing, migration 396).
 //!
 //! Each tool runs ONE transaction stamped from the caller's own write identity
 //! (`claim_helper::begin_author_stamped_tx`), and calls the migration-206
@@ -20,8 +21,9 @@ use crate::claim_helper::visibility_caller_error;
 use crate::errors::{internal_error, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::{
-    PublicizeClaimsParams, SelectionParams, SetDefaultGroupParams, SetProfileVisibilityParams,
-    ShareClaimsWithTeamParams, VisibilityActItem, VisibilityActResponse,
+    NarrowClaimsItem, NarrowClaimsParams, NarrowClaimsResponse, PublicizeClaimsParams,
+    SelectionParams, SetDefaultGroupParams, SetProfileVisibilityParams, ShareClaimsWithTeamParams,
+    VisibilityActItem, VisibilityActResponse,
 };
 use epigraph_engine::visibility_act::{self, ActReport, ActTarget, Selection, WideningAct};
 
@@ -175,6 +177,50 @@ pub async fn share_claims_with_team(
         tx.commit().await.map_err(internal_error)?;
     }
     respond(report, dry_run)
+}
+
+/// `narrow_claims` (migration 396, backlog c83619e4): a person takes their own
+/// claims back from public to their group (`to: group`) or from a team to
+/// their home group (`to: private`), admitted only when no current reader
+/// loses them or inside the undo window of their own publicize or share
+/// (`epigraph_engine::visibility_act::narrow_claims`). One stamped
+/// transaction, committed only when the definer narrowed every claim.
+///
+/// # Errors
+/// `INVALID_PARAMS` for a bad request or a claim the caller cannot read (as if
+/// missing); `INVALID_REQUEST` for a refusal (`SHR11`, `SHR13`, not a person,
+/// not the caller's own claim, ...), with nothing changed.
+pub async fn narrow_claims(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: NarrowClaimsParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<CallToolResult, McpError> {
+    let ids = parse_ids(&params.claim_ids)?;
+    let to = epigraph_db::NarrowTo::parse(&params.to).ok_or_else(|| {
+        invalid_params(format!(
+            "to {:?} is neither \"group\" (leave public) nor \"private\" (leave a team)",
+            params.to
+        ))
+    })?;
+    let caller = server.write_identity(auth, viewer).await?;
+    let mut tx =
+        crate::claim_helper::begin_author_stamped_tx(server, caller, "narrow_claims").await?;
+    let outcomes = visibility_act::narrow_claims(&mut tx, &ids, to, &params.reason)
+        .await
+        .map_err(act_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    success_json(&NarrowClaimsResponse {
+        results: outcomes
+            .into_iter()
+            .map(|o| NarrowClaimsItem {
+                claim_id: o.claim_id.to_string(),
+                outcome: o.outcome,
+                readers_losing: o.readers_losing,
+                admitted_by: o.admitted_by,
+            })
+            .collect(),
+    })
 }
 
 /// `set_default_group`: the default of the caller, or (`agent_id`, migration

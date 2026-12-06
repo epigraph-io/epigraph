@@ -38,8 +38,8 @@
 //! elevation arms already cover `edges`. Its endpoints never include the
 //! ingester, so a public record names no private paper.
 //!
-//! Only the walk writes it: `POST /api/v1/edges` and the staged-edge promote
-//! refuse [`INGEST_RECORD_RELATIONSHIP`] (with `paper -asserts->` and
+//! Only the walk writes it: `POST /api/v1/edges` refuses
+//! [`INGEST_RECORD_RELATIONSHIP`] (with `paper -asserts->` and
 //! `authored -> paper`), and no MCP tool writes an arbitrary relationship.
 //!
 //! # The read contract ([`ClaimIngestRepository::for_claims`])
@@ -92,6 +92,17 @@ pub const CREATED_CLAIM_PROPERTY: &str = "created_claim";
 /// them, an array of agent-id strings in the extraction's order. On the
 /// creating record, the claim's primary authors.
 pub const INGEST_AUTHORS_PROPERTY: &str = "ingest_authors";
+/// The transaction-local setting the record's writer
+/// ([`ClaimIngestRepository::record_signed_conn`]) declares (`on`) around its
+/// INSERT, inside its own savepoint, and clears again. Migration 399's
+/// `edges_reserved_act_keys_guard` refuses (`REK02`) an INSERT carrying
+/// [`INGESTED_BY_PROPERTY`], [`CREATED_CLAIM_PROPERTY`] or
+/// [`INGEST_AUTHORS_PROPERTY`], or an UPDATE that adds one or changes its
+/// value, unless it is declared (an authorship's `ingested_by` is admitted
+/// under its own setting too, `crate::INGEST_AUTHORSHIP_SETTING`). No
+/// privileged arm; a database login can set it itself
+/// (`crate::RESERVED_EDGE_PROPERTIES`).
+pub const INGEST_RECORD_SETTING: &str = "epigraph.ingest_record_edge";
 /// Most authors one record names (the rest of a longer author list is not
 /// recorded; readers list at most `authored_by::MAX_PAPER_AUTHORS` anyway).
 pub const MAX_RECORDED_AUTHORS: usize = 500;
@@ -213,7 +224,10 @@ impl ClaimIngestRepository {
         // under the declaration, for this INSERT alone), so a record that a
         // cascade later re-points onto another claim loses the mark and stops
         // counting (the read contract).
+        // And as the record's writer (migration 399's guard admits the
+        // record's keys only under its own declaration, for this INSERT).
         crate::repos::ingest_written::declare_ingest_written(&mut tx, true).await?;
+        declare_ingest_record(&mut tx, true).await?;
         EdgeRepository::create_signed_conn(
             &mut tx,
             key,
@@ -235,6 +249,7 @@ impl ClaimIngestRepository {
             None,
         )
         .await?;
+        declare_ingest_record(&mut tx, false).await?;
         crate::repos::ingest_written::declare_ingest_written(&mut tx, false).await?;
         tx.commit().await?;
         Ok(true)
@@ -366,8 +381,20 @@ impl ClaimIngestRepository {
     }
 }
 
-/// The relationships a generic edge writer (`POST /api/v1/edges`, the
-/// staged-edge promote) may never write, because readers trust them as the
+/// Declare [`INGEST_RECORD_SETTING`] on `conn`'s transaction (`on`) or clear
+/// it. Only [`ClaimIngestRepository::record_signed_conn`] calls it, around its
+/// one INSERT inside its own savepoint.
+async fn declare_ingest_record(conn: &mut sqlx::PgConnection, on: bool) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+        .bind(INGEST_RECORD_SETTING)
+        .bind(if on { "on" } else { "" })
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The relationships a generic edge writer (`POST /api/v1/edges`) may never
+/// write, because readers trust them as the
 /// document ingest's own record: the paper's `asserts` onto a claim (or its
 /// `authored`, a paper being the source of neither in any other writer), any
 /// `authored` edge into a paper, and [`INGEST_RECORD_RELATIONSHIP`]. Matched
@@ -425,8 +452,7 @@ pub enum CreditedEnd {
 /// [`AGENT_SOURCE_AUTHORSHIP`] relationship from an `agent`, or an
 /// [`AGENT_TARGET_AUTHORSHIP`] relationship to one (any case). A generic
 /// writer accepts such an edge only from that agent itself or the human
-/// operating it ([`crate::AgentRepository::speaks_for`]); the staged promote,
-/// which has no caller to ask, refuses it.
+/// operating it ([`crate::AgentRepository::speaks_for`]).
 #[must_use]
 pub fn credited_agent_end(
     source_type: &str,
@@ -471,32 +497,6 @@ pub const OPERATED_BY_REFUSAL: &str =
     "OPERATED_BY edges are written only when an operator link is recorded; a generic \
      edge writer never writes one (whoever operates an agent is read from the link \
      itself); nothing was written";
-
-/// SQL over the unaliased columns of a staged edge (`source_type`,
-/// `target_type`, `relationship`): true for every row a generic promote must
-/// refuse as provenance only the ingest, the link path or the credited agent
-/// writes. The same sets as [`ingest_only_edge_refusal`],
-/// [`credited_agent_end`] and [`OPERATED_BY_RELATIONSHIP`].
-#[must_use]
-pub fn staged_provenance_refusal_sql() -> String {
-    let list = |xs: &[&str]| {
-        xs.iter()
-            .map(|x| format!("'{x}'"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    format!(
-        "(lower(relationship) IN ('{rec}', '{op}') \
-          OR (source_type = 'paper' AND lower(relationship) IN ('asserts', 'authored')) \
-          OR (target_type = 'paper' AND lower(relationship) = 'authored') \
-          OR (source_type = 'agent' AND lower(relationship) IN ({src})) \
-          OR (target_type = 'agent' AND lower(relationship) IN ({tgt})))",
-        rec = INGEST_RECORD_RELATIONSHIP,
-        op = OPERATED_BY_RELATIONSHIP,
-        src = list(AGENT_SOURCE_AUTHORSHIP),
-        tgt = list(AGENT_TARGET_AUTHORSHIP),
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -593,15 +593,6 @@ mod tests {
             ("span", "claim", "generated"),
         ] {
             assert_eq!(credited_agent_end(s, t, r), None, "{s} {r} {t}");
-        }
-        let sql = staged_provenance_refusal_sql();
-        for needle in [
-            "'ingested_claim'",
-            "'operated_by'",
-            "'generated'",
-            "'amplified_by'",
-        ] {
-            assert!(sql.contains(needle), "{needle} in {sql}");
         }
     }
 }

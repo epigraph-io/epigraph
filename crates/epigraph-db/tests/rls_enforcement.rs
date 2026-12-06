@@ -1588,6 +1588,14 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
         // a live ADMIN member of, so an arm naming it is session-derived
         // (`elevated_access.rs` pins who reads through it).
         "epigraph_admin_group_ids",
+        // 392's operator arm (`*_operator_team_insert` / `*_update`).
+        // Principal-bound (its one argument is a constant list of 370 scope
+        // classes, never an agent): it returns the teams the live human
+        // operator of `epigraph_principal_id()` writes, through that
+        // principal's own live operator link, so an arm naming it is
+        // session-derived (`operated_agent_team_writer_grant.rs` pins who it
+        // admits).
+        "epigraph_session_operator_teams",
     ];
     // ARMS — not policies — that are row-only BY DESIGN, each with the reason.
     //
@@ -1598,6 +1606,23 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
     // the same "the exemption is broader than the thing exempted" mistake the
     // policies themselves made. An entry here excuses exactly one arm.
     const ROW_ONLY_BY_DESIGN: &[(&str, &str, &str)] = &[
+        (
+            "mass_functions_operator_team_insert",
+            "truth_value_seed",
+            "392's attribution arm: it says WHOSE id a BBA the operator arm admits may carry \
+             (the claim author's truth-value seed, beside the sibling `source_agent_id = \
+             epigraph_principal_id()` arm), and grants nothing alone. The whole attribution \
+             disjunction is AND-ed with the team arm keyed on \
+             `epigraph_session_operator_teams`, which the coarse ' OR ' split cannot see.",
+        ),
+        (
+            "mass_functions_operator_team_insert",
+            "edge_factor",
+            "392's attribution arm for an epistemic edge's factor BBA (filed under the edge's \
+             source claim's author, `link_epistemic`'s convention for every writer): it says \
+             whose id the BBA may carry and grants nothing alone; it is AND-ed with the team \
+             arm keyed on `epigraph_session_operator_teams`.",
+        ),
         (
             "agents_identity",
             "true",
@@ -1834,6 +1859,17 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
             "233's RESTRICTIVE update policy, the same arm in USING and WITH CHECK, for the same \
              reason as `edge_encryption_owner_scope_insert`: AND-ed with 077's permissive \
              `edge_encryption_tenancy`, it narrows and grants nothing.",
+        ),
+        (
+            "security_events_visibility_act_privileged",
+            "claim.narrowed",
+            "396's RESTRICTIVE insert policy: its row-only arm (the event type is none of \
+             `claim.publicized`, `claim.shared_with_team`, `claim.narrowed`) says WHICH rows the \
+             restriction applies to, and grants nothing. A restrictive policy is AND-ed with the \
+             permissive `security_events_append`, so every other row still needs 077's \
+             attribution arms; a visibility-act audit row needs one of the two session arms \
+             beside it (`epigraph_bypass()` / `epigraph_definer_bypass()`, each with \
+             `created_at = now()`), i.e. the maintenance session or one of the acts' definers.",
         ),
     ];
 
@@ -2185,6 +2221,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
         "migration 272 (backlog e690866c): which agent filed which intake report; REVOKE ALL \
          from epigraph_app (security_events shows an agent only its own rows), read only \
          through the epigraph_my_bug_reports definer and by the maintenance-DSN theme scripts",
+    ),
+    (
+        "claim_withdrawals",
+        "migration 395 (backlog 83f392fd): which claims an operator withdrew, by whom and \
+         why; REVOKE ALL from epigraph_app, written and read only by the epigraph-operator \
+         withdraw verbs on the maintenance DSN",
     ),
     (
         "mass_function_masses_writes",

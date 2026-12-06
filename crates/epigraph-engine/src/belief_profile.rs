@@ -11,9 +11,11 @@
 //!
 //! A profile change is a cache event (backlog 4d14e902, ruling a2162099): a
 //! changed calibration file gets the cohort recompute in `docs/deploy.md`
-//! ("Every upgrade: a calibration change needs a belief recompute"), and the
-//! operator override writer (backlog 8773a687) must enqueue the affected
-//! frame's recompute in the same act as the write.
+//! ("Every upgrade: a calibration change needs a belief recompute"), and a
+//! change of a frame's tier queues the frame's claims for a recompute in the
+//! same transaction as the write (migration 404's trigger; the operator
+//! writer `epigraph-operator frame-belief-profile`, backlog 8773a687, refuses
+//! a write that queued none of them).
 //!
 //! # Resolution
 //!
@@ -55,14 +57,17 @@
 //! tier (with a warning) and the tier below stands; it never fails a read.
 //! The same check runs when a frame's object is WRITTEN
 //! ([`set_frame_overrides`]), which refuses it; the repo layer's generic
-//! frame-property setter refuses the key altogether. A perspective's object
-//! has no write path in code (only the fixed reliability maps do).
-//! [`set_frame_overrides`] has no production caller either (no API route,
-//! MCP tool or CLI writes a frame's object today), so an object written with
-//! raw SQL is still unchecked until it is read; a database-side check needs a
-//! migration, and a production writer must first settle how a profile change
-//! reaches the cached beliefs (see the cache-event note on
-//! [`set_frame_overrides`]).
+//! frame-property setter refuses the key altogether. The database runs it
+//! too (migration 404: `epigraph_belief_profile_override_problem`, a guard
+//! trigger on `frames` and `perspectives`), so a raw SQL write of an object
+//! the read path would ignore is refused `23514`; only a row that held one
+//! before 404 can still carry one. A perspective's object has no write path
+//! in code (only the fixed reliability maps do). A frame's object is written
+//! by the operator verb `epigraph-operator frame-belief-profile`, which
+//! calls [`set_frame_overrides`]; the cache event a frame-tier change is
+//! (backlog 4d14e902, ruling a2162099) is scheduled by 404's enqueue trigger
+//! in the writer's transaction, and the verb refuses a write whose
+//! recompute was not queued.
 //!
 //! # Where it applies
 //!
@@ -541,21 +546,26 @@ pub fn validate_overrides(overrides: &Value) -> Result<(), ProfileError> {
 /// path would ignore ([`validate_overrides`]) so an invalid object can no
 /// longer be stored and then silently skipped at every read (backlog
 /// dc32b884). The object is stored verbatim, replacing any previous one.
+/// The database runs the same check (migration 404's guard), so a raw SQL
+/// write is refused too.
 ///
 /// A frame override moves the frame tier of the SERVED cache, so changing it
-/// is a cache event: the frame's cached beliefs keep the old tier until they
-/// are recomputed.
+/// is a cache event (ruling a2162099): migration 404's trigger queues every
+/// claim folded on the frame in `belief_recompute_queue`, in the writer's
+/// transaction, and the maintenance drain refolds them. It runs on `conn`,
+/// so a caller holding a transaction can check what was queued before it
+/// commits (`epigraph-operator frame-belief-profile` does).
 ///
 /// # Errors
 /// [`OverrideWriteError::Invalid`] with nothing written, or
 /// [`OverrideWriteError::Db`] from the write.
 pub async fn set_frame_overrides(
-    pool: &epigraph_db::PgPool,
+    conn: &mut sqlx::PgConnection,
     frame_id: uuid::Uuid,
     overrides: &Value,
 ) -> Result<(), OverrideWriteError> {
     validate_overrides(overrides)?;
-    epigraph_db::FrameRepository::set_validated_belief_profile(pool, frame_id, overrides).await?;
+    epigraph_db::FrameRepository::set_validated_belief_profile(conn, frame_id, overrides).await?;
     Ok(())
 }
 

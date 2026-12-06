@@ -8,8 +8,9 @@
 //! submit_claim / memorize (AUTHORED, DERIVED_FROM, HAS_TRACE through the
 //! verb-edge helper), the link tools (link_epistemic's symmetric and directed
 //! arms, link_alternative, link_hierarchical), ingest_document and
-//! ingest_document_spine (authored, asserts, the plan's relationships and the
-//! world-owned `processed_by` stamp), create_perspective (PERSPECTIVE_OF),
+//! ingest_document_spine (authored, asserts, the AUTHORED record of each claim
+//! the walk created, the plan's relationships and the world-owned
+//! `processed_by` stamp), create_perspective (PERSPECTIVE_OF),
 //! resolve_backlog_item (justifies) and the auth-lineage OPERATED_BY edge. A
 //! dedup hit returns the existing edge and writes nothing onto it.
 
@@ -385,6 +386,7 @@ async fn ingest_document_attests_every_edge_it_writes(pool: PgPool) {
         "ingest_document",
         &[
             "authored",
+            "AUTHORED",
             "asserts",
             "decomposes_to",
             "supports",
@@ -412,6 +414,7 @@ async fn ingest_document_spine_attests_every_edge_it_writes(pool: PgPool) {
         "ingest_document_spine",
         &[
             "authored",
+            "AUTHORED",
             "asserts",
             "decomposes_to",
             "supports",
@@ -786,6 +789,7 @@ async fn the_workflow_writers_attest_every_edge_they_write(pool: PgPool) {
                     extraction: workflow("sw-wf", generation),
                     tenancy: None,
                     embed: None,
+                    force_new: None,
                 },
                 None,
             )
@@ -873,6 +877,7 @@ async fn a_callers_workflow_edges_are_signed_by_the_server_not_the_caller(pool: 
             extraction: workflow("sw-wf-caller", 0),
             tenancy: Some(common::public_tenancy_for(&viewer)),
             embed: None,
+            force_new: None,
         },
         Some(&token),
     )

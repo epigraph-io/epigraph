@@ -4215,8 +4215,8 @@ restart.
   with 42703); an older `drain_jobs` ignores it; undo only after rolling every
   261 `drain_jobs` back. **Applied to throwaway databases only, NOT to any
   deployed database.**
-- **262**: `stop_decomposes_to_factor_mint` (backlog 444b1f4a; atom-level belief SPEC §6.2,
-  D3). Re-states 217's `auto_create_factor_from_edge` (an md5 precondition refuses to apply
+- **262**: `stop_decomposes_to_factor_mint` (backlog 444b1f4a: a decomposition is a query
+  over its atoms, not a BP coupling). Re-states 217's `auto_create_factor_from_edge` (an md5 precondition refuses to apply
   over any other body) with one addition: an early `RETURN NEW` for a `decomposes_to` edge, so
   the edge trigger mints no BP factor for a decomposition. `edge_to_factor_type` is unchanged
   (graph views, clustering and the atlas flow read it for edge weights). The dedup / supersede
@@ -6238,6 +6238,346 @@ the commit that closes it. No block is open.
   `d020b941751e59019c46a284e6ff6d98` (185's body); any other value means 389 refuses (`55000`,
   nothing changed) and the migration run stops there. **Applied to throwaway databases only, NOT to
   any deployed database.**
+- **391**: `authored_source_is_the_writer` (backlog 5fb527c4, the database half; the application
+  half refuses `AUTHORED` on the generic edge writers, AUT01). `agent -AUTHORED-> claim` records
+  who wrote or restated a claim and credit is read from it, so only the act paths write it. One
+  SECURITY INVOKER `BEFORE INSERT` row trigger on `edges`, `edges_authored_source_guard`
+  (`epigraph_edges_authored_source_guard()`, `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC,
+  not re-owned: 369's shape), keyed by a WHEN clause on an agent-sourced edge in every spelling
+  that case-folds to `AUTHORED` except the lower-case `authored` (the document ingest's
+  author-into-paper edge, not judged). An `AUTHORED` edge from a non-agent node (a claim, a trace)
+  credits nobody and is not judged, so an extraction naming one does not fail its ingest; the
+  generic edge writers still refuse it (AUT01). A second trigger on the same function,
+  `edges_authored_source_guard_update`, judges an UPDATE that changes such an edge's endpoints,
+  relationship or `supersede_act` value (an agent-sourced edge onto a group claim is owned by the
+  group's writers, so a re-point could otherwise move credit); the application's own edge updates
+  (`valid_to`, other properties, signature, tenancy) do not fire it. It admits the insert on a privileged session (`epigraph_bypass()`) or in a
+  maintenance-owned definer frame (`epigraph_definer_bypass()`; no migrated definer writes
+  `AUTHORED`), and on an application session only when the source is (b) the stamped principal,
+  (c) an agent the principal operates through a live binding (`epigraph_human_of(source, true)`,
+  `AgentRepository::speaks_for`'s rule), (d) the target claim's own recorded author on a claim
+  naming no `supersedes`, by an edge without the act marker (REST `POST /api/v1/claims` writes a
+  public claim's edge after its commit on the unstamped pool, and a delegated packet is stamped
+  with the token's principal while the packet names its author; neither is principal equality),
+  or (e) a supersession's act edge (`properties->>'supersede_act' = 'supersede_claim'`) onto a
+  current successor this transaction inserted (`created_at = now()`) naming a retired predecessor
+  this transaction updated (`updated_at = now()`), on a stamped session: the MCP `claims:admin`
+  borrow stamps the server's agent while the act records the calling admin, which the database
+  cannot see, so this arm does not check the source and is as tight as the application's
+  reservation of the `supersede_act` key. Known gap: a principal superseding a claim it writes
+  can, by raw SQL in that transaction, write the act edge from any agent; a recorded,
+  definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open). Otherwise
+  `AUT02` (42501; `refusal_codes.rs`, `Answer::Guard(Authority)`: REST 403, MCP the coded text),
+  naming only the principal and the source. The claim is read as the caller, so a claim it cannot
+  see is never compared. Existing rows are untouched; to measure edges a generic
+  writer wrote from another agent before 391:
+  `SELECT e.properties->>'tool' AS tool, count(*) FROM edges e LEFT JOIN claims c ON c.id =
+  e.target_id WHERE e.relationship = 'AUTHORED' AND e.source_type = 'agent' AND
+  e.source_id IS DISTINCT FROM c.agent_id AND NOT (e.properties ? 'supersede_act') GROUP BY 1`
+  (rows with no `tool` are the generic writers'; the workflow writes, the novelty gate and the
+  provenance route legitimately differ from the claim's author). Accepted behaviour change: a
+  public `POST /api/v1/claims` resubmit by its author that dedups onto a SUCCESSOR (a claim naming
+  `supersedes`) no longer gets its best-effort post-commit `AUTHORED` edge (the unstamped pool has
+  no principal and arm (d) excludes successors); the claim itself is unaffected. Pinned by
+  `epigraph-db/tests/authored_source_guard.rs` (forged source refused on the app role in every
+  spelling, the operator arm live and retired, the unstamped author arm and its successor
+  exclusion, the supersede act on a borrowed stamp inside a savepoint and its freshness, the
+  undo twice); the act paths on the app role by `epigraph-mcp/tests/workflow_authored_edges.rs`,
+  `own_claim_authority_app_role.rs` and `epigraph-api/tests/claim_routes_bind_the_caller.rs`.
+  Undo: `docs/runbooks/391-undo.sql`. **Deploy order:** either; the binary's AUT01 refusal does
+  not need the guard and the act paths write only shapes the guard admits. **Applied to throwaway
+  databases only, NOT to any deployed database.**
+- **393**: `theme_centroid_served_per_viewer` (backlog 408e1f7a). A theme's centroid, and every
+  similarity or routing ranked by it, is served to a caller only when it can read at least one of
+  the theme's current members AND at least half of them. One SECURITY DEFINER,
+  `public.epigraph_theme_centroid_servable(p_theme uuid, p_bypass boolean, p_groups uuid[])
+  RETURNS boolean` (STABLE, `pg_catalog, pg_temp`, owned by `epigraph_maintenance`, EXECUTE revoked
+  from PUBLIC and granted to `epigraph_app`): counts the theme's current members and those the
+  caller reads (the viewer's binds intersected with what the stamped session reads under 077's
+  `claims_tenancy` and 126's elevated read arm, so the arguments cannot widen an application
+  session) and answers `readable > 0 AND 2 * readable >= total`. One bit per theme, never the
+  count. `ClaimThemeRepository::find_similar_visible_themes_at_dim` applies it, and it is now the
+  shortlist of MCP `recall`'s theme leg, MCP `recall_with_context diverse=true`
+  (`run_diverse_pipeline_conn`) and REST `/api/v1/search/semantic?diverse=true` (the two diverse
+  paths ranked every theme row before); REST `/api/v1/themes/split-candidates` and
+  `/distant-claims` (`find_split_candidates`, `find_distant_claims`) apply it in `HAVING`.
+  Updates 069's `claim_themes` tenancy_exempt row from `PENDING` to this control, with the
+  residual still learned (the bit, which a caller can turn into the hidden member count by seeding
+  its own claims for the nightly assignment and retiring and restoring them; a served centroid
+  still averages over hidden members; labels; corpus-wide membership; the `claims:admin` reassign
+  read).
+  Registered in `tenancy_backfill`'s `DEFERRED_DEFINER_FUNCTIONS` and `OPERATOR_FUNCTION_GRANTS`.
+  Pinned by `epigraph-db/tests/theme_centroid_servable_definer.rs` (catalog shape, the answers at
+  0 / a third / a half / two thirds / all readable on the app role, the arguments cannot widen an
+  app session, the privileged-connection answer, the shortlist, split and distant candidates, the
+  registry row, the undo) and
+  `epigraph-mcp/tests/theme_centroid_per_viewer_app_role.rs` (theme leg, diverse shortlist and
+  `corpus_scope.themes_total` on the app role). Undo: `docs/runbooks/393-undo.sql` (roll the API /
+  MCP back FIRST; restores the row's `PENDING`). **Deploy order:** migrate, then deploy the API /
+  MCP; a 393 build's theme leg and diverse shortlist error (42883) on a database without it.
+  **Applied to throwaway databases only, NOT to any deployed database.**
+- **394**: `drop_edges_staging` (backlog b8f4cb10). Drops `edges_staging` (001), the review
+  queue an external matching script filled and whose one in-tree reader,
+  `POST /api/v1/edges-staging/promote` (`routes/crud.rs::promote_staged_edges`), is removed by
+  the same change (with `POST /api/v1/claims/batch`). Guards (55000, nothing changed): the table
+  has no row level security (001 gave it none, so the count below sees every row), and it is
+  EMPTY, counted under an ACCESS EXCLUSIVE lock held to commit. Then `DROP TABLE ... RESTRICT`
+  (no foreign key, view, policy, function body or `tenancy_exempt` row names it), which takes
+  its indexes, its CHECK, 166's `role_agent_write_check` trigger, its comment and its grants. A
+  database without the table passes and the drop is a no-op. Pinned by
+  `epigraph-db/tests/edges_staging_dropped_394.rs` (absent on the full chain; a staged row makes
+  394 refuse with the table, the row and the catalog unchanged and no ledger row; the emptied
+  table drops and nothing else does; the undo twice against the catalog below 394, including the
+  trigger, grants, owner and comment; 394 re-applies). Undo: `docs/runbooks/394-undo.sql`
+  re-creates the table EMPTY in its 001 shape with the trigger and the migrated-from-empty grants.
+  **Measure first:** `SELECT count(*) FROM edges_staging;` on the deployed database (any row
+  refuses 394; export or rule on them first). **Deploy order:** migrate, then deploy the binary;
+  an older binary boots on the migrated schema and its promote route answers 500 (42P01) until
+  replaced. **Applied to throwaway databases only, NOT to any deployed database.**
+- **395**: `claim_withdrawals` (backlog 83f392fd). The record an operator withdrawal leaves: one
+  row per claim `epigraph-operator withdraw-claims --apply` retired with no successor and no
+  `supersedes` link (`retired_kind = 'withdrawal'`, the run id its manifest and its
+  `operator.claims_withdrawn` audit row carry, the registered human operator, reason, ruling, and the
+  claim's prior truth value). `withdraw-claims-reverse` stamps `reverted_at` / `reverted_by` /
+  `reverted_run_id` together on the rows it revives; a row is never deleted (the claim's own delete
+  cascades). At most one live row per claim (`claim_withdrawals_one_live`). Maintenance-only: the
+  application role holds no privilege (REVOKE ALL), the maintenance role SELECT, INSERT and UPDATE
+  of the three revert columns; no row security (272's posture), and a `tenancy_exempt` row
+  (reviewer `PENDING`) because the table has a `claim_id`. No function, trigger or policy. The
+  typed-retirement backfill can read these rows to type each live one `withdrawal`. Pinned by
+  `epigraph-db/tests/claim_withdrawals_395.rs` and `epigraph-cli/tests/operator_withdraw_claims.rs`,
+  and registered in `tenancy_coverage.rs` and `rls_enforcement.rs` (`NO_APP_SELECT`). Undo:
+  `docs/runbooks/395-undo.sql` (roll the operator binary back FIRST; drops the table and its
+  exemption row, discarding every record; the withdrawn claims stay retired). **Deploy order:**
+  migrate, then run the operator binary; no server binary reads the table.
+- **396**: public `narrow_own_claims` (backlog c83619e4). A person narrows the visibility of their
+  OWN claims from the app: `epigraph_narrow_claims(claim_ids, to, reason)` (SECURITY DEFINER, owner
+  `epigraph_maintenance`, EXECUTE for `epigraph_app`), called by the MCP tool `narrow_claims` and
+  `POST /api/v1/claims/narrow` through `epigraph_engine::visibility_act::narrow_claims`. `to =
+  'group'` takes a public claim back to its owning group (the inverse of publicize; the caller must
+  be a live member of that group), `to = 'private'` takes a team claim back to the caller's home
+  group (the inverse of share). Admitted only for a person (309's human principal, not an operated
+  agent) on a claim written by the caller or by an agent whose human is the caller, and only when
+  the act removes no current reader (`readers_losing = 0`) or falls inside the undo window of the
+  caller's OWN `claim.publicized` / `claim.shared_with_team` act naming the claim and its current
+  groups, while nobody outside the narrower audience has built on it since (R8: a writer-owned
+  evidence row, BBA, trace or challenge, a BBA or challenge by a non-reader of the target, a signed
+  edge by one). Otherwise refused, all or nothing, nothing changed: SHR11 (readers would lose it),
+  SHR13 (built on), and per-claim reasons (not a person, not the caller's own, not narrowable from
+  its state, not a member, sealed, no home). `readers_losing` counts the candidate readers of the
+  source group (unrevoked members and the agents they operate) that read it and not the target
+  (`epigraph_reads_group`, the resolved viewer's rule), plus one per live role binding on the source
+  with no binding of the same role on the target; leaving public adds the guest audience and every
+  agent that does not read the target, so it is never 0. The claims UPDATE narrows every derived row
+  through 072's propagation; the act re-meets the edges on the claims' evidence itself (on its meet
+  before, or declared: the 284 rule; off its meet: its current tuple intersected with the meet), and
+  never widens one. New: `share_settings` (one row, `undo_window` default 48 hours, maintenance
+  writes, app SELECT; no row = no window; `audit_trusted_from` = the time 396 applied), and a
+  RESTRICTIVE INSERT policy on `security_events` reserving `claim.publicized`,
+  `claim.shared_with_team` and `claim.narrowed` to the definers, whose privileged arms also require
+  `created_at = now()` (an application session could otherwise forge its own window). A window row
+  counts only when dated between `audit_trusted_from` and `now()`, so a row appended before 396 or
+  dated in the future opens nothing. Audit: one `claim.narrowed` row
+  (`claim_ids`, `to`, `from_group_ids`, `to_group_ids`, `readers_losing`, admissions by kind,
+  `undo_event_ids`, `reason`, evidence edges narrowed, `migration: 396`). Pinned by
+  `epigraph-mcp/tests/claim_narrowing_app_role.rs` (on the application role: no reader loses it;
+  SHR11 with no window and with the window closed; inside the window of the caller's own share and
+  publicize, the dropped reader loses the claim, its evidence and an evidence edge; another agent's
+  claim and an operated agent refused; the audit rows cannot be forged; SHR13; the undo twice).
+  Undo: `docs/runbooks/396-undo.sql` (drops the act, its helpers, the policy and the settings row;
+  narrowed claims stay narrowed). **Deploy order:** migrate first (a 396 binary calls the definer
+  and gets 42883 without it; an older binary never calls it). **Predeploy check:** `SELECT count(*)
+  FROM security_events WHERE event_type IN ('claim.publicized', 'claim.shared_with_team',
+  'claim.narrowed') AND created_at > now()` must be 0 (the migration also reports it as a NOTICE):
+  a row dated in the future was written by hand and would open a window when its date arrives. Acts
+  made before 396 applied open no window (they are before the trust line). **Applied to throwaway databases only, NOT to any deployed database.**
+- **397**: `evidence_blob_hash` (backlog 6e68279f). An evidence row can name the blob-store artifact
+  it rests on, so two rows cut from one artifact can be recognised as one source.
+  `evidence.blob_hash bytea NULL`, `CHECK (blob_hash IS NULL OR octet_length(blob_hash) = 32)`
+  (`evidence_blob_hash_is_blake3`): the raw BLAKE3 digest of the blob's bytes, NULL when the row
+  names none (every existing row). A content address only: nothing checks it against the blob
+  store. Catalog-only `ADD COLUMN`, but the CHECK is validated in the same `ALTER`: one sequential
+  scan of `evidence` (every row NULL, so it cannot fail) while the ALTER holds ACCESS EXCLUSIVE,
+  which blocks every read and write of `evidence` for the scan's length. `lock_timeout = '5s'`
+  bounds only the WAIT for that lock, not the scan. Not added `NOT VALID`: no public constraint may
+  stay unvalidated (`tenancy_required.rs`), and validating it in the same transaction would scan
+  under the same lock. **Measure before deploying:** `pg_relation_size('public.evidence')`.
+  No index, function, trigger, policy or grant (table-level privileges and tier-A row security
+  bound the column unchanged). Pinned by `epigraph-db/tests/evidence_blob_hash_397.rs` (the
+  column's shape, a pre-397 row reads NULL, a 32-byte digest is stored and any other width is
+  refused, the undo twice against the catalog below 397, 397 re-applies). Undo:
+  `docs/runbooks/397-undo.sql` (drops the column and every stored digest). **Deploy order:** either
+  order; no binary of this change names the column. **Applied to throwaway databases only, NOT to
+  any deployed database.**
+- **398**: public `claim_retraction_record` (backlog 5f0c974a; the first act of the typed-retirement
+  work, K18). A claim RETRACTED by a later claim had no supported retirement: supersede writes new
+  content and a `supersedes` link (a revision), dedup writes `supersedes` plus a `same_as` identity
+  edge. 398 adds the typed retirement record to `claims` (four nullable columns, no default, no FK,
+  `ADD COLUMN IF NOT EXISTS`: `retired_kind`, `retired_into`, `retired_at`, `retired_by`) with two
+  CHECKs added `NOT VALID` only when absent (`claims_retired_kind_known`: the design's revision /
+  replaced / identity / withdrawal / merge plus `retraction`; `claims_retraction_record_shape`: a
+  retraction names another claim, a time and an actor, on a row that is not current); a SECURITY
+  INVOKER guard (`epigraph_claims_retirement_record_guard`, BEFORE INSERT and BEFORE UPDATE OF the
+  four columns, each with a WHEN) that, on a non-privileged session, stamps `retired_by` (the
+  principal; the caller on the MCP `claims:admin` borrow, as 389 binds it) and `retired_at = now()`
+  over whatever the statement supplied and refuses a `retired_into` that is neither public nor
+  written by the session (`FA04`, 42501, as 117's `supersedes` guard); and re-states 267's
+  `epigraph_record_cascade_deferral` with one more cause, `retraction` (subject and object, no
+  sources; CX03 reads the TYPED RECORD, never the edge: the subject is not current,
+  `retired_kind = 'retraction'`, `retired_into` = the object, and the session writes the subject).
+  Behind an md5 precondition on 267's body (`55000` over any other body, nothing changed); owner
+  re-asserted; still registered at 117. Sets `lock_timeout = '3s'`. The act
+  (`ClaimRepository::retract_act_conn`, MCP `retract_claim`, `POST /api/v1/claims/{id}/retract`)
+  retires the claim with the record and writes a signed `retracted_by` edge to the retracting claim;
+  its cascade (cause `retraction`, `apply_after_retraction`) invalidates the edge-keyed BBAs the
+  retired claim's outgoing edges froze onto current claims and re-derives their holders. Pinned by
+  `epigraph-api/tests/retract_claim_http.rs` (success with the record, the edge and the replayed
+  cascade; a reader refused by name and a writer admitted; the state and input refusals; an
+  unreadable retracting claim answered as a missing one and a readable private one refused FA04; the
+  guard's stamp and FA04, the shape CHECK, and CX03 for a claim with no record) and
+  `epigraph-mcp/tests/retract_claim_tool.rs`. Undo: `docs/runbooks/398-undo.sql` (restores 267's
+  body, drops the guard, the CHECKs and the columns, discarding every retraction record; retracted
+  claims stay retired and keep their edges). **Deploy order:** migrate first; a 398 binary on an
+  older database fails the act with 42703 and writes nothing, an older binary on 398 never writes
+  the columns. **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
+  to_regprocedure('public.epigraph_record_cascade_deferral(text, uuid, uuid, uuid, uuid[], jsonb,
+  text)')` must print `ec943302627b18b1bf680997cf435ae9` (267's body); any other value means 398
+  refuses (`55000`, nothing changed). **Applied to throwaway databases only, NOT to any deployed
+  database.**
+- **399**: `edges_reserved_act_keys_guard` (backlog 9fbd69f7, follow-up of 69c78f9a/369). The
+  remaining `epigraph_db::RESERVED_EDGE_PROPERTIES` keys get a database refusal, on 369's model
+  (one SECURITY INVOKER BEFORE INSERT OR UPDATE row trigger on `edges`, fired by its WHEN clause
+  only for a row whose NEW `properties` carry a key; its own function, sharing none with 198, 369 or
+  391). A key is WRITTEN by an INSERT carrying it (any value, JSON null included, any relationship)
+  or an UPDATE that adds it or changes its value; a written key is refused (42501) unless its owning
+  act declared its transaction-local setting: `supersede_act` under `epigraph.supersede_act_edge`
+  (`REK01`; declared only around `ClaimRepository::supersede_act_conn`'s act-edge INSERT, so every
+  supersede path: REST, MCP and its `claims:admin` borrow, `custodial-supersede`);
+  `created_claim`, `ingest_authors` and `ingested_by` under `epigraph.ingest_record_edge` (`REK02`;
+  only `ClaimIngestRepository::record_signed_conn`, which the document walk and the ingest-marker
+  backfill call); `ingested_by` and `replaces_author` under `epigraph.ingest_authorship_edge`
+  (`REK03` on an `agent -authored-> paper` row; only `create_ingest_written_edge_if_absent_conn`,
+  and only for that shape, so a key smuggled into the walk's other marked edges is refused). Each
+  writer declares inside a savepoint of its own and clears it after its INSERT. As in 369 the
+  setting is the gate, not the row's shape. A move arm refuses an undeclared UPDATE that re-points
+  (endpoints or relationship) an act edge whose marker names a supersede path
+  (`SUPERSEDE_ACT_TOOLS`); every re-point cascade already excludes exactly those rows. Every other
+  UPDATE passes: one that keeps the keys' values (tenancy re-meets, retractions, the countersign's
+  labels, `merge-papers`' re-point of ingest records, a merge of other properties) or drops a key.
+  The ingest keys get no move arm (`merge-papers` must pass); a moved record loses 198's marker and
+  stops counting for `ClaimIngestRepository`, but two operator tools read `created_claim` without
+  the marker (the reciprocal-edges rule's paper choice, the ingest-marker backfill's skip), so an
+  undeclared re-point of a record can still steer those two heuristics. No privileged arm.
+  **Known limit:** a setting is not a privilege; any database login can set one
+  itself, so the guarantee is against every writer that does not declare itself the act, not a
+  deliberate forger holding a login. `REK01`-`REK03` are listed REDACTED in
+  `refusal_code_coverage.rs` (the application layer answers the keys first). Existing rows are
+  untouched. Pinned by `epigraph-db/tests/reserved_act_keys_edges_guard.rs` (per key: an undeclared
+  INSERT refused on the app role and the harness, JSON null included, and under another act's
+  setting; `EdgeRepository::create` too; declared admitted; an UPDATE adding or changing a key
+  refused, keeping or dropping it admitted; an act edge's re-point refused, a non-act keyed row's
+  admitted; the supersede act on both tools, the ingest record writer and the authorship writer
+  still write, and no declaration outlives its INSERT; a smuggled `replaces_author` on an
+  ingest-written `asserts` refused). Undo: `docs/runbooks/399-undo.sql`. **Deploy window:**
+  migrate, then roll the binaries of this change. Between the two, an OLDER binary's supersede act
+  (HTTP, MCP, `custodial-supersede`) is refused `REK01` and its document ingest (MCP
+  `ingest_document*`, the CLI's `ingest-document` and the ingest-marker backfill) `REK02`/`REK03`
+  (42501, nothing written): pause those writers for the window. A binary of this change runs on a
+  database below 399 unchanged (its declarations are unread settings). A document extraction whose
+  plan edges carry one of the keys now fails that ingest (42501), as one carrying `dedup` has since
+  369. **Measure** (rows a writer forged before the guard, left in place; each a candidate to
+  inspect, not proof): act markers off the act's shape or naming no supersede path, `SELECT e.id
+  FROM edges e WHERE e.properties ? 'supersede_act' AND (e.source_type <> 'agent' OR e.relationship
+  <> 'AUTHORED' OR e.target_type <> 'claim' OR e.properties ->> 'supersede_act' NOT IN
+  ('supersede_claim', 'custodial-supersede'));` ingest-record keys off a record, `SELECT e.id,
+  e.relationship FROM edges e WHERE (e.properties ?| ARRAY['created_claim', 'ingest_authors'] AND
+  e.relationship <> 'ingested_claim') OR (e.properties ? 'ingested_by' AND e.relationship NOT IN
+  ('ingested_claim', 'authored'));` records whose `ingested_by` is not their marker's principal,
+  `SELECT e.id FROM edges e WHERE e.relationship = 'ingested_claim' AND e.properties ?
+  'ingest_written' AND e.properties ->> 'ingested_by' IS DISTINCT FROM e.properties ->
+  'ingest_written' ->> 'by';` and `replaces_author` off a marked authorship, `SELECT e.id FROM edges
+  e WHERE e.properties ? 'replaces_author' AND NOT (e.relationship = 'authored' AND e.properties ?
+  'ingest_written');` retract (`valid_to = now()`) or drop the key from each forged row. **Applied
+  to throwaway databases only, NOT to any deployed database.**
+- **402**: `validate_claim_retraction_record`. VALIDATEs the two CHECKs 398 adds `NOT VALID` on
+  `claims` (`claims_retired_kind_known`, `claims_retraction_record_shape`), in their own
+  transaction, as 076 validates what 062/068/072 left `NOT VALID`: no public constraint may stay
+  unvalidated at head (`epigraph-db/tests/tenancy_required.rs`). `VALIDATE CONSTRAINT` takes SHARE
+  UPDATE EXCLUSIVE, so its scan of `claims` blocks no read or write (only DDL and VACUUM), which
+  keeps 398's reason for `NOT VALID` (no scan under its ACCESS EXCLUSIVE). The scan cannot fail on a
+  database 398 migrated: every row 398 found has the columns NULL and the CHECKs are enforced on
+  every write since. Catalog-guarded and idempotent; sets `lock_timeout = '3s'`. 400 and 401 were
+  claimed by #1298 and #1304, which the staging consolidation renumbered to 403 and 404 (400 and
+  401 stay unused); 402 does not depend on either and applies in any order with them. No undo: a validated CHECK admits exactly what the `NOT VALID` one did; 398's undo drops
+  both. **Deploy order:** after 398, any time; no binary reads `convalidated`. **Applied to
+  throwaway databases only, NOT to any deployed database.**
+- **403**: `drop_praxis_tables` (backlog 79c0fb86). Drops the ten parked Praxis tables
+  (`praxis_access_log`, `praxis_agent_affiliations`, `praxis_claims`,
+  `praxis_compliance_requirements`, `praxis_conflict_scans`, `praxis_corroboration_targets`,
+  `praxis_counterfactuals`, `praxis_departments`, `praxis_interviews`,
+  `praxis_surfaced_topics`). This ledger never created them (the separate Praxis service's own
+  migrations did, on the deployed database only), and no code here names them; the operator decided
+  on 2026-12-04 to drop them after archiving every row offline with a count per table. One `DO`
+  block, nothing changed on any refusal: (a) for each table present, the session reads every row
+  (superuser, BYPASSRLS, row security off, or the owner of a table that does not FORCE it; 42501);
+  (b) `LOCK` ACCESS EXCLUSIVE first the tables outside the ten that the present ones reference by
+  foreign key (read from `pg_constraint`, in name order; `agents` and `claims` in the known shape,
+  which the drop would lock anyway when it removes the keys' triggers from them), then every present
+  table, so 403 never holds a Praxis table while it waits on a kernel table; then (c) each holds
+  exactly its archived count
+  (`praxis_claims` 98, `praxis_conflict_scans` 30, `praxis_corroboration_targets` 1,
+  `praxis_departments` 8, `praxis_interviews` 28, the other five 0; 55000 naming every mismatch as
+  `<table> (found N, expected M)`); (d) `DROP TABLE IF EXISTS ... RESTRICT` children before parents
+  (conflict scans, counterfactuals, corroboration targets, agent affiliations, access log,
+  compliance requirements, claims, interviews, surfaced topics, departments). An absent table is
+  skipped, so on a database built from this ledger alone 403 is a no-op. Leaves 001's
+  `update_updated_at_column()` and 166's `epigraph_role_agent_write_check()`, which other tables
+  use. Sets `lock_timeout = '3s'`. Pinned by `epigraph-db/tests/praxis_tables_dropped.rs` (applies
+  on a fresh database; drops the ten, and any present subset, over stand-ins carrying their
+  inter-table foreign keys; refuses one row more in each of the ten and one fewer in a non-empty
+  one, and through the migrator leaves 403 unrecorded; refuses a session row security blinds; counts
+  a row committed while it runs; waits on a held `claims` holding no Praxis table, then applies;
+  gives up with 55P03, nothing changed, on a `claims` lock held past 3s; the undo's check). Undo: `docs/runbooks/403-undo.sql`. The deployed shape of the tables (columns,
+  owners, grants, 166's triggers) is not reproducible from any file here, so the undo restores a
+  schema-only `pg_dump` of the ten taken BEFORE 403 runs, reloads the archived rows parents first,
+  then runs the file, which refuses (55000) unless all ten are back at the archived counts.
+  **Measure first**, right before the deploy: `SELECT count(*)` of each of the ten as a superuser
+  against the counts above (a difference makes 403 refuse, which stops the migration run there),
+  and the tables' owner (`DROP TABLE` needs it), and the tables the ten reference by foreign key
+  (`LOCK` on them needs their owner, a superuser, or UPDATE, DELETE or TRUNCATE); then take the
+  schema dump. **Quiet window:** 403 holds ACCESS EXCLUSIVE on `claims` and `agents` (not only on
+  the ten) until it commits; while it waits for them (at most 3s) new queries on them queue behind
+  it, and any transaction kept open on them past 3s (a long read, a dump, another service) makes
+  403 fail with 55P03, nothing changed, which stops the migration run and the API restart. Deploy
+  with no long transaction on `claims`, `agents` or the ten and no Praxis process connected.
+  **Deploy order:** either order (no binary names the tables). **Applied to throwaway databases only, NOT to any
+  deployed database.**
+- **404**: `belief_profile_override_check` (backlog 8773a687; ruling a2162099 on 4d14e902). (1) The
+  database refuses a `belief_profile` override object the read path would ignore:
+  `epigraph_belief_profile_shape()` (the profile's parameter tree as jsonb; KEEP IN STEP with
+  `epigraph_engine::belief_profile::BeliefProfile`), `epigraph_belief_profile_override_problem(jsonb)`
+  (NULL when valid, else why; IMMUTABLE invoker, the merge-patch rules of `with_overrides`; stricter
+  than Rust in two documented corners only, never looser) and the invoker guard
+  `epigraph_belief_profile_override_guard()`, BEFORE INSERT OR UPDATE OF properties on `frames` and
+  `perspectives`, raising `23514` when the row's object changed and is refused. A row holding a
+  refused object from before 404 is left as it is (its other keys stay writable); the migration
+  prints their count as a NOTICE and its header gives the query that lists them. (2) A change of a
+  frame's belief tier (`belief_profile`, `intra_evidence_locality_factor`, `evidence_type_weights`)
+  queues, in the writer's transaction, every claim with a BBA on the frame and every claim whose cache
+  records it, reason `frame_profile` (386's reason check widened):
+  `epigraph_enqueue_belief_recompute_frame()`, row-level AFTER UPDATE OF properties on `frames`,
+  SECURITY DEFINER, owner `epigraph_maintenance`, `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC,
+  registered in `tenancy_backfill`'s deferred-definer and EXECUTE registers. This closes 386's
+  NOT-COVERED `frames.properties` input; a perspective's tier never reaches the shared cache. The
+  writer is `epigraph-operator frame-belief-profile set`, which refuses a write that did not queue
+  every one of the frame's claims. A world frame (`binary_truth`) queues nearly the corpus. Pinned by
+  `epigraph-engine/tests/belief_profile_override_db_check.rs` (the shape against the served profile
+  field by field, a differential corpus over every parameter, raw SQL on both tables, the legacy row),
+  `epigraph-db/tests/frame_profile_recompute_queue.rs` (each tier key, no-op writes, the application
+  role) and `epigraph-cli/tests/operator_frame_belief_profile.rs` (the verb). Undo:
+  `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
+  an older database it refuses every write to a frame with claims, nothing queues them).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

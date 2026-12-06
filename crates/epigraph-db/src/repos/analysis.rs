@@ -2,6 +2,14 @@
 //!
 //! Analyses represent interpretive reasoning over evidence,
 //! linked to claims via `concludes` edges and to evidence via `interpreted_by` edges.
+//!
+//! # An analysis's inputs
+//!
+//! The `evidence --interpreted_by--> analysis` edges are the record of what an
+//! analysis interpreted. `analyses.input_evidence_ids` is the older record and
+//! is due to be dropped; until it is, every read reports the union of the two
+//! (`inputs_sql`, backlog 6e68279f), so a legacy analysis whose inputs live
+//! only in the array keeps them and one written with edges only reports them.
 
 use crate::errors::DbError;
 use crate::repos::claim_role::is_compound_sql;
@@ -57,6 +65,33 @@ struct ClaimSummaryRow {
     created_at: DateTime<Utc>,
 }
 
+/// The `input_evidence_ids` projection of an analysis aliased `a`: the
+/// legacy array, in its order, then the source of every current
+/// `evidence --interpreted_by--> a` edge not already in it, by the edge's
+/// creation (backlog 6e68279f).
+///
+/// `edge_filter` is appended to the edge read's `WHERE`: a viewer-taking read
+/// passes the `/* {EDGE_VISIBILITY:ie} */` marker, so an input edge the
+/// viewer cannot see is not reported; a viewer-less read passes `""` and the
+/// connection's own row security decides. A NULL array reads as empty
+/// (the column has a default but no NOT NULL), and `<> ALL` over a NULL
+/// array would drop every edge.
+fn inputs_sql(edge_filter: &str) -> String {
+    format!(
+        "(COALESCE(a.input_evidence_ids, '{{}}'::uuid[]) || ARRAY( \
+            SELECT ie.source_id FROM edges ie \
+             WHERE ie.target_id = a.id \
+               AND ie.target_type = 'analysis' \
+               AND ie.source_type = 'evidence' \
+               AND ie.relationship = 'interpreted_by' \
+               AND ie.valid_to IS NULL \
+               AND ie.source_id <> ALL (COALESCE(a.input_evidence_ids, '{{}}'::uuid[])) \
+               {edge_filter} \
+             GROUP BY ie.source_id \
+             ORDER BY min(ie.created_at), ie.source_id)) AS input_evidence_ids"
+    )
+}
+
 fn from_row(row: AnalysisRow) -> AnalysisRecord {
     AnalysisRecord {
         id: row.id,
@@ -97,38 +132,44 @@ impl AnalysisRepository {
         Ok(analysis.id)
     }
 
-    /// Retrieve an analysis by ID.
+    /// Retrieve an analysis by ID. Its inputs are the union of its
+    /// `interpreted_by` edges and the legacy array (`inputs_sql`); the edges
+    /// are read under the connection's own row security.
     pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<AnalysisRecord>, DbError> {
-        let row: Option<AnalysisRow> = sqlx::query_as(
-            "SELECT id, analysis_type, method_description, inference_path, \
-             constraints, coverage_context, input_evidence_ids, agent_id, \
-             properties, created_at \
-             FROM analyses WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+        let sql = format!(
+            "SELECT a.id, a.analysis_type, a.method_description, a.inference_path, \
+             a.constraints, a.coverage_context, {}, a.agent_id, \
+             a.properties, a.created_at \
+             FROM analyses a WHERE a.id = $1",
+            inputs_sql("")
+        );
+        let row: Option<AnalysisRow> = sqlx::query_as(&sql).bind(id).fetch_optional(pool).await?;
         Ok(row.map(from_row))
     }
 
     /// Find all analyses that produced a given claim (via `concludes` edges).
+    /// Each one's inputs are the union of its `interpreted_by` edges the
+    /// viewer can see and the legacy array (`inputs_sql`).
     pub async fn get_for_claim<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
     ) -> Result<Vec<AnalysisRecord>, DbError> {
         let sql = viewer.splice(
-            "SELECT a.id, a.analysis_type, a.method_description, a.inference_path, \
-             a.constraints, a.coverage_context, a.input_evidence_ids, a.agent_id, \
-             a.properties, a.created_at \
-             FROM analyses a \
-             JOIN edges e ON e.source_id = a.id \
-             WHERE e.target_id = $1 \
-               AND e.relationship = 'concludes' \
-               AND e.source_type = 'analysis' \
-               AND e.target_type = 'claim' \
-               /* {EDGE_VISIBILITY:e} */ \
-             ORDER BY a.created_at DESC",
+            &format!(
+                "SELECT a.id, a.analysis_type, a.method_description, a.inference_path, \
+                 a.constraints, a.coverage_context, {}, a.agent_id, \
+                 a.properties, a.created_at \
+                 FROM analyses a \
+                 JOIN edges e ON e.source_id = a.id \
+                 WHERE e.target_id = $1 \
+                   AND e.relationship = 'concludes' \
+                   AND e.source_type = 'analysis' \
+                   AND e.target_type = 'claim' \
+                   /* {{EDGE_VISIBILITY:e}} */ \
+                 ORDER BY a.created_at DESC",
+                inputs_sql("/* {EDGE_VISIBILITY:ie} */")
+            ),
             2,
         );
         let mut q = sqlx::query_as::<_, AnalysisRow>(&sql).bind(claim_id);

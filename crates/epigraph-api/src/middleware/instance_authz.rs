@@ -4,10 +4,11 @@
 //!
 //! A group admin who could privatize arbitrary public claims into their own
 //! group would be performing a **seizure**: exclusive read control over other
-//! authors' work, and under `seal`, unrecoverable. The `writable_groups` /
-//! `GroupPolicyGate` model cannot express this, because the operation's
-//! *subject* is public data owned by nobody in particular. So this check is not
-//! a `PolicyGate` call and not a `Viewer`; it is its own gate.
+//! authors' work, and under `seal`, unrecoverable. The `writable_groups`
+//! model (the write gate's "admin or writer in the owning group") cannot
+//! express this, because the operation's *subject* is public data owned by
+//! nobody in particular. So this check is not the write gate and not a
+//! `Viewer`; it is its own gate.
 //!
 //! # Four conditions, checked in this order, ALL required
 //!

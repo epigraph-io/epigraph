@@ -20,7 +20,8 @@
 //!
 //! - Every response is `Cache-Control: private, no-store` with no ETag.
 //!   Only default-shape layout decodes are cached server-side, keyed per
-//!   viewer ([`RequestAuth::cache_key`]) for [`ATLAS_LAYOUT_TTL`].
+//!   viewer and membership set ([`SignedIn::cache_scope`]) for
+//!   [`ATLAS_LAYOUT_TTL`].
 //! - Colour comes from `truth_value` alone. No body carries `belief`,
 //!   `plausibility`, `pignistic_prob`, `mean_betp` or `epistemic`, and no
 //!   `truth_value` is ever sorted, compared or folded here.
@@ -48,7 +49,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::auth::{RequestAuth, SignedIn};
+use crate::auth::SignedIn;
 use crate::bff::atlas_provenance::{provenance_out, ProvenanceOut};
 use crate::bff::graph::{one_line, parse_id, relationship_family, themes_body_cached, LABEL_CHARS};
 use crate::error::AppError;
@@ -539,10 +540,11 @@ impl LayoutFetch {
             && self.limit == LAYOUT_DEFAULT_LIMIT
     }
 
-    fn cache_key(&self, auth: &RequestAuth) -> String {
+    /// `scope` is the viewer's [`SignedIn::cache_scope`].
+    fn cache_key(&self, scope: &str) -> String {
         format!(
             "atlas:layout:{}:{}:{}:{}",
-            auth.cache_key(),
+            scope,
             self.region.cache_part(),
             self.run.map_or_else(|| "-".to_string(), |r| r.to_string()),
             u8::from(self.structure)
@@ -628,11 +630,18 @@ async fn fetch_layout(
     api: &Api<'_>,
     f: &LayoutFetch,
 ) -> Result<Arc<ThemesLayout>, UpstreamError> {
-    let key = f.is_default_shape().then(|| f.cache_key(&user.auth));
-    if let Some(k) = &key {
-        if let Some(hit) = state.cache.get::<ThemesLayout>(k) {
-            return Ok(hit);
-        }
+    let key = if f.is_default_shape() {
+        user.cache_scope(api)
+            .await?
+            .map(|scope| f.cache_key(&scope))
+    } else {
+        None
+    };
+    if let Some(hit) = key
+        .as_ref()
+        .and_then(|k| state.cache.get::<ThemesLayout>(k))
+    {
+        return Ok(hit);
     }
     let region_s;
     let region_id = match f.region {

@@ -51,6 +51,7 @@ pub mod core;
 pub mod degraded;
 pub mod entities;
 pub mod graph;
+pub mod groups;
 pub mod recalls;
 pub mod types;
 
@@ -424,6 +425,17 @@ impl<'a> Api<'a> {
     /// `GET /api/v1/claims/:id/belief`.
     pub async fn belief(&self, id: Uuid) -> Result<BeliefResponse, UpstreamError> {
         self.get(&format!("/api/v1/claims/{id}/belief")).await
+    }
+
+    /// `GET /api/v1/claims/:id/belief/lensed?frame_id=&perspective_id=`: the
+    /// claim's belief recomputed on read under the reader's lens.
+    pub async fn lensed_belief(
+        &self,
+        id: Uuid,
+        lens: &Lens,
+    ) -> Result<LensedBeliefResponse, UpstreamError> {
+        self.get_query(&format!("/api/v1/claims/{id}/belief/lensed"), lens)
+            .await
     }
 
     /// `GET /api/v1/claims/:id/ego`; `max_degree` is clamped to

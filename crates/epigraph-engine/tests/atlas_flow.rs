@@ -323,7 +323,6 @@ fn document(set: &LeafNodeSet, edges: Vec<Edge>, map: AtlasMap) -> LevelDocument
                     label: "claim".into(),
                     x: 0.0,
                     y: 0.0,
-                    truth_value: None,
                 }),
                 LeafNodeKind::Agent => Node::Agent(plain),
                 LeafNodeKind::Evidence => Node::Evidence(plain),

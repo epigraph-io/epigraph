@@ -31,8 +31,11 @@ Nothing in the repository installs it. Every step below is an operator step.
    - puts each theme's current members with NO embedding in its "not yet
      placed" leaves (below), so every current themed claim the map may draw
      is in a leaf;
-   - builds real leaves (claims with their stored `truth_value` as the
-     colour value, agents, evidence, W7 flow weights);
+   - builds real leaves (claims, agents, evidence, W7 flow weights; a
+     claim node carries no colour value: the stored `truth_value` it used
+     to carry mirrors the belief cache for a claim derived from evidence,
+     backlog a4fc9750. A leaf an earlier night stored with the key is still
+     served, without it, until it is rebuilt);
    - once every theme is final, builds the map's cross-group links: group
      `bundles` and `targets`, leaf `outgoing` (team-owned edges with no
      co-owner, or public ones, between claims the map draws; never a

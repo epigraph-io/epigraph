@@ -359,6 +359,13 @@ pub async fn store_workflow(
             reason: "store_workflow requires authentication".into(),
         })?;
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
+    // Refused (400), not clamped, before the goal is embedded or matched, as
+    // the MCP twin refuses it (backlog f489f694).
+    let confidence = request
+        .confidence
+        .map(|c| epigraph_core::validate_unit_interval("confidence", c))
+        .transpose()?
+        .unwrap_or(0.8);
 
     let canonical_name = slugify_goal(&request.goal);
     let declared = request.tenancy.map(|t| t.decl());
@@ -434,7 +441,6 @@ pub async fn store_workflow(
 
     let prereqs = request.prerequisites.unwrap_or_default();
     let tags = request.tags.unwrap_or_default();
-    let confidence = request.confidence.unwrap_or(0.8).clamp(0.0, 1.0);
 
     let phases = if request.steps.is_empty() {
         vec![]
@@ -2602,7 +2608,18 @@ pub async fn record_behavioral_execution(
 ///   workflow row (`embed_opt_out`, migration 382): a new generation inherits
 ///   it, and `add_step` / `evolve_step` on the workflow embed nothing either.
 ///   When it cannot be recorded on the row the ingest is refused (403) with
-///   nothing written.
+///   nothing written. `false` also skips the goal match below, which needs
+///   the goal's embedding.
+/// * `force_new`: mint a new lineage even when an existing hierarchical
+///   workflow has a near-identical goal (default `false`). Without it, an
+///   ingest that would start a new lineage (no `parent_canonical_name`, and a
+///   `canonical_name` that names no workflow yet) whose goal embedding is at
+///   least 0.90 cosine-similar to a live workflow's goal under a DIFFERENT
+///   canonical_name, in exactly the tenancy this ingest would use, stores
+///   nothing and answers with the head of that workflow's lineage,
+///   `matched_existing: true`, its `similarity` and a `hint` (backlog
+///   1e56802f; the rule `POST /api/v1/workflows` and MCP `store_workflow` /
+///   `ingest_workflow` apply).
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
 pub struct IngestWorkflowRequest {
@@ -2612,6 +2629,104 @@ pub struct IngestWorkflowRequest {
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
     #[serde(default)]
     pub embed: Option<bool>,
+    #[serde(default)]
+    pub force_new: Option<bool>,
+}
+
+/// The existing lineage a `POST /api/v1/workflows/ingest` that would start a
+/// NEW lineage should land on instead (backlog 1e56802f), and the goal vector
+/// computed to decide it (reused as the new row's goal embedding when nothing
+/// matched). The REST twin of MCP `workflow_ingest::ingest_goal_match`; the
+/// rule is [`epigraph_ingest_executor::matching_workflow_conn`], as
+/// [`store_workflow`] applies it.
+///
+/// Nothing is matched, and NO goal text reaches the embedder, when
+/// `force_new` is set, `embed` is false, the extraction names a
+/// `parent_canonical_name`, or `canonical_name` already names a workflow,
+/// readable or not ([`epigraph_ingest_executor::lineage_name_taken_conn`]): a
+/// re-ingest or a new generation is the ingest's own business, and a row that
+/// has opted out of embedding (migration 382) must get no embedder call from
+/// a re-ingest that passed no `embed: false`. The goal is embedded with the
+/// STORING embedding service only, for the reason [`store_workflow`] gives. A
+/// failed read or embedding matches nothing, and the ingest goes on as it
+/// would without matching. Called after the request's own refusals (a
+/// `supersedes` relationship, an author `agent_id`, a declared group the
+/// caller does not write), and it runs the walk's payload pre-flight (blank
+/// claim content, a content-less plan,
+/// [`epigraph_ingest_executor::refuse_malformed_workflow_plan`]) before it
+/// embeds, so a payload the ingest refuses is never answered with a match.
+#[cfg(feature = "db")]
+async fn ingest_goal_match(
+    state: &AppState,
+    viewer: &epigraph_db::Viewer,
+    extraction: &epigraph_ingest::workflow::WorkflowExtraction,
+    plan: &epigraph_ingest::common::plan::IngestPlan,
+    declared: Option<epigraph_core::TenancyDecl>,
+    embed: bool,
+    force_new: bool,
+) -> Result<
+    (
+        Option<epigraph_ingest_executor::WorkflowGoalMatch>,
+        Option<Vec<f32>>,
+    ),
+    ApiError,
+> {
+    if force_new || !embed || extraction.source.parent_canonical_name.is_some() {
+        return Ok((None, None));
+    }
+    let (Some(caller), Some(embedder)) = (viewer.principal(), state.storing_embedding_service())
+    else {
+        return Ok((None, None));
+    };
+    let canonical_name = &extraction.source.canonical_name;
+    let mut tx = begin_caller_workflow_tx(state, viewer, "workflows/ingest").await?;
+    let taken = epigraph_ingest_executor::lineage_name_taken_conn(&mut tx, canonical_name).await;
+    // Read-only: roll back whatever the read left, before branching on it.
+    if let Err(e) = tx.rollback().await {
+        tracing::warn!(error = %e, "workflow ingest: could not end the name read");
+    }
+    match taken {
+        Ok(false) => {}
+        Ok(true) => return Ok((None, None)),
+        Err(e) => {
+            tracing::warn!(error = %e, "workflow ingest: name read failed; not matching");
+            return Ok((None, None));
+        }
+    }
+    // The walk's own payload pre-flight, before the goal is embedded, with
+    // the walk's error. For a new name with no parent none of the walk's
+    // earlier refusals (a hidden name or parent, an inherited group) applies,
+    // so the request is refused exactly as the walk would refuse it.
+    epigraph_ingest_executor::refuse_malformed_workflow_plan(plan, extraction)
+        .map_err(workflow_ingest_error)?;
+    let qvec = match embedder.generate(&extraction.source.goal).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = ?e, "workflow ingest goal embedding failed; not matching");
+            return Ok((None, None));
+        }
+    };
+    let mut tx = begin_caller_workflow_tx(state, viewer, "workflows/ingest").await?;
+    let found = epigraph_ingest_executor::matching_workflow_conn(
+        &mut tx,
+        viewer,
+        caller,
+        declared,
+        canonical_name,
+        &qvec,
+    )
+    .await;
+    // Read-only: roll back whatever the read left.
+    if let Err(e) = tx.rollback().await {
+        tracing::warn!(error = %e, "workflow ingest: could not end the match read");
+    }
+    match found {
+        Ok(hit) => Ok((hit, Some(qvec))),
+        Err(e) => {
+            tracing::warn!(error = %e, "workflow ingest: goal match failed; not matching");
+            Ok((None, Some(qvec)))
+        }
+    }
 }
 
 /// POST /api/v1/workflows/ingest - Ingest a hierarchical `WorkflowExtraction`.
@@ -2658,7 +2773,7 @@ pub struct IngestWorkflowRequest {
     request_body = serde_json::Value,
     responses(
         (status = 200, body = serde_json::Value),
-        (status = 400, description = "EmptyGeneration: a step-less generation > 0 or a claim-less plan; GenerationZeroNamesParent: generation 0 with a parent_canonical_name (generation 0 links no parent); InvalidContent: blank thesis, phase, step or operation content; or a source.authors[].agent_id: the shared AuthorEntry schema lists it for document ingest, but workflow authors are resolved by name only and an agent_id is refused"),
+        (status = 400, description = "EmptyGeneration: a step-less generation > 0 or a claim-less plan; GenerationZeroNamesParent: generation 0 with a parent_canonical_name (generation 0 links no parent); InvalidContent: blank thesis, phase, step or operation content; ConfidenceOutOfRange: a step confidence outside 0.0-1.0; or a source.authors[].agent_id: the shared AuthorEntry schema lists it for document ingest, but workflow authors are resolved by name only and an agent_id is refused"),
         (status = 401, description = "no authenticated caller"),
         (status = 403, description = "the token lacks claims:write, or a declared or inherited group the caller does not write, or no principal to write as"),
         (status = 500),
@@ -2685,6 +2800,7 @@ pub async fn ingest_workflow(
         mut extraction,
         tenancy,
         embed,
+        force_new,
     } = request;
     // Supersede SPEC K12a: a `supersedes` relationship is the act's alone.
     epigraph_ingest::common::schema::refuse_lineage_relationships(&extraction.relationships)
@@ -2728,6 +2844,38 @@ pub async fn ingest_workflow(
         obj.remove(epigraph_db::WorkflowRepository::SUBMITTER_KEY);
     }
     let plan = epigraph_ingest::workflow::builder::build_ingest_plan(&extraction);
+    // A reworded goal for a workflow already in the tenancy this ingest would
+    // use lands on that workflow instead of minting a lineage (backlog
+    // 1e56802f), unless `force_new`. After the refusals above, and the match
+    // runs the walk's payload pre-flight itself: a payload the ingest refuses
+    // is refused, never answered with a match.
+    let (hit, goal_vec) = ingest_goal_match(
+        &state,
+        &viewer,
+        &extraction,
+        &plan,
+        declared,
+        embed.unwrap_or(true),
+        force_new.unwrap_or(false),
+    )
+    .await?;
+    if let Some(hit) = hit {
+        // Nothing was stored, so nothing follows: no embedding, no event.
+        return Ok(Json(serde_json::json!({
+            "workflow_id": hit.id,
+            "canonical_name": hit.canonical_name,
+            "goal": hit.goal,
+            "generation": hit.generation,
+            "claims_ingested": 0,
+            "claims_skipped_dedup": 0,
+            "executes_edges": 0,
+            "relationships_created": 0,
+            "already_ingested": false,
+            "matched_existing": true,
+            "similarity": hit.similarity,
+            "hint": hit.hint("POST /api/v1/workflows/ingest"),
+        })));
+    }
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows/ingest").await?;
     let auth = Some(auth);
     let mut decision = workflow_ingest_submitter(&mut tx, auth, &viewer, &extraction).await?;
@@ -2798,8 +2946,13 @@ pub async fn ingest_workflow(
         // Also embed into workflows.goal_embedding for find_workflow_hierarchical,
         // only on a row this call's insert CREATED: an existing row (one the
         // walk was admitted under) keeps the goal embedding of its own goal.
+        // The vector the match computed is this service's, so it is reused.
         if result.row_created {
-            match embedder.generate(&extraction.source.goal).await {
+            let qvec = match goal_vec {
+                Some(v) => Ok(v),
+                None => embedder.generate(&extraction.source.goal).await,
+            };
+            match qvec {
                 Ok(qvec) => {
                     store_workflow_goal_embedding(
                         &state,
@@ -2826,6 +2979,7 @@ pub async fn ingest_workflow(
         "executes_edges": result.executes_edges_created,
         "relationships_created": result.relationship_edges_created,
         "already_ingested": result.already_ingested,
+        "matched_existing": false,
     });
     if declared.is_some() {
         body["reused_items"] = result
@@ -3174,9 +3328,10 @@ pub struct DeleteStepRequest {
 /// refusals (`DbError::is_personal_group_refusal`), carried as
 /// `IngestExecutorError::Repository`, go through `From<DbError>`: 403 with the
 /// detail logged and kept out of the body. A content-less generation
-/// (`EmptyGeneration`, U032), blank claim content (`InvalidContent`) and a
-/// generation-0 payload naming a parent (`GenerationZeroNamesParent`) are the
-/// caller's payload errors: 400. Everything else stays a 500.
+/// (`EmptyGeneration`, U032), blank claim content (`InvalidContent`), a step
+/// confidence outside 0.0-1.0 (`ConfidenceOutOfRange`) and a generation-0
+/// payload naming a parent (`GenerationZeroNamesParent`) are the caller's
+/// payload errors: 400. Everything else stays a 500.
 ///
 /// These routes write as the caller: the personal-group refusals are the
 /// caller's own default declaration's (its personal group, or its
@@ -3200,6 +3355,13 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
         // operation), refused by the executor's pre-flight: 400 naming the
         // field.
         e @ epigraph_ingest_executor::IngestExecutorError::InvalidContent { .. } => {
+            ApiError::BadRequest {
+                message: format!("workflow ingest: {e}"),
+            }
+        }
+        // A step confidence outside [0.0, 1.0], refused by the pre-flight:
+        // 400 naming the field (backlog f489f694).
+        e @ epigraph_ingest_executor::IngestExecutorError::ConfidenceOutOfRange(_) => {
             ApiError::BadRequest {
                 message: format!("workflow ingest: {e}"),
             }
@@ -5012,6 +5174,104 @@ mod tests {
         let (status, text) = post(app, ingest_payload("http-intact-step-content")).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(count(pool, "http-intact-step-content").await, 1);
+    }
+
+    /// POST `uri` with a JSON body through `app`: the status and the body text.
+    async fn post_json(
+        app: axum::Router,
+        uri: &str,
+        payload: &serde_json::Value,
+    ) -> (StatusCode, String) {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_vec(payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A step `confidence` outside `[0.0, 1.0]` in an ingest payload is a 400
+    /// naming the step, and no `workflows` row is written; it used to be
+    /// clamped and stored (backlog f489f694). Both ends are accepted. (JSON
+    /// cannot carry NaN; the MCP `confidence_unit_interval` test drives it.)
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn ingest_workflow_http_refuses_a_step_confidence_outside_the_unit_interval(
+        pool: PgPool,
+    ) {
+        let app = test_router(pool.clone()).await;
+        let rows = |pool: PgPool, name: String| async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM workflows WHERE canonical_name = $1")
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        for (i, v) in [1.5, -0.1, 0.0, 1.0].into_iter().enumerate() {
+            let name = format!("http-step-confidence-{i}");
+            let mut payload = ingest_payload(&name);
+            payload["phases"][0]["steps"][0]["confidence"] = serde_json::json!(v);
+            let (status, text) = post_json(app.clone(), "/api/v1/workflows/ingest", &payload).await;
+            if (0.0..=1.0).contains(&v) {
+                assert_eq!(status, StatusCode::OK, "confidence {v}: {text}");
+                assert_eq!(rows(pool.clone(), name).await, 1, "{v}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "confidence {v}: {text}");
+                assert!(
+                    text.contains("phases[0].steps[0]") && text.contains("0.0 to 1.0"),
+                    "the 400 names the step and the range: {text}"
+                );
+                assert_eq!(rows(pool.clone(), name).await, 0, "{v}");
+            }
+        }
+    }
+
+    /// `POST /api/v1/workflows` refuses a `confidence` outside `[0.0, 1.0]`
+    /// with a 400 naming the field and writes no workflow, as its MCP twin
+    /// `store_workflow` does; it used to clamp (backlog f489f694).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn store_workflow_http_refuses_a_confidence_outside_the_unit_interval(pool: PgPool) {
+        use axum::routing::post;
+        let state = scoped_test_state(&pool).await;
+        let auth = registered_auth(&pool).await;
+        let app = axum::Router::new()
+            .route("/api/v1/workflows", post(store_workflow))
+            .layer(axum::Extension(auth))
+            .with_state(state);
+        for (i, v) in [1.5, -0.1, 0.0, 1.0].into_iter().enumerate() {
+            let goal = format!("http store confidence {i} {}", Uuid::new_v4());
+            let payload = serde_json::json!({
+                "goal": goal,
+                "steps": ["gather the inputs", "run the transform"],
+                "confidence": v,
+            });
+            let (status, text) = post_json(app.clone(), "/api/v1/workflows", &payload).await;
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM workflows WHERE goal = $1")
+                .bind(&goal)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if (0.0..=1.0).contains(&v) {
+                assert_eq!(status, StatusCode::OK, "confidence {v}: {text}");
+                assert_eq!(rows, 1, "{v}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "confidence {v}: {text}");
+                assert!(
+                    text.contains("confidence"),
+                    "the 400 names the field: {text}"
+                );
+                assert_eq!(rows, 0, "{v}");
+            }
+        }
     }
 
     #[sqlx::test(migrations = "../../migrations")]

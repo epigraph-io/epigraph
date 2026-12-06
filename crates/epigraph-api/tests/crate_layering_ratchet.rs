@@ -85,8 +85,9 @@ struct Edge {
 /// The edges among the front ends as they are today (backlog e08daaec). Each
 /// is removed by a step of the 93e01896 wave; none may be added.
 const ALLOWED_EDGES: &[(&str, &str, &str, bool)] = &[
-    // The `db` feature (`dep:epigraph-mcp`): the MCP twins and the tool
-    // catalog route. Removed by 2c0d2ea9.
+    // The `db` feature (`dep:epigraph-mcp`): the tool catalog route
+    // (`routes/mcp_tools.rs`'s tool list). The MCP twins no longer need it
+    // (backlog 22c9321e, 36c354e5). Removed by 2c0d2ea9.
     ("epigraph-api", "epigraph-mcp", "dependencies", true),
     // The operator binaries drive MCP tool functions directly. Removed by
     // ac09c8d7.
@@ -106,7 +107,9 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     // `epigraph_service::catalog` (backlog 7299e380); the one left is the
     // tool list, the MCP router's.
     ("crates/epigraph-api/src/routes/mcp_tools.rs", 1),
-    ("crates/epigraph-api/src/routes/mcp_twins.rs", 17),
+    // (routes/mcp_twins.rs: 17 -> 14 -> 0, entry deleted. Backlog 22c9321e and
+    // 36c354e5 moved the MCP read twins' cores to
+    // `epigraph_service::{ingest, claims_read, alternative_sets}`.)
     ("crates/epigraph-cli/src/bin/ingest_document.rs", 5),
     ("crates/epigraph-cli/src/bin/ingest_git/tests.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_literature.rs", 1),
@@ -114,7 +117,8 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     ("crates/epigraph-cli/src/cache_owner_audit.rs", 1),
     ("crates/epigraph-cli/src/lib.rs", 1),
     ("crates/epigraph-cli/src/operator/privatization.rs", 1),
-    ("crates/epigraph-mcp/src/server.rs", 2),
+    // (server.rs: 2 -> 0, entry deleted: its references named the API crate's
+    // policy-gate seam, which was deleted.)
     ("crates/epigraph-mcp/src/tools/claims.rs", 1),
     ("crates/epigraph-mcp/src/tools/link_hierarchical.rs", 1),
     ("crates/epigraph-mcp/src/tools/supersede.rs", 1),

@@ -357,7 +357,11 @@ async fn a_downstream_internal_error_is_redacted_and_names_the_extension() {
         Some(-32603),
         "still an internal error: {error}"
     );
-    assert!(error["data"].is_null(), "no downstream data: {error}");
+    assert_eq!(
+        error["data"],
+        serde_json::json!({ "kind": "internal", "code": null }),
+        "no downstream data, only the gateway's own kind: {error}"
+    );
 }
 
 /// The control for the redaction: a downstream's PARAMETER refusal still

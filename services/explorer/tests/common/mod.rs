@@ -19,6 +19,8 @@ pub mod atlas_contract;
 pub mod atlas_maps;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
@@ -29,13 +31,86 @@ use epigraph_explorer::config::{
     Config, ENV_API_URL, ENV_PUBLIC_BASE_URL, ENV_UPSTREAM_TIMEOUT_MS,
 };
 use epigraph_explorer::{app, AppState};
+use serde_json::json;
 use tower::ServiceExt;
-use wiremock::MockServer;
+use wiremock::matchers::{header as header_is, method, path};
+use wiremock::{Mock, MockServer, Request as UpstreamRequest, Respond, ResponseTemplate};
 
 /// Public base URL every test app uses unless overridden.
 pub const PUBLIC_BASE: &str = "https://explorer.example.com/explorer";
 /// Its base path.
 pub const BASE: &str = "/explorer";
+/// The viewer's memberships, read to scope the response cache
+/// (`upstream::groups`, backlog 757d5cdb).
+pub const GROUPS_MINE: &str = "/api/v1/groups/mine";
+
+/// A `GET /api/v1/groups/mine` answer listing `groups` as live memberships.
+pub fn my_groups_json(groups: &[(&str, &str)]) -> serde_json::Value {
+    json!({
+        "groups": groups.iter().map(|(id, role)| json!({
+            "group_id": id, "display_name": "A team", "kind": "team",
+            "status": "active", "role": role, "created_by": null, "invitable": true
+        })).collect::<Vec<_>>(),
+        "invitations": []
+    })
+}
+
+/// When each upstream request answered through [`Arrivals::answer`] arrived,
+/// by path: wiremock records requests but not their times.
+#[derive(Clone, Default)]
+pub struct Arrivals(Arc<Mutex<Vec<(String, Instant)>>>);
+
+/// A [`Respond`] that logs the arrival into an [`Arrivals`] and answers
+/// `template`.
+pub struct Timed {
+    log: Arrivals,
+    template: ResponseTemplate,
+}
+
+impl Respond for Timed {
+    fn respond(&self, request: &UpstreamRequest) -> ResponseTemplate {
+        self.log
+            .0
+            .lock()
+            .unwrap()
+            .push((request.url.path().to_string(), Instant::now()));
+        self.template.clone()
+    }
+}
+
+impl Arrivals {
+    /// Answer with `template`, logging each arrival here.
+    pub fn answer(&self, template: ResponseTemplate) -> Timed {
+        Timed {
+            log: self.clone(),
+            template,
+        }
+    }
+
+    /// Backlog 757d5cdb: assert the membership read that scopes the cache
+    /// came first and every other logged call arrived only after its answer
+    /// (sent `delay` after it arrived). A data call made concurrently with
+    /// the membership read arrives within the delay, so could be filed under
+    /// a membership set older than the data.
+    pub fn assert_memberships_read_first(&self, delay: StdDuration) {
+        let log = self.0.lock().unwrap().clone();
+        let groups: Vec<Instant> = log
+            .iter()
+            .filter(|(p, _)| p == GROUPS_MINE)
+            .map(|(_, t)| *t)
+            .collect();
+        assert_eq!(groups.len(), 1, "one membership read: {log:?}");
+        let data: Vec<&(String, Instant)> = log.iter().filter(|(p, _)| p != GROUPS_MINE).collect();
+        assert!(!data.is_empty(), "no data call was logged: {log:?}");
+        for (p, t) in data {
+            assert!(
+                *t >= groups[0] + delay,
+                "{p} arrived {:?} after the membership read, before its answer ({delay:?})",
+                t.saturating_duration_since(groups[0])
+            );
+        }
+    }
+}
 
 pub struct TestApp {
     pub state: AppState,
@@ -64,6 +139,14 @@ pub async fn spawn_with(env: &[(&str, &str)], extra: Router<AppState>) -> TestAp
     let config = Config::from_lookup(|k| vars.get(k).cloned()).expect("test config is valid");
     let state = AppState::new(config).expect("state builds");
     let router = app::build_app_with(state.clone(), extra);
+    // Every viewer belongs to no group unless a test says otherwise; the
+    // lowest priority lets any test-specific `/groups/mine` mock win.
+    Mock::given(method("GET"))
+        .and(path(GROUPS_MINE))
+        .respond_with(ResponseTemplate::new(200).set_body_json(my_groups_json(&[])))
+        .with_priority(u8::MAX)
+        .mount(&upstream)
+        .await;
     TestApp {
         state,
         router,
@@ -102,6 +185,61 @@ impl TestResponse {
 }
 
 impl TestApp {
+    /// Upstream requests other than the membership reads that scope the
+    /// response cache: the calls a cache hit is meant to save.
+    pub async fn data_requests(&self) -> Vec<UpstreamRequest> {
+        self.upstream
+            .received_requests()
+            .await
+            .expect("request recording is on")
+            .into_iter()
+            .filter(|r| r.url.path() != GROUPS_MINE)
+            .collect()
+    }
+
+    /// Answer every membership read with no groups, `delay` late, logging
+    /// it into `arrivals`.
+    pub async fn slow_memberships(&self, arrivals: &Arrivals, delay: StdDuration) {
+        Mock::given(method("GET"))
+            .and(path(GROUPS_MINE))
+            .respond_with(
+                arrivals.answer(
+                    ResponseTemplate::new(200)
+                        .set_body_json(my_groups_json(&[]))
+                        .set_delay(delay),
+                ),
+            )
+            .with_priority(1)
+            .mount(&self.upstream)
+            .await;
+    }
+
+    /// `token`'s first membership read answers `before`, every later one
+    /// `after`: a membership change between two requests.
+    pub async fn memberships_change(
+        &self,
+        token: &str,
+        before: serde_json::Value,
+        after: serde_json::Value,
+    ) {
+        let bearer = format!("Bearer {token}");
+        Mock::given(method("GET"))
+            .and(path(GROUPS_MINE))
+            .and(header_is("authorization", bearer.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(before))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&self.upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(GROUPS_MINE))
+            .and(header_is("authorization", bearer.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(after))
+            .with_priority(2)
+            .mount(&self.upstream)
+            .await;
+    }
+
     /// Put a signed-in session straight into the store (token valid 1 h).
     pub fn sign_in(&self, access_token: &str) -> SessionId {
         self.sign_in_expiring(access_token, Duration::hours(1))

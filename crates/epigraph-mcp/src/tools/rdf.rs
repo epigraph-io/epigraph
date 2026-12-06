@@ -1,9 +1,10 @@
 //! MCP tools for querying the RDF triple layer.
 //!
-//! **Stub — not in production use.** The `triples` table exists in the schema but is not
-//! populated by any current write path. These tools are wired up and correct, but return
-//! empty results against a live graph. Retained for potential future use when an RDF
-//! extraction or materialization pass is introduced.
+//! **Dormant: not registered on the MCP router.** The `triples` table exists in the schema
+//! but is not populated by any current write path, so these functions return empty results
+//! against a live graph. Backlog 164ff184 took the three tools out of the MCP manifest; the
+//! functions stay compiled (and tested directly) for a revival, which goes through the
+//! ontology-aligned pilot (backlog d2b1de93). The HTTP entity/triple routes are unchanged.
 //!
 //! Because of that, every response carries `index_populated`
 //! ([`TripleRepository::index_populated`]): whether any triple is visible to the
@@ -142,11 +143,7 @@ pub async fn entity_neighborhood(
                  miss is not evidence that the corpus lacks the entity)",
             );
         }
-        McpError {
-            code: rmcp::model::ErrorCode::INVALID_PARAMS,
-            message: std::borrow::Cow::Owned(message),
-            data: None,
-        }
+        crate::errors::invalid_params(message)
     })?;
 
     let canonical_id = if entity.is_canonical {

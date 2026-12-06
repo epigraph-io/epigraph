@@ -113,12 +113,8 @@ pub async fn countersign_authorship(
     .await
     {
         Ok(rows) => rows,
-        Err(epigraph_db::DbError::Refused { message, .. }) => {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::from(message),
-                data: None,
-            });
+        Err(epigraph_db::DbError::Refused { kind, message }) => {
+            return Err(crate::errors::refused(kind, message));
         }
         Err(e) => return Err(crate::errors::db_caller_error(e)),
     };
@@ -177,11 +173,7 @@ fn identity_link_error(e: epigraph_db::DbError) -> McpError {
             kind: epigraph_db::RefusalKind::Input,
             message,
         } => invalid_params(message),
-        epigraph_db::DbError::Refused { message, .. } => McpError {
-            code: rmcp::model::ErrorCode::INVALID_REQUEST,
-            message: std::borrow::Cow::from(message),
-            data: None,
-        },
+        epigraph_db::DbError::Refused { kind, message } => crate::errors::refused(kind, message),
         other => crate::errors::db_caller_error(other),
     }
 }
