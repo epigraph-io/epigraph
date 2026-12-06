@@ -94,13 +94,15 @@ use crate::{errors::ApiError, state::AppState};
 // PAGINATION CONSTANTS
 // =============================================================================
 
-/// Default number of items to return when no limit is specified
-pub const DEFAULT_PAGE_LIMIT: i64 = 20;
+// `DEFAULT_PAGE_LIMIT` (20) and `MAX_PAGE_LIMIT` (100) are the pagination
+// convention's defaults (`routes/pagination.rs`), re-exported under the names
+// `crud.rs`, `tasks.rs` and tests import. This file's list endpoints clamp
+// with `PageParams::limit(DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT)`.
+use super::pagination::PageParams;
+pub use super::pagination::{DEFAULT_LIMIT as DEFAULT_PAGE_LIMIT, MAX_LIMIT as MAX_PAGE_LIMIT};
 
-/// Maximum number of items that can be requested in a single page
-pub const MAX_PAGE_LIMIT: i64 = 100;
-
-/// Minimum number of items that can be requested (must be at least 1)
+/// Minimum number of items that can be requested (must be at least 1); the
+/// floor `PageParams::limit` applies.
 pub const MIN_PAGE_LIMIT: i64 = 1;
 
 /// Default truth value for claims when not explicitly specified
@@ -603,7 +605,11 @@ impl ValidatedPagination {
     #[must_use]
     pub fn from_params(params: &PaginationParams) -> Self {
         Self {
-            limit: params.limit.clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT),
+            limit: PageParams {
+                after: None,
+                limit: Some(params.limit),
+            }
+            .limit(DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT),
             offset: params.offset.max(0),
         }
     }
@@ -3045,10 +3051,11 @@ pub async fn list_by_labels(
         .collect();
     let current_only = q.current_only.unwrap_or(false);
     let min_truth = q.min_truth.unwrap_or(0.0);
-    let limit = q
-        .limit
-        .unwrap_or(DEFAULT_PAGE_LIMIT)
-        .clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT);
+    let limit = PageParams {
+        after: None,
+        limit: q.limit,
+    }
+    .limit(DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
     let offset = q.offset.unwrap_or(0).max(0);
     let after = match q.after.as_deref().map(str::trim) {
         None | Some("") => None,
