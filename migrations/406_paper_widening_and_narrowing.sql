@@ -241,6 +241,7 @@ CREATE TABLE public.paper_merges (
     records_copied      uuid[] NOT NULL,
     disagreements       jsonb NOT NULL,
     correction_audit_id uuid NOT NULL,
+    unresolved_mark     jsonb,
     merged_at           timestamptz NOT NULL DEFAULT now(),
     actor               text NOT NULL DEFAULT session_user,
     reverted_at         timestamptz,
@@ -331,6 +332,7 @@ DECLARE
     v_dis jsonb;
     v_audit uuid;
     v_merge uuid;
+    v_mark jsonb;
 BEGIN
     IF p_act IS NULL OR p_act NOT IN ('publicize', 'share')
        OR (p_act = 'publicize') <> v_public THEN
@@ -635,6 +637,12 @@ BEGIN
             -- audited definer, so no lookup of the document's key reaches it
             -- and a later private ingest of the document by its group gets a
             -- row of its own. Its merge record is the redirect (section 6).
+            -- 376's definer clears the row's unresolved-key mark with the
+            -- re-key; the record keeps it for the revert.
+            v_mark := NULL;
+            SELECT jsonb_build_object('marked_at', u.marked_at, 'audit_id', u.audit_id)
+              INTO v_mark
+              FROM public.paper_key_unresolved u WHERE u.paper_id = r.id;
             v_audit := public.epigraph_correct_paper_doi(
                 r.id, 'urn:epigraph:merged:' || r.id::text,
                 'paper widening (' || p_act || '): merged into paper ' || v_target::text
@@ -643,10 +651,10 @@ BEGIN
             INSERT INTO public.paper_merges
                 (act, merged_paper_id, merged_into, old_doi, retired_doi, from_group_id,
                  to_group_id, principal_id, reason, moved_edges, closed_edges,
-                 records_copied, disagreements, correction_audit_id)
+                 records_copied, disagreements, correction_audit_id, unresolved_mark)
             VALUES (p_act, r.id, v_target, r.doi, 'urn:epigraph:merged:' || r.id::text,
                     r.owner_group_id, p_to_group, v_principal, p_reason, v_moved, v_closed,
-                    v_copied, v_dis, v_audit)
+                    v_copied, v_dis, v_audit, v_mark)
             RETURNING id INTO v_merge;
 
             v_edges := v_edges + cardinality(v_moved_ids);
@@ -1190,7 +1198,8 @@ REVOKE EXECUTE ON FUNCTION public.epigraph_paper_merged_into(uuid) FROM PUBLIC;
 -- transaction: the merged row's key is restored, only while it still holds
 -- the retired key and no other row of its scope holds the old key again
 -- (with a hand-written `doi.correct` audit row, as merge-papers' reversal
--- writes); every recorded edge is re-pointed back, only while it still runs
+-- writes), with the unresolved-key mark the retirement cleared; every
+-- recorded edge is re-pointed back, only while it still runs
 -- from or to the survivor at the recorded end with the recorded relationship
 -- (an edge moved since is left and counted); every edge the merge closed is
 -- re-opened, only while it still holds the window the merge set; the record
@@ -1258,6 +1267,13 @@ BEGIN
     VALUES (m.merged_paper_id, 'doi.correct', m.retired_doi, m.old_doi,
             'paper merge ' || p_merge::text || ' reverted: ' || p_reason,
             public.epigraph_principal_id(), session_user::text);
+    -- The unresolved-key mark the retirement cleared comes back with the key.
+    IF m.unresolved_mark IS NOT NULL THEN
+        INSERT INTO public.paper_key_unresolved (paper_id, marked_at, audit_id)
+        VALUES (m.merged_paper_id, (m.unresolved_mark ->> 'marked_at')::timestamptz,
+                (m.unresolved_mark ->> 'audit_id')::uuid)
+        ON CONFLICT (paper_id) DO NOTHING;
+    END IF;
 
     PERFORM pg_catalog.set_config('epigraph.ingest_written_edge', 'on', true);
     FOR x IN SELECT (j ->> 'edge_id')::uuid AS id, j ->> 'end' AS end_,
@@ -1298,6 +1314,7 @@ BEGIN
                                    'edges_moved_back', v_back,
                                    'edges_left', v_left,
                                    'edges_reopened', v_reopened,
+                                   'unresolved_mark_restored', m.unresolved_mark IS NOT NULL,
                                    'records_kept_on_survivor', to_jsonb(m.records_copied));
     UPDATE public.paper_merges pm
        SET reverted_at = now(), reverted_by = session_user::text,

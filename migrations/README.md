@@ -6600,7 +6600,8 @@ the commit that closes it. No block is open.
   `paper.widened` security event per act with a candidate. Outcomes and signatures unchanged. (3)
   `epigraph_paper_merged_into(paper)` (application EXECUTE) resolves a merged id for a caller who
   may read both rows; `epigraph_revert_paper_merge(merge, reason)` (maintenance only, PTM01-05)
-  reverts one merge (key, edges, closed windows; the ingest-record copies stay). Registered in
+  reverts one merge (key and its unresolved-key mark, edges, closed windows; the ingest-record
+  copies stay). Registered in
   `tenancy_backfill`'s deferred-definer and EXECUTE registers; `paper_merges` is on
   `rls_enforcement.rs::NO_APP_SELECT`. 370's body and undo tests now run on a database migrated
   through 370. Pinned by `epigraph-db/tests/paper_widening_406.rs` (narrowing refused and admitted;

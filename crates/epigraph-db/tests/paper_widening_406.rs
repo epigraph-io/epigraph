@@ -676,17 +676,39 @@ async fn publicizing_a_private_copy_merges_it_into_the_public_row(pool: PgPool) 
     assert_eq!(merged_into(&pool, &[m.ga], m.t).await, None, "not merged");
 }
 
-/// The merge reverts cleanly: the copy's key, every moved edge and the closed
-/// assertion come back, the redirect stops answering, a second revert is
-/// refused, and the application role cannot call it.
+/// The unresolved-key mark of `paper` (376), as `(marked_at, audit_id)`.
+async fn unresolved_mark(pool: &PgPool, paper: Uuid) -> Option<(String, Uuid)> {
+    sqlx::query_as("SELECT marked_at::text, audit_id FROM paper_key_unresolved WHERE paper_id = $1")
+        .bind(paper)
+        .fetch_optional(pool)
+        .await
+        .expect("unresolved mark")
+}
+
+/// The merge reverts cleanly: the copy's key and its unresolved-key mark,
+/// every moved edge and the closed assertion come back, the redirect stops
+/// answering, a second revert is refused, and the application role cannot
+/// call it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_paper_merge_reverts_cleanly(pool: PgPool) {
     let m = seed_private_copy_of_a_public_document(&pool).await;
     ingest_asserts(&pool, m.s, m.p, m.a).await;
     ingest_record(&pool, m.s, m.p, m.a, false).await;
+    sqlx::query("SELECT public.epigraph_mark_paper_key_unresolved($1, 'no resolver answers')")
+        .bind(m.s)
+        .execute(&pool)
+        .await
+        .expect("mark the copy's key unresolved");
+    let mark = unresolved_mark(&pool, m.s).await;
+    assert!(mark.is_some(), "CALIBRATION: marked");
     let before_s = edges_naming(&pool, m.s).await;
     let before_t = edges_naming(&pool, m.t).await;
     publicize(&pool, m.a, &[m.x]).await;
+    assert_eq!(
+        unresolved_mark(&pool, m.s).await,
+        None,
+        "CALIBRATION: the retirement's re-key cleared the mark"
+    );
     let (merge_id, closed): (Uuid, i64) = sqlx::query_as(
         "SELECT id, (SELECT count(*) FROM jsonb_object_keys(closed_edges)) \
            FROM paper_merges WHERE merged_paper_id = $1",
@@ -719,6 +741,7 @@ async fn a_paper_merge_reverts_cleanly(pool: PgPool) {
     assert_eq!(report["edges_left"], 0, "{report}");
     assert_eq!(report["edges_reopened"], closed, "{report}");
     assert_eq!(doi_of(&pool, m.s).await, "10.5555/merge-doc");
+    assert_eq!(unresolved_mark(&pool, m.s).await, mark, "the mark is back");
     assert_eq!(edges_naming(&pool, m.s).await, before_s);
     assert_eq!(edges_naming(&pool, m.t).await, before_t);
     let in_force_on_s: i64 = sqlx::query_scalar(
