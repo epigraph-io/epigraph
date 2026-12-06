@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -267,6 +268,20 @@ class EventTest(unittest.TestCase):
                          [False, True, True, True, True])
         again = self.b.event(answer_request(self.scenarios[0], 1))
         self.assertEqual(json.loads(again.stdout)["metadata"]["seed_writes"], 0)
+
+    def test_a_token_that_could_expire_during_the_llm_call_is_reminted_first(self):
+        # 60 s beyond the LLM timeout is too close: the token could expire
+        # between the answer phase's before and after counts.
+        path = os.path.join(self.b.state, "adapter-state.json")
+        self.state["read_token"]["expires_at"] = (
+            time.time() + self.state["config"]["llm"]["timeout_secs"] + 60)
+        with open(path, "w") as f:
+            json.dump(self.state, f)
+        old = self.state["read_token"]["token"]
+        proc = self.b.event(answer_request(self.scenarios[0], 0))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(path) as f:
+            self.assertNotEqual(json.load(f)["read_token"]["token"], old)
 
     def test_a_write_during_the_answer_phase_fails_the_event(self):
         self.assertEqual(self.b.event(answer_request(self.scenarios[0], 0)).returncode, 0)

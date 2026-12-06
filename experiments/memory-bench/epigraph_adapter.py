@@ -63,7 +63,9 @@ STATE_FILE = "adapter-state.json"
 LEDGER_FILE = "adapter-ledger.jsonl"
 ADAPTER_VERSION = "epigraph-adapter-v1"
 SEARCH_PATH = "/api/v1/search/semantic"
-TOKEN_SLACK_SECS = 120
+# A token is re-minted when it has less than (the LLM timeout + this) left,
+# so it cannot expire between the answer phase's before and after counts.
+TOKEN_MARGIN_SECS = 120
 # Scopes the answer-phase token must not hold.
 WRITE_SCOPE_SUFFIXES = (":write", ":admin", ":delete")
 
@@ -250,8 +252,9 @@ def fresh_tokens(state, state_dir) -> dict:
     """Re-mint a token close to expiry (an OAuth write, never inside the answer phase)."""
     changed = False
     creds = None
+    slack = int(state["config"]["llm"]["timeout_secs"]) + TOKEN_MARGIN_SECS
     for kind in ("write_token", "read_token"):
-        if state[kind]["expires_at"] - time.time() < TOKEN_SLACK_SECS:
+        if state[kind]["expires_at"] - time.time() < slack:
             creds = creds or read_env_file(state["bench_env"])
             scope = state["config"]["scopes"]["write" if kind == "write_token" else "read"]
             state[kind] = mint(state["base_url"], creds, scope)
