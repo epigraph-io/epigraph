@@ -19,8 +19,10 @@ pub type McpError = ErrorData;
 /// [`refused`], [`mcp_error`], the `internal_error*` family) and, for an error
 /// built anywhere else (rmcp's own constructors, a tool's designed `data`
 /// body), by [`with_kind`] in the dispatcher. It is derived only from what the
-/// caller already reads (the code and the message), so a row the caller
-/// cannot see and a row that does not exist get the same kind.
+/// caller already reads (the code and the message), or, for a refusal the
+/// codebase authored, from the refusal's own class (the one the HTTP layer
+/// already answers as 400 / 403 / 409), so a row the caller cannot see and a
+/// row that does not exist get the same kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpErrorKind {
@@ -220,7 +222,10 @@ pub const INTERNAL_ERROR_MESSAGE: &str = "internal error; the detail is in the s
 /// the HTTP mapper logs it. It is recognised from the error's type, never from the
 /// rendered `Display` of `e`, so it only applies where `e` reaches this call
 /// unwrapped (`.map_err(internal_error)`): a coded refusal formatted into a
-/// `String` first (`internal_error(format!("ctx: {e}"))`) is redacted.
+/// `String` first (`internal_error(format!("ctx: {e}"))`) is redacted. It
+/// keeps `INTERNAL_ERROR` on the wire, but its `data.kind` is the refusal's
+/// class ([`designed_refusal_kind`]), not `internal`: a client keyed on the
+/// kind must not retry a refusal that cannot succeed.
 ///
 /// Text the CALLER must read (an operator remedy, "Nothing was written") is
 /// [`internal_error_text`], or [`internal_error_logged`] when there is also an
@@ -228,7 +233,7 @@ pub const INTERNAL_ERROR_MESSAGE: &str = "internal error; the detail is in the s
 pub fn internal_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
     if let Some(text) = designed_refusal(&e) {
         log_designed_refusal(&e, &text);
-        return internal_error_text(text);
+        return mcp_error(ErrorCode::INTERNAL_ERROR, designed_refusal_kind(&e), text);
     }
     tracing::error!(target: "mcp.internal_error", detail = %e, "internal error");
     mcp_error(
@@ -423,6 +428,37 @@ fn designed_refusal(e: &dyn std::any::Any) -> Option<String> {
         };
     }
     e.downcast_ref::<sqlx::Error>().and_then(database)
+}
+
+/// The kind of a refusal [`designed_refusal`] relays: its class, the one the
+/// HTTP layer answers as 400 / 403 / 409 (backlog 63e7fa8d).
+///
+/// * `DbError::Refused { kind, .. }`: [`McpErrorKind::of_refusal`] of `kind`
+///   (`mark_duplicate`'s "canonical ... is not current" is `conflict`);
+/// * a classified write-authority refusal (RVK01/RVK02, OPL01/OPL02, ROL01):
+///   `forbidden`, as [`db_caller_error`] answers it;
+/// * a coded database refusal: the class its registry entry names
+///   (`epigraph_db::refusal_codes::Answer::kind`);
+/// * anything else (an unregistered code, a code a route answers itself):
+///   `internal`, which tells no client the refusal is the caller's to fix.
+fn designed_refusal_kind(e: &dyn std::any::Any) -> McpErrorKind {
+    use epigraph_db::DbError as D;
+    let database = |s: &sqlx::Error| match s {
+        sqlx::Error::Database(d) => {
+            epigraph_db::refusal_codes::lookup(&**d).and_then(|c| c.answer.kind())
+        }
+        _ => None,
+    };
+    let kind = match e.downcast_ref::<D>() {
+        Some(D::Refused { kind, .. }) => Some(*kind),
+        Some(D::QueryFailed { source }) => database(source),
+        Some(db) if write_authority_refusal_text(db).is_some() => {
+            Some(epigraph_db::RefusalKind::Authority)
+        }
+        Some(_) => None,
+        None => e.downcast_ref::<sqlx::Error>().and_then(database),
+    };
+    kind.map_or(McpErrorKind::Internal, McpErrorKind::of_refusal)
 }
 
 /// The OPL02 text every MCP surface answers in place of the database's words,
@@ -1567,6 +1603,117 @@ mod tests {
             from_service(ServiceError::Repository(DbError::ElevatedReadOnly)).message,
             DbError::ElevatedReadOnly.to_string()
         );
+    }
+
+    /// A refusal the codebase authored, relayed by [`internal_error`], keeps
+    /// its `INTERNAL_ERROR` code and its text but names its class in
+    /// `data.kind` (backlog 63e7fa8d): a state refusal is
+    /// `conflict` and a write-authority refusal `forbidden`, as
+    /// [`db_caller_error`] and [`refused`] answer the same refusals, so a
+    /// client keyed on the kind does not retry it. A coded refusal the
+    /// registry does not classify stays `internal`.
+    ///
+    /// Red before: every relayed refusal was `{"kind": "internal"}`.
+    #[test]
+    fn a_relayed_designed_refusal_names_its_class_not_internal() {
+        use epigraph_db::errors::RefusalKind;
+        use epigraph_db::DbError;
+        use serde_json::json;
+        #[derive(Debug)]
+        struct FakeDbError(&'static str);
+        impl std::fmt::Display for FakeDbError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for FakeDbError {}
+        impl sqlx::error::DatabaseError for FakeDbError {
+            fn message(&self) -> &str {
+                self.0
+            }
+            fn code(&self) -> Option<Cow<'_, str>> {
+                Some(Cow::Borrowed("P0001"))
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::Other
+            }
+        }
+        let raw = |m: &'static str| sqlx::Error::Database(Box::new(FakeDbError(m)));
+        const NOT_CURRENT: &str = "mark_duplicate: canonical c is not current; refusing";
+        const FA04: &str = "FA04: canonical c is not public and this session cannot write it";
+        const VIS04: &str = "VIS04: a probe state refusal";
+        const ZZ99: &str = "ZZ99: a probe refusal no registry entry names";
+
+        let cases: Vec<(&str, McpError, &str, serde_json::Value)> = vec![
+            (
+                "a repo state refusal",
+                internal_error(DbError::Refused {
+                    kind: RefusalKind::State,
+                    message: NOT_CURRENT.into(),
+                }),
+                NOT_CURRENT,
+                json!({ "kind": "conflict", "code": null }),
+            ),
+            (
+                "a repo authority refusal",
+                internal_error(DbError::Refused {
+                    kind: RefusalKind::Authority,
+                    message: FA04.into(),
+                }),
+                FA04,
+                json!({ "kind": "forbidden", "code": "FA04" }),
+            ),
+            (
+                "a repo input refusal",
+                internal_error(DbError::Refused {
+                    kind: RefusalKind::Input,
+                    message: "pair: a claim cannot duplicate itself".into(),
+                }),
+                "pair: a claim cannot duplicate itself",
+                json!({ "kind": "invalid", "code": null }),
+            ),
+            (
+                "a write-authority refusal (OPL02's fixed text)",
+                internal_error(DbError::OperatorScopeRefused {
+                    message: "OPL02: agent a writes for b".into(),
+                }),
+                OPERATOR_SCOPE_REFUSED_TEXT,
+                json!({ "kind": "forbidden", "code": "OPL02" }),
+            ),
+            (
+                "a registered coded database refusal, raw",
+                internal_error(raw(VIS04)),
+                VIS04,
+                json!({ "kind": "conflict", "code": "VIS04" }),
+            ),
+            (
+                "the same refusal inside QueryFailed",
+                internal_error(DbError::QueryFailed { source: raw(VIS04) }),
+                VIS04,
+                json!({ "kind": "conflict", "code": "VIS04" }),
+            ),
+            (
+                "an unregistered code: no class to name",
+                internal_error(raw(ZZ99)),
+                ZZ99,
+                json!({ "kind": "internal", "code": "ZZ99" }),
+            ),
+        ];
+        for (row, e, message, want) in cases {
+            assert_eq!(e.code, ErrorCode::INTERNAL_ERROR, "{row}: the code is kept");
+            assert_eq!(e.message, message, "{row}: the text is kept");
+            assert_eq!(wire_data(&e), want, "{row}");
+            assert_eq!(with_kind(e.clone()), e, "{row}: the dispatcher keeps it");
+        }
     }
 
     /// The kind a client reads from `data` (backlog 63e7fa8d), read as JSON
