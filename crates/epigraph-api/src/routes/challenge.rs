@@ -747,7 +747,7 @@ const WITHDRAW_SETTLED: &str = "this challenge is settled (accepted or rejected)
 #[cfg(feature = "db")]
 pub async fn withdraw_challenge(
     ViewerExtractor(viewer): ViewerExtractor,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    crate::middleware::bearer::RequireScopeWrite(_auth): crate::middleware::bearer::RequireScopeWrite,
     State(state): State<AppState>,
     Path(challenge_id): Path<Uuid>,
 ) -> Result<Json<ChallengeResolutionResponse>, ApiError> {
@@ -755,12 +755,6 @@ pub async fn withdraw_challenge(
 
     // Nothing before the read depends on the challenge, so none of it tells a
     // hidden challenge from a missing one.
-    let auth = auth_ctx
-        .ok_or(ApiError::Unauthorized {
-            reason: "withdrawing a challenge requires authentication".into(),
-        })?
-        .0;
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
     let Some(caller) = viewer.principal() else {
         return Err(ApiError::Forbidden {
             reason: "withdrawing a challenge needs an authenticated challenger".to_string(),
