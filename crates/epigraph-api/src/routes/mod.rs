@@ -1377,6 +1377,10 @@ pub fn create_router_with_extensions(
         )
         .route("/api/v1/claims/:id/verify", get(mcp_twins::verify_claim))
         .route(
+            "/api/v1/claims/:id/compare-methods",
+            get(mcp_twins::compare_methods),
+        )
+        .route(
             "/api/v1/alternative-sets/suggestions",
             get(mcp_twins::suggest_alternative_sets),
         );

@@ -1,5 +1,5 @@
 #![cfg(feature = "db")]
-//! The HTTP twins of five MCP read tools (backlog fff61b9e, Explorer spec
+//! The HTTP twins of six MCP read tools (backlog fff61b9e, Explorer spec
 //! 2026-09-15 section 8.2) answer exactly what the tool answers, for the same
 //! application-role viewer, and refuse what it refuses.
 //!
@@ -10,6 +10,7 @@
 //! | `GET /api/v1/claims/undecomposed` | `query_undecomposed_claims` |
 //! | `GET /api/v1/claims/:id/verify` | `verify_claim` |
 //! | `GET /api/v1/alternative-sets/suggestions` | `suggest_alternative_sets` |
+//! | `GET /api/v1/claims/:id/compare-methods` | `compare_methods` |
 //!
 //! Both surfaces run on ONE `epigraph_app` `ScopedPool` (`SET SESSION
 //! AUTHORIZATION epigraph_app`, so row security is live) against the same
@@ -307,6 +308,151 @@ async fn verify_twin_reports_as_the_tool_and_hides_an_unreadable_claim(pool: PgP
     assert_eq!(bad_request_message(status, &body), refused.message);
 }
 
+// ── compare_methods ────────────────────────────────────────────────────────
+
+/// `GET /api/v1/claims/:id/compare-methods` answers the tool's JSON for a
+/// member of the group that owns a private claim, with and without a
+/// perspective lens, and hides the claim from a stranger exactly as a claim
+/// that does not exist: the tool's "not found", the route's 404 (backlog
+/// 171acd37).
+#[sqlx::test(migrations = "../../migrations")]
+async fn compare_methods_twin_answers_as_the_tool_and_hides_an_unreadable_claim(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "compare-member").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "compare-stranger").await;
+    let private =
+        fixture::seed_group_claim(&pool, member, group, "a private claim to compare").await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ($1, ARRAY['h0','h1']::text[]) RETURNING id",
+    )
+    .bind(format!("compare-twin-{}", Uuid::new_v4()))
+    .fetch_one(&pool)
+    .await
+    .expect("seed frame");
+    for (masses, etype) in [
+        (json!({"0": 0.6, "1": 0.1, "0,1": 0.3}), "testimonial"),
+        (json!({"0": 0.3, "1": 0.4, "0,1": 0.3}), "empirical"),
+    ] {
+        let (agent, _) = fixture::seed_agent_with_group(&pool, "compare-source").await;
+        sqlx::query(
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses, \
+                                         source_strength, evidence_type) \
+             VALUES ($1, $2, $3, $4, 1.0, $5)",
+        )
+        .bind(private)
+        .bind(frame)
+        .bind(agent)
+        .bind(&masses)
+        .bind(etype)
+        .execute(&pool)
+        .await
+        .expect("seed BBA row");
+    }
+    let lens = epigraph_db::PerspectiveRepository::create(
+        &pool,
+        "compare twin lens",
+        None,
+        None,
+        Some("analytical"),
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("perspective");
+    epigraph_db::PerspectiveRepository::set_source_reliability(
+        &pool,
+        lens.id,
+        &std::collections::HashMap::from([("testimonial".to_string(), 0.1)]),
+    )
+    .await
+    .expect("reliability map");
+
+    let args = |claim: Uuid, perspective: Option<Uuid>| {
+        let mut a = json!({
+            "claim_id": claim.to_string(),
+            "frame_id": frame.to_string(),
+            "hypothesis_index": 0,
+        });
+        if let Some(p) = perspective {
+            a["perspective_id"] = json!(p.to_string());
+        }
+        a
+    };
+    let path = |claim: Uuid, perspective: Option<Uuid>| match perspective {
+        Some(p) => format!(
+            "/api/v1/claims/{claim}/compare-methods?frame_id={frame}&hypothesis_index=0\
+             &perspective_id={p}"
+        ),
+        None => {
+            format!("/api/v1/claims/{claim}/compare-methods?frame_id={frame}&hypothesis_index=0")
+        }
+    };
+
+    let viewer = mcp_viewer(&server, member).await;
+    let member_token = bearer(member, &["claims:read"]);
+    for perspective in [None, Some(lens.id)] {
+        let tool = tools::ds::compare_methods(
+            &server,
+            &viewer,
+            serde_json::from_value(args(private, perspective)).unwrap(),
+        )
+        .await
+        .expect("compare_methods");
+        let (status, body) = get(&router, &path(private, perspective), &member_token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, tool_json(&tool), "the route and the tool disagree");
+        assert_eq!(body["claim_id"], private.to_string());
+        assert_eq!(
+            body["results"].as_array().map(Vec::len),
+            Some(6),
+            "every rule is compared: {body}"
+        );
+    }
+
+    // The stranger: the tool says "not found", the route 404s, and an id that
+    // names no claim at all gets the identical answer on both.
+    let viewer = mcp_viewer(&server, stranger).await;
+    let stranger_token = bearer(stranger, &["claims:read"]);
+    for id in [private, Uuid::new_v4()] {
+        let refused = tools::ds::compare_methods(
+            &server,
+            &viewer,
+            serde_json::from_value(args(id, None)).unwrap(),
+        )
+        .await
+        .expect_err("the tool does not compare a claim the caller cannot read");
+        assert_eq!(refused.message, format!("claim {id} not found"));
+        let (status, body) = get(&router, &path(id, None), &stranger_token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(
+            body["details"],
+            json!({ "entity": "Claim", "id": id.to_string() })
+        );
+    }
+
+    // A malformed id: the tool's invalid_params text is the route's 400.
+    let refused = tools::ds::compare_methods(
+        &server,
+        &viewer,
+        serde_json::from_value(json!({
+            "claim_id": "not-a-uuid",
+            "frame_id": frame.to_string(),
+            "hypothesis_index": 0,
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect_err("a malformed id");
+    let (status, body) = get(
+        &router,
+        &format!("/api/v1/claims/not-a-uuid/compare-methods?frame_id={frame}&hypothesis_index=0"),
+        &stranger_token,
+    )
+    .await;
+    assert_eq!(bad_request_message(status, &body), refused.message);
+}
+
 // ── check_already_ingested ─────────────────────────────────────────────────
 
 /// The route reads the `processed_by` stamps as the CALLER, as the tool does.
@@ -558,7 +704,7 @@ async fn every_twin_refuses_a_token_without_the_tools_scope(pool: PgPool) {
         "source": { "title": "Doc" },
         "format": "markdown",
     });
-    let routes: [(Method, String, Option<Value>); 5] = [
+    let routes: [(Method, String, Option<Value>); 6] = [
         (
             Method::POST,
             "/api/v1/ingest/structure-source".to_string(),
@@ -574,6 +720,14 @@ async fn every_twin_refuses_a_token_without_the_tools_scope(pool: PgPool) {
         (
             Method::GET,
             "/api/v1/alternative-sets/suggestions".to_string(),
+            None,
+        ),
+        (
+            Method::GET,
+            format!(
+                "/api/v1/claims/{claim}/compare-methods?frame_id={}&hypothesis_index=0",
+                Uuid::new_v4()
+            ),
             None,
         ),
     ];
