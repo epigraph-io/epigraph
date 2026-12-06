@@ -1349,6 +1349,55 @@ const LEGACY_MARK_RECONSTRUCTABLE_SQL: &str = "\
     AND c.supersedes IS NOT NULL \
     AND c.supersedes::text = c.properties->>'deduped_into'";
 
+/// The legacy dedup RESIDUE: what the raw-SQL [`LEGACY_FUZZY_DEDUP_TOOL`]
+/// wrote on a claim to say it was deduplicated, the `deduped` label and every
+/// `deduped_*` property. Two writers strip it, through these four fragments
+/// and nothing else, so they cannot drift apart: the un-mark of a backfilled
+/// legacy mark ([`ClaimRepository::unmark_duplicate_act_authorized_conn`]) and
+/// the strip of a CURRENT claim that still carries it
+/// ([`ClaimRepository::strip_legacy_dedup_residue_conn`], backlog cfc7ee0a).
+///
+/// Each statement updates `claims AS c` `FROM claims AS o` with `o.id = c.id`:
+/// `c` is the row being written, `o` the row as it was, so the `RETURNING`
+/// reports what was stripped. This one is `c.labels` without the label.
+const LEGACY_RESIDUE_LABELS_KEPT_SQL: &str = "array_remove(c.labels, 'deduped')";
+
+/// `c.properties` without any `deduped_*` key (see
+/// [`LEGACY_RESIDUE_LABELS_KEPT_SQL`]).
+const LEGACY_RESIDUE_PROPERTIES_KEPT_SQL: &str = "\
+    (SELECT COALESCE(jsonb_object_agg(p.k, p.v), '{}'::jsonb) \
+       FROM jsonb_each(c.properties) AS p(k, v) \
+      WHERE p.k NOT LIKE 'deduped\\_%')";
+
+/// The residue labels the row `o` carried (see
+/// [`LEGACY_RESIDUE_LABELS_KEPT_SQL`]).
+const LEGACY_RESIDUE_LABELS_STRIPPED_SQL: &str = "\
+    (SELECT COALESCE(array_agg(l), ARRAY[]::text[]) \
+       FROM unnest(COALESCE(o.labels, ARRAY[]::text[])) AS l WHERE l = 'deduped')";
+
+/// The residue properties, with their values, that the row `o` carried (see
+/// [`LEGACY_RESIDUE_LABELS_KEPT_SQL`]).
+const LEGACY_RESIDUE_PROPERTIES_STRIPPED_SQL: &str = "\
+    (SELECT COALESCE(jsonb_object_agg(p.k, p.v), '{}'::jsonb) \
+       FROM jsonb_each(COALESCE(o.properties, '{}'::jsonb)) AS p(k, v) \
+      WHERE p.k LIKE 'deduped\\_%')";
+
+/// One current claim [`ClaimRepository::strip_legacy_dedup_residue_conn`]
+/// stripped, with what it removed: the manifest line of the operator verb that
+/// calls it, and what its reversal puts back.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StrippedLegacyResidue {
+    /// The claim.
+    pub claim: Uuid,
+    /// Its whole `labels` array before the strip, `None` for SQL NULL (the
+    /// reversal restores exactly this, in its order).
+    pub labels_before: Option<Vec<String>>,
+    /// The residue labels removed (`["deduped"]` or `[]`).
+    pub labels: Vec<String>,
+    /// The `deduped_*` properties removed, with their values.
+    pub properties: serde_json::Value,
+}
+
 /// One duplicate the legacy identity-edge backfill selected.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LegacyDuplicate {
@@ -10919,23 +10968,21 @@ impl ClaimRepository {
         // wrote to say it was deduplicated (operator ruling R-18): the
         // `deduped` label and every `deduped_*` property. `o` is the row as it
         // was, so the act returns what it stripped, for the audit row.
+        // The residue fragments are shared with the strip of a current claim
+        // (`strip_legacy_dedup_residue_conn`). What they report for a mark
+        // that is not legacy is dropped below (`legacy_stripped` is `None`).
         let claim_sql = viewer.splice_write(
-            "UPDATE claims AS c SET supersedes = NULL, is_current = true, updated_at = NOW(), \
-                    labels = CASE WHEN $2 THEN array_remove(c.labels, 'deduped') \
-                                  ELSE c.labels END, \
-                    properties = CASE WHEN $2 THEN \
-                                   (SELECT COALESCE(jsonb_object_agg(p.k, p.v), '{}'::jsonb) \
-                                      FROM jsonb_each(c.properties) AS p(k, v) \
-                                     WHERE p.k NOT LIKE 'deduped\\_%') \
-                                 ELSE c.properties END \
-               FROM claims AS o \
-              WHERE c.id = $1 AND o.id = c.id /* {WRITABLE:c} */ \
-             RETURNING \
-               (SELECT COALESCE(array_agg(l), ARRAY[]::text[]) \
-                  FROM unnest(COALESCE(o.labels, ARRAY[]::text[])) AS l WHERE $2 AND l = 'deduped'), \
-               (SELECT COALESCE(jsonb_object_agg(p.k, p.v), '{}'::jsonb) \
-                  FROM jsonb_each(COALESCE(o.properties, '{}'::jsonb)) AS p(k, v) \
-                 WHERE $2 AND p.k LIKE 'deduped\\_%')",
+            &format!(
+                "UPDATE claims AS c SET supersedes = NULL, is_current = true, updated_at = NOW(), \
+                        labels = CASE WHEN $2 THEN {LEGACY_RESIDUE_LABELS_KEPT_SQL} \
+                                      ELSE c.labels END, \
+                        properties = CASE WHEN $2 THEN {LEGACY_RESIDUE_PROPERTIES_KEPT_SQL} \
+                                     ELSE c.properties END \
+                   FROM claims AS o \
+                  WHERE c.id = $1 AND o.id = c.id /* {{WRITABLE:c}} */ \
+                 RETURNING {LEGACY_RESIDUE_LABELS_STRIPPED_SQL}, \
+                           {LEGACY_RESIDUE_PROPERTIES_STRIPPED_SQL}"
+            ),
             3,
         );
         let mut q = sqlx::query_as::<_, (Vec<String>, serde_json::Value)>(&claim_sql)
@@ -10976,6 +11023,87 @@ impl ClaimRepository {
             legacy_backfill,
             legacy_stripped,
         })
+    }
+
+    /// Strip the legacy dedup residue (the `deduped` label and every
+    /// `deduped_*` property) from each CURRENT claim of `ids` that still
+    /// carries `properties.deduped_by =` [`LEGACY_FUZZY_DEDUP_TOOL`], with the
+    /// same expressions the un-mark of a backfilled legacy mark strips with
+    /// ([`LEGACY_RESIDUE_LABELS_KEPT_SQL`] and its siblings), and return what
+    /// was removed from each, in id order (backlog cfc7ee0a).
+    ///
+    /// Metadata only: no other column is written (the `claims_updated_at`
+    /// trigger still moves `updated_at`), and no belief or edge changes, so a
+    /// reversal that puts the returned values back restores the label and
+    /// property state exactly. A claim of `ids` that is retired, has a
+    /// `supersedes`, or no longer carries the legacy `deduped_by` is skipped
+    /// (absent from the result), and so is one the session may not write: the
+    /// rows are locked and read through `viewer` first, and the write carries
+    /// the write predicate. Which claims SHOULD be stripped (the residue
+    /// classes) is the caller's decision, made under those row locks.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` on a failed statement; nothing is written then.
+    pub async fn strip_legacy_dedup_residue_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+    ) -> Result<Vec<StrippedLegacyResidue>, DbError> {
+        use sqlx::Acquire;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = conn.begin().await?;
+        let lock_sql = viewer.splice(
+            "SELECT c.id FROM claims c \
+              WHERE c.id = ANY($1) /* {VISIBILITY:c} */ \
+              ORDER BY c.id FOR UPDATE",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&lock_sql).bind(ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let locked: Vec<Uuid> = q.fetch_all(&mut *tx).await?;
+        let strip_sql = viewer.splice_write(
+            &format!(
+                "UPDATE claims AS c SET labels = {LEGACY_RESIDUE_LABELS_KEPT_SQL}, \
+                        properties = {LEGACY_RESIDUE_PROPERTIES_KEPT_SQL} \
+                   FROM claims AS o \
+                  WHERE c.id = ANY($1) AND o.id = c.id \
+                    AND COALESCE(c.is_current, true) AND c.supersedes IS NULL \
+                    AND c.properties->>'deduped_by' = $2 /* {{WRITABLE:c}} */ \
+                 RETURNING c.id, o.labels, \
+                           {LEGACY_RESIDUE_LABELS_STRIPPED_SQL}, \
+                           {LEGACY_RESIDUE_PROPERTIES_STRIPPED_SQL}"
+            ),
+            3,
+        );
+        let mut q =
+            sqlx::query_as::<_, (Uuid, Option<Vec<String>>, Vec<String>, serde_json::Value)>(
+                &strip_sql,
+            )
+            .bind(&locked)
+            .bind(LEGACY_FUZZY_DEDUP_TOOL);
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        let mut out: Vec<StrippedLegacyResidue> = q
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(
+                |(claim, labels_before, labels, properties)| StrippedLegacyResidue {
+                    claim,
+                    labels_before,
+                    labels,
+                    properties,
+                },
+            )
+            .collect();
+        tx.commit().await?;
+        out.sort_by_key(|r| r.claim);
+        Ok(out)
     }
 
     /// What an un-mark of `dup`, marked a duplicate of `canonical`, restores
