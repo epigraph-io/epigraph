@@ -690,7 +690,9 @@ refusal, `error_data`.
   that row only and is reported as `status: "failed"`.
 - `all_or_nothing` refuses the call with nothing written if any row is
   invalid. The refusal's `data.rejected` lists the invalid rows. It also
-  rolls back every row if any write fails; `data.failed_index` names the row.
+  rolls back every row if any write or refold fails; `data.failed_index`
+  names the row when a write failed. Its rows are written without a per-row
+  savepoint, since any failure drops the whole transaction.
 
 **dry_run.** Runs the whole batch on the transaction, reports it, and rolls
 it back with `committed: false`. Edges, mass functions, belief caches and
@@ -723,3 +725,10 @@ it back with `committed: false`. Edges, mass functions, belief caches and
   `belief_wired`, `belief_wired_reason`, `belief_target_claim_id`).
 - `targets` lists each refolded claim's cached `{belief, plausibility,
   pignistic_prob}` after the batch.
+
+**Cost.** The whole batch is one transaction: it holds row locks on every
+touched claim, and each written row opens several savepoints (the edge
+upsert, the belief wire and the event each run in one), until it commits. A
+large batch therefore keeps many subtransactions open at once; prefer
+several batches of a few hundred rows over one of 1000 when other writers
+are busy.

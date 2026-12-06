@@ -153,8 +153,9 @@ struct Written {
     flushed: Option<Uuid>,
 }
 
-/// Write one valid row inside a savepoint of `conn`: the same steps, in the
-/// same order, as `do_link_epistemic`, with the target's refold deferred.
+/// Write one valid row on `conn` (a per-row savepoint in `per_edge`, the
+/// batch transaction itself in `all_or_nothing`): the same steps, in the same
+/// order, as `do_link_epistemic`, with the target's refold deferred.
 async fn write_row(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -351,10 +352,24 @@ pub async fn batch_link_epistemic(
     let mut touched: Vec<Uuid> = Vec::new();
     let mut warned: Vec<PartialContradictionRisk> = Vec::new();
     for v in &valid {
-        let mut sp = (&mut *tx).begin().await.map_err(internal_error)?;
-        match write_row(&mut sp, viewer, key, actor_id, v, &due).await {
-            Ok(written) => {
+        // `per_edge` writes each row in its own SAVEPOINT so a refused row
+        // rolls back alone. `all_or_nothing` writes on the transaction itself:
+        // any failure there drops the whole transaction, so a per-row
+        // savepoint would only add a subtransaction per row.
+        let outcome = if mode == BatchLinkMode::AllOrNothing {
+            write_row(&mut tx, viewer, key, actor_id, v, &due).await
+        } else {
+            let mut sp = (&mut *tx).begin().await.map_err(internal_error)?;
+            let outcome = write_row(&mut sp, viewer, key, actor_id, v, &due).await;
+            if outcome.is_ok() {
                 sp.commit().await.map_err(internal_error)?;
+            } else {
+                sp.rollback().await.map_err(internal_error)?;
+            }
+            outcome
+        };
+        match outcome {
+            Ok(written) => {
                 if let Some(id) = written.flushed {
                     due.take(id);
                     refolds += 1;
@@ -371,7 +386,6 @@ pub async fn batch_link_epistemic(
                 results[v.index] = Some(written.row);
             }
             Err(e) => {
-                sp.rollback().await.map_err(internal_error)?;
                 if mode == BatchLinkMode::AllOrNothing {
                     // Dropping the transaction rolls back every earlier row.
                     return Err(McpError {
