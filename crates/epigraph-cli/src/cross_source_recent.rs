@@ -15,10 +15,11 @@
 //! * with an embedding,
 //! * carrying none of [`excluded_labels`] (the `status` marker plus every
 //!   [`STATUS_CLAIM_LABELS`] entry, matched exactly),
-//! * and passing the matcher's own eligibility gate: none of
-//!   `[matcher.eligibility] exclude_labels` and no host-provenance
-//!   `properties->>'event'`, applied exactly when the matcher applies it
-//!   (a non-empty list),
+//! * and passing the matcher's own eligibility gate: never a structural
+//!   claim (`properties->>'level'` 0, 1 or 2: thesis, section, paragraph;
+//!   backlog 642a3c93), and none of `[matcher.eligibility] exclude_labels`
+//!   and no host-provenance `properties->>'event'`, applied exactly when the
+//!   matcher applies it (a non-empty list),
 //!
 //! oldest first, capped, runs them through the SAME `run_pipeline` (same
 //! `MatcherConfig`, verifier and `auto_promote`) as the default sweep, and
@@ -40,6 +41,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epigraph_core::labels::STATUS_CLAIM_LABELS;
+use epigraph_db::repos::match_candidate::STRUCTURAL_LEVELS;
 use epigraph_embeddings::EmbeddingService;
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
 use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs, RunReport};
@@ -109,9 +111,9 @@ pub async fn select_recent_seeds(
     eligibility: &EligibilityConfig,
 ) -> sqlx::Result<Vec<Uuid>> {
     let mut excluded: Vec<String> = excluded_labels().into_iter().map(String::from).collect();
-    // The matcher's gate (epigraph-engine `blocker::filter_ineligible`) runs
-    // only for a non-empty `exclude_labels`, and then drops the labels AND
-    // any `properties->>'event'` claim. Mirror that exactly.
+    // The matcher's gate (epigraph-engine `blocker::filter_ineligible`) drops
+    // a structural claim always and, only for a non-empty `exclude_labels`,
+    // the labels AND any `properties->>'event'` claim. Mirror that exactly.
     let matcher_gate = !eligibility.exclude_labels.is_empty();
     excluded.extend(eligibility.exclude_labels.iter().cloned());
     // `labels` is `text[] NOT NULL DEFAULT '{}'` (migration 001), so `&&`
@@ -124,6 +126,7 @@ pub async fn select_recent_seeds(
            AND embedding IS NOT NULL
            AND NOT (labels && $2::text[])
            AND (NOT $4 OR (properties->>'event') IS NULL)
+           AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($5::text[]))
          ORDER BY created_at ASC, id ASC
          LIMIT $3",
     )
@@ -131,6 +134,37 @@ pub async fn select_recent_seeds(
     .bind(&excluded)
     .bind(cap)
     .bind(matcher_gate)
+    .bind(&STRUCTURAL_LEVELS[..])
+    .fetch_all(pool)
+    .await
+}
+
+/// The default sweep's seed selection: current claims never scanned or last
+/// scanned over 7 days ago, newest first, at most `limit`. Recent claims go
+/// first so newly ingested material gets attention before the older
+/// unscanned tail, which a backfill pass can take.
+///
+/// A structural claim (`properties->>'level'` 0, 1 or 2: thesis, section,
+/// paragraph) is never taken (backlog 642a3c93): the matcher drops every pair
+/// it is part of (`blocker::filter_ineligible`), so as a seed it would spend
+/// the limit and the stance-probe embedding calls on nothing. It is never
+/// stamped either, so `find_cross_source_matches` keeps reporting it as
+/// never swept, which it is.
+///
+/// # Errors
+/// The query failing.
+pub async fn select_due_seeds(pool: &PgPool, limit: i64) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM claims
+         WHERE COALESCE(is_current, true) = true
+           AND (last_match_scan_at IS NULL
+                OR last_match_scan_at < now() - INTERVAL '7 days')
+           AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($2::text[]))
+         ORDER BY created_at DESC
+         LIMIT $1",
+    )
+    .bind(limit)
+    .bind(&STRUCTURAL_LEVELS[..])
     .fetch_all(pool)
     .await
 }

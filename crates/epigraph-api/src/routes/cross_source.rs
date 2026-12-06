@@ -341,7 +341,11 @@ pub struct DecideCandidateRequest {
 /// sequential replay on a decided row (`reject_if_decided`), because to the
 /// caller the two are the same fact. A promote whose `verifier_verdict` was
 /// re-scored in between also gets a 409: the row is still decidable, but not
-/// on the verdict this request read.
+/// on the verdict this request read. A promote with a structural endpoint
+/// (backlog 642a3c93: a thesis, section or paragraph, never a cross-source
+/// match) is a 422 `StructuralEndpoint` whose `details` are `{"code":
+/// "STRUCTURAL_ENDPOINT", "claim_ids": [...]}`, the code MCP
+/// `decide_match_candidate` answers in its `data.code`.
 #[cfg(feature = "db")]
 fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<(), ApiError> {
     match outcome {
@@ -357,6 +361,26 @@ fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<
                 verdict.as_deref().unwrap_or("none")
             ),
         }),
+        epigraph_db::DecideOutcome::StructuralEndpoint { claim_ids } => {
+            Err(ApiError::refused_with(
+                crate::errors::RefusalStatus::UnprocessableEntity,
+                "StructuralEndpoint",
+                format!(
+                    "cannot promote candidate {id}: {} is a structural node (a thesis, section \
+                     or paragraph, properties.level 0-2), which is never a cross-source match; \
+                     nothing was written. Reject it instead.",
+                    claim_ids
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                ),
+                serde_json::json!({
+                    "code": epigraph_db::repos::match_candidate::STRUCTURAL_ENDPOINT,
+                    "claim_ids": claim_ids,
+                }),
+            ))
+        }
     }
 }
 

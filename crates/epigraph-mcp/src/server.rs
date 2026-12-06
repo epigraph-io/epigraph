@@ -2907,7 +2907,7 @@ impl EpiGraphMcpFull {
     // ── Cross-source matching (3 tools) ──
 
     #[tool(
-        description = "Look up existing cross-source matches for a claim: match_candidates rows (any status), CORROBORATES edges already written, and sweep coverage (omitted for a claim you cannot read). `never_swept: true` means the matcher has not scanned this claim yet, so an empty list says nothing; `last_swept_at` is its last scan. Read-only; no MCP tool runs the matcher on demand: the nightly `cross_source_sweep --apply` run seeds claims never scanned or last scanned over 7 days ago, newest first, up to its --limit. No fixed latency is promised."
+        description = "Look up existing cross-source matches for a claim: match_candidates rows (any status), CORROBORATES edges already written, and sweep coverage (omitted for a claim you cannot read). `never_swept: true` means the matcher has not scanned this claim yet, so an empty list says nothing; `last_swept_at` is its last scan. A structural claim (thesis, section or paragraph, level 0-2) is never matched and is reported as `structural: true` with no `never_swept`. Read-only; no MCP tool runs the matcher on demand: the nightly `cross_source_sweep --apply` run seeds claims never scanned or last scanned over 7 days ago, newest first, up to its --limit. No fixed latency is promised."
     )]
     async fn find_cross_source_matches(
         &self,
@@ -2933,7 +2933,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Decide a match candidate: 'promote' marks the row promoted and writes the edge its verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts, and refused for distinct (no truthful edge exists; reject it instead); 'reject' marks it rejected. To undo a promotion use retire_match_candidate (claims:admin). Honours read-only mode."
+        description = "Decide a match candidate: 'promote' marks the row promoted and writes the edge its verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts, and refused for distinct (no truthful edge exists; reject it instead). 'promote' is also refused, with data.code STRUCTURAL_ENDPOINT, when either claim is a structural node (a thesis, section or paragraph, properties.level 0-2), which is never a cross-source match. 'reject' marks it rejected. To undo a promotion use retire_match_candidate (claims:admin). Honours read-only mode."
     )]
     async fn decide_match_candidate(
         &self,

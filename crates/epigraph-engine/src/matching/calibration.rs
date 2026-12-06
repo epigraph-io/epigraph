@@ -34,6 +34,10 @@ fn default_exclude_labels() -> Vec<String> {
 /// `embed_cosine>=0.90` pairs on prod — without being substantive cross-source
 /// claims; `telemetry` is host-provenance noise. Tunable / disablable
 /// (`exclude_labels = []`).
+///
+/// Not configured here, and never disabled: a structural claim (thesis,
+/// section or paragraph, `properties.level` 0-2) is always dropped
+/// (`blocker::filter_ineligible`, backlog 642a3c93).
 #[derive(Debug, Clone, Deserialize)]
 pub struct EligibilityConfig {
     #[serde(default = "default_exclude_labels")]
