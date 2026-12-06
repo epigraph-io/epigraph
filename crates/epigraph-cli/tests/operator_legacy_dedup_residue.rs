@@ -225,7 +225,12 @@ async fn the_dry_run_classifies_and_writes_nothing(pool: PgPool) {
     let before = snapshot(&pool).await;
     let r = run_op(&pool, &["legacy-dedup-residue", "--sample-p1", "10"]).await;
     assert_eq!(r.code, 0, "{}", r.show());
-    assert!(r.line("POPULATION: 9 ").contains("9"), "{}", r.show());
+    assert!(
+        r.line("POPULATION:")
+            .starts_with("POPULATION: 9 current claim(s) carry deduped_by"),
+        "{}",
+        r.show()
+    );
     assert_eq!(
         r.line("CLASS P1_into_current_same_hash"),
         "CLASS P1_into_current_same_hash: 4; held: cross_group 1; to convert 3 (via_chain 1)"
