@@ -1,0 +1,77 @@
+"""Unit tests for claude_cli.claude_cli_call's argv (no network, no real CLI).
+
+Run: python3 -m unittest scripts/lib/test_claude_cli.py  (or pytest)
+
+A stub `claude` on PATH records the argv it was started with and answers with
+the CLI's JSON result envelope, so these tests pin exactly which flags reach
+the CLI.
+"""
+import asyncio
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import claude_cli  # noqa: E402
+
+STUB = """#!/usr/bin/env python3
+import json, sys
+with open({argv_path!r}, "w") as f:
+    json.dump(sys.argv[1:], f)
+sys.stdin.read()
+print(json.dumps({{"type": "result", "is_error": False, "result": "ok"}}))
+"""
+
+
+class ClaudeCliArgvTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.argv_path = os.path.join(self.tmp.name, "argv.json")
+        stub = os.path.join(self.tmp.name, "claude")
+        with open(stub, "w") as f:
+            f.write(STUB.format(argv_path=self.argv_path))
+        os.chmod(stub, os.stat(stub).st_mode | stat.S_IXUSR)
+        self.old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = self.tmp.name + os.pathsep + self.old_path
+
+    def tearDown(self):
+        os.environ["PATH"] = self.old_path
+        self.tmp.cleanup()
+
+    def _argv(self):
+        with open(self.argv_path) as f:
+            return json.load(f)
+
+    def test_default_call_keeps_its_argv(self):
+        out = asyncio.run(claude_cli.claude_cli_call("hi", model="m1"))
+        self.assertEqual(out, "ok")
+        self.assertEqual(
+            self._argv(),
+            ["-p", "--output-format", "json", "--max-turns", "1", "--model", "m1"],
+        )
+
+    def test_extra_args_reach_the_cli_after_the_base_flags(self):
+        asyncio.run(
+            claude_cli.claude_cli_call("hi", model="m1", extra_args=claude_cli.NO_TOOLS_ARGS)
+        )
+        argv = self._argv()
+        self.assertEqual(argv[:7], ["-p", "--output-format", "json", "--max-turns", "1",
+                                    "--model", "m1"])
+        self.assertEqual(argv[7:], list(claude_cli.NO_TOOLS_ARGS))
+
+    def test_no_tools_args_disable_every_tool_and_every_configured_mcp_server(self):
+        # `--tools ""` leaves the model no built-in tool; `--strict-mcp-config`
+        # with no `--mcp-config` loads no MCP server, so a prompt cannot reach
+        # an EpiGraph MCP server configured for the user running the script.
+        args = list(claude_cli.NO_TOOLS_ARGS)
+        self.assertIn("--strict-mcp-config", args)
+        self.assertEqual(args[args.index("--tools") + 1], "")
+        self.assertNotIn("--mcp-config", args)
+
+
+if __name__ == "__main__":
+    unittest.main()
