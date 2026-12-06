@@ -2543,6 +2543,12 @@ pub struct UntypedBbaProvenance {
     /// `mass_functions.slot_id` (migration 267): set for an edge, evidence or
     /// assessment BBA, which used to carry it as `perspective_id`.
     pub slot_id: Option<Uuid>,
+    /// `mass_functions.slot_kind` (migration 267): `edge`, `evidence` or
+    /// `assessment` when `slot_id` is set.
+    pub slot_kind: Option<String>,
+    /// `mass_functions.class_weight_baked` (migration 412): the masses
+    /// already carry an evidence-class weight.
+    pub class_weight_baked: bool,
     /// `frames.name` of the BBA's frame.
     pub frame_name: Option<String>,
     /// TRUE for a cached combination row, by [`cached_combination_predicate`].
@@ -2598,6 +2604,8 @@ impl MassFunctionRepository {
                    m.source_agent_id,
                    m.perspective_id,
                    m.slot_id,
+                   m.slot_kind::text AS slot_kind,
+                   m.class_weight_baked,
                    f.name::text AS frame_name,
                    {cached} AS cached_combination,
                    (m.combination_method IS NULL

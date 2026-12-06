@@ -216,6 +216,22 @@ pub fn decide(row: &UntypedBbaProvenance, calibration: &CalibrationConfig) -> De
 
     // Masses that already carry a weight: a typed row would be weighed twice,
     // and no #573 writer types these shapes.
+    // A row migration 412 flagged: the fold never applies a class weight to
+    // it, so a type would only mislabel it.
+    if row.class_weight_baked {
+        return Decision::LeaveNull(N::MassesAlreadyWeighted);
+    }
+    // An untyped row on an `assessment` slot (migration 267): only
+    // `routes/assess.rs::assess_claim` writes that slot, and until migration
+    // 412 it stored masses sized with the type weight, untyped. 412 flags the
+    // rows present when it runs; one the old binary writes after it, before
+    // the new binary serves, is unflagged until the deploy's fix-up, and a
+    // type would make the fold weight it twice. Since 412 the route types its
+    // own row and stores it untyped only when the caller sends a blank type,
+    // which a claim's declaration must not override either.
+    if row.slot_kind.as_deref() == Some("assessment") {
+        return Decision::LeaveNull(N::MassesAlreadyWeighted);
+    }
     // A slot (migration 267) is what `perspective_id` held for an edge,
     // evidence or assessment BBA, so it scopes the row as that did.
     let agentless_unscoped =
@@ -442,5 +458,74 @@ pub async fn run(
             report.complete = true;
             return Ok(report);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calibration() -> CalibrationConfig {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../calibration.toml");
+        CalibrationConfig::load(&path).expect("load the workspace calibration.toml")
+    }
+
+    /// An agent-owned `discount` row on a claim that declares `empirical`:
+    /// the shape an assess row had before migration 267 moved it onto its
+    /// slot, which `DeclaredType` types when nothing refuses it first.
+    fn assess_shaped() -> UntypedBbaProvenance {
+        UntypedBbaProvenance {
+            id: Uuid::new_v4(),
+            combination_method: Some("discount".to_string()),
+            source_agent_id: Some(Uuid::new_v4()),
+            claim_evidence_type: Some("empirical".to_string()),
+            frame_name: Some("claim_validity".to_string()),
+            ..UntypedBbaProvenance::default()
+        }
+    }
+
+    #[test]
+    fn an_unflagged_untyped_assessment_slot_row_is_never_typed() {
+        let cal = calibration();
+        // Control: off any slot, the declaration types it.
+        assert_eq!(
+            decide(&assess_shaped(), &cal),
+            Decision::Type {
+                evidence_type: "empirical".to_string(),
+                rule: Rule::DeclaredType,
+            }
+        );
+        // On an assessment slot (an old binary's row the deploy's fix-up has
+        // not flagged yet), it stays untyped whatever the claim declares.
+        let row = UntypedBbaProvenance {
+            slot_kind: Some("assessment".to_string()),
+            slot_id: Some(Uuid::new_v4()),
+            ..assess_shaped()
+        };
+        assert_eq!(
+            decide(&row, &cal),
+            Decision::LeaveNull(LeaveNull::MassesAlreadyWeighted)
+        );
+        // Another slot kind is not the assess route's: the declaration types it.
+        let evidence_slot = UntypedBbaProvenance {
+            slot_kind: Some("evidence".to_string()),
+            ..row
+        };
+        assert!(matches!(
+            decide(&evidence_slot, &cal),
+            Decision::Type { .. }
+        ));
+    }
+
+    #[test]
+    fn a_row_flagged_class_weight_baked_is_never_typed() {
+        let row = UntypedBbaProvenance {
+            class_weight_baked: true,
+            ..assess_shaped()
+        };
+        assert_eq!(
+            decide(&row, &calibration()),
+            Decision::LeaveNull(LeaveNull::MassesAlreadyWeighted)
+        );
     }
 }
