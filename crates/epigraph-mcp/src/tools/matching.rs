@@ -12,7 +12,9 @@
 //! the older never-scanned ones are left for later runs. No fixed latency is
 //! promised. `find_cross_source_matches` reports a claim's coverage:
 //! `never_swept: true` means no run has scanned it yet, so an empty candidate
-//! list says nothing about it; `last_swept_at` is when one last did.
+//! list says nothing about it; `last_swept_at` is when one last did. A
+//! structural claim (thesis, section or paragraph, `properties.level` 0-2) is
+//! never a seed: it is reported as `structural: true` with no `never_swept`.
 //!
 //! - `find_cross_source_matches`: return existing match_candidates + CORROBORATES
 //!   edges for a claim, plus the claim's sweep coverage
@@ -141,8 +143,22 @@ pub async fn find_cross_source_matches(
     let last_scan = MatchCandidateRepo::last_match_scan_at_conn(&mut read, viewer, claim_id)
         .await
         .map_err(internal_error)?;
+    // A structural claim (thesis, section, paragraph; backlog 642a3c93) is
+    // never a sweep seed, so it is never stamped. `never_swept: true` would
+    // send the caller to wait for a sweep that can never cover it; say
+    // `structural: true` instead and leave `never_swept` out.
+    let structural = MatchCandidateRepo::is_structural_conn(&mut read, viewer, claim_id)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or(false);
     read.commit().await.map_err(internal_error)?;
     match last_scan {
+        Some(scan) if structural => {
+            out["structural"] = serde_json::json!(true);
+            out["last_swept_at"] = scan.map_or(serde_json::Value::Null, |ts| {
+                serde_json::json!(ts.to_rfc3339())
+            });
+        }
         Some(Some(ts)) => {
             out["last_swept_at"] = serde_json::json!(ts.to_rfc3339());
             out["never_swept"] = serde_json::json!(false);

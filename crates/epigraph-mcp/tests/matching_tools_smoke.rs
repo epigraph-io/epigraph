@@ -1156,6 +1156,71 @@ async fn find_cross_source_matches_reports_never_swept_for_an_unscanned_claim(po
     );
 }
 
+/// Backlog 642a3c93: a structural claim (thesis, section or paragraph,
+/// `properties.level` 0-2) is never a sweep seed, so it is never stamped.
+/// Reporting it as `never_swept: true` would send the caller to wait for a
+/// sweep that can never cover it. It is reported as `structural: true` with no
+/// `never_swept`; a level-3 atom and an unlevelled claim keep the old answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn find_cross_source_matches_marks_a_structural_claim_instead_of_never_swept(pool: PgPool) {
+    let server = build_server(pool.clone(), false).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = insert_agent(&pool).await;
+
+    let find = |claim: Uuid| {
+        let server = &server;
+        let viewer = &viewer;
+        async move {
+            let out = tools::matching::find_cross_source_matches(
+                server,
+                viewer,
+                FindCrossSourceMatchesParams {
+                    claim_id: claim.to_string(),
+                },
+            )
+            .await
+            .expect("find");
+            serde_json::from_str::<serde_json::Value>(&result_text(out)).expect("json")
+        }
+    };
+
+    for level in [
+        serde_json::json!(0),
+        serde_json::json!(1),
+        serde_json::json!(2),
+        serde_json::json!(" 2"),
+    ] {
+        let claim = insert_claim(&pool, agent).await;
+        set_level(&pool, claim, level.clone()).await;
+        let json = find(claim).await;
+        assert_eq!(
+            json["structural"],
+            serde_json::json!(true),
+            "level {level}: a structural claim is marked: {json}"
+        );
+        assert!(
+            json.get("never_swept").is_none(),
+            "level {level}: a claim no sweep will ever seed must not be reported \
+             as never swept: {json}"
+        );
+        assert_eq!(
+            json["last_swept_at"],
+            serde_json::Value::Null,
+            "level {level}: the stamp is still reported as it stands: {json}"
+        );
+    }
+
+    // Controls: a level-3 atom and an unlevelled claim are sweep seeds.
+    let atom = insert_claim(&pool, agent).await;
+    set_level(&pool, atom, serde_json::json!(3)).await;
+    let unlevelled = insert_claim(&pool, agent).await;
+    for claim in [atom, unlevelled] {
+        let json = find(claim).await;
+        assert_eq!(json["never_swept"], serde_json::json!(true), "{json}");
+        assert!(json.get("structural").is_none(), "{json}");
+    }
+}
+
 /// Scanned claim with no matches: `never_swept: false` plus the stamp. Same
 /// empty `candidates` as the test above — the two responses must differ.
 #[sqlx::test(migrations = "../../migrations")]

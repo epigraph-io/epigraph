@@ -771,6 +771,40 @@ impl MatchCandidateRepo {
         q.fetch_optional(&mut *conn).await
     }
 
+    /// Whether `claim_id` is a structural node (`properties.level` in
+    /// [`STRUCTURAL_LEVELS`]: thesis, section or paragraph), which the
+    /// cross-source matcher never seeds, never proposes and never promotes.
+    ///
+    /// `find_cross_source_matches` reads it so it does not report such a
+    /// claim as `never_swept: true`: that answer tells the caller to wait for
+    /// a sweep, and no sweep will ever cover a structural claim.
+    ///
+    /// Same visibility contract as [`Self::last_match_scan_at_conn`]:
+    /// `Ok(None)` means no row this viewer may read, and the caller reports
+    /// nothing about it.
+    ///
+    /// # Errors
+    /// Any database error.
+    pub async fn is_structural_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> sqlx::Result<Option<bool>> {
+        let sql = viewer.splice(
+            "SELECT COALESCE(btrim(c.properties->>'level') = ANY($2::text[]), false)
+             FROM claims c
+             WHERE c.id = $1 /* {VISIBILITY:c} */",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql)
+            .bind(claim_id)
+            .bind(&STRUCTURAL_LEVELS[..]);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        q.fetch_optional(&mut *conn).await
+    }
+
     /// `CORROBORATES` edges incident on `claim_id` — the already-promoted half
     /// of a cross-source match read.
     ///
