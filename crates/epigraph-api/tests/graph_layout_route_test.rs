@@ -838,6 +838,23 @@ async fn layout_lists_cap_at_200_and_page_by_cursor(pool: PgPool) {
     }
     assert_eq!(seen.len(), 205);
 
+    // The page size is `PageParams::limit(200, 200)` (backlog 503d8712): a
+    // `limit` above the max is served at 200 and one below 1 at 1.
+    for (limit, want) in [("500", 200), ("0", 1), ("-5", 1), ("7", 7)] {
+        let (st, page, _) = get(
+            &app,
+            &format!("/api/v1/graph/themes/layout?region_id={ra}&limit={limit}"),
+            &s,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "limit={limit}: {page}");
+        assert_eq!(
+            page["themes"].as_array().unwrap().len(),
+            want,
+            "/graph/themes/layout limit={limit}"
+        );
+    }
+
     for bad in [
         format!(
             "/api/v1/graph/themes/layout?region_id={ra}&themes_after={next}&links_after={next}"
@@ -920,6 +937,45 @@ async fn links_route_caps_and_walks(pool: PgPool) {
     seen.sort();
     seen.dedup();
     assert_eq!(seen.len(), 3, "each edge once");
+}
+
+/// `/graph/links` pages with `PageParams::limit(50, 200)` (backlog
+/// 503d8712): 50 with no `limit`, and a `limit` below 1 is served at 1. The
+/// max is pinned by `bodies_stay_under_two_megabytes_at_the_cap` (200 rows at
+/// `limit=200`); the repository clamps to 200 again, so a larger API max would
+/// not show over HTTP.
+#[sqlx::test(migrations = "../../migrations")]
+async fn links_page_size_defaults_to_50_and_floors_at_1(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "atlas-links-size").await;
+    let from = seed_theme(&pool, "Links size source").await;
+    let to = seed_theme(&pool, "Links size target").await;
+    for i in 0..51 {
+        let a = claim_in(&pool, agent, None, from, &format!("links size a {i}"), None).await;
+        let b = claim_in(&pool, agent, None, to, &format!("links size b {i}"), None).await;
+        edge_with(&pool, a, b, "supports", serde_json::json!({})).await;
+    }
+    let app = router(&pool).await;
+    let s = token(Uuid::new_v4());
+    for (query, want) in [
+        ("", 50),
+        ("&limit=0", 1),
+        ("&limit=-5", 1),
+        ("&limit=51", 51),
+    ] {
+        let (st, page, _) = get(
+            &app,
+            &format!("/api/v1/graph/links?from={from}&to={to}{query}"),
+            &s,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{query}: {page}");
+        assert_eq!(
+            page["items"].as_array().unwrap().len(),
+            want,
+            "/graph/links{query}"
+        );
+        assert_eq!(page["total"], 51, "{query}");
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
