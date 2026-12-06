@@ -6591,9 +6591,11 @@ the commit that closes it. No block is open.
   `actor`, `reason`, `deleted`, `deleted_frame_ids`, `recorded_by`), in the auditor's platform
   trail. A maintenance login's bare `DELETE FROM frames` is now refused 42501. `epigraph-operator
   delete-frames --apply` needs `--actor <custodian>` and calls the definer. Not changed: 247's
-  DELETE on `claim_frames` (the un-mark's, not a custodial act; see 410's header); the actor is a
-  caller-supplied id (123's limit). Needs a superuser migration login (42501) and the maintenance
-  role (55000). `tenancy_backfill verify` re-checks the owner, the revoke and the role's isolation.
+  DELETE on `claim_frames`, whose consumers are the duplicate un-mark (not a custodial act) and
+  `scripts/migrate_provenance_bba.py`'s `rollback` (see 410's header); the actor is a
+  caller-supplied id (123's limit). Needs a superuser migration login (42501, as 274 already does)
+  and the maintenance role (55000). `tenancy_backfill verify` re-checks the owner, the revoke and
+  the role's isolation.
   Pinned by `epigraph-db/tests/frame_delete_custodian.rs` and
   `epigraph-cli/tests/operator_delete_frames.rs`. Undo: `docs/runbooks/410-undo.sql`. **Deploy
   order:** install the `delete-frames` built with 410 together with it (an older binary's DELETE is

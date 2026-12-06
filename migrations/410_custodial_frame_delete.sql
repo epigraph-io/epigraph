@@ -104,14 +104,18 @@
 --     for its ledger owner.
 --   * Superusers and the migration login can still do anything.
 --   * 247's DELETE on `claim_frames` for the maintenance role is not
---     changed. Its consumer is the un-mark of a duplicate (the operator CLI
---     and its MCP and HTTP twins), a routine reversal, not a custodial act,
---     so a custodian gate would break it. 247's header argued that the grant
---     was no new authority while 158 stood, because the role could already
---     delete a whole frame. That argument no longer holds: removing a
---     binding row is now the role's one way to unbind a claim from a frame,
---     beside 070's UPDATE, which can only re-bind it. Whether it moves behind
---     a definer is a separate decision.
+--     changed. It has two consumers in this repository: the un-mark of a
+--     duplicate (the operator CLI and its MCP and HTTP twins), a routine
+--     reversal, not a custodial act; and the `rollback` of
+--     `scripts/migrate_provenance_bba.py`, which drops the seed bindings that
+--     script wrote, on the maintenance DSN. A custodian gate would break the
+--     first, and the second (undoing a corpus migration) is arguably closer
+--     to a custodial act, so moving either is its own decision. 247's header
+--     argued that the grant was no new authority while 158 stood, because the
+--     role could already delete a whole frame. That argument no longer holds:
+--     removing a binding row is now the role's one way to unbind a claim from
+--     a frame, beside 070's UPDATE, which can only re-bind it. Whether it
+--     moves behind a definer is a separate decision.
 --
 -- ===================================================================
 -- 4. PRIVILEGE, PRECONDITIONS AND REFUSALS
@@ -119,7 +123,8 @@
 --
 -- It needs `epigraph_maintenance` (55000 otherwise) and a SUPERUSER
 -- migration login (42501 otherwise), checked before anything changes. A
--- database that reached 251 already meets both (251 refuses without them).
+-- database that reached 274 already meets both (274 refuses any migration
+-- login that is not a superuser).
 -- 257 NOTICEs and keeps the old grants when it cannot create its role; this
 -- file refuses instead, because recording 410 as applied while 158's grant
 -- stands would leave exactly the defect it exists to close.
