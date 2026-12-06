@@ -769,10 +769,9 @@ impl MassFunctionRepository {
     /// `evidence_type` is the canonical evidence-type key the caller KNOWS for
     /// this BBA, or `None` when it does not (backlog bc06ec6f). It is a
     /// required parameter so every caller has to decide: this wrapper used to
-    /// hard-code `None`, which is how every `store()` writer (the external,
-    /// now-parked Praxis service's `interview_extraction`, whose tables
-    /// migration 400 drops; the `error_derived` experiment loop) wrote
-    /// untyped BBAs. A combined system row (`source_agent_id = None`, the
+    /// hard-code `None`, which is how every `store()` writer (an external
+    /// `interview_extraction` service, the `error_derived` experiment loop)
+    /// wrote untyped BBAs. A combined system row (`source_agent_id = None`, the
     /// result of folding several inputs) has no single type and must pass
     /// `None`.
     ///
