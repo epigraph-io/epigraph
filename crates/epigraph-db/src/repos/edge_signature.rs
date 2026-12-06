@@ -321,6 +321,110 @@ pub(crate) async fn insert_attested_conn(
     })
 }
 
+/// The audited admin act a caller admitted through the workflow gate's
+/// `claims:admin` arm passes to migration 410's plan membership definer: the
+/// token's client record and the token's id. The definer re-checks the client
+/// record's live grant (migration 111's predicate, as 237's admin definer
+/// does); the token's scope is checked by the request path, which the
+/// database cannot see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanMemberAdminAct {
+    pub client_id: Uuid,
+    pub token_jti: Uuid,
+}
+
+/// INSERT a plan's `executes` edge (`a`: a `workflow -executes-> claim`
+/// attestation from [`new_attestation`]) through migration 410's SECURITY
+/// DEFINER `epigraph_add_plan_member`, ATTESTED AT INSERT (ruling R-50) as
+/// [`insert_attested_conn`] attests: the digest of `a` and the v1 edge
+/// signature over it by `key` are computed here and bound as the definer's
+/// `p_digest` / `p_signature` / `p_signer`; with no key the edge is written
+/// unsigned, as the ordinary INSERT would be. The definer re-checks the
+/// session principal's live workflow authority, binds the plan's group and
+/// returns the stored attestation columns, which are recomputed: if the
+/// database rewrote one, the call is rolled back to its savepoint and made
+/// once more over the stored values.
+///
+/// Returns `None` when the definer found an in-force `executes` edge between
+/// the two (nothing written). Runs inside a savepoint of `conn`'s transaction.
+///
+/// # Errors
+/// `DbError::QueryFailed` carrying the definer's refusal (`WFO01` / `WFO07`
+/// / `WFO09`, 42501; `WFO08`, 22023; `AGS01`); `DbError::InvalidData` if the
+/// stored row twice failed to recompute to the signed digest.
+pub(crate) async fn insert_plan_member_by_definer_conn(
+    conn: &mut sqlx::PgConnection,
+    key: Option<EdgeSigningKey<'_>>,
+    mut a: EdgeAttestation,
+    admin: Option<PlanMemberAdminAct>,
+) -> Result<Option<crate::repos::edge::EdgeRow>, DbError> {
+    use sqlx::Acquire;
+    for _attempt in 0..2 {
+        let digest = edge_attestation_digest(&a)?;
+        let (stored_digest, signature, signer) = match key {
+            Some(k) => (
+                Some(digest.to_vec()),
+                Some(k.signer.sign_entity(SignedEntity::Edge, &digest).to_vec()),
+                Some(k.signer_id),
+            ),
+            None => (None, None, None),
+        };
+        let mut sp = conn.begin().await?;
+        let row = sqlx::query(
+            "SELECT out_id, out_properties, out_valid_from, out_valid_to, out_created_at \
+               FROM public.epigraph_add_plan_member($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(a.source_id)
+        .bind(a.target_id)
+        .bind(sqlx::types::Json(&a.properties))
+        .bind(a.id)
+        .bind(a.created_at)
+        .bind(stored_digest)
+        .bind(signature)
+        .bind(signer)
+        .bind(admin.map(|x| x.client_id))
+        .bind(admin.map(|x| x.token_jti))
+        .fetch_optional(&mut *sp)
+        .await?;
+        let Some(row) = row else {
+            sp.commit().await?;
+            return Ok(None);
+        };
+        let stored = EdgeAttestation {
+            id: row.get("out_id"),
+            source_id: a.source_id,
+            source_type: a.source_type.clone(),
+            target_id: a.target_id,
+            target_type: a.target_type.clone(),
+            relationship: a.relationship.clone(),
+            properties: row.get("out_properties"),
+            valid_from: row.get("out_valid_from"),
+            created_at: row.get("out_created_at"),
+        };
+        if key.is_none() || edge_attestation_digest(&stored)? == digest {
+            sp.commit().await?;
+            return Ok(Some(crate::repos::edge::EdgeRow {
+                id: stored.id,
+                source_id: stored.source_id,
+                source_type: stored.source_type,
+                target_id: stored.target_id,
+                target_type: stored.target_type,
+                relationship: stored.relationship,
+                properties: stored.properties,
+                valid_from: stored.valid_from,
+                valid_to: row.get("out_valid_to"),
+            }));
+        }
+        sp.rollback().await?;
+        a = stored;
+    }
+    Err(DbError::InvalidData {
+        reason: "the plan membership edge the database stores does not recompute to the digest \
+                 signed over it; nothing was written"
+            .to_string(),
+    })
+}
+
 /// What [`EdgeSignatureRepository::sign_created_edge_conn`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeSignOutcome {

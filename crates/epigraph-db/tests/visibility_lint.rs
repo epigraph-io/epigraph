@@ -3302,6 +3302,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "group_membership.rs",
+        "session_admits_group_write_conn",
+        "READ of NO table: `epigraph_bypass() OR $1 = ANY(epigraph_writable_groups())` over the \
+         caller's own connection, the predicate `edges_tenancy`'s WITH CHECK applies to a row \
+         owned by the group (the session login and the stamped GUC). There is no FROM for a \
+         viewer marker; the question is what the connection carries, as for \
+         session_can_write_group_conn.",
+    ),
+    (
+        "group_membership.rs",
         "session_can_write_group_conn",
         "READ of NO table: it evaluates `$1 = ANY(epigraph_writable_groups())` over the \
          caller's stamped connection, i.e. the `epigraph.writable_group_ids` GUC (migration 067), \
@@ -3523,6 +3532,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE. The attested edge INSERT (ruling R-50) every signed edge twin runs: one INSERT carrying content_hash, the v1 edge signature and signer_id, re-made once over the stored row if the database rewrote a column; nothing to filter, and the INSERT is authorised by edges_tenancy's WITH CHECK.",
     ),
     (
+        "edge_signature.rs",
+        "insert_plan_member_by_definer_conn",
+        "WRITE through migration 410's SECURITY DEFINER `epigraph_add_plan_member`: one public plan `executes` edge, attested at INSERT (the digest and v1 signature computed here, bound by the definer), re-made once over the stored row if the database rewrote a column. The definer re-checks the session principal's live workflow authority and stamps the plan's group; it returns only the row it wrote, so there is no read for a viewer to filter.",
+    ),
+    (
         "edge.rs",
         "retract_by_id",
         "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key, on the caller's \
@@ -3545,6 +3559,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `workflows` row, on the caller's own stamped connection, before the generic patch or \
          retraction: refuses (WEX01) a public `executes` edge of a public plan. The read is bounded \
          by the caller's own row security and answers a refusal, not data.",
+    ),
+    (
+        "edge.rs",
+        "create_plan_member_by_definer_signed_conn",
+        "WRITE PATH. `add_step`'s public plan `executes` edge for a caller that does not write the plan's group (migration 410): the same VISIBILITY-EXEMPT in-force dedup probe the edge primitives run inside a write (it must see an existing edge whoever asks, or the get half becomes a duplicate create), then the definer write; the edge is public, so the probe reads nothing the caller could not.",
     ),
     // Atlas P3a (migration 197): the operator layout build's writes.
     (
