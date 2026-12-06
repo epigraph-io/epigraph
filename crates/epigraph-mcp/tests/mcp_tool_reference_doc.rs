@@ -25,6 +25,8 @@ const POINTED: &[&str] = &[
     "deprecate_workflow",
     "report_hierarchical_outcome",
     "resolve_backlog_item",
+    "narrow_claims",
+    "find_agent",
 ];
 
 fn doc() -> String {

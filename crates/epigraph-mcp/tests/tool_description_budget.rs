@@ -62,7 +62,7 @@ const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
     ("deprecate_workflow", 2_800),
     ("evolve_step", 3_100),
     ("export_provenance_prov_o", 1_700),
-    ("find_agent", 4_000),
+    ("find_agent", 2_800),
     ("find_workflow", 1_600),
     ("get_claim", 3_300),
     ("get_workflow_plan", 2_500),

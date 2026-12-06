@@ -584,6 +584,74 @@ evaluate_workflow_promotion / refresh_workflow_promotion.
 for callers that may have either `store_workflow` ids or legacy flat workflow
 claim ids.
 
+## narrow_claims
+
+Narrows the caller's own claims through the definer
+`epigraph_narrow_claims(claim_ids, to, reason)` (migration 396).
+
+**Whose claims.** Claims the caller wrote, or that an agent the caller operates
+wrote. Only a person may narrow: an operated agent or a service is refused.
+
+**The two moves.**
+
+- `to: "group"` takes PUBLIC claims back to their owning group. The caller
+  must be a live member of that group.
+- `to: "private"` takes TEAM claims back to the caller's home group.
+
+**When it is admitted.**
+
+- When no current reader loses the claim (`admitted_by: no_reader_loses`), or
+- inside the undo window (48 hours by default) of the caller's OWN
+  `publicize_claims` or `share_claims_with_team` of those same claims
+  (`admitted_by: undo_window`), and only while nobody outside the narrower
+  audience has built on them since: a BBA, a challenge, a signed edge, a
+  writer-owned row.
+
+Anything else is refused and nothing changes: `SHR11` when readers would lose
+the claim (an operator narrows it), `SHR13` when it was built on. Leaving
+public always removes readers, so it needs the undo window or an operator.
+Sealed claims are refused.
+
+**What moves.** All or nothing. Evidence, BBAs and traces narrow with the
+claims; edges are narrowed, never widened. Audited as one `claim.narrowed`
+security event carrying the caller's reason.
+
+**Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
+admitted_by: no_reader_loses | undo_window}]}`.
+
+## find_agent
+
+The mechanics behind the card fields `find_agent` describes. The rule for who
+is shown a PERSON by name is in the description itself.
+
+**Matching.** Names are case-, accent- and punctuation-folded (Jean-Pierre =
+jean pierre, O'Brien = OBrien).
+
+**`kind` evidence.** `kind` is derived from evidence the reader may see:
+
+- a registered human, shown to that human, to admins and, among readers it is
+  named to, when it holds a disclosed role or is some card's
+  `operator_human`;
+- an LLM model on a visible profile;
+- a binding to a human;
+- the system registry;
+- the ingest's name-derived author key.
+
+**`counts`.**
+
+- `authored_papers`: papers it authored, not awaiting its countersignature.
+- `pending_authored_papers`: papers an ingester named it on that await its
+  countersignature, with no other authorship.
+- `asserted_claims`: claims it filed, plus those an ingest naming it as an
+  author attributes to it. The authorship, paper assertion and attribution
+  are written by ingests of one principal; another ingest of the same DOI
+  credits it nothing.
+
+Each is counted once, over in-force edges with the ingest-written marker only,
+which no other writer can set (older unbackfilled edges do not count). A
+person's counts include its `linked_identities`' rows. Counts run only over
+what the reader can read, and are capped at 10000 with `capped=true`.
+
 ## retract_claim
 
 Retires a claim as RETRACTED by a named current claim (backlog 5f0c974a,
