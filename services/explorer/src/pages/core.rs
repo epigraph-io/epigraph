@@ -92,19 +92,17 @@ struct LandingPage {
 
 async fn landing(State(state): State<AppState>, user: SignedIn) -> Result<Html<String>, AppError> {
     let api = user.api(&state);
-    let who = user.auth.cache_key();
+    // Read before the data it keys (see `SignedIn::cache_scope`).
+    let scope = user.cache_scope(&api).await;
+    let key = |what: &str| {
+        scope
+            .as_ref()
+            .map(|who| format!("core:landing:{what}:{who}"))
+    };
     let (stats, themes, communities) = tokio::join!(
-        cached(&state, format!("core:landing:stats:{who}"), api.stats()),
-        cached(
-            &state,
-            format!("core:landing:themes:{who}"),
-            api.landing_themes()
-        ),
-        cached(
-            &state,
-            format!("core:landing:communities:{who}"),
-            api.landing_communities()
-        ),
+        cached(&state, key("stats"), api.stats()),
+        cached(&state, key("themes"), api.landing_themes()),
+        cached(&state, key("communities"), api.landing_communities()),
     );
     let links = &state.links;
     render(&LandingPage {
@@ -117,21 +115,26 @@ async fn landing(State(state): State<AppState>, user: SignedIn) -> Result<Html<S
 }
 
 /// Per-viewer TTL cache in front of an upstream call. Only successes are
-/// cached; the key must carry `RequestAuth::cache_key` (upstream visibility
+/// cached; the key must carry `SignedIn::cache_scope` (upstream visibility
 /// differs per viewer, so two viewers get different result sets from the
-/// same URL). `call` is not polled on a hit.
-async fn cached<T, F>(state: &AppState, key: String, call: F) -> Result<Arc<T>, UpstreamError>
+/// same URL, and changes with the viewer's group memberships). A `None` key
+/// bypasses the cache. `call` is not polled on a hit.
+async fn cached<T, F>(
+    state: &AppState,
+    key: Option<String>,
+    call: F,
+) -> Result<Arc<T>, UpstreamError>
 where
     T: Send + Sync + 'static,
     F: Future<Output = Result<T, UpstreamError>>,
 {
-    if let Some(hit) = state.cache.get::<T>(&key) {
+    if let Some(hit) = key.as_ref().and_then(|k| state.cache.get::<T>(k)) {
         return Ok(hit);
     }
     let value = Arc::new(call.await?);
-    state
-        .cache
-        .insert(key, Arc::clone(&value), LANDING_CACHE_TTL);
+    if let Some(k) = key {
+        state.cache.insert(k, Arc::clone(&value), LANDING_CACHE_TTL);
+    }
     Ok(value)
 }
 

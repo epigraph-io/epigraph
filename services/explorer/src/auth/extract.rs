@@ -77,7 +77,9 @@ impl RequestAuth {
     /// cache, keyed per user"): `anon`, `dev`, or `s:<16 hex of
     /// sha256(session id)>`. Upstream visibility differs per viewer — two
     /// viewers get different result sets from the same URL — so any cached
-    /// upstream data must be keyed by this.
+    /// upstream data must be keyed by this. It names the viewer only; cache
+    /// keys use [`SignedIn::cache_scope`], which adds the viewer's group
+    /// memberships, since visibility also changes when those do.
     pub fn cache_key(&self) -> String {
         match self {
             RequestAuth::Anonymous => "anon".into(),
@@ -329,12 +331,27 @@ impl FromRequestParts<AppState> for Caller {
 pub struct SignedIn {
     pub auth: RequestAuth,
     pub ctx: PageCtx,
+    /// [`SignedIn::cache_scope`], read at most once per request.
+    cache_scope: tokio::sync::OnceCell<Option<String>>,
 }
 
 impl SignedIn {
     /// An upstream client bound to this viewer.
     pub fn api<'a>(&self, state: &'a AppState) -> Api<'a> {
         Api::new(state, &self.auth)
+    }
+
+    /// This viewer's part of every [`AppState::cache`] key, or `None` when
+    /// the cache must be bypassed ([`crate::upstream::groups::cache_scope`]:
+    /// the viewer plus a fingerprint of their live group memberships). Read
+    /// once per request, on first use, so concurrent cached lookups in one
+    /// handler share a single upstream call; `api` should be the handler's
+    /// own client, so a token refresh it triggers is shared too.
+    pub async fn cache_scope(&self, api: &Api<'_>) -> Option<String> {
+        self.cache_scope
+            .get_or_init(|| crate::upstream::groups::cache_scope(api))
+            .await
+            .clone()
     }
 }
 
@@ -349,7 +366,11 @@ impl FromRequestParts<AppState> for SignedIn {
         if !auth.is_signed_in() {
             return Err(AppError::Unauthorized);
         }
-        Ok(SignedIn { auth, ctx })
+        Ok(SignedIn {
+            auth,
+            ctx,
+            cache_scope: tokio::sync::OnceCell::new(),
+        })
     }
 }
 

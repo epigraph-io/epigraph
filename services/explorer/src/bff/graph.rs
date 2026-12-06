@@ -17,9 +17,10 @@
 //! Every URL in it is built here from [`Links`] (base-path aware), so the
 //! JS never assembles one. A claim the viewer may not read is absent from
 //! the upstream payload entirely (`68b8a8b1`), so no node here needs
-//! blanking. The overviews are cached for 60 s per viewer
-//! ([`RequestAuth::cache_key`]); upstream visibility differs per viewer, so
-//! one viewer's cached body is never served to another.
+//! blanking. The overviews are cached for 60 s per viewer and membership set
+//! ([`SignedIn::cache_scope`]); upstream visibility differs per viewer, so
+//! one viewer's cached body is never served to another, nor to the same
+//! viewer once a group membership of theirs has changed.
 //!
 //! # No cached BetP on a canvas node
 //!
@@ -45,7 +46,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::auth::{RequestAuth, SignedIn};
+use crate::auth::SignedIn;
 use crate::error::{not_found_as, AppError};
 use crate::links::Links;
 use crate::state::AppState;
@@ -564,8 +565,8 @@ async fn ego(
     }))
 }
 
-fn overview_key(what: &str, auth: &RequestAuth) -> String {
-    format!("graph:{what}:{}", auth.cache_key())
+fn overview_key(what: &str, scope: &str) -> String {
+    format!("graph:{what}:{scope}")
 }
 
 async fn themes(State(state): State<AppState>, user: SignedIn) -> Result<Response, AppError> {
@@ -580,32 +581,43 @@ pub(crate) async fn themes_body_cached(
     state: &AppState,
     user: &SignedIn,
 ) -> Result<Arc<ThemesBody>, AppError> {
-    let key = overview_key("themes", &user.auth);
-    if let Some(hit) = state.cache.get::<ThemesBody>(&key) {
+    let api = user.api(state);
+    let key = user
+        .cache_scope(&api)
+        .await
+        .map(|scope| overview_key("themes", &scope));
+    if let Some(hit) = key.as_ref().and_then(|k| state.cache.get::<ThemesBody>(k)) {
         return Ok(hit);
     }
     // Walk upstream's 200-per-page overview (at most 3 pages) so a viewer who
     // can read more than 200 themes does not lose the smallest from the
     // canvas. The walked body is what is cached, per viewer.
     let body = Arc::new(themes_body(
-        user.api(state)
-            .themes_overview_upto(OVERVIEW_ITEM_CAP)
-            .await?,
+        api.themes_overview_upto(OVERVIEW_ITEM_CAP).await?,
         &state.links,
     ));
-    state.cache.insert(key, Arc::clone(&body), OVERVIEW_TTL);
+    if let Some(k) = key {
+        state.cache.insert(k, Arc::clone(&body), OVERVIEW_TTL);
+    }
     Ok(body)
 }
 
 async fn communities(State(state): State<AppState>, user: SignedIn) -> Result<Response, AppError> {
-    let key = overview_key("communities", &user.auth);
-    if let Some(hit) = state.cache.get::<CommunitiesBody>(&key) {
+    let api = user.api(&state);
+    let key = user
+        .cache_scope(&api)
+        .await
+        .map(|scope| overview_key("communities", &scope));
+    if let Some(hit) = key
+        .as_ref()
+        .and_then(|k| state.cache.get::<CommunitiesBody>(k))
+    {
         return Ok(private_json(&*hit));
     }
-    let body = communities_body(user.api(&state).communities_overview().await?, &state.links);
-    state
-        .cache
-        .insert(key, Arc::new(body.clone()), OVERVIEW_TTL);
+    let body = communities_body(api.communities_overview().await?, &state.links);
+    if let Some(k) = key {
+        state.cache.insert(k, Arc::new(body.clone()), OVERVIEW_TTL);
+    }
     Ok(private_json(body))
 }
 

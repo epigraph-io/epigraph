@@ -1262,11 +1262,63 @@ async fn landing_shows_stats_themes_and_communities() {
     assert!(body.contains("action=\"/explorer/search\""));
     assert!(body.contains("<option value=\"evidence\">"));
 
-    // Cached per viewer for 60 s: a second view makes no upstream calls
-    // (each mock expects exactly one hit).
+    // Cached per viewer for 60 s: a second view makes no data calls (each
+    // mock expects exactly one hit), only the membership read that scopes
+    // the cache.
     let res = app.get_as("/explorer/", &sid).await;
     assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(upstream_paths(&app).await.len(), 3);
+    assert_eq!(app.data_requests().await.len(), 3);
+}
+
+/// Backlog 757d5cdb: the landing page's 60 s per-viewer entries are filed
+/// under the viewer's membership set, so a viewer removed from a team within
+/// the TTL is not shown the team themes cached while they were a member.
+#[tokio::test]
+async fn a_revoked_viewer_gets_no_cached_team_rows_on_the_landing_page() {
+    let app = spawn().await;
+    app.memberships_change(
+        "tok",
+        common::my_groups_json(&[("9c9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a10", "reader")]),
+        common::my_groups_json(&[]),
+    )
+    .await;
+    mount_get(&app, "/api/v1/stats", 200, stats_json(), 2).await;
+    mount_get(
+        &app,
+        "/api/v1/graph/communities/overview",
+        200,
+        communities_json(),
+        2,
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/themes/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(themes_json()))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/themes/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"themes": [
+            {"id": "9b9b9b9b-0000-4000-8000-000000000019", "label": "Optics", "claim_count": 12}
+        ]})))
+        .with_priority(2)
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+
+    let member = app.get_as("/explorer/", &sid).await;
+    assert_eq!(member.status, StatusCode::OK, "{}", member.body);
+    assert!(member.body.contains("Thermodynamics"));
+    let revoked = app.get_as("/explorer/", &sid).await;
+    assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.body);
+    assert!(
+        !revoked.body.contains("Thermodynamics"),
+        "served the team theme cached before the revocation"
+    );
+    assert!(revoked.body.contains("Optics"));
+    app.upstream.verify().await;
 }
 
 #[tokio::test]
