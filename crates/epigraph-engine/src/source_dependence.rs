@@ -584,23 +584,70 @@ pub fn combine_with_owner_dependence(
     items: Vec<(BbaSource, MassFunction)>,
     conflict_threshold: f64,
 ) -> Result<(MassFunction, f64), DsError> {
+    dempster_over_owner_inputs(
+        owner_dependence_inputs(items, conflict_threshold)?,
+        conflict_threshold,
+    )
+}
+
+/// The independent inputs of [`combine_with_owner_dependence`], before its
+/// Dempster fold: what a combination rule other than Dempster's must fold to
+/// compare like with like (MCP `compare_methods`).
+#[derive(Debug, Clone)]
+pub struct OwnerDependenceInputs {
+    /// One BBA per independent input. Everything outside a same-human sibling
+    /// group comes first, reduced by the same-source rule, in the order of
+    /// first appearance in the rows; each sibling group's reduction follows,
+    /// in the order its owner first appears.
+    pub inputs: Vec<MassFunction>,
+    /// The conflict each sibling group's reduction saw, one per group.
+    pub group_conflicts: Vec<f64>,
+}
+
+/// The same-source and same-human reductions of
+/// [`combine_with_owner_dependence`] alone: its independent inputs and the
+/// conflict each sibling group saw.
+///
+/// # Errors
+/// Propagates `DsError` from the per-agent folds or the cautious rule.
+pub fn owner_dependence_inputs(
+    items: Vec<(BbaSource, MassFunction)>,
+    conflict_threshold: f64,
+) -> Result<OwnerDependenceInputs, DsError> {
     let OwnerPartition {
         rest,
         sibling_groups,
     } = owner_partition(items, conflict_threshold)?;
-    let mut independent = same_source_slots(rest)?;
+    let mut inputs = same_source_slots(rest)?;
     let mut group_conflicts: Vec<f64> = Vec::new();
     for (members, own_conflict) in sibling_groups {
-        let (inputs, k) = reduce_sibling_group(members, own_conflict)?;
+        let (reduced, k) = reduce_sibling_group(members, own_conflict)?;
         group_conflicts.push(k);
-        independent.extend(inputs);
+        inputs.extend(reduced);
     }
-    let (combined, k) = dempster_across_items(independent, conflict_threshold)?;
-    if group_conflicts.is_empty() {
+    Ok(OwnerDependenceInputs {
+        inputs,
+        group_conflicts,
+    })
+}
+
+/// The Dempster fold of [`combine_with_owner_dependence`] over its
+/// independent inputs ([`owner_dependence_inputs`]): the combined BBA and the
+/// conflict the fold saw, every sibling group's included.
+///
+/// # Errors
+/// Propagates `DsError` from the Dempster fold, including
+/// `combine_multiple`'s error when there is no input.
+pub fn dempster_over_owner_inputs(
+    inputs: OwnerDependenceInputs,
+    conflict_threshold: f64,
+) -> Result<(MassFunction, f64), DsError> {
+    let (combined, k) = dempster_across_items(inputs.inputs, conflict_threshold)?;
+    if inputs.group_conflicts.is_empty() {
         return Ok((combined, k));
     }
     // The conflict every step saw, as `aggregate_conflict` counts it.
-    let survived: f64 = group_conflicts.iter().map(|g| 1.0 - g).product();
+    let survived: f64 = inputs.group_conflicts.iter().map(|g| 1.0 - g).product();
     Ok((combined, 1.0 - (1.0 - k) * survived))
 }
 

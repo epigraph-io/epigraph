@@ -643,7 +643,7 @@ impl FramedBeliefContext {
     /// On the caller's connection, so a group-private perspective is read
     /// under the viewer's own session (see [`get_belief_conn`] for what a
     /// swallowed error costs in transaction mode).
-    async fn resolve(
+    pub(crate) async fn resolve(
         conn: &mut sqlx::PgConnection,
         viewer: &epigraph_db::visibility::Viewer,
         frame_row: &FrameRow,
@@ -731,19 +731,7 @@ pub fn combine_framed_bbas<S: Into<crate::source_dependence::BbaSource>>(
     if rows.is_empty() {
         return Ok(None);
     }
-    debug_assert_eq!(rows.len(), source_keys.len(), "one source key per row");
-
-    let mut items = Vec::with_capacity(rows.len());
-    for (row, key) in rows.iter().zip(source_keys) {
-        let key: crate::source_dependence::BbaSource = key.into();
-        let mf = MassFunction::from_json_masses(frame.clone(), &row.masses)
-            .map_err(BeliefQueryError::ParseMasses)?;
-        let alpha = effective_source_strength_profiled(row, &ctx.profile);
-        items.push((
-            key,
-            combination::discount(&mf, alpha).map_err(BeliefQueryError::Ds)?,
-        ));
-    }
+    let items = discounted_items(frame, rows, source_keys, ctx)?;
 
     // Combine via the SAME function the recompute/write path uses: same-source
     // repeats (one agent re-reading one `source_url`) are folded cautiously
@@ -766,6 +754,34 @@ pub fn combine_framed_bbas<S: Into<crate::source_dependence::BbaSource>>(
     )
     .map_err(BeliefQueryError::Ds)?;
     Ok(Some((combined, conflict)))
+}
+
+/// Each row's BBA, discounted by its effective reliability under the
+/// context's profile ([`effective_source_strength_profiled`]), paired with
+/// its source, in row order: the inputs [`combine_framed_bbas`] folds, and
+/// the ones `crate::rule_comparison` compares every rule on.
+///
+/// # Errors
+/// `ParseMasses` on a malformed stored BBA; `Ds` when discounting fails.
+pub(crate) fn discounted_items<S: Into<crate::source_dependence::BbaSource>>(
+    frame: &FrameOfDiscernment,
+    rows: &[MassFunctionRow],
+    source_keys: Vec<S>,
+    ctx: &FramedBeliefContext,
+) -> Result<Vec<(crate::source_dependence::BbaSource, MassFunction)>, BeliefQueryError> {
+    debug_assert_eq!(rows.len(), source_keys.len(), "one source key per row");
+    let mut items = Vec::with_capacity(rows.len());
+    for (row, key) in rows.iter().zip(source_keys) {
+        let key: crate::source_dependence::BbaSource = key.into();
+        let mf = MassFunction::from_json_masses(frame.clone(), &row.masses)
+            .map_err(BeliefQueryError::ParseMasses)?;
+        let alpha = effective_source_strength_profiled(row, &ctx.profile);
+        items.push((
+            key,
+            combination::discount(&mf, alpha).map_err(BeliefQueryError::Ds)?,
+        ));
+    }
+    Ok(items)
 }
 
 /// The ONE connection every read of a pool-form belief call runs on: a read
