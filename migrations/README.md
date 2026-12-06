@@ -6604,7 +6604,11 @@ the commit that closes it. No block is open.
   `docs/runbooks/412-undo.sql` (roll the binary back first: it selects the column). **Measure first**:
   the per-cohort count of the rows 412 flags, split typed and untyped (the query is in the migration
   header); a typed row in the cohort is the only one whose value 412 changes. **Deploy order:**
-  migrate first (the binary selects the column). New assessments then read `Bel = w x m` where the
+  migrate first (the binary selects the column). An assessment the old binary writes between the
+  migration and the switch is untyped and unflagged (it reads as before); after the switch flag it
+  with `UPDATE mass_functions SET class_weight_baked = true WHERE slot_kind = 'assessment' AND
+  evidence_type IS NULL AND NOT class_weight_baked`, and never re-run 412's full predicate then (its
+  assessment-slot clause would flag the new binary's raw typed rows). New assessments then read `Bel = w x m` where the
   old route read `0.5 x m'` with `m'` already carrying w, so a new assessment's belief roughly
   doubles against an old one's on the same inputs. **Applied to throwaway databases only, NOT to any
   deployed database.**

@@ -94,6 +94,17 @@
 -- this changes (from the class weight, applied a second time, to the
 -- untyped chain); expect none.
 --
+-- Deploy window: between this migration and the binary switch, the old
+-- binary's assess route still writes baked masses, untyped, unflagged. Such
+-- a row reads as before (it is untyped), but it lacks the flag. After the
+-- switch, flag it with:
+--   UPDATE public.mass_functions SET class_weight_baked = true
+--    WHERE slot_kind = 'assessment' AND evidence_type IS NULL
+--      AND NOT class_weight_baked;
+-- Never re-run this file's full predicate after the switch: its
+-- assessment-slot clause has no type filter, so it would flag the raw typed
+-- rows the new binary writes.
+--
 -- Undo: `docs/runbooks/412-undo.sql`.
 
 SET LOCAL lock_timeout = '3s';
