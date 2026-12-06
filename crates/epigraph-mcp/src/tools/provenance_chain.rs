@@ -157,19 +157,27 @@ pub async fn chain_alias_forward(
 /// call reads and writes nothing; until then it resolves the caller and
 /// answers with [`chain_alias_forward`].
 ///
+/// `resolve_caller` is the `#[tool]` body's `request_viewer(self, auth)`
+/// future, not yet polled: viewer acquisition stays in `server.rs` (the
+/// `tool_viewer_coverage` lint), and a future does nothing until it is
+/// awaited, so a retired call never resolves the caller.
+///
 /// # Errors
 /// [`retired_refusal`] from the retirement date; otherwise a caller that
 /// does not resolve, or as [`chain_response`].
-pub async fn get_provenance_chain_alias(
+pub async fn get_provenance_chain_alias<R>(
     server: &EpiGraphMcpFull,
-    auth: Option<&epigraph_auth::AuthContext>,
     today: NaiveDate,
+    resolve_caller: R,
     params: GetProvenanceChainParams,
-) -> Result<CallToolResult, McpError> {
+) -> Result<CallToolResult, McpError>
+where
+    R: std::future::Future<Output = Result<epigraph_db::visibility::Viewer, McpError>>,
+{
     if chain_alias_verdict(today) == AliasVerdict::Refuse {
         return Err(retired_refusal());
     }
-    let viewer = crate::tools::viewer::request_viewer(server, auth).await?;
+    let viewer = resolve_caller.await?;
     chain_alias_forward(server, &viewer, params).await
 }
 

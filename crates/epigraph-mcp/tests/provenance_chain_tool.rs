@@ -18,6 +18,7 @@ use epigraph_mcp::tools::provenance_chain::{
     chain_alias_forward, chain_alias_verdict, chain_response, get_provenance_chain_alias,
     retired_refusal, AliasVerdict, GET_PROVENANCE_CHAIN_REFUSES_FROM,
 };
+use epigraph_mcp::tools::viewer::request_viewer;
 use epigraph_mcp::types::{GetProvenanceChainParams, GetProvenanceParams};
 use rmcp::model::{CallToolResult, ErrorCode};
 use serde_json::{json, Value};
@@ -507,9 +508,14 @@ async fn the_served_alias_forwards_with_the_notice_on_2027_01_30(pool: PgPool) {
     let last_day = NaiveDate::from_ymd_opt(2027, 1, 30).unwrap();
 
     let mut alias = json_of(
-        &get_provenance_chain_alias(&server, None, last_day, chain_params(root, None))
-            .await
-            .expect("the alias forwards on 2027-01-30"),
+        &get_provenance_chain_alias(
+            &server,
+            last_day,
+            request_viewer(&server, None),
+            chain_params(root, None),
+        )
+        .await
+        .expect("the alias forwards on 2027-01-30"),
     );
     assert_eq!(
         alias["deprecated"],
@@ -549,8 +555,8 @@ async fn the_served_alias_refuses_from_2027_01_31_before_resolving_the_caller(po
 
     let before = get_provenance_chain_alias(
         &server,
-        Some(&unresolvable),
         retired.pred_opt().unwrap(),
+        request_viewer(&server, Some(&unresolvable)),
         chain_params(root, None),
     )
     .await
@@ -558,9 +564,14 @@ async fn the_served_alias_refuses_from_2027_01_31_before_resolving_the_caller(po
     assert!(before.data.is_none(), "CALIBRATION: {before:?}");
 
     for (today, caller) in [(retired, Some(&unresolvable)), (retired, None)] {
-        let err = get_provenance_chain_alias(&server, caller, today, chain_params(root, None))
-            .await
-            .expect_err("retired");
+        let err = get_provenance_chain_alias(
+            &server,
+            today,
+            request_viewer(&server, caller),
+            chain_params(root, None),
+        )
+        .await
+        .expect_err("retired");
         assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
         let data = err.data.as_ref().expect("retired data");
         assert_eq!(data["status"], json!("retired"), "{err:?}");

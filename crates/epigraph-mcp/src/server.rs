@@ -1902,7 +1902,10 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let today = chrono::Utc::now().date_naive();
-        tools::provenance_chain::get_provenance_chain_alias(self, auth, today, params).await
+        // Resolved only if the alias still forwards today (a future runs
+        // nothing until it is awaited).
+        let caller = crate::tools::viewer::request_viewer(self, auth);
+        tools::provenance_chain::get_provenance_chain_alias(self, today, caller, params).await
     }
 
     #[tool(
