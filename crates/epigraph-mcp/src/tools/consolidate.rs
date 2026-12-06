@@ -83,6 +83,11 @@ pub async fn consolidate_claims(
             mode.as_str()
         )));
     }
+    // The caller's confidence for the new claim: refused, not clamped.
+    let confidence = params
+        .confidence
+        .map(|c| crate::errors::unit_interval("confidence", c))
+        .transpose()?;
 
     // merge and abstract write a new claim, so they need its text. Refused
     // here as a parameter error: the field is optional on the wire (identity
@@ -120,8 +125,8 @@ pub async fn consolidate_claims(
     // failed), with no warning. A source the caller cannot see (`Ok(None)`)
     // is still skipped here: the write transaction's `FOR UPDATE` lock below
     // refuses it.
-    let merged_truth = match params.confidence {
-        Some(c) => c.clamp(0.0, 1.0),
+    let merged_truth = match confidence {
+        Some(c) => c,
         None => {
             let mut read = server.read_as(viewer, "consolidate_claims").await?;
             let mut best: f64 = 0.0;
@@ -147,7 +152,7 @@ pub async fn consolidate_claims(
                 }
             }
             drop(read);
-            (best * 0.95).clamp(0.0, 1.0)
+            (best * 0.95).clamp(0.0, 1.0) // computed from stored truths, not caller input
         }
     };
 

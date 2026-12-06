@@ -35,13 +35,14 @@ pub async fn memorize(
     // Same content cap as submit_claim and the HTTP twins, checked before the
     // author is resolved, the content is embedded, or anything is written.
     crate::tools::claims::check_claim_content_length(&params.content)?;
+    // The caller's confidence: refused, not clamped, before anything is resolved.
+    let confidence = crate::errors::unit_interval("confidence", params.confidence.unwrap_or(0.7))?;
     // Author = the request's principal (batch H-b, D1); signer = this server.
     let author = server.write_identity(auth, viewer).await?;
     let agent_id = author.agent_id();
     let agent_id_typed = AgentId::from_uuid(agent_id);
     let signer_typed = AgentId::from_uuid(server.signer_agent_id().await?);
     let pub_key = server.signer.public_key();
-    let confidence = params.confidence.unwrap_or(0.7).clamp(0.0, 1.0);
     let mut tags = params.tags.unwrap_or_default();
 
     // Validate the caller's tags BEFORE anything is written (backlog
@@ -1743,7 +1744,7 @@ impl RecallCoverage {
         let coverage_rate = if total == 0 {
             1.0
         } else {
-            (returned_matched as f64 / total as f64).clamp(0.0, 1.0)
+            (returned_matched as f64 / total as f64).clamp(0.0, 1.0) // computed ratio, not caller input
         };
         Self {
             n_total_candidates: total,

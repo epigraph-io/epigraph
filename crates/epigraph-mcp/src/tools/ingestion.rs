@@ -197,6 +197,7 @@ pub async fn ingest_document(
     refuse_lineage_relationships(&extraction)?;
     refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
+    refuse_out_of_range_confidences(&extraction)?;
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
     let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
 
@@ -417,6 +418,7 @@ pub async fn ingest_document_inline(
     refuse_lineage_relationships(&extraction)?;
     refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
+    refuse_out_of_range_confidences(&extraction)?;
 
     // Same detached-task ownership requirement, the same refusals (an elevated
     // request first, before the detach downgrades it) and the same
@@ -579,6 +581,22 @@ fn refuse_unresolved_relationship_paths(
 /// preflight and again in the walk (`tools::ingest_authors`).
 fn refuse_bad_author_ids(extraction: &DocumentExtraction) -> Result<(), McpError> {
     crate::tools::ingest_authors::parse_explicit_author_ids(&extraction.source.authors).map(|_| ())
+}
+
+/// Refuse a paragraph `confidence` outside `[0.0, 1.0]` (NaN and infinities
+/// included), naming its path: a caller payload error, before any write, on
+/// every document entry point. It used to be clamped in the walk, so a `1.5`
+/// was stored as `1.0` without a word (backlog 41cd11dd).
+fn refuse_out_of_range_confidences(extraction: &DocumentExtraction) -> Result<(), McpError> {
+    for (si, section) in extraction.sections.iter().enumerate() {
+        for (pi, paragraph) in section.paragraphs.iter().enumerate() {
+            crate::errors::unit_interval(
+                &format!("sections[{si}].paragraphs[{pi}].confidence"),
+                paragraph.confidence,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Shared response body for the two queued ingest entry points.
@@ -1897,6 +1915,7 @@ async fn walk_document(
     refuse_lineage_relationships(extraction)?;
     refuse_unresolved_relationship_paths(extraction, levels)?;
     refuse_bad_author_ids(extraction)?;
+    refuse_out_of_range_confidences(extraction)?;
 
     // Author = the request's principal (batch H-b, D1); signer = this server's
     // key, recorded on evidence as its `signer_id` (see `Evidence::agent_id`).
@@ -2208,7 +2227,8 @@ async fn walk_document(
         if !levels.includes(planned.level) {
             continue;
         }
-        let confidence = planned.confidence.clamp(0.0, 1.0);
+        // Range-checked before the walk (`refuse_out_of_range_confidences`).
+        let confidence = planned.confidence;
         let methodology = methodology_from_planned(planned);
         let weight = methodology.weight_modifier();
         let raw_truth = (confidence * weight).clamp(0.01, 0.99);

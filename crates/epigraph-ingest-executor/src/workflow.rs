@@ -781,6 +781,24 @@ async fn execute_plan(
                 return Err(crate::error::IngestExecutorError::InvalidContent { path });
             }
         }
+        // A caller's confidence outside [0.0, 1.0] (NaN, infinities) is
+        // refused here, before any write, rather than clamped in the walk
+        // (backlog 41cd11dd). Every transport's workflow ingest reaches this.
+        for planned in &plan.claims {
+            if let Err(e) = epigraph_core::validate_unit_interval("confidence", planned.confidence)
+            {
+                let path = rev_index
+                    .get(&planned.id)
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| planned.id.to_string());
+                return Err(crate::error::IngestExecutorError::ConfidenceOutOfRange(
+                    epigraph_core::UnitIntervalError {
+                        field: format!("{path}.confidence"),
+                        ..e
+                    },
+                ));
+            }
+        }
     }
 
     // ── 0b. Pre-flight: refuse a content-less generation (U032) ─────────
@@ -1073,8 +1091,9 @@ async fn execute_plan(
     let mut reused_ids: Vec<Uuid> = Vec::new();
 
     for planned in &plan.claims {
-        let confidence = planned.confidence.clamp(0.0, 1.0);
-        let raw_truth = confidence.clamp(0.01, 0.99);
+        // Range-checked by the pre-flight (step 0); only the 0.01..0.99 band
+        // of a computed truth applies here.
+        let raw_truth = planned.confidence.clamp(0.01, 0.99);
         let truth = TruthValue::clamped(raw_truth);
 
         // Derive labels from kind property.

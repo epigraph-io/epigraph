@@ -1278,9 +1278,7 @@ pub struct StoreWorkflowParams {
     #[schemars(description = "Expected outcome when the workflow succeeds")]
     pub expected_outcome: Option<String>,
 
-    #[schemars(
-        description = "Confidence in this workflow's steps (default 0.8; clamped to 0.0-1.0)"
-    )]
+    #[schemars(description = "Confidence in this workflow's steps, 0.0-1.0 (default 0.8)")]
     pub confidence: Option<f64>,
 
     #[schemars(

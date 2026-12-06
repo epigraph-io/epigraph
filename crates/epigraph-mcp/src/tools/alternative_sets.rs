@@ -117,7 +117,7 @@ async fn scan_suggestions(
     target_filter: Option<Uuid>,
     params: &SuggestAlternativeSetsParams,
 ) -> Result<SuggestAlternativeSetsResponse, McpError> {
-    let min_strength = params.min_pair_strength.clamp(0.0, 1.0);
+    let min_strength = crate::errors::unit_interval("min_pair_strength", params.min_pair_strength)?;
     let candidates = epigraph_db::AlternativeSetRepository::scan_candidates(
         &mut *conn,
         viewer,
