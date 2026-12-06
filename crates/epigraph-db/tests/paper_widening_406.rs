@@ -932,3 +932,51 @@ async fn the_406_undo_refuses_while_a_merge_is_live(pool: PgPool) {
     assert!(format!("{err:?}").contains("not reverted"), "{err:?}");
     assert_eq!(catalog(&pool).await, before, "nothing was changed");
 }
+
+/// Backlog 34864fb5's DONE line, end to end: two groups' private ingests of
+/// one document give two rows; publicizing both gives ONE public row holding
+/// both ingests' provenance (the first copy widens in place, the second merges
+/// into it).
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_groups_private_copies_publicized_become_one_public_row(pool: PgPool) {
+    let (a, ga) = fixture::seed_agent_with_group(&pool, "done-a").await;
+    let (b, gb) = fixture::seed_agent_with_group(&pool, "done-b").await;
+    let doi = "10.5555/two-teams-doc";
+    let sa = paper(&pool, doi, "group", ga).await;
+    let sb = paper(&pool, doi, "group", gb).await;
+    let xa = fixture::seed_group_claim(&pool, a, ga, "A's reading").await;
+    let xb = fixture::seed_group_claim(&pool, b, gb, "B's reading").await;
+    ingest_asserts(&pool, sa, xa, a).await;
+    ingest_asserts(&pool, sb, xb, b).await;
+    paper_record(&pool, sa, a).await;
+    paper_record(&pool, sb, b).await;
+    assert_eq!(reads(&pool, &[ga], "papers", &[sa, sb]).await, 1);
+    assert_eq!(reads(&pool, &[gb], "papers", &[sa, sb]).await, 1);
+
+    publicize(&pool, a, &[xa]).await;
+    publicize(&pool, b, &[xb]).await;
+
+    let public_rows: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1 AND visibility = 'public'")
+            .bind(doi)
+            .fetch_all(&pool)
+            .await
+            .expect("public rows");
+    assert_eq!(
+        public_rows,
+        vec![sa],
+        "one public row: A's, widened in place"
+    );
+    let mut ingesters: Vec<Uuid> =
+        sqlx::query_scalar("SELECT ingested_by FROM paper_ingest_records WHERE paper_id = $1")
+            .bind(sa)
+            .fetch_all(&pool)
+            .await
+            .expect("records");
+    ingesters.sort();
+    let mut both = vec![a, b];
+    both.sort();
+    assert_eq!(ingesters, both, "both ingests' provenance on the one row");
+    assert_eq!(edges_naming(&pool, sb).await, 0);
+    assert_eq!(reads(&pool, &[], "papers", &[sa]).await, 1);
+}
