@@ -41,7 +41,9 @@ pub struct RunReport {
     /// stage). `retrieved_pairs == ineligible_dropped + same_source_dropped +
     /// scanned_pairs`.
     pub retrieved_pairs: usize,
-    /// Retrieved pairs dropped because an endpoint is non-substantive.
+    /// Retrieved pairs dropped because an endpoint is non-substantive: a
+    /// structural node (thesis, section or paragraph, `properties.level`
+    /// 0-2; backlog 642a3c93), an excluded label, or a host event.
     pub ineligible_dropped: usize,
     /// Retrieved pairs dropped by the structural same-source filter.
     pub same_source_dropped: usize,

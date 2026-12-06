@@ -703,11 +703,11 @@ const WRITE_GATED_TABLES: &[&str] = &[
 
 /// Does `region` issue an `UPDATE`/`DELETE` against a scoped table?
 ///
-/// The trailing-character check is load-bearing: `crud.rs` writes
-/// `UPDATE edges_staging`, a staging table that carries no tenancy columns at
-/// all, and a prefix match would charge it as `edges` — inflating a security
-/// register with a row no conversion can remove, and hiding this PR's actual
-/// decrement behind it.
+/// The trailing-character check is load-bearing: a table whose name extends a
+/// scoped one (`crud.rs` used to write `UPDATE edges_staging`, a staging table
+/// with no tenancy columns, dropped by migration 394) must not be charged as
+/// `edges` — a prefix match would inflate a security register with a row no
+/// conversion can remove.
 fn writes_scoped_table(region: &str) -> bool {
     for table in WRITE_GATED_TABLES {
         for verb in [

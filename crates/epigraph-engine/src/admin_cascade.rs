@@ -92,7 +92,9 @@ use epigraph_db::repos::match_candidate::RetirementOutcome;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, DbError, MatchCandidateRepo, RefusalKind};
 
-use crate::retraction_cascade::{cascade_after_dedup, cascade_after_supersede, CascadeReport};
+use crate::retraction_cascade::{
+    cascade_after_dedup, cascade_after_retraction, cascade_after_supersede, CascadeReport,
+};
 
 /// The reason a request path reports when it holds no maintenance connection,
 /// which under operator decision D9 (batch W12a) is every request-serving
@@ -130,6 +132,11 @@ pub enum CascadeCause {
     /// (migration 117's deferral definer does not accept it), so an un-mark
     /// runs only where the maintenance connection is held.
     Undedup,
+    /// A claim was retired as RETRACTED by a named current claim (migration
+    /// 398, backlog 5f0c974a): nothing moves; the edge-keyed BBAs its outgoing
+    /// edges froze onto current claims are invalidated and their holders
+    /// re-derived ([`apply_after_retraction`]).
+    Retraction,
 }
 
 impl CascadeCause {
@@ -143,6 +150,7 @@ impl CascadeCause {
             Self::MatchRetire => "match_retire",
             Self::EdgeRetract => "edge_retract",
             Self::Undedup => "undedup",
+            Self::Retraction => "retraction",
         }
     }
 
@@ -156,6 +164,7 @@ impl CascadeCause {
             "match_retire" => Some(Self::MatchRetire),
             "edge_retract" => Some(Self::EdgeRetract),
             "undedup" => Some(Self::Undedup),
+            "retraction" => Some(Self::Retraction),
             _ => None,
         }
     }
@@ -723,7 +732,8 @@ const fn failed_consequence(cause: CascadeCause) -> &'static str {
         CascadeCause::Supersede
         | CascadeCause::Dedup
         | CascadeCause::Consolidate
-        | CascadeCause::EdgeRetract => {
+        | CascadeCause::EdgeRetract
+        | CascadeCause::Retraction => {
             "the caller's act committed, the repair rolled back and is replayable"
         }
     }
@@ -999,7 +1009,7 @@ pub async fn apply_after_supersede(
     old_id: Uuid,
     new_id: Uuid,
 ) -> (CascadeStatus, CascadeReport) {
-    // The migration and the BP factors of the edges it moved (SPEC §11 K3)
+    // The migration and the regenerated BP factors of the edges it moved
     // commit together with the applied row: the retirement deleted the
     // predecessor's factors, and the INSERT-only factor trigger never sees the
     // migration's re-points.
@@ -1051,6 +1061,56 @@ pub async fn apply_after_supersede(
     };
     let head = chain.last().copied().unwrap_or(new_id);
     let report = cascade_after_supersede(&mut *admin, admin_viewer, old_id, head).await;
+    let belief = record_belief(admin, trigger, applied_id, &report).await;
+    let status = applied(applied_id, &touched, Some((&report, belief)));
+    (status, report_for_caller(admin, caller, &report).await)
+}
+
+/// The retraction cascade (migration 398, backlog 5f0c974a): re-verify the
+/// committed retraction record ([`ClaimRepository::retraction_recorded_conn`],
+/// with its audit row, atomically; nothing moves, so the applied row touches
+/// nothing), then invalidate the edge-keyed BBAs the retired claim's outgoing
+/// edges froze onto current claims and re-derive their holders
+/// ([`cascade_after_retraction`]). A retraction that is not (or no longer)
+/// recorded fails with a state refusal and repairs nothing.
+/// `admin` / `admin_viewer` / `caller` as for [`apply_after_supersede`].
+pub async fn apply_after_retraction(
+    admin: &mut sqlx::PgConnection,
+    admin_viewer: &Viewer,
+    caller: &Viewer,
+    trigger: &CascadeTrigger,
+    retracted: Uuid,
+    retracted_by: Uuid,
+) -> (CascadeStatus, CascadeReport) {
+    let repaired = repair_with_audit!(
+        admin,
+        trigger,
+        |tx| async {
+            if ClaimRepository::retraction_recorded_conn(&mut tx, retracted, retracted_by).await? {
+                Ok::<_, DbError>(())
+            } else {
+                // State: the claim is not retired as a retraction by
+                // `retracted_by`; nothing is invalidated on its behalf.
+                Err(DbError::Refused {
+                    kind: RefusalKind::State,
+                    message: format!(
+                        "no committed retraction of {retracted} by {retracted_by} is recorded"
+                    ),
+                })
+            }
+        },
+        |_m| serde_json::json!({})
+    );
+    let ((), applied_id, touched) = match repaired {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                failed(admin, trigger, "the retraction record check", e).await,
+                CascadeReport::default(),
+            )
+        }
+    };
+    let report = cascade_after_retraction(&mut *admin, admin_viewer, retracted).await;
     let belief = record_belief(admin, trigger, applied_id, &report).await;
     let status = applied(applied_id, &touched, Some((&report, belief)));
     (status, report_for_caller(admin, caller, &report).await)
@@ -1914,7 +1974,20 @@ pub async fn replay_deferred(
             (CascadeCause::EdgeRetract, _) => {
                 apply_after_edge_retract(admin, admin_viewer, &trigger, None).await
             }
-            (CascadeCause::Undedup, _) | (CascadeCause::Supersede | CascadeCause::Dedup, None) => {
+            (CascadeCause::Retraction, Some(retracted_by)) => {
+                apply_after_retraction(
+                    admin,
+                    admin_viewer,
+                    admin_viewer,
+                    &trigger,
+                    subject,
+                    retracted_by,
+                )
+                .await
+                .0
+            }
+            (CascadeCause::Undedup, _)
+            | (CascadeCause::Supersede | CascadeCause::Dedup | CascadeCause::Retraction, None) => {
                 report.unreadable += 1;
                 report.items.push(ReplayItem {
                     deferred_event_id: event_id,
@@ -2126,6 +2199,7 @@ mod tests {
             CascadeCause::MatchRetire,
             CascadeCause::EdgeRetract,
             CascadeCause::Undedup,
+            CascadeCause::Retraction,
         ] {
             assert_eq!(CascadeCause::parse(c.as_str()), Some(c));
         }

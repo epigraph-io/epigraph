@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::ApiError;
+use crate::routes::pagination::{self, PageParams};
 use crate::state::AppState;
 
 #[cfg(feature = "db")]
@@ -29,11 +30,31 @@ use std::collections::HashSet;
 // Constants
 // ============================================================================
 
-/// Default page size when no limit is specified
-const DEFAULT_LIMIT: u32 = 20;
+/// Default page size when no limit is specified: the pagination convention's
+/// default (20), as this endpoint's `u32` wire type.
+const DEFAULT_LIMIT: u32 = pagination::DEFAULT_LIMIT as u32;
 
-/// Maximum page size to prevent excessive memory usage in responses
-const MAX_LIMIT: u32 = 100;
+/// Maximum page size to prevent excessive memory usage in responses: the
+/// pagination convention's max (100), as this endpoint's `u32` wire type.
+const MAX_LIMIT: u32 = pagination::MAX_LIMIT as u32;
+
+// The two casts above are exact.
+const _: () = assert!(
+    DEFAULT_LIMIT as i64 == pagination::DEFAULT_LIMIT && MAX_LIMIT as i64 == pagination::MAX_LIMIT
+);
+
+/// The page size both arms serve: `PageParams::limit(DEFAULT_LIMIT,
+/// MAX_LIMIT)` on the request's `limit`. The query and the response keep
+/// their `u32` type, so a negative `limit` is still a 400 from the extractor.
+fn served_limit(requested: Option<u32>) -> u32 {
+    let limit = PageParams {
+        after: None,
+        limit: requested.map(i64::from),
+    }
+    .limit(i64::from(DEFAULT_LIMIT), i64::from(MAX_LIMIT));
+    // In `[1, MAX_LIMIT]`, so it fits.
+    u32::try_from(limit).unwrap_or(MAX_LIMIT)
+}
 
 /// Maximum length for the content_contains search string (DoS prevention)
 const MAX_CONTENT_SEARCH_LENGTH: usize = 1024;
@@ -279,7 +300,7 @@ pub async fn list_claims_query(
     Query(params): Query<ClaimQueryParams>,
 ) -> Result<Json<ClaimListResponse>, ApiError> {
     // ---- Validate and normalize pagination ----
-    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let limit = served_limit(params.limit);
     let offset = params.offset.unwrap_or(0);
 
     // ---- Validate truth value bounds ----
@@ -716,7 +737,7 @@ pub async fn list_claims_query(
     }
 
     // ---- Validate and normalize pagination ----
-    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let limit = served_limit(params.limit);
     let offset = params.offset.unwrap_or(0);
 
     // ---- Validate truth value bounds ----

@@ -51,6 +51,17 @@
 //! * [`workflow_outcome`]: the warning and log text both transports of a
 //!   hierarchical outcome report give for step rows they could not attribute
 //!   (backlog c30363a8).
+//! * [`ingest`]: the cores of the MCP tools `structure_source` and
+//!   `check_already_ingested`, which their HTTP twins (`epigraph-api`'s
+//!   `routes::mcp_twins`) run too, with their parameter and response types
+//!   (backlog 22c9321e). The document walkers stay in `epigraph-mcp`.
+//! * [`claims_read`]: the cores of `query_undecomposed_claims` and
+//!   `verify_claim` with their types (and `ClaimResponse`, the claim row every
+//!   MCP claim read answers with), and [`key_binding`], the claim-signature
+//!   binder `verify_claim` reports (backlog 36c354e5).
+//! * [`alternative_sets`]: the core of `suggest_alternative_sets` with its
+//!   types (backlog 36c354e5). With [`ingest`] and [`claims_read`], every core
+//!   the MCP read twins run is here, so `routes::mcp_twins` names no MCP item.
 //! * [`catalog`]: the per-operation OAuth scope table
 //!   ([`SCOPE_MAP`](catalog::SCOPE_MAP), [`required_scope`](catalog::required_scope))
 //!   and the listing rule a caller's tool catalog is filtered by
@@ -58,14 +69,37 @@
 //! * [`llm`] (feature `llm`): the LLM client factory (`create_llm_client`)
 //!   and the built-in providers, which the API's `genai` route and the
 //!   operator CLI share (backlog 365f85a4).
+//!
+//! # Plan ownership (backlog 854d6d78)
+//!
+//! `epigraph-ingest` builds ingest plans for documents and for workflows;
+//! they are executed in two places, and new code follows the same split:
+//!
+//! * **Document ingest orchestration belongs HERE.** The walk that executes a
+//!   document plan (full and spine levels) and the DS auto-wiring it runs
+//!   ([`ds_auto`], already here) are shared by the MCP tools and the operator
+//!   CLI. The walk itself is still in `epigraph-mcp`'s `tools::ingestion`
+//!   until it moves here on [`Ctx`] (backlog 15f37caf); a change to it should
+//!   not deepen its dependence on the MCP server object.
+//! * **Workflow plans belong to `epigraph-ingest-executor`**, which owns
+//!   their persistence (`execute_workflow_ingest_plan`, `add_step`,
+//!   `delete_step`). This crate does not re-implement it.
+//! * **New shared logic goes here.** An operation that more than one front
+//!   end needs is written in this crate, in terms of the kernel crates, not
+//!   in `epigraph-mcp` for the others to import (ruling d50fa04d; the rule
+//!   and its ratchet are in `docs/architecture/crate-layering.md`).
 
+pub mod alternative_sets;
 pub mod background;
 pub mod catalog;
 pub mod claims;
+pub mod claims_read;
 pub mod ctx;
 pub mod dedup_sweep;
 pub mod ds_auto;
 pub mod errors;
+pub mod ingest;
+pub mod key_binding;
 #[cfg(feature = "llm")]
 pub mod llm;
 pub mod operator_link;

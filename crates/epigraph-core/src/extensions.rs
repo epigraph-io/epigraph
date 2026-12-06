@@ -1,7 +1,6 @@
-//! Extension point traits for downstream and domain-specific capabilities.
+//! Re-exports from [`epigraph_interfaces`].
 //!
-//! These traits are defined in [`epigraph_interfaces`] and re-exported here for
-//! convenience. Prefer importing directly from `epigraph-interfaces` in new code.
+//! Prefer importing directly from `epigraph-interfaces` in new code.
 //!
 //! # PR-11
 //!
@@ -10,14 +9,11 @@
 //! consulted anywhere in the workspace, so their legacy aliases
 //! (`NoOpEncryption`, `NoOpOrchestration`) went with them.
 //!
-//! [`PolicyGate`]'s kernel default is now [`DenyAllPolicyGate`], not an
-//! allow-all. `epigraph_interfaces::policy::AllowAllPolicyGate` is deliberately
-//! **not** re-exported here: it exists only under
-//! `#[cfg(any(test, feature = "insecure-allow-all"))]`, and a re-export would
-//! give a downstream crate a second path to a name whose whole purpose is to be
-//! hard to reach.
+//! # Backlog c7571618
+//!
+//! The write-authorization trait and the types it decided over (the action,
+//! principal, resource and verdict) were re-exported here too. They were
+//! deleted with the trait: nothing on the request path consulted it, and the
+//! write gate that shipped is SQL (`Viewer::splice_write` plus row security).
 
-pub use epigraph_interfaces::{
-    Action, Decision, DenyAllPolicyGate, InterfaceError, PolicyError, PolicyGate, Principal,
-    ResourceKind, ResourceRef,
-};
+pub use epigraph_interfaces::InterfaceError;

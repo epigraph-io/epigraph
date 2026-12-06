@@ -12,7 +12,9 @@
 //! the older never-scanned ones are left for later runs. No fixed latency is
 //! promised. `find_cross_source_matches` reports a claim's coverage:
 //! `never_swept: true` means no run has scanned it yet, so an empty candidate
-//! list says nothing about it; `last_swept_at` is when one last did.
+//! list says nothing about it; `last_swept_at` is when one last did. A
+//! structural claim (thesis, section or paragraph, `properties.level` 0-2) is
+//! never a seed: it is reported as `structural: true` with no `never_swept`.
 //!
 //! - `find_cross_source_matches`: return existing match_candidates + CORROBORATES
 //!   edges for a claim, plus the claim's sweep coverage
@@ -23,9 +25,12 @@
 //! - `decide_match_candidate`: promote or reject a `pending` row. Promotion
 //!   writes the edge the row's `verifier_verdict` calls for — `CORROBORATES`
 //!   for same/paraphrase/overlapping, `contradicts` for contradicts — and
-//!   refuses outright for `distinct`. Both arms refuse a row that is already
-//!   decided, matching the HTTP route's 409. Honours `reject_if_read_only`
-//!   like other write tools.
+//!   refuses outright for `distinct`. A promote is also refused when either
+//!   claim is a structural node (thesis, section or paragraph,
+//!   `properties.level` 0-2), with the named code `STRUCTURAL_ENDPOINT` in
+//!   `data.code`. Both arms refuse a row that is already decided, matching
+//!   the HTTP route's 409. Honours `reject_if_read_only` like other write
+//!   tools.
 //! - `retire_match_candidate`: the undo of a promotion, and a SEPARATE tool
 //!   because it carries `claims:admin`. It retracts the matcher edge together
 //!   with the `factors` / `bp_messages` the `edges_auto_factor` trigger
@@ -40,6 +45,7 @@ use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
 
+use epigraph_db::repos::match_candidate::STRUCTURAL_ENDPOINT;
 use epigraph_db::{ClaimRepository, DecideOutcome, MatchCandidateRepo};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
@@ -137,8 +143,22 @@ pub async fn find_cross_source_matches(
     let last_scan = MatchCandidateRepo::last_match_scan_at_conn(&mut read, viewer, claim_id)
         .await
         .map_err(internal_error)?;
+    // A structural claim (thesis, section, paragraph; backlog 642a3c93) is
+    // never a sweep seed, so it is never stamped. `never_swept: true` would
+    // send the caller to wait for a sweep that can never cover it; say
+    // `structural: true` instead and leave `never_swept` out.
+    let structural = MatchCandidateRepo::is_structural_conn(&mut read, viewer, claim_id)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or(false);
     read.commit().await.map_err(internal_error)?;
     match last_scan {
+        Some(scan) if structural => {
+            out["structural"] = serde_json::json!(true);
+            out["last_swept_at"] = scan.map_or(serde_json::Value::Null, |ts| {
+                serde_json::json!(ts.to_rfc3339())
+            });
+        }
         Some(Some(ts)) => {
             out["last_swept_at"] = serde_json::json!(ts.to_rfc3339());
             out["never_swept"] = serde_json::json!(false);
@@ -185,6 +205,13 @@ pub async fn list_match_candidates(
 /// caller the two are the same fact. A promote whose `verifier_verdict` was
 /// re-scored in between is refused too: the row is still decidable, but not on
 /// the verdict this call read.
+///
+/// A promote with a structural endpoint (backlog 642a3c93) is not a race but
+/// is answered here too, since the repo decides it on the same transaction:
+/// `INVALID_PARAMS` whose message opens with [`STRUCTURAL_ENDPOINT`] and whose
+/// `data` is `{"code": "STRUCTURAL_ENDPOINT", "claim_ids": [...], "retryable":
+/// false}`. The claim ids are the candidate's own endpoints, which the caller
+/// already read (`are_all_current` ran as the caller first).
 fn refuse_if_lost_race(candidate_id: uuid::Uuid, outcome: DecideOutcome) -> Result<(), McpError> {
     match outcome {
         DecideOutcome::Decided => Ok(()),
@@ -198,6 +225,25 @@ fn refuse_if_lost_race(candidate_id: uuid::Uuid, outcome: DecideOutcome) -> Resu
              written. Re-read the candidate and decide again",
             verdict.as_deref().unwrap_or("none")
         ))),
+        DecideOutcome::StructuralEndpoint { claim_ids } => Err(McpError {
+            code: ErrorCode::INVALID_PARAMS,
+            message: format!(
+                "{STRUCTURAL_ENDPOINT}: cannot promote candidate {candidate_id}: {} is a \
+                 structural node (a thesis, section or paragraph, properties.level 0-2), which \
+                 is never a cross-source match; nothing was written. Reject it instead.",
+                claim_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            )
+            .into(),
+            data: Some(serde_json::json!({
+                "code": STRUCTURAL_ENDPOINT,
+                "claim_ids": claim_ids,
+                "retryable": false,
+            })),
+        }),
     }
 }
 

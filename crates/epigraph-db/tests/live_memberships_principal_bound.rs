@@ -434,6 +434,9 @@ async fn the_unbound_twin_is_maintenance_only_and_every_caller_is_listed(pool: P
             "epigraph_is_group_admin(uuid)".to_string(),
             // 263: the caller's own groups, read for epigraph_principal_id().
             "epigraph_my_groups()".to_string(),
+            // 396: the narrowing act's own-group check, read for
+            // epigraph_principal_id().
+            "epigraph_narrow_claims(uuid[],text,text)".to_string(),
             "epigraph_publicize_claims(uuid[],text)".to_string(),
             "epigraph_share_claims_with_team(uuid[],uuid,text)".to_string(),
         ],
@@ -444,6 +447,10 @@ async fn the_unbound_twin_is_maintenance_only_and_every_caller_is_listed(pool: P
         vec![
             "epigraph_live_memberships(uuid)".to_string(),
             "epigraph_readable_teams(uuid)".to_string(),
+            // 396: whether ANOTHER agent reads a group (the narrowing act's
+            // readers-losing and built-on counts); maintenance-owned, no
+            // application EXECUTE, reached only from 396's narrowing definers.
+            "epigraph_reads_group(uuid,uuid)".to_string(),
             "epigraph_writable_teams(uuid)".to_string(),
         ],
         "the twin's callers"

@@ -218,9 +218,9 @@ fn tree_documents(
     .collect()
 }
 
-/// Make every leaf of `docs` real: W3's node set, W7's weighted edges, the
-/// agent and evidence labels, each claim's stored `truth_value` (the colour
-/// value only, read under the map's predicate); then check every document against the
+/// Make every leaf of `docs` real: W3's node set, W7's weighted edges and
+/// the agent and evidence labels (no claim value: backlog a4fc9750 retired
+/// the stored `truth_value` colour); then check every document against the
 /// contract. A leaf whose edges exceed the contract's limit (in practice one
 /// claim whose own attachments carry more) keeps its heaviest and the cut is
 /// returned, as the cross-group link caps report theirs; so are the
@@ -256,21 +256,12 @@ async fn real_leaves(
     let evidence: Vec<Uuid> = evidence.into_iter().collect();
     let (agent_labels, evidence_labels) =
         AtlasLeafRepository::node_labels(tx, viewer, map, &agents, &evidence).await?;
-    let claims: Vec<Uuid> = sets
-        .iter()
-        .flatten()
-        .flat_map(|s| s.nodes.iter().filter(|n| n.kind == LeafNodeKind::Claim))
-        .map(|n| n.id)
-        .collect::<BTreeSet<Uuid>>()
-        .into_iter()
-        .collect();
-    let truths = AtlasMeaningRepository::claim_truth_values(tx, viewer, map, &claims).await?;
     let mut cut = EdgeCut::default();
     let mut renamed = RenamedNames::default();
     for (doc, set) in docs.iter_mut().zip(&sets) {
         if let (LevelDocument::Leaf(l), Some(set)) = (doc, set) {
             let inputs = AtlasFlowRepository::read_flow_inputs(tx, viewer, map, set).await?;
-            let fill = fill_leaf(l, set, &inputs, &agent_labels, &evidence_labels, &truths)?;
+            let fill = fill_leaf(l, set, &inputs, &agent_labels, &evidence_labels)?;
             if fill.cut > 0 {
                 cut.add(EdgeCut {
                     capped_leaves: 1,

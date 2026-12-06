@@ -69,9 +69,10 @@ use std::path::{Path, PathBuf};
 ///   was false when it was written. What PR-16 still owns is the *SQL* half —
 ///   the write-side predicate and `WITH CHECK` — and `progress.json`'s
 ///   `Q7_failopen_scope_site_ownership` assigns the 35 `check_scopes` route
-///   sites there. PR-11 built the Rust half (`crates/epigraph-authz`) and spent
-///   it on the two declassification tools, which is why `assign_ownership` and
-///   `update_partition` are no longer in this list.
+///   sites there. PR-11 built a Rust half and spent it on the two
+///   declassification tools, which is why `assign_ownership` and
+///   `update_partition` are no longer in this list; PR-14 deleted both tools,
+///   and backlog c7571618 deleted the then-uncalled Rust half.
 /// * **No corpus read (1).** `list_mcp_tools` reads the compiled-in manifest, filtered per
 ///   caller by `EpiGraphMcpFull::manifest_for` (elevation plan EL-11), whose
 ///   one database read is an authority fact about the caller (does it hold
@@ -113,10 +114,9 @@ const EXPECTED_TOOLS_WITHOUT_A_VIEWER: &[&str] = &[
     // also removed `add_step` and `delete_step`, which now check the caller's
     // authority over the workflow (H3).
     // write / decide — PR-16 owns the SQL write-side predicate for these.
-    // `assign_ownership` and `update_partition` left this list in PR-11: they
-    // now acquire a viewer, spend its `writable_groups()`/principal on
-    // `epigraph_authz::GroupPolicyGate`, and refuse a caller who is neither the
-    // node's owner nor a writer in its owning group.
+    // `assign_ownership` and `update_partition` left this list in PR-11, when
+    // they were moved behind PR-11's Rust write gate; PR-14 deleted both tools
+    // and backlog c7571618 deleted that gate.
     // The batch H-b review removed `publish_event` (over HTTP its actor must be
     // the request's principal, read off the viewer) and
     // `set_source_reliability` (read, owned and written as that principal).

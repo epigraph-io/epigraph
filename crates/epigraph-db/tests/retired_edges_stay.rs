@@ -68,7 +68,21 @@ async fn edge(
     relationship: &str,
     properties: Option<serde_json::Value>,
 ) -> Uuid {
-    sqlx::query_scalar(
+    let properties = properties.unwrap_or_else(|| serde_json::json!({}));
+    let mut tx = pool.begin().await.expect("begin");
+    // An act-marked fixture is seeded as the supersede act writes its edge:
+    // declared (migration 399 refuses the key otherwise).
+    if properties
+        .get(epigraph_db::SUPERSEDE_ACT_PROPERTY)
+        .is_some()
+    {
+        sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+            .bind(epigraph_db::SUPERSEDE_ACT_SETTING)
+            .execute(&mut *tx)
+            .await
+            .expect("declare the supersede act");
+    }
+    let id = sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
                             properties) \
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
@@ -78,10 +92,12 @@ async fn edge(
     .bind(target)
     .bind(target_type)
     .bind(relationship)
-    .bind(properties.unwrap_or_else(|| serde_json::json!({})))
-    .fetch_one(pool)
+    .bind(properties)
+    .fetch_one(&mut *tx)
     .await
-    .unwrap_or_else(|e| panic!("seed {relationship} edge: {e}"))
+    .unwrap_or_else(|e| panic!("seed {relationship} edge: {e}"));
+    tx.commit().await.expect("commit");
+    id
 }
 
 /// The ends of every edge in `ids`, in that order, so one assertion shows

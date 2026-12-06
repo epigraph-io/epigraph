@@ -47,576 +47,504 @@
       "id": "791f7c41-0acc-4c41-a557-c82c198e94be",
       "label": "Roisdun kane mimi selbel onvor torthi imve.",
       "x": -0.9051,
-      "y": -0.4309,
-      "truth_value": 0.4705
+      "y": -0.4309
     },
     {
       "kind": "claim",
       "id": "bc341efd-ce3a-490c-87ac-d459fc6631e7",
       "label": "Saqua linprami veul vorfobel roqua praop cordun kasane delpra foisdel onsel vorbel imqua isthimi imta opopve ondel thitaex saonsa mibel tais vorrovor thivorbel ",
       "x": 0.4085,
-      "y": -0.1743,
-      "truth_value": 0.312
+      "y": -0.1743
     },
     {
       "kind": "claim",
       "id": "65722717-54d8-48bb-917e-d1f87054f291",
       "label": "Taop dunfo selzen delselve arcor pracordun ulvorsel vorvordel.",
       "x": 0.0587,
-      "y": 0.378,
-      "truth_value": 0.9915
+      "y": 0.378
     },
     {
       "kind": "claim",
       "id": "a44901e1-b5e6-40df-afc1-6473db233f9a",
       "label": "Lindunlin exdunta belrita delfolin deltorsel delthimi quaarar onimtor prathizen torvor dunmi focorsa onlinis dunis quaquaim imthi pravethi linar pracoron saex a",
       "x": 0.3785,
-      "y": 0.6124,
-      "truth_value": 0.2824
+      "y": 0.6124
     },
     {
       "kind": "claim",
       "id": "fe026d53-f71e-422e-9665-1cf233156c1b",
       "label": "Linim neta roisis toropcor mive arulsa taul artator sanedun kadel ondel expra corzen roar arve velinve arvor dunro onex torisro exzenka torarro tormi.",
       "x": -0.5993,
-      "y": 0.4346,
-      "truth_value": 0.0845
+      "y": 0.4346
     },
     {
       "kind": "claim",
       "id": "e9698a92-03e0-4149-80cf-089bfd7d04cc",
       "label": "Linul fopraka artorthi quazenop dundel ulim torex ulthiex taimon.",
       "x": -0.1282,
-      "y": 0.8434,
-      "truth_value": 0.6593
+      "y": 0.8434
     },
     {
       "kind": "claim",
       "id": "676c91b0-fb52-4c93-82a7-4b3d7024206d",
       "label": "Taka zensa exri quaistor seltor rithidel venecor imriqua.",
       "x": -0.3412,
-      "y": -0.7707,
-      "truth_value": 0.0223
+      "y": -0.7707
     },
     {
       "kind": "claim",
       "id": "f2ce0de7-27bf-4429-b394-f9b7c1a92f7c",
       "label": "Nevorpra selseldun taqua selqua torpra opdel isbellin mionri torquadel foul ritortor.",
       "x": 0.0469,
-      "y": 0.7212,
-      "truth_value": 0.1607
+      "y": 0.7212
     },
     {
       "kind": "claim",
       "id": "c2bc7752-fbcc-422f-9fe5-d4ba548b900a",
       "label": "Sabellin opul selop cortortor quabel coron delista belcor kaar onquaar roexop kathidun veta rimitor kaarsa saquadel nezen dunex quaex isim imfopra zenta beltave",
       "x": -0.5687,
-      "y": -0.5652,
-      "truth_value": 0.5656
+      "y": -0.5652
     },
     {
       "kind": "claim",
       "id": "50b1b2a8-2390-4b7f-b2f2-f94640d3a5d9",
       "label": "Verithi belta riis kavor veonbel belexex neim torsel roim praveul seldel isqua quafovor veveri prarone kais isri safo.",
       "x": 0.6175,
-      "y": 0.0776,
-      "truth_value": null
+      "y": 0.0776
     },
     {
       "kind": "claim",
       "id": "97598049-f99f-47c6-83f2-28e57b7642cc",
       "label": "Velinop zenardun selsa fothi selve selimop belvor rozen prari quacoron takasa praonne selcor belmidun thikaon zenquasel dunis taqua kalinar kacor vorfoar fove.",
       "x": -0.8706,
-      "y": -0.3665,
-      "truth_value": 0.4736
+      "y": -0.3665
     },
     {
       "kind": "claim",
       "id": "88d86a7b-56ab-44ee-ac68-19c8e663fff6",
       "label": "Linri ulmi zenfo belar ardel isar imtorro nenear quaopne selnemi deltor rosa mimine rithiim rone sathi.",
       "x": 0.8345,
-      "y": -0.5319,
-      "truth_value": 0.7426
+      "y": -0.5319
     },
     {
       "kind": "claim",
       "id": "d8e3f4e9-79c1-4036-abba-cef4b996ed09",
       "label": "Thitortor imrothi selsalin miimtor ulardun prasa foex thita isim ridunro quavor opiska bellindel netor ulri corcor imdunfo mivor tormilin belsel selim opispra m",
       "x": 0.3987,
-      "y": 0.7085,
-      "truth_value": 0.9253
+      "y": 0.7085
     },
     {
       "kind": "claim",
       "id": "4e2d1f70-3bf0-4361-b715-9dd9a99d4825",
       "label": "Quacor tordun quator belthibel sasa miopul exardel sabel foul belne dunpra delbelsa roprafo kaarqua deldunthi.",
       "x": -0.8608,
-      "y": 0.6556,
-      "truth_value": 0.6644
+      "y": 0.6556
     },
     {
       "kind": "claim",
       "id": "f5a71436-5e25-4e84-a6d8-bde3460ded35",
       "label": "Corex foqua linsa linvecor linka imne torve neop zenim voron extoron linromi linthiis imonri neneve ontalin ribelmi ulselmi selnemi pradel.",
       "x": -0.0691,
-      "y": 0.6824,
-      "truth_value": 0.6209
+      "y": 0.6824
     },
     {
       "kind": "claim",
       "id": "7eb81577-b26b-4f31-8392-fbdd10441a78",
       "label": "Necor rilinka quacorim imroka onri zenvorul coris fotor rone torbel rion cordel prasel voron prami nethi ardun thifomi rirodel.",
       "x": 0.3178,
-      "y": 0.5712,
-      "truth_value": 0.8868
+      "y": 0.5712
     },
     {
       "kind": "claim",
       "id": "0082126e-a59e-4d1f-8585-f6fa1204132b",
       "label": "Quapra sari foim rilinar thidunis mika onop delqua imsabel kadun immi exop opne ulthilin thidel ropra dunri praprathi onbel selve exsa fomizen quathi.",
       "x": 0.3541,
-      "y": -0.4319,
-      "truth_value": 0.6694
+      "y": -0.4319
     },
     {
       "kind": "claim",
       "id": "489685e7-9c3e-4d87-a0da-735b300fc74e",
       "label": "Nefo arfo neexdun taexdel corpra sami ulfoon taul selexon velin vorsel kadun isnedel torka.",
       "x": -0.8186,
-      "y": -0.3998,
-      "truth_value": 0.9223
+      "y": -0.3998
     },
     {
       "kind": "claim",
       "id": "ceaeddcc-b3bc-43b4-aa54-e2e0263b02d2",
       "label": "Kavoris taimpra tadelne misaul prasel delvear riimthi.",
       "x": -0.5255,
-      "y": -0.7123,
-      "truth_value": 0.5093
+      "y": -0.7123
     },
     {
       "kind": "claim",
       "id": "a21f9391-e35d-4567-8ad7-2a4d378d08ff",
       "label": "Prane opex vesel imprane ulvordun quaon ridel delmiis thive linrisa folinsel torlindun mion belthiar corpra rika thisa.",
       "x": 0.4796,
-      "y": -0.2809,
-      "truth_value": 0.3495
+      "y": -0.2809
     },
     {
       "kind": "claim",
       "id": "89e49406-90ed-4be6-ba54-d2ca07e048df",
       "label": "Opthita ulquazen saimpra taexis exthi nesel kaka thidun nezenvor zendel arriqua sadundel ondelzen tacorar savordun belsel vevorve.",
       "x": 0.3155,
-      "y": -0.912,
-      "truth_value": 0.7014
+      "y": -0.912
     },
     {
       "kind": "claim",
       "id": "bb67a745-92e9-4590-bb2d-d779f31143df",
       "label": "Kanesel quathiop savorta ribelul neisim quaaris praroim onbelzen selis misa thine saarro prave torsa riselbel corvorsel optazen tazen linarex tavorsa linka tors",
       "x": -0.3765,
-      "y": -0.6906,
-      "truth_value": 0.0969
+      "y": -0.6906
     },
     {
       "kind": "claim",
       "id": "03c2afd1-e26e-427a-bfab-e97132d8fd50",
       "label": "Exonne torul toron exnequa arrovor deltavor kaselka riro kaimvor saar ulardel arkazen tapra sadel linvor roar corzenis prabellin arim.",
       "x": -0.1081,
-      "y": 0.3697,
-      "truth_value": 0.726
+      "y": 0.3697
     },
     {
       "kind": "claim",
       "id": "34381974-a8bc-4292-bc2c-42d80c189e16",
       "label": "Quasaro quami sabelsel tais arthi ullin extabel selcor corne exexqua tadunis zenta prari.",
       "x": 0.6496,
-      "y": 0.826,
-      "truth_value": 0.6938
+      "y": 0.826
     },
     {
       "kind": "claim",
       "id": "150d8121-05e3-4a36-963b-8d6e974fad00",
       "label": "Tornene selfoar quafo romiop tortor miex selvorcor mirine thiimmi sathi miquaim lincor zenlinis rolin kakaop midunka ridun torka vesa arim delro opopfo taoncor ",
       "x": -0.6063,
-      "y": 0.4933,
-      "truth_value": 0.4199
+      "y": 0.4933
     },
     {
       "kind": "claim",
       "id": "f27838c0-c344-4232-b544-472b4303099d",
       "label": "Satorta opcor vearzen exar thifocor belon opduncor vequadel thikaar thikane zenthi exul islin karoim linlindun corri sari vetor torbelar miromi pradunar seltor ",
       "x": -0.4249,
-      "y": 0.2987,
-      "truth_value": 0.4842
+      "y": 0.2987
     },
     {
       "kind": "claim",
       "id": "b4216b8b-87ef-401c-ae73-b76d8a89367c",
       "label": "Onthi vorbel linta saul isthi veve fovorfo zenroka corarpra rota onta opdunvor dunrifo thisel foprave isselve.",
       "x": 0.7274,
-      "y": 0.3249,
-      "truth_value": 0.7606
+      "y": 0.3249
     },
     {
       "kind": "claim",
       "id": "a83e0326-4310-4364-aef7-e47105769ecc",
       "label": "Dunri belsa fotor torsel armi vorisis exmita beldel thilin belpracor imbelsel.",
       "x": -0.7076,
-      "y": 0.3691,
-      "truth_value": 0.1498
+      "y": 0.3691
     },
     {
       "kind": "claim",
       "id": "e71a446e-dc62-4215-8468-c9fd2688f79c",
       "label": "Exul quavor pratabel linul selmiex belzenne belulri torular saar dunthiex rovorve ronear ulka taissa belfo thiarsel isdelpra sapra belbel dunve foonon iszen vec",
       "x": 0.5171,
-      "y": -0.4066,
-      "truth_value": 0.3267
+      "y": -0.4066
     },
     {
       "kind": "claim",
       "id": "d3485049-48fb-4a5d-a5b5-9fc1e31577a8",
       "label": "Kacor belmi torseldel corkave thiul vorrothi mika delul ulimsel.",
       "x": 0.6028,
-      "y": -0.4108,
-      "truth_value": 0.3517
+      "y": -0.4108
     },
     {
       "kind": "claim",
       "id": "31c4e758-a32e-421b-929d-551cf2b0e2d1",
       "label": "Zenzen zenexul corro saar onexqua quaprabel rotor arselim onqua imriis sellin delar tasais neve neop aronsa belvorve thikaul onthiop torpraex tavor nequadun roi",
       "x": -0.0216,
-      "y": -0.3531,
-      "truth_value": 0.2825
+      "y": -0.3531
     },
     {
       "kind": "claim",
       "id": "9387150e-b15a-4a5b-94a2-5188711210c7",
       "label": "Vordun praopqua netaqua foroim sadun delisvor.",
       "x": 0.2548,
-      "y": -0.2305,
-      "truth_value": 0.1493
+      "y": -0.2305
     },
     {
       "kind": "claim",
       "id": "1a60b5f1-e492-4103-8da5-5433188199ce",
       "label": "Taulon isdelro linfovor tordunthi belro linopve imdel quaroar riarcor linlin quaisvor.",
       "x": 0.3025,
-      "y": -0.6987,
-      "truth_value": 0.863
+      "y": -0.6987
     },
     {
       "kind": "claim",
       "id": "22af1509-24a2-46d1-810d-a16853a20927",
       "label": "Arex opdel beldelve torcormi opne folinar katathi quaon onvorbel exro kasaar quaka torveve quabelve sacor dunon belonlin dundel kabeltor onsa linmiim miex ulop ",
       "x": 0.6108,
-      "y": -0.9302,
-      "truth_value": 0.0198
+      "y": -0.9302
     },
     {
       "kind": "claim",
       "id": "a495b3a8-fa4e-45c5-b9ba-676e19d158a6",
       "label": "Neve oncordel imul exka corqua praulbel ripraex arsa thiimim zenta nelin exdel fodelthi delri linmi corseldel corvorop arropra focordel selro tavor kasel torro.",
       "x": 0.2667,
-      "y": -0.2281,
-      "truth_value": 0.685
+      "y": -0.2281
     },
     {
       "kind": "claim",
       "id": "65dcf6a9-78dc-4ecc-903d-6b2aeec0e68b",
       "label": "Tarive onvorul exdunthi kanelin corkaop vecor zenis beldel belvesel belmine verosa torlinul delthiex veulis rozensa selon.",
       "x": 0.8966,
-      "y": 0.0057,
-      "truth_value": 0.4313
+      "y": 0.0057
     },
     {
       "kind": "claim",
       "id": "e56c9158-cb79-4a4f-a614-c5b714b1ef84",
       "label": "Quari torro isexex prami exka cortane quazen selopqua tane quavethi miul ulimdun linimzen karo vorim riexqua.",
       "x": 0.2969,
-      "y": 0.0426,
-      "truth_value": 0.1199
+      "y": 0.0426
     },
     {
       "kind": "claim",
       "id": "1c47cda3-6a64-4046-a309-f6558d826ef3",
       "label": "Thipradun belon impraex mivor nelin opmiqua dunlin thiisdel ispra vorim foro selulsa ulfo prazen saulim belthibel delar.",
       "x": -0.4823,
-      "y": 0.2113,
-      "truth_value": 0.5099
+      "y": 0.2113
     },
     {
       "kind": "claim",
       "id": "27d953ab-cfd6-4b81-a9c6-5ef858b133c9",
       "label": "Delvor delta rinepra quasel praar duntorta vethidun vorzen nevorcor taex tordelzen talin thifofo torve linnethi oplin thivor thiimvor thitavor mithisa aropzen s",
       "x": -0.2868,
-      "y": -0.5432,
-      "truth_value": 0.2014
+      "y": -0.5432
     },
     {
       "kind": "claim",
       "id": "a7c17a22-8d79-4823-beb2-7034d79a77e2",
       "label": "Imnelin vethibel cortorta rikadel corveri ismi dunop miqualin foneim fovor praquathi quaselvor rofo.",
       "x": 0.6823,
-      "y": -0.4841,
-      "truth_value": null
+      "y": -0.4841
     },
     {
       "kind": "claim",
       "id": "34a2802a-0bf1-428e-8d8e-5190a3f62cf8",
       "label": "Quaka isartor exim delvorlin opqua dunimex kaopdun imulzen sakaon vorvor belzenzen saimtor delta ultor thizenzen thimifo robel tortator selfo rofopra thiex nebe",
       "x": 0.1943,
-      "y": -0.1536,
-      "truth_value": 0.4569
+      "y": -0.1536
     },
     {
       "kind": "claim",
       "id": "0a58deda-6fa5-4e40-b834-fcd558f9b48d",
       "label": "Belul kave sathisa fothi delthita imar excor nelin neexthi linlin lintor forolin delkane mithion selarim opri.",
       "x": 0.8174,
-      "y": 0.6053,
-      "truth_value": 0.823
+      "y": 0.6053
     },
     {
       "kind": "claim",
       "id": "260aa5ef-347e-434d-ac96-77e045e874be",
       "label": "Dellinri belis lintorne nefo thibelop vorzen opbeldun exop taulbel selthi belartor belro linri taexne fone rosa foka midunri vorsel zenrodun.",
       "x": -0.5075,
-      "y": -0.4156,
-      "truth_value": 0.8838
+      "y": -0.4156
     },
     {
       "kind": "claim",
       "id": "99d625db-7a83-40bb-80cc-fe4967da1818",
       "label": "Imdel neimne torveta rideltor torka kaim onkari saex ulmi delfozen quaveop corselve arka exbel praon corridel imlin fois.",
       "x": -0.0166,
-      "y": 0.3645,
-      "truth_value": 0.629
+      "y": 0.3645
     },
     {
       "kind": "claim",
       "id": "548eb762-8e47-468b-8ee7-ab1112059548",
       "label": "Pratorqua opvorqua thifori delne rivor torvene saselve.",
       "x": -0.0967,
-      "y": 0.3448,
-      "truth_value": 0.5492
+      "y": 0.3448
     },
     {
       "kind": "claim",
       "id": "33ce9b8d-ad49-4bca-8beb-e30a9dad1e50",
       "label": "Ulthidel selprafo nezenne prabelthi vortave belmi corthi tadel ridel corexul rithi vethimi thitor imondel belrotor tortor linvor opzenka thiprata fove rizenzen ",
       "x": 0.6338,
-      "y": 0.2296,
-      "truth_value": 0.233
+      "y": 0.2296
     },
     {
       "kind": "claim",
       "id": "db61bfb5-37bb-42b2-b8e2-aeeb876fe54f",
       "label": "Exexex ondelta imvor zenfoar seldelul imbelqua milinne thivorthi mipra foon exka corzenqua zenmi selveon dunbel oponri onvorcor vorselri mifo ropra sellin fobel",
       "x": 0.9048,
-      "y": -0.6145,
-      "truth_value": 0.793
+      "y": -0.6145
     },
     {
       "kind": "claim",
       "id": "5bd314d1-7b78-458e-9b0c-b11fae0c18df",
       "label": "Rithiis veka arimmi corul roop opcor linim ista saon vorne rilinne imonta saimka.",
       "x": 0.6237,
-      "y": -0.0315,
-      "truth_value": 0.2407
+      "y": -0.0315
     },
     {
       "kind": "claim",
       "id": "f0b309e9-6329-4899-bba3-abf9a0fa6436",
       "label": "Expra selvoron ulta voron iscor tator exfovor exdel dunzen arta mithika corzen corop pranequa ultoron sanemi vorvor fotorfo corimpra dunvor pracor imdunro nekar",
       "x": -0.2539,
-      "y": -0.5111,
-      "truth_value": 0.0255
+      "y": -0.5111
     },
     {
       "kind": "claim",
       "id": "d5de061d-6181-4f90-86ed-39e65c3abc17",
       "label": "Dundunmi iszenop salinul miul linfoka selka saop torbel onmithi selka neexne.",
       "x": -0.7286,
-      "y": 0.1033,
-      "truth_value": 0.3205
+      "y": 0.1033
     },
     {
       "kind": "claim",
       "id": "69d8f016-de08-4e3e-8f76-59c0b7bd57e4",
       "label": "Zendun tazendel vorvorthi belroim prasaqua corarne mizenpra.",
       "x": 0.1753,
-      "y": -0.2523,
-      "truth_value": 0.1063
+      "y": -0.2523
     },
     {
       "kind": "claim",
       "id": "663c1f26-cb5f-4e71-ad3b-8596ef464ab6",
       "label": "Praka sasel fomi thicorim selqua torisar.",
       "x": 0.5643,
-      "y": -0.3187,
-      "truth_value": 0.514
+      "y": -0.3187
     },
     {
       "kind": "claim",
       "id": "8df9ff68-7100-4216-ba86-3e168a252511",
       "label": "Veex sator opve onne isrois vorsel thizen lindel ulvepra thine nevorqua fopra riquasel extorlin veul.",
       "x": 0.1067,
-      "y": -0.1406,
-      "truth_value": 0.1305
+      "y": -0.1406
     },
     {
       "kind": "claim",
       "id": "2b79a06e-04ca-4603-be77-a2d4c8fab7ba",
       "label": "Thimita rodel opon isvesel exkata vorrilin saselon kaisri zenpra selpralin prafo micorsa linselul torthion rovelin onvorka miulmi ultor dunlin optor midel quaul",
       "x": 0.9047,
-      "y": 0.5956,
-      "truth_value": 0.965
+      "y": 0.5956
     },
     {
       "kind": "claim",
       "id": "53acb1ee-8f30-4386-b7ed-0e90fd0901a3",
       "label": "Rifo taon pratata zenselis onlin pralin uldunvor miarqua imsasel onopop armi iszenta oplin taquafo neop selve exthi corvorta corro foopne exdelcor dunpra.",
       "x": 0.8181,
-      "y": 0.2183,
-      "truth_value": 0.8555
+      "y": 0.2183
     },
     {
       "kind": "claim",
       "id": "d4849252-33fd-4ec4-ac53-acb6b25be407",
       "label": "Linex seltordun quauldel isex selopfo prarota onka miexri exrove zendelthi qualin imka ardeltor quave immisa sata fosata kator neimex lintorne isex safo taselri",
       "x": 0.894,
-      "y": -0.2086,
-      "truth_value": 0.3085
+      "y": -0.2086
     },
     {
       "kind": "claim",
       "id": "0c4d7daf-42c0-4352-b17e-2929308b822b",
       "label": "Fotaop taopmi belop selneex belar voron torexlin miissa vorcorve imopul cortor riar zendunlin tasel oprotor thiro rofosel onoplin selim deltorka tadel corne qua",
       "x": 0.7467,
-      "y": -0.241,
-      "truth_value": 0.8688
+      "y": -0.241
     },
     {
       "kind": "claim",
       "id": "2f2d2bb7-65a7-4443-bf80-74a4dc6e0c08",
       "label": "Riop vornedel arcorzen belzen iscortor sadunar torrilin cortorpra vorar neta sathiro dunri exuldel arcorsa.",
       "x": -0.6222,
-      "y": -0.0795,
-      "truth_value": 0.9902
+      "y": -0.0795
     },
     {
       "kind": "claim",
       "id": "53ba0646-c6e5-42e7-93a5-a959c4ab5b33",
       "label": "Belmi belquadun roim lintaka kabelve vorka deldunon fodunthi netorve opselar isvorzen imbelthi vorkaka vorkator ulta zenthimi quanequa prais thirone onka vordel",
       "x": 0.0592,
-      "y": 0.4137,
-      "truth_value": 0.8896
+      "y": 0.4137
     },
     {
       "kind": "claim",
       "id": "a07786ac-7002-4f4c-ac89-0937b1a8106d",
       "label": "Isbelne ontorar riop arpra ridun kaar issel saop misa onvor.",
       "x": 0.0698,
-      "y": -0.0448,
-      "truth_value": 0.6689
+      "y": -0.0448
     },
     {
       "kind": "claim",
       "id": "e80c6f8c-5eab-4a56-a39c-077b35591c50",
       "label": "Neimex opzen dunquami saro thivorne vorim neneop nebel saselon vordun corvor isopzen voron onbel kaar vorfo toropne vekane opcor vorbelqua corbel.",
       "x": 0.8756,
-      "y": 0.3227,
-      "truth_value": 0.8811
+      "y": 0.3227
     },
     {
       "kind": "claim",
       "id": "3288bbfb-58f6-4f38-9db4-20bd903b78dd",
       "label": "Thicor zenex delthine belfo taop lindun veisri exseldun nemita isbelri zenneop pravor excor deltorne praonsa imlinmi.",
       "x": -0.8752,
-      "y": -0.7088,
-      "truth_value": 0.287
+      "y": -0.7088
     },
     {
       "kind": "claim",
       "id": "45630100-bb52-468c-9cdf-1fbebedec0b2",
       "label": "Nebelsa linbelon delimmi kasave dunta praex delcor taex dunve nedun onim foqua duntorri.",
       "x": -0.8561,
-      "y": 0.8996,
-      "truth_value": 0.0978
+      "y": 0.8996
     },
     {
       "kind": "claim",
       "id": "b4ff6a72-3b50-4b69-9910-9b4ce96c18f5",
       "label": "Linka artor exka midel ispra delmithi linrove.",
       "x": 0.5118,
-      "y": -0.9126,
-      "truth_value": 0.2036
+      "y": -0.9126
     },
     {
       "kind": "claim",
       "id": "26c11b28-4e84-4b8f-b9c1-7e2602c0059b",
       "label": "Thizen prais midel vorulul zenmi coron mimiri.",
       "x": 0.0692,
-      "y": 0.3124,
-      "truth_value": 0.2008
+      "y": 0.3124
     },
     {
       "kind": "claim",
       "id": "24721d70-2a67-4099-a8eb-9761b8a9f35e",
       "label": "Exzen folinis neimqua kadelar foonis kaop mimi tordel praonne seltor exthi selon.",
       "x": 0.2473,
-      "y": 0.6051,
-      "truth_value": 0.9927
+      "y": 0.6051
     },
     {
       "kind": "claim",
       "id": "62aa335f-92e5-4d9c-9f02-cc0269af05e7",
       "label": "Onmiim ulzenlin kasel linimne kasel exthion oncor onrosa nesel delvor foqua linimsel rifo.",
       "x": 0.2132,
-      "y": -0.0367,
-      "truth_value": 0.1838
+      "y": -0.0367
     },
     {
       "kind": "claim",
       "id": "7eca9677-1246-4177-8cd3-7ccc4720cfb4",
       "label": "Kaon torar focoron selpra thita dunthi neim prapra praop opri delsa prazen isar rothi thiquami sais rodun thidelul mion tormi imimka delimro vorar dundunqua vea",
       "x": 0.4052,
-      "y": -0.4935,
-      "truth_value": 0.352
+      "y": -0.4935
     },
     {
       "kind": "claim",
       "id": "c562c128-690b-435d-ab0a-a25ecfda30aa",
       "label": "Imtor ulthi sari ririar neimim belduntor ismi onsel veon onqua foexvor torthi prakaar miri quasa vorlin saar thifoex vevor torrine arex safo.",
       "x": 0.0151,
-      "y": -0.5826,
-      "truth_value": 0.9761
+      "y": -0.5826
     },
     {
       "kind": "claim",
       "id": "8bd1347e-fd9f-4dfd-8403-1725dc423399",
       "label": "Thidelar savorthi selsa dunvor selfoop dunexsa lindelpra opop quaop.",
       "x": 0.5979,
-      "y": -0.5325,
-      "truth_value": 0.3314
+      "y": -0.5325
     },
     {
       "kind": "claim",
       "id": "c75f5037-81cb-4f2b-867b-ca77d7018935",
       "label": "Kane fotor iskavor selonve delim ondel isqua linprata delopro.",
       "x": -0.304,
-      "y": 0.0069,
-      "truth_value": 0.8903
+      "y": 0.0069
     },
     {
       "kind": "claim",
       "id": "d75b2bb6-d1f2-4e46-a7ec-1bfdc2f9f616",
       "label": "Praul prarothi opimmi prarone exvorne vorim duncor fothi torquaon netorsa quaon selzenis tavepra dunvear sathion eximvor corlin corselqua imlinon nequa forodel.",
       "x": -0.8803,
-      "y": -0.3704,
-      "truth_value": 0.3414
+      "y": -0.3704
     },
     {
       "kind": "agent",

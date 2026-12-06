@@ -317,7 +317,13 @@ jobs:
         # 5432) and hands every psql call the DSN's own host and port. Nothing
         # else runs its parsers, so a regression to a hard-coded loopback host
         # would go unseen. Synthetic DSNs only: no database, no network.
-        run: scripts/e2e/test-dsn-guard.sh
+        # The same step self-tests scripts/e2e/auth-lib.sh, which starts the
+        # probes' write arms on a --jwt-secret listener with a per-run bearer
+        # (the unauthenticated listener is read-only), and checks the six
+        # writing probes use it: stub `q` and a stub server, no database, no
+        # network. One step, not two: the local CI runner classifies ci.yml
+        # steps by name and stops on a step it has not classified.
+        run: scripts/e2e/test-dsn-guard.sh && scripts/e2e/test-auth-lib.sh
       - name: Self-test the memory-bench scratch database script
         # experiments/memory-bench/scratch-db.sh starts a throwaway API for
         # the memory benchmark. Its safety rules: a cluster DSN only on a
@@ -325,6 +331,13 @@ jobs:
         # teardown only of what carries the run's marker. Stub binaries
         # only: no database, no network, no docker.
         run: experiments/memory-bench/test-scratch-db.sh
+      - name: Self-test the memory-bench adapter and the ontology-triples pilot
+        # Offline stdlib unit tests with a fake API, LLM, harness and
+        # extractor: no database, no network beyond loopback, no claude CLI.
+        run: |
+          python3 -m unittest discover -s experiments/memory-bench/tests
+          python3 -m unittest discover -s experiments/ontology-triples-pilot/tests
+          python3 -m unittest scripts/lib/test_claude_cli.py
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable

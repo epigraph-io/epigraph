@@ -1,5 +1,5 @@
-//! `EPIGRAPH_COMPOUND_WRITE_GUARD` on the textless BBA writers (SPEC §4.1,
-//! writer W3): what a BBA written straight onto a **compound** does.
+//! `EPIGRAPH_COMPOUND_WRITE_GUARD` on the textless BBA writers: what a BBA
+//! written straight onto a **compound** does.
 //!
 //! A compound's belief is a query over its leaves, so evidence belongs on its
 //! atoms. A textless writer (one that stores masses with no evidence row, so
@@ -14,8 +14,9 @@
 //! stays inert on the compound: a compound has no cache-owner frame
 //! (`MassFunctionRepository::cache_owner_frame_for_claim`), so neither the
 //! write nor any later owner-rule recompute folds the row into the
-//! compound's cached belief. (The derived compound view, SPEC §3.6, reads the
-//! refutation mass of a compound's own rows by design, this one included.)
+//! compound's cached belief. (The derived compound view reads the refutation
+//! mass of a compound's own rows by design, this one included: it is the
+//! compound's `not_all` valuation, evidence against the compound as a whole.)
 //! The caller gets a `deprecated_compound_target`
 //! field naming the atoms it can see, and once the write has committed the
 //! writer logs it under [`LOG_TARGET`] ([`CompoundTarget::log_accepted`])
@@ -43,8 +44,8 @@
 //! the caller to another guarded target.
 //!
 //! The update writer `update_with_evidence` is not guarded here: it carries an
-//! evidence row (it is text-bearing), and SPEC §4.1 routes such writes (W1)
-//! rather than refusing them.
+//! evidence row (it is text-bearing), so the write can be attributed to the
+//! compound's atoms later instead of being refused.
 
 use serde::Serialize;
 use uuid::Uuid;

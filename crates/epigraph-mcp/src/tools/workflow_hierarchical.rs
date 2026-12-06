@@ -38,21 +38,19 @@ fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpErro
 }
 
 fn invalid_uuid(field: &'static str) -> McpError {
-    McpError {
-        code: rmcp::model::ErrorCode::INVALID_PARAMS,
-        message: std::borrow::Cow::Owned(format!("invalid UUID for `{field}`")),
-        data: None,
-    }
+    crate::errors::invalid_params(format!("invalid UUID for `{field}`"))
 }
 
+/// INVALID_PARAMS, as before; kind `not_found` (the message says "no ...
+/// with id", which the message classifier does not read as a missing row).
 fn not_found(workflow_id: Uuid) -> McpError {
-    McpError {
-        code: rmcp::model::ErrorCode::INVALID_PARAMS,
-        message: std::borrow::Cow::Owned(format!(
+    crate::errors::mcp_error(
+        rmcp::model::ErrorCode::INVALID_PARAMS,
+        crate::errors::McpErrorKind::NotFound,
+        format!(
             "no hierarchical workflow with id {workflow_id} (use ingest_workflow first, or check whether this is a flat workflow)"
-        )),
-        data: None,
-    }
+        ),
+    )
 }
 
 // ── find_workflow_hierarchical ─────────────────────────────────────────────
@@ -610,13 +608,11 @@ pub async fn do_report_hierarchical_outcome_with_embedder(
 /// the CHECK would refuse it as well.
 fn validate_quality(quality: Option<f64>) -> Result<(), McpError> {
     match quality {
-        Some(q) if !(q.is_finite() && (0.0..=1.0).contains(&q)) => Err(McpError {
-            code: rmcp::model::ErrorCode::INVALID_PARAMS,
-            message: std::borrow::Cow::Owned(format!(
+        Some(q) if !(q.is_finite() && (0.0..=1.0).contains(&q)) => {
+            Err(crate::errors::invalid_params(format!(
                 "`quality` must be a finite number in [0, 1]; got {q}"
-            )),
-            data: None,
-        }),
+            )))
+        }
         _ => Ok(()),
     }
 }

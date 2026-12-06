@@ -10,6 +10,12 @@ WARNING:  epigraph tenancy: undeclared INSERT INTO claims (id=…). This will
 
 Before PR-12 that path pointed at a file that did not exist.
 
+This file is the history: each layer of tenancy and authority as it was added,
+with its reasoning. For the authority model as it stands now (database roles,
+the privileged policy arms, write authority on claims, the custodian role,
+elevation and admin acts) in under 200 lines, read
+[`tenancy/AUTHORITY.md`](tenancy/AUTHORITY.md).
+
 ## The one-sentence version
 
 Every row in a tenancy-partitioned ("tier-A") table carries an explicit
@@ -600,10 +606,14 @@ writer the trigger binds; any other claim write on an unstamped application
 connection (a CLI run on an application DSN, a job with no viewer) is refused
 once armed and must be stamped or run on a maintenance DSN. Consequences to
 decide before arming: a write whose principal is an identity that can never be
-bound (a shared HTTP listener's own agent acting under an admin's borrowed
-stamp, or a non-human OAuth client authoring on another agent's behalf, such as
-a decomposition tool posting atoms under the parent claim's author) is refused
-once armed.
+bound (a non-human OAuth client authoring on another agent's behalf, such as a
+decomposition tool posting atoms under the parent claim's author) is refused
+once armed. The MCP `claims:admin` borrow is bound on its CALLER, not on the
+server agent whose stamp it borrows: the borrowed transaction names the caller
+in `epigraph.borrow_actor_id` (transaction-local) and the trigger binds that
+agent in place of the principal (migration 389), so an admin bound to no human
+(`OPL01`), or whose human does not write the claim's group (`OPL02`), is
+refused there however the server agent is bound.
 
 **A linked agent writes only where its own operator writes (`OPL02`).** A claim
 written by a live-linked agent must be owned by a group its operator holds a
@@ -2703,3 +2713,51 @@ plans it will report (`SELECT id, state FROM privatization_plans WHERE state
 IN ('applying', 'reverting')` on the maintenance login, then look for a live
 job naming each one): every one of them makes every run exit 5 until it is
 recovered.
+
+## Known property: model-host egress
+
+Tenancy decides which **principals** read a row. It does not decide which **model hosts** see the
+row's text, and no group can restrict that today. This section states, from the code, where group
+content leaves the deployment (backlog 51280ea2).
+
+**Claim text goes to the embedding provider.**
+
+- The API server and the `drain_jobs` timer pick one provider at start
+  (`crates/epigraph-api/src/embedding_restore.rs::embedding_service_from_env`): OpenAI when
+  `OPENAI_API_KEY` is set, else Jina when `JINA_API_KEY` is set, else a development mock.
+- Only OpenAI may write the stored vectors
+  (`EmbeddingProviderKind::may_restore_claim_embeddings`, pinned by its test
+  `only_openai_may_write_the_claim_embedding_column`). A process on any other provider stores no
+  claim or evidence vectors. So on a deployment configured with OpenAI, every claim the API,
+  the job drain or the MCP server embeds has its text sent to OpenAI, whatever its `visibility`
+  and owner group. The operator CLIs that embed (`embed_backfill`, `reembed`) call OpenAI too
+  when it is configured.
+- The MCP server's embedder (`crates/epigraph-mcp/src/embed.rs`) is OpenAI only, with no mock
+  fallback. It embeds the claims its write tools create, in every group.
+- Once sealed, a claim's text is no longer sent: its `content` is a stub, and the embedding job
+  refuses to hand a sealed claim's text to the provider
+  (`ClaimRepository::claim_text_for_embedding`). Text embedded before the seal was sent then.
+
+**Query text goes to the same provider.** Semantic search, RAG context and MCP `recall` embed the
+caller's query text before they search. The API sends it to the provider picked above (OpenAI on
+a configured deployment, Jina when only Jina is configured), and MCP `recall` sends it to OpenAI.
+A query can be private content in its own right: a member searching a private group sends the
+words it searched for to the provider, whatever the group's visibility.
+
+**An agent's model is self-declared.** An agent's hosted model is recorded as
+`agents.properties ->> 'llm_model'`. `AgentRepository::set_llm_properties` writes it from the
+model name its caller supplies: the agent's own process when it creates its identity, and
+`epigraph-operator link --agent-model` when an operator links an LLM agent
+(`crates/epigraph-cli/src/operator/bind.rs`). The application role may rewrite it on the agent's
+own row. No read path checks it: a row is served on membership and visibility alone, so
+any agent that holds a membership reading a group receives that group's content, whatever model
+drives it, and that content then reaches the agent's model host. Run-token minting is the one
+check that names a model, and it matches the model the identity was ATTESTED under
+(`agent_prompt_snapshots`, migration 161), never `llm_model`
+(`crates/epigraph-api/src/oauth/run_token.rs`). It decides which identities a run token may be
+minted for, not who reads a group.
+
+**There is no per-group model-egress policy.** No group setting restricts the embedding provider
+or the model hosts that read its content. Until a local embedder (backlog a5589fe9) and a per-group
+policy (backlog 3980fd41) land, a group whose content must not reach a hosted model has to be kept
+out of this deployment.

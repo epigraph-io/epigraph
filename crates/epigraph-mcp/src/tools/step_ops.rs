@@ -75,17 +75,26 @@ fn success_json<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
 fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> McpError {
     use epigraph_ingest_executor::StepOpError as E;
     match e {
-        E::Invalid(msg) | E::WorkflowNotFound(msg) => invalid_params(msg),
-        E::StepNotFound { .. } | E::PhaseMissing => invalid_params(e.to_string()),
+        E::Invalid(msg) => invalid_params(msg),
+        // A missing workflow or step: INVALID_PARAMS as before, kind
+        // `not_found` (the bare canonical name a `WorkflowNotFound` carries
+        // does not say "not found" for the message classifier to read).
+        E::WorkflowNotFound(msg) => crate::errors::mcp_error(
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            crate::errors::McpErrorKind::NotFound,
+            msg,
+        ),
+        E::StepNotFound { .. } => crate::errors::mcp_error(
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            crate::errors::McpErrorKind::NotFound,
+            e.to_string(),
+        ),
+        E::PhaseMissing => invalid_params(e.to_string()),
         // A denial of authority over a row (the chain edge, the step claim),
         // not a server fault and not a parameter the caller can fix: the same
         // INVALID_REQUEST `db_caller_error` gives migration 105's refusals.
         E::ChainRewireRefused { .. } | E::StepNotWritable { .. } | E::GroupNotWritable { .. } => {
-            McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::from(e.to_string()),
-                data: None,
-            }
+            crate::errors::denied(e.to_string())
         }
         E::Executor(x) => crate::errors::executor_caller_error("executor error", x),
         // The TYPED error, never its `to_string()` (backlog 0bc4636e): a

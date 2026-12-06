@@ -117,7 +117,28 @@ async fn link(pool: &PgPool, agent: Uuid, operator: Uuid) {
     assert!(out.link_live, "CALIBRATION: the manual link is live");
 }
 
-fn identity(group: &str, parent: Option<Uuid>, files: [PromptFile; 4]) -> IdentityRegistration {
+/// A team group whose writers are `writers` (the first is its admin, the
+/// rest writer members). Since migration 388 a non-admin operator reads a
+/// snapshot only when it writes the snapshot's group.
+async fn group_written_by(pool: &PgPool, writers: &[Uuid]) -> Uuid {
+    let g = viewer_fixture::verb_team_group(
+        pool,
+        &format!("prompt history {}", Uuid::new_v4().simple()),
+        writers[0],
+    )
+    .await;
+    for w in &writers[1..] {
+        viewer_fixture::verb_team_group_add(pool, g, *w, "writer").await;
+    }
+    g
+}
+
+fn identity(
+    folder: &str,
+    group: Uuid,
+    parent: Option<Uuid>,
+    files: [PromptFile; 4],
+) -> IdentityRegistration {
     let pubkey = random32();
     let [identity_md, global_claude_md, group_claude_md, learned_md] = files;
     IdentityRegistration {
@@ -125,7 +146,8 @@ fn identity(group: &str, parent: Option<Uuid>, files: [PromptFile; 4]) -> Identi
         parent_agent_id: parent,
         model: "test-model-7".to_string(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
-        group_folder: group.to_string(),
+        group_folder: folder.to_string(),
+        group_id: Some(group),
         signing_pubkey: Some(random32()),
         identity_md,
         global_claude_md,
@@ -162,8 +184,18 @@ struct Family {
 }
 
 async fn family(pool: &PgPool, operator: Uuid) -> Family {
+    let a = group_written_by(pool, &[operator]).await;
+    let b = group_written_by(pool, &[operator]).await;
+    family_in(pool, operator, a, b).await
+}
+
+/// [`family`] with its two groups given: the parent's first snapshot and the
+/// child in `a` (folder `g-hist-a`), the parent's second snapshot in `b`
+/// (folder `g-hist-b`).
+async fn family_in(pool: &PgPool, operator: Uuid, a: Uuid, b: Uuid) -> Family {
     let parent_reg = identity(
         "g-hist-a",
+        a,
         None,
         [
             PromptFile::Absent,
@@ -175,6 +207,7 @@ async fn family(pool: &PgPool, operator: Uuid) -> Family {
     let p = register(pool, &parent_reg).await;
     let mut in_b = parent_reg.clone();
     in_b.group_folder = "g-hist-b".to_string();
+    in_b.group_id = Some(b);
     in_b.group_claude_md = stored("another group's rules\n");
     let p_b = register(pool, &in_b).await;
     assert_eq!(
@@ -195,6 +228,7 @@ async fn family(pool: &PgPool, operator: Uuid) -> Family {
         pool,
         &identity(
             "g-hist-a",
+            a,
             Some(p.agent_id),
             [
                 PromptFile::Refused,
@@ -401,6 +435,153 @@ async fn the_operator_reads_its_agents_snapshots_and_lineage(pool: PgPool) {
     assert_eq!(down[0]["distance"], json!(1));
 }
 
+/// Backlog 699e4d60 (migration 388): a non-admin operator reads only the
+/// snapshots of groups it WRITES. One shared identity (the parent) runs in
+/// group A, which its operator writes, and in group B, where the operator is
+/// only a reader member; a third snapshot names no group. Through the
+/// parent's own history and through the child's (the parent as an
+/// ancestor), the operator lists only A's snapshot, no response names B's
+/// folder or the group-less one's, and B's file is the 404 an unknown hash
+/// gets while A's is served. CONTROL: an admin lists all three and reads B's
+/// file; a stranger is still refused (the uniform 404).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_non_admin_operator_reads_only_snapshots_of_groups_it_writes(pool: PgPool) {
+    let operator = human(&pool).await;
+    let b_admin = human(&pool).await;
+    let custodian = human(&pool).await;
+    let stranger = human(&pool).await;
+    let a = group_written_by(&pool, &[operator]).await;
+    let b = group_written_by(&pool, &[b_admin]).await;
+    viewer_fixture::verb_team_group_add(&pool, b, operator, "reader").await;
+    let f = family_in(&pool, operator, a, b).await;
+    // The same identity in a third folder, registered with no group.
+    let mut nameless = identity(
+        "g-hist-nameless",
+        a,
+        None,
+        [
+            PromptFile::Absent,
+            PromptFile::Absent,
+            stored("rules of a folder with no group\n"),
+            stored("parent lesson\n"),
+        ],
+    );
+    nameless.group_id = None;
+    // Re-use the parent's identity key so this is its third snapshot.
+    let parent_key: Vec<u8> = sqlx::query_scalar("SELECT public_key FROM agents WHERE id = $1")
+        .bind(f.parent)
+        .fetch_one(&pool)
+        .await
+        .expect("the parent's key");
+    nameless.identity_pubkey = parent_key.try_into().expect("32 bytes");
+    let parent_model: (String, String) = sqlx::query_as(
+        "SELECT model, prompt_hash FROM agent_prompt_snapshots WHERE agent_id = $1 LIMIT 1",
+    )
+    .bind(f.parent)
+    .fetch_one(&pool)
+    .await
+    .expect("the parent's model");
+    nameless.model = parent_model.0;
+    nameless.prompt_hash = parent_model.1;
+    nameless.signing_pubkey = None;
+    let n = register(&pool, &nameless).await;
+    assert_eq!(n.agent_id, f.parent, "CALIBRATION: the same identity");
+    let wrote_b: bool = sqlx::query_scalar("SELECT public.epigraph_operator_writes_group($1, $2)")
+        .bind(operator)
+        .bind(b)
+        .fetch_one(&pool)
+        .await
+        .expect("writes_group");
+    assert!(!wrote_b, "CALIBRATION: a reader member does not write B");
+    viewer_fixture::make_custodian(&pool, custodian).await;
+    let state = app_role_state(&pool).await;
+    let b_file = blake3_hex("another group's rules\n");
+    let nameless_file = blake3_hex("rules of a folder with no group\n");
+    let a_file = blake3_hex("group rules v1\n");
+
+    // CONTROL: the admin lists all three of the parent's snapshots and reads
+    // B's file.
+    let admin = read_ok(&state, custodian, f.parent).await;
+    let mut folders: Vec<&str> = arr(&admin["snapshots"], "snapshots")
+        .iter()
+        .map(|s| s["group_folder"].as_str().expect("folder"))
+        .collect();
+    folders.sort_unstable();
+    assert_eq!(
+        folders,
+        ["g-hist-a", "g-hist-b", "g-hist-nameless"],
+        "{admin}"
+    );
+    assert_eq!(
+        read_blob_ok(&state, custodian, f.parent, &b_file).await["text"],
+        json!("another group's rules\n")
+    );
+    assert_eq!(
+        read_blob_ok(&state, custodian, f.parent, &nameless_file).await["text"],
+        json!("rules of a folder with no group\n")
+    );
+
+    // The operator, through the parent itself.
+    let own = read_ok(&state, operator, f.parent).await;
+    let snaps = arr(&own["snapshots"], "snapshots");
+    assert_eq!(snaps.len(), 1, "only A's snapshot: {own}");
+    assert_eq!(snaps[0]["group_folder"], json!("g-hist-a"));
+    // Through the child: the parent is a readable ancestor with A's only.
+    let through = read_ok(&state, operator, f.child).await;
+    let up = arr(&through["lineage"]["ancestors"], "ancestors");
+    assert_eq!(up[0]["agent_id"], json!(f.parent));
+    assert_eq!(
+        up[0]["readable"],
+        json!(true),
+        "the member mark is unchanged"
+    );
+    let up_snaps = arr(&up[0]["snapshots"], "parent snapshots");
+    assert_eq!(up_snaps.len(), 1, "{through}");
+    assert_eq!(up_snaps[0]["group_folder"], json!("g-hist-a"));
+    for body in [&own, &through] {
+        let text = body.to_string();
+        for hidden in [
+            "g-hist-b",
+            "g-hist-nameless",
+            b_file.as_str(),
+            nameless_file.as_str(),
+        ] {
+            assert!(!text.contains(hidden), "{hidden} is named: {text}");
+        }
+    }
+
+    // Files: A's is served; B's and the group-less one's are the 404 an
+    // unknown hash gets, through either history.
+    assert_eq!(
+        read_blob_ok(&state, operator, f.parent, &a_file).await["text"],
+        json!("group rules v1\n")
+    );
+    let (unknown_status, unknown_body) =
+        get_blob(&state, operator, f.parent, &blake3_hex("never stored\n")).await;
+    assert_eq!(unknown_status, StatusCode::NOT_FOUND, "{unknown_body}");
+    for agent in [f.parent, f.child] {
+        for hidden in [&b_file, &nameless_file] {
+            let (status, body) = get_blob(&state, operator, agent, hidden).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{hidden} via {agent}: {body}"
+            );
+            assert_eq!(
+                body.to_string().replace(hidden.as_str(), "<h>"),
+                unknown_body
+                    .to_string()
+                    .replace(&blake3_hex("never stored\n"), "<h>"),
+                "the same 404 as an unknown hash"
+            );
+        }
+    }
+
+    // A stranger is still refused (the uniform 404), not handed A's rows.
+    let (status, body) = get_history(&state, stranger, &["claims:read"], f.parent).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
 /// A caller who neither operates the agent nor is an admin gets exactly the
 /// 404 that an agent which does not exist gets: same status, same body but
 /// for the id. (Agent ids are public; this pins a uniform refusal, not
@@ -550,10 +731,12 @@ async fn the_route_requires_claims_read(pool: PgPool) {
 /// it (which inherits nothing from an unlinked parent) linked by hand to
 /// `operator`: each human operates one of the two. Returns `(parent, child)`.
 async fn split_family(pool: &PgPool, operator: Uuid, other: Uuid) -> (Uuid, Uuid) {
+    let g = group_written_by(pool, &[operator, other]).await;
     let p = register(
         pool,
         &identity(
             "g-split",
+            g,
             None,
             [
                 PromptFile::Absent,
@@ -568,6 +751,7 @@ async fn split_family(pool: &PgPool, operator: Uuid, other: Uuid) -> (Uuid, Uuid
         pool,
         &identity(
             "g-split",
+            g,
             Some(p.agent_id),
             [
                 PromptFile::Absent,
@@ -660,10 +844,12 @@ async fn a_blob_is_served_only_through_a_snapshot_the_caller_may_read(pool: PgPo
 async fn a_blob_says_when_its_text_is_not_byte_exact(pool: PgPool) {
     let operator = human(&pool).await;
     let raw = vec![b'o', b'k', 0xff, 0xfe];
+    let g = group_written_by(&pool, &[operator]).await;
     let a = register(
         &pool,
         &identity(
             "g-lossy",
+            g,
             None,
             [
                 stored("plain identity\n"),
@@ -714,10 +900,12 @@ async fn a_blob_says_when_its_text_is_not_byte_exact(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_blob_that_fails_verification_is_withheld(pool: PgPool) {
     let operator = human(&pool).await;
+    let g = group_written_by(&pool, &[operator]).await;
     let a = register(
         &pool,
         &identity(
             "g-corrupt",
+            g,
             None,
             [
                 PromptFile::Absent,
@@ -815,16 +1003,24 @@ async fn the_listing_reads_no_prompt_content(pool: PgPool) {
 }
 
 /// A snapshot row written directly (superuser) at a chosen `first_seen`.
-async fn snapshot_at(pool: &PgPool, agent: Uuid, tag: &str, first_seen: DateTime<Utc>) -> Uuid {
+async fn snapshot_at(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    tag: &str,
+    first_seen: DateTime<Utc>,
+) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO agent_prompt_snapshots \
-             (agent_id, group_folder, model, prompt_hash, in_prompt, first_seen, last_seen) \
-         VALUES ($1, $2, 'test-model-7', $3, '{}'::jsonb, $4, $4) RETURNING id",
+             (agent_id, group_folder, group_id, model, prompt_hash, in_prompt, first_seen, \
+              last_seen) \
+         VALUES ($1, $2, $5, 'test-model-7', $3, '{}'::jsonb, $4, $4) RETURNING id",
     )
     .bind(agent)
     .bind(format!("g-{tag}"))
     .bind(blake3::hash(agent.as_bytes()).to_hex().to_string())
     .bind(first_seen)
+    .bind(group)
     .fetch_one(pool)
     .await
     .expect("seed snapshot")
@@ -868,10 +1064,12 @@ async fn a_lineage_larger_than_one_page_reads_fully_across_pages(pool: PgPool) {
     let operator = human(&pool).await;
     let other = human(&pool).await;
     let (parent, agent) = split_family(&pool, operator, other).await;
+    let mine = group_written_by(&pool, &[operator]).await;
     let child = register(
         &pool,
         &identity(
             "g-split",
+            mine,
             Some(agent),
             [
                 PromptFile::Absent,
@@ -888,8 +1086,8 @@ async fn a_lineage_larger_than_one_page_reads_fully_across_pages(pool: PgPool) {
     );
     let tie = DateTime::from_timestamp_micros((Utc::now() - Duration::days(1)).timestamp_micros())
         .expect("instant");
-    snapshot_at(&pool, agent, "tie-1", tie).await;
-    snapshot_at(&pool, agent, "tie-2", tie).await;
+    snapshot_at(&pool, agent, mine, "tie-1", tie).await;
+    snapshot_at(&pool, agent, mine, "tie-2", tie).await;
     let state = app_role_state(&pool).await;
 
     let whole = read_ok(&state, operator, agent).await;
@@ -972,11 +1170,13 @@ async fn a_lineage_larger_than_one_page_reads_fully_across_pages(pool: PgPool) {
 /// the link). Returns the agent ids, oldest first.
 async fn chain(pool: &PgPool, operator: Uuid, n: usize) -> Vec<Uuid> {
     let mut ids: Vec<Uuid> = Vec::with_capacity(n);
+    let group = group_written_by(pool, &[operator]).await;
     for g in 0..n {
         let r = register(
             pool,
             &identity(
                 "g-chain",
+                group,
                 ids.last().copied(),
                 [
                     PromptFile::Absent,
@@ -1138,10 +1338,12 @@ async fn an_operator_whose_link_is_retired_still_reads_the_history(pool: PgPool)
     let operator = human(&pool).await;
     let stranger = human(&pool).await;
     let before = "written before the hand-over\n";
+    let g = group_written_by(&pool, &[operator]).await;
     let r = register(
         &pool,
         &identity(
             "g-retired",
+            g,
             None,
             [
                 PromptFile::Absent,
@@ -1170,6 +1372,7 @@ async fn an_operator_whose_link_is_retired_still_reads_the_history(pool: PgPool)
         &pool,
         &identity(
             "g-retired",
+            g,
             Some(r.agent_id),
             [
                 PromptFile::Absent,

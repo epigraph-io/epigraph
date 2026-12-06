@@ -235,33 +235,38 @@ fn no_schema_or_fixture_key_carries_belief() {
     }
 }
 
-/// A leaf claim node carrying `betp` fails as an unknown key of the closed
-/// `claim_node`, whatever its value, null included.
+/// A leaf claim node carrying `betp`, or the retired `truth_value` colour
+/// (backlog a4fc9750: for a claim derived from evidence it mirrors the
+/// belief cache), fails as an unknown key of the closed `claim_node`,
+/// whatever its value, null included.
 #[test]
-fn the_helper_rejects_betp_on_a_leaf_claim() {
+fn the_helper_rejects_betp_or_truth_value_on_a_leaf_claim() {
     for stem in ["team_leaf_dense", "public_leaf"] {
-        for value in [json!(0.7), Value::Null] {
-            let mut i = 0;
-            let body = mutated(stem, |v| {
-                i = v["nodes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .position(|n| n["kind"] == json!("claim"))
-                    .expect("a leaf has a claim");
-                v["nodes"][i]["betp"] = value.clone();
-            });
-            let errs = check_as(stem, &body).expect_err("a claim node carrying betp fails");
-            assert!(
-                errs.iter().any(|e| e.starts_with("schema")),
-                "{stem} betp={value}: {errs:#?}"
-            );
-            let node = &serde_json::from_slice::<Value>(&body).unwrap()["nodes"][i];
-            let def = def_errors("claim_node", node);
-            assert!(
-                def.iter().any(|e| e.contains("betp")),
-                "{stem} betp={value}: claim_node names the extra key: {def:#?}"
-            );
+        for key in ["betp", "truth_value"] {
+            for value in [json!(0.7), Value::Null] {
+                let mut i = 0;
+                let body = mutated(stem, |v| {
+                    i = v["nodes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .position(|n| n["kind"] == json!("claim"))
+                        .expect("a leaf has a claim");
+                    v["nodes"][i][key] = value.clone();
+                });
+                let errs =
+                    check_as(stem, &body).expect_err("a claim node carrying an extra value fails");
+                assert!(
+                    errs.iter().any(|e| e.starts_with("schema")),
+                    "{stem} {key}={value}: {errs:#?}"
+                );
+                let node = &serde_json::from_slice::<Value>(&body).unwrap()["nodes"][i];
+                let def = def_errors("claim_node", node);
+                assert!(
+                    def.iter().any(|e| e.contains(key)),
+                    "{stem} {key}={value}: claim_node names the extra key: {def:#?}"
+                );
+            }
         }
     }
 }

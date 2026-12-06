@@ -93,6 +93,7 @@ async fn seed_workflow(
             extraction: extraction(canonical),
             tenancy: Some(common::public_tenancy_for(viewer)),
             embed: None,
+            force_new: None,
         },
         Some(auth),
     )

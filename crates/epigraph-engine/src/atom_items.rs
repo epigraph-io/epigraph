@@ -9,9 +9,12 @@
 //! Dempster. The result is an [`EvidencedInterval`], which only [`atom_fold`]
 //! can build.
 //!
-//! Nothing on a served path calls this module yet: the single atom-cache
-//! writer [`crate::edge_factor::recompute_atom_cache`] is wired to its call
-//! sites separately, behind `EPIGRAPH_ATOM_FOLD` (default `legacy`).
+//! Under the default `EPIGRAPH_ATOM_FOLD=legacy` nothing on a served path
+//! calls this module: the single atom-cache writer
+//! [`crate::edge_factor::recompute_atom_cache`] is wired to its call sites
+//! separately. Under `aef_standalone` / `aef` the framed and lens reads of
+//! the atoms the mode covers fold through it
+//! ([`crate::belief_query::get_framed_belief_conn_under`]).
 //!
 //! Rollout status: see the crate doc ([`crate`], "Atom-level belief").
 
@@ -339,7 +342,9 @@ pub async fn atom_axiom_rows(
 ///
 /// No derivation-scope rule applies here: these are the rows `viewer` can
 /// see. The rows a CACHE folds are [`atom_cache_rows_under`]'s, which applies
-/// that rule between steps 2 and 3.
+/// that rule between steps 2 and 3; the rows a framed read folds are
+/// [`atom_framed_rows_under`]'s, which keeps one frame's rows and applies the
+/// viewer's derivation-scope rule there.
 ///
 /// Each kept row is coarsened to `binary_truth` (a claim at hypothesis
 /// index 1 of a 2-hypothesis frame has its literals swapped;
@@ -387,12 +392,65 @@ pub async fn atom_axiom_rows_under(
     Ok(out)
 }
 
-/// Which rows a selection keeps: what the viewer can see, or what may enter
-/// the atom's cache.
+/// The [`AxiomMode::Display`] rows a FRAMED read of each claim of `ids` on
+/// `frame_id` folds (`belief_query`'s framed and lens reads under an AEF
+/// mode): [`atom_axiom_rows_under`]'s steps, with two filters applied after
+/// step 2 and BEFORE the seed rule (step 3):
+///
+/// * only the rows stored on `frame_id` (a framed read is a per-frame read);
+/// * only the rows whose every derivation source `viewer` can read (the
+///   evidence a row cites; for an edge-factor row, the edge and its source
+///   claim), the scope every framed read folds under.
+///
+/// So the seed rule is decided over the rows this read folds: a seed is kept
+/// while it is the sole such input, never dropped for a row on another
+/// frame or a row the viewer may not fold. For a public viewer of a public
+/// atom whose input is all on `frame_id`, these are the rows
+/// [`atom_cache_rows_under`] admits (both scope rules admit exactly the
+/// public sources there). A group member of a private source's group may fold
+/// that source's rows, so the member's read can differ from the cache, as on
+/// the legacy read.
+///
+/// # Errors
+/// A database read.
+pub(crate) async fn atom_framed_rows_under(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    ids: &[Uuid],
+    frame_id: Uuid,
+    ctx: &FramedBeliefContext,
+    compound_source_edges: CompoundSourceEdges,
+) -> Result<HashMap<Uuid, Vec<AxiomRow>>, String> {
+    let kept = select_atom_rows(
+        &mut *conn,
+        viewer,
+        ids,
+        AxiomMode::Display,
+        compound_source_edges,
+        RowScope::ViewerFrame(frame_id),
+    )
+    .await?
+    .rows;
+    let mut out: HashMap<Uuid, Vec<AxiomRow>> = HashMap::new();
+    for row in key_and_discount(conn, viewer, kept, ctx).await? {
+        out.entry(row.atom_id).or_default().push(row);
+    }
+    Ok(out)
+}
+
+/// Which rows a selection keeps: what the viewer can see, what the viewer may
+/// fold on one frame, or what may enter the atom's cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowScope {
     /// Every row the viewer can see ([`atom_axiom_rows_under`]).
     Viewer,
+    /// A framed read's rows ([`atom_framed_rows_under`]): only the rows on
+    /// this frame (the stored row's own frame) whose every derivation source
+    /// the viewer can read
+    /// (`epigraph_db::repos::derivation_scope::DerivationScopeRepository::viewer_derived`,
+    /// the rule every framed read folds under). Both applied BEFORE the seed
+    /// rule, so a seed is never dropped for input the read does not fold.
+    ViewerFrame(Uuid),
     /// Only the rows that may enter the atom's CACHED belief: those whose
     /// every derivation source is at least as widely readable as the atom
     /// (`epigraph_db::repos::derivation_scope::cache_admissible_predicate`,
@@ -658,7 +716,8 @@ struct Selected {
 /// some fold of `ids` reads under `mode` and `compound_source_edges`, each
 /// classified and coarsened by [`read_rows`], in row order, not yet
 /// discounted or keyed. Under [`RowScope::Cache`] the derivation-scope rule
-/// runs between steps 2 and 3. [`atom_cache_rows_under`] and
+/// runs between steps 2 and 3; under [`RowScope::ViewerFrame`] the frame
+/// filter and the viewer's derivation-scope rule do. [`atom_cache_rows_under`] and
 /// [`atom_drift_rows`] both select through this under the cache scope, so
 /// the drift decomposition reads exactly the rows the single atom-cache
 /// writer folds.
@@ -722,10 +781,32 @@ async fn select_atom_rows(
             })
     });
 
-    if scope == RowScope::Viewer {
-        let rows = seed_then_mode(kept, mode);
-        let had_input = rows.iter().map(|(r, _, _)| r.row.claim_id).collect();
-        return Ok(Selected { rows, had_input });
+    match scope {
+        RowScope::Viewer => {
+            let rows = seed_then_mode(kept, mode);
+            let had_input = rows.iter().map(|(r, _, _)| r.row.claim_id).collect();
+            return Ok(Selected { rows, had_input });
+        }
+        RowScope::ViewerFrame(frame_id) => {
+            // This frame's rows, then the viewer's derivation-scope rule, both
+            // BEFORE the seed rule: a row on another frame, or one derived
+            // from a source the viewer cannot read, is no input to this read,
+            // so it must not count against the seed either (a seed dropped
+            // for a hidden row would tell the viewer that the row exists).
+            kept.retain(|(r, _, _)| r.row.frame_id == frame_id);
+            let row_ids: Vec<Uuid> = kept.iter().map(|(r, _, _)| r.row.id).collect();
+            let foldable =
+                epigraph_db::repos::derivation_scope::DerivationScopeRepository::viewer_derived(
+                    &mut *conn, viewer, &row_ids,
+                )
+                .await
+                .map_err(|e| format!("derivation scope read: {e}"))?;
+            kept.retain(|(r, _, _)| foldable.contains(&r.row.id));
+            let rows = seed_then_mode(kept, mode);
+            let had_input = rows.iter().map(|(r, _, _)| r.row.claim_id).collect();
+            return Ok(Selected { rows, had_input });
+        }
+        RowScope::Cache => {}
     }
 
     // The atoms with input as the viewer reads them, before the scope rule.

@@ -705,69 +705,6 @@ pub fn apply_context_modifier(
     }
 }
 
-/// Cautious combination rule (Denoeux 2008 min-rule)
-///
-/// For non-independent sources. Uses minimum of commonality functions.
-///
-/// Note: operates on classical (positive-only) mass functions.
-/// CDST extension of cautious rule is deferred.
-///
-/// # Errors
-/// - `DsError::IncompatibleFrames` if frames differ.
-/// - `DsError::FrameTooLarge` above [`CAUTIOUS_RULE_MAX_HYPOTHESES`]: the
-///   Moebius inversion below compares every pair of subsets, `O(4^n)`.
-pub fn cautious_combine(m1: &MassFunction, m2: &MassFunction) -> Result<MassFunction, DsError> {
-    use crate::measures::commonality;
-
-    check_frame_compat(m1, m2)?;
-
-    let frame = m1.frame();
-    // `power_set` alone allows 20 hypotheses (about a million subsets), and
-    // the nested loop below would then run about 10^12 subset comparisons.
-    let n = frame.hypothesis_count();
-    if n > CAUTIOUS_RULE_MAX_HYPOTHESES {
-        return Err(DsError::FrameTooLarge { n });
-    }
-    let power_set = frame.power_set()?;
-
-    // 1. Compute combined commonality: q(A) = min(q1(A), q2(A))
-    let mut q_combined: BTreeMap<FocalElement, f64> = BTreeMap::new();
-    for subset in &power_set {
-        let fe = FocalElement::positive(subset.clone());
-        let q1 = commonality(m1, &fe);
-        let q2 = commonality(m2, &fe);
-        q_combined.insert(fe, q1.min(q2));
-    }
-    // q(empty) = 1.0 by convention
-    q_combined.insert(FocalElement::conflict(), 1.0);
-
-    // 2. Moebius inversion: m(A) = sum (-1)^{|B\A|} q(B) for B containing A
-    let mut masses: BTreeMap<FocalElement, f64> = BTreeMap::new();
-
-    let mut all_subsets: Vec<FocalElement> = power_set
-        .iter()
-        .map(|s| FocalElement::positive(s.clone()))
-        .collect();
-    all_subsets.push(FocalElement::conflict());
-
-    for a in &all_subsets {
-        let mut m_a = 0.0;
-        for b in &all_subsets {
-            if a.subset.is_subset(&b.subset) {
-                let diff_card = b.subset.len() - a.subset.len();
-                let sign = if diff_card % 2 == 0 { 1.0 } else { -1.0 };
-                let q_b = q_combined.get(b).copied().unwrap_or(0.0);
-                m_a += sign * q_b;
-            }
-        }
-        if m_a > 1e-12 {
-            masses.insert(a.clone(), m_a);
-        }
-    }
-
-    Ok(MassFunction::from_raw(frame.clone(), masses))
-}
-
 /// Frames above this many hypotheses are refused by [`cautious_rule`]: it
 /// walks the power set of the frame plus one open-world element, `2^(n+1)`
 /// subsets, several times.
@@ -781,7 +718,9 @@ pub const CAUTIOUS_RULE_MAX_HYPOTHESES: usize = 10;
 /// canonical conjunctive weights `w(A)` (from the commonality function,
 /// `ln w(A) = -sum_{B >= A} (-1)^{|B \ A|} ln q(B)`), the two weight functions
 /// are combined by `min`, and the result is rebuilt by the conjunctive rule.
-/// Unlike [`cautious_combine`] (min-commonality), it is the genuine rule: it is
+/// It takes the minimum of the WEIGHTS, not of the commonality functions: the
+/// minimum of two commonality functions is not in general a commonality
+/// function (Denoeux 2008, section 2) and can invert to negative masses. It is
 /// commutative, associative and IDEMPOTENT for every non-dogmatic BBA (a BBA
 /// combined with itself is itself), it keeps the stronger of two simple
 /// supports on one focal set, and on BBAs whose weights bear on disjoint sets
@@ -1629,7 +1568,7 @@ mod tests {
         let m = MassFunction::simple(frame.clone(), BTreeSet::from([0]), 0.7).unwrap();
         let vacuous = MassFunction::vacuous(frame);
 
-        let result = cautious_combine(&m, &vacuous).unwrap();
+        let result = cautious_rule(&m, &vacuous).unwrap().expect("non-dogmatic");
         let fe0 = FocalElement::positive(BTreeSet::from([0]));
         assert!(
             (result.mass_of(&fe0) - 0.7).abs() < 1e-10,
@@ -1644,7 +1583,7 @@ mod tests {
         let m = MassFunction::simple(frame, BTreeSet::from([0]), 0.6).unwrap();
         let fe0 = FocalElement::positive(BTreeSet::from([0]));
 
-        let result = cautious_combine(&m, &m).unwrap();
+        let result = cautious_rule(&m, &m).unwrap().expect("non-dogmatic");
         let original_mass = m.mass_of(&fe0);
         let combined_mass = result.mass_of(&fe0);
 
@@ -1654,24 +1593,21 @@ mod tests {
         );
     }
 
-    /// The public function used to rely on `power_set`'s cap of 20 alone,
-    /// where its pairwise subset loop is about 10^12 comparisons.
+    /// Above the cap the rule is not computed (`O(4^n)`); callers fold as
+    /// independent instead.
     #[test]
-    fn cautious_combine_refuses_a_frame_above_the_cautious_cap() {
+    fn cautious_rule_is_not_computed_above_the_cautious_cap() {
         let at_cap = CAUTIOUS_RULE_MAX_HYPOTHESES;
         let frame_of = |n: usize| {
             FrameOfDiscernment::new("big", (0..n).map(|i| format!("h{i}")).collect()).unwrap()
         };
 
         let over = MassFunction::vacuous(frame_of(at_cap + 1));
-        assert_eq!(
-            cautious_combine(&over, &over).unwrap_err(),
-            DsError::FrameTooLarge { n: at_cap + 1 }
-        );
+        assert!(cautious_rule(&over, &over).unwrap().is_none());
 
-        // The engine's only caller stays below the cap (8 hypotheses).
+        // The engine's callers stay at or below 8 hypotheses.
         let small = MassFunction::vacuous(frame_of(8));
-        assert!(cautious_combine(&small, &small).is_ok());
+        assert!(cautious_rule(&small, &small).unwrap().is_some());
     }
 
     #[test]
@@ -1682,7 +1618,7 @@ mod tests {
         let m2 = MassFunction::vacuous(f2);
 
         assert!(matches!(
-            cautious_combine(&m1, &m2),
+            cautious_rule(&m1, &m2),
             Err(DsError::IncompatibleFrames { .. })
         ));
     }
@@ -1749,12 +1685,13 @@ mod tests {
         let m1 = MassFunction::simple(frame.clone(), BTreeSet::from([0]), 0.7).unwrap();
         let m2 = MassFunction::simple(frame, BTreeSet::from([0]), 0.6).unwrap();
 
-        let result = cautious_combine(&m1, &m2).unwrap();
+        let result = cautious_rule(&m1, &m2).unwrap().expect("non-dogmatic");
         let fe0 = FocalElement::positive(BTreeSet::from([0]));
         let combined = result.mass_of(&fe0);
+        // The stronger support, not a reinforcement of the two.
         assert!(
-            combined <= 0.7 + 1e-10,
-            "Cautious should not reinforce: got {combined}"
+            (combined - 0.7).abs() < 1e-10,
+            "Cautious should keep the stronger support: got {combined}"
         );
     }
 
@@ -2518,5 +2455,38 @@ mod cautious_rule_tests {
         let closed = m(binary(), serde_json::json!({"0": 0.6, "0,1": 0.4}));
         let open = m(binary(), serde_json::json!({"0": 0.5, "~": 0.5}));
         assert!(cautious_rule(&closed, &open).unwrap().is_none());
+    }
+
+    /// The rule this one replaced took `min(q1, q2)` and Moebius-inverted it.
+    /// On these inputs that gives m({2}) = -0.46 (claim c49199fe), which it
+    /// dropped, returning masses that summed to 1.46. The minimum of the
+    /// weights gives a valid BBA.
+    #[test]
+    fn min_of_commonalities_is_not_a_bba_but_the_cautious_rule_is() {
+        use crate::measures::commonality;
+        use std::collections::BTreeSet;
+        let a = m(
+            ternary(),
+            serde_json::json!({"1": 0.13, "0,1": 0.35, "0,1,2": 0.52}),
+        );
+        let b = m(
+            ternary(),
+            serde_json::json!({"0,2": 0.49, "1,2": 0.46, "0,1,2": 0.05}),
+        );
+
+        let q_min = |set: &[usize]| {
+            let fe = FocalElement::positive(set.iter().copied().collect::<BTreeSet<_>>());
+            commonality(&a, &fe).min(commonality(&b, &fe))
+        };
+        let m_2 = q_min(&[2]) - q_min(&[0, 2]) - q_min(&[1, 2]) + q_min(&[0, 1, 2]);
+        assert!(
+            (m_2 + 0.46).abs() < 1e-9,
+            "min-commonality m({{2}}) = {m_2}"
+        );
+
+        let c = cautious_rule(&a, &b).unwrap().expect("non-dogmatic");
+        assert!((total(&c) - 1.0).abs() < 1e-9, "{c:?}");
+        assert!(c.masses().values().all(|v| *v >= 0.0), "{c:?}");
+        assert_same(&cautious_rule(&c, &c).unwrap().unwrap(), &c);
     }
 }

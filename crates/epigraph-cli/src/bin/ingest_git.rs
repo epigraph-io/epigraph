@@ -78,6 +78,9 @@ struct Args {
     /// File holding the host secret that keys the author and repo-root agent
     /// keys (`--author-key-file`, else `EPIGRAPH_GIT_AUTHOR_KEY_FILE`)
     author_key_file: Option<PathBuf>,
+    /// File holding the orchestrator agent's own Ed25519 seed, which signs the
+    /// PR node (`--orchestrator-key-file`, else `EPIGRAPH_ORCHESTRATOR_KEY_FILE`)
+    orchestrator_key_file: Option<PathBuf>,
 }
 
 impl Args {
@@ -103,6 +106,7 @@ impl Args {
         let mut rev_range = None;
         let mut orchestrator_id = None;
         let mut author_key_file = None;
+        let mut orchestrator_key_file = None;
 
         let mut i = 1;
         while i < args.len() {
@@ -252,6 +256,13 @@ impl Args {
                             .ok_or("--author-key-file requires a path argument")?,
                     ));
                 }
+                "--orchestrator-key-file" => {
+                    i += 1;
+                    orchestrator_key_file = Some(PathBuf::from(
+                        args.get(i)
+                            .ok_or("--orchestrator-key-file requires a path argument")?,
+                    ));
+                }
                 "--help" | "-h" => {
                     return Err(USAGE.to_string());
                 }
@@ -265,6 +276,11 @@ impl Args {
         let token = token_or_env(token, std::env::var("EPIGRAPH_TOKEN").ok());
         let author_key_file = author_key_file.or_else(|| {
             std::env::var_os("EPIGRAPH_GIT_AUTHOR_KEY_FILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let orchestrator_key_file = orchestrator_key_file.or_else(|| {
+            std::env::var_os("EPIGRAPH_ORCHESTRATOR_KEY_FILE")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         });
@@ -289,6 +305,7 @@ impl Args {
             rev_range,
             orchestrator_id,
             author_key_file,
+            orchestrator_key_file,
         })
     }
 }
@@ -330,7 +347,13 @@ PR-hierarchical mode (build a repo -> PR -> commit claim hierarchy):
       --rev-range <A..B>      Git revision range covering the PR's commits
       --orchestrator-id <UUID>  Explicit orchestrator agent id (overrides the
                               Epigraph-Orchestrator-Id trailer and
-                              $EPIGRAPH_DEFAULT_ORCHESTRATOR_ID)";
+                              $EPIGRAPH_DEFAULT_ORCHESTRATOR_ID)
+      --orchestrator-key-file <PATH>  File holding the orchestrator agent's
+                              Ed25519 seed (64 hex characters); signs the PR
+                              node when the PR's orchestrator is that agent,
+                              as EPIGRAPH_REQUIRE_SIGNATURES needs. Without
+                              it the PR node is unsigned
+                              [default: $EPIGRAPH_ORCHESTRATOR_KEY_FILE]";
 
 // =============================================================================
 // COMMIT TYPES & PARSING
@@ -1166,7 +1189,8 @@ fn sign_packet(packet: &mut EpistemicPacket, signer: &AgentSigner) {
 /// Set the creation labels on `packet`, then sign it when the ingester holds
 /// the claim agent's key. Labels are inside the signed bytes, so signing must
 /// come after they are set; a packet whose agent key the ingester does not
-/// hold (`signer = None`, the PR node) keeps whatever signature it carries.
+/// hold (`signer = None`: a PR node whose orchestrator's key this run does
+/// not hold, see [`pr_node_signer`]) keeps whatever signature it carries.
 fn labelled_and_signed(
     mut packet: EpistemicPacket,
     labels: &[&str],
@@ -1823,13 +1847,170 @@ fn build_pr_packet(meta: &PrMeta, orchestrator_id: Uuid) -> EpistemicPacket {
             explanation: format!("PR #{} merged at {}", meta.number, meta.merged_at),
             signature: None,
         },
-        // UNSIGNED: the PR node is authored by the orchestrator agent, whose
-        // private key this ingester does not hold, and the submit route verifies
-        // the signature against `claim.agent_id`'s key. This placeholder is
-        // accepted only while EPIGRAPH_REQUIRE_SIGNATURES is off; with it on,
-        // the PR node is refused (401). See backlog 7d9e60c6.
+        // Unsigned as built: the PR node is authored by the orchestrator
+        // agent, and the submit route verifies the signature against
+        // `claim.agent_id`'s key. [`pr_node_packet`] signs it when the
+        // ingester holds that agent's key (`--orchestrator-key-file`); with
+        // no such key this placeholder stays, which the server accepts only
+        // while EPIGRAPH_REQUIRE_SIGNATURES is off.
         signature: "0".repeat(128),
     }
+}
+
+/// The labels every PR node is created with.
+fn pr_node_labels(repo_slug: &str) -> [String; 3] {
+    [
+        "source:git-history".to_string(),
+        "node:pr".to_string(),
+        format!("repo:{repo_slug}"),
+    ]
+}
+
+/// The orchestrator key this run holds: the agent's own Ed25519 seed from
+/// `--orchestrator-key-file`, and the id of the agent the server has
+/// registered for its public key.
+struct OrchestratorKey {
+    agent_id: Uuid,
+    signer: AgentSigner,
+}
+
+impl OrchestratorKey {
+    /// Parse a key file: exactly 64 hex characters (32 bytes) after trimming,
+    /// not all zero. Unlike the author key file this IS an agent's Ed25519
+    /// seed, not a secret keys are derived from. The error never echoes the
+    /// content.
+    fn parse_seed(text: &str) -> Result<AgentSigner, String> {
+        let t = text.trim();
+        let mut seed = [0u8; 32];
+        if t.len() != 64 || hex::decode_to_slice(t, &mut seed).is_err() {
+            return Err(
+                "the orchestrator key file must hold exactly 64 hex characters \
+                        (the agent's 32-byte Ed25519 seed)"
+                    .to_string(),
+            );
+        }
+        if seed == [0u8; 32] {
+            return Err("the orchestrator key file holds an all-zero key".to_string());
+        }
+        AgentSigner::from_bytes(&seed)
+            .map_err(|_| "the orchestrator key file holds an invalid Ed25519 seed".to_string())
+    }
+
+    fn load_signer(path: &std::path::Path) -> Result<AgentSigner, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read orchestrator key file {}: {e}", path.display()))?;
+        Self::parse_seed(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Bind the key to the agent the server registered for it, through
+    /// `GET /api/v1/agents?public_key=` (a read; `POST /agents` would
+    /// register a stray agent for a wrong key).
+    ///
+    /// A misconfiguration stops the run before its first write: a key no
+    /// agent holds, a refused lookup (any other 4xx), or an answer that does
+    /// not parse. A TRANSIENT failure (no answer, a 5xx, 408 or 429) does not:
+    /// it warns and returns `Ok(None)`, so the run goes on with an unsigned PR
+    /// node, exactly as a run without the key file would. Where the server
+    /// requires packet signatures the PR node is then refused at submit and
+    /// the reconciler retries the PR; where it does not, the PR still ingests.
+    async fn resolve(
+        client: &reqwest::Client,
+        endpoint: &str,
+        signer: AgentSigner,
+    ) -> Result<Option<Self>, String> {
+        let url = format!(
+            "{endpoint}/api/v1/agents?public_key={}",
+            hex::encode(signer.public_key())
+        );
+        let resp = match client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                eprintln!(
+                    "warning: orchestrator key lookup failed ({e}): the PR node is unsigned \
+                     this run"
+                );
+                return Ok(None);
+            }
+        };
+        let status = resp.status();
+        if key_lookup_failure_is_transient(status) {
+            eprintln!(
+                "warning: orchestrator key lookup answered {status}: the PR node is unsigned \
+                 this run"
+            );
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "orchestrator key lookup {status}: {}",
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode orchestrator key lookup: {e}"))?;
+        let agent_id = agent_id_from_key_lookup(&body)?;
+        Ok(Some(Self { agent_id, signer }))
+    }
+}
+
+/// A lookup status that says nothing about the key file: the server is
+/// down, overloaded or slow, so the run degrades to an unsigned PR node
+/// instead of stopping ([`OrchestratorKey::resolve`]).
+fn key_lookup_failure_is_transient(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+/// The agent id in a `GET /api/v1/agents?public_key=` answer (one item or
+/// none).
+fn agent_id_from_key_lookup(body: &serde_json::Value) -> Result<Uuid, String> {
+    let items = body
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or("the agent lookup answer has no items")?;
+    let Some(first) = items.first() else {
+        return Err(
+            "the orchestrator key file's public key belongs to no registered agent".to_string(),
+        );
+    };
+    first
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .ok_or_else(|| "the agent lookup answer has no agent id".to_string())
+}
+
+/// The signer for the PR node: the held orchestrator key, but only when it
+/// is the key of the orchestrator this PR resolved to. A key of any other
+/// agent would not verify under `claim.agent_id`'s key.
+fn pr_node_signer(orchestrator_id: Uuid, held: Option<&OrchestratorKey>) -> Option<&AgentSigner> {
+    held.filter(|k| k.agent_id == orchestrator_id)
+        .map(|k| &k.signer)
+}
+
+/// The PR-node packet as it is submitted: labelled at creation, and signed
+/// by the orchestrator over the submit route's canonical bytes when this run
+/// holds the orchestrator's key ([`pr_node_signer`]).
+fn pr_node_packet(
+    meta: &PrMeta,
+    orchestrator_id: Uuid,
+    held: Option<&OrchestratorKey>,
+) -> EpistemicPacket {
+    let labels = pr_node_labels(&meta.repo_slug);
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    labelled_and_signed(
+        build_pr_packet(meta, orchestrator_id),
+        &labels,
+        pr_node_signer(orchestrator_id, held),
+    )
 }
 
 /// Submit a packet and return its claim id. Because the packet carries a stable
@@ -1850,11 +2031,25 @@ async fn submit_find_or_create(
     labels: &[&str],
     signer: Option<&AgentSigner>,
 ) -> Result<Uuid, String> {
-    let packet = labelled_and_signed(packet, labels, signer);
+    submit_packet(
+        client,
+        endpoint,
+        &labelled_and_signed(packet, labels, signer),
+    )
+    .await
+}
+
+/// POST a finished (labelled and, where possible, signed) packet and return
+/// its claim id.
+async fn submit_packet(
+    client: &reqwest::Client,
+    endpoint: &str,
+    packet: &EpistemicPacket,
+) -> Result<Uuid, String> {
     let url = format!("{endpoint}/api/v1/submit/packet");
     let resp = client
         .post(&url)
-        .json(&packet)
+        .json(packet)
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
@@ -2263,6 +2458,13 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     // The host secret for the author and repo-root keys, checked before any
     // network call: a live run without it is refused.
     let author_keys = author_keys_for_run(args.author_key_file.as_deref(), false)?;
+    // The orchestrator's own key, when this host holds it, is read before any
+    // network call too; it is bound to its agent below, before any write.
+    let orchestrator_signer = args
+        .orchestrator_key_file
+        .as_deref()
+        .map(OrchestratorKey::load_signer)
+        .transpose()?;
 
     // 1) Resolve the implementing orchestrator agent: explicit flag, then trailer
     //    (PR body, then each commit's trailer block), then
@@ -2275,6 +2477,26 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             .ok()
             .as_deref(),
     )?;
+    let held_orchestrator = match orchestrator_signer {
+        Some(signer) => OrchestratorKey::resolve(&client, &args.endpoint, signer).await?,
+        None => {
+            eprintln!(
+                "warning: no --orchestrator-key-file: the PR node is unsigned and is \
+                 refused where EPIGRAPH_REQUIRE_SIGNATURES is on"
+            );
+            None
+        }
+    };
+    if let Some(k) = held_orchestrator
+        .as_ref()
+        .filter(|k| k.agent_id != orchestrator_id)
+    {
+        eprintln!(
+            "warning: the PR's orchestrator {orchestrator_id} is not the key file's agent {}: \
+             the PR node is unsigned and is refused where EPIGRAPH_REQUIRE_SIGNATURES is on",
+            k.agent_id
+        );
+    }
 
     // 2) Repo root node, attributed to a fixed system agent (NOT the per-PR
     //    orchestrator). Keying on the orchestrator made the repo node's
@@ -2300,17 +2522,9 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     )
     .await?;
 
-    // 3) PR node, attributed to the orchestrator.
-    let pr_packet = build_pr_packet(&meta, orchestrator_id);
-    let pr_label = format!("repo:{repo_slug}");
-    let pr_id = submit_find_or_create(
-        &client,
-        &args.endpoint,
-        pr_packet,
-        &["source:git-history", "node:pr", &pr_label],
-        None, // the orchestrator's key is not held here; see build_pr_packet
-    )
-    .await?;
+    // 3) PR node, attributed to (and, with its key, signed by) the orchestrator.
+    let pr_packet = pr_node_packet(&meta, orchestrator_id, held_orchestrator.as_ref());
+    let pr_id = submit_packet(&client, &args.endpoint, &pr_packet).await?;
     // repo --decomposes_to--> PR, stamped at merge time.
     link_edge(
         &client,

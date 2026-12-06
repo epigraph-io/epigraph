@@ -1888,6 +1888,9 @@ async fn the_trigger_and_the_reown_carry_the_writer_rule_and_the_one_scope(pool:
         referencing,
         vec![
             "epigraph_edges_tenancy".to_string(),
+            // Migration 396's narrowing act re-meets the edges on the narrowed
+            // evidence with the same rule as publicize, so it reads the scope.
+            "epigraph_narrow_claims".to_string(),
             "epigraph_publicize_claims".to_string(),
             "epigraph_reown_legacy_edges_to_signer".to_string()
         ]

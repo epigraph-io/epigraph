@@ -9,6 +9,11 @@
 //!   `{claim_ids | selection, dry_run?, group_id, reason}`:
 //!   private → a team the caller writes by its own membership, never by an
 //!   operated agent (migration 242);
+//! * `POST /api/v1/claims/narrow` `{claim_ids, to: group | private, reason}`:
+//!   a person takes their OWN claims back from public to their group, or
+//!   from a team to their home group, admitted only when no current reader
+//!   loses them or inside the undo window of their own publicize or share
+//!   (migration 396; refused `SHR11` / `SHR13` otherwise);
 //! * `PUT /api/v1/agents/me/default-group` `{group_id}` | `{private: true}` |
 //!   `{}` / `null`: the caller's default (D-V1; private since migration 209);
 //! * `PUT /api/v1/agents/:id/default-group`, the same body: the default of an
@@ -32,7 +37,9 @@ use uuid::Uuid;
 use crate::errors::ApiError;
 use crate::state::AppState;
 use epigraph_db::{ClaimRepository, DefaultGroupSetting};
-use epigraph_engine::visibility_act::{self, ActReport, ActTarget, Selection, WideningAct};
+use epigraph_engine::visibility_act::{
+    self, ActReport, ActTarget, NarrowTo, Selection, WideningAct,
+};
 
 /// `POST /api/v1/claims/publicize`.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -69,6 +76,36 @@ pub struct ShareClaimsWithTeamRequest {
     pub group_id: Uuid,
     /// Required; recorded in the `claim.shared_with_team` audit event.
     pub reason: String,
+}
+
+/// `POST /api/v1/claims/narrow` (migration 396).
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct NarrowClaimsRequest {
+    /// 1 to 500 of the caller's own claim ids. All or nothing.
+    pub claim_ids: Vec<Uuid>,
+    /// `group` (leave public, keep the owning group) or `private` (leave a
+    /// team, back to the caller's home group).
+    pub to: String,
+    /// Required; recorded in the `claim.narrowed` audit event.
+    pub reason: String,
+}
+
+/// One narrowed claim.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct NarrowClaimsItem {
+    pub claim_id: Uuid,
+    /// `narrowed`.
+    pub outcome: String,
+    /// The readers the act removed.
+    pub readers_losing: Option<i64>,
+    /// `no_reader_loses` or `undo_window`.
+    pub admitted_by: Option<String>,
+}
+
+/// The response of `POST /api/v1/claims/narrow`.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct NarrowClaimsResponse {
+    pub results: Vec<NarrowClaimsItem>,
 }
 
 /// A root claim and the closure to walk from it
@@ -283,6 +320,47 @@ pub async fn publicize_claims(
         message: format!("Failed to commit: {e}"),
     })?;
     respond(report, body.dry_run)
+}
+
+/// `POST /api/v1/claims/narrow` (migration 396, backlog c83619e4): the
+/// definer decides who may narrow what; this route only stamps the caller.
+///
+/// # Errors
+/// 400 bad request, 404 a claim the caller cannot read, 403 `SHR11` (current
+/// readers would lose it outside the undo window), `SHR13` (built on inside
+/// it), not a person, not the caller's own claim or not a member of its
+/// group, 409 a claim not in the state the narrowing leaves or sealed;
+/// nothing changes on any of them.
+pub async fn narrow_claims(
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    Json(body): Json<NarrowClaimsRequest>,
+) -> Result<Json<NarrowClaimsResponse>, ApiError> {
+    require_write(auth_ctx, "POST /api/v1/claims/narrow")?;
+    bounded(&body.claim_ids)?;
+    let to = NarrowTo::parse(&body.to).ok_or_else(|| ApiError::ValidationError {
+        field: "to".to_string(),
+        reason: "\"group\" (leave public) or \"private\" (leave a team)".to_string(),
+    })?;
+    let mut tx = state.write_as(&viewer, "narrow_claims").await?;
+    let outcomes = visibility_act::narrow_claims(&mut tx, &body.claim_ids, to, &body.reason)
+        .await
+        .map_err(act_error)?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit: {e}"),
+    })?;
+    Ok(Json(NarrowClaimsResponse {
+        results: outcomes
+            .into_iter()
+            .map(|o| NarrowClaimsItem {
+                claim_id: o.claim_id,
+                outcome: o.outcome,
+                readers_losing: o.readers_losing,
+                admitted_by: o.admitted_by,
+            })
+            .collect(),
+    }))
 }
 
 /// `POST /api/v1/claims/share-with-team`

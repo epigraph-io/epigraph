@@ -147,6 +147,15 @@ const RELATIONSHIPS: &[Rel] = &[
     ),
     // Equivalence / variants
     rel("same_as", Family::Equivalence, "Same as", "Same as"),
+    // The kernel's belief-neutral identity link (backlog c64875db); its
+    // legacy upper-case spelling `EQUIVALENT_TO` is grouped here too, see
+    // `outlink_key`.
+    rel(
+        "same_meaning_as",
+        Family::Equivalence,
+        "Same meaning as",
+        "Same meaning as",
+    ),
     rel(
         "equivalent_to",
         Family::Equivalence,
@@ -195,6 +204,24 @@ pub fn fold(raw: &str) -> String {
         .find(|(alias, _)| *alias == folded)
         .map(|(_, canonical)| (*canonical).to_string())
         .unwrap_or(folded)
+}
+
+/// The legacy spelling of the kernel's belief-neutral identity link. It
+/// differs from the evidential `equivalent_to` only by case, so [`fold`]
+/// alone would show it under that relationship's heading.
+const LEGACY_IDENTITY_LINK: &str = "EQUIVALENT_TO";
+
+/// The grouping key of a claim-page outlink: [`fold`], except that the
+/// legacy identity link `EQUIVALENT_TO` (exactly that spelling, as the
+/// kernel's graph view matches it) groups with `same_meaning_as`, the
+/// relationship that replaced it, rather than with the evidential
+/// `equivalent_to`.
+fn outlink_key(raw: &str) -> String {
+    if raw.trim() == LEGACY_IDENTITY_LINK {
+        "same_meaning_as".to_string()
+    } else {
+        fold(raw)
+    }
 }
 
 fn lookup(key: &str) -> Option<(usize, &'static Rel)> {
@@ -299,7 +326,7 @@ pub fn group_outlinks(ego: &EgoResponse, links: &Links) -> Outlinks {
             EdgeDirection::In => (edge.source_id, edge.source_type.as_str()),
             _ => (edge.target_id, edge.target_type.as_str()),
         };
-        let key = fold(&edge.relationship);
+        let key = outlink_key(&edge.relationship);
         let (family, order) = match lookup(&key) {
             Some((i, r)) => (r.family, i),
             None => (Family::Other, usize::MAX),
@@ -528,6 +555,54 @@ mod tests {
             Some(format!("/explorer/agent/{}", id(6)).as_str())
         );
         assert!(!o.truncated);
+    }
+
+    /// The identity link and the evidential equivalence are told apart on
+    /// the claim page (backlog c64875db): `SAME_MEANING_AS` and its legacy
+    /// spelling `EQUIVALENT_TO` share one "Same meaning as" group under
+    /// Equivalence, and the lower-case evidential `equivalent_to` keeps its
+    /// own "Equivalent to" heading.
+    #[test]
+    fn identity_link_spellings_group_apart_from_evidential_equivalence() {
+        let ego = EgoResponse {
+            center: node(1, "claim", "centre"),
+            nodes: vec![
+                node(2, "claim", "two"),
+                node(3, "claim", "three"),
+                node(4, "claim", "four"),
+            ],
+            edges: vec![
+                edge(1, 2, "SAME_MEANING_AS", "out"),
+                edge(1, 3, "EQUIVALENT_TO", "out"),
+                edge(1, 4, "equivalent_to", "out"),
+            ],
+            total_edges: 3,
+            truncated: false,
+        };
+        let o = group_outlinks(&ego, &links());
+        assert_eq!(o.families.len(), 1, "{o:?}");
+        assert_eq!(o.families[0].family, Family::Equivalence);
+        let groups: Vec<(&str, Vec<Uuid>)> = o.families[0]
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    g.heading.as_str(),
+                    g.neighbours.iter().map(|n| n.id).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("Same meaning as →", vec![id(2), id(3)]),
+                ("Equivalent to →", vec![id(4)]),
+            ]
+        );
+        assert_eq!(
+            heading("same_meaning_as", EdgeDirection::In),
+            "← Same meaning as"
+        );
     }
 
     /// A claim the viewer may not read is absent from `nodes` (`68b8a8b1`).

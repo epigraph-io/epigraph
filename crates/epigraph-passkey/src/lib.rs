@@ -34,6 +34,12 @@
 //!   a genuine, public model chain beside the planter's own key anchors
 //!   nothing and counts as hardware nowhere ([`Passkeys::hardware_attested`]).
 //!   The stored state only has to agree;
+//! * an anchored registration admits ONE credential: the caller holds what
+//!   [`Passkeys::finish_anchored_registration`] returns pending, and the
+//!   anchor's assertion ([`Passkeys::finish_anchor_confirmation`]) is checked
+//!   against [`anchor_challenge`] recomputed from the enrollment id and the
+//!   pending credential the database holds; only the nonce comes from the
+//!   stored state;
 //! * user verification is checked on the registered credential and on every
 //!   assertion here, whatever policy the stored state names (operator ruling
 //!   D5: a passkey with user verification);
@@ -110,6 +116,11 @@ pub enum PasskeyError {
     /// The anchored path's anchor does not admit this registration.
     #[error("the passkey.register act does not anchor this passkey: {0}")]
     Anchor(AnchorRefusal),
+    /// An anchor confirmation was asserted by a credential other than the
+    /// anchor, or the anchor asserted a backup-eligible flag other than the
+    /// one it registered with ([`Passkeys::finish_anchor_confirmation`]).
+    #[error("the anchor confirmation was not made by the anchor: {0}")]
+    NotTheAnchor(&'static str),
     /// A request or stored value is malformed.
     #[error("malformed {what}: {detail}")]
     Malformed {
@@ -276,6 +287,7 @@ const STATE_VERSION: u64 = 1;
 const KIND_ATTESTED: &str = "attested";
 const KIND_SOFTWARE: &str = "software";
 const KIND_ANCHORED: &str = "anchored";
+const KIND_ANCHOR_CONFIRMATION: &str = "anchor_confirmation";
 
 /// The allowlist's roots: every (root, AAGUID) pair, so a root admits ONLY
 /// the listed models, never a blanket allow.
@@ -840,6 +852,136 @@ impl Passkeys {
                 );
                 registered_from(without_attestation(registered.passkey)?)
             }
+        }
+    }
+
+    /// Start the ANCHOR CONFIRMATION of anchored enrollment `enrollment`
+    /// (backlog 904b99cb / e4dda9cb): an assertion by the anchor (the passkey
+    /// that confirmed the enrollment's `passkey.register` act, and only it)
+    /// over [`anchor_challenge`] of the enrollment id, the PENDING
+    /// credential's id and public key ([`PendingCredential::commitment`]),
+    /// and `nonce`. User verification is required.
+    ///
+    /// An anchored registration ([`Self::finish_anchored_registration`]) is
+    /// held pending, not admitted: whoever opened the enrollment link first
+    /// registered it, and the act's confirmation commits to the person and
+    /// the label, never to a credential. This second ceremony, on the anchor's
+    /// device, is the one that binds the enrollment to ONE credential.
+    ///
+    /// Returns the options for `navigator.credentials.get` and the state to
+    /// store, which holds only the nonce: [`Self::finish_anchor_confirmation`]
+    /// recomputes the challenge from the rows and rebuilds the library's
+    /// state from the anchor's stored credential, so nothing in the stored
+    /// state (which the request DSN can write) is trusted but the nonce, and
+    /// a nonce can only make a challenge that commits to the same pending
+    /// credential.
+    ///
+    /// # Errors
+    /// [`PasskeyError::Config`] (the anchored path is off),
+    /// [`PasskeyError::Anchor`] ([`Self::check_anchor`], re-run here), a
+    /// malformed pending or anchor credential.
+    pub fn start_anchor_confirmation(
+        &self,
+        enrollment: Uuid,
+        anchor: &ActAnchor,
+        pending: &PendingCredential,
+        nonce: &[u8; ANCHOR_NONCE_LEN],
+    ) -> Result<(Value, Value), PasskeyError> {
+        self.anchored_on()?;
+        self.check_anchor(anchor).map_err(PasskeyError::Anchor)?;
+        let (credential, key) = pending.commitment()?;
+        let challenge = anchor_challenge(enrollment, &credential, &key, nonce);
+        let (options, _) = self.start_authentication_inner(
+            &[StoredPasskey {
+                passkey: anchor.anchor_passkey.clone(),
+                sign_count: 0,
+            }],
+            Some(&challenge),
+            true,
+        )?;
+        let state = serde_json::json!({
+            "v": STATE_VERSION,
+            "kind": KIND_ANCHOR_CONFIRMATION,
+            "nonce": URL_SAFE_NO_PAD.encode(nonce),
+        });
+        Ok((options, state))
+    }
+
+    /// Finish the anchor confirmation of anchored enrollment `enrollment`:
+    /// `response` must be an assertion, with user verification, BY THE ANCHOR
+    /// (its credential id and the backup-eligible flag it registered with),
+    /// over [`anchor_challenge`] recomputed from the enrollment id, `pending`
+    /// (as the database holds it) and the nonce in `state`.
+    /// [`Self::check_anchor`] is re-run first.
+    ///
+    /// The signature counter is left to the CALLER, as
+    /// [`Self::start_authentication_deferring_counter`] leaves it: the
+    /// returned [`Assertion::counter`] is compared with the anchor's stored
+    /// counter by the database under the anchor's row lock (migration 387's
+    /// admit), which audits a regression; a refusal here could not.
+    ///
+    /// A `state` stored for another pending credential, or a response signed
+    /// over any other challenge, does not verify: the challenge the library
+    /// checks is the recomputed one.
+    ///
+    /// # Errors
+    /// [`PasskeyError::Config`], [`PasskeyError::Anchor`],
+    /// [`PasskeyError::State`] (no usable nonce), the library's refusal
+    /// ([`PasskeyError::Refused`], [`PasskeyError::UserNotVerified`]), or
+    /// [`PasskeyError::NotTheAnchor`].
+    pub fn finish_anchor_confirmation(
+        &self,
+        enrollment: Uuid,
+        anchor: &ActAnchor,
+        pending: &PendingCredential,
+        state: &Value,
+        response: &Value,
+    ) -> Result<Assertion, PasskeyError> {
+        self.anchored_on()?;
+        self.check_anchor(anchor).map_err(PasskeyError::Anchor)?;
+        if state.get("v").and_then(Value::as_u64) != Some(STATE_VERSION)
+            || state.get("kind").and_then(Value::as_str) != Some(KIND_ANCHOR_CONFIRMATION)
+        {
+            return Err(PasskeyError::State(
+                "not an anchor confirmation's state".into(),
+            ));
+        }
+        let nonce: [u8; ANCHOR_NONCE_LEN] = state
+            .get("nonce")
+            .and_then(Value::as_str)
+            .and_then(|n| URL_SAFE_NO_PAD.decode(n).ok())
+            .and_then(|n| n.try_into().ok())
+            .ok_or_else(|| PasskeyError::State("no anchor confirmation nonce".into()))?;
+        let (credential, key) = pending.commitment()?;
+        let challenge = anchor_challenge(enrollment, &credential, &key, &nonce);
+        let (_, library) = self.start_authentication_inner(
+            &[StoredPasskey {
+                passkey: anchor.anchor_passkey.clone(),
+                sign_count: 0,
+            }],
+            Some(&challenge),
+            true,
+        )?;
+        let a = self.finish_authentication(response, &library)?;
+        if a.credential_id != anchor.anchor_credential_id {
+            return Err(PasskeyError::NotTheAnchor("another credential asserted"));
+        }
+        if a.backup_eligible != anchor.anchor_backup_eligible {
+            return Err(PasskeyError::NotTheAnchor(
+                "the anchor asserted a backup-eligible flag other than its registration's",
+            ));
+        }
+        Ok(a)
+    }
+
+    fn anchored_on(&self) -> Result<(), PasskeyError> {
+        if self.allow_synced_anchored {
+            Ok(())
+        } else {
+            Err(PasskeyError::Config(format!(
+                "the anchored registration is off ({})",
+                config::ENV_ALLOW_SYNCED_ANCHORED_PASSKEY
+            )))
         }
     }
 
@@ -2164,6 +2306,113 @@ pub fn act_challenge(act: Uuid, args_digest: &[u8; 32], nonce: &[u8; ACT_NONCE_L
     h.update(args_digest);
     h.update(nonce);
     h.finalize().into()
+}
+
+/// The length of the server nonce an anchor confirmation's challenge is
+/// computed with ([`anchor_challenge`]).
+pub const ANCHOR_NONCE_LEN: usize = 32;
+
+/// The domain tag that opens an anchor confirmation's challenge, so no other
+/// challenge this relying party computes (an act's: [`act_challenge`]) can
+/// equal one.
+const ANCHOR_CHALLENGE_TAG: &[u8] = b"epigraph/anchored-enrollment/anchor-confirmation/v1";
+
+/// The domain tag of a pending credential's fingerprint
+/// ([`PendingCredential::fingerprint`]).
+const FINGERPRINT_TAG: &[u8] = b"epigraph/anchored-enrollment/fingerprint/v1";
+
+/// The challenge an ANCHOR CONFIRMATION asserts over (backlog e4dda9cb):
+/// SHA-256 of a domain tag, the enrollment id's 16 bytes, SHA-256 of the
+/// pending credential's id, SHA-256 of its public key
+/// ([`PendingCredential::commitment`]) and a server nonce, concatenated in
+/// that order. Every part after the constant tag has a fixed length (the
+/// variable-length id and key enter as their digests), so the concatenation
+/// is unambiguous.
+///
+/// The anchor's signature over it therefore names ONE enrollment and ONE
+/// credential: a confirmation made for credential A admits nothing on an
+/// enrollment holding credential B, and none made on another enrollment
+/// admits anything here.
+#[must_use]
+pub fn anchor_challenge(
+    enrollment: Uuid,
+    credential_digest: &[u8; 32],
+    key_digest: &[u8; 32],
+    nonce: &[u8; ANCHOR_NONCE_LEN],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(ANCHOR_CHALLENGE_TAG);
+    h.update(enrollment.as_bytes());
+    h.update(credential_digest);
+    h.update(key_digest);
+    h.update(nonce);
+    h.finalize().into()
+}
+
+/// A credential an anchored enrollment holds PENDING: registered on the new
+/// device, recorded beside the enrollment (migration 387), and admitted only
+/// once the anchor confirms it ([`Passkeys::finish_anchor_confirmation`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingCredential {
+    /// The pending credential id, as the database holds it.
+    pub credential_id: Vec<u8>,
+    /// The pending serialized credential ([`RegisteredPasskey::passkey`]), as
+    /// the database holds it.
+    pub passkey: Value,
+}
+
+impl PendingCredential {
+    /// What the anchor commits to: SHA-256 of the credential id and SHA-256
+    /// of the credential's public key, the library's COSE key as its JSON
+    /// serialization (pinned by a known-answer test, so a library change to
+    /// that form is seen).
+    ///
+    /// # Errors
+    /// The stored credential does not read, or its credential id is not the
+    /// pending credential id beside it.
+    pub fn commitment(&self) -> Result<([u8; 32], [u8; 32]), PasskeyError> {
+        let pk = Passkeys::passkey_of(
+            &StoredPasskey {
+                passkey: self.passkey.clone(),
+                sign_count: 0,
+            },
+            0,
+        )?;
+        if pk.cred_id().as_slice() != self.credential_id.as_slice() {
+            return Err(malformed(
+                "pending credential",
+                "its stored credential is for another credential id",
+            ));
+        }
+        let key = serde_json::to_vec(pk.get_public_key())
+            .map_err(|e| malformed("pending public key", e))?;
+        Ok((
+            Sha256::digest(&self.credential_id).into(),
+            Sha256::digest(&key).into(),
+        ))
+    }
+
+    /// A short fingerprint of the pending credential (its id and public key),
+    /// shown on the page that registered it and on the page the anchor
+    /// confirms it on, so the person can see that the credential the anchor
+    /// is about to admit is the one their new device registered: five groups
+    /// of four hex digits (80 bits).
+    ///
+    /// # Errors
+    /// As [`Self::commitment`].
+    pub fn fingerprint(&self) -> Result<String, PasskeyError> {
+        let (credential, key) = self.commitment()?;
+        let mut h = Sha256::new();
+        h.update(FINGERPRINT_TAG);
+        h.update(credential);
+        h.update(key);
+        let digest = h.finalize();
+        Ok(digest[..10]
+            .chunks(2)
+            .map(|c| format!("{:02X}{:02X}", c[0], c[1]))
+            .collect::<Vec<_>>()
+            .join("-"))
+    }
 }
 
 /// The challenge recorded in an assertion's evidence.

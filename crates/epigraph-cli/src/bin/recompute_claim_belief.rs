@@ -24,7 +24,36 @@
 //! plays a part, so two runs against the same population converge to
 //! the same cached value.
 //!
-//! Reads claim_ids from a file (one UUID per line) or `--stdin`.
+//! A claim with no owner frame is left as it was (no BBA, only ingest
+//! templates, or a compound), with one exception (backlog 8b3401d2): a claim
+//! whose last cache-owning BBA was RETRACTED, and which still holds a cache,
+//! gets the explicit vacuous cache the retraction gives it today (Bel 0,
+//! Pl 1, BetP .5 on `binary_truth`, `not_enough_info`; never NULL), through
+//! `epigraph_engine::bba_retract::vacate_if_last_owner_input_retracted`.
+//! That repairs a claim retracted before the retract path learned to vacate,
+//! which otherwise keeps serving the retracted fold. It is recorded in the
+//! wave file like any other change, so `restore_belief_cache` puts the
+//! recorded cache columns back (not `open_world_mass`, which no wave record
+//! carries), and counted on the `vacated:` line. A claim that never had
+//! cache-owning input (the residue), and one whose cache is already the
+//! vacuous value, are not vacated here.
+//!
+//! Reads claim_ids from a file (one UUID per line) or `--stdin`, or takes them
+//! from the belief recompute queue (`--from-queue`, below).
+//!
+//! Queue mode (`--from-queue [--limit N]`, migration 386): the claims triggers
+//! on `mass_functions` and belief-moving `edges` queued are drained, each in
+//! ONE transaction (`epigraph_cli::recompute_claim_belief::drain_one`): the
+//! claim of the oldest row queued at or before the run's start that no other
+//! transaction holds, with every visible row of it (`FOR UPDATE SKIP LOCKED`),
+//! the claim's row (`FOR UPDATE NOWAIT`), the recompute and its wave record,
+//! then the delete of exactly those rows, by id. A row a writer commits after
+//! they were taken stays queued for the next run; a claim whose row another
+//! transaction holds is left queued (`busy`, not an error); a claim that no
+//! longer exists is dequeued (`gone`). At most `--limit` claims are taken
+//! (default: all queued at the run's start). The run prints `dequeued:`
+//! (claims), `rows:` (queue rows deleted), `busy:` and `gone:` lines.
+//! The timer that runs it is `deploy/systemd/epigraph-recompute-belief.*`.
 //!
 //! Usage (a writing run names its disk gate; see "Disk gate" below):
 //!     epigraph-recompute-belief --input /tmp/claim_ids.txt --dry-run
@@ -33,6 +62,8 @@
 //!     epigraph-recompute-belief --stdin <GATE FLAGS> < /tmp/claim_ids.txt
 //!     epigraph-recompute-belief --input /tmp/claim_ids.txt <GATE FLAGS> \
 //!         --snapshot /path/wave-1.jsonl [--wave <name>]
+//!     epigraph-recompute-belief --from-queue [--limit N] <GATE FLAGS> \
+//!         [--snapshot-dir /path/waves]
 //!
 //! Rollback (`--snapshot <wave file>`): each claim is recomputed in ONE
 //! transaction that locks its row, reads its cache, recomputes, reads the
@@ -54,6 +85,10 @@
 //! process's belief modes, whether `--allow-mode-skew` overrode the mode
 //! check, and the disk gate (including a `--no-backup-check` opt-out), so the
 //! wave file carries how it was made.
+//!
+//! `--snapshot-dir <dir>` names the wave file for the run instead:
+//! `<dir>/<wave>-<run start, UTC>.jsonl`, created only when the run has a
+//! claim to recompute, so a timer's empty runs leave no files.
 //!
 //! Mode check (backlog a7ab715d, 1ea4f6bf): before a WRITING run, and before
 //! it opens the database, the run reads the API's `/health` → `belief_modes`
@@ -90,17 +125,20 @@ use futures::StreamExt as _;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
 use uuid::Uuid;
 
 use epigraph_cli::belief_mode_check::{enforce_build_fold_or_exit, enforce_or_exit, RunIntent};
 use epigraph_cli::recompute_betp::DiskGate;
-use epigraph_cli::recompute_claim_belief::{recompute_claim_recorded, ClaimRecomputeError};
+use epigraph_cli::recompute_betp::WaveLog;
+use epigraph_cli::recompute_claim_belief::{
+    drain_one, recompute_claim_recorded, ClaimRecompute, ClaimRecomputeError, DrainStep,
+};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "recompute_claim_belief",
-    about = "Per-claim CDST recompute from current mass_functions state"
+    about = "Per-claim CDST recompute from current mass_functions state",
+    group(clap::ArgGroup::new("wave_target").args(["snapshot", "snapshot_dir"]))
 )]
 struct Cli {
     /// File with one claim UUID per line. Lines starting with `#` and blank
@@ -110,6 +148,14 @@ struct Cli {
     /// Read claim UUIDs from stdin instead of a file (one per line).
     #[arg(long, conflicts_with = "input")]
     stdin: bool,
+    /// Take the claims from the belief recompute queue (migration 386)
+    /// instead of a list: every claim queued at or before the run's start,
+    /// or the `--limit` oldest of them.
+    #[arg(long, conflicts_with_all = ["input", "stdin"])]
+    from_queue: bool,
+    /// With `--from-queue`: take at most this many claims.
+    #[arg(long, requires = "from_queue")]
+    limit: Option<usize>,
     /// Concurrency for the recompute fan-out. Default 8.
     #[arg(long, default_value_t = 8)]
     concurrency: usize,
@@ -127,8 +173,14 @@ struct Cli {
     /// `--dry-run`, which writes nothing and so opens no wave file.
     #[arg(long, conflicts_with = "dry_run")]
     snapshot: Option<PathBuf>,
+    /// A directory to write this run's wave file in, as
+    /// `<wave>-<run start, UTC>.jsonl` (created with the directory when the
+    /// run has a claim to recompute). For a scheduled run, where each run
+    /// needs a new file.
+    #[arg(long, conflicts_with = "dry_run")]
+    snapshot_dir: Option<PathBuf>,
     /// The wave name every record carries. Default `recompute_claim_belief`.
-    #[arg(long, requires = "snapshot")]
+    #[arg(long, requires = "wave_target")]
     wave: Option<String>,
     /// A path on the database's data volume, for the disk gate checked before
     /// every batch (mandatory for a writing run).
@@ -224,6 +276,9 @@ async fn run(
     pool: sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if cli.from_queue {
+        return run_queue(cli, pool, viewer).await;
+    }
     // Read the claim list first — fail fast if the file is missing /
     // unparseable, before touching the DB.
     let claim_ids = read_claim_ids(&cli)?;
@@ -241,90 +296,22 @@ async fn run(
         return Ok(());
     }
 
-    // The disk gate (backlog 1ea4f6bf), checked before every batch. clap
-    // requires `--disk-path` and a backup check (or `--no-backup-check`) for a
-    // writing run, which is all that reaches here.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let gate = DiskGate {
-        path: cli
-            .disk_path
-            .clone()
-            .ok_or("a writing run needs --disk-path")?,
-        min_free_bytes: (cli.min_free_gb.max(0.0) * 1e9) as u64,
-        projected_bytes_per_claim: cli.projected_bytes_per_claim,
-        check_cmd: cli.disk_check_cmd.clone(),
-    };
-    println!(
-        "disk gate: {} keeps {} bytes free after {} projected bytes per claim, before every \
-         batch of {}; backup check: {}",
-        gate.path.display(),
-        gate.min_free_bytes,
-        gate.projected_bytes_per_claim,
-        cli.batch_size.max(1),
-        gate.check_cmd
-            .as_deref()
-            .unwrap_or("NONE (--no-backup-check)"),
-    );
-
+    let gate = disk_gate(&cli)?;
     // The wave file is opened BEFORE the first write, and `wave_at` is taken
     // from the database clock in its own statement before it
     // (`belief_cache::WaveRecord::at`). A file that cannot be opened, or that
     // already holds a run's records, stops the run here with nothing written.
-    let log = match &cli.snapshot {
-        Some(path) => {
-            let at: chrono::DateTime<chrono::Utc> =
-                sqlx::query_scalar("SELECT now()").fetch_one(&pool).await?;
-            let wave = cli.wave.as_deref().unwrap_or(DEFAULT_WAVE);
-            let log = epigraph_cli::recompute_betp::WaveLog::open(path, wave, at)
-                .map_err(|e| format!("--snapshot: {e}"))?;
-            // The run's own record beside its wave file, before the first
-            // write: this process's belief modes, whether the mode check was
-            // overridden, and the disk gate, including a backup-check
-            // opt-out, so the wave file shows how it was made (as
-            // `recompute_betp` records its runs).
-            let backup_check = match &gate.check_cmd {
-                Some(cmd) => serde_json::json!({ "command": cmd }),
-                None => serde_json::json!({ "command": null, "no_backup_check": true }),
-            };
-            epigraph_cli::recompute_betp::write_run_record(
-                path,
-                &serde_json::json!({
-                    "bin": "recompute_claim_belief",
-                    "wave": wave,
-                    "wave_at": at,
-                    "belief_modes": epigraph_engine::belief_modes::current(),
-                    "allow_mode_skew": cli.allow_mode_skew,
-                    "disk_gate": {
-                        "path": gate.path,
-                        "min_free_bytes": gate.min_free_bytes,
-                        "projected_bytes_per_claim": gate.projected_bytes_per_claim,
-                        "batch_size": cli.batch_size.max(1),
-                        "backup_check": backup_check,
-                    },
-                }),
-            )
-            .map_err(|e| format!("--snapshot: run record: {e}"))?;
-            println!(
-                "wave file: {} (wave {wave}, wave_at {}); run record: {}.run.json",
-                path.display(),
-                at.to_rfc3339(),
-                path.display()
-            );
-            Some(log)
-        }
-        None => None,
+    let log = if cli.snapshot.is_some() || cli.snapshot_dir.is_some() {
+        let at: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT now()").fetch_one(&pool).await?;
+        Some(open_wave(&cli, &gate, at)?)
+    } else {
+        None
     };
     let log = log.as_ref();
 
     let total = claim_ids.len();
-    let done = Arc::new(AtomicUsize::new(0));
-    let claims_with_work = Arc::new(AtomicUsize::new(0));
-    let claims_empty = Arc::new(AtomicUsize::new(0));
-    let frame_writes = Arc::new(AtomicUsize::new(0));
-    let errors = Arc::new(AtomicUsize::new(0));
-    let recorded = Arc::new(AtomicUsize::new(0));
-    let not_attempted = Arc::new(AtomicUsize::new(0));
-    let stopped = Arc::new(AtomicBool::new(false));
+    let tally = Tally::default();
 
     // Bounded concurrent fan-out. Each claim may issue multiple per-frame
     // recomputes — bounding at the claim level keeps the pool ceiling
@@ -363,29 +350,26 @@ async fn run(
     for (i, batch) in claim_ids.chunks(batch_size).enumerate() {
         // A wave-file STOP or a gate failure leaves every later batch
         // unattempted, and counted as such.
-        if gate_stop.is_some() || stopped.load(Ordering::SeqCst) {
-            not_attempted.fetch_add(batch.len(), Ordering::Relaxed);
+        if gate_stop.is_some() || tally.stopped.load(Ordering::SeqCst) {
+            tally
+                .not_attempted
+                .fetch_add(batch.len(), Ordering::Relaxed);
             continue;
         }
         if let Err(why) = gate.check(batch.len()) {
             gate_stop = Some(format!("before batch {} of {batches}: {why}", i + 1));
-            not_attempted.fetch_add(batch.len(), Ordering::Relaxed);
+            tally
+                .not_attempted
+                .fetch_add(batch.len(), Ordering::Relaxed);
             continue;
         }
         futures::stream::iter(batch.iter().copied())
             .map(|claim_id| {
                 let pool = pool.clone();
-                let done = done.clone();
-                let claims_with_work = claims_with_work.clone();
-                let claims_empty = claims_empty.clone();
-                let frame_writes = frame_writes.clone();
-                let errors = errors.clone();
-                let recorded = recorded.clone();
-                let not_attempted = not_attempted.clone();
-                let stopped = stopped.clone();
+                let tally = &tally;
                 async move {
-                    if stopped.load(Ordering::SeqCst) {
-                        not_attempted.fetch_add(1, Ordering::Relaxed);
+                    if tally.stopped.load(Ordering::SeqCst) {
+                        tally.not_attempted.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     // Backlog 696d3a1c: the cache is ONE shared value, written from
@@ -394,55 +378,334 @@ async fn run(
                     // practice a superuser, where a tenancy stamp is inert); each
                     // claim is one transaction on one connection.
                     match recompute_claim_recorded(&pool, viewer, claim_id, log).await {
-                        Ok(outcome) => {
-                            if outcome.recomputed {
-                                claims_with_work.fetch_add(1, Ordering::Relaxed);
-                                frame_writes.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                claims_empty.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if outcome.changed && log.is_some() {
-                                recorded.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        Err(e) => {
-                            errors.fetch_add(1, Ordering::Relaxed);
-                            if matches!(e, ClaimRecomputeError::Record(_)) {
-                                stopped.store(true, Ordering::SeqCst);
-                            }
-                            eprintln!("  {claim_id}: {e}");
-                        }
+                        Ok(outcome) => tally.recomputed(outcome, log.is_some()),
+                        Err(e) => tally.failed(claim_id, &e),
                     }
-                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if progress_every > 0 && n.is_multiple_of(progress_every) {
-                        println!(
-                            "  [{n}/{total}] claims_recomputed={} frame_writes={} empty={} errors={}",
-                            claims_with_work.load(Ordering::Relaxed),
-                            frame_writes.load(Ordering::Relaxed),
-                            claims_empty.load(Ordering::Relaxed),
-                            errors.load(Ordering::Relaxed),
-                        );
-                    }
+                    tally.progress(progress_every, total);
                 }
             })
             .buffer_unordered(cli.concurrency.max(1))
             .for_each(|()| async {})
             .await;
     }
+    finish(&tally, log.is_some(), gate_stop)
+}
 
+/// The disk gate (backlog 1ea4f6bf), checked before every batch. clap
+/// requires `--disk-path` and a backup check (or `--no-backup-check`) for a
+/// writing run, which is all that calls this.
+fn disk_gate(cli: &Cli) -> Result<DiskGate, Box<dyn std::error::Error>> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let gate = DiskGate {
+        path: cli
+            .disk_path
+            .clone()
+            .ok_or("a writing run needs --disk-path")?,
+        min_free_bytes: (cli.min_free_gb.max(0.0) * 1e9) as u64,
+        projected_bytes_per_claim: cli.projected_bytes_per_claim,
+        check_cmd: cli.disk_check_cmd.clone(),
+    };
     println!(
-        "done: {} claims recomputed across {} (claim, frame) writes, {} had no recomputable input \
-         (no BBA, only ingest templates, or a compound; cache left as it was), {} errors (of {total})",
-        claims_with_work.load(Ordering::Relaxed),
-        frame_writes.load(Ordering::Relaxed),
-        claims_empty.load(Ordering::Relaxed),
-        errors.load(Ordering::Relaxed),
+        "disk gate: {} keeps {} bytes free after {} projected bytes per claim, before every \
+         batch of {}; backup check: {}",
+        gate.path.display(),
+        gate.min_free_bytes,
+        gate.projected_bytes_per_claim,
+        cli.batch_size.max(1),
+        gate.check_cmd
+            .as_deref()
+            .unwrap_or("NONE (--no-backup-check)"),
     );
-    if log.is_some() {
-        println!("recorded: {}", recorded.load(Ordering::Relaxed));
+    Ok(gate)
+}
+
+/// Open the run's wave file (`--snapshot`, or a new file in `--snapshot-dir`
+/// named for the run's start `at`) and write its run record beside it, before
+/// the first write. A file that cannot be opened, or that already holds a
+/// run's records, is an error: the run stops with nothing written.
+fn open_wave(
+    cli: &Cli,
+    gate: &DiskGate,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<WaveLog, Box<dyn std::error::Error>> {
+    let wave = cli.wave.as_deref().unwrap_or(DEFAULT_WAVE);
+    let path = match (&cli.snapshot, &cli.snapshot_dir) {
+        (Some(path), _) => path.clone(),
+        (None, Some(dir)) => {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("--snapshot-dir {}: {e}", dir.display()))?;
+            dir.join(format!("{wave}-{}.jsonl", at.format("%Y%m%dT%H%M%S%.6fZ")))
+        }
+        (None, None) => return Err("no wave file named".into()),
+    };
+    let log = WaveLog::open(&path, wave, at).map_err(|e| format!("--snapshot: {e}"))?;
+    // The run's own record beside its wave file, before the first write: this
+    // process's belief modes, whether the mode check was overridden, and the
+    // disk gate, including a backup-check opt-out, so the wave file shows how
+    // it was made (as `recompute_betp` records its runs).
+    let backup_check = match &gate.check_cmd {
+        Some(cmd) => serde_json::json!({ "command": cmd }),
+        None => serde_json::json!({ "command": null, "no_backup_check": true }),
+    };
+    epigraph_cli::recompute_betp::write_run_record(
+        &path,
+        &serde_json::json!({
+            "bin": "recompute_claim_belief",
+            "wave": wave,
+            "wave_at": at,
+            "from_queue": cli.from_queue,
+            "belief_modes": epigraph_engine::belief_modes::current(),
+            "allow_mode_skew": cli.allow_mode_skew,
+            "disk_gate": {
+                "path": gate.path,
+                "min_free_bytes": gate.min_free_bytes,
+                "projected_bytes_per_claim": gate.projected_bytes_per_claim,
+                "batch_size": cli.batch_size.max(1),
+                "backup_check": backup_check,
+            },
+        }),
+    )
+    .map_err(|e| format!("--snapshot: run record: {e}"))?;
+    println!(
+        "wave file: {} (wave {wave}, wave_at {}); run record: {}.run.json",
+        path.display(),
+        at.to_rfc3339(),
+        path.display()
+    );
+    Ok(log)
+}
+
+/// `--from-queue`: drain the belief recompute queue (migration 386) as it
+/// stood at the run's start, in batches of `--batch-size` with the disk gate
+/// before each, `--concurrency` claims at a time, until no claim queued at or
+/// before the start is left for this run or `--limit` claims were taken.
+async fn run_queue(
+    cli: Cli,
+    pool: sqlx::PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The run's start, on the database clock the enqueue triggers stamp with:
+    // a claim queued later waits for the next run, so a run is bounded.
+    let run_start: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT now()").fetch_one(&pool).await?;
+    let queued = {
+        let mut conn = pool.acquire().await?;
+        epigraph_db::repos::belief_recompute_queue::queued_at_or_before(&mut conn, run_start)
+            .await?
+    };
+    let queued = usize::try_from(queued).unwrap_or(0);
+    let limit = cli.limit.unwrap_or(usize::MAX);
+    println!(
+        "queue: {queued} claims queued at or before {}; limit {}",
+        run_start.to_rfc3339(),
+        cli.limit
+            .map_or_else(|| "none".to_string(), |n| n.to_string()),
+    );
+    if queued == 0 || limit == 0 {
+        println!("nothing to do");
+        return Ok(());
+    }
+    if cli.dry_run {
+        println!(
+            "DRY-RUN — would drain up to {} queued claims",
+            queued.min(limit)
+        );
+        return Ok(());
+    }
+
+    let gate = disk_gate(&cli)?;
+    let log = if cli.snapshot.is_some() || cli.snapshot_dir.is_some() {
+        Some(open_wave(&cli, &gate, run_start)?)
+    } else {
+        None
+    };
+    let log = log.as_ref();
+
+    let tally = Tally::default();
+    // The claims this run found busy or failing: not taken again by this run.
+    // Two workers can meet the same claim (one reads the list before the
+    // other adds to it), so a claim is counted once, when it is added.
+    let skip: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let exhausted = AtomicBool::new(false);
+    let total = queued.min(limit);
+    let batch_size = cli.batch_size.max(1);
+    let mut taken_total = 0usize;
+    let mut batch_no = 0usize;
+    let mut gate_stop: Option<String> = None;
+    while taken_total < limit
+        && !exhausted.load(Ordering::SeqCst)
+        && !tally.stopped.load(Ordering::SeqCst)
+    {
+        batch_no += 1;
+        let n = batch_size.min(limit - taken_total);
+        if let Err(why) = gate.check(n) {
+            gate_stop = Some(format!("before batch {batch_no}: {why}"));
+            break;
+        }
+        // Each worker reserves a slot of this batch before it takes a claim,
+        // so the batch takes at most `n`; a worker that finds the queue empty
+        // for this run stops, and so does the run after this batch.
+        let slots = AtomicUsize::new(0);
+        let taken = AtomicUsize::new(0);
+        futures::stream::iter(0..cli.concurrency.max(1))
+            .map(|_| {
+                let pool = &pool;
+                let tally = &tally;
+                let skip = &skip;
+                let exhausted = &exhausted;
+                let slots = &slots;
+                let taken = &taken;
+                async move {
+                    loop {
+                        if tally.stopped.load(Ordering::SeqCst)
+                            || exhausted.load(Ordering::SeqCst)
+                            || slots.fetch_add(1, Ordering::SeqCst) >= n
+                        {
+                            return;
+                        }
+                        let skipped: Vec<Uuid> =
+                            skip.lock().expect("skip list").iter().copied().collect();
+                        let step = drain_one(pool, viewer, run_start, &skipped, log).await;
+                        match step {
+                            Ok(DrainStep::Empty) => {
+                                exhausted.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                            Ok(DrainStep::Recomputed { outcome, rows, .. }) => {
+                                tally.recomputed(outcome, log.is_some());
+                                tally.dequeued.fetch_add(1, Ordering::Relaxed);
+                                tally.rows.fetch_add(
+                                    usize::try_from(rows).unwrap_or(usize::MAX),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            Ok(DrainStep::Gone { rows, .. }) => {
+                                tally.gone.fetch_add(1, Ordering::Relaxed);
+                                tally.dequeued.fetch_add(1, Ordering::Relaxed);
+                                tally.rows.fetch_add(
+                                    usize::try_from(rows).unwrap_or(usize::MAX),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            Ok(DrainStep::Busy { claim_id }) => {
+                                if skip.lock().expect("skip list").insert(claim_id) {
+                                    tally.busy.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(DrainStep::Failed { claim_id, error }) => {
+                                if skip.lock().expect("skip list").insert(claim_id) {
+                                    tally.failed(claim_id, &error);
+                                }
+                            }
+                            Err(e) => {
+                                // A fault of the run (the queue could not be
+                                // read, a commit failed), not of one claim.
+                                tally.errors.fetch_add(1, Ordering::Relaxed);
+                                eprintln!("  queue: {e}");
+                                exhausted.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                        taken.fetch_add(1, Ordering::Relaxed);
+                        tally.progress(cli.progress_every, total);
+                    }
+                }
+            })
+            .buffer_unordered(cli.concurrency.max(1))
+            .for_each(|()| async {})
+            .await;
+        taken_total += taken.load(Ordering::Relaxed);
+    }
+    println!("dequeued: {}", tally.dequeued.load(Ordering::Relaxed));
+    println!("rows: {}", tally.rows.load(Ordering::Relaxed));
+    println!("busy: {}", tally.busy.load(Ordering::Relaxed));
+    println!("gone: {}", tally.gone.load(Ordering::Relaxed));
+    finish(&tally, log.is_some(), gate_stop)
+}
+
+/// The run's counters, shared by its concurrent claims.
+#[derive(Default)]
+struct Tally {
+    done: AtomicUsize,
+    claims_with_work: AtomicUsize,
+    claims_empty: AtomicUsize,
+    claims_vacated: AtomicUsize,
+    frame_writes: AtomicUsize,
+    errors: AtomicUsize,
+    recorded: AtomicUsize,
+    not_attempted: AtomicUsize,
+    stopped: AtomicBool,
+    // `--from-queue` only.
+    dequeued: AtomicUsize,
+    rows: AtomicUsize,
+    busy: AtomicUsize,
+    gone: AtomicUsize,
+}
+
+impl Tally {
+    fn recomputed(&self, outcome: ClaimRecompute, logged: bool) {
+        if outcome.recomputed {
+            self.claims_with_work.fetch_add(1, Ordering::Relaxed);
+            self.frame_writes.fetch_add(1, Ordering::Relaxed);
+        } else if outcome.vacated {
+            self.claims_vacated.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.claims_empty.fetch_add(1, Ordering::Relaxed);
+        }
+        if outcome.changed && logged {
+            self.recorded.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn failed(&self, claim_id: Uuid, e: &ClaimRecomputeError) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        if matches!(e, ClaimRecomputeError::Record(_)) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+        eprintln!("  {claim_id}: {e}");
+    }
+
+    fn progress(&self, every: usize, total: usize) {
+        let n = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if every > 0 && n.is_multiple_of(every) {
+            println!(
+                "  [{n}/{total}] claims_recomputed={} frame_writes={} empty={} errors={}",
+                self.claims_with_work.load(Ordering::Relaxed),
+                self.frame_writes.load(Ordering::Relaxed),
+                self.claims_empty.load(Ordering::Relaxed),
+                self.errors.load(Ordering::Relaxed),
+            );
+        }
+    }
+}
+
+/// Print the run's summary and exit with its code: 4 when the disk gate
+/// stopped it, 3 when a wave-file record could not be written, 2 when a claim
+/// failed, else return.
+fn finish(
+    tally: &Tally,
+    logged: bool,
+    gate_stop: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "done: {} claims recomputed across {} (claim, frame) writes, {} vacated (last \
+         cache-owning BBA retracted; explicit vacuous cache), {} had no recomputable input (no \
+         BBA, only ingest templates, a compound, or already vacuous; cache left as it was), {} \
+         errors (of {})",
+        tally.claims_with_work.load(Ordering::Relaxed),
+        tally.frame_writes.load(Ordering::Relaxed),
+        tally.claims_vacated.load(Ordering::Relaxed),
+        tally.claims_empty.load(Ordering::Relaxed),
+        tally.errors.load(Ordering::Relaxed),
+        tally.done.load(Ordering::Relaxed) + tally.not_attempted.load(Ordering::Relaxed),
+    );
+    println!("vacated: {}", tally.claims_vacated.load(Ordering::Relaxed));
+    if logged {
+        println!("recorded: {}", tally.recorded.load(Ordering::Relaxed));
     }
     if let Some(why) = gate_stop {
-        let rest = if log.is_some() {
+        let rest = if logged {
             "Every committed write is recorded; restore with `restore_belief_cache --from \
              <wave file>`, or free space and re-run the rest against a NEW wave file."
         } else {
@@ -450,21 +713,21 @@ async fn run(
         };
         eprintln!(
             "STOPPED by the disk gate {why}. {} claims were not attempted. {rest}",
-            not_attempted.load(Ordering::Relaxed),
+            tally.not_attempted.load(Ordering::Relaxed),
         );
         std::process::exit(EXIT_DISK_GATE);
     }
-    if stopped.load(Ordering::SeqCst) {
+    if tally.stopped.load(Ordering::SeqCst) {
         eprintln!(
             "STOPPED: a wave file record could not be written; that claim was rolled back and \
              {} claims were not attempted. Every committed write is recorded; restore with \
              `restore_belief_cache --from <wave file>`, or fix the wave file's volume and re-run \
              the rest against a NEW wave file.",
-            not_attempted.load(Ordering::Relaxed),
+            tally.not_attempted.load(Ordering::Relaxed),
         );
         std::process::exit(EXIT_SNAPSHOT_FAILED);
     }
-    if errors.load(Ordering::Relaxed) > 0 {
+    if tally.errors.load(Ordering::Relaxed) > 0 {
         std::process::exit(2);
     }
     Ok(())
@@ -476,7 +739,7 @@ fn read_claim_ids(cli: &Cli) -> Result<Vec<Uuid>, Box<dyn std::error::Error>> {
     } else if let Some(path) = &cli.input {
         Box::new(std::io::BufReader::new(std::fs::File::open(path)?))
     } else {
-        return Err("must pass --input <file> or --stdin".into());
+        return Err("must pass --input <file>, --stdin or --from-queue".into());
     };
 
     let mut ids = Vec::new();

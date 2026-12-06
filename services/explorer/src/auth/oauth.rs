@@ -29,10 +29,16 @@ use crate::config::Config;
 use crate::state::AppState;
 use crate::upstream::truncate_chars;
 
-/// The scope the Explorer asks for. Upstream widens it to the user's full
-/// grant on the first refresh (oauth-auth.md §3); it is a statement of
-/// intent, not a boundary.
-pub const SCOPE: &str = "claims:read";
+/// The scopes the Explorer asks for. Upstream grants their intersection
+/// with the signing-in user's own grant (`consent_scopes` in the API's
+/// `oauth/authorize.rs`), and a refresh never widens a token past its
+/// consent, so whatever is needed must be asked for here:
+///
+/// - `claims:read`, the reads;
+/// - `groups:read`, `GET /api/v1/groups/mine`, whose answer scopes the
+///   response cache (`upstream::groups`, backlog 757d5cdb). A token
+///   without it still works; it just bypasses that cache.
+pub const SCOPE: &str = "claims:read groups:read";
 /// Largest token-endpoint body the BFF will buffer.
 const MAX_TOKEN_BODY: usize = 64 * 1024;
 /// `expires_in` is believed only up to this (upstream issues 1 h tokens).
@@ -441,7 +447,8 @@ mod tests {
             "https://api.example.com/oauth/authorize?response_type=code\
              &client_id=epigraph_explorer_abc\
              &redirect_uri=https%3A%2F%2Fexplorer.example.com%2Fexplorer%2Fauth%2Fcallback\
-             &code_challenge=chal&code_challenge_method=S256&state=st%26ate&scope=claims%3Aread"
+             &code_challenge=chal&code_challenge_method=S256&state=st%26ate\
+             &scope=claims%3Aread+groups%3Aread"
         );
     }
 

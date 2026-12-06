@@ -1,4 +1,5 @@
-//! One canonical item key per BBA row, paper identity first (SPEC §3.3).
+//! One canonical item key per BBA row, paper identity first, so one paper
+//! reaching a claim twice is one item and is not counted as two sources.
 //!
 //! The atom fold, the compound conjunction and the framed reads must group a
 //! claim's BBAs into items the same way. These are the properties the shared
@@ -252,7 +253,7 @@ proptest! {
 
 #[test]
 fn the_spec_example_one_paper_two_agents_is_the_max_not_dempster() {
-    // SPEC §3.3: self-assertion m_T .64 plus an attributed .8 of the same
+    // One paper, two agents: self-assertion m_T .64 plus an attributed .8 of the same
     // paper fold to .8; as two sources Dempster would give 1 − .36·.2 = .928.
     let e_ingest = evidence(Some("10.5555/paper.one"), None);
     let r_ingest = row(
@@ -677,7 +678,7 @@ proptest! {
                 ItemSide::Own(_) => prop_assert!(false, "no mixed row was given"),
             }
         }
-        // SPEC §3.3 / plan (6): the folded atom keeps the refutation and its
+        // Plan (6): the folded atom keeps the refutation and its
         // Bel never exceeds the strongest support row of the lineage.
         let (folded, _) = combine_by_item(
             rows.into_iter().map(|r| (r.row_id, r.key, r.bba)).collect(),

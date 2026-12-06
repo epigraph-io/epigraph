@@ -111,12 +111,11 @@ async fn requests(app: &TestApp, p: &str) -> Vec<Request> {
         .collect()
 }
 
+/// `tok`'s data calls (the membership reads that scope the cache excluded).
 async fn count_as(app: &TestApp, tok: &str) -> usize {
     let want = bearer(tok);
-    app.upstream
-        .received_requests()
+    app.data_requests()
         .await
-        .unwrap()
         .iter()
         .filter(|r| {
             r.headers.get("authorization").and_then(|v| v.to_str().ok()) == Some(want.as_str())
@@ -124,8 +123,9 @@ async fn count_as(app: &TestApp, tok: &str) -> usize {
         .count()
 }
 
+/// Data calls (the membership reads that scope the cache excluded).
 async fn total_calls(app: &TestApp) -> usize {
-    app.upstream.received_requests().await.unwrap().len()
+    app.data_requests().await.len()
 }
 
 fn query_of(r: &Request) -> BTreeMap<String, String> {
@@ -894,6 +894,86 @@ async fn layout_is_cached_per_viewer_only_for_default_shapes() {
         assert!(!res.body.contains("atlas_layout_runs"));
     }
     assert_eq!(count_as(&app, "tok-c").await, 2, "a failure is not cached");
+}
+
+/// A team the test viewer belongs to until it is revoked.
+const TEAM: &str = "9c9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a10";
+
+/// Backlog 757d5cdb: the 30 s layout decode is filed under the viewer's
+/// membership set, so a viewer removed from a team within the TTL is not
+/// served the layout decoded while they were a member.
+#[tokio::test]
+async fn a_revoked_viewer_gets_no_cached_layout() {
+    let app = spawn().await;
+    app.memberships_change(
+        "tok",
+        common::my_groups_json(&[(TEAM, "reader")]),
+        common::my_groups_json(&[]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(LAYOUT))
+        .respond_with(ok(top_json(11)))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(LAYOUT))
+        .respond_with(ok(top_json(10)))
+        .with_priority(2)
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+
+    let member = app.get_as("/explorer/bff/atlas/layout", &sid).await;
+    assert_eq!(member.status, StatusCode::OK, "{}", member.body);
+    assert_eq!(member.json()["regions"][0]["member_count"], 11);
+    let revoked = app.get_as("/explorer/bff/atlas/layout", &sid).await;
+    assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.body);
+    assert_eq!(
+        revoked.json()["regions"][0]["member_count"],
+        10,
+        "served the layout cached before the revocation"
+    );
+    assert_eq!(requests(&app, LAYOUT).await.len(), 2);
+}
+
+/// Review of 757d5cdb: a default-shape layout decode is filed under a
+/// membership set read before the layout call, not alongside it.
+#[tokio::test]
+async fn a_layout_reads_memberships_before_the_layout() {
+    let app = spawn().await;
+    let arrivals = common::Arrivals::default();
+    let delay = Duration::from_millis(250);
+    app.slow_memberships(&arrivals, delay).await;
+    Mock::given(method("GET"))
+        .and(path(LAYOUT))
+        .respond_with(arrivals.answer(ok(top_json(10))))
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+
+    let res = app.get_as("/explorer/bff/atlas/layout", &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.json()["regions"][0]["member_count"], 10);
+    arrivals.assert_memberships_read_first(delay);
+}
+
+/// A region request makes three cached lookups (its layout, the top layout,
+/// the theme directory); they share one membership read.
+#[tokio::test]
+async fn a_region_request_reads_memberships_once() {
+    let app = spawn().await;
+    mount_layout(&app, Some(R), region_json(10)).await;
+    mount_layout(&app, None, top_json(10)).await;
+    mount_dir(&app, "tok", dir_default()).await;
+    let sid = app.sign_in("tok");
+    let res = app
+        .get_as(&format!("/explorer/bff/atlas/layout?region={R}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(requests(&app, common::GROUPS_MINE).await.len(), 1);
 }
 
 #[tokio::test]

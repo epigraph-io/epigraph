@@ -217,7 +217,7 @@ fn generate_mock_embedding(text: &str) -> Vec<f32> {
 /// deterministic fallback was used.
 #[cfg(feature = "db")]
 async fn generate_query_embedding(state: &AppState, text: &str) -> (Vec<f32>, bool) {
-    if let Some(ref embedding_service) = state.embedding_service {
+    if let Some(embedding_service) = state.embedding_service() {
         match embedding_service.generate_query(text).await {
             Ok(embedding) => {
                 tracing::debug!(

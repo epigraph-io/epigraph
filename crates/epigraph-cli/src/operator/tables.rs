@@ -743,12 +743,27 @@ pub fn batch_lock_tables(unkeyed: &[String]) -> Vec<String> {
     out
 }
 
+/// Migration 386's belief recompute work queue. Its enqueue triggers append
+/// one row per claim per statement that writes `mass_functions` or a
+/// belief-moving `edges` row, so its INSERTS are an echo of rows a census
+/// already counts exactly; [`xact_counters`] leaves them out.
+pub const RECOMPUTE_QUEUE_TABLE: &str = "belief_recompute_queue";
+
 /// Row-change counters for the current transaction, per `public` table:
 /// `(inserted, updated, deleted)`, from `pg_stat_xact_user_tables`.
 ///
 /// The counters include every row a trigger wrote inside this transaction, so
 /// a before/after delta is a complete census of what the transaction changed,
 /// not only what this module's own statements did.
+///
+/// One exception: inserts into [`RECOMPUTE_QUEUE_TABLE`] read as zero. Each
+/// is written by an enqueue trigger on a `mass_functions` or `edges` row the
+/// census counts itself, so an unpredicted queue row implies an unpredicted
+/// row the census already refuses; their number depends on how many
+/// statements a batch issues, not on which rows it changes. The queue carries
+/// no tenancy (it is `tenancy_exempt`, and the application role holds no
+/// privilege on it). Its updates and deletes stay counted: only the
+/// maintenance drain takes rows off it, and a census batch never does.
 ///
 /// # Errors
 /// The query fails.
@@ -763,7 +778,10 @@ pub async fn xact_counters(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(n, i, u, d)| (n, (i, u, d)))
+        .map(|(n, i, u, d)| {
+            let i = if n == RECOMPUTE_QUEUE_TABLE { 0 } else { i };
+            (n, (i, u, d))
+        })
         .collect())
 }
 

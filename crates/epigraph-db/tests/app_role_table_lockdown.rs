@@ -95,7 +95,6 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("cluster_edges", DERIVED_CLUSTER),
     ("cluster_labels", SCRIPT_UPSERT),
     ("community_members", COMMUNITY),
-    ("edges_staging", OPERATIONAL),
     ("entities", REGISTRY),
     ("entity_types", REGISTRY),
     ("experiment_results", OPERATIONAL),

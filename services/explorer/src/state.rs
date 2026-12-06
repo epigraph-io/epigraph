@@ -23,7 +23,8 @@ pub struct AppState {
     /// Pending logins and embed handoff codes (auth area).
     pub auth_flow: FlowState,
     /// Per-viewer response cache (e.g. the 60 s `/bff/themes` cache). Key
-    /// with [`RequestAuth::cache_key`].
+    /// with [`crate::auth::SignedIn::cache_scope`], and bypass it when that
+    /// is `None`.
     pub cache: ResponseCache,
     /// Precomputed `Content-Security-Policy` value.
     pub csp: HeaderValue,

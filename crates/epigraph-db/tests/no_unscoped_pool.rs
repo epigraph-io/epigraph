@@ -601,7 +601,7 @@ const EXEMPT: &[(&str, usize, &str)] = &[
     ),
     (
         "routes/elevate.rs",
-        5,
+        8,
         "Pre-authentication, BY DESIGN rather than by sequence. The passkey enrollment ceremony \
          (elevation plan EL-3, migration 124) is a page the operator opens on the device that \
          holds the authenticator, with no bearer token to present: the enrollment id (random, \
@@ -612,8 +612,11 @@ const EXEMPT: &[(&str, usize, &str)] = &[
          for the enrollment reader, challenge store and completion; the fourth is the one \
          `ceremony_conn` acquire every ticket handler shares. The fifth is the enrollment \
          anchor reader (migration 200, the anchored passkey path), one connection on the same \
-         unauthenticated enrollment page, keyed by the same enrollment id. Each calls one of \
-         124's, 125's or 200's ceremony definers, keyed by that id, which need no stamp: their \
+         unauthenticated enrollment page, keyed by the same enrollment id. The sixth to eighth \
+         are an anchored enrollment's pending credential (migration 387): its reader, the anchor \
+         ceremony's challenge store and the admission, one connection each on the same page, \
+         keyed by the same enrollment id. Each calls one of \
+         124's, 125's, 200's or 387's ceremony definers, keyed by that id, which need no stamp: their \
          SECURITY DEFINER frame is what the tables' policies admit, and the application role \
          holds no DML on either table. Unlike the OAuth entries this is not 'before a principal \
          is minted': no principal is ever minted here, which is why a later shard must not read \
@@ -928,7 +931,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 113 -> 112 (backlog 900c2cb0): the retired `fully_private` create tier took
 /// `create_claim_core`'s sealed-submit epoch read off the raw pool
 /// (`routes/claims.rs` 7 -> 6). No file reached zero.
-const HIGH_WATER: usize = 112;
+/// 112 -> 111 (backlog b8f4cb10): `promote_staged_edges` was deleted with its
+/// route (`routes/crud.rs` 23 -> 22). A removal, not a conversion.
+const HIGH_WATER: usize = 111;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1168,7 +1173,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 26 -> 23 (backlog 73d4f7ff): `create_evidence` writes its author-key
     // read, the evidence and its `DERIVED_FROM` edge on one
     // `AppState::write_as` transaction; its provenance append stays on the pool.
-    ("routes/crud.rs", 23),
+    // 23 -> 22 (backlog b8f4cb10): `promote_staged_edges` and its raw-pool
+    // transaction were deleted with `POST /api/v1/edges-staging/promote`. A
+    // removal, not a conversion.
+    ("routes/crud.rs", 22),
     // 10 before batch W12b (migration 120, D8), which moved `create_edge`,
     // `create_hierarchical_edge`, `patch_edge`, `delete_edge`, `relate_claims`
     // and the two helpers `create_edge` reaches (`is_valid_entity_type`,

@@ -1,8 +1,7 @@
 //! Properties of `conjunction::conj_belief`, the item-structured conjunction
-//! (R-DEP) of SPEC §3.3, its `not_all` valuation (§3.6) and the spine profile
-//! (§2.2). The SPEC (the atom-level belief design) is not in this repository;
-//! the rules these tests rely on are stated in `conjunction`'s documentation
-//! and next to each test.
+//! (R-DEP), its `not_all` valuation (mass on "not every leaf holds") and the
+//! spine profile. The rules these tests rely on are stated in `conjunction`'s
+//! documentation and next to each test.
 //!
 //! Every expectation here comes from an independent source, never from the
 //! formula the operator is implemented by:
@@ -11,8 +10,9 @@
 //!   single-leaf queries (marginal consistency);
 //! - a brute-force oracle over explicit world sets, in which each atom takes
 //!   one of T, F or "outside the frame" (X). It builds each item's focal sets
-//!   itself, from the raw per-atom masses and the quantile rule as the SPEC
-//!   states it (`spec_focals`), never through `Item::focal_elements`. Focal
+//!   itself, from the raw per-atom masses and the quantile rule as
+//!   `conjunction`'s module docs state it (`spec_focals`), never through
+//!   `Item::focal_elements`. Focal
 //!   sets are intersected as sets, and Bel / Pl / Dis / Bel(OR) are subset or
 //!   overlap tests. The oracle never sees the DP's meet table;
 //! - a closed-world 2ⁿ oracle for the product-frame `BetP` (standard
@@ -413,8 +413,9 @@ fn build(raw: &Raw) -> Item<u32> {
     }
 }
 
-/// The focal elements of a raw item, built from the SPEC's statement of the
-/// coupling and not from `Item::focal_elements`: a mixed row is its own BBA
+/// The focal elements of a raw item, built from the statement of the
+/// comonotone coupling in `conjunction`'s module docs and not from
+/// `Item::focal_elements`: a mixed row is its own BBA
 /// {T t, F f, X o, Θ rest} on one atom; a coupled item draws one U on [0, 1]
 /// and says, on atom i, ℓᵢ for U < wᵢ, Θ for wᵢ ≤ U < 1 − oᵢ and "outside the
 /// frame" for U ≥ 1 − oᵢ. Each interval between consecutive breakpoints is one
@@ -583,7 +584,8 @@ fn chain_violation(r: &ConjResult) -> Option<String> {
 // Marginal consistency with the served CDST fold (single-leaf queries)
 // ---------------------------------------------------------------------------
 
-/// SPEC §3.3: item1 {T .5, `~` .3, Θ .2} and item2 {T .64, Θ .36} on one atom
+/// The open-world reference case: item1 {T .5, `~` .3, Θ .2} and item2
+/// {T .64, Θ .36} on one atom
 /// fold to K .3, T ≈ .897 in the served fold, because `~` meets every touched
 /// state as conflict. An "absorbing O" reading gives ≈ .628 instead.
 #[test]
@@ -599,7 +601,7 @@ fn single_leaf_open_world_fixture_equals_cdst_dempster() {
     assert!(close(r.pl, pl), "pl {} vs served {}", r.pl, pl);
     assert!(close(r.betp, betp), "betp {} vs served {}", r.betp, betp);
     assert!(close(r.nr, nr), "nr {} vs served {}", r.nr, nr);
-    assert!((r.bel - 0.897).abs() < 1e-3, "SPEC §3.3 value: {}", r.bel);
+    assert!((r.bel - 0.897).abs() < 1e-3, "reference value: {}", r.bel);
     assert!(
         (r.k - 0.3).abs() < 1e-12,
         "conflict from `~` meeting touched states: {}",
@@ -636,7 +638,7 @@ proptest! {
     }
 
     /// A `whole` item {T s, `~` o} copied onto n atoms reproduces the
-    /// compound BBA it came from (round trip of a whole item, §3.2 point 1),
+    /// compound BBA it came from (the round trip of a whole item),
     /// `~` included.
     #[test]
     fn whole_item_round_trips_to_the_compound_value(
@@ -704,7 +706,8 @@ proptest! {
 
 /// Four leaves, each with one item {T .5, `~` .2} and no F mass. Nothing
 /// refutes the conjunction, so NR is 1, while Pl (≈ .41) would drop it at a
-/// .5 gate (SPEC §3.2: `~` is not refutation).
+/// .5 gate. Open-world mass says "the truth may lie outside this frame",
+/// which is not evidence against the conjunction, so the gate reads NR.
 #[test]
 fn open_world_mass_is_not_refutation() {
     let items: Vec<Item<u32>> = (0..4)
@@ -716,8 +719,9 @@ fn open_world_mass_is_not_refutation() {
 }
 
 /// A compound whose leaves carry nothing and whose only evidence is a
-/// whole-compound refutation f .7 is not refuted-free: Bel 0, Pl .3, NR .3
-/// (SPEC §3.6), never Pl ≈ 1.
+/// whole-compound refutation f .7 is not refuted-free: Bel 0, Pl .3, NR .3,
+/// never Pl ≈ 1. Evidence against the compound itself is `not_all` mass and
+/// counts against it even when no leaf is touched.
 #[test]
 fn not_all_alone_lowers_pl_and_nr() {
     let r = conj_belief(&positives(3), &[], 0.7).unwrap();
@@ -726,8 +730,9 @@ fn not_all_alone_lowers_pl_and_nr() {
     assert!(close(r.nr, 0.3), "nr {}", r.nr);
 }
 
-/// SPEC §3.6 / §11.6 worked example: a compound at Bel .64, Pl 1, refuted by
-/// X (.8) through an edge with f .9 (m = .72) is served Bel .332, Pl .519.
+/// The `not_all` worked example: a compound at Bel .64, Pl 1, refuted by X
+/// (.8) through an edge with f .9 (`not_all` m = .9 · .8 = .72) is served
+/// Bel .332, Pl .519.
 #[test]
 fn not_all_worked_example() {
     let item = Item::new((0..3).map(|a| (Lit::pos(a), 0.64, 0.0)).collect()).unwrap();
@@ -765,12 +770,12 @@ fn served_with_refutation(bbas: &[(f64, f64, f64)], positive: bool, m: f64) -> O
 }
 
 /// A `not_all` valuation is one more positive BBA, and in exact CDST (the
-/// served fold, SPEC §3.3) any positive BBA meets `~` as conflict. So with
+/// served fold) any positive BBA meets `~` as conflict. So with
 /// `~` on the leaf, a refutation can RAISE Bel and Pl: a {T .5, `~` .3} at
 /// Bel .5 / Pl .7 goes to ≈ .692 / ≈ .969 under m = .1, because the `~` .3
 /// is annihilated and renormalized away. The served fold does exactly the
 /// same with an F .1 row on the atom. This pins the stage-1 reading (exact
-/// CDST, SPEC §3.6: "the CDST meet table decides how O states meet it");
+/// CDST: the CDST meet table decides how O states meet the valuation);
 /// changing it is an operator decision, not a bug fix.
 #[test]
 fn not_all_with_open_world_follows_the_served_fold_even_upward() {
@@ -831,7 +836,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// The SPEC §3.1 reference case
+// The shared-source reference case: one paper attributed to several leaves
 // ---------------------------------------------------------------------------
 
 /// Paper E at .8, attributed in full to a₀..a₂ and at k = .6 to a₃; a₃ also has
@@ -991,7 +996,7 @@ proptest! {
         prop_assert!((r.betp - betp).abs() < 1e-9, "betp {} vs {}", r.betp, betp);
     }
 
-    /// The `not_all` closed form (SPEC §3.6) equals the DP with the valuation
+    /// The `not_all` closed form equals the DP with the valuation
     /// added as an item, at ow = 0.
     #[test]
     fn not_all_closed_form_equals_dp_without_open_world(
@@ -1038,7 +1043,7 @@ proptest! {
         }
     }
 
-    /// The single-negative-sibling closed form (SPEC §3.3) equals the oracle
+    /// The single-negative-sibling closed form equals the oracle
     /// with the sibling edge as an explicit "not both" focal set, at ow = 0.
     /// The pair's Bel is taken in the same joint as the compound
     /// (`joint_bel`), which the oracle also confirms.
@@ -1072,7 +1077,7 @@ proptest! {
         prop_assert!((cf.betp - betp).abs() < 1e-9, "betp {} vs {}", cf.betp, betp);
     }
 
-    /// The closed forms are the ow = 0 case of SPEC §3.3 / §3.6. When some
+    /// The closed forms are the ow = 0 case of the DP. When some
     /// item gives `~` mass on a query atom they are not exact CDST, so they
     /// must say so (`exact: false`); without `~` they stay exact.
     #[test]
@@ -1599,7 +1604,7 @@ fn malformed_inputs_are_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// Profile (spine and over-cap nodes, SPEC §2.2)
+// Profile (spine and over-cap nodes)
 // ---------------------------------------------------------------------------
 
 #[test]

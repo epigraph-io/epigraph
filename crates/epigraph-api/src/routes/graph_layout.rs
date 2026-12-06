@@ -74,6 +74,7 @@ use uuid::Uuid;
 use crate::errors::ApiError;
 use crate::middleware::bearer::ViewerExtractor;
 use crate::routes::ego::clip_label;
+use crate::routes::pagination::PageParams;
 use crate::state::AppState;
 
 /// Default page size of `/graph/links`.
@@ -138,10 +139,6 @@ pub fn resolve_atlas_relationships(
 /// The relationship list a response echoes: the filter, or `["*"]`.
 fn echo_relationships(rels: Option<&[String]>) -> Vec<String> {
     rels.map_or_else(|| vec!["*".to_string()], <[String]>::to_vec)
-}
-
-fn clamp_limit(limit: Option<i64>, default: i64) -> i64 {
-    limit.unwrap_or(default).clamp(1, ATLAS_PAGE_MAX)
 }
 
 fn bad_request(message: impl Into<String>) -> ApiError {
@@ -470,7 +467,11 @@ pub(crate) async fn themes_layout_as(
         ),
         _ => None,
     };
-    let limit = clamp_limit(q.limit, ATLAS_PAGE_MAX);
+    let limit = PageParams {
+        after: None,
+        limit: q.limit,
+    }
+    .limit(ATLAS_PAGE_MAX, ATLAS_PAGE_MAX);
     let rels = resolve_atlas_relationships(q.rel.as_deref(), q.include_structure.unwrap_or(false))
         .map_err(bad_request)?;
 
@@ -693,7 +694,11 @@ pub async fn graph_links(
                 .ok_or_else(|| bad_request("`after` is not a valid cursor"))?,
         ),
     };
-    let limit = clamp_limit(q.limit, LINKS_DEFAULT_LIMIT);
+    let limit = PageParams {
+        after: None,
+        limit: q.limit,
+    }
+    .limit(LINKS_DEFAULT_LIMIT, ATLAS_PAGE_MAX);
     let rels = resolve_atlas_relationships(q.rel.as_deref(), q.include_structure.unwrap_or(false))
         .map_err(bad_request)?;
     let relationships = echo_relationships(rels.as_deref());

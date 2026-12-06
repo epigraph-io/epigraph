@@ -67,12 +67,10 @@ use std::path::{Path, PathBuf};
 /// names the function, which is the point: an exemption appearing on a READ
 /// path is almost always a leak being annotated instead of fixed.
 const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
-    // `claim_themes` (plan §2.4's registered `tenancy_exempt` table); the
-    // reason is written at the site, and explicitly records that §2.4's stated
-    // control — viewer-scoped clustering — is NOT delivered by PR-09. (`papers`
-    // left this site's exemption with migration 246: its count now carries the
-    // viewer predicate.)
-    ("recall.rs", "compute_corpus_scope"),
+    // (`recall.rs::compute_corpus_scope` left this set with backlog 408e1f7a:
+    // its `claim_themes` count is now scoped through the theme's members, the
+    // static predicate over `claims`, so no row it counts is exempt. `papers`
+    // had left the site's exemption earlier, with migration 246.)
     // (`workflow_hierarchical.rs::do_report_hierarchical_outcome_as` left this
     // set with backlog c34a0643: its `workflows` counter read-modify-write
     // moved to `WorkflowRepository::record_hierarchical_outcome`, which
@@ -395,7 +393,17 @@ struct ViewerFn {
 /// backlog 9a826a1a), keyed `epigraph-service/src/<name>.rs` as
 /// [`root_files`] keys them. The fn-level check reads them as it read them
 /// under `src/tools/`, so the move does not take their SQL out of this lint.
-const MOVED_TOOL_MODULES: &[&str] = &["ds_auto.rs"];
+// `ingest.rs`: `tools::ingestion`'s twin cores (backlog 22c9321e);
+// `claims_read.rs` and `key_binding.rs`: `tools::claims`' twin cores and the
+// signature binder `verify_claim_report` runs, and `alternative_sets.rs`:
+// `tools::alternative_sets`' core (backlog 36c354e5).
+const MOVED_TOOL_MODULES: &[&str] = &[
+    "ds_auto.rs",
+    "ingest.rs",
+    "claims_read.rs",
+    "key_binding.rs",
+    "alternative_sets.rs",
+];
 
 fn moved_tool_files() -> Vec<(String, String)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src");
@@ -924,6 +932,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
         ],
     ),
+    // opener: `claim_helper::begin_author_stamped_tx`. The read
+    // (`ChallengeRepository::get`) and the write
+    // (`ChallengeRepository::withdraw_as_challenger`, `{WRITABLE}`-spliced)
+    // both spend the viewer.
+    (
+        "challenges.rs",
+        "withdraw_challenge",
+        &["claim_helper::begin_author_stamped_tx"],
+    ),
     // no SQL: `submission_evidence` builds the submission's evidence row in memory and signs it
     // with the server's key (the server is handed over for its signer); it reads nothing.
     (
@@ -1026,8 +1043,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // untenanted: `AgentRepository::key_kind_of_public_key`, the `agents.key_kind` of the
     // signer's public key of a claim the fn already read through the viewer, on the caller's
     // stamped read; it returns a key kind (is the bare key a signature verifier), never a row.
+    // (Keyed by its service-crate path since backlog 36c354e5 moved it.)
     (
-        "claims.rs",
+        "epigraph-service/src/claims_read.rs",
         "verify_claim_report",
         &["AgentRepository::key_kind_of_public_key"],
     ),
@@ -1299,6 +1317,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `record_source_digest` (#1241: migration 377's set-once
     // `papers.source_digest` on the row this transaction got or created, row security admitting
     // only a row the session reads; it returns a digest, never claim content).
+    //
+    // write: `epigraph_ingest_executor::record_caller_authorship` (backlog 261a3bba): the
+    // ingesting agent's `AUTHORED` edge onto each claim this walk created, on the same stamped
+    // transaction, by the id `persist_planned_claim` returned; it returns a count, no rows.
     (
         "ingestion.rs",
         "walk_document",
@@ -1323,6 +1345,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
+            "epigraph_ingest_executor::record_caller_authorship",
             "ingest_plan_for_scope",
             "label_resolved_claim",
             "persist_planned_claim",
@@ -1424,25 +1447,57 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "workflow_authority::record_workflow_write",
         ],
     ),
-    // write: `EdgeRepository::create_if_not_exists_signed_conn`,
-    // `EdgeRepository::create_symmetric_if_absent_oriented_signed_conn`; opener:
+    // The batch twin of `do_link_epistemic` (backlog 2ab4d695): opener:
+    // `claim_helper::begin_author_stamped_tx`; stamped: `screen_compound_target`
+    // (the compound-target decomposition test, on the author-stamped transaction,
+    // over the text the fn already read through the viewer). Its endpoint reads
+    // take the viewer.
+    (
+        "batch_link_epistemic.rs",
+        "batch_link_epistemic",
+        &[
+            "claim_helper::begin_author_stamped_tx",
+            "screen_compound_target",
+        ],
+    ),
+    // One batch row, the same steps as `do_link_epistemic`: write:
+    // `upsert_link_edge`; authority: `EdgeRepository::owned_by_session`; audit:
+    // `announce_link_edge`. The wire and the refold take the viewer.
+    (
+        "batch_link_epistemic.rs",
+        "write_row",
+        &[
+            "EdgeRepository::owned_by_session",
+            "announce_link_edge",
+            "upsert_link_edge",
+        ],
+    ),
+    // write: `upsert_link_edge` (`EdgeRepository::create_if_not_exists_signed_conn`,
+    // `EdgeRepository::create_symmetric_if_absent_oriented_signed_conn`); opener:
     // `claim_helper::begin_author_stamped_tx`; authority: `EdgeRepository::owned_by_session`;
-    // stamped: `EdgeRepository::is_in_force`, `contradiction_guard::decide` (backlog b4c2fc2f:
+    // stamped: `screen_compound_target` (`contradiction_guard::decide`, backlog b4c2fc2f:
     // the compound-target decomposition test for a `contradicts` / `refutes` edge, read on the
     // author-stamped transaction before any write; the text it screens is the target the caller
-    // already read through the viewer); audit: `EventRepository::publish_or_log_conn`.
+    // already read through the viewer); audit: `announce_link_edge`
+    // (`EventRepository::publish_or_log_conn`).
     (
         "link_epistemic.rs",
         "do_link_epistemic",
         &[
-            "EdgeRepository::create_if_not_exists_signed_conn",
-            "EdgeRepository::create_symmetric_if_absent_oriented_signed_conn",
-            "EdgeRepository::is_in_force",
             "EdgeRepository::owned_by_session",
-            "EventRepository::publish_or_log_conn",
+            "announce_link_edge",
             "claim_helper::begin_author_stamped_tx",
-            "contradiction_guard::decide",
+            "screen_compound_target",
+            "upsert_link_edge",
         ],
+    ),
+    // stamped: `EdgeRepository::is_in_force`, a boolean about the edge the caller just
+    // wrote or found, read under a rolled-back savepoint of its author-stamped
+    // transaction (the belief-wiring step `link_epistemic` and `batch_link_epistemic` share).
+    (
+        "link_epistemic.rs",
+        "wire_link_belief",
+        &["EdgeRepository::is_in_force"],
     ),
     // write: `EdgeRepository::create_if_not_exists_signed_conn`,
     // `EdgeRepository::create_symmetric_if_absent_returning_signed_conn` (the symmetric
@@ -1638,10 +1693,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "author_write_authority",
         &["Viewer::resolve"],
     ),
-    // write: `emit_verb_edge_best_effort`.
+    // write: `emit_verb_edge_best_effort` (the AUTHORED edge, with the novelty
+    // gate's telemetry since backlog c9e81bb0; `create_claim_idempotent` now
+    // delegates here).
     (
         "src/claim_helper.rs",
-        "create_claim_idempotent",
+        "create_claim_idempotent_gated",
         &["emit_verb_edge_best_effort"],
     ),
     // write: `ClaimRepository::update_truth_value_conn`.
@@ -1697,8 +1754,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "require_authority_over",
         &["WorkflowRepository::head_by_canonical"],
     ),
-    // opener: `claim_helper::begin_author_stamped_tx`; authority:
-    // `admin_borrowed_server_identity`, `claims::require_owner_or_admin`.
+    // opener: `claim_helper::begin_author_stamped_tx`, and on the `claims:admin` borrow
+    // `epigraph_db::stamp_borrow_actor`, which names the caller on the borrowed transaction it
+    // just opened (a transaction-local setting; it reads back only that setting, no content);
+    // authority: `admin_borrowed_server_identity`, `claims::require_owner_or_admin`.
     (
         "supersede.rs",
         "begin_claim_act",
@@ -1708,6 +1767,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
             "claim_helper::begin_author_stamped_tx",
             "claims::require_owner_or_admin",
+            "epigraph_db::stamp_borrow_actor",
+        ],
+    ),
+    // write: `ClaimRepository::retract_act_conn`, on the act's stamped transaction, whose row
+    // security decides write authority (the caller's stamp, or the server agent's on the
+    // `claims:admin` borrow), as for supersede and mark_duplicate; maintenance:
+    // `admin_session_or_deferral` (the `retraction` cause, recorded on the same transaction).
+    (
+        "supersede.rs",
+        "retract_claim",
+        &[
+            "ClaimRepository::retract_act_conn",
+            "admin_session_or_deferral",
         ],
     ),
     // write: `ClaimRepository::mark_duplicate_act_attributed_conn`; maintenance:
@@ -1814,6 +1886,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "PersonTeamGroupRepository::my_groups_conn",
             "PersonTeamGroupRepository::my_invitations_conn",
+        ],
+    ),
+    // write: `visibility_act::narrow_claims` (396's definer, on the stamped transaction: it
+    // classifies against the session's own readable groups and principal); opener:
+    // `claim_helper::begin_author_stamped_tx`.
+    (
+        "visibility.rs",
+        "narrow_claims",
+        &[
+            "claim_helper::begin_author_stamped_tx",
+            "visibility_act::narrow_claims",
         ],
     ),
     // opener: `claim_helper::begin_author_stamped_tx`.
@@ -1980,6 +2063,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "workflow_ingest.rs",
         "improve_workflow_hierarchy_via_pool",
         &["WorkflowRepository::max_generation_by_canonical"],
+    ),
+    // opener: `claim_helper::begin_caller_workflow_tx`, the caller's own stamp, rolled back
+    // after the read. authority: `epigraph_ingest_executor::lineage_name_taken_conn`, whether
+    // the ingest's canonical_name already names a lineage (a stamped head lookup and the
+    // hidden-rows boolean), read so an ingest that cannot match sends no goal text to the
+    // embedder (backlog 1e56802f); it answers one boolean and reports nothing. The match
+    // itself is `workflows::matching_workflow`, handed the viewer.
+    (
+        "workflow_ingest.rs",
+        "ingest_goal_match",
+        &[
+            "claim_helper::begin_caller_workflow_tx",
+            "epigraph_ingest_executor::lineage_name_taken_conn",
+        ],
     ),
     // stamped: `WorkflowRepository::max_generation_by_canonical`, on the caller's `read_as`
     // (a server with no ScopedPool is refused there; backlog 4cbd4192 removed the raw-pool

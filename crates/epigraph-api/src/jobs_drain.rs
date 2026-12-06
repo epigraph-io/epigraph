@@ -78,8 +78,10 @@ pub const DEFAULT_MAX_RUNTIME: Duration = Duration::from_secs(50 * 60);
 ///
 /// # The embedding handler is registered CONDITIONALLY
 ///
-/// `embedding_generation`, which `unseal-commit` enqueues once per restored
-/// claim, is registered only when the provider OWNS `claims.embedding`
+/// `embedding_generation` is enqueued for EVERY new claim that commits
+/// without a vector (migration 375's outbox trigger, `claims_enqueue_embedding`)
+/// and once per restored claim by `unseal-commit`. It is registered only when
+/// the provider OWNS `claims.embedding`
 /// ([`EmbeddingProviderKind::may_restore_claim_embeddings`]). The provider
 /// chain falls through to a mock without failing, which is correct for a query
 /// path and destructive for a write path: an unconditional registration would
@@ -87,9 +89,15 @@ pub const DEFAULT_MAX_RUNTIME: Duration = Duration::from_secs(50 * 60);
 /// configured. Declining leaves the jobs pending, and every run reports them
 /// and exits [`EXIT_PENDING_UNREGISTERED`] until a run that registers the type
 /// drains them or an operator cancels them (`drain_jobs --cancel-pending
-/// embedding_generation`, [`drain_cancelling`]). The claims keep a NULL
-/// `claims.embedding` until `embed_backfill` runs with an owning provider;
-/// `epigraph-cli reembed` does not restore them (it writes `embedding_3072`).
+/// embedding_generation`, [`drain_cancelling`]). Since 375 such jobs arrive
+/// with every claim write, so on an instance whose provider does not own the
+/// column that is not a one-off clean-up: its drain must pass
+/// `--cancel-pending embedding_generation` on EVERY run (in the unit's
+/// command line), or every run exits 4. (On an instance whose provider owns the
+/// column the flag is refused, exit 1: the type has a handler there.) The
+/// claims keep a NULL `claims.embedding` until `embed_backfill` runs with an
+/// owning provider; `epigraph-cli reembed` does not restore them (it writes
+/// `embedding_3072`).
 ///
 /// # The privatization handlers are registered together
 ///
@@ -185,13 +193,16 @@ pub struct DrainReport {
     /// Pending jobs of a type this run has NO handler for, counted per type at
     /// the end of the run. The drain never claims them, so they wait until a
     /// run registers their type (an `embedding_generation` job on an instance
-    /// whose embedding provider may not write `claims.embedding`, or a type no
-    /// handler exists for at all). Empty when there are none.
+    /// whose embedding provider may not write `claims.embedding`, which since
+    /// migration 375 every new claim enqueues, or a type no handler exists for
+    /// at all). A type named in `--cancel-pending` is not counted. Empty when
+    /// there are none.
     pub pending_unregistered: BTreeMap<String, i64>,
     /// Pending jobs this run CANCELLED because the operator named their type
     /// in `--cancel-pending` ([`drain_cancelling`]), per type. Each such type
-    /// had no handler in this run. Empty when none were named or none were
-    /// pending.
+    /// had no handler in this run. The sum of the cancel at the start of the
+    /// run and the one before the end-of-run count. Empty when none were named
+    /// or none were pending.
     pub cancelled_unregistered: BTreeMap<String, i64>,
     /// Privatization plans in `applying` or `reverting` that no pending or
     /// running apply or revert job names, read at the end of the run
@@ -318,10 +329,17 @@ pub async fn drain(
 /// instance that will never register a type, such as `embedding_generation`
 /// where the embedding provider may not write `claims.embedding`: without it
 /// those rows keep every run at exit 4 and only raw SQL on `jobs` clears them.
-/// The cancelled rows end `cancelled` with [`CANCELLED_UNREGISTERED_MESSAGE`]
-/// and are counted in [`DrainReport::cancelled_unregistered`];
-/// `pending_unregistered` is counted after the cancel, so a run that cancels
-/// the only such type exits 0 (or 3).
+/// For `embedding_generation` such an instance passes it on EVERY run, not
+/// once: migration 375's outbox trigger enqueues one job per new claim, so the
+/// pending set refills between runs.
+/// The cancel runs TWICE, at the start of the run and again just before the
+/// end-of-run count, because claims keep committing during a run (each with
+/// its job). The cancelled rows end `cancelled` with
+/// [`CANCELLED_UNREGISTERED_MESSAGE`] and are counted, both passes summed, in
+/// [`DrainReport::cancelled_unregistered`]. `pending_unregistered` does not
+/// count the named types at all, so a run that cancels the only such type
+/// exits 0 (or 3) even when a job of it commits after the second cancel; that
+/// job is cancelled by the next run.
 ///
 /// # Errors
 /// `JobError::PermanentFailure`, before ANY write (no reap, no cancel), when a
@@ -465,9 +483,29 @@ pub async fn drain_cancelling(
              finish it; abort it, then revert it"
         );
     }
-    report.pending_unregistered = queue
-        .count_pending_by_type_outside(&report.registered)
-        .await?;
+    if !cancel.is_empty() {
+        // AGAIN, just before the count. Since 375 a claim that commits during
+        // the run (a run can last `max_runtime`) leaves a fresh pending
+        // `embedding_generation` job; cancelled only at the start, it would be
+        // counted below and the run would exit 4 with the flag set.
+        for (job_type, n) in queue
+            .cancel_pending_of_types(cancel, CANCELLED_UNREGISTERED_MESSAGE)
+            .await?
+        {
+            *report.cancelled_unregistered.entry(job_type).or_default() += n;
+        }
+    }
+    // The named types are left out of the count as well: the operator said
+    // this instance does not handle them, so a job of one that commits between
+    // the cancel above and this read is not a reason to exit 4. The next run's
+    // cancel takes it.
+    let not_counted: Vec<String> = report
+        .registered
+        .iter()
+        .chain(cancel.iter())
+        .cloned()
+        .collect();
+    report.pending_unregistered = queue.count_pending_by_type_outside(&not_counted).await?;
     if !report.pending_unregistered.is_empty() {
         tracing::warn!(
             pending_unregistered = ?report.pending_unregistered,

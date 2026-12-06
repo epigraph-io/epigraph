@@ -61,19 +61,25 @@ echo "### serialized on advisory lock 918273645"
 echo "### $(q "SELECT 'config: ' || CASE WHEN EXISTS(SELECT 1 FROM pg_policy WHERE polname='claims_privacy') THEN 'B (prod-faithful)' ELSE 'A (clean series)' END")"
 q "TRUNCATE claims, evidence, edges, reasoning_traces, mass_functions, claim_frames, recall_events, challenges, events, workflows CASCADE;" >/dev/null 2>&1
 
+# store_workflow and add_step write, so they run on the AUTHENTICATED listener
+# with a writer bearer (auth-lib.sh); the unauthenticated one is read-only.
+# shellcheck source=auth-lib.sh
+. "$E2E/auth-lib.sh"
+e2e_auth_init "$LABEL"
+
 rm -f "$SOCK"
-DATABASE_URL="$E2E_APP_DSN" OPENAI_API_KEY="$OPENAI_API_KEY" RUST_LOG=warn "$BIN" \
+DATABASE_URL="$E2E_APP_DSN" OPENAI_API_KEY="$OPENAI_API_KEY" RUST_LOG=warn e2e_writer_exec "$BIN" \
   --agent-key "$E2E_AGENT_KEY" \
-  --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} > "$E2E/embed.$LABEL.log" 2>&1 &
+  --listen "unix:$SOCK" > "$E2E/embed.$LABEL.log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null; release_lock' EXIT
 for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 1; done
 [ -S "$SOCK" ] || { echo "FAIL: socket never appeared"; tail -20 "$E2E/embed.$LABEL.log"; exit 1; }
 
-call() { curl -s --unix-socket "$SOCK" "${H[@]}" -H "mcp-session-id: $SID" \
+call() { curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -H "mcp-session-id: $SID" \
            -X POST http://localhost/mcp -d "$1" | grep '^data: {' | tail -1; }
 
-curl -s --unix-socket "$SOCK" "${H[@]}" -X POST http://localhost/mcp -D "$E2E/eh.$LABEL" -o /dev/null \
+curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -X POST http://localhost/mcp -D "$E2E/eh.$LABEL" -o /dev/null \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"embed-probe","version":"1"}}}'
 SID=$(grep -i '^mcp-session-id:' "$E2E/eh.$LABEL" | tr -d '\r' | cut -d' ' -f2)
 call '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
@@ -106,9 +112,10 @@ q "SELECT 'author_is_system_agent=' ||
           (SELECT count(*) FROM claims WHERE 'workflow_step' = ANY(labels) AND embedding IS NOT NULL)
        || ' all_claims=' || (SELECT count(*) FROM claims)
        || ' all_embedded=' || (SELECT count(*) FROM claims WHERE embedding IS NOT NULL)"
-echo "--- author of the step claims vs the MCP server's own agent ---"
+echo "--- author of the step claims vs the writer (the bearer's agent) ---"
 q "SELECT DISTINCT 'step author group=' || COALESCE(c.owner_group_id::text,'NULL')
      FROM claims c WHERE 'workflow_step' = ANY(c.labels)"
+echo "writer group=${E2E_WRITER_GROUP:-n/a (unauthenticated listener)}"
 echo "=== WARN / refusal lines ==="
 grep -iE "42501|row-level|scoped_write|refus|embedding" "$E2E/embed.$LABEL.log" | tail -12
 echo "(no lines above = no embedding failure was warned)"

@@ -101,6 +101,7 @@ async fn ingest_extraction(
             extraction,
             tenancy: Some(tenancy),
             embed: None,
+            force_new: None,
         },
         token,
     )

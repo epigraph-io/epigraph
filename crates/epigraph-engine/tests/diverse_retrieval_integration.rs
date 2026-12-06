@@ -557,8 +557,9 @@ async fn paragraph_only_filter_excludes_non_paragraph_claims(pool: PgPool) {
 }
 
 /// The theme-coverage probe FAILS OPEN: when the probe statement errors (here
-/// forced by renaming the column only the probe and the candidate query read,
-/// after a control run proves the fixture is covered), the pipeline returns
+/// forced by renaming a column the probe and the candidate query read and the
+/// theme shortlist does not, after a control run proves the fixture is
+/// covered), the pipeline returns
 /// `Ok(vec![])` — the caller's flat-fallback signal — instead of propagating
 /// the error and failing a request that flat retrieval can still answer.
 #[sqlx::test(migrations = "../../migrations")]
@@ -597,12 +598,14 @@ async fn coverage_probe_failure_falls_back_instead_of_erroring(pool: PgPool) {
         "control: a fully covered neighbourhood must run diverse selection"
     );
 
-    // Break ONLY the probe: the theme lookup reads `claim_themes`, and the
-    // probe is the first statement to touch `claims.theme_id`.
-    sqlx::query("ALTER TABLE claims RENAME COLUMN theme_id TO theme_id_unavailable")
+    // Break ONLY the probe: the theme shortlist reads `claim_themes` and its
+    // members' `theme_id` and tenancy (backlog 408e1f7a's per-viewer centroid
+    // test), never a claim's embedding, and the probe is the first statement
+    // to touch `claims.embedding`.
+    sqlx::query("ALTER TABLE claims RENAME COLUMN embedding TO embedding_unavailable")
         .execute(&pool)
         .await
-        .expect("rename theme_id");
+        .expect("rename embedding");
 
     let result = run_diverse_pipeline(&pool, &viewer, &query, config()).await;
     match result {

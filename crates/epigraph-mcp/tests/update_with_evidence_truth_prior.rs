@@ -26,14 +26,17 @@
 //!
 //! # How expected values are computed
 //!
-//! The evidence BBA's mass is `strength` times the evidence-type weight of the
-//! served calibration (`CalibrationConfig::cached()`: `CALIBRATION_PATH`, else
-//! the compiled-in copy; backlog d83b998a). So the tool-level tests read
-//! the evidence BBA this call STORED and compute the expected result from it
-//! with [`dempster`], a three-line binary Dempster's rule written out here, not
-//! borrowed from the code under test. The combine-time discount of an
-//! `empirical` BBA is 1.0 under the repo calibration, and the seed is exempt
-//! (reliability 1.0, pinned in `truth_value_seed_is_written_once`).
+//! The evidence BBA is stored as `m = strength` and discounted once, at the
+//! fold, by the served calibration weight of its stored `evidence_type`
+//! (`CalibrationConfig::cached()`: `CALIBRATION_PATH`, else the compiled-in
+//! copy; backlog d83b998a). Since backlog 331f7e57 that type is
+//! `agent_assessment` (the caller's strength is its own number), whatever
+//! `evidence_type` the call declares. So the tool-level tests read the evidence
+//! BBA this call STORED, apply that one discount ([`evidence_bba`]), and compute
+//! the expected result with [`dempster`], a three-line binary Dempster's rule
+//! written out here, not borrowed from the code under test. The seed is exempt
+//! (reliability 1.0, pinned in `truth_value_seed_is_written_once`), as is a
+//! fixture's `empirical` BBA (weight 1.0 under the repo calibration).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -166,11 +169,13 @@ fn as_bba(masses: &serde_json::Value) -> Bba {
     )
 }
 
-/// The BBA `update_with_evidence` stored for the evidence row in `json`.
+/// The BBA `update_with_evidence` stored for the evidence row in `json`, as
+/// the fold reads it: Shafer-discounted once by the served weight of its
+/// stored `evidence_type`.
 async fn evidence_bba(pool: &sqlx::PgPool, json: &serde_json::Value) -> Bba {
     let evidence_id = parse_uuid_field(json, "evidence_id");
-    let masses: serde_json::Value =
-        sqlx::query_scalar("SELECT masses FROM mass_functions WHERE evidence_id = $1")
+    let (masses, evidence_type): (serde_json::Value, Option<String>) =
+        sqlx::query_as("SELECT masses, evidence_type FROM mass_functions WHERE evidence_id = $1")
             .bind(evidence_id)
             .fetch_one(pool)
             .await
@@ -180,7 +185,13 @@ async fn evidence_bba(pool: &sqlx::PgPool, json: &serde_json::Value) -> Bba {
         m.0 + m.1 > 0.0 && m.2 > 0.0,
         "fixture: a simple-support evidence BBA, got {masses}"
     );
-    m
+    assert_eq!(
+        evidence_type.as_deref(),
+        Some(epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE),
+        "the caller's strength is stored as an agent assessment"
+    );
+    let w = epigraph_engine::calibration::agent_assessment_weight();
+    (m.0 * w, m.1 * w, 1.0 - (m.0 + m.1) * w)
 }
 
 async fn author_of(pool: &sqlx::PgPool, claim_id: Uuid) -> Uuid {

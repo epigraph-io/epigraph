@@ -83,6 +83,29 @@ pub struct BeliefResponse {
     pub mass_function_count: i64,
 }
 
+// ---- GET /api/v1/claims/:id/belief/lensed (backlog a4fc9750) -----------------
+
+/// A reader-selected lens: a frame and a perspective. Serialised as the
+/// query of the lensed belief read.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Lens {
+    pub frame_id: Uuid,
+    pub perspective_id: Uuid,
+}
+
+/// `GET /api/v1/claims/:id/belief/lensed` (`belief.rs` `get_lensed_belief`):
+/// the claim's belief recomputed on read under the lens, from the BBAs the
+/// reader can trace. Nothing upstream is written by it.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct LensedBeliefResponse {
+    pub claim_id: Uuid,
+    pub frame_id: Uuid,
+    pub perspective_id: Uuid,
+    pub belief: f64,
+    pub plausibility: f64,
+    pub pignistic_prob: f64,
+}
+
 // ---- GET /api/v1/claims/:id/ego (plan §2.2) ----------------------------------
 
 /// Depth-1, hydrated, degree-capped neighbourhood.

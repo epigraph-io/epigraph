@@ -1,5 +1,5 @@
 //! A compound's belief, derived per viewer from its visible leaves
-//! (atom-level belief program, SPEC §2.2, §3.2, §3.3, §3.6, §7.1, §8).
+//! (atom-level belief program).
 //!
 //! A compound carries no evidence of its own: its belief is the query "every
 //! one of my leaves holds", answered by R-DEP
@@ -8,14 +8,16 @@
 //!
 //! 1. the viewer-spliced leaf closure of each compound (PR-2), so a mid node
 //!    is derived over its own flattened leaves and a hidden leaf is simply
-//!    not there (SPEC §8 T1: no field counts it);
+//!    not there (no field counts it, so a view never reveals that a hidden
+//!    leaf exists);
 //! 2. ONE batched [`atom_axiom_rows`] read in [`AxiomMode::Display`] under the
 //!    lens, the same rows each leaf's own fold reads (D11), partitioned into
 //!    items ONCE for the batch by the canonical item key, so a compound's
 //!    items never depend on which other compounds share the batch;
 //! 3. for a leaf with no AEF input but a kept cache, one `legacy:<atom>`
 //!    pseudo-item built from the cache interval;
-//! 4. the compound's `not_all` valuation (SPEC §3.6): its own unmoved
+//! 4. the compound's `not_all` valuation (refutation of the compound as a
+//!    whole, mass on "not every leaf holds"): its own unmoved
 //!    refutation rows and the live refuting edges into it, minus an edge
 //!    whose source shares a visible leaf with the compound and an edge whose
 //!    source already refutes one of its visible leaves through a wired edge
@@ -102,7 +104,8 @@ impl AtomInputs {
         })
     }
 
-    /// The leaf's state for the readiness predicates (SPEC §7.1).
+    /// The leaf's state for the readiness predicates (P1 evidenced, P2
+    /// ready).
     fn state(&self, atom: Uuid) -> LeafState {
         if self.rows.contains_key(&atom) {
             LeafState::Axiom
@@ -198,7 +201,8 @@ fn legacy_open_world(c: &AtomCache) -> f64 {
         .clamp(0.0, (1.0 - c.plausibility).max(0.0))
 }
 
-/// The `legacy:<atom>` pseudo-item of a leaf served from its cache (SPEC §3.3).
+/// The `legacy:<atom>` pseudo-item of a leaf served from its cache, so a leaf
+/// with no AEF input still enters the conjunction at the value it is served.
 ///
 /// The served measures exclude `~` from Pl (`measures::plausibility` sums
 /// positive focal elements only), so a cache's 1 − Pl is m(F) + m(`~`). The
@@ -419,7 +423,7 @@ struct Served {
     approximate: bool,
 }
 
-/// The single-negative-sibling closed form (SPEC §3.3): drop the edge's own
+/// The single-negative-sibling closed form: drop the edge's own
 /// frozen BBA from its target, run R-DEP, and meet the pair through the
 /// closed form. `None` when it cannot be evaluated exactly (over the cap, or
 /// a total conflict the closed form cannot meet).
@@ -463,8 +467,9 @@ fn one_sibling(
     }))
 }
 
-/// The Fréchet envelope of the leaves' marginals (SPEC §3.3, R-FRE), met by
-/// the compound's `not_all` valuation of mass `m` (SPEC §3.6).
+/// The Fréchet envelope of the leaves' marginals (R-FRE: the bounds that hold
+/// whatever the dependence between leaves), met by the compound's `not_all`
+/// valuation of mass `m`.
 ///
 /// For any coupling of the marginals, the valuation's closed form (ow = 0)
 /// gives Bel' = Bel·s(Bel), Pl' = Pl·s(Bel) and NR' = NR·s(Bel), with
@@ -533,7 +538,8 @@ fn serve(
     let contested = !siblings.is_empty();
     let r = if contested {
         // Two or more negative siblings (or one the closed form cannot meet):
-        // the Fréchet envelope only (SPEC §3.3), met by `not_all`.
+        // no closed form, so the dependence-free Fréchet envelope only, met
+        // by `not_all`.
         envelope_with_not_all(leaves, &q.items, m)?
     } else {
         conj(leaves, &q.items, m)?
@@ -549,7 +555,8 @@ fn serve(
 
 // ── not_all ─────────────────────────────────────────────────────────────────
 
-/// Each compound's own-row refutation masses (SPEC §3.6), per item key (the
+/// Each compound's own-row refutation masses (its `not_all` sources), per
+/// item key (the
 /// max within a key), as the viewer sees them.
 ///
 /// Every visible row of the compound that is evidence about it (not an
@@ -565,7 +572,7 @@ fn serve(
 /// leaves (`closures`), so the conjunction already reads it there. A citation
 /// on another compound's leaf moves nothing off this one, and a citation that
 /// carried only the support side (a mixed row decided "supports") leaves the
-/// f on the compound (SPEC §5.3).
+/// f on the compound.
 async fn own_row_valuations(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -612,7 +619,7 @@ async fn own_row_valuations(
 
 // ── entry points ────────────────────────────────────────────────────────────
 
-/// Each requested atom's [`LeafState`] as `viewer` sees it (SPEC §7.1): P1
+/// Each requested atom's [`LeafState`] as `viewer` sees it: P1
 /// (`Axiom`) when a visible AEF input row exists, else `Legacy` when it is not
 /// a compound and keeps a cache, else `Unproven`. An id the viewer cannot
 /// read is absent; a compound is never `Legacy`.
@@ -634,7 +641,7 @@ pub async fn leaf_states_batch(
     Ok(visible.iter().map(|&id| (id, inputs.state(id))).collect())
 }
 
-/// P2 for each requested compound the viewer can read (SPEC §7.1): no leaf
+/// P2 for each requested compound the viewer can read: no leaf
 /// the viewer can see is served `Legacy`. A non-compound id is absent.
 ///
 /// # Errors
@@ -710,7 +717,7 @@ pub async fn atom_belief_view_batch(
 }
 
 /// The derived [`BeliefView`] of each requested compound the viewer can read,
-/// under the lens `ctx` (SPEC §3.2, §3.3, §3.5, §3.6). Any other id is
+/// under the lens `ctx`. Any other id is
 /// absent (a procedural tree keeps today's behaviour).
 ///
 /// * Non-spine: `Basis::Derived`, R-DEP over the viewer's visible flattened
@@ -734,7 +741,8 @@ pub async fn derive_compound_belief_batch(
 /// [`derive_compound_belief_batch`] without the `not_all` valuation: the
 /// same leaves, items, sibling edges and spine profiles, with no refutation
 /// of the whole read (`not_all` is [`NotAll::NONE`]). This is stage (c) of a
-/// compound's drift decomposition (SPEC §10.4), the conjunction before its
+/// compound's drift decomposition (the shadow report's telescoping stages
+/// from the legacy value to the derived one), the conjunction before its
 /// `not_all`; it is never a value to serve.
 ///
 /// # Errors
@@ -1002,8 +1010,10 @@ fn summary(mut values: Vec<f64>) -> Summary3 {
     }
 }
 
-/// A spine compound's profile (SPEC §2.2): each visible leaf queried alone,
-/// summarized, with the Fréchet envelope served as its interval.
+/// A spine compound's profile (level 0 or 1, where a conjunction has Bel ≈ 0
+/// by construction, or over the visible-leaf cap, past the exact
+/// conjunction): each visible leaf queried alone, summarized, with the
+/// Fréchet envelope served as its interval.
 fn profile_view(
     id: Uuid,
     leaves: &[Uuid],

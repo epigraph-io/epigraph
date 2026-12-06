@@ -25,6 +25,11 @@
 //! is left to it (`left_to_replay` in the report; not a failure).
 //! Clusters whose wording differs are only reported, never collapsed.
 //!
+//! A pair an operator un-marked (`unmark_duplicate`) is still joined by its
+//! retracted identity edge. The sweep never collapses one claim of such a
+//! pair onto the other. The report counts these pairs in `skipped_unmarked`,
+//! in a dry run too.
+//!
 //! DRY RUN BY DEFAULT: without `--apply` it lists the clusters and writes
 //! nothing.
 //!

@@ -201,6 +201,14 @@ pub fn embedding_service_from_env() -> (
 /// written inline during the provider round trip; the job then completes as
 /// a skip (`EmbeddingJobError::AlreadyEmbedded`) instead of overwriting it.
 ///
+/// # An opted-out plan is skipped, not embedded (backlog ef753ae9)
+///
+/// `embedding_declined` answers `true` for a claim of a workflow plan ingested
+/// with `embed: false` (`workflows.embed_opt_out`); the handler completes the
+/// job as an `embed_opt_out` skip before reading the text, so the plan never
+/// reaches the provider. Migration 375's trigger enqueues those jobs because
+/// it cannot see the opt-out.
+///
 /// [`ClaimRepository::claim_text_for_embedding`]: epigraph_db::ClaimRepository::claim_text_for_embedding
 /// [`ClaimRepository::store_embedding_if_unsealed_and_missing`]: epigraph_db::ClaimRepository::store_embedding_if_unsealed_and_missing
 ///
@@ -288,6 +296,30 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
             epigraph_db::visibility::SystemReason::EmbeddingBackfill,
         );
         epigraph_db::ClaimRepository::claim_has_embedding(&mut *conn, &bypass, claim_id)
+            .await
+            .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
+                message: e.to_string(),
+            })
+    }
+
+    async fn embedding_declined(
+        &self,
+        claim_id: uuid::Uuid,
+    ) -> Result<bool, epigraph_jobs::EmbeddingJobError> {
+        let (mut conn, lease) = self
+            .scoped
+            .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+            .await
+            .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
+                message: format!("no maintenance connection: {e}"),
+            })?;
+        let bypass = epigraph_db::visibility::Viewer::system(
+            &lease,
+            epigraph_db::visibility::SystemReason::EmbeddingBackfill,
+        );
+        // The plan of an `embed: false` workflow (backlog ef753ae9): 375's
+        // trigger enqueued its job without reading the opt-out.
+        epigraph_db::ClaimRepository::claim_in_embed_opted_out_plan(&mut *conn, &bypass, claim_id)
             .await
             .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
                 message: e.to_string(),

@@ -180,6 +180,51 @@ impl VisibilityActOutcome {
     }
 }
 
+/// Where [`ClaimRepository::narrow_conn`] takes a claim (migration 396).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowTo {
+    /// Leave public: `('group', owner)`, keeping the owner group. The inverse
+    /// of `publicize_claims`.
+    Group,
+    /// Leave a team: `('group', home)`, the caller's home group. The inverse
+    /// of `share_claims_with_team`.
+    Private,
+}
+
+impl NarrowTo {
+    /// `group` or `private`, as the request and the definer spell it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Group => "group",
+            Self::Private => "private",
+        }
+    }
+
+    /// `group` or `private` (trimmed, case-insensitive).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "group" => Some(Self::Group),
+            "private" => Some(Self::Private),
+            _ => None,
+        }
+    }
+}
+
+/// One claim's outcome from [`ClaimRepository::narrow_conn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrowOutcome {
+    /// The claim.
+    pub claim_id: Uuid,
+    /// `narrowed`.
+    pub outcome: String,
+    /// Readers the act removed (migration 396, `readers_losing`).
+    pub readers_losing: Option<i64>,
+    /// `no_reader_loses` or `undo_window`: why the app was allowed to narrow.
+    pub admitted_by: Option<String>,
+}
+
 /// The refusal the act named `act` (`publicize_claims` /
 /// `share_claims_with_team`) answers for this classification, worded and
 /// kinded exactly as the act's own (`not_found` first, as a missing claim);
@@ -294,6 +339,60 @@ fn outcomes_or_refusal(
         .collect())
 }
 
+/// The refusal for a narrowing's classification, or its outcomes when every
+/// claim was narrowed. As [`outcomes_or_refusal`]: `not_found` first, as a
+/// missing claim; then every refused claim with its reason, and the readers
+/// it would remove where the definer counted them.
+fn narrow_outcomes_or_refusal(
+    rows: Vec<(Uuid, String, Option<i64>, Option<String>)>,
+) -> Result<Vec<NarrowOutcome>, DbError> {
+    if let Some((id, ..)) = rows.iter().find(|(_, o, ..)| o == "not_found") {
+        return Err(DbError::NotFound {
+            entity: "claim".to_string(),
+            id: *id,
+        });
+    }
+    let refused: Vec<&(Uuid, String, Option<i64>, Option<String>)> =
+        rows.iter().filter(|(_, o, ..)| o != "narrowed").collect();
+    if !refused.is_empty() {
+        let state_only = refused.iter().all(|(_, o, ..)| {
+            matches!(
+                o.as_str(),
+                "refused_not_narrowable" | "refused_sealed" | "refused_no_home"
+            )
+        });
+        let detail = refused
+            .iter()
+            .map(|(id, o, losing, _)| match losing {
+                Some(n) if *n > 0 => {
+                    format!("{id}: {} ({n} reader(s) would lose it)", refusal_text(o))
+                }
+                _ => format!("{id}: {}", refusal_text(o)),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(DbError::Refused {
+            kind: if state_only {
+                RefusalKind::State
+            } else {
+                RefusalKind::Authority
+            },
+            message: format!("narrow_claims: refused, and nothing was changed ({detail})"),
+        });
+    }
+    Ok(rows
+        .into_iter()
+        .map(
+            |(claim_id, outcome, readers_losing, admitted_by)| NarrowOutcome {
+                claim_id,
+                outcome,
+                readers_losing,
+                admitted_by,
+            },
+        )
+        .collect())
+}
+
 /// [`ClaimRepository::preview_publicize_conn`] (`share_into` `None`) or
 /// [`ClaimRepository::preview_share_with_team_conn`].
 async fn preview_conn(
@@ -376,6 +475,40 @@ fn refusal_text(outcome: &str) -> &'static str {
             "only a human moves existing work out of its group: you are an operated agent, and \
              an operated agent does not share or publish work on its own authority, whatever \
              memberships it holds; your human operator makes this call"
+        }
+        _ => narrow_refusal_text(outcome),
+    }
+}
+
+/// The refusals only `epigraph_narrow_claims` (migration 396) answers.
+fn narrow_refusal_text(outcome: &str) -> &'static str {
+    match outcome {
+        "refused_not_person" => {
+            "only a person narrows their own claims from the app: an operated agent or a service \
+             does not; the person makes this call"
+        }
+        "refused_not_own" => {
+            "the claim is not yours: you did not write it, and no agent you operate did"
+        }
+        "refused_no_home" => "you have no home group to take the claim private into",
+        "refused_not_narrowable" => {
+            "the claim is not in the state this narrowing leaves: `group` takes a PUBLIC claim \
+             back to its group, `private` takes a TEAM claim back to your home group (narrow a \
+             public claim to `group` first)"
+        }
+        "refused_not_member" => {
+            "you are not a live member of the group that owns the claim, so it would leave your \
+             own reach; an operator narrows it"
+        }
+        "refused_readers_losing" => {
+            "SHR11 narrowing: maintenance only: the act would remove current readers and it is \
+             not inside the undo window of your own publicize or share of this claim; an \
+             operator narrows it (epigraph-operator restrict-claims or regroup-claims)"
+        }
+        "refused_built_on" => {
+            "SHR13 built on: maintenance only: since your publicize or share, someone outside \
+             the audience the claim would narrow to has built on it (a BBA, challenge, edge or \
+             writer-owned row); an operator narrows it"
         }
         _ => "refused",
     }
@@ -846,6 +979,46 @@ impl ClaimRepository {
         .await
         .map_err(map_vis_error)?;
         outcomes_or_refusal("share_claims_with_team", rows, &["shared"])
+    }
+
+    /// Narrow the caller's OWN claims (migration 396,
+    /// `epigraph_narrow_claims`): `to` [`NarrowTo::Group`] takes public claims
+    /// back to their group, [`NarrowTo::Private`] takes team claims back to
+    /// the caller's home group. Admitted only for a person, only on its own
+    /// claims, and only when the act removes no current reader or falls
+    /// inside the undo window of the caller's own publicize or share of the
+    /// claim (and nobody outside the narrower audience has built on it since).
+    /// All or nothing; one `claim.narrowed` audit row.
+    ///
+    /// Nothing is refolded: a cached belief folded for a wider audience leaks
+    /// nothing to a narrower one, so no `epigraph_engine` step follows the
+    /// definer here.
+    ///
+    /// # Errors
+    /// `DbError::NotFound` for a claim the caller cannot read (as if missing);
+    /// `DbError::Refused` for the act's refusals with nothing changed:
+    /// `Authority` for `SHR11` (readers would lose it, outside the window),
+    /// `SHR13` (built on), not a person, not the caller's own claim, not a
+    /// member of its group; `State` for a claim not in the state the
+    /// narrowing leaves, a sealed claim, no home group, and `VIS04`; `Input`
+    /// for `VIS03`; `DbError::QueryFailed` for faults.
+    pub async fn narrow_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+        to: NarrowTo,
+        reason: &str,
+    ) -> Result<Vec<NarrowOutcome>, DbError> {
+        let rows = sqlx::query_as::<_, (Uuid, String, Option<i64>, Option<String>)>(
+            "SELECT claim_id, outcome, readers_losing, admitted_by \
+               FROM public.epigraph_narrow_claims($1, $2, $3)",
+        )
+        .bind(claim_ids)
+        .bind(to.as_str())
+        .bind(reason)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_vis_error)?;
+        narrow_outcomes_or_refusal(rows)
     }
 
     /// How `epigraph_publicize_claims` would classify each of `claim_ids` for

@@ -18,8 +18,9 @@
 #
 #   REVIEW  plan order under one transaction (report attribution), a SECOND
 #           store_workflow on a non-empty database, transactional event
-#           timestamps, a hidden axis frame inside the DS transaction, and a
-#           server agent revoked in its PERSONAL group but live in a team group
+#           timestamps, a hidden axis frame inside the DS transaction, and the
+#           caller AND the server agent revoked in their PERSONAL groups but
+#           live in a team group
 #           (warm session, a fresh MCP session, and a restarted process)
 #   BATCH F RECALL (#493): recall by a revoked principal does not revive it
 #
@@ -74,14 +75,23 @@ echo "### $(q "SELECT 'config: ' || CASE WHEN EXISTS(SELECT 1 FROM pg_policy WHE
 q "TRUNCATE claims, evidence, edges, reasoning_traces, mass_functions, claim_frames,
            recall_events, challenges, events, workflows, papers CASCADE;" >/dev/null 2>&1
 
+# Every arm writes, so the listener is the AUTHENTICATED one and each call
+# carries a writer bearer (auth-lib.sh): the unauthenticated listener is
+# read-only. The writer agent is the CALLER every arm below acts as (MA below
+# is read off a write, so it is whichever agent authors the writes); the
+# server agent only SIGNS them (`claims.signer_id`, SA in PERSONAL-REVOKED).
+# shellcheck source=auth-lib.sh
+. "$E2E/auth-lib.sh"
+e2e_auth_init "$LABEL"
+
 # Started by a function so the FRESH-PROCESS arm below can restart the server:
 # a restart is the only thing that empties the process-wide agent-id cell
 # (`SessionFactory`), so it is the only way to reach the provisioning call again.
 start_server() {
   rm -f "$SOCK"
-  DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn "$BIN" \
+  DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn e2e_writer_exec "$BIN" \
     --agent-key "$E2E_AGENT_KEY" \
-    --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} >> "$E2E/ue.$LABEL.log" 2>&1 &
+    --listen "unix:$SOCK" >> "$E2E/ue.$LABEL.log" 2>&1 &
   PID=$!
   for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 1; done
   [ -S "$SOCK" ] || { echo "FAIL: socket never appeared"; tail -20 "$E2E/ue.$LABEL.log"; exit 1; }
@@ -90,7 +100,7 @@ start_server() {
 start_server
 trap 'kill $PID 2>/dev/null; release_lock' EXIT
 
-call() { curl -s --unix-socket "$SOCK" "${H[@]}" -H "mcp-session-id: $SID" \
+call() { curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -H "mcp-session-id: $SID" \
            -X POST http://localhost/mcp -d "$1" | grep '^data: {' | tail -1; }
 tool() {  # $1 = tool name, $2 = JSON arguments
   call "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"
@@ -99,7 +109,7 @@ uuid_of() {  # $1 = response, $2 = JSON key
   echo "$1" | grep -oE "\"$2\\\\\": \\\\\"[0-9a-f-]{36}" | head -1 | grep -oE '[0-9a-f-]{36}'
 }
 
-curl -s --unix-socket "$SOCK" "${H[@]}" -X POST http://localhost/mcp -D "$E2E/ueh.$LABEL" -o /dev/null \
+curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -X POST http://localhost/mcp -D "$E2E/ueh.$LABEL" -o /dev/null \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"unit-e-probe","version":"1"}}}'
 SID=$(grep -i '^mcp-session-id:' "$E2E/ueh.$LABEL" | tr -d '\r' | cut -d' ' -f2)
 call '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
@@ -142,7 +152,7 @@ else
 fi
 
 echo
-echo "=== E2: link_epistemic supports (both endpoints the server agent's own) ==="
+echo "=== E2: link_epistemic supports (both endpoints the caller's own) ==="
 S1=$(tool submit_claim '{"content":"Unit E probe source claim for link_epistemic","methodology":"extraction","evidence_data":"probe","evidence_type":"empirical","confidence":0.8,"novelty_threshold":0.0}')
 S2=$(tool submit_claim '{"content":"Unit E probe target claim for link_epistemic","methodology":"extraction","evidence_data":"probe","evidence_type":"empirical","confidence":0.6,"novelty_threshold":0.0}')
 C1=$(uuid_of "$S1" claim_id); C2=$(uuid_of "$S2" claim_id)
@@ -181,7 +191,7 @@ if [ -n "$C4" ] && [ -n "$C5" ]; then
 fi
 
 echo
-echo "=== E1: consolidate_claims (the two claims above, both the server agent's own) ==="
+echo "=== E1: consolidate_claims (the two claims above, both the caller's own) ==="
 if [ -n "${C1:-}" ] && [ -n "${C2:-}" ]; then
   R=$(tool consolidate_claims "{\"source_claim_ids\":[\"$C1\",\"$C2\"],\"merged_content\":\"Unit E probe merged claim\",\"mode\":\"merge\",\"reason\":\"probe\"}")
   echo "$R" | tail -c 400; echo
@@ -296,7 +306,7 @@ echo
 echo "=== E1 PREFLIGHT: a detached ingest the author cannot write must be refused SYNCHRONOUSLY ==="
 # With wait:false ingest_document runs detached, so a refusal inside the task
 # reaches no caller.
-# With the server agent's memberships revoked, the synchronous preflight must
+# With the caller's memberships revoked, the synchronous preflight must
 # return an error and write NOTHING — not even the papers row — instead of
 # answering "queued" over a task that cannot write.
 MA=$(q "SELECT agent_id FROM claims WHERE content='Unit E register probe parent' LIMIT 1")
@@ -312,7 +322,7 @@ if [ -n "$MA" ]; then
           ||' membership='||(SELECT 'live='||count(*) FILTER (WHERE revoked_at IS NULL)||' revoked='||count(*) FILTER (WHERE revoked_at IS NOT NULL) FROM group_memberships WHERE agent_id='$MA')"
   q "UPDATE group_memberships SET revoked_at = NULL WHERE agent_id = '$MA'" >/dev/null
 else
-  echo "   SKIP: could not identify the server's own agent"
+  echo "   SKIP: could not identify the caller (the register probe parent was not written)"
 fi
 
 echo
@@ -418,59 +428,120 @@ q "INSERT INTO frames (name, description, hypotheses, visibility, owner_group_id
 ax_doc trg "ue_axis_hidden_$LABEL"
 
 echo
-echo "=== PERSONAL-REVOKED: server agent revoked in its PERSONAL group, live writer in a TEAM group ==="
+echo "=== PERSONAL-REVOKED: the caller AND the server agent revoked in their PERSONAL groups, both live in a TEAM group ==="
 # Hard constraint #3. Review measured personal:admin(revoked) -> (live) and +3/+4
-# claims committed by ingest_document_inline. Three arms, each ASSERTED:
-#   warm    the session that already resolved the agent;
-#   fresh   a NEW MCP session of the same process. Batch F F1: the HTTP
-#           transport builds a server per session, and before `SessionFactory`
-#           each one re-ran `ensure_personal_group` (the reviving 077 body);
-#   restart a NEW PROCESS, whose empty agent-id cell reaches the provisioning
-#           call again. Only migration 105 (refuse, never revive) covers it.
-# PASS for each = refused, personal still admin(revoked), +0 claims.
+# claims committed by ingest_document_inline. The reviving path is the SERVER
+# agent's provisioning (`Ctx::agent_id` -> `ensure_personal_group`): it runs
+# for the server agent whoever the caller is, once per PROCESS since
+# `SessionFactory`, and it refuses, never revives, since migration 105. On this
+# listener the caller is the writer bearer's agent, not the server agent, so
+# each arm revokes BOTH: the caller MA (read off its write) and the server agent
+# SA (read off that write's `claims.signer_id`, as probe-batch-h.sh does), and
+# asserts on both. Three arms:
+#   warm    the session that already resolved the server agent;
+#   fresh   a NEW MCP session of the same process. It must NOT reach the
+#           provisioning call again (Batch F F1: before `SessionFactory` each
+#           session re-ran `ensure_personal_group`, the reviving 077 body);
+#   restart a NEW PROCESS, whose empty agent-id cell MUST reach the
+#           provisioning call again. Only migration 105 covers it.
+# The caller's own write is refused at its preflight, BEFORE the server agent is
+# resolved, so in the fresh and restart arms a second, LIVE caller writes first
+# on a new session: its write resolves the signer, which is what reaches the
+# provisioning call. Whether that call ran is read off the server log: ctx.rs
+# warns "did not provision the server agent's personal group" when it refuses.
+# On an old binary's unauthenticated listener (E2E_UNAUTH_WRITES) SA = MA and
+# the caller's own write resolves the server agent, as before.
+# PASS for each = the caller refused, its personal still admin(revoked), +0
+# claims by it; AND the server agent's personal still revoked, with the
+# provisioning call reached exactly where the arm expects it.
 MA=$(q "SELECT agent_id FROM claims WHERE content='Unit E register probe parent' LIMIT 1")
+SA=$(q "SELECT signer_id FROM claims WHERE content='Unit E register probe parent' LIMIT 1")
+# Unsigned: on an old binary's unauthenticated listener the caller IS the server agent.
+[ -n "$SA" ] || { [ -z "$E2E_WRITER" ] && SA="$MA"; }
+PG=""; SPG=""; TG=""
 new_session() {
-  curl -s --unix-socket "$SOCK" "${H[@]}" -X POST http://localhost/mcp -D "$E2E/ueh.$LABEL.s2" -o /dev/null \
+  curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -X POST http://localhost/mcp -D "$E2E/ueh.$LABEL.s2" -o /dev/null \
     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"unit-e-probe-2","version":"1"}}}'
   SID=$(grep -i '^mcp-session-id:' "$E2E/ueh.$LABEL.s2" | tr -d '\r' | cut -d' ' -f2)
   call '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
 }
-if [ -n "$MA" ]; then
-  PG=$(q "SELECT id FROM groups WHERE did_key='did:epigraph:personal:$MA'")
+# The server agent's personal row is NOT truncated and E2E_AGENT_KEY names the
+# same agent on every run, so a revocation left behind would poison later runs:
+# restore it on every exit path, a failed restart included.
+restore_personal() {
+  [ -n "$PG" ] && q "UPDATE group_memberships SET revoked_at = NULL WHERE agent_id='$MA' AND group_id='$PG'" >/dev/null
+  [ -n "$SPG" ] && q "UPDATE group_memberships SET revoked_at = NULL WHERE agent_id='$SA' AND group_id='$SPG'" >/dev/null
+  [ -n "$TG" ] && q "DELETE FROM group_memberships WHERE group_id='$TG'" >/dev/null
+  return 0
+}
+trap 'restore_personal; kill $PID 2>/dev/null; release_lock' EXIT
+PROV_WARN="did not provision the server agent's personal group"
+prov_count() { local n; n=$(grep -c "$PROV_WARN" "$E2E/ue.$LABEL.log" 2>/dev/null); echo "${n:-0}"; }
+# A LIVE caller's write on a NEW session (it resolves the server's signer), then
+# a new session for the writer again. Authenticated listener only.
+live_write_as_other() {  # $1 = arm
+  local -a saved=("${E2E_AUTH[@]}")
+  local oa ob r
+  oa=$(e2e_new_agent "ue live $LABEL $1")
+  ob=$(e2e_mint "$(q "SELECT gen_random_uuid()")" "$oa" claims:read,claims:write)
+  E2E_AUTH=(-H "Authorization: Bearer $ob")
+  new_session
+  r=$(tool submit_claim "{\"content\":\"Unit E live caller write $1 $LABEL\",\"methodology\":\"extraction\",\"evidence_data\":\"probe\",\"evidence_type\":\"empirical\",\"confidence\":0.7,\"novelty_threshold\":0.0}")
+  echo "   [$1] live caller write: $(echo "$r" | grep -oE '"isError":(true|false)' | head -1) signer=$(q "SELECT CASE signer_id WHEN '$SA' THEN 'SERVER' ELSE COALESCE(signer_id::text,'none') END FROM claims WHERE agent_id='$oa' LIMIT 1")"
+  E2E_AUTH=("${saved[@]}")
+  new_session
+}
+[ -n "$MA" ] && PG=$(q "SELECT id FROM groups WHERE did_key='did:epigraph:personal:$MA'")
+[ -n "$SA" ] && SPG=$(q "SELECT id FROM groups WHERE did_key='did:epigraph:personal:$SA'")
+echo "   caller=${MA:-NONE} personal=${PG:-NONE} | server agent=${SA:-NONE} personal=${SPG:-NONE}"
+if [ -n "$MA" ] && [ -n "$PG" ] && [ -n "$SA" ] && [ -n "$SPG" ]; then
   TG=$(q "INSERT INTO groups (display_name, did_key, public_key, kind) VALUES ('ue team $LABEL', 'did:ue:team:$LABEL:'||gen_random_uuid(), decode(repeat('ab',32),'hex'), 'team') RETURNING id" | head -1)
   q "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) VALUES ('$TG','$MA','\\x00',0,'writer')" >/dev/null
+  [ "$SA" != "$MA" ] && q "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) VALUES ('$TG','$SA','\\x00',0,'writer')" >/dev/null
   pstate() { q "SELECT string_agg(CASE WHEN group_id='$PG' THEN 'personal' ELSE 'team' END||':'||role||CASE WHEN revoked_at IS NULL THEN '(live)' ELSE '(revoked)' END, ' ' ORDER BY group_id='$PG' DESC) FROM group_memberships WHERE agent_id='$MA' AND group_id IN ('$PG','$TG')"; }
+  sastate() { q "SELECT COALESCE(string_agg(CASE WHEN revoked_at IS NULL THEN 'live' ELSE 'revoked' END, ','), 'none') FROM group_memberships WHERE agent_id='$SA' AND group_id='$SPG'"; }
   pr_doc() {  # $1 tag
     echo '{"source":{"title":"Unit E personal '"$1"'","doi":"10.9999/unit-e-personal-'"$LABEL-$1"'","source_type":"Paper","authors":[]},"thesis":"Unit E personal thesis '"$1"'","thesis_derivation":"TopDown","sections":[{"title":"S","paragraphs":[{"text":"Unit E personal paragraph '"$1"'","atoms":["Unit E personal atom '"$1"'"],"generality":[3],"confidence":0.8}]}],"relationships":[]}'
   }
   for arm in warm fresh restart; do
-    q "UPDATE group_memberships SET revoked_at = now() WHERE agent_id='$MA' AND group_id='$PG' AND revoked_at IS NULL" >/dev/null
-    if [ "$arm" = fresh ]; then
-      new_session
-    elif [ "$arm" = restart ]; then
+    N0=$(prov_count)
+    q "UPDATE group_memberships SET revoked_at = now() WHERE revoked_at IS NULL AND ((agent_id='$MA' AND group_id='$PG') OR (agent_id='$SA' AND group_id='$SPG'))" >/dev/null
+    if [ "$arm" = restart ]; then
       kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
       start_server
-      new_session
+    fi
+    if [ "$arm" != warm ]; then
+      if [ -n "$E2E_WRITER" ]; then live_write_as_other "$arm"; else new_session; fi
     fi
     CB=$(q "SELECT count(*) FROM claims WHERE agent_id='$MA'")
-    echo "   [$arm] before: $(pstate)"
+    echo "   [$arm] before: caller $(pstate) | server agent personal:$(sastate)"
     R=$(tool ingest_document_inline "{\"extraction\":$(pr_doc "$arm")}")
     ERR=$(echo "$R" | grep -oE '"isError":(true|false)|"code":-?[0-9]+' | head -1)
     echo "   [$arm] $(echo "$R" | grep -oE '"isError":(true|false)|"message":"[^"]{0,140}' | head -2 | tr '\n' ' ')"
     sleep 4
     AFTER=$(pstate); DC=$(( $(q "SELECT count(*) FROM claims WHERE agent_id='$MA'") - CB ))
-    echo "   [$arm] after:  $AFTER   claims by agent +$DC"
+    SAFTER=$(sastate); DP=$(( $(prov_count) - N0 ))
+    echo "   [$arm] after:  caller $AFTER   claims by caller +$DC | server agent personal:$SAFTER, provisioning refusals logged +$DP"
     case "$AFTER" in
       *"personal:admin(revoked)"*) if [ "$DC" = 0 ] && [ -n "$ERR" ] && [ "$ERR" != '"isError":false' ]; then
-                                     echo "   [$arm] PASS: refused, still revoked, +0"
-                                   else echo "   [$arm] FAIL: not refused or rows written ($ERR, +$DC)"; fi ;;
-      *) echo "   [$arm] FAIL: the personal membership was REVIVED" ;;
+                                     echo "   [$arm] PASS caller: refused, still revoked, +0"
+                                   else echo "   [$arm] FAIL caller: not refused or rows written ($ERR, +$DC)"; fi ;;
+      *) echo "   [$arm] FAIL caller: the personal membership was REVIVED" ;;
+    esac
+    case "$arm:$SAFTER" in
+      *:live)          echo "   [$arm] FAIL server agent: its personal membership was REVIVED" ;;
+      warm:revoked)    echo "   [$arm] PASS server agent: still revoked" ;;
+      fresh:revoked)   if [ "$DP" = 0 ]; then echo "   [$arm] PASS server agent: still revoked, the new session did not re-run its provisioning"
+                       else echo "   [$arm] FAIL server agent: a new SESSION re-ran its provisioning (+$DP; the agent-id cell is per session again)"; fi ;;
+      restart:revoked) if [ "$DP" -ge 1 ]; then echo "   [$arm] PASS server agent: the new process reached its provisioning, which refused; still revoked"
+                       else echo "   [$arm] INCONCLUSIVE server agent: still revoked, but the new process never reached its provisioning call"; fi ;;
+      *)               echo "   [$arm] FAIL server agent: no personal membership row ($SAFTER)" ;;
     esac
   done
-  q "UPDATE group_memberships SET revoked_at = NULL WHERE agent_id='$MA' AND group_id='$PG'" >/dev/null
-  q "DELETE FROM group_memberships WHERE agent_id='$MA' AND group_id='$TG'" >/dev/null
+  restore_personal
+  TG=""
 else
-  echo "   SKIP: could not identify the server's own agent"
+  echo "   SKIP: could not identify the caller, the server agent, or a personal group of either"
 fi
 
 echo
@@ -479,7 +550,7 @@ echo "=== RECALL (#493): recall must not revive a revoked principal's personal m
 # pool and then MINTED — the reviving 077 body — on every recall. PASS = the
 # revoked membership is still revoked after a recall, and a recall by a LIVE
 # member still answers.
-if [ -n "$MA" ] && [ -n "$OPENAI_API_KEY" ]; then
+if [ -n "$MA" ] && [ -n "$PG" ] && [ -n "$OPENAI_API_KEY" ]; then
   rstate() { q "SELECT 'live='||count(*) FILTER (WHERE revoked_at IS NULL)||' revoked='||count(*) FILTER (WHERE revoked_at IS NOT NULL) FROM group_memberships WHERE agent_id='$MA' AND group_id='$PG'"; }
   q "UPDATE group_memberships SET revoked_at = now() WHERE agent_id='$MA' AND group_id='$PG' AND revoked_at IS NULL" >/dev/null
   echo "   [revoked] before: $(rstate)"
@@ -494,7 +565,7 @@ if [ -n "$MA" ] && [ -n "$OPENAI_API_KEY" ]; then
   echo "   [live] recall $OK hits=$(echo "$R" | grep -o 'claim_id' | wc -l) membership $(rstate)"
   [ "$OK" = '"isError":false' ] && echo "   [live] PASS: recall still answers for a live member" || echo "   [live] FAIL"
 else
-  echo "   SKIP: needs the server's own agent and OPENAI_API_KEY (recall embeds its query)"
+  echo "   SKIP: needs the caller, its personal group and OPENAI_API_KEY (recall embeds its query)"
 fi
 
 echo

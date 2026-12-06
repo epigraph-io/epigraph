@@ -1020,7 +1020,11 @@ async fn a_downstream_internal_error_is_redacted_and_names_the_extension() {
         "the caller is told which extension failed: {}",
         answer.message
     );
-    assert!(answer.data.is_none(), "no downstream data is forwarded");
+    assert_eq!(
+        answer.data,
+        Some(serde_json::json!({ "kind": "internal", "code": null })),
+        "no downstream data is forwarded, only the gateway's own kind"
+    );
 }
 
 /// A downstream that accepts a call and never answers is abandoned at the

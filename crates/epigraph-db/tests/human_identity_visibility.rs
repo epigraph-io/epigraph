@@ -1282,6 +1282,10 @@ async fn assert_publicly(pool: &PgPool, kind: Assertion, agent: Uuid) -> (&'stat
                 .execute(&mut *tx)
                 .await
                 .expect("declare the ingest's write");
+            sqlx::query("SELECT pg_catalog.set_config('epigraph.ingest_record_edge', 'on', true)")
+                .execute(&mut *tx)
+                .await
+                .expect("declare the ingest record's writer (migration 399)");
             let id = sqlx::query_scalar(
                 "INSERT INTO edges (source_id, source_type, target_id, target_type, \
                                     relationship, properties) \
@@ -1473,6 +1477,13 @@ async fn only_an_agents_own_assertion_names_its_human(pool: PgPool) {
     // marker ties a record to the ingest that wrote it (correctness#5).
     let paper = public_paper(&pool, &format!("10.9999/visibility.{}", Uuid::new_v4())).await;
     let t2 = fixture::seed_public_claim(&pool, stranger, "a second stranger claim").await;
+    // Both hand-written as rows from before migration 399 would be (which
+    // admits the record's keys only to its writer's declaration).
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_catalog.set_config('epigraph.ingest_record_edge', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("declare the ingest record's writer");
     sqlx::query(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
                             properties) \
@@ -1483,10 +1494,9 @@ async fn only_an_agents_own_assertion_names_its_human(pool: PgPool) {
     .bind(paper)
     .bind(t)
     .bind(bot)
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .expect("an unmarked record");
-    let mut tx = pool.begin().await.expect("begin");
     sqlx::query("SELECT pg_catalog.set_config('epigraph.ingest_written_edge', 'on', true)")
         .execute(&mut *tx)
         .await

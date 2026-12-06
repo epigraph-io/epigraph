@@ -2725,7 +2725,9 @@ async fn the_200_triggers_are_maintenance_owned_definers(pool: PgPool) {
         order,
         vec![
             "person_authenticators_guard_insert".to_string(),
-            "person_authenticators_guard_insert_act_confirmer".to_string()
+            "person_authenticators_guard_insert_act_confirmer".to_string(),
+            // 387: a pending credential's check, after the confirmer's.
+            "person_authenticators_guard_insert_pending".to_string()
         ]
     );
 }
