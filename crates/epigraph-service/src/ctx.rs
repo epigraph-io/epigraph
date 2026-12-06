@@ -383,8 +383,8 @@ impl Ctx {
     ///
     /// 1. **This is a write on a read path.** Resolving the agent id already
     ///    inserted into `agents` on first call; it now also writes `groups` and
-    ///    `group_memberships`. `reject_if_read_only` is a per-tool gate, so a
-    ///    `--read-only` server performs these writes on its first tool call.
+    ///    `group_memberships`. A `--read-only` server refuses only the write
+    ///    tools at dispatch, so it performs these writes on its first read.
     ///    That is pre-existing in kind (the `agents` insert) and widened in
     ///    degree here.
     /// 2. **It provisions; it does not restore.** It used to be an authority

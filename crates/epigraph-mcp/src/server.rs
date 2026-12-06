@@ -1307,7 +1307,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::claims::submit_claim(self, viewer, params, auth).await
     }
 
@@ -1397,7 +1396,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::CountersignAuthorshipParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::agent_lookup::countersign_authorship(self, viewer, params).await
@@ -1411,7 +1409,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::tools::agent_lookup::LinkAgentIdentityParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::agent_lookup::link_agent_identity(self, viewer, params).await
@@ -1425,7 +1422,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::tools::agent_lookup::UnlinkAgentIdentityParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::agent_lookup::unlink_agent_identity(self, viewer, params).await
@@ -1506,7 +1502,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::claims::update_with_evidence(self, viewer, params, auth).await
     }
 
@@ -1518,7 +1513,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::SupersedeClaimParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         crate::tools::supersede::supersede_claim(self, viewer, params, auth).await
@@ -1532,7 +1526,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::MarkDuplicateParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         crate::tools::supersede::mark_duplicate(self, viewer, params, auth).await
@@ -1546,7 +1539,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::RetractClaimParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         crate::tools::supersede::retract_claim(self, viewer, params, auth).await
@@ -1560,7 +1552,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::UnmarkDuplicateParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         crate::tools::supersede::unmark_duplicate(self, viewer, params, auth).await
@@ -1587,7 +1578,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::ApplyLabelDedupParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         crate::tools::label_dedup::apply_label_dedup(self, viewer, params, auth).await
@@ -1614,7 +1604,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::RevertLabelDedupParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         crate::tools::label_dedup::revert_label_dedup(self, viewer, params, auth).await
@@ -1641,7 +1630,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::UpdateLabelsParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // Needed only for the `resolved`-label gate (issue #374); every other
         // label mutation ignores it. Same propagation as `resolve_backlog_item`.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
@@ -1665,7 +1653,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::visibility::publicize_claims(self, viewer, params, auth).await
     }
 
@@ -1679,7 +1666,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::visibility::share_claims_with_team(self, viewer, params, auth).await
     }
 
@@ -1693,7 +1679,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::visibility::narrow_claims(self, viewer, params, auth).await
     }
 
@@ -1707,7 +1692,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::visibility::set_default_group(self, viewer, params, auth).await
     }
 
@@ -1721,7 +1705,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::visibility::set_profile_visibility(self, viewer, params, auth).await
     }
 
@@ -1735,7 +1718,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::team_groups::create_team_group(self, viewer, params, auth).await
     }
 
@@ -1762,7 +1744,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::team_groups::invite_to_group(self, viewer, params, auth).await
     }
 
@@ -1776,7 +1757,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::team_groups::accept_group_invitation(self, viewer, params, auth).await
     }
 
@@ -1790,7 +1770,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::team_groups::decline_group_invitation(self, viewer, params, auth).await
     }
 
@@ -1802,7 +1781,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::ResolveBacklogItemParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // For HTTP callers `call_tool` copies the AuthContext into
         // `context.extensions` so admin-scope holders can bypass the
         // agent-equality ownership check. For stdio (no auth context)
@@ -1821,7 +1799,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::SubmitBugReportParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         crate::tools::bug_report::submit_bug_report(self, viewer, params, auth).await
@@ -1848,7 +1825,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::PatchClaimParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // See `update_labels` — `add_labels`/`remove_labels` reach the same gate,
         // and the viewer is acquired here for the same register reason.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
@@ -1953,7 +1929,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::consolidate::consolidate_claims(self, viewer, params, auth).await
     }
 
@@ -1969,7 +1944,6 @@ impl EpiGraphMcpFull {
         &self,
         Parameters(params): Parameters<crate::types::SweepSemanticDuplicatesParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let mut session = crate::maintenance::maintenance_tool_session(
             self,
             crate::maintenance::MaintenanceTool::SweepSemanticDuplicates,
@@ -2008,7 +1982,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::memory::memorize(self, viewer, params, auth).await
     }
 
@@ -2061,7 +2034,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::evolve_step::evolve_step(self, viewer, params, auth).await
     }
 
@@ -2077,7 +2049,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::ingestion::ingest_document(self, viewer, params, auth).await
     }
 
@@ -2102,7 +2073,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<IngestDocumentSpineParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // A viewer since batch H-b: the spine is AUTHORED as the request's
         // principal (`EpiGraphMcpFull::write_identity`), which is the viewer's.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
@@ -2120,7 +2090,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::ingestion::ingest_document_inline(self, viewer, params, auth).await
     }
 
@@ -2144,7 +2113,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::link_hierarchical::link_hierarchical(self, viewer, params, auth).await
     }
 
@@ -2158,7 +2126,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::link_alternative::link_alternative(self, viewer, params, auth).await
     }
 
@@ -2172,7 +2139,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::link_epistemic::link_epistemic(self, viewer, params, auth).await
     }
 
@@ -2186,7 +2152,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::batch_link_epistemic::batch_link_epistemic(self, viewer, params, auth).await
     }
 
@@ -2198,7 +2163,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::PatchEdgeParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::edge_mutation::patch_edge(self, viewer, params, auth).await
@@ -2212,7 +2176,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::types::DeleteEdgeParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::edge_mutation::delete_edge(self, viewer, params, auth).await
@@ -2279,7 +2242,6 @@ impl EpiGraphMcpFull {
         &self,
         Parameters(params): Parameters<RecomputeBeliefsParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let mut session = crate::maintenance::maintenance_tool_session(
             self,
             crate::maintenance::MaintenanceTool::RecomputeBeliefs,
@@ -2300,7 +2262,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::workflows::store_workflow(self, viewer, params, auth).await
     }
 
@@ -2353,7 +2314,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::workflows::refresh_workflow_promotion(self, viewer, params).await
     }
 
@@ -2367,7 +2327,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::workflows::report_workflow_outcome(self, viewer, params, auth).await
     }
 
@@ -2381,7 +2340,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::workflows::deprecate_workflow(self, viewer, params, auth).await
     }
 
@@ -2402,7 +2360,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::workflow_ingest::ingest_workflow(self, viewer, params, auth).await
     }
 
@@ -2416,7 +2373,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::workflow_ingest::improve_workflow_hierarchy(self, viewer, params, auth).await
     }
 
@@ -2456,7 +2412,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::workflow_hierarchical::report_hierarchical_outcome(self, viewer, params, auth).await
     }
 
@@ -2468,7 +2423,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::tools::step_ops::AddStepParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // A viewer since batch H-b (H3): the caller's authority over the
         // workflow is checked against the workflow's recorded submitter.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
@@ -2484,7 +2438,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<crate::tools::step_ops::DeleteStepParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // A viewer since batch H-b (H3); see `add_step`.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
@@ -2529,7 +2482,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<ChallengeclaimParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // A viewer since batch H-b, for its principal: the challenger.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
@@ -2557,7 +2509,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<ResolveChallengeParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::challenges::resolve_challenge(self, viewer, params, auth).await
@@ -2571,7 +2522,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<WithdrawChallengeParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::challenges::withdraw_challenge(self, viewer, params, auth).await
@@ -2600,7 +2550,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<PublishEventParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // A viewer since the batch H-b review, for the write identity the
         // actor must match over HTTP.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
@@ -2620,7 +2569,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::batch::batch_submit_claims(self, viewer, params, auth).await
     }
 
@@ -2647,7 +2595,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<CreatePerspectiveParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // A viewer since batch H-b, for its principal: the default owner.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
@@ -2662,7 +2609,6 @@ impl EpiGraphMcpFull {
         Parameters(params): Parameters<SetSourceReliabilityParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         // A viewer since the batch H-b review: the perspective is read, owned
         // and written with the request's principal.
         let auth = extensions.get::<epigraph_auth::AuthContext>();
@@ -2710,7 +2656,6 @@ impl EpiGraphMcpFull {
         &self,
         Parameters(params): Parameters<CreateFrameParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         tools::ds::create_frame(self, params).await
     }
 
@@ -2724,7 +2669,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         tools::ds::submit_ds_evidence(self, viewer, params, auth).await
     }
 
@@ -2738,7 +2682,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::bba_retract::retract_bba(self, viewer, params, auth).await
     }
 
@@ -2752,7 +2695,6 @@ impl EpiGraphMcpFull {
     ) -> Result<CallToolResult, McpError> {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        self.reject_if_read_only()?;
         crate::tools::bba_retract::unretract_bba(self, viewer, params, auth).await
     }
 
@@ -2886,7 +2828,6 @@ impl EpiGraphMcpFull {
         &self,
         Parameters(params): Parameters<crate::tools::embeddings::BackfillEmbeddingsParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.reject_if_read_only()?;
         let mut session = crate::maintenance::maintenance_tool_session(
             self,
             crate::maintenance::MaintenanceTool::BackfillEmbeddings,
@@ -3321,23 +3262,6 @@ impl ServerHandler for EpiGraphMcpFull {
             // locks. Answering "unknown tool" ahead of that branch would turn
             // this into a PRE-AUTH tool-name oracle on exactly that arm. For a
             // caller who IS authenticated nothing new is disclosed: the old
-        // READ-ONLY MODE, derived from `SCOPE_MAP` (backlog 9ab1ffcb): on a
-        // `--read-only` server every tool whose scope is not a `:read` scope
-        // is refused here, on both transports, before rmcp parses its
-        // arguments, its wrapper resolves a viewer, and before the
-        // `tool.invoked` event, the lineage write and dispatch below. After
-        // the HTTP scope gate, so an unauthenticated caller learns nothing
-        // about which tools write. Federated calls returned above: proxied
-        // under the caller's own token, as before.
-        if let Err(err) = self.refuse_if_read_only(&request.name) {
-            self.emit_tool_invoked(
-                &format!("denied:{}", request.name),
-                ToolCaller::of(is_http_call, auth_owned.as_ref()),
-            )
-            .await;
-            return Err(crate::errors::with_kind(err));
-        }
-
             // "no scope mapping" answer already meant "absent from SCOPE_MAP",
             // and `scope_map_coverage` makes SCOPE_MAP total over kernel tools,
             // so the same name/no-name bit was already readable.
@@ -3395,6 +3319,23 @@ impl ServerHandler for EpiGraphMcpFull {
                 .await;
                 return Err(crate::errors::with_kind(err));
             }
+        }
+
+        // READ-ONLY MODE, derived from `SCOPE_MAP` (backlog 9ab1ffcb): on a
+        // `--read-only` server every tool whose scope is not a `:read` scope
+        // is refused here, on both transports, before rmcp parses its
+        // arguments, its wrapper resolves a viewer, and before the
+        // `tool.invoked` event, the lineage write and dispatch below. After
+        // the HTTP scope gate, so an unauthenticated caller learns nothing
+        // about which tools write. Federated calls returned above: proxied
+        // under the caller's own token, as before.
+        if let Err(err) = self.refuse_if_read_only(&request.name) {
+            self.emit_tool_invoked(
+                &format!("denied:{}", request.name),
+                ToolCaller::of(is_http_call, auth_owned.as_ref()),
+            )
+            .await;
+            return Err(crate::errors::with_kind(err));
         }
 
         let recording = elevated.as_ref().map(|_| {
