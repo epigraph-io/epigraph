@@ -87,12 +87,13 @@
 -- text. `decompose_claims` skips and reports the one atom it refuses.
 --
 -- ===================================================================
--- DEPLOY: HOLD until the pre-deploy breakdown of backlog bf139ec8 and its
--- expected refusal rate are recorded (how many decomposes_to writes by
--- non-privileged sessions land on a claim with no public parent in a group
--- the writer does not write: the decompose runner's `if_not_exists` dedup
--- onto an existing standalone claim, a document or workflow ingest reusing
--- an existing claim, a cross-group attach under a privately parented node).
+-- DEPLOY: the pre-deploy breakdown of backlog bf139ec8 was recorded on the
+-- item on 2026-12-06: over a 14-day sample of decomposes_to writes, none
+-- met the refusal conditions (every cross-group attach came from a session
+-- that writes the target's group, and none targeted a world-owned root), so
+-- the expected refusal rate on the observed workload is about zero. Where it
+-- does refuse, `decompose_claims` and the document walk skip and report the
+-- one edge instead of failing the run.
 -- No binary depends on it; a binary built without the DCR01 registry entry
 -- answers the refusal as the redacted 500.
 --

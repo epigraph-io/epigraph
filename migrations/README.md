@@ -6602,11 +6602,10 @@ the commit that closes it. No block is open.
   `decompose_claims` skips and reports the refused atom (`REFUSED-ATTACH`) and wires the rest.
   Pinned by `epigraph-db/tests/claim_role.rs` (the attach, re-point, revival and private-parent
   cases on the app role) and `epigraph-cli/tests/decompose_claims_as_agent.rs` (the per-atom
-  report). Undo: `docs/runbooks/407-undo.sql`. **Deploy: HOLD** until the pre-deploy breakdown and
-  the expected refusal rate of backlog bf139ec8 are recorded (non-privileged `decomposes_to` writes
-  onto a claim with no public parent in a group the writer does not write: the decompose runner's
-  `if_not_exists` dedup onto an existing standalone claim, a document or workflow ingest reusing an
-  existing claim, a cross-group attach under a privately parented node). **Applied to throwaway
+  report). Undo: `docs/runbooks/407-undo.sql`. The pre-deploy breakdown of backlog bf139ec8 was
+  recorded on the item (2026-12-06): on a 14-day sample of `decomposes_to` writes none met the
+  refusal conditions, so the expected refusal rate is about zero; a refused edge is skipped and
+  reported by `decompose_claims` and by the document walk (`refused_root_attach`). **Applied to throwaway
   databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
