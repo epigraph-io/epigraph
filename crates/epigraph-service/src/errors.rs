@@ -115,10 +115,13 @@ impl ServiceError {
 ///
 /// It is NOT `epigraph-api`'s `From<DbError> for ApiError`, which answers
 /// `NotFound` with 404, `Conflict` with 409 and `DuplicateKey` with 400, where
-/// this answers 400, 500 and 500 ([`HttpClass`] has no 404 or 409). Nothing
-/// answers an API route through it yet; a route that starts to must choose its
-/// status per variant rather than inherit this one, or a missing row moves
-/// from 404 to 400.
+/// this answers 400, 500 and 500 ([`HttpClass`] has no 404 or 409).
+/// `epigraph-api`'s `routes::mcp_twins::from_service` reaches it through
+/// [`ServiceError::http_class`], but answers every `Repository` error as a 500
+/// (it carries no designed text, [`ServiceError::message`] is `None`), so its
+/// 400 and 403 classes are not surfaced over HTTP today. A route that starts
+/// to surface them must choose its status per variant rather than inherit
+/// this one, or a missing row moves from 404 to 400.
 ///
 /// * a repository refusal of the caller's input, a row the caller cannot see
 ///   (answered as missing), and invalid data: the caller's input, a 400;
@@ -165,6 +168,25 @@ pub enum HttpClass {
 #[must_use]
 pub fn http_class(e: &ServiceError) -> HttpClass {
     e.http_class()
+}
+
+/// A repository error on a read the caller could not have caused, as the
+/// [`ServiceError::Fault`] it is: the MCP server answers it with its redacted
+/// internal error (forwarding a coded refusal), an HTTP front end with a 500
+/// whose detail stays in the server log.
+#[must_use]
+pub fn db_fault(e: epigraph_db::DbError) -> ServiceError {
+    ServiceError::Fault(Fault::Db(e))
+}
+
+/// Parse a caller-supplied UUID; a malformed one is the caller's input,
+/// [`ServiceError::InvalidParams`] `invalid UUID: <reason>`. The MCP crate's
+/// `errors::parse_uuid` answers with this text.
+///
+/// # Errors
+/// [`ServiceError::InvalidParams`] when `s` is not a UUID.
+pub fn parse_uuid(s: &str) -> Result<uuid::Uuid, ServiceError> {
+    uuid::Uuid::parse_str(s).map_err(|e| ServiceError::InvalidParams(format!("invalid UUID: {e}")))
 }
 
 #[cfg(test)]
@@ -263,6 +285,35 @@ mod tests {
             }),
             HttpClass::Internal
         );
+    }
+
+    /// A malformed UUID is the caller's input, with the text both transports
+    /// answer.
+    #[test]
+    fn a_bad_uuid_is_invalid_params() {
+        let e = parse_uuid("not-a-uuid").expect_err("not a UUID");
+        assert!(matches!(e, ServiceError::InvalidParams(_)), "{e:?}");
+        assert!(
+            e.message().is_some_and(|m| m.starts_with("invalid UUID: ")),
+            "{e:?}"
+        );
+        assert_eq!(
+            parse_uuid(&uuid::Uuid::nil().to_string()).ok(),
+            Some(uuid::Uuid::nil())
+        );
+    }
+
+    /// A repository fault on a read is a fault, never a caller error.
+    #[test]
+    fn a_read_fault_is_a_fault() {
+        let fault = db_fault(epigraph_db::DbError::QueryFailed {
+            source: sqlx::Error::PoolTimedOut,
+        });
+        assert!(
+            matches!(fault, ServiceError::Fault(Fault::Db(_))),
+            "{fault:?}"
+        );
+        assert_eq!(fault.message(), None);
     }
 
     /// The designed message is the caller-facing text, unchanged, in `Display`

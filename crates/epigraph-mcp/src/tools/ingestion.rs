@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use rmcp::model::*;
 use uuid::Uuid;
 
-use crate::errors::{db_caller_error, internal_error, invalid_params, McpError};
+use crate::errors::{db_caller_error, from_service, internal_error, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::tools::ds_auto::{self, BatchDsEntry};
 use crate::types::*;
@@ -22,11 +22,13 @@ use epigraph_ingest::common::plan::{IngestPlan, PlannedClaim};
 use epigraph_ingest::document::builder::{
     adopt_recorded_ids, build_ingest_plan, build_ingest_plan_scoped,
 };
-use epigraph_ingest::document::schema::ByteSpan;
-use epigraph_ingest::document::schema::{DocumentExtraction, DocumentSource, Paragraph, Section};
-use epigraph_ingest::document::structure::{
-    parse_structure, slice_segmentation, SourceFormat, StructuredDoc,
+use epigraph_ingest::document::schema::{DocumentExtraction, DocumentSource};
+// The ingest twins' cores (backlog 22c9321e): defined in the service crate,
+// re-exported here under their old paths.
+pub use epigraph_service::ingest::{
+    check_already_ingested_on, refuse_placeholder_document_key, structure_source_extraction,
 };
+use epigraph_service::ingest::{paper_already_ingested_on, PIPELINE_VERSION_BASE};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -37,65 +39,6 @@ fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpErro
 // ────────────────────────────────────────────────────────────────────────────
 // structure_source — raw markdown/plaintext → verbatim DocumentExtraction
 // ────────────────────────────────────────────────────────────────────────────
-
-/// Map a verbatim [`StructuredDoc`] into a [`DocumentExtraction`] with atoms
-/// EMPTY. The agent fills `atoms` per paragraph and resubmits via
-/// `ingest_document_inline`. `source_text` + per-node spans are populated so the
-/// writer's verbatim guard re-verifies the round-trip.
-fn structured_doc_to_extraction(doc: StructuredDoc, source: DocumentSource) -> DocumentExtraction {
-    let sections = doc
-        .sections
-        .into_iter()
-        .map(|s| Section {
-            title: s
-                .heading
-                .as_ref()
-                .map(|h| h.text.clone())
-                .unwrap_or_default(),
-            heading_span: s.heading.map(|h| ByteSpan {
-                start: h.start,
-                end: h.end,
-            }),
-            // Deterministic structuring cannot infer a labeled axis from raw
-            // bytes (issue #222). The agent adds `axis` to the paragraphs (or
-            // sections) it wants placed on one before resubmitting via
-            // `ingest_document_inline`.
-            axis: None,
-            paragraphs: s
-                .paragraphs
-                .into_iter()
-                .map(|p| Paragraph {
-                    text: p.span.text,
-                    span: Some(ByteSpan {
-                        start: p.span.start,
-                        end: p.span.end,
-                    }),
-                    atoms: Vec::new(),
-                    generality: Vec::new(),
-                    confidence: 0.8,
-                    methodology: Some("verbatim_structurer".to_string()),
-                    evidence_type: None,
-                    axis: None,
-                    axis_labels: Vec::new(),
-                    page: None,
-                    instruments_used: Vec::new(),
-                    reagents_involved: Vec::new(),
-                    conditions: Vec::new(),
-                })
-                .collect(),
-        })
-        .collect();
-    DocumentExtraction {
-        source,
-        thesis: None,
-        thesis_derivation: Default::default(),
-        sections,
-        relationships: Vec::new(),
-        source_text: Some(doc.source_text),
-        labels: Vec::new(),
-    }
-}
-
 /// Deterministically structure raw markdown/plaintext (or an agent-supplied
 /// messy-input `segmentation`) into a verbatim [`DocumentExtraction`].
 /// Read-only / no DB writes — pure compute, hence `clippy::unused_async`: the
@@ -105,43 +48,12 @@ pub async fn structure_source(
     _server: &EpiGraphMcpFull,
     params: StructureSourceParams,
 ) -> Result<CallToolResult, McpError> {
-    success_json(&structure_source_extraction(params)?)
-}
-
-/// The answer `structure_source` gives, as a value: the ONE implementation the
-/// MCP tool and its HTTP twin (`POST /api/v1/ingest/structure-source`, in
-/// `epigraph-api`'s `routes::mcp_twins`) both run, so the two cannot drift.
-///
-/// # Errors
-/// `invalid_params` for an unknown `format`, or when the segmentation or the
-/// deterministic parse fails.
-pub fn structure_source_extraction(
-    params: StructureSourceParams,
-) -> Result<DocumentExtraction, McpError> {
-    let doc = if let Some(seg) = params.segmentation {
-        slice_segmentation(&params.text, &seg.into())
-            .map_err(|e| invalid_params(format!("segmentation failed: {e}")))?
-    } else {
-        let fmt = match params.format.as_str() {
-            "markdown" => SourceFormat::Markdown,
-            "plaintext" => SourceFormat::PlainText,
-            other => {
-                return Err(invalid_params(format!(
-                    "unknown format {other:?}; use markdown|plaintext"
-                )))
-            }
-        };
-        parse_structure(&params.text, fmt)
-            .map_err(|e| invalid_params(format!("structuring failed: {e}")))?
-    };
-    Ok(structured_doc_to_extraction(doc, params.source))
+    success_json(&structure_source_extraction(params).map_err(from_service)?)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
 // ingest_document — hierarchical DocumentExtraction → graph
 // ────────────────────────────────────────────────────────────────────────────
-
-const PIPELINE_VERSION_BASE: &str = "hierarchical_extraction_v2";
 
 /// Pipeline version stamp written on the paper's `processed_by` edge and read
 /// by `check_already_ingested`.
@@ -719,33 +631,11 @@ pub async fn paper_already_ingested(
     pipeline_version: &str,
 ) -> Result<Option<Uuid>, McpError> {
     let mut read = server.read_as(viewer, "check_already_ingested").await?;
-    let hit = paper_already_ingested_on(&mut read, viewer, doi, pipeline_version).await?;
+    let hit = paper_already_ingested_on(&mut read, viewer, doi, pipeline_version)
+        .await
+        .map_err(from_service)?;
     read.commit().await.map_err(internal_error)?;
     Ok(hit)
-}
-
-/// [`paper_already_ingested`] on `conn`, a read the caller already holds,
-/// stamped from `viewer`; the exact-stamp arm of
-/// [`check_already_ingested_on`] (and so of its HTTP twin) runs it too. The
-/// caller commits.
-async fn paper_already_ingested_on(
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    doi: &str,
-    pipeline_version: &str,
-) -> Result<Option<Uuid>, McpError> {
-    let papers = PaperRepository::visible_by_document_key(&mut *conn, viewer, doi)
-        .await
-        .map_err(internal_error)?;
-    for p in papers {
-        if PaperRepository::has_processed_by_edge(&mut *conn, viewer, p.id, pipeline_version)
-            .await
-            .map_err(internal_error)?
-        {
-            return Ok(Some(p.id));
-        }
-    }
-    Ok(None)
 }
 
 /// Pre-flight idempotency check exposing the same `(doi, pipeline)` gate that
@@ -771,100 +661,13 @@ pub async fn check_already_ingested(
     params: CheckAlreadyIngestedParams,
 ) -> Result<CallToolResult, McpError> {
     // Refused before a connection is taken, as it always was.
-    refuse_placeholder_document_key(&params.doi)?;
+    refuse_placeholder_document_key(&params.doi).map_err(from_service)?;
     let mut read = server.read_as(viewer, "check_already_ingested").await?;
-    let answer = check_already_ingested_on(&mut read, viewer, params).await?;
+    let answer = check_already_ingested_on(&mut read, viewer, params)
+        .await
+        .map_err(from_service)?;
     read.commit().await.map_err(internal_error)?;
     success_json(&answer)
-}
-
-/// A placeholder is not an identity. Answering the gate for `doi: "unknown"`
-/// used to report on whatever shared bucket every DOI-less document had
-/// collapsed into (issue #356); fail loudly and point at the real key instead.
-///
-/// # Errors
-/// `invalid_params` when `doi` is a placeholder.
-pub fn refuse_placeholder_document_key(doi: &str) -> Result<(), McpError> {
-    if is_placeholder_document_key(doi) {
-        return Err(invalid_params(format!(
-            "{doi:?} is a placeholder, not a document identity. Documents with no DOI are keyed \
-             on a synthesized `urn:epigraph:doc:*` key — pass the `document_key` the ingest \
-             call returned (set source.external_id to control it)."
-        )));
-    }
-    Ok(())
-}
-
-/// The answer `check_already_ingested` gives, read on `conn`, the caller's
-/// viewer-stamped read: the ONE implementation the MCP tool and its HTTP twin
-/// (`GET /api/v1/ingest/already-ingested`, in `epigraph-api`'s
-/// `routes::mcp_twins`) both run, so the two cannot drift. The caller commits.
-///
-/// # Errors
-/// `invalid_params` for a placeholder key ([`refuse_placeholder_document_key`],
-/// checked again here so no caller can skip it); a redacted internal error
-/// when a read fails.
-pub async fn check_already_ingested_on(
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    params: CheckAlreadyIngestedParams,
-) -> Result<CheckAlreadyIngestedResponse, McpError> {
-    refuse_placeholder_document_key(&params.doi)?;
-    // An explicit `pipeline_version` is matched EXACTLY — that is how a caller
-    // gates one chunk (`...:ch3`). An omitted one used to default to the bare
-    // base stamp, which a chunked ingest never writes (it stamps `base:ch{n}`
-    // via `effective_pipeline_version`), so a textbook ingested chapter by
-    // chapter read as never ingested (backlog 02653c4a, G8). The default now
-    // matches the whole family the ingest tools actually write: the base stamp
-    // and every `base:ch{n}`. The explicit arm stays exact, and it is reliable
-    // for every chunk only because each chunk now writes its own stamp (G8
-    // review: the triple-keyed writer kept only the first chunk's).
-    //
-    // The `papers` rows and their `processed_by` stamps are read as the CALLER
-    // on `conn` (see `paper_already_ingested`): on the plain pool a
-    // group-private ingest read as "not ingested" to the group that ran it,
-    // and, before migration 246, any caller learned the paper id of a
-    // document only a team ingested. Since 246 a caller may read several rows
-    // of one document (its group's and the public one); the first that
-    // carries a matching stamp answers.
-    let (pipeline, paper_id, matched) = match params.pipeline_version {
-        Some(exact) => {
-            let paper_id =
-                paper_already_ingested_on(&mut *conn, viewer, &params.doi, &exact).await?;
-            let matched = paper_id.map(|_| vec![exact.clone()]).unwrap_or_default();
-            (exact, paper_id, matched)
-        }
-        None => {
-            let papers = PaperRepository::visible_by_document_key(&mut *conn, viewer, &params.doi)
-                .await
-                .map_err(internal_error)?;
-            let mut found = (None, Vec::new());
-            for p in papers {
-                let matched = PaperRepository::processed_by_pipelines_in_family(
-                    &mut *conn,
-                    viewer,
-                    p.id,
-                    PIPELINE_VERSION_BASE,
-                )
-                .await
-                .map_err(internal_error)?;
-                if !matched.is_empty() {
-                    found = (Some(p.id), matched);
-                    break;
-                }
-            }
-            let (paper_id, matched) = found;
-            (PIPELINE_VERSION_BASE.to_string(), paper_id, matched)
-        }
-    };
-
-    Ok(CheckAlreadyIngestedResponse {
-        already_ingested: paper_id.is_some(),
-        paper_id: paper_id.map(|id| id.to_string()),
-        doi: params.doi,
-        pipeline_version: pipeline,
-        matched_pipeline_versions: matched,
-    })
 }
 
 /// Phase 1 of the two-phase ingest flow. Writes thesis + sections +
@@ -3660,32 +3463,6 @@ mod tests {
             resolve_doi(&extraction_of(s)),
             resolve_doi(&extraction_of(t))
         );
-    }
-
-    /// The `check_already_ingested` gate (and its HTTP twin) refuses a
-    /// prefixed or slashed placeholder as it refuses a bare one, and still
-    /// answers for a real key that merely contains a placeholder word.
-    #[test]
-    fn the_gate_refuses_prefixed_or_slashed_placeholders() {
-        for raw in [
-            "unknown",
-            "doi:unknown",
-            "https://doi.org/unknown",
-            "unknown/",
-            "https://doi.org/",
-        ] {
-            let err = refuse_placeholder_document_key(raw)
-                .expect_err(&format!("{raw:?} must be refused"));
-            assert!(err.message.contains("placeholder"), "{raw:?}: {err:?}");
-        }
-        for key in [
-            "10.5555/unknown",
-            "doi:10.5555/unknown",
-            "https://example.org/unknown",
-            "urn:epigraph:doc:unknown-0123456789abcdef",
-        ] {
-            assert!(refuse_placeholder_document_key(key).is_ok(), "{key:?}");
-        }
     }
 
     #[test]

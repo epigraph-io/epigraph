@@ -393,7 +393,17 @@ struct ViewerFn {
 /// backlog 9a826a1a), keyed `epigraph-service/src/<name>.rs` as
 /// [`root_files`] keys them. The fn-level check reads them as it read them
 /// under `src/tools/`, so the move does not take their SQL out of this lint.
-const MOVED_TOOL_MODULES: &[&str] = &["ds_auto.rs"];
+// `ingest.rs`: `tools::ingestion`'s twin cores (backlog 22c9321e);
+// `claims_read.rs` and `key_binding.rs`: `tools::claims`' twin cores and the
+// signature binder `verify_claim_report` runs, and `alternative_sets.rs`:
+// `tools::alternative_sets`' core (backlog 36c354e5).
+const MOVED_TOOL_MODULES: &[&str] = &[
+    "ds_auto.rs",
+    "ingest.rs",
+    "claims_read.rs",
+    "key_binding.rs",
+    "alternative_sets.rs",
+];
 
 fn moved_tool_files() -> Vec<(String, String)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src");
@@ -1033,8 +1043,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // untenanted: `AgentRepository::key_kind_of_public_key`, the `agents.key_kind` of the
     // signer's public key of a claim the fn already read through the viewer, on the caller's
     // stamped read; it returns a key kind (is the bare key a signature verifier), never a row.
+    // (Keyed by its service-crate path since backlog 36c354e5 moved it.)
     (
-        "claims.rs",
+        "epigraph-service/src/claims_read.rs",
         "verify_claim_report",
         &["AgentRepository::key_kind_of_public_key"],
     ),
