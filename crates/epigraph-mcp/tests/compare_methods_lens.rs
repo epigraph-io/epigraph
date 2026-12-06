@@ -24,6 +24,8 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+mod common;
+
 use epigraph_crypto::AgentSigner;
 use epigraph_db::PerspectiveRepository;
 use epigraph_ds::{combination, measures, FocalElement, FrameOfDiscernment, MassFunction};
@@ -383,4 +385,146 @@ async fn an_unknown_perspective_is_refused(pool: PgPool) {
         .await
         .expect_err("an unknown perspective is refused");
     assert_eq!(refused.message, format!("perspective {missing} not found"));
+}
+
+/// A group-private perspective is a lens for its group's members only. Read
+/// on a server whose pools are downgraded to the application role (row
+/// security in force, not only the in-query predicate): a member's lensed
+/// read answers and moves the value, while a stranger who passes the same id
+/// gets exactly the refusal an unknown id gets, so the answer discloses
+/// neither the perspective nor its reliability map.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_perspective_the_caller_cannot_see_is_refused_as_unknown(pool: PgPool) {
+    use epigraph_db::visibility::Viewer;
+    use epigraph_db::{ScopedPool, SessionGucMode};
+
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(&pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: this test is vacuous"
+    );
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let server = common::build_scoped_test_server(plain, scoped);
+
+    // Seeding runs on the harness (superuser) pool.
+    let frame = two_hypothesis_frame(&pool, "private-lens").await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "private-lens-member").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "private-lens-stranger").await;
+    let claim = fixture::seed_public_claim(&pool, member, "private lens claim").await;
+    seed_row(
+        &pool,
+        Uuid::new_v4(),
+        "2026-01-01T00:00:00Z",
+        member,
+        claim,
+        frame,
+        &json!({"0": 0.6, "1": 0.1, "0,1": 0.3}),
+        Some("testimonial"),
+    )
+    .await;
+    let private: Uuid = sqlx::query_scalar(
+        "INSERT INTO perspectives (name, owner_group_id, visibility) \
+         VALUES ($1, $2, 'group') RETURNING id",
+    )
+    .bind(format!("private lens {}", Uuid::new_v4()))
+    .bind(group)
+    .fetch_one(&pool)
+    .await
+    .expect("seed a group-private perspective");
+    PerspectiveRepository::set_source_reliability(
+        &pool,
+        private,
+        &std::collections::HashMap::from([("testimonial".to_string(), 0.05)]),
+    )
+    .await
+    .expect("reliability map");
+
+    let member_viewer = Viewer::resolve(&pool, member).await.expect("member viewer");
+    let stranger_viewer = Viewer::resolve(&pool, stranger)
+        .await
+        .expect("stranger viewer");
+
+    // Control: the member reads the lens, and it bites.
+    let unlensed = body_of(
+        call(&server, &member_viewer, claim, frame, None)
+            .await
+            .expect("member, no lens"),
+    );
+    let lensed = body_of(
+        call(&server, &member_viewer, claim, frame, Some(private))
+            .await
+            .expect("a member reads its group's perspective"),
+    );
+    assert_eq!(
+        lensed["perspective_id"],
+        json!(private.to_string()),
+        "{lensed}"
+    );
+    assert_ne!(
+        rows(&lensed)["Dempster"],
+        rows(&unlensed)["Dempster"],
+        "fixture: the private map must move the member's value, or the stranger's refusal \
+         below cannot be told from a lens with no opinion"
+    );
+
+    // The stranger can read the claim (it is public) but not the lens.
+    call(&server, &stranger_viewer, claim, frame, None)
+        .await
+        .expect("the stranger reads the public claim unlensed");
+    let refused = call(&server, &stranger_viewer, claim, frame, Some(private))
+        .await
+        .expect_err("a perspective the caller cannot see is refused");
+    let unknown = Uuid::new_v4();
+    let refused_unknown = call(&server, &stranger_viewer, claim, frame, Some(unknown))
+        .await
+        .expect_err("an unknown perspective is refused");
+    assert_eq!(refused.message, format!("perspective {private} not found"));
+    assert_eq!(
+        refused.message.replace(&private.to_string(), "<id>"),
+        refused_unknown
+            .message
+            .replace(&unknown.to_string(), "<id>"),
+        "an invisible perspective and an unknown one get one answer"
+    );
+    assert_eq!(refused.code, refused_unknown.code);
+}
+
+/// `compare_methods` as `viewer`, unwrapped to the tool's own result.
+async fn call(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim: Uuid,
+    frame: Uuid,
+    perspective: Option<Uuid>,
+) -> Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError> {
+    let mut args = json!({
+        "claim_id": claim.to_string(),
+        "frame_id": frame.to_string(),
+        "hypothesis_index": 0,
+    });
+    if let Some(p) = perspective {
+        args["perspective_id"] = json!(p.to_string());
+    }
+    let params: CompareMethodsParams = serde_json::from_value(args).expect("params");
+    tools::ds::compare_methods(server, viewer, params).await
+}
+
+fn body_of(out: rmcp::model::CallToolResult) -> Value {
+    serde_json::from_str(
+        &out.content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .expect("a text block"),
+    )
+    .expect("JSON")
 }
