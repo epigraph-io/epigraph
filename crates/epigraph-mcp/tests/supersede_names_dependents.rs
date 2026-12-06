@@ -10,8 +10,9 @@
 //!
 //! - deferred: a `supports` dependent with NO BBA from the retired claim is
 //!   named, a `corroborates` stored in the reverse direction is named, an
-//!   `elaborates` neighbour is not, and a dependent the caller cannot read is
-//!   omitted even though the caller can read the edge to it;
+//!   `elaborates` neighbour is not, a dependent the caller cannot read is
+//!   omitted even though the caller can read the edge to it, and a dependent
+//!   the caller CAN read is omitted when the edge to it is one it cannot;
 //! - applied: a dependent with no BBA is named in `dependents` while
 //!   `belief_cascade.targets` names only the BBA-backed one.
 
@@ -88,6 +89,10 @@ async fn a_deferred_supersede_names_every_readable_dependent(pool: PgPool) {
     let (stranger, stranger_group) = fixture::seed_agent_with_group(&pool, "stranger").await;
     let p = fixture::seed_group_claim(&pool, stranger, stranger_group, "a private dependent").await;
     let a_to_p = fixture::seed_edge_owned_by(&pool, a, p, "group", group).await;
+    // H: a PUBLIC claim A supports through an edge owned by the stranger's
+    // group: only the edge predicate keeps H out.
+    let h = fixture::seed_public_claim(&pool, agent, "a dependent behind a hidden edge").await;
+    let a_to_h = fixture::seed_edge_owned_by(&pool, a, h, "group", stranger_group).await;
 
     // Preconditions, each of which would make an assertion below vacuous.
     assert_eq!(bba_count(&pool, b).await, 0, "B must hold no BBA");
@@ -97,11 +102,17 @@ async fn a_deferred_supersede_names_every_readable_dependent(pool: PgPool) {
             .expect("edge visibility"),
         "the caller must be able to read the A->P edge"
     );
-    let readable = epigraph_db::ClaimRepository::visible_claim_ids(&pool, &viewer, &[p, b, c])
+    assert!(
+        !epigraph_db::EdgeRepository::visible_to(&pool, &viewer, a_to_h)
+            .await
+            .expect("edge visibility"),
+        "the caller must not be able to read the A->H edge"
+    );
+    let readable = epigraph_db::ClaimRepository::visible_claim_ids(&pool, &viewer, &[p, b, c, h])
         .await
         .expect("claim visibility");
     assert!(!readable.contains(&p), "the caller must not read P");
-    assert!(readable.contains(&b) && readable.contains(&c));
+    assert!(readable.contains(&b) && readable.contains(&c) && readable.contains(&h));
 
     let r = supersede_claim(
         &server,
@@ -135,7 +146,7 @@ async fn a_deferred_supersede_names_every_readable_dependent(pool: PgPool) {
         named(&json),
         want,
         "dependents must name B (no BBA) and C (reverse corroborates), and \
-         neither D (elaborates) nor P (unreadable); got {json}"
+         neither D (elaborates), P (unreadable claim) nor H (unreadable edge); got {json}"
     );
     let b_row = json["dependents"]
         .as_array()

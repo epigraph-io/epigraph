@@ -353,6 +353,57 @@ async fn the_window_is_bounded_and_an_empty_window_has_no_rates(pool: PgPool) {
     assert_eq!(got["submissions"].as_i64(), Some(0));
     assert!(got["false_create_rate"].is_null(), "{got}");
     assert!(got["dedup_rate"].is_null(), "{got}");
+
+    // The window bounds what is counted: one submission now, and one whose
+    // AUTHORED edge is 30 days old, which only a window of more than 30 days
+    // reaches.
+    binary_truth(&pool).await;
+    let now = claim_id(&submit_ok(&server, &viewer, submit("[1,0] recent", "w1", "public")).await);
+    let old = claim_id(&submit_ok(&server, &viewer, submit("[2,0] older", "w2", "public")).await);
+    let backdated = sqlx::query(
+        "UPDATE edges SET created_at = now() - interval '30 days' \
+         WHERE source_id = $1 AND target_id = $2 AND relationship = 'AUTHORED'",
+    )
+    .bind(agent)
+    .bind(old)
+    .execute(&pool)
+    .await
+    .expect("back-date the older AUTHORED edge")
+    .rows_affected();
+    assert_eq!(
+        backdated, 1,
+        "fixture: one AUTHORED edge to the older claim"
+    );
+    assert_ne!(now, old);
+    let in_window = |days: u32| {
+        let server = &server;
+        let viewer = &viewer;
+        async move {
+            let r = tools::memory_health::memory_health_stats(
+                server,
+                viewer,
+                MemoryHealthStatsParams {
+                    agent_id: None,
+                    window_days: Some(days),
+                },
+            )
+            .await
+            .expect("stats");
+            first_text(&r)
+        }
+    };
+    let week = in_window(7).await;
+    assert_eq!(
+        week["submissions"].as_i64(),
+        Some(1),
+        "a 7-day window must not count a 30-day-old submission; got {week}"
+    );
+    let two_months = in_window(60).await;
+    assert_eq!(
+        two_months["submissions"].as_i64(),
+        Some(2),
+        "a 60-day window counts both; got {two_months}"
+    );
 }
 
 /// The band and distance on an AUTHORED edge are measured against the
