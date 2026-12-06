@@ -38,10 +38,10 @@
 //!   with nothing written; this also refuses the co-owned meet row security
 //!   would admit (an own-group end with an end of a group the caller only
 //!   reads). An edge a stamped session newly writes between two PUBLIC ends
-//!   is the writer's (migration 381: `epigraph_edge_writer_scope` admits a
+//!   is the writer's (migration 409: `epigraph_edge_writer_scope` admits a
 //!   workflow end), so `owned_by_caller` is true and its writer may patch or
 //!   retract it; the field is read from the row, so a re-run that returns an
-//!   edge written before 381 (still world-owned) reports false,
+//!   edge written before 409 (still world-owned) reports false,
 //! - `asserts` credits its source agent with the claim, so only that agent or
 //!   the human operating it through a live binding may write it
 //!   (`AgentRepository::speaks_for`, the HTTP route's rule, no admin arm); an
@@ -65,7 +65,7 @@
 //! edges carry no evidential semantics and the matching `ingest_document`
 //! flow treats them the same way.
 //!
-//! Residual, stated: references written before migration 381 between two
+//! Residual, stated: references written before migration 409 between two
 //! public ends stay world-owned (administrative) until the maintenance re-own
 //! moves them to their writers.
 
@@ -356,7 +356,7 @@ pub async fn do_link_hierarchical(
     // write: the co-owned meet (an own-group end with an end of a group the
     // caller only reads) is admitted by row security, and is refused here so
     // a reference never lands in a group without a writer's say. A public end
-    // needs nothing (a both-public edge is the writer's, migration 381). Both
+    // needs nothing (a both-public edge is the writer's, migration 409). Both
     // endpoints were read through the caller's viewer above, so this names
     // nothing it cannot read. The claim-to-claim structural relationships
     // keep row security's rule alone.

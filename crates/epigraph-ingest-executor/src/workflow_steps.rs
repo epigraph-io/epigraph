@@ -412,13 +412,13 @@ async fn plan_edges(
 ///
 /// * The new edge is public: `add_step` writes a public step claim, and the
 ///   edge between it and the workflow is public (owned by its writer since
-///   migration 381; world-owned before). An index derived from a group-private edge would tell every
+///   migration 409; world-owned before). An index derived from a group-private edge would tell every
 ///   reader of that edge something about the private plan (its size, or a
 ///   private step's position), so a plan with any non-public `executes` edge
 ///   gets none.
 /// * An insert would have to move every `executes` edge at or past its index
 ///   up by one. On an all-public plan those edges are world-owned (written
-///   before migration 381) or owned by whichever caller wrote each, and an
+///   before migration 409) or owned by whichever caller wrote each, and an
 ///   application session may update only its own (migration 117's
 ///   owner-scoped UPDATE); taking the index without moving them would give
 ///   two items one index. So an insert is never indexed.

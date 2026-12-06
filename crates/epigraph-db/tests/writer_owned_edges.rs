@@ -1922,7 +1922,7 @@ fn the_privatization_revert_reads_the_scope_and_the_author_record() {
     }
 }
 
-/// 120's scope, widened by 381 (backlog 0239f852): a WORKFLOW end counts as
+/// 120's scope, widened by 409 (backlog 0239f852): a WORKFLOW end counts as
 /// a tenancy-bearing endpoint since 219 gave `epigraph_node_tenancy` its
 /// workflow arm, so a both-public workflow reference or `executes` edge is
 /// its writer's. An agent end (AUTHORED) still is not.

@@ -16,7 +16,7 @@
 //!   rules: both workflows readable, each group-private one in a group the
 //!   write identity can write (the edge takes the meet of the two rows'
 //!   tenancies, migration 219, so it is that group's; a pair of public
-//!   workflows is the writer's, migration 381), and authority over BOTH
+//!   workflows is the writer's, migration 409), and authority over BOTH
 //!   workflows (`require_workflow_authority`, the gate `add_step` and a
 //!   `link_hierarchical` workflow source take), recorded as that gate's writes
 //!   are: the pair is listed as `mutual` on each workflow's readers, so it is

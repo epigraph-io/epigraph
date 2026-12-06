@@ -498,8 +498,8 @@ async fn seed_with(pool: &PgPool, neighbour: Neighbour) -> Fx {
     unstamp(&mut c).await;
     drop(c);
     // The workflow-end edges as an ingest stamp wrote them before migration
-    // 381: ('public', world), the author record kept. That legacy population
-    // is what this fixture models. Since 381 the same stamp makes a
+    // 409: ('public', world), the author record kept. That legacy population
+    // is what this fixture models. Since 409 the same stamp makes a
     // both-public `executes` / `variant_of` its writer's (backlog 0239f852),
     // which this tool then moves as a plan edge; that shape is not pinned here.
     sqlx::query(
@@ -511,7 +511,7 @@ async fn seed_with(pool: &PgPool, neighbour: Neighbour) -> Fx {
     .bind(WORLD)
     .execute(pool)
     .await
-    .expect("restamp the workflow-end edges to their pre-381 owner");
+    .expect("restamp the workflow-end edges to their pre-409 owner");
 
     // S6 -> the private note PN: an edge with a non-public endpoint. Written
     // on the maintenance pool, so the edges trigger gives it the meet:

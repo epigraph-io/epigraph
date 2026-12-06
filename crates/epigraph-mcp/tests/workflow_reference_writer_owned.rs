@@ -1,4 +1,4 @@
-//! Workflow references and `executes` edges after migration 381 (backlog
+//! Workflow references and `executes` edges after migration 409 (backlog
 //! 0239f852), driven through the MCP tools on the APPLICATION ROLE, where row
 //! security is in force (a superuser pool bypasses every policy).
 //!
@@ -528,7 +528,7 @@ async fn an_executes_onto_a_step_of_a_group_the_writer_only_reads_is_refused(poo
 }
 
 /// CHARACTERIZATION (review of 0239f852): the generic edge tools look at no
-/// relationship and no generation, so after 381 a PUBLIC plan's `executes`
+/// relationship and no generation, so after 409 a PUBLIC plan's `executes`
 /// edges are as mutable by their writer as a group plan's are by the group's
 /// writers (`workflow_pin_read_contract`'s
 /// `a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge`). What
@@ -536,7 +536,7 @@ async fn an_executes_onto_a_step_of_a_group_the_writer_only_reads_is_refused(poo
 /// reads the plan, is refused `not_owner` on both tools and writes nothing,
 /// while A rewrites one edge's `plan_index` and retracts another, which the
 /// plan readers then report as reordered / retracted (they never repair).
-/// Before 381 both of A's calls were refused as administrative.
+/// Before 409 both of A's calls were refused as administrative.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_public_plans_writer_rewrites_and_retracts_its_executes_edges(pool: PgPool) {
     let (a, z) = sides(&pool).await;

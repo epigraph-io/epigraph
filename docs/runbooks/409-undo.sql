@@ -1,13 +1,13 @@
 -- ===================================================================
--- 381-undo.sql: take migration 381 (workflow endpoints in
+-- 409-undo.sql: take migration 409 (workflow endpoints in
 -- `epigraph_edge_writer_scope`) back out, in ONE transaction, on the
 -- migration (superuser) DSN.
 --
--- READ FIRST: roll the binaries back to a build before 381 FIRST. A 381
+-- READ FIRST: roll the binaries back to a build before 409 FIRST. A 409
 -- binary no longer refuses a reference touching a non-public workflow; that
--- stays correct below 381 (219's meet gives such an edge the workflow's
+-- stays correct below 409 (219's meet gives such an edge the workflow's
 -- group), but its tool text reports public workflow references as the
--- writer's, which below 381 they are not.
+-- writer's, which below 409 they are not.
 --
 -- WHAT IT DOES: re-states 120's body of
 -- `epigraph_edge_writer_scope(text, text)` (claim / evidence ends, a
@@ -16,11 +16,11 @@
 -- Never DROP: the edges trigger, the publicize definer and the legacy re-own
 -- name it.
 --
--- GUARD: it refuses (55000, nothing changed) unless the body is 381's or
+-- GUARD: it refuses (55000, nothing changed) unless the body is 409's or
 -- already 120's (a no-op then), so it never reverts a later re-statement.
 --
 -- WHAT IT LEAVES:
---   * Edges written writer-owned while 381 was applied (a both-public edge
+--   * Edges written writer-owned while 409 was applied (a both-public edge
 --     with a workflow end) stay their writers' and public. Nothing widens.
 --     If they must go back to world, measure them first
 --       SELECT relationship, count(*) FROM edges
@@ -30,11 +30,11 @@
 --        GROUP BY 1;
 --     and restamp them to world as a maintenance login (that is an operator
 --     decision, not part of this undo).
---   * Group-private workflow references written by a 381 binary keep their
---     meet's tenancy (correct below 381 too).
---   * 381's `_sqlx_migrations` row; delete it as well if 381 is to be
+--   * Group-private workflow references written by a 409 binary keep their
+--     meet's tenancy (correct below 409 too).
+--   * 409's `_sqlx_migrations` row; delete it as well if 409 is to be
 --     re-applied by `epigraph-migrate`:
---       DELETE FROM _sqlx_migrations WHERE version = 381;
+--       DELETE FROM _sqlx_migrations WHERE version = 409;
 -- Idempotent.
 -- ===================================================================
 BEGIN;
@@ -45,10 +45,10 @@ DECLARE v text;
 BEGIN
     SELECT md5(p.prosrc) INTO v FROM pg_catalog.pg_proc p
      WHERE p.oid = 'public.epigraph_edge_writer_scope(text, text)'::regprocedure;
-    -- 381's body, or 120's (already undone).
+    -- 409's body, or 120's (already undone).
     IF v IS DISTINCT FROM '451928649aaa9d96b18197ac7893e45e'
        AND v IS DISTINCT FROM '0b969be2cba076e02f352d0613a20260' THEN
-        RAISE EXCEPTION '381-undo: epigraph_edge_writer_scope (prosrc md5 %) is neither 381''s '
+        RAISE EXCEPTION '409-undo: epigraph_edge_writer_scope (prosrc md5 %) is neither 409''s '
                         'nor 120''s body; a later migration re-stated it, undo that first', v
             USING ERRCODE = '55000';
     END IF;

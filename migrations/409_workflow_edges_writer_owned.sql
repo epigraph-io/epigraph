@@ -1,4 +1,4 @@
--- 381: an edge between two public endpoints where an end is a WORKFLOW is
+-- 409: an edge between two public endpoints where an end is a WORKFLOW is
 -- owned by its writer, as an edge between two public claims is (backlog
 -- 0239f852).
 --
@@ -100,11 +100,11 @@
 -- 3. DEPLOY AND UNDO
 -- ===================================================================
 --
--- Order: either. A pre-381 binary on a 381 database refuses non-public
--- workflow references itself and writes writer-owned public ones; a 381
--- binary on a pre-381 database writes a private-to-private reference with
--- the meet (219) and a public one world-owned. Undo (roll the 381 binary
--- back first): `docs/runbooks/381-undo.sql` re-states 120's body; the edges
+-- Order: either. A pre-409 binary on a 409 database refuses non-public
+-- workflow references itself and writes writer-owned public ones; a 409
+-- binary on a pre-409 database writes a private-to-private reference with
+-- the meet (219) and a public one world-owned. Undo (roll the 409 binary
+-- back first): `docs/runbooks/409-undo.sql` re-states 120's body; the edges
 -- written writer-owned in between stay their writers' (still public).
 --
 -- GUARD: re-state only over 120's body (by md5 of `prosrc`); a re-statement
@@ -120,7 +120,7 @@ BEGIN
     SELECT md5(p.prosrc) INTO v FROM pg_catalog.pg_proc p
      WHERE p.oid = 'public.epigraph_edge_writer_scope(text, text)'::regprocedure;
     IF v IS DISTINCT FROM '0b969be2cba076e02f352d0613a20260' THEN
-        RAISE EXCEPTION '381: epigraph_edge_writer_scope (prosrc md5 %) is not 120''s body; '
+        RAISE EXCEPTION '409: epigraph_edge_writer_scope (prosrc md5 %) is not 120''s body; '
                         're-state the merged body in a later migration instead', v
             USING ERRCODE = '55000';
     END IF;

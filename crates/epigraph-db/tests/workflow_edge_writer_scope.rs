@@ -1,4 +1,4 @@
-//! Migration 381 (backlog 0239f852): `epigraph_edge_writer_scope` admits a
+//! Migration 409 (backlog 0239f852): `epigraph_edge_writer_scope` admits a
 //! WORKFLOW end, so a both-public workflow reference or `executes` edge is
 //! its writer's rather than the world group's.
 //!
@@ -8,9 +8,9 @@
 //!   principal-less INSERT still lands world-owned (120's rule, unchanged);
 //! * the re-statement keeps the function's signature, language, volatility,
 //!   security mode, search path, owner and ACL;
-//! * 381 refuses (55000, nothing changed, not recorded) over a body that is
+//! * 409 refuses (55000, nothing changed, not recorded) over a body that is
 //!   not 120's, so it never silently reverts a re-statement made before it;
-//! * `docs/runbooks/381-undo.sql`, applied twice, restores 120's body with the
+//! * `docs/runbooks/409-undo.sql`, applied twice, restores 120's body with the
 //!   same attributes, and refuses over a foreign body.
 //!
 //! The MCP tool behaviour that rides on it (references touching group-private
@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
-const MIGRATION_381: i64 = 381;
+const MIGRATION_409: i64 = 409;
 const WORLD: Uuid = Uuid::nil();
 
 /// `md5(prosrc)` of 120's body (`migrations/120_writer_owned_edges.sql`).
@@ -88,9 +88,9 @@ async fn scope(pool: &PgPool, s: &str, t: &str) -> bool {
 
 fn undo_sql() -> String {
     std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/381-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/409-undo.sql"),
     )
-    .expect("the 381 undo runbook")
+    .expect("the 409 undo runbook")
 }
 
 fn sqlstate(e: &sqlx::Error) -> Option<String> {
@@ -188,11 +188,11 @@ async fn stamped_invokes(pool: &PgPool, agent: Uuid, w1: Uuid, w2: Uuid) -> Owne
 /// agent end (AUTHORED) stays out of scope.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stamped_writers_public_workflow_edges_are_its_own(pool: PgPool) {
-    let (author, _) = fixture::seed_agent_with_group(&pool, "381-author").await;
-    let (w, w_g) = fixture::seed_agent_with_group(&pool, "381-writer").await;
-    let w1 = public_workflow(&pool, w_g, "381-w1").await;
-    let w2 = public_workflow(&pool, w_g, "381-w2").await;
-    let step = fixture::seed_public_claim(&pool, author, "381 public step").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "409-author").await;
+    let (w, w_g) = fixture::seed_agent_with_group(&pool, "409-writer").await;
+    let w1 = public_workflow(&pool, w_g, "409-w1").await;
+    let w2 = public_workflow(&pool, w_g, "409-w2").await;
+    let step = fixture::seed_public_claim(&pool, author, "409 public step").await;
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(&pool)
@@ -244,23 +244,23 @@ async fn a_stamped_writers_public_workflow_edges_are_its_own(pool: PgPool) {
     );
 }
 
-/// 381 keeps every attribute but the body, and the undo, run twice, puts
+/// 409 keeps every attribute but the body, and the undo, run twice, puts
 /// 120's body back with the same attributes; a stamped writer's both-public
 /// workflow edge is then world-owned again.
 #[sqlx::test(migrations = false)]
 async fn the_381_undo_restores_120s_scope(pool: PgPool) {
-    migrate(&pool, &up_to(MIGRATION_381 - 1)).await;
+    migrate(&pool, &up_to(MIGRATION_409 - 1)).await;
     let (md5_before, attrs_before) = facts(&pool).await;
     assert_eq!(
         md5_before, BODY_120_MD5,
-        "CALIBRATION: 120's body below 381"
+        "CALIBRATION: 120's body below 409"
     );
     assert!(!scope(&pool, "workflow", "claim").await, "CALIBRATION");
 
-    migrate(&pool, &up_to(MIGRATION_381)).await;
+    migrate(&pool, &up_to(MIGRATION_409)).await;
     let (md5_at, attrs_at) = facts(&pool).await;
-    assert_ne!(md5_at, BODY_120_MD5, "381 re-stated the body");
-    assert_eq!(attrs_at, attrs_before, "381 keeps every other attribute");
+    assert_ne!(md5_at, BODY_120_MD5, "409 re-stated the body");
+    assert_eq!(attrs_at, attrs_before, "409 keeps every other attribute");
     assert!(scope(&pool, "workflow", "claim").await);
     assert!(scope(&pool, "workflow", "workflow").await);
     assert!(scope(&pool, "claim", "workflow").await);
@@ -286,15 +286,15 @@ async fn the_381_undo_restores_120s_scope(pool: PgPool) {
     }
     assert!(scope(&pool, "claim", "claim").await, "120's scope intact");
 
-    let (agent, group) = fixture::seed_agent_with_group(&pool, "381-undo-writer").await;
-    let w1 = public_workflow(&pool, group, "381-undo-w1").await;
-    let w2 = public_workflow(&pool, group, "381-undo-w2").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "409-undo-writer").await;
+    let w1 = public_workflow(&pool, group, "409-undo-w1").await;
+    let w2 = public_workflow(&pool, group, "409-undo-w2").await;
     let (owner, _, writer) = stamped_invokes(&pool, agent, w1, w2).await;
     assert_eq!(writer, Some(group), "CALIBRATION: the author record");
-    assert_eq!(owner, WORLD, "below 381 the edge is world-owned again");
+    assert_eq!(owner, WORLD, "below 409 the edge is world-owned again");
 }
 
-/// The undo refuses over a body that is neither 381's nor 120's, and changes
+/// The undo refuses over a body that is neither 409's nor 120's, and changes
 /// nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_381_undo_refuses_a_foreign_body(pool: PgPool) {
@@ -305,7 +305,7 @@ async fn the_381_undo_refuses_a_foreign_body(pool: PgPool) {
     )
     .execute(&pool)
     .await
-    .expect("a re-statement made after 381");
+    .expect("a re-statement made after 409");
     let at = facts(&pool).await;
     let e = sqlx::raw_sql(&undo_sql())
         .execute(&pool)
@@ -315,11 +315,11 @@ async fn the_381_undo_refuses_a_foreign_body(pool: PgPool) {
     assert_eq!(facts(&pool).await, at, "nothing changed");
 }
 
-/// 381 refuses (55000) over a body that is not 120's: nothing is changed and
-/// 381 is not recorded as applied.
+/// 409 refuses (55000) over a body that is not 120's: nothing is changed and
+/// 409 is not recorded as applied.
 #[sqlx::test(migrations = false)]
 async fn migration_381_refuses_over_a_body_that_is_not_120s(pool: PgPool) {
-    migrate(&pool, &up_to(MIGRATION_381 - 1)).await;
+    migrate(&pool, &up_to(MIGRATION_409 - 1)).await;
     sqlx::raw_sql(
         "CREATE OR REPLACE FUNCTION public.epigraph_edge_writer_scope(src_type text, tgt_type text) \
          RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp \
@@ -330,10 +330,10 @@ async fn migration_381_refuses_over_a_body_that_is_not_120s(pool: PgPool) {
     .expect("a re-statement made outside 120");
     let at = facts(&pool).await;
     let mut conn = pool.acquire().await.expect("acquire");
-    let e = up_to(MIGRATION_381)
+    let e = up_to(MIGRATION_409)
         .run(&mut *conn)
         .await
-        .expect_err("381 refuses over a body that is not 120's");
+        .expect_err("409 refuses over a body that is not 120's");
     drop(conn.detach());
     let code = match &e {
         sqlx::migrate::MigrateError::Execute(err)
@@ -344,9 +344,9 @@ async fn migration_381_refuses_over_a_body_that_is_not_120s(pool: PgPool) {
     assert_eq!(facts(&pool).await, at, "nothing was changed");
     let applied: Option<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = $1")
-            .bind(MIGRATION_381)
+            .bind(MIGRATION_409)
             .fetch_optional(&pool)
             .await
             .expect("read _sqlx_migrations");
-    assert_eq!(applied, None, "381 is not recorded as applied");
+    assert_eq!(applied, None, "409 is not recorded as applied");
 }
