@@ -6578,6 +6578,30 @@ the commit that closes it. No block is open.
   `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **405**: `author_agents_tenancy` (backlog 34864fb5, the author-agent half of
+  `docs/tenancy/papers-tenancy-followup.md` section 7). A `team` or `private` document ingest's
+  name-derived author nodes carry its tenancy. (1) `agents.visibility` / `agents.owner_group_id`
+  with a ('public', world) DEFAULT (every principal writer names neither) and
+  `agents.scoped_name_key`, the name-derived key of a GROUP author node, unique per owner group
+  (`agents_group_scoped_name_key`). 001's `UNIQUE (public_key)` is unchanged (077, 241 and 311 infer
+  it): a group node's `public_key` is a fresh keypair's public half, `key_kind = 'seed-derived'`, so
+  nobody can compute it from the name and probe a group's authors by a unique violation. (2) CHECKs
+  (NOT VALID, then VALIDATE): a public agent is owned by world; a group row is a seed-derived author
+  node with a scoped key and a real owner, so no principal (`ed25519`, `derived`) is ever a group
+  row. The application role cannot UPDATE either column (118's column grants). (3) 077's
+  `agents_identity USING (true)` becomes 246's read predicate (public, or a group in the session's
+  read set, or a maintenance / definer session); a RESTRICTIVE INSERT policy
+  `agents_group_row_writable` admits a group row only for a group the session writes. Not FORCEd
+  (as 077 left `agents`). (4) `epigraph_node_tenancy` gains an `agent` arm and
+  `epigraph_propagate_tenancy` meets an `agent` endpoint with its own row (258's and 354's bodies
+  otherwise, md5-guarded); publicize / share are not re-stated. Pinned by
+  `epigraph-db/tests/agents_tenancy_405.rs` (read and write isolation, the principal CHECK, the
+  edge meet on insert and on re-tenant, the undo) and
+  `epigraph-mcp/tests/ingest_author_tenancy_app_role.rs` (a private ingest's author through
+  `find_agent` / `get_agent`, one node per scope). Undo: `docs/runbooks/405-undo.sql` (refuses
+  while any group author node exists, or over a later re-statement of either function). **Deploy
+  order:** either order; an older binary never writes a group row. **Applied to throwaway
+  databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

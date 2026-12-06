@@ -1623,13 +1623,10 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              whose id the BBA may carry and grants nothing alone; it is AND-ed with the team \
              arm keyed on `epigraph_session_operator_teams`.",
         ),
-        (
-            "agents_identity",
-            "true",
-            "USING (true): an agent row must render authorship on a public claim, and \
-             PostgreSQL has no column-level RLS. The projection is the control; the \
-             VISIBILITY-EXEMPT comment in 077 names the call sites that do and do not apply it.",
-        ),
+        // `agents_identity`'s `USING (true)` was listed here until migration
+        // 405 (backlog 34864fb5) keyed it on the session: a public agent
+        // (every principal) by its `visibility`, a group author node by
+        // `epigraph_session_groups()`.
         (
             "agents_provision",
             "key_kind",
