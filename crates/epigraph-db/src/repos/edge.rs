@@ -2208,7 +2208,8 @@ impl EdgeRepository {
     ///
     /// Each row carries the dependent's role
     /// ([`crate::repos::claim_role::claim_role_sql`]) beside its cached belief
-    /// columns: a compound's cache folds its own BBAs (SPEC §7.3).
+    /// columns, because the role says how to read that cache: a compound's
+    /// cached belief is the fold of its own BBAs.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
