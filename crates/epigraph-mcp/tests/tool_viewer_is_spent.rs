@@ -1254,12 +1254,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "preflight_document_authors",
         &["check_explicit_author_ids"],
     ),
-    // write: `AgentRepository::create_seed_derived_conn`; authority: `attributions`,
+    // write: `AgentRepository::create_seed_derived_conn`,
+    // `AgentRepository::create_group_author_conn` (migration 405: a group row the walk's
+    // stamped transaction must write); authority: `attributions`,
     // `check_explicit_author_ids`; untenanted: `AgentLookupRepository::author_nodes`,
-    // `AgentLookupRepository::exact_name_candidates`, `AgentRepository::get_by_public_key`,
+    // `AgentLookupRepository::exact_name_candidates`,
     // `SystemAgentRepository::registered_agent_ids`; stamped:
     // `AgentDisclosureRepository::disclosure` (migration 309's rule on the walk's
-    // stamped transaction, a definer that applies its own audience).
+    // stamped transaction, a definer that applies its own audience), `name_node` (the
+    // name path's node in the ingest's scope, read under `agents_identity` on the walk's
+    // stamped transaction since 405; the public node by key, a group's by its scoped key).
     (
         "ingest_authors.rs",
         "resolve_document_authors",
@@ -1267,18 +1271,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AgentDisclosureRepository::disclosure",
             "AgentLookupRepository::author_nodes",
             "AgentLookupRepository::exact_name_candidates",
+            "AgentRepository::create_group_author_conn",
             "AgentRepository::create_seed_derived_conn",
-            "AgentRepository::get_by_public_key",
             "SystemAgentRepository::registered_agent_ids",
             "attributions",
             "check_explicit_author_ids",
+            "name_node",
         ],
     ),
-    // untenanted: `AgentRepository::get_by_public_key`.
+    // stamped: `name_node` (as in `resolve_document_authors`).
     (
         "ingest_authors.rs",
         "retract_replaced_name_nodes",
-        &["AgentRepository::get_by_public_key"],
+        &["name_node"],
     ),
     // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
     // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk

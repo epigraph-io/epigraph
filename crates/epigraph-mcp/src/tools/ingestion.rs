@@ -297,6 +297,7 @@ async fn preflight_write_authority(
     crate::tools::ingest_authors::preflight_document_authors(
         &mut tx,
         viewer,
+        crate::tools::ingest_authors::author_scope(decl)?,
         &source.authors,
         agent_id,
         paper.exists.then_some(paper.id),
@@ -1864,7 +1865,9 @@ async fn walk_document(
     // An author with an `agent_id` IS that existing agent (backlog 94cc12db).
     // Every other author gets a deterministic ed25519 keypair via
     // `did_key_for_author` — same name maps to the same agent across papers,
-    // which is how co-authorship lights up in the graph — and is never
+    // which is how co-authorship lights up in the graph; a team or private
+    // ingest uses its owning group's own node for the name instead, so the
+    // name is never a world-readable row (migration 405) — and is never
     // attached to another agent that merely shares the name (those are
     // reported as `candidates`; see `tools::ingest_authors`). Affiliations and roles are
     // not yet first-class on Agent and remain in the extraction JSON
@@ -1937,6 +1940,7 @@ async fn walk_document(
     let resolved = crate::tools::ingest_authors::resolve_document_authors(
         &mut tx,
         viewer,
+        crate::tools::ingest_authors::author_scope(decl)?,
         authors,
         agent_id,
         paper_id,

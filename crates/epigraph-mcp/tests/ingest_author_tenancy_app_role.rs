@@ -1,0 +1,308 @@
+//! A team or private document ingest's name-derived author nodes carry the
+//! ingest's tenancy (migration 405, backlog 34864fb5;
+//! docs/tenancy/papers-tenancy-followup.md section 7), measured on the
+//! APPLICATION ROLE through the MCP surfaces.
+//!
+//! Before 405 every author node was a world-readable `agents` row keyed by
+//! its name alone, so a private ingest of a document by a new author put that
+//! name in front of every caller (`find_agent`, `get_agent`), and every
+//! scope's ingest of one name shared one node.
+//!
+//! Both server pools are `epigraph_app` (row security enforced); the harness
+//! superuser only seeds agents and reads rows back for the assertions.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use epigraph_auth::{AuthContext, ClientType};
+use epigraph_core::VisibilityChoice;
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_ingest::document::schema::DocumentExtraction;
+use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools;
+use epigraph_mcp::tools::ingestion::do_ingest_document;
+use epigraph_mcp::types::{FindAgentParams, GetAgentParams};
+use rmcp::model::{CallToolResult, ContentBlock};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let signer = epigraph_crypto::AgentSigner::from_bytes(&[0x47; 32]).expect("signer");
+    let embedder = epigraph_mcp::embed::McpEmbedder::new(plain.clone(), None)
+        .with_scoped_pool(scoped.clone())
+        .with_generator(std::sync::Arc::new(|_text: &str| Ok(vec![0.01_f32; 1536])));
+    EpiGraphMcpFull::new(plain, signer, embedder, /* read_only */ false).with_scoped_pool(scoped)
+}
+
+/// An HTTP caller token naming `agent`, as `oauth/token.rs` mints one.
+fn caller_token(agent: Uuid) -> AuthContext {
+    AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: ClientType::Agent,
+        scopes: vec!["claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+/// One paragraph with one atom, `atom`, by `authors`.
+fn extraction(doi: &str, title: &str, authors: &[&str], atom: &str) -> DocumentExtraction {
+    let authors: Vec<serde_json::Value> = authors
+        .iter()
+        .map(|n| serde_json::json!({"name": n}))
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "source": {"title": title, "doi": doi, "source_type": "Paper", "authors": authors},
+        "thesis": format!("Author tenancy thesis {title}"),
+        "thesis_derivation": "TopDown",
+        "sections": [{"title": "S", "paragraphs": [{
+            "text": format!("Author tenancy paragraph {title}"),
+            "atoms": [atom],
+            "generality": [3], "confidence": 0.8
+        }]}],
+        "relationships": []
+    }))
+    .expect("extraction")
+}
+
+fn json_of(result: &CallToolResult) -> serde_json::Value {
+    match result.content.first().expect("content") {
+        ContentBlock::Text(t) => serde_json::from_str(&t.text).expect("json"),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+/// Ingest as `agent` (its own token and viewer), in the request; the author
+/// node the walk resolved its first author to.
+async fn ingest_as(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    agent: Uuid,
+    extraction: &DocumentExtraction,
+    choice: VisibilityChoice,
+) -> Uuid {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    let token = caller_token(agent);
+    let out = json_of(
+        &do_ingest_document(server, &viewer, extraction, Some(&token), choice)
+            .await
+            .map_err(|e| e.message.to_string())
+            .expect("ingest"),
+    );
+    out["authors"][0]["agent_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an author node: {out}"))
+        .parse()
+        .expect("uuid")
+}
+
+/// The ids `find_agent(name)` answers `agent` with.
+async fn found(pool: &PgPool, server: &EpiGraphMcpFull, agent: Uuid, name: &str) -> Vec<Uuid> {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    let r = json_of(
+        &tools::agent_lookup::find_agent(
+            server,
+            &viewer,
+            FindAgentParams {
+                name: name.to_string(),
+                kind: None,
+                role: None,
+                limit: Some(25),
+            },
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+        .expect("find_agent"),
+    );
+    r["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|c| c["id"].as_str().expect("id").parse().expect("uuid"))
+        .collect()
+}
+
+/// `get_agent(id)` as `agent`: the card, or the error message.
+async fn card(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    agent: Uuid,
+    id: Uuid,
+) -> Result<serde_json::Value, String> {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    tools::agent_lookup::get_agent(
+        server,
+        &viewer,
+        GetAgentParams {
+            agent_id: id.to_string(),
+        },
+    )
+    .await
+    .map(|r| json_of(&r))
+    .map_err(|e| e.message.to_string())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_ingests_author_is_invisible_to_a_stranger(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (member, _) = fixture::seed_agent_with_group(&pool, "author-member").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "author-stranger").await;
+
+    // The control: a PUBLIC ingest's author is found by everyone, as before.
+    let open_name = "Orlaith Openfield-Author";
+    let open = ingest_as(
+        &pool,
+        &server,
+        member,
+        &extraction(
+            "10.9999/author-tenancy-open",
+            "Open Authored Paper",
+            &[open_name],
+            "Author tenancy open atom",
+        ),
+        VisibilityChoice::Public,
+    )
+    .await;
+    assert!(
+        found(&pool, &server, stranger, open_name)
+            .await
+            .contains(&open),
+        "control: a public ingest's author is found by a stranger; if this fails the \
+         fixture is broken"
+    );
+    assert!(card(&pool, &server, stranger, open).await.is_ok());
+
+    // The defect: a PRIVATE ingest by a new author.
+    let name = "Quillon Vantasse-Oberlin";
+    let node = ingest_as(
+        &pool,
+        &server,
+        member,
+        &extraction(
+            "10.9999/author-tenancy-private",
+            "Confidential Authored Paper",
+            &[name],
+            "Author tenancy private atom",
+        ),
+        VisibilityChoice::Private,
+    )
+    .await;
+    assert!(
+        found(&pool, &server, member, name).await.contains(&node),
+        "the member finds its own ingest's author"
+    );
+    let own = card(&pool, &server, member, node)
+        .await
+        .expect("member's card");
+    assert_eq!(own["id"], node.to_string(), "{own}");
+
+    let seen = found(&pool, &server, stranger, name).await;
+    assert!(
+        seen.is_empty(),
+        "a stranger must not find a privately ingested author by name: {seen:?}"
+    );
+    let missing = card(&pool, &server, stranger, node).await;
+    let ghost = Uuid::new_v4();
+    let unknown = card(&pool, &server, stranger, ghost).await;
+    assert!(
+        missing.is_err(),
+        "a stranger must not read a private author's card: {missing:?}"
+    );
+    assert_eq!(
+        missing.unwrap_err().replace(&node.to_string(), "<id>"),
+        unknown.unwrap_err().replace(&ghost.to_string(), "<id>"),
+        "a private author answers exactly as an unknown id"
+    );
+    let announced: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE payload::text LIKE '%' || $1 || '%'",
+    )
+    .bind(name)
+    .fetch_one(&pool)
+    .await
+    .expect("events");
+    assert_eq!(
+        announced, 0,
+        "the event log (listed to every reader) must not carry a private author's name"
+    );
+}
+
+/// One name, four scopes: each group's private ingests share the group's own
+/// node, neither group's node is the other's or the public one, and public
+/// ingests share the one public node exactly as before.
+#[sqlx::test(migrations = "../../migrations")]
+async fn author_nodes_are_one_per_scope(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (a, _) = fixture::seed_agent_with_group(&pool, "author-scope-a").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "author-scope-b").await;
+    let name = "Ysolde Marchbank-Tenaway";
+    let doc = |n: u32| {
+        extraction(
+            &format!("10.9999/author-tenancy-scope-{n}"),
+            &format!("Scoped Authored Paper {n}"),
+            &[name],
+            &format!("Author tenancy scope atom {n}"),
+        )
+    };
+
+    let a1 = ingest_as(&pool, &server, a, &doc(1), VisibilityChoice::Private).await;
+    let a2 = ingest_as(&pool, &server, a, &doc(2), VisibilityChoice::Private).await;
+    assert_eq!(
+        a1, a2,
+        "a group's private ingests reuse its own author node"
+    );
+    let b1 = ingest_as(&pool, &server, b, &doc(3), VisibilityChoice::Private).await;
+    assert_ne!(
+        a1, b1,
+        "a second group's private ingest of the name must get its own node"
+    );
+    let p1 = ingest_as(&pool, &server, a, &doc(4), VisibilityChoice::Public).await;
+    let p2 = ingest_as(&pool, &server, b, &doc(5), VisibilityChoice::Public).await;
+    assert_eq!(
+        p1, p2,
+        "public ingests share the one public node, as before"
+    );
+    assert!(
+        p1 != a1 && p1 != b1,
+        "a private ingest never writes onto the public node"
+    );
+    assert_eq!(
+        p1,
+        epigraph_db::AgentRepository::get_by_public_key(
+            &pool,
+            &epigraph_crypto::did_key::did_key_for_author(None, name).1
+        )
+        .await
+        .expect("read")
+        .map(|a| Uuid::from(a.id))
+        .expect("the public node"),
+        "the public node keeps its name-derived key"
+    );
+
+    let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT id, visibility::text, owner_group_id FROM agents WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(vec![a1, b1, p1])
+    .fetch_all(&pool)
+    .await
+    .expect("rows");
+    assert_eq!(
+        rows.iter().filter(|r| r.1 == "group").count(),
+        2,
+        "the two private nodes are group rows: {rows:?}"
+    );
+}

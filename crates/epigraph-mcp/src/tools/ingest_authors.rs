@@ -17,7 +17,10 @@
 //!   (`agents_identity ... USING (true)`, as `GET /api/v1/agents/:id` answers
 //!   for any id), so "exists" is "visible to the caller".
 //! * `agent_id` absent: the author is the node `did_key_for_author(None,
-//!   name)` derives (reused, or created), as before. The walk never attaches
+//!   name)` derives (reused, or created), as before, for a PUBLIC ingest. A
+//!   `team` or `private` ingest's author is its owning group's own node for
+//!   that name instead (migration 405, [`author_scope`]): read by the group's
+//!   members only, one per name per group, never the public node. The walk never attaches
 //!   the author to another agent that merely shares the name: a name
 //!   collision would otherwise put every `asserts` edge of a stranger's paper
 //!   on a real person's node. Those agents are reported as `candidates`
@@ -189,6 +192,48 @@ fn name_key(name: &str) -> [u8; 32] {
     epigraph_crypto::did_key::did_key_for_author(None, name).1
 }
 
+/// The scope a document ingest's name-path authors live in (migration 405,
+/// backlog 34864fb5): `None` for a PUBLIC ingest, whose author is the
+/// world-readable node holding the name's key, as before; the owning group
+/// for a `team` or `private` ingest, whose author is that group's OWN node
+/// for the name (`AgentRepository::create_group_author_conn`), never the
+/// public one: crediting the public node from a non-public ingest would show
+/// every reader the name, and a new name would become a world-readable row.
+///
+/// # Errors
+/// `internal_error` for an undeclared tenancy, which the walk never passes
+/// (its plan refuses it first).
+pub(crate) fn author_scope(decl: epigraph_core::TenancyDecl) -> Result<Option<Uuid>, McpError> {
+    match decl {
+        epigraph_core::TenancyDecl::Declared {
+            visibility: epigraph_core::Visibility::Public,
+            ..
+        } => Ok(None),
+        epigraph_core::TenancyDecl::Declared { owner_group_id, .. } => Ok(Some(owner_group_id)),
+        epigraph_core::TenancyDecl::Inherited => Err(crate::errors::internal_error_text(
+            "document ingest: the ingest's tenancy did not resolve to an owner group",
+        )),
+    }
+}
+
+/// The name path's node for the name whose key is `key`, in `scope`
+/// ([`author_scope`]), when one exists that the session on `conn` reads.
+async fn name_node(
+    conn: &mut sqlx::PgConnection,
+    scope: Option<Uuid>,
+    key: &[u8; 32],
+) -> Result<Option<Uuid>, McpError> {
+    match scope {
+        None => Ok(AgentRepository::get_by_public_key(&mut *conn, key)
+            .await
+            .map_err(internal_error)?
+            .map(|a| a.id.into())),
+        Some(group) => AgentRepository::group_author_id_conn(conn, group, key)
+            .await
+            .map_err(internal_error),
+    }
+}
+
 /// Which of `agents` the ingester `writer` speaks for, and how: the agent is
 /// `writer` itself, or `writer` is the human it acts for through a binding in
 /// force ([`AgentRepository::speaks_for`], the rule `POST /api/v1/edges`
@@ -340,6 +385,7 @@ pub(crate) async fn check_explicit_author_ids(
 async fn retract_replaced_name_nodes(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
+    scope: Option<Uuid>,
     paper_id: Uuid,
     authors: &[AuthorEntry],
     explicit: &HashMap<usize, ExplicitAuthor>,
@@ -364,13 +410,9 @@ async fn retract_replaced_name_nodes(
         if name_path_keys.contains(&key) {
             continue;
         }
-        let Some(node) = AgentRepository::get_by_public_key(&mut *conn, &key)
-            .await
-            .map_err(internal_error)?
-        else {
+        let Some(node_id) = name_node(&mut *conn, scope, &key).await? else {
             continue;
         };
-        let node_id: Uuid = node.id.into();
         // Only a node the NAME path attached: an explicit attachment of the
         // same agent is someone's deliberate choice and is never undone here.
         let attached_by_name = edges.iter().any(|e| e.agent_id == node_id && !e.explicit);
@@ -417,6 +459,7 @@ async fn retract_replaced_name_nodes(
 pub(crate) async fn preflight_document_authors(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
+    scope: Option<Uuid>,
     authors: &[AuthorEntry],
     writer: Uuid,
     paper_id: Option<Uuid>,
@@ -426,7 +469,7 @@ pub(crate) async fn preflight_document_authors(
         let edges = PaperRepository::author_edges_conn(conn, viewer, paper_id)
             .await
             .map_err(internal_error)?;
-        retract_replaced_name_nodes(conn, viewer, paper_id, authors, &explicit, &edges).await?;
+        retract_replaced_name_nodes(conn, viewer, scope, paper_id, authors, &explicit, &edges).await?;
     }
     Ok(())
 }
@@ -439,6 +482,7 @@ pub(crate) async fn preflight_document_authors(
 pub(crate) async fn resolve_document_authors(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
+    scope: Option<Uuid>,
     authors: &[AuthorEntry],
     writer: Uuid,
     paper_id: Uuid,
@@ -455,7 +499,7 @@ pub(crate) async fn resolve_document_authors(
             .map_err(internal_error)?
     };
     let mut replaced =
-        retract_replaced_name_nodes(conn, viewer, paper_id, authors, &explicit, &edges).await?;
+        retract_replaced_name_nodes(conn, viewer, scope, paper_id, authors, &explicit, &edges).await?;
     let retracted: HashSet<Uuid> = replaced
         .values()
         .filter_map(|r| r.agent_id.parse().ok())
@@ -646,12 +690,9 @@ pub(crate) async fn resolve_document_authors(
             );
             continue;
         }
-        let (agent_uuid, existed): (Uuid, bool) = if let Some(existing) =
-            AgentRepository::get_by_public_key(&mut *conn, &pub_key_bytes)
-                .await
-                .map_err(internal_error)?
+        let (agent_uuid, existed): (Uuid, bool) = if let Some(id) =
+            name_node(&mut *conn, scope, &pub_key_bytes).await?
         {
-            let id: Uuid = existing.id.into();
             if registered_system_agents.contains(&id) {
                 tracing::warn!(
                     target: "ingest.authors",
@@ -662,6 +703,18 @@ pub(crate) async fn resolve_document_authors(
                 continue;
             }
             (id, true)
+        } else if let Some(group) = scope {
+            // A team or private ingest's author: the group's own node, read
+            // by its members only (migration 405, [`author_scope`]).
+            let id = AgentRepository::create_group_author_conn(
+                conn,
+                group,
+                &pub_key_bytes,
+                &author.name,
+            )
+            .await
+            .map_err(internal_error)?;
+            (id, false)
         } else {
             let author_agent = epigraph_core::Agent::new(pub_key_bytes, Some(author.name.clone()));
             // The name-derived key's private half is computable from the name:
