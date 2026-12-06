@@ -123,8 +123,8 @@
 --
 -- It needs `epigraph_maintenance` (55000 otherwise) and a SUPERUSER
 -- migration login (42501 otherwise), checked before anything changes. A
--- database that reached 274 already meets both (274 refuses any migration
--- login that is not a superuser).
+-- database that reached 274 already meets the second (274 refuses any
+-- migration login that is not a superuser).
 -- 257 NOTICEs and keeps the old grants when it cannot create its role; this
 -- file refuses instead, because recording 410 as applied while 158's grant
 -- stands would leave exactly the defect it exists to close.
