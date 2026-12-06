@@ -56,9 +56,17 @@ omits: they name no node of that call, and they are refused, not skipped.
 **Confidence range.** A paragraph `confidence` outside 0.0-1.0 (and, from a
 Rust caller, NaN or an infinity) is refused with INVALID_PARAMS naming its
 path (`sections[<i>].paragraphs[<j>].confidence`) before anything is written,
-with `wait: false` too. It used to be clamped silently. Every tool that takes
-a confidence, strength, reliability or truth value refuses the same way, and
-the REST routes answer 400.
+with `wait: false` too. It used to be clamped silently. These tools refuse the
+same way: `submit_claim` (and `batch_submit_claims`, `resolve_backlog_item`)
+`confidence`, `memorize` `confidence`, `update_with_evidence` `strength`,
+`consolidate_claims` `confidence`, `store_workflow` `confidence`,
+`ingest_workflow` step `confidence`, `submit_ds_evidence` `reliability` (when
+no `evidence_type` is given), `supersede_claim` `truth_value` and
+`suggest_alternative_sets` `min_pair_strength`. On REST, `POST /claims`,
+`POST /conventions`, `POST /workflows`, `POST /workflows/ingest` and the
+`min_truth` of `GET /agents/:id/claims` and `GET /policies/network` answer 400.
+The `min_truth` read filters of `query_claims`, `traverse` and `recall` do not
+check their range yet.
 
 **Internal errors.** An internal error from the walk carries a correlation id,
 in its message and as `data.correlation_id`; the server log line holding the
