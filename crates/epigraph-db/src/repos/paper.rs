@@ -1673,7 +1673,12 @@ impl PaperRepository {
     /// * Y's in-force, ingest-written `authored` row on the paper names X
     ///   under [`AUTHORED_REPLACES_KEY`], which only the maintenance
     ///   replacement writes, and was written by one of `writers` (the
-    ///   ingests that recorded the claim through this document).
+    ///   ingests that recorded the claim through this document);
+    /// * Y's row was written at or after EVERY retraction of `creator`'s rows
+    ///   of X: the replacement writes the key only once its own retraction
+    ///   retracted X (in the same transaction, so at the same `now()`), so a
+    ///   row written before X's latest retraction records an earlier state
+    ///   (X restored and retracted again since) and is no replacement.
     ///
     /// Y's row may await Y's countersignature (the replacing ingest did not
     /// speak for Y): the reader still lists such an author as pending, never
@@ -1716,7 +1721,8 @@ impl PaperRepository {
                     AND {written_e} = $2::text \
                     AND NOT EXISTS (SELECT 1 FROM edges k \
                                      WHERE {authored_k} AND k.source_id = e.source_id \
-                                       AND {in_force_k} AND {written_k} = $2::text \
+                                       AND {written_k} = $2::text \
+                                       AND ({in_force_k} OR k.valid_to > rp.created_at) \
                                        /* {{EDGE_VISIBILITY:k}} */) \
                     /* {{EDGE_VISIBILITY:e}} */ \
                     /* {{EDGE_VISIBILITY:rp}} */",

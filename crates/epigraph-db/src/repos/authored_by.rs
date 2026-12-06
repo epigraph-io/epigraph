@@ -93,8 +93,9 @@
 //!   an explicit agent). When the creating ingest's own row of a recorded
 //!   author X was retracted, no row of X by that ingest is in force, and an
 //!   in-force authorship row of Y on the document, written by an ingest that
-//!   recorded this claim through it, names X under `replaces_author` (a
-//!   reserved key only that replacement writes), Y stands in the record in
+//!   recorded this claim through it at or after X's latest retraction, names
+//!   X under `replaces_author` (a reserved key only that replacement writes,
+//!   in the transaction that retracts X), Y stands in the record in
 //!   X's place (`PaperRepository::recorded_author_replacements_conn`), with
 //!   `replaces` naming X for a privileged session only (the edge key ties Y
 //!   to X's name, so it is withheld as on the edge itself): under `authors`,

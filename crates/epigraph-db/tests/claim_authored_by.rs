@@ -1412,7 +1412,9 @@ async fn retract_authorship(pool: &PgPool, paper: Uuid, author: Uuid) {
 /// it was. Whom it replaced (`replaces`) is shown to a privileged session
 /// only, as the edge key it comes from is. Only the replacement's own state
 /// counts: a `replaces_author` naming a recorded author whose row is still in
-/// force, or naming an author the record never named, makes nobody primary.
+/// force, naming an author the record never named, or written BEFORE the
+/// recorded author's row was retracted (the replacement writes the key only
+/// in the transaction that retracts it) makes nobody primary.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_operator_replacement_puts_the_replacing_author_in_the_recorded_ones_place(
     pool: PgPool,
@@ -1486,11 +1488,11 @@ async fn an_operator_replacement_puts_the_replacing_author_in_the_recorded_ones_
     let p = &literature(&block).paper;
     assert_eq!(
         ids(&p.authors),
-        vec![premature, replacing, second],
-        "every in-force row naming the replaced author stands in its place (the one written \
-         before the retraction too), in position order"
+        vec![replacing, second],
+        "the row written with the retraction stands in the replaced author's place; the one \
+         written while that author's row was still in force does not"
     );
-    assert_eq!(ids(&p.added_authors), vec![stray], "{p:?}");
+    assert_eq!(ids(&p.added_authors), vec![premature, stray], "{p:?}");
     assert!(
         p.authors.iter().all(|a| a.replaces.is_none()),
         "whom it replaced is the edge's identity key: never shown to an ordinary reader: {p:?}"
@@ -1515,7 +1517,7 @@ async fn an_operator_replacement_puts_the_replacing_author_in_the_recorded_ones_
     let privileged = fixture::scoped_pool(&pool).await;
     let block = claim_block(&pool, &privileged, stranger, claim, creator).await;
     let p = &literature(&block).paper;
-    assert_eq!(ids(&p.authors), vec![premature, replacing, second]);
+    assert_eq!(ids(&p.authors), vec![replacing, second]);
     let by_id = |id: Uuid| p.authors.iter().find(|a| a.id == id).expect("listed");
     let replaces = by_id(replacing).replaces.as_ref().expect("names whom");
     assert_eq!(replaces.id, named);
@@ -1523,11 +1525,108 @@ async fn an_operator_replacement_puts_the_replacing_author_in_the_recorded_ones_
     assert_eq!(by_id(second).replaces, None);
     let wire = serde_json::to_value(&block).expect("serialize");
     let authors = wire["paper"]["authors"].as_array().expect("authors");
-    assert_eq!(authors[1]["replaces"]["id"], json!(named.to_string()));
+    assert_eq!(authors[0]["replaces"]["id"], json!(named.to_string()));
     assert!(
-        authors[2].get("replaces").is_none(),
+        authors[1].get("replaces").is_none(),
         "absent, not null, on an author that replaced nobody: {wire}"
     );
+}
+
+/// A second, in-force copy of the ingest-written edge `edge` (same writer,
+/// same marker). No application writer makes one (the ingest writer keeps one
+/// row of a fact per principal, retracted or not); it stands for a state a
+/// later change could make reachable.
+async fn in_force_copy(pool: &PgPool, edge: Uuid) -> Uuid {
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+        .bind(epigraph_db::INGEST_WRITTEN_SETTING)
+        .execute(&mut *tx)
+        .await
+        .expect("declare the ingest write");
+    let id = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) \
+         SELECT source_id, source_type, target_id, target_type, relationship, properties \
+           FROM edges WHERE id = $1 RETURNING id",
+    )
+    .bind(edge)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("copy the edge");
+    tx.commit().await.expect("commit");
+    id
+}
+
+/// A replacement counts only against the CREATING ingest's own rows of the
+/// recorded author: while that ingest still has an in-force row of the author
+/// beside its retracted one, the author stays primary and the replacing
+/// author is only added; and another ingest's retracted row of a recorded
+/// author is no retraction of the record (the creator never wrote one), so a
+/// row naming that author replaces nobody.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_counts_only_against_the_creating_ingests_own_rows(pool: PgPool) {
+    use epigraph_db::AUTHORED_REPLACES_KEY as REPLACES;
+    let scoped = app_scoped(&pool).await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    let (creator, _) = fixture::seed_agent_with_group(&pool, "creator").await;
+    let (other, _) = fixture::seed_agent_with_group(&pool, "other-ingester").await;
+    let claim = fixture::seed_public_claim(&pool, creator, "an own-rows claim").await;
+    let doc = paper(&pool, "10.0000/fixture.ownrows", "Own Rows Paper").await;
+    let restored = author_node(&pool, "Restored Lead").await;
+    let foreign = author_node(&pool, "Foreign Row Author").await;
+    let first = authored(&pool, restored, doc, creator, json!({"position": 0})).await;
+    authored(&pool, foreign, doc, other, json!({"position": 1})).await;
+    ingested(&pool, doc, claim, creator, true, &[restored, foreign]).await;
+
+    // The creator's row of `restored` is retracted, yet an in-force row of it
+    // by the creator remains; `foreign`'s only row (another ingest's) is
+    // retracted.
+    retract_authorship(&pool, doc, restored).await;
+    in_force_copy(&pool, first).await;
+    retract_authorship(&pool, doc, foreign).await;
+    let over_restored = author_node(&pool, "Over Restored").await;
+    let over_foreign = author_node(&pool, "Over Foreign").await;
+    authored(
+        &pool,
+        over_restored,
+        doc,
+        creator,
+        json!({"position": 0, REPLACES: restored.to_string()}),
+    )
+    .await;
+    authored(
+        &pool,
+        over_foreign,
+        doc,
+        creator,
+        json!({"position": 1, REPLACES: foreign.to_string()}),
+    )
+    .await;
+
+    // An ordinary reader and a privileged session (the harness's superuser
+    // pool bypasses, as a maintenance session does) read the same authors.
+    let privileged = fixture::scoped_pool(&pool).await;
+    for scoped in [&scoped, &privileged] {
+        let block = claim_block(&pool, scoped, stranger, claim, creator).await;
+        let p = &literature(&block).paper;
+        assert_eq!(
+            ids(&p.authors),
+            vec![restored],
+            "the creator's in-force row keeps its author primary and replaced by nobody; \
+             another ingest's retracted row replaces nobody"
+        );
+        assert_eq!(
+            ids(&p.added_authors),
+            vec![over_restored, over_foreign],
+            "{p:?}"
+        );
+        assert!(
+            p.authors
+                .iter()
+                .chain(p.added_authors.iter())
+                .all(|a| a.replaces.is_none()),
+            "{p:?}"
+        );
+    }
 }
 
 /// The claim's ingest records (edge properties), in a stable order.

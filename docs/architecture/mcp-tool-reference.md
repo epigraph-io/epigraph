@@ -278,7 +278,11 @@ place when both of these hold:
 - the creating ingest's own authored edge of the replaced (recorded) author
   was retracted, and no edge of that author by that ingest is in force;
 - the replacing author's edge is in force and written by an ingest that
-  recorded the claim through the document.
+  recorded the claim through the document;
+- the replacing author's edge was written at or after the latest retraction
+  of the creating ingest's edges of the replaced author. The replacement
+  writes it in the transaction that retracts them, so an edge written
+  earlier records an older state and is no replacement.
 
 When the replacing ingest did not speak for the new author, its edge awaits
 that author's countersignature: the author is listed under `pending_authors`,
@@ -293,9 +297,11 @@ the person is not named to would name an unnamed person. It is withheld from
 every other reader, whoever the replacing author is, so its absence marks no
 one.
 
-A `replaces_author` naming an author whose edge is still in force, or an
-author the record never named, changes nothing: the author whose edge
-carries it stays under `added_authors`.
+A `replaces_author` naming an author whose edge is still in force, an
+author the record never named, or an author whose edge was retracted after
+it was written changes nothing: the author whose edge carries it is listed
+as it would be without the key, under `added_authors`, or under
+`pending_authors` while its edge awaits its countersignature.
 
 **The result's `authors[]`** reports each author:
 
