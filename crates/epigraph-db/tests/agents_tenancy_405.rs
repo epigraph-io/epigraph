@@ -159,6 +159,42 @@ async fn a_group_author_node_is_read_by_its_group_only(pool: PgPool) {
         refused.is_err(),
         "a session that does not write group h cannot create h's author node"
     );
+    drop(tx);
+
+    // The write policy itself, not the read policy: that insert RETURNs, so
+    // the read policy alone refuses it. A plain INSERT (no RETURNING, no ON
+    // CONFLICT) is checked by INSERT policies only, so only
+    // `agents_scoped_row_writable` can refuse this one.
+    plain_scoped_insert(&w, w.g, "Calibrant Oakhollow")
+        .await
+        .expect("CALIBRATION: a plain insert into a group the session writes is admitted");
+    let err = plain_scoped_insert(&w, w.h, "Calibrant Oakhollow")
+        .await
+        .expect_err("a plain insert into a group the session does not write");
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+}
+
+/// A plain `INSERT` of a scoped author node as `a` into `group`, rolled back.
+async fn plain_scoped_insert(w: &AppWorld, group: Uuid, name: &str) -> Result<(), sqlx::Error> {
+    let mut tx = w.scoped.begin_as(&w.a).await.expect("stamped tx");
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, key_kind, \
+                             scope_group_id, scoped_name_key) \
+         VALUES ($1, $2, $3, 'seed-derived', $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(
+        epigraph_crypto::AgentSigner::generate()
+            .public_key()
+            .as_slice(),
+    )
+    .bind(name)
+    .bind(group)
+    .bind(key(name).as_slice())
+    .execute(&mut *tx)
+    .await?;
+    tx.rollback().await.expect("rollback");
+    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
