@@ -119,6 +119,13 @@ fn require_claims_read(
 /// and every server fault, is a 500 whose detail (the error's own rendering,
 /// and an `InternalLogged` cause) goes to the server log only; the body is
 /// `ApiError`'s fixed literal.
+///
+/// So a [`ServiceError::Repository`] is a 500 here even when its class is 400
+/// or 403, where the MCP server answers the same error as a caller error
+/// (`visibility_caller_error`). A twin core whose repository error the caller
+/// may have caused must therefore convert it to `InvalidParams` or `Denied`
+/// with designed text before returning, or the two surfaces disagree. None of
+/// the cores these twins call returns a `Repository` error today.
 fn from_service(e: ServiceError) -> ApiError {
     match (e.http_class(), e.message()) {
         (HttpClass::BadRequest, Some(m)) => ApiError::BadRequest {

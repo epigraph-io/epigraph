@@ -85,8 +85,9 @@ struct Edge {
 /// The edges among the front ends as they are today (backlog e08daaec). Each
 /// is removed by a step of the 93e01896 wave; none may be added.
 const ALLOWED_EDGES: &[(&str, &str, &str, bool)] = &[
-    // The `db` feature (`dep:epigraph-mcp`): the MCP twins and the tool
-    // catalog route. Removed by 2c0d2ea9.
+    // The `db` feature (`dep:epigraph-mcp`): the tool catalog route
+    // (`routes/mcp_tools.rs`'s tool list). The MCP twins no longer need it
+    // (backlog 22c9321e, 36c354e5). Removed by 2c0d2ea9.
     ("epigraph-api", "epigraph-mcp", "dependencies", true),
     // The operator binaries drive MCP tool functions directly. Removed by
     // ac09c8d7.

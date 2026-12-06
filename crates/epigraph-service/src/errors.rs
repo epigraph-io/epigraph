@@ -115,10 +115,13 @@ impl ServiceError {
 ///
 /// It is NOT `epigraph-api`'s `From<DbError> for ApiError`, which answers
 /// `NotFound` with 404, `Conflict` with 409 and `DuplicateKey` with 400, where
-/// this answers 400, 500 and 500 ([`HttpClass`] has no 404 or 409). Nothing
-/// answers an API route through it yet; a route that starts to must choose its
-/// status per variant rather than inherit this one, or a missing row moves
-/// from 404 to 400.
+/// this answers 400, 500 and 500 ([`HttpClass`] has no 404 or 409).
+/// `epigraph-api`'s `routes::mcp_twins::from_service` reaches it through
+/// [`ServiceError::http_class`], but answers every `Repository` error as a 500
+/// (it carries no designed text, [`ServiceError::message`] is `None`), so its
+/// 400 and 403 classes are not surfaced over HTTP today. A route that starts
+/// to surface them must choose its status per variant rather than inherit
+/// this one, or a missing row moves from 404 to 400.
 ///
 /// * a repository refusal of the caller's input, a row the caller cannot see
 ///   (answered as missing), and invalid data: the caller's input, a 400;
