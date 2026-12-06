@@ -220,6 +220,21 @@ class EndToEndTest(unittest.TestCase):
         self.assertAlmostEqual(g1["share_same_entities"], 1.0)
         self.assertAlmostEqual(g1["baseline_share"], 0.002)
 
+    def test_g2_fails_below_its_on_whitelist_threshold(self):
+        # 8 of 10 extracted triples are on the whitelist: under the 0.90
+        # default, G2 fails even though every KEPT triple is on the list.
+        g2 = self.report["G2"]
+        self.assertEqual(g2["min_on_whitelist_share"], pe.DEFAULT_G2_MIN_ON_WHITELIST_SHARE)
+        self.assertEqual(g2["accepted_predicates_off_whitelist"], 0)
+        self.assertTrue(self.report["run"]["valid"])
+        self.assertFalse(g2["pass"])
+        with open(os.path.join(self.out, "aggregate.md")) as f:
+            self.assertIn("on-whitelist share >= 90.00%) | no |", f.read())
+
+    def test_only_spans_found_verbatim_in_the_claim_count_as_verified(self):
+        # 6 kept triples; the QV one's span is not in its claim.
+        self.assertAlmostEqual(self.report["accepted_with_verified_span_share"], 5 / 6)
+
     def test_entities_and_triples_are_deduplicated(self):
         self.assertEqual(self.report["entities"], 6)
         self.assertEqual(self.report["distinct_accepted_triples"], 3)
@@ -247,6 +262,100 @@ class EndToEndTest(unittest.TestCase):
                 self.assertNotIn(row["text"], blob)
                 self.assertNotIn(f'"{row["id"]}"', blob)
         self.assertIn(self.report["prompt_version"], md)
+
+
+def run_report(tmp, *extra, fail=None):
+    """Run the script over the synthetic corpus; return (returncode, report)."""
+    out = os.path.join(tmp, "out")
+    env = dict(os.environ)
+    if fail:
+        env["FAKE_EXTRACTOR_FAIL"] = fail
+    proc = run_script("--corpus", CORPUS, "--out", out,
+                      "--extractor-command", f"{sys.executable} {FAKE}", *extra, env=env)
+    with open(os.path.join(out, "report.json")) as f:
+        return proc.returncode, json.load(f)
+
+
+class GateTest(unittest.TestCase):
+    """A gate passes only on a valid run that measured something."""
+
+    def test_g2_passes_at_or_above_a_lower_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, report = run_report(tmp, "--g2-min-on-whitelist-share", "0.75")
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["G2"]["min_on_whitelist_share"], 0.75)
+        self.assertTrue(report["G2"]["pass"])
+
+    def test_too_many_extractor_failures_fail_g2_and_g3(self):
+        # c5 fails (1 of 5 claims, 20%). Without c5 the kept triples are
+        # on-list and every surface form has one type, so both gates would
+        # pass; only the run-validity rule fails them.
+        args = ("--g2-min-on-whitelist-share", "0.5")
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, report = run_report(tmp, *args, fail="Vantrell Robotics closed a seed round")
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["extractor_failures"], 1)
+        self.assertAlmostEqual(report["run"]["extractor_failure_share"], 0.2)
+        self.assertFalse(report["run"]["valid"])
+        self.assertFalse(report["G2"]["pass"])
+        self.assertFalse(report["G3"]["pass"])
+        # The same run with a failure budget that allows it: both pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            _, report = run_report(tmp, *args, "--max-extractor-failure-share", "0.25",
+                                   fail="Vantrell Robotics closed a seed round")
+        self.assertTrue(report["run"]["valid"])
+        self.assertTrue(report["G2"]["pass"])
+        self.assertTrue(report["G3"]["pass"])
+
+    def test_a_run_where_every_extraction_fails_passes_no_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            proc = run_script("--corpus", CORPUS, "--out", out, "--extractor-command",
+                              f"{sys.executable} -c 'import sys; sys.exit(1)'",
+                              "--g2-min-on-whitelist-share", "0",
+                              "--max-extractor-failure-share", "1")
+            with open(os.path.join(out, "report.json")) as f:
+                report = json.load(f)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(report["extractor_failures"], 5)
+        self.assertEqual(report["G3"]["surface_forms"], 0)
+        self.assertFalse(report["G2"]["pass"])
+        self.assertFalse(report["G3"]["pass"])
+
+    def test_g3_needs_at_least_one_surface_form(self):
+        self.assertFalse(pe._type_census([])["pass"])
+        self.assertTrue(pe._type_census([("A B", "Person"), ("a b", "Person")])["pass"])
+        self.assertFalse(pe._type_census([("A B", "Person"), ("a b", "Organization")])["pass"])
+
+
+class RestatementPairTest(unittest.TestCase):
+    def write_corpus(self, rows):
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+        self.addCleanup(os.unlink, tmp.name)
+        with tmp:
+            for row in rows:
+                tmp.write(json.dumps(row) + "\n")
+        return tmp.name
+
+    def test_a_line_that_restates_itself_is_refused(self):
+        path = self.write_corpus([{"id": "a", "text": "x", "restates": ["a", "a"]},
+                                  {"id": "b", "text": "y", "restates": "b"}])
+        with self.assertRaisesRegex(ValueError, "restates itself"):
+            pe.load_corpus(path)
+        proc = run_script("--corpus", path, "--out", "/nonexistent-never-written",
+                          "--extractor-command", f"{sys.executable} {FAKE}")
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(os.path.exists("/nonexistent-never-written"))
+
+    def test_an_unordered_pair_counts_once(self):
+        path = self.write_corpus([{"id": "a", "text": "x", "restates": ["b"]},
+                                  {"id": "b", "text": "y", "restates": ["a", "a"]},
+                                  {"id": "c", "text": "z", "restates": "a"}])
+        corpus = pe.load_corpus(path)
+        self.assertEqual(pe.restatement_pairs(corpus, {"a", "b", "c"}),
+                         [("a", "b"), ("a", "c")])
+        # A pair with a side that is not present (e.g. cut by --limit) is skipped.
+        self.assertEqual(pe.restatement_pairs(corpus, {"a", "b"}), [("a", "b")])
 
 
 class SafetyTest(unittest.TestCase):

@@ -17,11 +17,20 @@ corporate suffixes, then a unique-acronym rule, with no embeddings. It
 measures:
 
 - G2: the share of extracted triples whose predicate, once canonicalised, is
-  on the whitelist, with the drops counted per reason.
+  on the whitelist, with the drops counted per reason. The kept triples are
+  on the whitelist by construction, so G2 passes only when the EXTRACTED
+  share reaches `--g2-min-on-whitelist-share` (default 0.90) and at least one
+  triple is kept.
 - G3: every `type_top` is one of the 14 CHECK values, and each surface form
-  gets one type.
+  gets one type. It needs at least one surface form.
 - G1: the share of restatement pairs whose two claims resolve to the same
-  entities.
+  entities. Each unordered pair counts once, and a claim that restates itself
+  is refused.
+
+A run where more than `--max-extractor-failure-share` (default 0.05) of the
+claims failed extraction is not valid, and G2 and G3 fail on it. Both
+defaults are the script's, not the backlog item's: the operator confirms them
+or passes others, and `report.json` records the values used.
 
 The script never calls the EpiGraph API. It imports no HTTP client, and it
 refuses every socket connection in its own process. Raw triples, entity
@@ -52,24 +61,27 @@ python3 -m unittest discover -s experiments/ontology-triples-pilot/tests
 | Corpus size (claims) | pending |
 | Restatement pairs in the corpus | pending |
 | Corpus sha256 (first 16) | pending |
+| Extractor failures (share; maximum allowed) | pending |
+| G2 threshold (on-whitelist share) | pending |
 
 ## Results
 
 | Gate | Measure | Result | Baseline |
 |---|---|---|---|
 | G2 | distinct predicates extracted / triples extracted | pending | 309 / 434 (free-text predicates) |
-| G2 | share of extracted triples on the whitelist | pending | n/a |
+| G2 | share of extracted triples on the whitelist; pass | pending | n/a |
 | G2 | triples kept; dropped per reason | pending | n/a |
 | G3 | mentions with a `type_top` outside the CHECK | pending | n/a |
-| G3 | surface forms with exactly one type | pending | n/a |
+| G3 | surface forms with exactly one type; pass | pending | n/a |
 | G1 | restatement pairs resolving to the same entities | pending | 0.20% |
 | G1 | restatement pairs with the same triples | pending | n/a |
 
 ## Recommendation for the next gates (G4-G10)
 
 Pending the run. Record go or no-go here, with the numbers it rests on.
-- Go: G2 and G3 pass, and G1 beats its baseline by a margin the corpus size
-  supports.
+- Go: the run is valid (extractor failures within the recorded maximum), G2
+  and G3 report `pass` at the recorded thresholds, and G1 beats its baseline
+  by a margin the corpus size supports.
 - No-go: name the failing gate and its mechanism.
 
 Do not quote claim text, entity names or triples in this file. The

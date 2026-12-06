@@ -4,7 +4,10 @@
 It finds which synthetic claim the prompt carries and answers with canned
 triples chosen to exercise each rejection rule and each alias rule. The
 names are invented (see PREDICATES.md). `FAKE_EXTRACTOR_LOG`, when set, names
-a file the stub appends each prompt's claim id to.
+a file the stub appends each prompt's claim id to. `FAKE_EXTRACTOR_FAIL`, when
+set, is a CANNED key: the stub exits 1 on that claim, as a failed CLI call
+would. One accepted triple's span ("QV led the round") is not in its claim, so
+the span check has something to catch.
 """
 import json
 import os
@@ -46,7 +49,7 @@ CANNED = {
          "object": ent("Quillmere Ventures", "Organization"),
          "span": "seed round led by Quillmere Ventures"},
         {"subject": ent("Vantrell Robotics", "Organization"), "predicate": "funded by",
-         "object": ent("QV", "Organization"), "span": "(QV)"},
+         "object": ent("QV", "Organization"), "span": "QV led the round"},
         {"subject": ent("Quillmere Ventures", "Organization"), "predicate": "employed_by",
          "object": ent("Vantrell Robotics", "Organization"),
          "span": "Vantrell Robotics closed a seed round led by Quillmere Ventures"},
@@ -62,6 +65,8 @@ def main():
     claim = prompt.rsplit("CLAIM:", 1)[-1]
     for key, triples in CANNED.items():
         if key in claim:
+            if key == os.environ.get("FAKE_EXTRACTOR_FAIL"):
+                return 1
             log = os.environ.get("FAKE_EXTRACTOR_LOG")
             if log:
                 with open(log, "a") as f:

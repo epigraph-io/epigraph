@@ -12,12 +12,16 @@ index, and measures:
 
 - G2: the share of extracted triples whose predicate is on the whitelist
   (baseline: 309 distinct predicates over 434 triples with free-text
-  predicates), with the drops counted per reason;
+  predicates), with the drops counted per reason. It passes only when that
+  share reaches --g2-min-on-whitelist-share and at least one triple is kept;
 - G3: every type_top is one of the 14 values of the `entities.type_top`
-  CHECK, and each surface form gets one type;
+  CHECK, and each surface form gets one type (with at least one form);
 - G1: the share of the corpus's reworded restatement pairs whose two claims
   resolve to the same entities (baseline: 0.20% of the cross-source
   matcher's candidates connected through the entity layer).
+
+A run where more than --max-extractor-failure-share of the claims failed
+extraction is not valid: G2 and G3 fail.
 
 It never calls the EpiGraph API. It imports no HTTP client, and `main()`
 blocks every socket connection in its own process before it reads the
@@ -29,7 +33,9 @@ Corpus format: JSON Lines, one claim per line:
     {"id": "<unique id>", "text": "<claim text>", "restates": "<id>"}
 
 `restates` is optional; it is the id of an earlier line (or a list of ids)
-that this line rewords. Each (line, restated line) is one G1 pair.
+that this line rewords. Each UNORDERED (line, restated line) pair is one G1
+pair, counted once however often it is listed; a line that restates itself is
+refused.
 
 Outputs, all under --out (refused when --out is inside this repository):
 
@@ -82,6 +88,18 @@ DEFAULT_MODEL = "claude-haiku-4-5-20251001"
 # rdf-triple-matching experiment's CONCLUSION.md).
 G2_BASELINE = {"distinct_predicates": 309, "triples": 434}
 G1_BASELINE_SHARE = 0.002
+
+# Pass thresholds. These are this script's defaults, not numbers from the
+# backlog item: the operator confirms or overrides them on the command line,
+# and the report records the values used.
+# - G2 also needs the extractor, told to use only the whitelist, to have
+#   emitted on-whitelist predicates for at least this share of its triples
+#   (the accepted set is on the whitelist by construction, so it alone
+#   proves nothing).
+# - A run where more than this share of claims failed extraction is not a
+#   valid run: G2 and G3 fail, whatever their other numbers.
+DEFAULT_G2_MIN_ON_WHITELIST_SHARE = 0.90
+DEFAULT_MAX_EXTRACTOR_FAILURE_SHARE = 0.05
 
 # Surface variants the canonicalizer maps ONTO the whitelist (keys in the
 # canonical_predicate() form). It may never add a predicate: a value that is
@@ -409,7 +427,24 @@ def load_corpus(path: str) -> list[dict]:
         for target in row["restates"]:
             if target not in seen:
                 raise ValueError("corpus: a 'restates' id names no line")
+            if target == row["id"]:
+                raise ValueError("corpus: a line restates itself")
     return rows
+
+
+def restatement_pairs(corpus, present) -> list[tuple[str, str]]:
+    """The corpus's G1 pairs, each UNORDERED pair once.
+
+    A pair listed in both directions (A restates B, B restates A) or a
+    duplicated id in one `restates` list counts once; a self-pair never
+    counts. Both ids must be in `present`.
+    """
+    pairs = set()
+    for row in corpus:
+        for target in row["restates"]:
+            if target != row["id"] and row["id"] in present and target in present:
+                pairs.add(tuple(sorted((row["id"], target))))
+    return sorted(pairs)
 
 
 # --- measurement --------------------------------------------------------------------------
@@ -419,6 +454,7 @@ def _share(n: int, d: int) -> float:
 
 
 def _type_census(mentions) -> dict:
+    """G3 over these mentions; `pass` needs at least one surface form."""
     types_by_form: dict[str, set[str]] = defaultdict(set)
     invalid = 0
     for name, type_top in mentions:
@@ -432,11 +468,13 @@ def _type_census(mentions) -> dict:
         "surface_forms_with_one_type": one,
         "share_one_type": _share(one, len(types_by_form)),
         "mentions_with_invalid_type_top": invalid,
-        "pass": invalid == 0 and one == len(types_by_form),
+        "pass": bool(types_by_form) and invalid == 0 and one == len(types_by_form),
     }
 
 
-def measure(corpus, per_claim, whitelist, entity_ids) -> dict:
+def measure(corpus, per_claim, whitelist, entity_ids, failures=0,
+            g2_min_on_whitelist_share=DEFAULT_G2_MIN_ON_WHITELIST_SHARE,
+            max_extractor_failure_share=DEFAULT_MAX_EXTRACTOR_FAILURE_SHARE) -> dict:
     raw = [t for c in per_claim for t in c["raw"]]
     drops = Counter(d["reason"] for c in per_claim for d in c["dropped"])
     accepted = [a for c in per_claim for a in c["accepted"]]
@@ -459,7 +497,16 @@ def measure(corpus, per_claim, whitelist, entity_ids) -> dict:
                                                  if a["predicate"] not in whitelist),
         "baseline": G2_BASELINE,
     }
-    g2["pass"] = g2["accepted_predicates_off_whitelist"] == 0
+    failure_share = _share(failures, len(corpus))
+    run = {
+        "extractor_failure_share": failure_share,
+        "max_extractor_failure_share": max_extractor_failure_share,
+        "valid": bool(corpus) and failure_share <= max_extractor_failure_share,
+    }
+    g2["min_on_whitelist_share"] = g2_min_on_whitelist_share
+    g2["pass"] = (run["valid"] and g2["accepted_triples"] > 0
+                  and g2["accepted_predicates_off_whitelist"] == 0
+                  and g2["on_whitelist_share"] >= g2_min_on_whitelist_share)
 
     raw_mentions = []
     for c in per_claim:
@@ -474,11 +521,11 @@ def measure(corpus, per_claim, whitelist, entity_ids) -> dict:
     accepted_mentions += [(t["object"]["name"], t["object"]["type_top"])
                           for c in per_claim for t in c["accepted_raw"]]
     g3 = _type_census(raw_mentions)
+    g3["pass"] = run["valid"] and g3["pass"]
     g3["accepted"] = _type_census(accepted_mentions)
 
     by_id = {c["claim_id"]: c for c in per_claim}
-    pairs = [(row["id"], target) for row in corpus for target in row["restates"]
-             if row["id"] in by_id and target in by_id]
+    pairs = restatement_pairs(corpus, by_id)
     both = same_ents = same_triples = 0
     for a, b in pairs:
         ea = {e for t in by_id[a]["accepted"] for e in (t["subject"], t["object"])}
@@ -502,9 +549,11 @@ def measure(corpus, per_claim, whitelist, entity_ids) -> dict:
 
     spans = [a for a in accepted if a.get("span_in_text")]
     return {
+        "run": run,
         "G1": g1,
         "G2": g2,
         "G3": g3,
+        "whitelist_size": len(whitelist),
         "entities": len(set(entity_ids.values())),
         "distinct_accepted_triples": len({tuple(a["key"]) for a in accepted}),
         "accepted_with_verified_span_share": _share(len(spans), len(accepted)),
@@ -523,14 +572,22 @@ def aggregate_markdown(report: dict) -> str:
         f"| Corpus sha256 | `{report['corpus_sha256'][:16]}` |",
         f"| Claims extracted / extractor failures | {report['claims_extracted']} / "
         f"{report['extractor_failures']} |",
+        f"| Run valid (failure share {pct(report['run']['extractor_failure_share'])} "
+        f"<= {pct(report['run']['max_extractor_failure_share'])}) | "
+        f"{'yes' if report['run']['valid'] else 'NO'} |",
+        f"| G2 pass (threshold: on-whitelist share >= "
+        f"{pct(g2['min_on_whitelist_share'])}) | {'yes' if g2['pass'] else 'no'} |",
+        f"| G3 pass | {'yes' if g3['pass'] else 'no'} |",
         "",
         "| Gate | Measure | Result | Baseline |",
         "|---|---|---|---|",
         f"| G2 | triples extracted | {g2['raw_triples']} | {G2_BASELINE['triples']} |",
         f"| G2 | distinct predicates extracted | {g2['distinct_raw_predicates']} | "
         f"{G2_BASELINE['distinct_predicates']} |",
-        f"| G2 | share on the whitelist (after canonicalizing) | {pct(g2['on_whitelist_share'])} | "
-        f"{pct(7 / G2_BASELINE['distinct_predicates'])} of distinct predicates at most |",
+        f"| G2 | share of triples on the whitelist (after canonicalizing) | "
+        f"{pct(g2['on_whitelist_share'])} | n/a (the baseline had no whitelist; at most "
+        f"{report['whitelist_size']} of its {G2_BASELINE['distinct_predicates']} distinct "
+        f"predicates could be on it) |",
         f"| G2 | triples kept / dropped per reason | {g2['accepted_triples']} / "
         f"{json.dumps(g2['dropped'], sort_keys=True)} | n/a |",
         f"| G2 | kept triples off the whitelist | {g2['accepted_predicates_off_whitelist']} | n/a |",
@@ -574,6 +631,14 @@ def parse_args(argv):
     ap.add_argument("--timeout", type=int, default=180, help="seconds per extractor call")
     ap.add_argument("--retries", type=int, default=1, help="extra tries per claim")
     ap.add_argument("--limit", type=int, default=0, help="only the first N claims (0: all)")
+    ap.add_argument("--g2-min-on-whitelist-share", type=float,
+                    default=DEFAULT_G2_MIN_ON_WHITELIST_SHARE,
+                    help="G2 passes only when at least this share of extracted triples "
+                         "has an on-whitelist predicate")
+    ap.add_argument("--max-extractor-failure-share", type=float,
+                    default=DEFAULT_MAX_EXTRACTOR_FAILURE_SHARE,
+                    help="a run with more failed claims than this share is not valid "
+                         "(G2 and G3 fail)")
     return ap.parse_args(argv)
 
 
@@ -648,7 +713,8 @@ def main(argv=None) -> int:
         "corpus_sha256": hashlib.sha256(Path(args.corpus).read_bytes()).hexdigest(),
         "claims_extracted": len(corpus) - failures,
         "extractor_failures": failures,
-        **measure(corpus, per_claim, whitelist, entity_ids),
+        **measure(corpus, per_claim, whitelist, entity_ids, failures,
+                  args.g2_min_on_whitelist_share, args.max_extractor_failure_share),
     }
 
     entities: dict[str, dict] = {}
