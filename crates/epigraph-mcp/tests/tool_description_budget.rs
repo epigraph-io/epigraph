@@ -44,7 +44,7 @@ use std::collections::HashMap;
 /// Lowered to 121,000 when split 3/4 (backlog 12244c11) trimmed the
 /// remaining 18 descriptions over 2,000 characters (moving their mechanics
 /// and history to the reference doc) and the three dormant triple/entity
-/// tools left the manifest (backlog 164ff184): measured 117,542 with the
+/// tools left the manifest (backlog 164ff184): measured 117,584 with the
 /// same change's two one-sentence contract additions (recall's historical
 /// path, the novelty gate's corroboration). The ceiling sits above that
 /// measurement on purpose: changes open at the same time add three new tools
@@ -60,10 +60,10 @@ const PER_TOOL_CAP: usize = 1_500;
 /// Every tool whose description was over [`PER_TOOL_CAP`] when this ratchet
 /// was introduced, each at its length then, rounded up to the next 100.
 /// Split 3/4 (backlog 12244c11) trimmed every description to at most 2,000
-/// characters and lowered each trimmed tool's entry to 2,000, its target;
-/// the entries stay (rather than drop for the tools now under
-/// [`PER_TOOL_CAP`]) until split 4/4 takes the whole tier to 1,500, so the
-/// concurrent changes that add one sentence to a description still fit.
+/// characters, lowered each trimmed tool's entry to its new length rounded
+/// up to the next 100, and dropped the entries of the five tools it brought
+/// under [`PER_TOOL_CAP`]. [`every_allowlist_ceiling_is_tight`] holds every
+/// entry to that rule, so a trimmed description cannot leave slack behind.
 /// Entries only shrink or leave; none is ever added or raised. ONE exception,
 /// recorded here: the 2026-11-28 staging merge re-measured six entries (and
 /// added `find_workflow`) at the sizes the same batch's PRs reached when they
@@ -76,42 +76,37 @@ const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
     ("apply_label_dedup", 2_000),
     ("batch_submit_claims", 1_800),
     ("check_already_ingested", 1_800),
-    ("consolidate_claims", 2_000),
+    ("consolidate_claims", 1_600),
     ("delete_step", 1_900),
     ("deprecate_workflow", 2_000),
-    ("evolve_step", 2_000),
+    ("evolve_step", 1_800),
     ("export_provenance_prov_o", 1_700),
-    ("find_agent", 2_000),
     ("find_workflow", 1_600),
-    ("get_claim", 2_000),
-    ("get_workflow_plan", 2_000),
-    ("improve_workflow_hierarchy", 2_000),
+    ("get_claim", 1_600),
+    ("improve_workflow_hierarchy", 1_700),
     ("ingest_document", 1_900),
     ("ingest_document_inline", 1_900),
     ("ingest_document_spine", 1_900),
     ("ingest_workflow", 1_900),
-    ("link_epistemic", 2_000),
-    ("link_hierarchical", 2_000),
+    ("link_epistemic", 1_900),
     ("list_workflows", 1_800),
-    ("mark_duplicate", 2_000),
+    ("mark_duplicate", 1_900),
     ("memorize", 1_700),
     ("patch_claim", 1_600),
     ("patch_edge", 1_600),
     ("plan_label_dedup", 2_000),
-    ("recall", 2_000),
-    ("recall_with_context", 2_000),
+    ("recall_with_context", 1_600),
     ("recompute_beliefs", 1_700),
-    ("report_hierarchical_outcome", 2_000),
+    ("report_hierarchical_outcome", 1_800),
     ("report_workflow_outcome", 1_700),
     ("resolve_backlog_item", 1_800),
     ("retract_bba", 1_800),
-    ("store_workflow", 2_000),
+    ("store_workflow", 1_700),
     ("submit_claim", 2_000),
-    ("submit_ds_evidence", 2_000),
+    ("submit_ds_evidence", 1_700),
     ("supersede_claim", 1_700),
     ("unmark_duplicate", 1_700),
-    ("update_with_evidence", 2_000),
-    ("verify_claim", 2_000),
+    ("update_with_evidence", 1_700),
 ];
 
 /// Every tool's name and description length in characters (a tool with no
@@ -200,6 +195,56 @@ fn every_allowlisted_tool_is_registered() {
     }
 }
 
+/// Every way an allowlist entry is looser than its rule (empty when every
+/// entry is tight): the tool must still be over [`PER_TOOL_CAP`] (else the
+/// cap already covers it and the entry must go), and its ceiling must be its
+/// length rounded up to the next 100, no higher (else a trimmed description
+/// left slack a later sentence could fill unrefused).
+fn slack_violations(lengths: &[(String, usize)], allowlist: &[(&str, usize)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, ceiling) in allowlist {
+        let Some((_, len)) = lengths.iter().find(|(n, _)| n == name) else {
+            continue; // every_allowlisted_tool_is_registered reports it
+        };
+        if *len <= PER_TOOL_CAP {
+            out.push(format!(
+                "tool `{name}` is {len} chars, under the {PER_TOOL_CAP}-char cap: drop its \
+                 OVERSIZE_ALLOWLIST entry ({ceiling})"
+            ));
+        } else if *ceiling >= len + 100 {
+            out.push(format!(
+                "tool `{name}` is {len} chars but its OVERSIZE_ALLOWLIST ceiling is {ceiling}: \
+                 lower it to {} (its length rounded up to the next 100)",
+                len.div_ceil(100) * 100
+            ));
+        }
+    }
+    out
+}
+
+/// THE CEILINGS ONLY GO DOWN, and they follow the descriptions down: an entry
+/// whose tool was trimmed under the cap is dropped, and every other entry sits
+/// within 100 characters of its tool's length. Review finding on backlog
+/// 12244c11: entries left at 2,000 for tools trimmed to 1,300 let a later
+/// change grow them by 700 characters with every budget test green.
+#[test]
+fn every_allowlist_ceiling_is_tight() {
+    let lengths = description_lengths();
+    let violations = slack_violations(&lengths, OVERSIZE_ALLOWLIST);
+    assert!(
+        violations.is_empty(),
+        "OVERSIZE_ALLOWLIST has slack:\n  {}",
+        violations.join("\n  ")
+    );
+    // The check bites: an entry with 100 chars of slack, and one for a tool
+    // under the cap, are each refused by name.
+    let synthetic = vec![("big".to_string(), 1_650), ("small".to_string(), 1_400)];
+    let v = slack_violations(&synthetic, &[("big", 1_750), ("small", 1_500)]);
+    assert!(v.iter().any(|m| m.contains("`big`")), "{v:?}");
+    assert!(v.iter().any(|m| m.contains("`small`")), "{v:?}");
+    assert!(slack_violations(&synthetic, &[("big", 1_700)]).is_empty());
+}
+
 /// The ratchet bites for EVERY tool: appending 2,000 characters to any one
 /// description is a breach whose message names that tool. Run over the real
 /// lengths, so an allowlist ceiling set with too much headroom (or a tool
@@ -231,7 +276,7 @@ fn growing_any_one_description_by_2000_chars_is_refused_by_name() {
 /// Matched case-sensitively, so a sentence may still start "Before ...".
 const FORBIDDEN_MARKERS: &[&str] = &["before batch", "batch H-"];
 
-/// The tools whose description may say `backlog ` (a lower-case word
+/// The tools whose description may say `backlog ` (the word in any case,
 /// followed by a space), each because its subject is backlog items
 /// themselves. Every other description is refused the marker. An id citation
 /// (`backlog` followed by eight hex digits) is refused everywhere, these tools
@@ -259,11 +304,11 @@ fn marker_violations(name: &str, description: &str) -> Vec<String> {
             ));
         }
     }
-    for (at, _) in description.match_indices("backlog ") {
-        let id: String = description[at + "backlog ".len()..]
-            .chars()
-            .take(8)
-            .collect();
+    // Case-insensitive: "Backlog 52ede4f1" at a sentence start is the same
+    // citation. ASCII lower-casing keeps every byte offset.
+    let lower = description.to_ascii_lowercase();
+    for (at, _) in lower.match_indices("backlog ") {
+        let id: String = lower[at + "backlog ".len()..].chars().take(8).collect();
         if id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()) {
             out.push(format!(
                 "tool `{name}`: description cites a backlog id (`backlog {id}`); the \
@@ -272,7 +317,7 @@ fn marker_violations(name: &str, description: &str) -> Vec<String> {
         }
     }
     let allowed = BACKLOG_WORD_ALLOWLIST.iter().any(|(t, _)| *t == name);
-    if !allowed && description.contains("backlog ") {
+    if !allowed && lower.contains("backlog ") {
         out.push(format!(
             "tool `{name}`: description says \"backlog \"; reword it, or (only when the \
              tool's subject is backlog items) add it to BACKLOG_WORD_ALLOWLIST"
@@ -314,8 +359,8 @@ fn no_description_narrates_history() {
 }
 
 /// The marker check bites: each marker, and a backlog id, is refused in a
-/// description, an id is refused even for an allowlisted tool, and the plain
-/// word passes only for an allowlisted tool.
+/// description, an id is refused even for an allowlisted tool (in either
+/// case), and the plain word passes only for an allowlisted tool.
 #[test]
 fn the_marker_check_refuses_each_marker() {
     for marker in FORBIDDEN_MARKERS {
@@ -328,6 +373,8 @@ fn the_marker_check_refuses_each_marker() {
     }
     assert!(!marker_violations("resolve_backlog_item", "see backlog 52ede4f1.").is_empty());
     assert!(!marker_violations("recall", "drains the backlog quickly").is_empty());
+    assert!(!marker_violations("resolve_backlog_item", "See Backlog 52ede4f1.").is_empty());
+    assert!(!marker_violations("recall", "Backlog drains quickly.").is_empty());
     assert!(marker_violations("resolve_backlog_item", "retires a backlog claim").is_empty());
     assert!(marker_violations("recall", "Before a write, it reads.").is_empty());
 }
@@ -342,7 +389,7 @@ fn every_backlog_word_allowlist_entry_is_live() {
             panic!("BACKLOG_WORD_ALLOWLIST names `{tool}`, which is not registered")
         });
         assert!(
-            d.contains("backlog "),
+            d.to_ascii_lowercase().contains("backlog "),
             "`{tool}` ({why}) no longer says \"backlog \": drop its BACKLOG_WORD_ALLOWLIST entry"
         );
     }
