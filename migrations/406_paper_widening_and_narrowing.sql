@@ -188,6 +188,13 @@ SET search_path = pg_catalog, pg_temp AS $$
 $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_paper_foreign_references(uuid, uuid) FROM PUBLIC;
 
+-- A widening act's own re-tenant (section 4) names itself to the guard: the
+-- value of `epigraph.paper_widening_act` must be THIS transaction's id and
+-- the row's id (`<xact>:<paper id>`), set by `epigraph_widen_act_papers`
+-- around its one UPDATE (368's `workflow_edges_remeet_xact` shape). A
+-- constant such as `on`, a session- or role-level SET, or a value naming
+-- another transaction or another paper matches nothing, so the guard is not
+-- switched off by a setting that outlives the act or names a different row.
 CREATE OR REPLACE FUNCTION public.epigraph_papers_narrowing_guard() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -202,10 +209,11 @@ BEGIN
        OR (OLD.visibility::text = 'group' AND OLD.owner_group_id = NEW.owner_group_id) THEN
         RETURN NEW;
     END IF;
-    -- A widening act's in-place re-tenant (section 4) declares itself for
-    -- its one statement: a share moves a group's row to the team before the
-    -- edges on it are re-met, so their stale owner must not refuse it.
-    IF COALESCE(pg_catalog.current_setting('epigraph.paper_widening_act', true) = 'on',
+    -- A share's in-place move of the group's row to the team (section 4):
+    -- the edges on it still carry the old group until the follow trigger
+    -- and the act re-meet them, so their stale owner must not refuse it.
+    IF COALESCE(pg_catalog.current_setting('epigraph.paper_widening_act', true)
+                    = pg_catalog.pg_current_xact_id()::text || ':' || NEW.id::text,
                 false) THEN
         RETURN NEW;
     END IF;
@@ -424,13 +432,17 @@ END $$;
 -- A widening candidate whose document key has NO row in the target scope is
 -- re-tenanted in place (publicize: visibility public, owner kept, as the
 -- claims; share: owner the team), under the transaction-local declaration
--- `epigraph.paper_widening_act` that the narrowing guard (section 3) honours
--- for this statement only (a share moves a group row to another group, which
--- the guard would otherwise check against edges not yet re-met). Then the
--- edges incident to the paper that sat on their endpoint meet, or carry a
+-- `epigraph.paper_widening_act`, set to `<xact>:<paper id>` for this one
+-- statement, which the narrowing guard (section 3) honours (a share moves a
+-- group row to another group, which the guard would otherwise check against
+-- edges not yet re-met). The follow trigger (section 3b) re-meets the
+-- paper's edges to their group meet as the row moves; then the edges
+-- incident to the paper that sat on their endpoint meet, or carry a
 -- declaration, are re-met with the acts' own rule (206/284: the meet, the
 -- writer-scope arm for a both-public edge, `epigraph_edge_declared_meet` for
--- a declared one).
+-- a declared one), which is what widens a publicized paper's edges. On a
+-- share the trigger has already met most of them, so the event's
+-- `edges_rewritten` counts only what step (e) still changed.
 --
 -- With a row of the key already in the target scope the candidate is MERGED
 -- into it instead (section 1, item 2; the record is section 4a's).
@@ -589,7 +601,10 @@ BEGIN
 
         IF v_target IS NULL THEN
             -- (d) In place.
-            PERFORM pg_catalog.set_config('epigraph.paper_widening_act', 'on', true);
+            -- The guard's per-row, per-transaction declaration (section 3).
+            PERFORM pg_catalog.set_config('epigraph.paper_widening_act',
+                                          pg_catalog.pg_current_xact_id()::text || ':'
+                                              || r.id::text, true);
             IF v_public THEN
                 UPDATE public.papers p SET visibility = 'public'
                  WHERE p.id = r.id AND p.visibility::text = 'group'

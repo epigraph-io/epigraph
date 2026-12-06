@@ -200,6 +200,59 @@ async fn another_groups_frame_on_the_paper_blocks_the_narrowing(pool: PgPool) {
     assert_eq!(tenancy(&pool, p).await, ("public".to_string(), ga));
 }
 
+/// The widening acts' declaration to the guard names ONE transaction and ONE
+/// paper: a constant `on`, or a value naming another transaction, does not
+/// switch the guard off for a privileged session; only `<this xact>:<paper>`
+/// does. Before the fix any privileged session could set `on` and narrow a
+/// paper another group's claim cites.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_guards_act_declaration_names_one_transaction_and_one_paper(pool: PgPool) {
+    let (_a, ga) = fixture::seed_agent_with_group(&pool, "narrow-guc-a").await;
+    let (b, gb) = fixture::seed_agent_with_group(&pool, "narrow-guc-b").await;
+    let p = paper(&pool, "10.5555/narrow-guc", "public", ga).await;
+    let b_claim = fixture::seed_group_claim(&pool, b, gb, "B's claim citing it").await;
+    edge(&pool, (p, "paper"), (b_claim, "claim"), "asserts").await;
+
+    for value in ["on".to_string(), format!("1:{p}")] {
+        let mut tx = pool.begin().await.expect("tx");
+        sqlx::query("SELECT set_config('epigraph.paper_widening_act', $1, true)")
+            .bind(&value)
+            .execute(&mut *tx)
+            .await
+            .expect("set the declaration");
+        let err = sqlx::query(
+            "UPDATE papers SET visibility = 'group', owner_group_id = $2 WHERE id = $1",
+        )
+        .bind(p)
+        .bind(ga)
+        .execute(&mut *tx)
+        .await
+        .expect_err("a declaration naming no act of this transaction is ignored");
+        assert!(format!("{err:?}").contains("PTN01"), "{value}: {err:?}");
+        tx.rollback().await.expect("rollback");
+    }
+
+    // Control: the exact declaration an act makes is honoured (so the two
+    // refusals above are the matching rule's, not a guard that ignores it).
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query(
+        "SELECT set_config('epigraph.paper_widening_act', \
+                           pg_current_xact_id()::text || ':' || $1::text, true)",
+    )
+    .bind(p)
+    .execute(&mut *tx)
+    .await
+    .expect("declare");
+    sqlx::query("UPDATE papers SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(p)
+        .bind(ga)
+        .execute(&mut *tx)
+        .await
+        .expect("the act's own declaration passes the guard");
+    tx.rollback().await.expect("rollback");
+    assert_eq!(tenancy(&pool, p).await, ("public".to_string(), ga));
+}
+
 /// An edge on the paper that is itself another group's (here a declared
 /// `('group', B)` authorship edge) blocks the narrowing, and so does moving a
 /// group's row to another group while the first group's claim cites it.
