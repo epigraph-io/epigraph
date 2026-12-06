@@ -3049,7 +3049,10 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          on the CALLER's connection. That is the point of the form: the edge's owner is \
          derived from its claims by migration 070's trigger, so the caller passes a transaction \
          stamped from the deciding agent and `edges_tenancy`'s WITH CHECK decides admission. \
-         The caller's viewer-filtered `are_all_current` guard runs on the same transaction.",
+         The caller's viewer-filtered `are_all_current` guard runs on the same transaction. Its \
+         one read, of the two endpoints' `properties->>'level'` (the structural-endpoint \
+         refusal), runs on that same connection, so row security admits exactly the claims \
+         the caller may read and it projects only their ids.",
     ),
     (
         "match_candidate.rs",

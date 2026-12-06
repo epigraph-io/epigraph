@@ -210,8 +210,9 @@ pub async fn union_block_detailed(
 /// * it is a structural node: its `properties->>'level'` is one of
 ///   [`STRUCTURAL_LEVELS`] (thesis, section, paragraph). Always applied: a
 ///   pair through a generic heading or boilerplate paragraph ties two papers
-///   that share nothing else. A claim with no level, or a level-3 atom, is
-///   eligible;
+///   that share nothing else, and such a candidate could never be promoted
+///   (`MatchCandidateRepo::promote_if_pending_conn` refuses it). A claim
+///   with no level, or a level-3 atom, is eligible;
 /// * or, for a non-empty `exclude_labels`, it carries one of them or a
 ///   host-provenance `properties->>'event'` marker. `COALESCE(labels,'{}')`
 ///   so a claim with NULL labels is treated as eligible, not excluded.

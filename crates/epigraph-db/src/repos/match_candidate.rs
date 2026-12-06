@@ -33,13 +33,22 @@ pub struct MatchCandidateRow {
 /// A structural node is never a cross-source match: two papers that share a
 /// generic heading ("Introduction", "Methods") or a boilerplate paragraph
 /// would be tied through it, and a matcher edge between them asserts that
-/// the two documents corroborate each other. Candidate generation drops a
-/// pair with a structural endpoint (`epigraph-engine` `matching::blocker`,
-/// and the sweep's seed selection in `epigraph-cli` `cross_source_recent`).
-/// Bind it as `text[]` and compare `btrim(properties->>'level') = ANY(...)`:
-/// a level stored as the JSON number `2` or the string `"2"` reads the same,
-/// and a non-numeric level is not structural (no cast that could fail on it).
+/// the two documents corroborate each other. The cross-source matcher reads
+/// this one list for both of its gates: candidate generation drops a pair
+/// with a structural endpoint (`epigraph-engine` `matching::blocker`, and
+/// the sweep's seed selection in `epigraph-cli` `cross_source_recent`), and
+/// [`MatchCandidateRepo::promote_if_pending_conn`] refuses to promote one
+/// ([`DecideOutcome::StructuralEndpoint`]). Bind it as `text[]` and compare
+/// `btrim(properties->>'level') = ANY(...)`: a level stored as the JSON
+/// number `2` or the string `"2"` reads the same, and a non-numeric level is
+/// not structural (no cast that could fail on it).
 pub const STRUCTURAL_LEVELS: [&str; 3] = ["0", "1", "2"];
+
+/// The named code of the refusal to promote a candidate with a structural
+/// endpoint ([`DecideOutcome::StructuralEndpoint`]): MCP
+/// `decide_match_candidate` carries it in `data.code` and opens its message
+/// with it; the HTTP decide route carries it in `details.code`.
+pub const STRUCTURAL_ENDPOINT: &str = "STRUCTURAL_ENDPOINT";
 
 /// Result of [`MatchCandidateRepo::upsert`].
 #[derive(Debug, Clone)]
@@ -78,6 +87,12 @@ pub enum DecideOutcome {
     /// written. `verdict` is the candidate's verdict as read after the refused
     /// write.
     VerdictChanged { verdict: Option<String> },
+    /// Promote only: an endpoint of the candidate is a structural claim (a
+    /// `properties.level` in [`STRUCTURAL_LEVELS`]), which is never a
+    /// cross-source match. Nothing was written and the row stays as it was;
+    /// the remedy is to reject it. `claim_ids` are the structural endpoints,
+    /// sorted.
+    StructuralEndpoint { claim_ids: Vec<Uuid> },
 }
 
 /// What [`MatchCandidateRepo::retire`] actually removed.
@@ -319,6 +334,17 @@ impl MatchCandidateRepo {
     ///   committed `promoted` with its edge still in flight let the retirement
     ///   run first and the edge land afterwards under a `stale` row.
     ///
+    /// - **A structural endpoint** (backlog 642a3c93). Before anything is
+    ///   written, the candidate's two claims are read for a
+    ///   `properties.level` in [`STRUCTURAL_LEVELS`] (thesis, section,
+    ///   paragraph); one found refuses the promote with
+    ///   [`DecideOutcome::StructuralEndpoint`]. The read runs on the caller's
+    ///   connection and sees what that session's row security admits. On the
+    ///   MCP path that is the deciding agent's stamped transaction, whose
+    ///   viewer-filtered `are_all_current` guard has already refused an
+    ///   endpoint the caller cannot read; the pool form reads as its pool's
+    ///   session does.
+    ///
     /// - **A concurrent verdict re-score.** The caller resolved `relationship`
     ///   from the `verifier_verdict` it read (`read_verdict`), and
     ///   [`Self::upsert`] may rewrite the verdict of a row that is still
@@ -335,8 +361,8 @@ impl MatchCandidateRepo {
     /// at INSERT by `key` (backlog `dae795f8`): the deciding transport's own
     /// key (the MCP server's, the API's), never the deciding agent's. With
     /// `key = None` the edge is written unsigned. On
-    /// `AlreadyDecided` or `VerdictChanged` nothing is written (the
-    /// transaction rolls back).
+    /// `AlreadyDecided`, `VerdictChanged` or `StructuralEndpoint` nothing is
+    /// written (the transaction rolls back).
     ///
     /// # Errors
     /// The query's error; a candidate that does not exist is `RowNotFound`.
@@ -389,6 +415,22 @@ impl MatchCandidateRepo {
     ) -> Result<DecideOutcome, DbError> {
         use sqlx::Acquire;
         let mut tx = conn.begin().await?;
+        let structural: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT c.id FROM match_candidates m
+             JOIN claims c ON c.id IN (m.claim_a, m.claim_b)
+             WHERE m.id = $1
+               AND btrim(c.properties->>'level') = ANY($2::text[])
+             ORDER BY c.id",
+        )
+        .bind(id)
+        .bind(&STRUCTURAL_LEVELS[..])
+        .fetch_all(&mut *tx)
+        .await?;
+        if !structural.is_empty() {
+            return Ok(DecideOutcome::StructuralEndpoint {
+                claim_ids: structural,
+            });
+        }
         let pair: Option<(Uuid, Uuid)> = sqlx::query_as(
             "UPDATE match_candidates
              SET status = 'promoted', decided_at = now(), decided_by = $2
