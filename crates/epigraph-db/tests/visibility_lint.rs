@@ -3522,6 +3522,30 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "insert_attested_conn",
         "WRITE. The attested edge INSERT (ruling R-50) every signed edge twin runs: one INSERT carrying content_hash, the v1 edge signature and signer_id, re-made once over the stored row if the database rewrote a column; nothing to filter, and the INSERT is authorised by edges_tenancy's WITH CHECK.",
     ),
+    (
+        "edge.rs",
+        "retract_by_id",
+        "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key, on the caller's \
+         stamped connection (the MCP `delete_edge` tool, the HTTP DELETE route), after \
+         `refuse_public_plan_executes`. Authority is edges_tenancy on that connection: its USING \
+         decides whether the row is reachable at all (an unreachable edge is `false`, i.e. not \
+         found), and its WITH CHECK decides whether it may be kept.",
+    ),
+    (
+        "edge.rs",
+        "update_valid_to_and_properties",
+        "WRITE. One `UPDATE edges` by primary key, on the caller's stamped connection (`patch_edge`, \
+         the HTTP PATCH route), after `refuse_public_plan_executes`. edges_tenancy on that \
+         connection authorises the row; an unreachable edge is `DbError::NotFound`.",
+    ),
+    (
+        "edge.rs",
+        "refuse_public_plan_executes",
+        "WRITE GUARD (backlog 526f35fd). Reads one `edges` row by primary key, joined to its source \
+         `workflows` row, on the caller's own stamped connection, before the generic patch or \
+         retraction: refuses (WEX01) a public `executes` edge of a public plan. The read is bounded \
+         by the caller's own row security and answers a refusal, not data.",
+    ),
     // Atlas P3a (migration 197): the operator layout build's writes.
     (
         "atlas_layout.rs",
@@ -4808,23 +4832,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          transaction just created or fetched; the edge's authority was decided by the \
          statement that produced its id, and `edges_tenancy` on the stamped connection still \
          backstops the read.",
-    ),
-    (
-        "edge.rs",
-        "retract_by_id",
-        "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key. Widened from \
-         `&PgPool` so the MCP `delete_edge` tool runs it on an author-stamped transaction. \
-         Authority is edges_tenancy on that connection: its USING decides whether the row is \
-         reachable at all (an unreachable edge is `false`, i.e. not found), and its WITH CHECK \
-         decides whether it may be kept. SCOPE: executor only; the SQL is unchanged.",
-    ),
-    (
-        "edge.rs",
-        "update_valid_to_and_properties",
-        "WRITE. One `UPDATE edges` by primary key. Widened from `&PgPool` for the same reason as \
-         retract_by_id, for `patch_edge`. edges_tenancy on the stamped connection authorises the \
-         row; an unreachable edge is `DbError::NotFound`. SCOPE: executor only; the SQL is \
-         unchanged.",
     ),
     (
         "frame.rs",

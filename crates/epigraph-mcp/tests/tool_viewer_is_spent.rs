@@ -1430,13 +1430,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // (a rival-workflow pair, backlog 41d7b27a; its gate `rival_workflows_gate` reads both
     // workflows through the viewer).
     // authority: `GroupMembershipRepository::session_can_write_group_conn` (#1255, backlog
-    // 0239f852: for a non-public rival workflow, whether the stamped session writes its owner
+    // 0239f852: for a non-public rival workflow, and for a public `claim_a` workflow (migration
+    // 409: the edge is its source end's group's), whether the stamped session writes its owner
     // group, read from the session's own writable set; one boolean, no row). The workflows
     // themselves are read through the viewer.
     (
         "link_alternative.rs",
         "rival_workflows_gate",
-        &["GroupMembershipRepository::session_can_write_group_conn"],
+        &[
+            "GroupMembershipRepository::session_can_write_group_conn",
+            "GroupMembershipRepository::session_can_write_group_conn",
+        ],
     ),
     (
         "link_alternative.rs",
@@ -1513,7 +1517,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `workflow_authority::require_workflow_authority` now takes the viewer (its own entry).
     // authority: `GroupMembershipRepository::session_can_write_group_conn` (#1255, backlog
     // 0239f852: whether the stamped session writes a non-public workflow endpoint's owner group,
-    // read from the session's own writable set; one boolean, no row).
+    // and a public source end's (migration 409: the reference is its source end's group's), read
+    // from the session's own writable set; one boolean each, no row).
     (
         "link_hierarchical.rs",
         "do_link_hierarchical",
@@ -1524,6 +1529,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::owned_by_session",
             "EdgeRepository::reaches_in_force_conn",
             "EntityTypeRepository::get_by_name_conn",
+            "GroupMembershipRepository::session_can_write_group_conn",
             "GroupMembershipRepository::session_can_write_group_conn",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::canonical_names_of",
