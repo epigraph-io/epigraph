@@ -1877,7 +1877,7 @@ impl EpiGraphMcpFull {
     // ── Provenance (3 tools) ──
 
     #[tool(
-        description = "Get the provenance lineage for a claim. shape=\"bundle\" (default): all ancestor claims, evidence, and reasoning traces in topological order. Walks derivation edges only: supports/elaborates/decomposes_to (incoming) and supersedes (to the predecessor the claim replaced). Contradicts, refutes and cross-source corroborations are not ancestry and are not walked — use get_neighborhood for those. shape=\"chain\": the derivation chain {root, nodes (evidence first), edges, truncated, cycles}, also walking corroborates. See docs/architecture/mcp-tool-overlaps.md. Details: docs/architecture/mcp-tool-reference.md#get_provenance"
+        description = "Get the provenance lineage for a claim. shape=\"bundle\" (default): all ancestor claims, evidence, and reasoning traces in topological order. Walks derivation edges only: supports/elaborates/decomposes_to (incoming) and supersedes (to the predecessor the claim replaced). Contradicts, refutes and cross-source corroborations are not ancestry and are not walked — use get_neighborhood for those. shape=\"chain\": the derivation chain {root, nodes (evidence first), edges, truncated, cycles}, also walking corroborates. See docs/architecture/mcp-tool-overlaps.md."
     )]
     async fn get_provenance(
         &self,
@@ -1904,9 +1904,7 @@ impl EpiGraphMcpFull {
 
     #[tool(
         description = "DEPRECATED: use get_provenance with shape=\"chain\"; refuses from 2027-01-31. \
-                       Until then, that response plus a `deprecated` notice; from then (UTC), \
-                       refused (-32600, data.status=retired). Details: \
-                       docs/architecture/mcp-tool-reference.md#get_provenance"
+                       Details: docs/architecture/mcp-tool-reference.md#get_provenance"
     )]
     async fn get_provenance_chain(
         &self,
