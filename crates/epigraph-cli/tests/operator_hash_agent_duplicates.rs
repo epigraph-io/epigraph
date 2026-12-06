@@ -16,7 +16,7 @@ mod viewer_fixture;
 use epigraph_core::ClaimId;
 use epigraph_db::ClaimRepository;
 use epigraph_service::dedup_sweep::{
-    collapse_pair_act_guarded, ActOutcome, CollapseSpec, PairGuard,
+    collapse_pair, collapse_pair_act_guarded, ActOutcome, CollapseSpec, PairGuard,
 };
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
@@ -331,4 +331,72 @@ async fn the_pair_guard_skips_a_changed_pair_and_writes_nothing(pool: PgPool) {
     .await
     .expect("deferrals");
     assert_eq!(deferred, 0, "a skipped pair recorded a deferral");
+}
+
+/// The two guard branches a census cannot settle for a pair it listed: the
+/// pair's text no longer hashes the same, and an un-mark that ruled the pair
+/// distinct after the census read it. Each is skipped inside the act's
+/// transaction, and nothing is retired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_pair_guard_holds_a_changed_hash_and_an_unmarked_pair(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let guard = Some(PairGuard { same_agent: true });
+    let [a, b, _] = fx.plain;
+    let mut conn = pool.acquire().await.expect("conn");
+
+    // Same agent, same owner group and visibility, both current: only the
+    // content hash differs.
+    let other_text = claim(&pool, fx.agent, "not plain", 2).await;
+    let got = collapse_pair_act_guarded(
+        &mut conn,
+        fx.agent,
+        other_text,
+        a,
+        &CollapseSpec::SWEEP,
+        guard,
+    )
+    .await
+    .expect("guarded act");
+    assert!(
+        matches!(got, ActOutcome::Skipped(ref r) if r.contains("same content hash")),
+        "{got:?}"
+    );
+    assert!(
+        state(&pool, other_text).await.0,
+        "a changed-hash pair was retired"
+    );
+
+    // Collapse b into a (act and cascade), then un-mark it: the pair is
+    // ruled distinct, and a later guarded act on it must not undo that.
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let done = collapse_pair(
+        &mut conn,
+        &viewer,
+        fx.agent,
+        b,
+        a,
+        &CollapseSpec::SWEEP,
+        guard,
+    )
+    .await;
+    assert!(done.acted, "the first collapse: {done:?}");
+    assert_eq!(state(&pool, b).await, (false, Some(a)));
+    ClaimRepository::unmark_duplicate_act_conn(&mut conn, &viewer, ClaimId::from_uuid(b))
+        .await
+        .expect("un-mark");
+    assert!(
+        state(&pool, b).await.0,
+        "the un-mark restored the duplicate"
+    );
+    let got = collapse_pair_act_guarded(&mut conn, fx.agent, b, a, &CollapseSpec::SWEEP, guard)
+        .await
+        .expect("guarded act");
+    assert!(
+        matches!(got, ActOutcome::Skipped(ref r) if r.contains("un-mark ruled")),
+        "{got:?}"
+    );
+    assert!(
+        state(&pool, b).await.0,
+        "an un-marked pair was collapsed again"
+    );
 }
