@@ -1386,7 +1386,11 @@ impl AgentRepository {
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(pool))]
-    pub async fn list(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Agent>, DbError> {
+    pub async fn list<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Agent>, DbError> {
         let rows = sqlx::query!(
             r#"
             SELECT id, public_key, display_name, created_at, labels, orcid, ror_id
@@ -1429,8 +1433,8 @@ impl AgentRepository {
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(pool))]
-    pub async fn list_by_label(
-        pool: &PgPool,
+    pub async fn list_by_label<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
         label: &str,
         limit: i64,
         offset: i64,
@@ -1478,7 +1482,7 @@ impl AgentRepository {
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(pool))]
-    pub async fn count(pool: &PgPool) -> Result<i64, DbError> {
+    pub async fn count<'e, E: sqlx::PgExecutor<'e>>(pool: E) -> Result<i64, DbError> {
         let row = sqlx::query!(
             r#"
             SELECT COUNT(*) as count
@@ -1496,7 +1500,10 @@ impl AgentRepository {
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(pool))]
-    pub async fn count_by_label(pool: &PgPool, label: &str) -> Result<i64, DbError> {
+    pub async fn count_by_label<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        label: &str,
+    ) -> Result<i64, DbError> {
         let row = sqlx::query!(
             r#"
             SELECT COUNT(*) as count
