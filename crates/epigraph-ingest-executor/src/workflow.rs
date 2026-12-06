@@ -654,15 +654,18 @@ async fn inherited_generation_tenancy(
 }
 
 /// The workflow ingest's PAYLOAD refusals, which need no database: blank
-/// claim content ([`IngestExecutorError::InvalidContent`]), then a
-/// content-less generation ([`IngestExecutorError::EmptyGeneration`]), in that
-/// order. The walk runs it before any write and before its idempotency gate;
-/// an entry point that answers a request WITHOUT the walk (the goal match of
+/// claim content ([`IngestExecutorError::InvalidContent`]), then a claim
+/// confidence outside `[0.0, 1.0]`
+/// ([`IngestExecutorError::ConfidenceOutOfRange`]), then a content-less
+/// generation ([`IngestExecutorError::EmptyGeneration`]), in that order. The
+/// walk runs it before any write and before its idempotency gate; an entry
+/// point that answers a request WITHOUT the walk (the goal match of
 /// `ingest_workflow` on both transports, backlog 1e56802f) runs it first, so a
 /// malformed payload is refused there too rather than answered with a match.
 ///
 /// # Errors
-/// [`IngestExecutorError::InvalidContent`] or
+/// [`IngestExecutorError::InvalidContent`],
+/// [`IngestExecutorError::ConfidenceOutOfRange`] or
 /// [`IngestExecutorError::EmptyGeneration`].
 pub fn refuse_malformed_workflow_plan(
     plan: &IngestPlan,
@@ -687,6 +690,24 @@ pub fn refuse_malformed_workflow_plan(
                     .map(|s| (*s).to_string())
                     .unwrap_or_else(|| planned.id.to_string());
                 return Err(crate::error::IngestExecutorError::InvalidContent { path });
+            }
+        }
+        // A caller's confidence outside [0.0, 1.0] (NaN, infinities) is
+        // refused here, before any write, rather than clamped in the walk
+        // (backlog 41cd11dd). Every transport's workflow ingest reaches this.
+        for planned in &plan.claims {
+            if let Err(e) = epigraph_core::validate_unit_interval("confidence", planned.confidence)
+            {
+                let path = rev_index
+                    .get(&planned.id)
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| planned.id.to_string());
+                return Err(crate::error::IngestExecutorError::ConfidenceOutOfRange(
+                    epigraph_core::UnitIntervalError {
+                        field: format!("{path}.confidence"),
+                        ..e
+                    },
+                ));
             }
         }
     }
@@ -1098,8 +1119,9 @@ async fn execute_plan(
     let mut reused_ids: Vec<Uuid> = Vec::new();
 
     for planned in &plan.claims {
-        let confidence = planned.confidence.clamp(0.0, 1.0);
-        let raw_truth = confidence.clamp(0.01, 0.99);
+        // Range-checked by the pre-flight (step 0); only the 0.01..0.99 band
+        // of a computed truth applies here.
+        let raw_truth = planned.confidence.clamp(0.01, 0.99);
         let truth = TruthValue::clamped(raw_truth);
 
         // Derive labels from kind property.

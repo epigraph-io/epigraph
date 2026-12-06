@@ -999,6 +999,8 @@ pub async fn agent_claims(
     Query(params): Query<AgentClaimsParams>,
 ) -> Result<Json<PaginatedResponse<AttributedClaimResponse>>, ApiError> {
     let agent_id = AgentId::from_uuid(id);
+    // A filter outside [0.0, 1.0] is a 400, not clamped, before anything is read.
+    let min_truth = epigraph_core::validate_unit_interval("min_truth", params.min_truth)?;
 
     let mut read = state.read_as(&viewer).await.map_err(|e| {
         tracing::error!(
@@ -1025,7 +1027,6 @@ pub async fn agent_claims(
     // Clamp pagination
     let limit = params.limit.clamp(1, 100);
     let offset = params.offset.max(0);
-    let min_truth = params.min_truth.clamp(0.0, 1.0);
 
     // Query claims via ATTRIBUTED_TO edges.
     //
@@ -1099,6 +1100,8 @@ pub async fn agent_claims(
     Path(_id): Path<Uuid>,
     Query(params): Query<AgentClaimsParams>,
 ) -> Result<Json<PaginatedResponse<AttributedClaimResponse>>, ApiError> {
+    // The same refusal as the database build, so both answer one contract.
+    epigraph_core::validate_unit_interval("min_truth", params.min_truth)?;
     let limit = params.limit.clamp(1, 100);
     let offset = params.offset.max(0);
 

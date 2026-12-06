@@ -23,6 +23,9 @@ pub async fn supersede_claim(
     // The replacement's size cap, before the act's transaction opens: a refusal
     // leaves the old claim current.
     crate::tools::claims::check_claim_content_length(&params.content)?;
+    // The replacement's truth value, refused (not clamped) before the act, as
+    // its HTTP twin refuses it (backlog 41cd11dd).
+    let truth_value = crate::errors::unit_interval("truth_value", params.truth_value)?;
     let old_claim_id = ClaimId::from_uuid(old);
 
     // The gate read, the authority decision and the stamped transaction the
@@ -49,7 +52,7 @@ pub async fn supersede_claim(
     // `supersedes` edge. It does NOT migrate the old claim's other edges: an
     // incoming edge is its source writer's assertion, and re-pointing another
     // writer's edge is the administrative cascade's job below.
-    let truth = TruthValue::clamped(params.truth_value);
+    let truth = TruthValue::clamped(truth_value);
     //
     // The replacement keeps the retired claim's author; the CALLER is recorded
     // as its `AUTHORED` edge (backlog 73085534, ruling R-23), the #600

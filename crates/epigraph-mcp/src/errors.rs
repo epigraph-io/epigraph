@@ -14,6 +14,15 @@ pub fn invalid_params(msg: impl Into<String>) -> McpError {
     }
 }
 
+/// The caller's `v` for parameter `name` when it is in `[0.0, 1.0]`, else
+/// INVALID_PARAMS naming both: a confidence, strength, reliability or truth
+/// value the caller sent is refused, never clamped (backlog 41cd11dd). The
+/// check is `epigraph_core::validate_unit_interval`, the one the REST routes
+/// answer 400 with.
+pub fn unit_interval(name: &str, v: f64) -> Result<f64, McpError> {
+    epigraph_core::validate_unit_interval(name, v).map_err(|e| invalid_params(e.to_string()))
+}
+
 /// The message every redacted [`internal_error`] carries in place of the
 /// error it was given.
 pub const INTERNAL_ERROR_MESSAGE: &str = "internal error; the detail is in the server log";
@@ -533,6 +542,11 @@ pub fn executor_caller_error(
         // The pre-flight refused blank claim content (a blank thesis, phase,
         // step or operation): the caller's payload error, naming the field.
         e @ epigraph_ingest_executor::IngestExecutorError::InvalidContent { .. } => {
+            invalid_params(format!("{context}: {e}"))
+        }
+        // A step confidence outside [0.0, 1.0], refused by the pre-flight:
+        // the caller's payload error, naming the field.
+        e @ epigraph_ingest_executor::IngestExecutorError::ConfidenceOutOfRange(_) => {
             invalid_params(format!("{context}: {e}"))
         }
         // A generation-0 payload naming a parent it could never link

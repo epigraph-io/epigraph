@@ -53,6 +53,21 @@ two-phase flow, a call that carries atoms only for `new_paragraph_paths` must
 also drop the relationships that name atoms of the paragraphs whose atoms it
 omits: they name no node of that call, and they are refused, not skipped.
 
+**Confidence range.** A paragraph `confidence` outside 0.0-1.0 (and, from a
+Rust caller, NaN or an infinity) is refused with INVALID_PARAMS naming its
+path (`sections[<i>].paragraphs[<j>].confidence`) before anything is written,
+with `wait: false` too. It used to be clamped silently. These tools refuse the
+same way: `submit_claim` (and `batch_submit_claims`, `resolve_backlog_item`)
+`confidence`, `memorize` `confidence`, `update_with_evidence` `strength`,
+`consolidate_claims` `confidence`, `store_workflow` `confidence`,
+`ingest_workflow` step `confidence`, `submit_ds_evidence` `reliability` (when
+no `evidence_type` is given), `supersede_claim` `truth_value` and
+`suggest_alternative_sets` `min_pair_strength`. On REST, `POST /claims`,
+`POST /conventions`, `POST /workflows`, `POST /workflows/ingest` and the
+`min_truth` of `GET /agents/:id/claims` and `GET /policies/network` answer 400.
+The `min_truth` read filters of `query_claims`, `traverse` and `recall` do not
+check their range yet.
+
 **Internal errors.** An internal error from the walk carries a correlation id,
 in its message and as `data.correlation_id`; the server log line holding the
 cause carries the same id. Quote it to the operator.
@@ -337,7 +352,9 @@ author identities.
 written, and a refusal writes nothing. A `relationships[]` path that names no
 node of the extraction is refused with INVALID_PARAMS, listing each such path,
 rather than skipped. `POST /api/v1/workflows/ingest` applies the same rule and
-answers 400 with the same message. Re-ingesting the same
+answers 400 with the same message. A step `confidence` outside 0.0-1.0 is
+refused the same way on both, naming `phases[<i>].steps[<j>].confidence`; it
+used to be clamped. Re-ingesting the same
 `canonical_name` + `generation` is a no-op: it writes nothing at all, not
 even the goal embedding.
 

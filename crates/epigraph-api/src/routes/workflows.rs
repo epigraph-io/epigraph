@@ -359,6 +359,13 @@ pub async fn store_workflow(
             reason: "store_workflow requires authentication".into(),
         })?;
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
+    // Refused (400), not clamped, before the goal is embedded or matched, as
+    // the MCP twin refuses it (backlog f489f694).
+    let confidence = request
+        .confidence
+        .map(|c| epigraph_core::validate_unit_interval("confidence", c))
+        .transpose()?
+        .unwrap_or(0.8);
 
     let canonical_name = slugify_goal(&request.goal);
     let declared = request.tenancy.map(|t| t.decl());
@@ -434,7 +441,6 @@ pub async fn store_workflow(
 
     let prereqs = request.prerequisites.unwrap_or_default();
     let tags = request.tags.unwrap_or_default();
-    let confidence = request.confidence.unwrap_or(0.8).clamp(0.0, 1.0);
 
     let phases = if request.steps.is_empty() {
         vec![]
@@ -2767,7 +2773,7 @@ async fn ingest_goal_match(
     request_body = serde_json::Value,
     responses(
         (status = 200, body = serde_json::Value),
-        (status = 400, description = "EmptyGeneration: a step-less generation > 0 or a claim-less plan; GenerationZeroNamesParent: generation 0 with a parent_canonical_name (generation 0 links no parent); InvalidContent: blank thesis, phase, step or operation content; or a source.authors[].agent_id: the shared AuthorEntry schema lists it for document ingest, but workflow authors are resolved by name only and an agent_id is refused"),
+        (status = 400, description = "EmptyGeneration: a step-less generation > 0 or a claim-less plan; GenerationZeroNamesParent: generation 0 with a parent_canonical_name (generation 0 links no parent); InvalidContent: blank thesis, phase, step or operation content; ConfidenceOutOfRange: a step confidence outside 0.0-1.0; or a source.authors[].agent_id: the shared AuthorEntry schema lists it for document ingest, but workflow authors are resolved by name only and an agent_id is refused"),
         (status = 401, description = "no authenticated caller"),
         (status = 403, description = "the token lacks claims:write, or a declared or inherited group the caller does not write, or no principal to write as"),
         (status = 500),
@@ -3322,9 +3328,10 @@ pub struct DeleteStepRequest {
 /// refusals (`DbError::is_personal_group_refusal`), carried as
 /// `IngestExecutorError::Repository`, go through `From<DbError>`: 403 with the
 /// detail logged and kept out of the body. A content-less generation
-/// (`EmptyGeneration`, U032), blank claim content (`InvalidContent`) and a
-/// generation-0 payload naming a parent (`GenerationZeroNamesParent`) are the
-/// caller's payload errors: 400. Everything else stays a 500.
+/// (`EmptyGeneration`, U032), blank claim content (`InvalidContent`), a step
+/// confidence outside 0.0-1.0 (`ConfidenceOutOfRange`) and a generation-0
+/// payload naming a parent (`GenerationZeroNamesParent`) are the caller's
+/// payload errors: 400. Everything else stays a 500.
 ///
 /// These routes write as the caller: the personal-group refusals are the
 /// caller's own default declaration's (its personal group, or its
@@ -3348,6 +3355,13 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
         // operation), refused by the executor's pre-flight: 400 naming the
         // field.
         e @ epigraph_ingest_executor::IngestExecutorError::InvalidContent { .. } => {
+            ApiError::BadRequest {
+                message: format!("workflow ingest: {e}"),
+            }
+        }
+        // A step confidence outside [0.0, 1.0], refused by the pre-flight:
+        // 400 naming the field (backlog f489f694).
+        e @ epigraph_ingest_executor::IngestExecutorError::ConfidenceOutOfRange(_) => {
             ApiError::BadRequest {
                 message: format!("workflow ingest: {e}"),
             }
@@ -5160,6 +5174,104 @@ mod tests {
         let (status, text) = post(app, ingest_payload("http-intact-step-content")).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(count(pool, "http-intact-step-content").await, 1);
+    }
+
+    /// POST `uri` with a JSON body through `app`: the status and the body text.
+    async fn post_json(
+        app: axum::Router,
+        uri: &str,
+        payload: &serde_json::Value,
+    ) -> (StatusCode, String) {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_vec(payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A step `confidence` outside `[0.0, 1.0]` in an ingest payload is a 400
+    /// naming the step, and no `workflows` row is written; it used to be
+    /// clamped and stored (backlog f489f694). Both ends are accepted. (JSON
+    /// cannot carry NaN; the MCP `confidence_unit_interval` test drives it.)
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn ingest_workflow_http_refuses_a_step_confidence_outside_the_unit_interval(
+        pool: PgPool,
+    ) {
+        let app = test_router(pool.clone()).await;
+        let rows = |pool: PgPool, name: String| async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM workflows WHERE canonical_name = $1")
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        for (i, v) in [1.5, -0.1, 0.0, 1.0].into_iter().enumerate() {
+            let name = format!("http-step-confidence-{i}");
+            let mut payload = ingest_payload(&name);
+            payload["phases"][0]["steps"][0]["confidence"] = serde_json::json!(v);
+            let (status, text) = post_json(app.clone(), "/api/v1/workflows/ingest", &payload).await;
+            if (0.0..=1.0).contains(&v) {
+                assert_eq!(status, StatusCode::OK, "confidence {v}: {text}");
+                assert_eq!(rows(pool.clone(), name).await, 1, "{v}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "confidence {v}: {text}");
+                assert!(
+                    text.contains("phases[0].steps[0]") && text.contains("0.0 to 1.0"),
+                    "the 400 names the step and the range: {text}"
+                );
+                assert_eq!(rows(pool.clone(), name).await, 0, "{v}");
+            }
+        }
+    }
+
+    /// `POST /api/v1/workflows` refuses a `confidence` outside `[0.0, 1.0]`
+    /// with a 400 naming the field and writes no workflow, as its MCP twin
+    /// `store_workflow` does; it used to clamp (backlog f489f694).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn store_workflow_http_refuses_a_confidence_outside_the_unit_interval(pool: PgPool) {
+        use axum::routing::post;
+        let state = scoped_test_state(&pool).await;
+        let auth = registered_auth(&pool).await;
+        let app = axum::Router::new()
+            .route("/api/v1/workflows", post(store_workflow))
+            .layer(axum::Extension(auth))
+            .with_state(state);
+        for (i, v) in [1.5, -0.1, 0.0, 1.0].into_iter().enumerate() {
+            let goal = format!("http store confidence {i} {}", Uuid::new_v4());
+            let payload = serde_json::json!({
+                "goal": goal,
+                "steps": ["gather the inputs", "run the transform"],
+                "confidence": v,
+            });
+            let (status, text) = post_json(app.clone(), "/api/v1/workflows", &payload).await;
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM workflows WHERE goal = $1")
+                .bind(&goal)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if (0.0..=1.0).contains(&v) {
+                assert_eq!(status, StatusCode::OK, "confidence {v}: {text}");
+                assert_eq!(rows, 1, "{v}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "confidence {v}: {text}");
+                assert!(
+                    text.contains("confidence"),
+                    "the 400 names the field: {text}"
+                );
+                assert_eq!(rows, 0, "{v}");
+            }
+        }
     }
 
     #[sqlx::test(migrations = "../../migrations")]

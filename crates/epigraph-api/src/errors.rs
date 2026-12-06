@@ -826,6 +826,19 @@ pub fn db_is_insufficient_privilege(err: &DbError) -> bool {
     matches!(err, DbError::QueryFailed { source } if is_insufficient_privilege(source))
 }
 
+/// A caller's confidence, strength, truth value or `min_truth` outside
+/// `[0.0, 1.0]` (`epigraph_core::validate_unit_interval`): a 400 naming the
+/// field, never a clamp (backlog f489f694). The MCP twins refuse
+/// the same values with INVALID_PARAMS.
+impl From<epigraph_core::UnitIntervalError> for ApiError {
+    fn from(e: epigraph_core::UnitIntervalError) -> Self {
+        ApiError::ValidationError {
+            reason: e.to_string(),
+            field: e.field,
+        }
+    }
+}
+
 /// The 403 a stamped write answers when the database refused it (`42501`).
 /// The body says nothing was written, which is true because the refusal aborts
 /// the transaction and it is never committed.

@@ -68,7 +68,8 @@ pub struct SuggestAlternativeSetsResponse {
 /// `routes::mcp_twins`) both run, so the two cannot drift. The caller commits.
 ///
 /// # Errors
-/// [`ServiceError::InvalidParams`] for a malformed `target_claim_id`;
+/// [`ServiceError::InvalidParams`] for a malformed `target_claim_id` or a
+/// `min_pair_strength` outside `[0.0, 1.0]`;
 /// [`ServiceError::Fault`] when the scan fails (the MCP tool answers it as its
 /// redacted internal error).
 pub async fn suggest_alternative_sets_on(
@@ -97,14 +98,19 @@ pub fn parse_target(params: &SuggestAlternativeSetsParams) -> Result<Option<Uuid
 /// The caller commits.
 ///
 /// # Errors
-/// [`ServiceError::Fault`] when the scan fails.
+/// [`ServiceError::InvalidParams`] for a `min_pair_strength` outside
+/// `[0.0, 1.0]`; [`ServiceError::Fault`] when the scan fails.
 pub async fn scan_suggestions(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     target_filter: Option<Uuid>,
     params: &SuggestAlternativeSetsParams,
 ) -> Result<SuggestAlternativeSetsResponse, ServiceError> {
-    let min_strength = params.min_pair_strength.clamp(0.0, 1.0);
+    // Refused, not clamped (backlog 41cd11dd): the MCP tool and its HTTP twin
+    // answer the same INVALID_PARAMS text naming the field.
+    let min_strength =
+        epigraph_core::validate_unit_interval("min_pair_strength", params.min_pair_strength)
+            .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
     let candidates = epigraph_db::AlternativeSetRepository::scan_candidates(
         &mut *conn,
         viewer,

@@ -579,6 +579,8 @@ async fn prepare_submission(
     // `batch_submit_claims` (per entry) and `resolve_backlog_item` all pass
     // through here.
     check_claim_content_length(&params.content)?;
+    // Refused, not clamped, before anything is resolved or written.
+    let confidence = crate::errors::unit_interval("confidence", params.confidence)?;
     let methodology = parse_methodology(&params.methodology).map_err(invalid_params)?;
     let evidence_type = submission_evidence_type(
         &params.evidence_type,
@@ -620,7 +622,6 @@ async fn prepare_submission(
     let agent_id_typed = AgentId::from_uuid(agent_id);
     let signer_agent_id = server.signer_agent_id().await?;
     let pub_key = server.signer.public_key();
-    let confidence = params.confidence.clamp(0.0, 1.0);
 
     // `confidence` is the caller's own number, so it is an agent assessment
     // (backlog 331f7e57), weighted as testimony by the served calibration
@@ -1674,6 +1675,8 @@ pub async fn update_with_evidence(
     params: UpdateWithEvidenceParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    // Refused, not clamped, before the claim is resolved or anything written.
+    let strength = crate::errors::unit_interval("strength", params.strength)?;
     // Two addressing modes, exactly one required: id-mode (`claim_id`) or
     // name-mode (`canonical_name` + `step_index`), the latter resolved through
     // the same `executes`-edge walk `report_hierarchical_outcome` uses (#352).
@@ -1892,7 +1895,6 @@ pub async fn update_with_evidence(
     .map_err(|e| evidence_insert_error(e, claim_id, foreign_claim))?;
 
     let before = claim.truth_value.value();
-    let strength = params.strength.clamp(0.0, 1.0);
 
     // Capture pre-combination pignistic to detect the counterintuitive-but-correct
     // case where SUPPORTING evidence lowers belief (Task 3.6, backlog 3b60a785).

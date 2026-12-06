@@ -253,7 +253,8 @@ pub async fn submit_ds_evidence(
     // stored, and is never refused.
     check_stored_locality_tag_len(stored_locality_tag)?;
     if calibrated_evidence_type.is_none() {
-        let reliability = params.reliability.unwrap_or(1.0).clamp(0.0, 1.0);
+        let reliability =
+            crate::errors::unit_interval("reliability", params.reliability.unwrap_or(1.0))?;
         if reliability < 1.0 {
             mass_fn = epigraph_ds::combination::discount(&mass_fn, reliability)
                 .map_err(internal_error)?;
