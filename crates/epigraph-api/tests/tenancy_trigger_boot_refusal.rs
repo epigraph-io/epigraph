@@ -45,6 +45,16 @@ async fn a_database_at_head_boots(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_below_354_boots(pool: PgPool) {
     // 370 re-states two of 354's bodies, so its undo runs first.
+    // 405 re-states 354's propagation (the agent arm), so its undo runs
+    // before 354's.
+    let undo_405 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/405-undo.sql"),
+    )
+    .expect("405-undo.sql");
+    sqlx::raw_sql(&undo_405)
+        .execute(&pool)
+        .await
+        .expect("the 405 undo applies at head");
     let undo_370 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/370-undo.sql"),
     )
