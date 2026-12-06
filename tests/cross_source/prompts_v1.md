@@ -1,7 +1,7 @@
 # Cross-source verifier adjudication protocol, v1
 
-Status: **DRAFT.** §3 (the decision rule) is **PROPOSED**. The operator must
-ratify its thresholds before any precision sweep runs. A sweep run before
+Status: **RATIFIED 2026-11-30** by operator ruling `ad6e4805` (backlog
+ba25c292): §3's thresholds are the values it states. A sweep run before
 ratification does not count toward this protocol.
 
 ## 0. Why this exists
@@ -165,14 +165,14 @@ off. Once the sweep's results have been seen, these values cannot be changed.
   Paraphrase} and {contradicts}. Report it overall and separately per family,
   with a 95% Wilson interval.
 - **Supports deployment of `--apply`:** the lower bound of the overall interval
-  is at least `T_SUPPORT` = `<operator>`, **and** contradicts-family precision
-  is at least `T_CONTRA` = `<operator>`, over at least `N_MIN` = `<operator>`
+  is at least `T_SUPPORT` = `0.85`, **and** contradicts-family precision
+  is at least `T_CONTRA` = `0.80`, over at least `N_MIN` = `100`
   accepted clean pairs.
 - **Refutes it (verifier stays advisory, `--dry-run` only):** the upper bound of
-  the overall interval is below `T_REFUTE` = `<operator>`.
+  the overall interval is below `T_REFUTE` = `0.65`.
 - **Inconclusive:** anything else. Record the result, enlarge the sample, and do
   not move the thresholds.
-- **Miss-rate audit:** across the `N_REJECT_AUDIT` = `<operator>` sampled
+- **Miss-rate audit:** across the `N_REJECT_AUDIT` = `50` sampled
   rejections, report the fraction the adjudicators class as a match. This is
   reported only and does not gate the decision.
 - **Contaminated pairs:** report their count only. Their stored verdict is
