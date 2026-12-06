@@ -1507,6 +1507,16 @@ impl IdentityLinks {
     /// The links with either side in `ids`, through the session-scoped reader
     /// (a link whose human the session may not see named is withheld), and the
     /// names of both sides through migration 309's disclosure.
+    ///
+    /// A link with a side the session cannot READ is withheld too: 371's
+    /// reader gates on the human alone, and since migration 405 an ingest
+    /// side may be a group's author node, which `agents_identity` hides from
+    /// a non-member. Showing its id on the human's card would tell a stranger
+    /// that some group holds a record of this person. [`AgentDisclosureRepository::names`]
+    /// reads `agents` under row security on `conn`, so a side it omits is one
+    /// the session cannot read.
+    ///
+    /// [`AgentDisclosureRepository::names`]: crate::repos::agent_disclosure::AgentDisclosureRepository::names
     async fn read(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Self, DbError> {
         let links =
             crate::repos::agent::AgentIdentityLinkRepository::live_links_conn(conn, ids).await?;
@@ -1522,6 +1532,9 @@ impl IdentityLinks {
         let mut by_human: HashMap<Uuid, Vec<LinkedIdentity>> = HashMap::new();
         let mut by_record = HashMap::new();
         for l in links {
+            if !(names.contains_key(&l.ingest_agent_id) && names.contains_key(&l.human_agent_id)) {
+                continue;
+            }
             by_human
                 .entry(l.human_agent_id)
                 .or_default()
