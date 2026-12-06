@@ -3012,6 +3012,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // ADMIT a narrowing (fail OPEN on a privileged re-tenant only; an
     // application session is refused by 246's guards before it is reached).
     ("epigraph_paper_foreign_references", 406),
+    // 406: the widening acts' paper step. Under a non-member owner its reads
+    // and writes of `papers` and `edges` are RLS-filtered: it misses a
+    // candidate paper (fail CLOSED: the paper stays private) or refuses the
+    // act (42501, loud).
+    ("epigraph_widen_act_papers", 406),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4597,6 +4602,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_paper_foreign_references",
         "public.epigraph_paper_foreign_references(uuid, uuid)",
+        false,
+    ),
+    // 406: called only from the two widening acts' maintenance-owned frames;
+    // an app grant would let the request DSN widen any group's paper.
+    (
+        "epigraph_widen_act_papers",
+        "public.epigraph_widen_act_papers(uuid[], uuid[], uuid, text, text)",
         false,
     ),
 ];
