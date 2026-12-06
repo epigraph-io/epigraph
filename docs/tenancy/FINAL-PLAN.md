@@ -2838,7 +2838,7 @@ pub async fn mcp_viewer(
 
 ### 5.2 Stays out, permanently
 
-`provider.rs` (server-side key custody, §2.7); `sharing.rs`; `mpc/`; `signals.rs`; the whole of `epigraph-policy`; the whole of `epigraph-orchestrator`; `epigraph-praxis` (its `Default` sets `require_signatures: false` directly beneath a doc comment saying not to).
+`provider.rs` (server-side key custody, §2.7); `sharing.rs`; `mpc/`; `signals.rs`; the whole of `epigraph-policy`; the whole of `epigraph-orchestrator`.
 
 ### 5.3 Kernel files
 
