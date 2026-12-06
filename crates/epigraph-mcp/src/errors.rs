@@ -38,8 +38,10 @@ pub enum McpErrorKind {
     Conflict,
     /// The request itself is malformed or out of bounds.
     Invalid,
-    /// A dependency (a federated extension) could not be reached or did not
-    /// answer in time; the same call may succeed later.
+    /// A dependency (a federated extension) could not be reached, so the call
+    /// was not run; the same call may succeed later. A call that was sent
+    /// but not answered in time is `internal`: it may have run, so a retry
+    /// is not safe to make blindly.
     Unavailable,
     /// A server fault.
     Internal,
@@ -354,7 +356,9 @@ pub fn federated_call_error(
                  retrying a write.",
                 timeout.as_secs()
             );
-            (McpErrorKind::Unavailable, message)
+            // Not `unavailable`: the call may have run in the extension, and
+            // a client keyed on the kind must not retry a write blindly.
+            (McpErrorKind::Internal, message)
         }
         ref unreachable @ (F::Timeout(..) | F::Connect { .. }) => {
             tracing::warn!(target: "mcp.federation", extension, tool, detail = %unreachable, "federated call could not reach the extension");
@@ -1956,9 +1960,10 @@ mod tests {
         assert_eq!(refusal_code(""), None);
     }
 
-    /// A federated failure names the extension as unavailable when it could
-    /// not be reached or did not answer, so a client may retry it, and as
-    /// internal otherwise.
+    /// A federated failure names the extension as unavailable only when it
+    /// could not be reached (the call was not run), so a client may retry
+    /// it; a call abandoned after it was sent (it may have run) and every
+    /// other failure is internal.
     #[test]
     fn a_federated_failure_is_unavailable_only_when_the_extension_is_down() {
         use crate::federation::client::FederationError as F;
@@ -1967,6 +1972,14 @@ mod tests {
             kind(F::CallTimeout {
                 timeout: std::time::Duration::from_secs(3),
                 tool: "ext_tool".into(),
+            }),
+            "internal",
+            "an abandoned call may have run: not a retry signal"
+        );
+        assert_eq!(
+            kind(F::Connect {
+                uri: "http://127.0.0.1:9/mcp".into(),
+                cause: "connection refused".into(),
             }),
             "unavailable"
         );
