@@ -939,6 +939,27 @@ async fn a_revoked_viewer_gets_no_cached_layout() {
     assert_eq!(requests(&app, LAYOUT).await.len(), 2);
 }
 
+/// Review of 757d5cdb: a default-shape layout decode is filed under a
+/// membership set read before the layout call, not alongside it.
+#[tokio::test]
+async fn a_layout_reads_memberships_before_the_layout() {
+    let app = spawn().await;
+    let arrivals = common::Arrivals::default();
+    let delay = Duration::from_millis(250);
+    app.slow_memberships(&arrivals, delay).await;
+    Mock::given(method("GET"))
+        .and(path(LAYOUT))
+        .respond_with(arrivals.answer(ok(top_json(10))))
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+
+    let res = app.get_as("/explorer/bff/atlas/layout", &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.json()["regions"][0]["member_count"], 10);
+    arrivals.assert_memberships_read_first(delay);
+}
+
 /// A region request makes three cached lookups (its layout, the top layout,
 /// the theme directory); they share one membership read.
 #[tokio::test]

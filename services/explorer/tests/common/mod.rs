@@ -19,6 +19,8 @@ pub mod atlas_contract;
 pub mod atlas_maps;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
@@ -32,7 +34,7 @@ use epigraph_explorer::{app, AppState};
 use serde_json::json;
 use tower::ServiceExt;
 use wiremock::matchers::{header as header_is, method, path};
-use wiremock::{Mock, MockServer, Request as UpstreamRequest, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request as UpstreamRequest, Respond, ResponseTemplate};
 
 /// Public base URL every test app uses unless overridden.
 pub const PUBLIC_BASE: &str = "https://explorer.example.com/explorer";
@@ -51,6 +53,63 @@ pub fn my_groups_json(groups: &[(&str, &str)]) -> serde_json::Value {
         })).collect::<Vec<_>>(),
         "invitations": []
     })
+}
+
+/// When each upstream request answered through [`Arrivals::answer`] arrived,
+/// by path: wiremock records requests but not their times.
+#[derive(Clone, Default)]
+pub struct Arrivals(Arc<Mutex<Vec<(String, Instant)>>>);
+
+/// A [`Respond`] that logs the arrival into an [`Arrivals`] and answers
+/// `template`.
+pub struct Timed {
+    log: Arrivals,
+    template: ResponseTemplate,
+}
+
+impl Respond for Timed {
+    fn respond(&self, request: &UpstreamRequest) -> ResponseTemplate {
+        self.log
+            .0
+            .lock()
+            .unwrap()
+            .push((request.url.path().to_string(), Instant::now()));
+        self.template.clone()
+    }
+}
+
+impl Arrivals {
+    /// Answer with `template`, logging each arrival here.
+    pub fn answer(&self, template: ResponseTemplate) -> Timed {
+        Timed {
+            log: self.clone(),
+            template,
+        }
+    }
+
+    /// Backlog 757d5cdb: assert the membership read that scopes the cache
+    /// came first and every other logged call arrived only after its answer
+    /// (sent `delay` after it arrived). A data call made concurrently with
+    /// the membership read arrives within the delay, so could be filed under
+    /// a membership set older than the data.
+    pub fn assert_memberships_read_first(&self, delay: StdDuration) {
+        let log = self.0.lock().unwrap().clone();
+        let groups: Vec<Instant> = log
+            .iter()
+            .filter(|(p, _)| p == GROUPS_MINE)
+            .map(|(_, t)| *t)
+            .collect();
+        assert_eq!(groups.len(), 1, "one membership read: {log:?}");
+        let data: Vec<&(String, Instant)> = log.iter().filter(|(p, _)| p != GROUPS_MINE).collect();
+        assert!(!data.is_empty(), "no data call was logged: {log:?}");
+        for (p, t) in data {
+            assert!(
+                *t >= groups[0] + delay,
+                "{p} arrived {:?} after the membership read, before its answer ({delay:?})",
+                t.saturating_duration_since(groups[0])
+            );
+        }
+    }
 }
 
 pub struct TestApp {
@@ -136,6 +195,23 @@ impl TestApp {
             .into_iter()
             .filter(|r| r.url.path() != GROUPS_MINE)
             .collect()
+    }
+
+    /// Answer every membership read with no groups, `delay` late, logging
+    /// it into `arrivals`.
+    pub async fn slow_memberships(&self, arrivals: &Arrivals, delay: StdDuration) {
+        Mock::given(method("GET"))
+            .and(path(GROUPS_MINE))
+            .respond_with(
+                arrivals.answer(
+                    ResponseTemplate::new(200)
+                        .set_body_json(my_groups_json(&[]))
+                        .set_delay(delay),
+                ),
+            )
+            .with_priority(1)
+            .mount(&self.upstream)
+            .await;
     }
 
     /// `token`'s first membership read answers `before`, every later one

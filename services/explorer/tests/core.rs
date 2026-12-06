@@ -1321,6 +1321,35 @@ async fn a_revoked_viewer_gets_no_cached_team_rows_on_the_landing_page() {
     app.upstream.verify().await;
 }
 
+/// Review of 757d5cdb: the landing page reads the viewer's memberships
+/// before, not alongside, the data the cache files under them. A data call
+/// made concurrently could return rows from before a revocation and file
+/// them under the post-revocation set.
+#[tokio::test]
+async fn the_landing_page_reads_memberships_before_its_data() {
+    let app = spawn().await;
+    let arrivals = common::Arrivals::default();
+    let delay = Duration::from_millis(250);
+    app.slow_memberships(&arrivals, delay).await;
+    for (p, body) in [
+        ("/api/v1/stats", stats_json()),
+        ("/api/v1/graph/themes/overview", themes_json()),
+        ("/api/v1/graph/communities/overview", communities_json()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(arrivals.answer(ResponseTemplate::new(200).set_body_json(body)))
+            .mount(&app.upstream)
+            .await;
+    }
+    let sid = app.sign_in("tok");
+
+    let res = app.get_as("/explorer/", &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("Thermodynamics"), "{}", res.body);
+    arrivals.assert_memberships_read_first(delay);
+}
+
 /// Review of 757d5cdb: a 429 on the membership read that scopes the landing
 /// page's cache degrades every section with it and makes none of their data
 /// calls, which a per-principal rate limit would refuse too.
