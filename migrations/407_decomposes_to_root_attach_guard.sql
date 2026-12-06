@@ -51,10 +51,18 @@
 --     'claim')`, `epigraph_writable_groups()`, as `edges_tenancy`'s WITH
 --     CHECK), or, on an INSERT by the application role, the operator teams
 --     392 lets an operated agent write through its live human operator's
---     writer membership (`epigraph_session_operator_teams(NULL)`, the call
---     `edges_operator_team_insert` makes). That arm is not credited on an
+--     writer membership (`epigraph_session_operator_teams`, the arm
+--     `edges_operator_team_insert` admits). That arm is not credited on an
 --     UPDATE: 392 grants no edge UPDATE, and 117's `edges_update_owner`
---     asks the session's own write set only.
+--     asks the session's own write set only. It is asked with the class
+--     `edge_write`, the class 370's `edges_agent_scope_door` charges an edge
+--     write: while 370's scopes are armed, the operated agent needs a live
+--     declared `edge_write` scope in the TARGET's team. The policy passes NULL
+--     classes because 370's door charges the same row's group; the guard's
+--     group is the target's, which is not the edge's group when the edge is
+--     writer-owned (120: two public endpoints), so the door would not ask
+--     about it and the guard asks itself (392's rule: armed scopes narrow the
+--     whole arm).
 --
 -- So a writer may still decompose its own claim into new atoms it wrote (the
 -- atoms are its group's), attach anything under a node that already has a
@@ -165,14 +173,15 @@ BEGIN
     END IF;
     -- 392's inherited arm, as `edges_operator_team_insert` admits it: an
     -- INSERT by the application role onto a claim of a team the session's
-    -- live human operator writes.
+    -- live human operator writes, narrowed (while 370's scopes are armed) to
+    -- a team where the agent declared the class 370's edges door charges.
     IF TG_OP = 'INSERT'
        AND pg_catalog.pg_has_role(current_user, 'epigraph_app', 'USAGE')
        AND EXISTS (SELECT 1
                      FROM public.claims c
                     WHERE c.id = NEW.target_id
                       AND c.owner_group_id = ANY (
-                          public.epigraph_session_operator_teams(NULL::text[]))) THEN
+                          public.epigraph_session_operator_teams(ARRAY['edge_write']))) THEN
         RETURN NEW;
     END IF;
     RAISE EXCEPTION 'DCR01: a decomposes_to edge may not attach above a claim that is the '

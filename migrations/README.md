@@ -6590,8 +6590,10 @@ the commit that closes it. No block is open.
   (the role rule's root test over the parents every reader sees) and the session does not write
   the target's group by the arms the edges row security admits an INSERT with: its own write set
   (115's `epigraph_session_writes_node`), or, on an application-role INSERT, a team its live human
-  operator writes (392's `epigraph_session_operator_teams(NULL)`, as `edges_operator_team_insert`;
-  not credited on an UPDATE, which 392 does not grant). It closes the ATTACH-TIME write of
+  operator writes (392's `epigraph_session_operator_teams`, the arm `edges_operator_team_insert`
+  admits, asked with class `edge_write` so that while 370's scopes are armed the agent needs a live
+  `edge_write` scope in the target's team; not credited on an UPDATE, which 392 does not grant). It
+  closes the ATTACH-TIME write of
   the residual `claim_role.rs`'s `is_procedural!` documented: a stamped workflow root attached
   above another group's ordinary root made that whole tree procedural for every reader. Decomposing
   your own claim into atoms you wrote, attaching under a node with a public parent, attaching above a
