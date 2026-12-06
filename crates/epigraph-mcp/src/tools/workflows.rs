@@ -2017,16 +2017,12 @@ fn deprecate_write_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
                 error = %e,
                 "row security refused the deprecation write"
             );
-            return McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::from(
-                    "deprecate_workflow: refused: the caller does not write the group that owns \
-                     this workflow or a claim it executes, so row security refused the \
-                     deprecation. It needs write authority over that owner group as well as \
-                     authority over the workflow. Nothing was written.",
-                ),
-                data: None,
-            };
+            return crate::errors::denied(
+                "deprecate_workflow: refused: the caller does not write the group that owns \
+                 this workflow or a claim it executes, so row security refused the \
+                 deprecation. It needs write authority over that owner group as well as \
+                 authority over the workflow. Nothing was written.",
+            );
         }
     }
     internal_error(e)

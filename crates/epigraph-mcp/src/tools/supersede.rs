@@ -282,11 +282,7 @@ fn borrow_server_cannot_write_group(claim: uuid::Uuid, group: uuid::Uuid) -> Mcp
 
 /// A denial of authority: `INVALID_REQUEST` with designed text.
 fn caller_denial(message: String) -> McpError {
-    McpError {
-        code: rmcp::model::ErrorCode::INVALID_REQUEST,
-        message: std::borrow::Cow::from(message),
-        data: None,
-    }
+    crate::errors::denied(message)
 }
 
 /// [`admin_session_or_deferral`] for `supersede_claim`: the deferral's own
@@ -746,11 +742,7 @@ pub(crate) async fn mark_duplicates_onto(
             epigraph_db::DbError::Refused {
                 kind: epigraph_db::RefusalKind::Authority,
                 message,
-            } => McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: message.into(),
-                data: None,
-            },
+            } => crate::errors::refused(epigraph_db::RefusalKind::Authority, message),
             other
                 if matches!(other, epigraph_db::DbError::WriteRefused { .. })
                     || other.is_write_authority_refusal() =>
@@ -1154,10 +1146,8 @@ pub(crate) async fn unmark_duplicate_expecting(
     // No administrative connection: refuse before anything is written.
     let mut session = crate::maintenance::admin_cascade_session(server)
         .await
-        .map_err(|reason| McpError {
-            code: rmcp::model::ErrorCode::INVALID_REQUEST,
-            message: format!("{UNMARK_NEEDS_ADMIN_CONNECTION} ({reason})").into(),
-            data: None,
+        .map_err(|reason| {
+            crate::errors::denied(format!("{UNMARK_NEEDS_ADMIN_CONNECTION} ({reason})"))
         })?;
 
     let trigger = CascadeTrigger::new(
@@ -1375,7 +1365,21 @@ mod tests {
                 let got = supersede_refusal(c, e);
                 assert_eq!(got.code, code, "{row}: {got:?}");
                 assert_eq!(got.message, message, "{row}");
-                assert_eq!(got.data, None, "{row}");
+                // No designed body: only the kind (a denial, or a fault) and
+                // the message's refusal code (backlog 63e7fa8d).
+                let kind = if code == ErrorCode::INVALID_REQUEST {
+                    "forbidden"
+                } else {
+                    "internal"
+                };
+                assert_eq!(
+                    got.data,
+                    Some(serde_json::json!({
+                        "kind": kind,
+                        "code": crate::errors::refusal_code(&message),
+                    })),
+                    "{row}"
+                );
             }
 
             // An uncoded fault on another SQLSTATE stays a redacted fault.

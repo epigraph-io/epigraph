@@ -641,22 +641,14 @@ impl EpiGraphMcpFull {
         tool_name: &str,
     ) -> Result<(), McpError> {
         let Some(auth) = auth else {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Borrowed(
-                    "Unauthorized: no auth context (Bearer token required)",
-                ),
-                data: None,
-            });
+            return Err(crate::errors::denied(
+                "Unauthorized: no auth context (Bearer token required)",
+            ));
         };
         let Some(required) = crate::scope_map::required_scope(tool_name) else {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Owned(format!(
-                    "Forbidden: tool '{tool_name}' is not authorized (no scope mapping)"
-                )),
-                data: None,
-            });
+            return Err(crate::errors::denied(format!(
+                "Forbidden: tool '{tool_name}' is not authorized (no scope mapping)"
+            )));
         };
         if !auth.has_scope(required) {
             // Batch HTTP-id: on the principal-less listener the missing scope is
@@ -667,13 +659,9 @@ impl EpiGraphMcpFull {
             } else {
                 ""
             };
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Owned(format!(
-                    "Forbidden: tool '{tool_name}' requires scope '{required}'{why}"
-                )),
-                data: None,
-            });
+            return Err(crate::errors::denied(format!(
+                "Forbidden: tool '{tool_name}' requires scope '{required}'{why}"
+            )));
         }
         Ok(())
     }
@@ -719,11 +707,13 @@ impl EpiGraphMcpFull {
                 unhealthy_extensions.join(", ")
             ));
         }
-        McpError {
-            code: rmcp::model::ErrorCode::INVALID_REQUEST,
-            message: std::borrow::Cow::Owned(message),
-            data: None,
-        }
+        // INVALID_REQUEST as before; the kind is `not_found` (nothing routes
+        // the name), not the `forbidden` the code would read as.
+        crate::errors::mcp_error(
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            crate::errors::McpErrorKind::NotFound,
+            message,
+        )
     }
 
     /// Scope gate for FEDERATED tools, kept deliberately separate from
@@ -742,36 +732,24 @@ impl EpiGraphMcpFull {
         required: &str,
     ) -> Result<(), McpError> {
         let Some(auth) = auth else {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Borrowed(
-                    "Unauthorized: federated tools require a Bearer token (no auth context; \
-                     not available over stdio)",
-                ),
-                data: None,
-            });
+            return Err(crate::errors::denied(
+                "Unauthorized: federated tools require a Bearer token (no auth context; not \
+                 available over stdio)",
+            ));
         };
         // A DELEGATED run token never reaches a federated tool, whatever its
         // scopes: the call would forward its bearer to the extension, which
         // runs no delegation check of its own.
         if auth.delegated_by.is_some() {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Owned(format!(
-                    "Forbidden: federated tool '{tool_name}' is unavailable to a delegated run \
-                     token (its bearer is never forwarded to an extension)"
-                )),
-                data: None,
-            });
+            return Err(crate::errors::denied(format!(
+                "Forbidden: federated tool '{tool_name}' is unavailable to a delegated run \
+                 token (its bearer is never forwarded to an extension)"
+            )));
         }
         if !auth.has_scope(required) {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Owned(format!(
-                    "Forbidden: federated tool '{tool_name}' requires scope '{required}'"
-                )),
-                data: None,
-            });
+            return Err(crate::errors::denied(format!(
+                "Forbidden: federated tool '{tool_name}' requires scope '{required}'"
+            )));
         }
         Ok(())
     }
@@ -789,14 +767,11 @@ impl EpiGraphMcpFull {
         if !elevated {
             return Ok(());
         }
-        Err(McpError::invalid_request(
-            format!(
-                "ELEVATED READ-ONLY: federated tool '{tool_name}' is unavailable to an elevated \
-                 request (a federated call is neither recorded nor held read-only); call it \
-                 with an unelevated token"
-            ),
-            None,
-        ))
+        Err(crate::errors::denied(format!(
+            "ELEVATED READ-ONLY: federated tool '{tool_name}' is unavailable to an elevated \
+             request (a federated call is neither recorded nor held read-only); call it with \
+             an unelevated token"
+        )))
     }
 
     /// Refuse a WRITE tool to an ELEVATED request, at dispatch (elevation plan
@@ -1050,13 +1025,9 @@ impl EpiGraphMcpFull {
     /// Return an error if the server is in read-only mode.
     pub(crate) fn reject_if_read_only(&self) -> Result<(), McpError> {
         if self.read_only {
-            Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::Borrowed(
-                    "Server is in read-only mode. Write operations are disabled.",
-                ),
-                data: None,
-            })
+            Err(crate::errors::denied(
+                "Server is in read-only mode. Write operations are disabled.",
+            ))
         } else {
             Ok(())
         }
@@ -3323,14 +3294,10 @@ impl ServerHandler for EpiGraphMcpFull {
                         ToolCaller::of(is_http_call, auth_owned.as_ref()),
                     )
                     .await;
-                    return Err(McpError {
-                        code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                        message: std::borrow::Cow::Borrowed(
-                            "Unauthorized: no Bearer token to forward to the downstream \
-                             extension (federated tools are unavailable over stdio)",
-                        ),
-                        data: None,
-                    });
+                    return Err(crate::errors::denied(
+                        "Unauthorized: no Bearer token to forward to the downstream extension \
+                         (federated tools are unavailable over stdio)",
+                    ));
                 };
                 // (c) durable audit event, namespaced by the owning extension.
                 self.emit_tool_invoked(
@@ -3503,11 +3470,9 @@ impl ServerHandler for EpiGraphMcpFull {
                 // unrecorded.
                 let complete = match result {
                     Ok(rmcp::model::CallToolResponse::Complete(r)) => Ok(r),
-                    Ok(_) => Err(McpError::internal_error(
+                    Ok(_) => Err(crate::errors::internal_error_text(
                         "an elevated tool call must complete in one round trip; \
-                         the intermediate result is withheld"
-                            .to_string(),
-                        None,
+                         the intermediate result is withheld",
                     )),
                     Err(e) => Err(e),
                 };

@@ -210,7 +210,18 @@ async fn a_bystander_is_refused_by_name_and_the_writer_owns_its_edge(pool: PgPoo
         .await
         .expect_err("invisible to Z");
     assert!(e.message.contains("not found"), "{e:?}");
-    assert!(e.data.is_none(), "no not_owner data for an invisible edge");
+    let data = e.data.clone().unwrap_or_default();
+    assert!(
+        data.get("error").is_none() && data.get("rule").is_none(),
+        "no not_owner data for an invisible edge: {data}"
+    );
+    // The same body as an edge that does not exist (backlog 63e7fa8d): the
+    // kind is read from the answer the caller already gets, never an oracle.
+    let absent = do_delete_edge(&z.server, &z.viewer, delete(uuid::Uuid::new_v4()), None)
+        .await
+        .expect_err("no such edge");
+    assert_eq!(e.code, absent.code, "{e:?} / {absent:?}");
+    assert_eq!(e.data, absent.data, "{e:?} / {absent:?}");
 
     // W patches and retracts its own.
     do_patch_edge(&w.server, &w.viewer, patch(first.edge_id), None)

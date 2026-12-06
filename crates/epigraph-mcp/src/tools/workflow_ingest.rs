@@ -529,14 +529,10 @@ async fn record_ingest_embed_opt_out(
                     )
                 })?;
         if set != 1 {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::from(
-                    "workflow ingest: embed:false could not be recorded on the workflow row \
-                     (this caller does not write the row's owner group). Nothing was written.",
-                ),
-                data: None,
-            });
+            return Err(crate::errors::denied(
+                "workflow ingest: embed:false could not be recorded on the workflow row (this \
+                 caller does not write the row's owner group). Nothing was written.",
+            ));
         }
     }
     epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *conn, &[result.workflow_id])

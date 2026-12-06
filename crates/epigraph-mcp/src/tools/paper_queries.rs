@@ -151,13 +151,11 @@ pub async fn query_paper(
     let offset = params.offset.unwrap_or(0).max(0);
     let asked: Option<uuid::Uuid> = match params.ingested_by.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(s) => Some(s.parse().map_err(|_| McpError {
-            code: rmcp::model::ErrorCode::INVALID_PARAMS,
-            message: std::borrow::Cow::Owned(format!(
+        Some(s) => Some(s.parse().map_err(|_| {
+            crate::errors::invalid_params(format!(
                 "ingested_by {s:?} is not an agent id; pass one of a previous response's \
                  ingests[].ingested_by"
-            )),
-            data: None,
+            ))
         })?),
     };
 
@@ -442,11 +440,9 @@ pub async fn query_claims_by_label(
     let offset = params.offset.unwrap_or(0).max(0);
 
     if params.labels.is_empty() {
-        return Err(McpError {
-            code: rmcp::model::ErrorCode::INVALID_PARAMS,
-            message: std::borrow::Cow::Borrowed("labels must contain at least one label"),
-            data: None,
-        });
+        return Err(crate::errors::invalid_params(
+            "labels must contain at least one label",
+        ));
     }
     // One currency parameter and default across the query_claims* family
     // (backlog 5179afe6): current only unless the caller asks. The deprecated
@@ -465,22 +461,16 @@ pub async fn query_claims_by_label(
     let keyset = params.after.is_some();
     let after = match params.after.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(token) => Some(LabelCursor::decode(token).ok_or(McpError {
-            code: rmcp::model::ErrorCode::INVALID_PARAMS,
-            message: std::borrow::Cow::Borrowed(
+        Some(token) => Some(LabelCursor::decode(token).ok_or_else(|| {
+            crate::errors::invalid_params(
                 "malformed `after` cursor; pass back the previous response's next_cursor unchanged",
-            ),
-            data: None,
+            )
         })?),
     };
     if after.is_some() && offset > 0 {
-        return Err(McpError {
-            code: rmcp::model::ErrorCode::INVALID_PARAMS,
-            message: std::borrow::Cow::Borrowed(
-                "`after` and a non-zero `offset` cannot be combined; page with `after` alone",
-            ),
-            data: None,
-        });
+        return Err(crate::errors::invalid_params(
+            "`after` and a non-zero `offset` cannot be combined; page with `after` alone",
+        ));
     }
 
     let mut read = server.read_as(viewer, "query_claims_by_label").await?;
