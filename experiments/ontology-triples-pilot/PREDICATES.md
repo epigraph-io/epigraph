@@ -1,8 +1,10 @@
 # Ontology-aligned triples pilot: closed predicate whitelist
 
 Status: draft whitelist, first task of the opt-in pilot (backlog d2b1de93,
-split 7ea4d7ce). Nothing in this directory runs, and nothing writes to the
-`triples` table. The triple layer stays dormant
+split 7ea4d7ce). The offline extractor `pilot_extract.py` (backlog 3592c900)
+reads this file as its whitelist and measures the gates on a corpus outside
+the repository (see `CONCLUSION.md`). Nothing in this directory writes to the
+EpiGraph API or to the `triples` table. The triple layer stays dormant
 (`crates/epigraph-engine/src/triple_extractor.rs`) until the pilot passes its
 acceptance gates on a fixed test corpus.
 
