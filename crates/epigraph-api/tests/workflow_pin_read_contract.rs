@@ -1811,3 +1811,122 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
         "the stdio retraction set valid_to and kept the row"
     );
 }
+
+/// `(relationship, visibility, owner group)` of every edge whose SOURCE is
+/// workflow `wf` (harness read).
+async fn edges_from(pool: &PgPool, wf: Uuid) -> Vec<(String, String, Uuid)> {
+    sqlx::query_as(
+        "SELECT relationship::text, visibility::text, owner_group_id FROM edges \
+          WHERE source_id = $1 ORDER BY relationship, created_at, id",
+    )
+    .bind(wf)
+    .fetch_all(pool)
+    .await
+    .expect("edges from the workflow")
+}
+
+/// Ruling 2026-12-06 option 1, the next generation (backlog 0239f852): the
+/// submitter's OPERATOR, which does not write the plan's group, publishes the
+/// next generation of the submitter's public plan over REST, and the
+/// operator's live-linked stdio agent (a delegate: its link names the
+/// submitter's operator) the one after. Neither hits the refusal `add_step`
+/// does: a new generation is a NEW row, in a group its publisher writes (the
+/// operator's own group, `resolve_caller_owner`: it does not write the
+/// lineage's group), and every edge whose source is that row (`variant_of`
+/// to its parent, `executes` into the reused public steps) is owned by the
+/// new row's group (409: the source end). So no definer is needed here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_own_group(
+    pool: PgPool,
+) {
+    let (o1, og1) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
+    let (curator, curator_own) =
+        fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let api = Api::prod_shaped(&pool).await;
+    let name = "acme-next-generation-plan";
+    api.ingest(
+        &token(curator, WRITE_SCOPES),
+        &public_in(small_extraction(name, 2), curator_own),
+    )
+    .await;
+    link_as_maintenance(&pool, curator, o1)
+        .await
+        .expect("link the curator to its operator");
+    let od_server = mcp_server(&pool, 0x6D).await;
+    let od = stdio_agent(&pool, &od_server, 0x6D).await;
+    link_as_maintenance(&pool, od, o1)
+        .await
+        .expect("link the operator's stdio agent");
+    let o1_writes_the_plan_group: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_memberships \
+                         WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL)",
+    )
+    .bind(curator_own)
+    .bind(o1)
+    .fetch_one(&pool)
+    .await
+    .expect("membership read");
+    assert!(
+        !o1_writes_the_plan_group,
+        "PREMISE: the operator holds no membership of the plan's group"
+    );
+
+    let generation = |g: u64| {
+        let mut e = small_extraction(name, 2);
+        e["source"]["generation"] = json!(g);
+        e
+    };
+    let (s, b) = api
+        .post(
+            "/api/v1/workflows/ingest",
+            &token(o1, WRITE_SCOPES),
+            &generation(1),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the operator publishes generation 1: {b}"
+    );
+    stdio_ingest(&od_server, &generation(2))
+        .await
+        .expect("the operator's stdio agent publishes generation 2");
+
+    for g in [1, 2] {
+        let wf: Uuid = sqlx::query_scalar(
+            "SELECT id FROM workflows WHERE canonical_name = $1 AND generation = $2",
+        )
+        .bind(name)
+        .bind(g)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("generation {g}: {e}"));
+        let row: (String, Uuid) =
+            sqlx::query_as("SELECT visibility::text, owner_group_id FROM workflows WHERE id = $1")
+                .bind(wf)
+                .fetch_one(&pool)
+                .await
+                .expect("the row");
+        assert_eq!(
+            row,
+            ("public".to_string(), og1),
+            "generation {g}: public, in the operator's own group"
+        );
+        let edges = edges_from(&pool, wf).await;
+        let rels: std::collections::BTreeSet<&str> =
+            edges.iter().map(|(r, _, _)| r.as_str()).collect();
+        assert_eq!(
+            rels,
+            ["executes", "variant_of"].into_iter().collect(),
+            "generation {g}: its plan and its lineage edge were written: {edges:?}"
+        );
+        for (rel, visibility, owner) in &edges {
+            assert_eq!(
+                (visibility.as_str(), *owner),
+                ("public", og1),
+                "generation {g}: its {rel} edge is owned by the new row's group (its source \
+                 end), not the plan group {curator_own}"
+            );
+        }
+    }
+}
