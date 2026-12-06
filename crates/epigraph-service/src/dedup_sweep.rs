@@ -300,6 +300,21 @@ async fn check_pair_guard(
     .fetch_all(&mut *tx)
     .await?;
     ClaimRepository::lock_content_hash_agents(&mut *tx, &pairs).await?;
+    // Both rows, in id order, until the act commits: the dedup key does not
+    // stop a re-own, privatize or share of either claim, and one committing
+    // between the read below and the act's own row lock would let the
+    // collapse move the duplicate's rows across owner groups. `FOR NO KEY
+    // UPDATE` is the dedup source lock's mode
+    // (`ClaimRepository::lock_dedup_sources_conn`); the act's later `FOR
+    // UPDATE` on the duplicate upgrades this transaction's own lock. The read
+    // below is a new statement, so it sees what a waited-for writer committed.
+    // Key before rows, as the act already took them.
+    // VISIBILITY-EXEMPT: the maintenance connection (asserted privileged by
+    // every caller); the lock returns nothing to a caller.
+    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
+        .bind([dup, survivor].as_slice())
+        .execute(&mut *tx)
+        .await?;
     let row: Option<(bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
         "SELECT COALESCE(d.is_current, true) AND COALESCE(s.is_current, true), \
                 d.supersedes IS NULL, \
