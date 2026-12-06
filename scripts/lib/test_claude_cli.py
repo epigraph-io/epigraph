@@ -63,14 +63,17 @@ class ClaudeCliArgvTest(unittest.TestCase):
                                     "--model", "m1"])
         self.assertEqual(argv[7:], list(claude_cli.NO_TOOLS_ARGS))
 
-    def test_no_tools_args_disable_every_tool_and_every_configured_mcp_server(self):
-        # `--tools ""` leaves the model no built-in tool; `--strict-mcp-config`
-        # with no `--mcp-config` loads no MCP server, so a prompt cannot reach
-        # an EpiGraph MCP server configured for the user running the script.
-        args = list(claude_cli.NO_TOOLS_ARGS)
-        self.assertIn("--strict-mcp-config", args)
-        self.assertEqual(args[args.index("--tools") + 1], "")
-        self.assertNotIn("--mcp-config", args)
+    def test_no_tools_args_reach_the_cli_exactly(self):
+        # A literal argv tail, so dropping or changing any flag fails here:
+        # `--tools ""` (no built-in tool), `--strict-mcp-config` with no
+        # `--mcp-config` (no MCP server, so no EpiGraph one), `--safe-mode`
+        # (no CLAUDE.md, plugin or hook, so the context does not depend on
+        # the working directory and no user hook sees the prompt).
+        asyncio.run(
+            claude_cli.claude_cli_call("hi", model="m1", extra_args=claude_cli.NO_TOOLS_ARGS)
+        )
+        self.assertEqual(self._argv()[7:],
+                         ["--tools", "", "--strict-mcp-config", "--safe-mode"])
 
 
 if __name__ == "__main__":

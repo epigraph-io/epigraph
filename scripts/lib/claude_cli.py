@@ -13,11 +13,17 @@ import os
 import re
 import shutil
 
-# Flags that leave the CLI no tool at all: `--tools ""` disables every built-in
-# tool, and `--strict-mcp-config` with no `--mcp-config` loads no MCP server
-# (so a prompt cannot reach an MCP server configured for the calling user,
-# such as an EpiGraph one). For pure text-in, JSON-out calls.
-NO_TOOLS_ARGS = ("--tools", "", "--strict-mcp-config")
+# Flags that leave the CLI no tool and no customisation, for pure text-in,
+# JSON-out calls:
+# - `--tools ""` disables every built-in tool;
+# - `--strict-mcp-config` with no `--mcp-config` loads no MCP server, so a
+#   prompt cannot reach an MCP server configured for the calling user (such
+#   as an EpiGraph one);
+# - `--safe-mode` loads no CLAUDE.md, plugin, hook, skill or custom agent, so
+#   the model's context does not depend on the directory the caller runs
+#   from, and no user hook sees the prompt. Auth works as usual.
+# A CLI too old to know a flag fails the call (it does not silently drop it).
+NO_TOOLS_ARGS = ("--tools", "", "--strict-mcp-config", "--safe-mode")
 
 
 async def claude_cli_call(
