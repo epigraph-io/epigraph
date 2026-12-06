@@ -37,13 +37,15 @@
 //!   question `edges_tenancy`'s WITH CHECK asks), refused by name otherwise
 //!   with nothing written; this also refuses the co-owned meet row security
 //!   would admit (an own-group end with an end of a group the caller only
-//!   reads). An edge a stamped session newly writes between two PUBLIC ends
-//!   is the writer's (migration 409: `epigraph_edge_writer_scope` admits a
-//!   workflow end), so `owned_by_caller` is true and its writer may patch or
-//!   retract it, except a PUBLIC plan's `executes` edge, which the generic
-//!   edge tools refuse to everyone (`WEX01`; `delete_step` changes a public
-//!   plan's membership); the field is read from the row, so a re-run that
-//!   returns an edge written before 409 (still world-owned) reports false,
+//!   reads). An edge between two PUBLIC ends is owned by its SOURCE end's
+//!   group (migration 409; operator ruling 2026-12-06, option 1), so the
+//!   caller must write that group too (refused by name otherwise, nothing
+//!   written); `owned_by_caller` is then true and a writer of that group may
+//!   patch or retract it, except a PUBLIC plan's `executes` edge, which the
+//!   generic edge tools refuse to everyone (`WEX01`; `delete_step` changes a
+//!   public plan's membership); the field is read from the row, so a re-run
+//!   that returns an edge written before 409 (still world-owned) reports
+//!   false,
 //! - `asserts` credits its source agent with the claim, so only that agent or
 //!   the human operating it through a live binding may write it
 //!   (`AgentRepository::speaks_for`, the HTTP route's rule, no admin arm); an
@@ -68,8 +70,8 @@
 //! flow treats them the same way.
 //!
 //! Residual, stated: references written before migration 409 between two
-//! public ends stay world-owned (administrative) until the maintenance re-own
-//! moves them to their writers.
+//! public ends stay world-owned (administrative) until `epigraph-operator
+//! reown-workflow-edges` moves them to their source end's group.
 
 use rmcp::model::*;
 
@@ -358,7 +360,7 @@ pub async fn do_link_hierarchical(
     // write: the co-owned meet (an own-group end with an end of a group the
     // caller only reads) is admitted by row security, and is refused here so
     // a reference never lands in a group without a writer's say. A public end
-    // needs nothing (a both-public edge is the writer's, migration 409). Both
+    // is checked below (a both-public edge is its source end's, migration 409). Both
     // endpoints were read through the caller's viewer above, so this names
     // nothing it cannot read. The claim-to-claim structural relationships
     // keep row security's rule alone.
@@ -446,6 +448,42 @@ pub async fn do_link_hierarchical(
         )
         .await?;
         grants.push((workflow_id, grant));
+    }
+
+    if WORKFLOW_REFERENCE_RELATIONSHIPS.contains(&params.relationship.as_str()) {
+        // Between two PUBLIC ends the edge is owned by its SOURCE end's group
+        // (migration 409), which row security then requires the caller to
+        // write; refused here by name rather than by the row-security error.
+        let public_source_owner = match source_type {
+            "workflow" => {
+                epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut tx, viewer, source_id)
+                    .await
+                    .map_err(internal_error)?
+                    .filter(|(v, _)| v == "public")
+                    .map(|(_, owner)| owner)
+            }
+            "claim" => ClaimRepository::tenancy_of_conn(&mut tx, viewer, &[source_id])
+                .await
+                .map_err(internal_error)?
+                .into_iter()
+                .find(|(_, v, _)| v == "public")
+                .map(|(_, _, owner)| owner),
+            _ => None,
+        }
+        .filter(|g| !g.is_nil() && *g != uuid::Uuid::from_u128(0xdead));
+        if let Some(owner) = public_source_owner {
+            if !epigraph_db::GroupMembershipRepository::session_can_write_group_conn(&mut tx, owner)
+                .await
+                .map_err(internal_error)?
+            {
+                return Err(invalid_params(format!(
+                    "refused: the source {source_type} {source_id} is owned by a group this \
+                     caller cannot write. A '{}' edge from it is owned by that group (its source \
+                     end), so only a writer of it may add one. Nothing was written.",
+                    params.relationship
+                )));
+            }
+        }
     }
 
     // `executes` extends a plan, which `add_step` does only on the head of a

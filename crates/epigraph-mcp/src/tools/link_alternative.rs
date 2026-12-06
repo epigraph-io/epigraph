@@ -16,7 +16,8 @@
 //!   rules: both workflows readable, each group-private one in a group the
 //!   write identity can write (the edge takes the meet of the two rows'
 //!   tenancies, migration 219, so it is that group's; a pair of public
-//!   workflows is the writer's, migration 409), and authority over BOTH
+//!   workflows is owned by the source workflow's group, `claim_a`'s, migration
+//!   409, which the write identity must write too), and authority over BOTH
 //!   workflows (`require_workflow_authority`, the gate `add_step` and a
 //!   `link_hierarchical` workflow source take), recorded as that gate's writes
 //!   are: the pair is listed as `mutual` on each workflow's readers, so it is
@@ -268,6 +269,25 @@ async fn rival_workflows_gate(
         )
         .await?;
         grants.push((id, grant));
+    }
+    // A public pair is owned by its SOURCE workflow's group (`claim_a`,
+    // migration 409), which row security requires the caller to write.
+    if let Some((_, owner)) =
+        epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut *tx, viewer, a)
+            .await
+            .map_err(internal_error)?
+            .filter(|(v, g)| v == "public" && !g.is_nil() && *g != uuid::Uuid::from_u128(0xdead))
+    {
+        if !epigraph_db::GroupMembershipRepository::session_can_write_group_conn(&mut *tx, owner)
+            .await
+            .map_err(internal_error)?
+        {
+            return Err(invalid_params(format!(
+                "refused: the claim_a workflow {a} is owned by a group this caller cannot write. \
+                 An alternative_of edge from it is owned by that group (its source end), so \
+                 only a writer of it may add one. Nothing was written."
+            )));
+        }
     }
     Ok(grants)
 }
