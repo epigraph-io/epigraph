@@ -104,6 +104,11 @@
 //!   is not changed. A `replaces_author` naming an author whose row is still
 //!   in force, or one the record never named, changes nothing.
 //!
+//!   Author names a workflow ingest attributes (`agent -asserts-> claim`
+//!   edges with `properties.source = "workflow_attribution"`) are unverified
+//!   names: no ingest record or authorship row stands behind them, so they
+//!   are never an author here, nor counted on the agent card.
+//!
 //! Both carry, beside the tag:
 //!
 //! * **`corroborated_by`**: every OTHER document whose ingest recorded the

@@ -429,6 +429,14 @@ text is sent to the embedding provider.
 **Authors.** Workflow authors are resolved by name only.
 `source.authors[].agent_id`, which the shared author schema lists for
 document ingest, is refused here (invalid params, nothing written).
+Each named author gets an `agent -asserts-> claim` edge onto every claim of
+the workflow, with `properties.source = "workflow_attribution"`. Those are
+unverified NAMES: they carry no ingest-written marker, no ingest record and
+no countersign state, so no agent card counts them in `asserted_claims`, no
+claim's `authored_by` lists them, and the operator ingest-marker backfill
+never stamps them. The agent that called is recorded by its own `AUTHORED`
+edge on each claim the call created; the card's counts do not read that
+edge either.
 
 ## add_step
 
