@@ -42,7 +42,8 @@ use crate::routes::submit::{
     MethodologySubmission, ReasoningTraceSubmission, SubmitPacketResponse, TraceInputSubmission,
 };
 use crate::routes::versioning::{
-    DedupRequest, DedupResponse, SupersedeRequest, SupersessionResponse, UndedupResponse,
+    DedupRequest, DedupResponse, RetractRequest, RetractResponse, SupersedeRequest,
+    SupersessionResponse, UndedupResponse,
 };
 #[cfg(feature = "db")]
 use crate::routes::workflows::{
@@ -108,6 +109,7 @@ use workflow_schema_stubs::{
         supersede_claim_doc,
         mark_duplicate_doc,
         unmark_duplicate_doc,
+        retract_claim_doc,
         get_claim_doc,
         patch_claim_doc,
         update_labels_doc,
@@ -150,6 +152,8 @@ use workflow_schema_stubs::{
             DedupRequest,
             DedupResponse,
             UndedupResponse,
+            RetractRequest,
+            RetractResponse,
             PatchClaimRequest,
             ClaimResponse,
             AuthoredByView,
@@ -446,6 +450,25 @@ async fn mark_duplicate_doc() {}
     security(("ed25519_signature" = []))
 )]
 async fn unmark_duplicate_doc() {}
+
+/// Retire a claim as retracted by a named current claim (doc stub)
+#[utoipa::path(
+    post,
+    path = "/api/v1/claims/{id}/retract",
+    tag = "claims",
+    params(("id" = uuid::Uuid, Path, description = "UUID of the claim to retract")),
+    request_body = RetractRequest,
+    responses(
+        (status = 200, body = RetractResponse),
+        (status = 400),
+        (status = 401),
+        (status = 403),
+        (status = 404),
+        (status = 409),
+    ),
+    security(("ed25519_signature" = []))
+)]
+async fn retract_claim_doc() {}
 
 /// Read one claim (doc stub)
 ///

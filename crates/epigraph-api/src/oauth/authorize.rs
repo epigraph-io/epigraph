@@ -336,8 +336,8 @@ fn render_consent_page(
         Some(RedirectClass::Loopback) => (
             "Authorize an application on this computer".to_string(),
             format!(
-                "An application on this computer (for example the OpenAI Codex CLI) wants to \
-                 access EpiGraph as <strong>{}</strong>. Access goes to <code>{}</code>. Allow \
+                "An application on this computer wants to access EpiGraph as \
+                 <strong>{}</strong>. Access goes to <code>{}</code>. Allow \
                  only if you just started this sign-in yourself. It asks for:",
                 html_escape(email),
                 html_escape(&redirect_origin(redirect_uri)),

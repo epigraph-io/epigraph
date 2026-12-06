@@ -377,6 +377,8 @@ fn calculate_staging_truth(evidence_count: usize, methodology: &str, confidence:
 
     let evidence_factor = 1.0 - (-0.3 * evidence_count as f64).exp();
     let method_factor = methodology_weight / epigraph_core::Methodology::MAX_WEIGHT_MODIFIER;
+    // `confidence` was range-checked by the handler (400); these clamps bound
+    // computed values, not caller input.
     let conf_factor = confidence.clamp(0.0, 1.0);
 
     (0.3 + evidence_factor * 0.5 * method_factor * conf_factor).clamp(0.0, 1.0)
@@ -404,7 +406,7 @@ fn compute_cascade(
             if let Some(claim) = staging.claims.iter().find(|c| c.id == *node_id) {
                 // Estimate truth reduction (simplified: -10% per hop from rejection)
                 let decay = 0.9_f64.powi((_hop + 1) as i32);
-                let new_truth = (claim.truth_value * decay).clamp(0.0, 1.0);
+                let new_truth = (claim.truth_value * decay).clamp(0.0, 1.0); // computed decay
                 let delta = new_truth - claim.truth_value;
 
                 if delta.abs() > 0.001 {

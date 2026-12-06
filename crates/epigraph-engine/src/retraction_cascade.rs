@@ -193,8 +193,8 @@ pub struct CascadeReport {
     /// it invalidated and KEPT: never deleted, because a retracted row is kept
     /// for audit and holds its key (rulings R-79, R-103). It counts every such
     /// row, whatever its key; the re-wire is skipped only for an edge where
-    /// one of them sits at the key the re-wire would write (SPEC §11 K4a
-    /// item 8), so those skips are a subset of this count.
+    /// one of them sits at the key the re-wire would write (the upsert there
+    /// would be refused), so those skips are a subset of this count.
     ///
     /// Both walks count: the re-wire walk over every edge it enumerates, and
     /// the stayed-edge arm (K10(2), and the retroactive sweep) over every edge
@@ -223,9 +223,9 @@ impl CascadeReport {
 ///   ([`invalidate_and_rewire`], enumerated by
 ///   [`EdgeRepository::list_current_claim_targets`]);
 /// * the edges that STAYED on `old_claim_id` (the weakening ones, #398, and
-///   the frozen sets): the retired claim is inert (supersede SPEC §1, §11
-///   K10(2)), so the BBAs they froze onto current claims are invalidated and
-///   NOT re-derived ([`invalidate_only`]). Re-wiring them would re-mint the
+///   the frozen sets): a retired claim is inert, it exerts no belief on
+///   anything, so the BBAs they froze onto current claims are invalidated
+///   and NOT re-derived ([`invalidate_only`]). Re-wiring them would re-mint the
 ///   retired claim's mass, which is what `invalidate_and_rewire` does from
 ///   whatever sources the edge.
 ///
@@ -313,6 +313,59 @@ pub async fn cascade_after_supersede(
         targets = ?report.targets,
         invalidated_bbas = report.invalidated_bbas,
         "supersede belief cascade complete"
+    );
+    report
+}
+
+/// Repair belief downstream of a RETRACTION (migration 398, backlog
+/// 5f0c974a): the retired claim is inert and nothing moves, so this is the
+/// stayed-edge arm of [`cascade_after_supersede`] alone, over EVERY outgoing
+/// edge of the retired claim: the live edge-keyed BBAs those edges froze onto
+/// current claims (`supersede_delta::RETIRED_SOURCE_EDGE_BBAS_SQL`) are
+/// invalidated and NOT re-derived ([`invalidate_only`]), then each holder is
+/// recomputed from what survives, or vacated when nothing does.
+///
+/// Never fails: see the module docs on best-effort semantics.
+pub async fn cascade_after_retraction(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    retracted_id: Uuid,
+) -> CascadeReport {
+    let mut report = CascadeReport::default();
+    let frame_id = match ensure_binary_frame(&mut *conn, viewer).await {
+        Ok(id) => id,
+        Err(e) => {
+            report.note_error("ensure_binary_frame", e);
+            return report;
+        }
+    };
+    let stayed =
+        match crate::supersede_delta::retired_source_edge_bbas(&mut *conn, Some(&[retracted_id]))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                report.note_error("enumerate the retracted claim's edge BBAs", e);
+                return report;
+            }
+        };
+    let mut visited: HashSet<Uuid> = HashSet::from([retracted_id]);
+    let holders = invalidate_only(
+        &mut *conn,
+        viewer,
+        frame_id,
+        &stayed,
+        InertDelete::EdgePerspective,
+        &mut visited,
+        &mut report,
+    )
+    .await;
+    repair_targets(&mut *conn, viewer, frame_id, &holders, &mut report).await;
+    tracing::info!(
+        retracted = %retracted_id,
+        targets = ?report.targets,
+        invalidated_bbas = report.invalidated_bbas,
+        "retraction belief cascade complete"
     );
     report
 }
@@ -469,7 +522,7 @@ pub async fn cascade_after_dedup(
 /// A RETRACTED edge BBA (migration 184) is kept for audit (rulings R-79,
 /// R-103): the invalidation deletes live rows only, and every retracted row
 /// left on the edge is counted in [`CascadeReport::retracted_key_kept`]. The
-/// re-wire skips the KEY a retracted row holds (SPEC §11 K4a item 8): when one
+/// re-wire skips the KEY a retracted row holds, not the whole edge: when one
 /// sits at exactly the key the re-wire would write (the target, the binary
 /// frame, the source's author, the edge), the upsert would be refused by
 /// 184's rewrite guard (RT07, no bypass), so the edge is not re-wired and its
@@ -682,8 +735,8 @@ async fn invalidate_and_rewire(
 /// Invalidate the edge-keyed BBAs a RETIRED claim's stayed edges froze onto
 /// current claims (`rows`, from
 /// [`crate::supersede_delta::retired_source_edge_bbas`]), and queue their
-/// holders for the recompute pass. Nothing is re-wired: the retired claim
-/// exerts no belief (supersede SPEC §11 K10(2), delivery council N5).
+/// holders for the recompute pass. Nothing is re-wired: a retired claim
+/// exerts no belief, so nothing it sources may be re-derived.
 ///
 /// Per edge, like [`invalidate_and_rewire`]: one savepoint, the delete
 /// ([`MassFunctionRepository::delete_for_edge`], whose privileged arm
@@ -877,8 +930,8 @@ pub struct RetiredSourceSweep {
     pub deleted: Vec<DeletedEdgeBba>,
 }
 
-/// The retroactive K10(3) sweep (supersede SPEC §11 K10(3), operator
-/// decision OD-10; rulings R-178(2), R-179): the K10(2) arm of
+/// The retroactive K10(3) sweep (operator decision OD-10; rulings R-178(2),
+/// R-179): the K10(2) arm of
 /// [`cascade_after_supersede`] run over claims retired BEFORE that arm
 /// existed. `rows` is the selection the dry-run delta measures
 /// ([`crate::supersede_delta::measure_k10_retro`]): live BBAs keyed on an edge

@@ -48,7 +48,7 @@ pub async fn list_network_policies(
     State(state): State<AppState>,
     Query(params): Query<ListPoliciesQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let min_truth = params.min_truth.clamp(0.0, 1.0);
+    let min_truth = epigraph_core::validate_unit_interval("min_truth", params.min_truth)?;
     let rows = epigraph_db::PolicyRepository::list_active_network(&state.db_pool, min_truth)
         .await
         .map_err(|e| ApiError::InternalError {
@@ -225,8 +225,11 @@ async fn embed_new_challenge(
     id: Uuid,
     content: &str,
 ) {
-    let Some(embedder) = state.embedding_service() else {
-        tracing::debug!(claim_id = %id, "no embedding service; challenge not embedded");
+    // The storing accessor (backlog 211bd623): a non-owning provider makes no
+    // provider call here, where `store_claim_embedding_as` would refuse its
+    // vector anyway.
+    let Some(embedder) = state.storing_embedding_service() else {
+        tracing::debug!(claim_id = %id, "no embedding service that may store claim vectors; challenge not embedded");
         return;
     };
     let embedding = match embedder.generate(content).await {
@@ -416,6 +419,46 @@ mod tests {
         let policies = body["policies"].as_array().unwrap();
         assert_eq!(policies.len(), 1);
         assert_eq!(policies[0]["host"], "example.com");
+    }
+
+    /// `min_truth` outside `[0.0, 1.0]` is a 400 naming the field, not a
+    /// filter silently clamped to the nearest end (backlog f489f694). `NaN`
+    /// and `inf` parse as `f64` from a query string, so they reach the check.
+    /// Both ends are still accepted.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn list_network_policies_refuses_min_truth_outside_the_unit_interval(pool: PgPool) {
+        let router = policy_router(test_state(pool));
+        for v in ["1.5", "-0.1", "NaN", "inf"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/policies/network?min_truth={v}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "min_truth={v}");
+            let body = parse_body(response).await;
+            assert!(
+                body.to_string().contains("min_truth"),
+                "the 400 names the field: {body}"
+            );
+        }
+        for v in ["0.0", "1.0"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/policies/network?min_truth={v}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "min_truth={v}");
+        }
     }
 
     // ── create_challenge idempotency ──

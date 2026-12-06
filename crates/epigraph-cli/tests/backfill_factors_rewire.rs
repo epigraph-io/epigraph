@@ -1239,3 +1239,74 @@ async fn rewire_removal_leaves_a_compound_targets_cache_untouched(pool: PgPool) 
         "a compound's cache is not refolded from its remaining rows"
     );
 }
+
+/// A row off the wire's key whose EDGE was narrowed after the target's cache
+/// folded it (backlog d96bf019). The rewire deletes the selected row, so the
+/// row the wire stores is a first wire to `auto_wire_ds_for_edge`, which
+/// stores a first wire the target's cache may not fold without refolding. The
+/// cache still holds the deleted row's fold and nothing else backs it, so the
+/// rewire's own recompute of `binary_truth` must vacate it (ruling R-80), as
+/// the wire's refold did before the first-wire gate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn rewire_replacing_an_off_key_row_of_a_narrowed_edge_still_recomputes_the_target(
+    pool: PgPool,
+) {
+    let w = seed_world(&pool, "narrowed").await;
+    // The target's only input is the edge's row: drop its own evidence BBA.
+    sqlx::query(
+        "DELETE FROM mass_functions WHERE claim_id = $1 AND slot_kind IS DISTINCT FROM 'edge'",
+    )
+    .bind(w.target)
+    .execute(&pool)
+    .await
+    .expect("drop the target's own BBA");
+    sqlx::query(
+        "UPDATE mass_functions SET source_agent_id = NULL WHERE slot_kind = 'edge' AND slot_id = $1",
+    )
+    .bind(w.edge)
+    .execute(&pool)
+    .await
+    .expect("move the edge's row off the wire's key");
+    let (_member, group) = viewer_fixture::seed_agent_with_group(&pool, "rewire-narrow").await;
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = NULL \
+         WHERE id = $1",
+    )
+    .bind(w.edge)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("narrow the edge to a group");
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let must_vacate = {
+        let mut conn = pool.acquire().await.expect("conn");
+        epigraph_engine::derivation_scope::must_vacate_cache(&mut conn, &viewer, w.target)
+            .await
+            .expect("derivation scope read")
+    };
+    assert!(
+        must_vacate,
+        "PREMISE: the target holds a cache and its only input is inadmissible"
+    );
+
+    let summary = run_rewire_phase(&pool, &viewer, &RewireOptions::default())
+        .await
+        .expect("rewire");
+    assert_eq!(
+        (summary.rewired, summary.failed),
+        (1, 0),
+        "PREMISE: the edge is rewired: {summary:?}"
+    );
+    assert_eq!(edge_rows(&pool, w.edge).await.len(), 1, "PREMISE: one row");
+    let cache: (Option<f64>, Option<f64>, Option<f64>) =
+        sqlx::query_as("SELECT belief, plausibility, pignistic_prob FROM claims WHERE id = $1")
+            .bind(w.target)
+            .fetch_one(&pool)
+            .await
+            .expect("cache");
+    assert_eq!(
+        cache,
+        (Some(0.0), Some(1.0), Some(0.5)),
+        "the narrowed edge's fold must not outlive the rewire (R-80 vacate)"
+    );
+}

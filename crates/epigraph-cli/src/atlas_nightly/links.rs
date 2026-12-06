@@ -458,7 +458,6 @@ mod tests {
                         label: "c".into(),
                         x: 0.0,
                         y: 0.0,
-                        truth_value: None,
                     })
                 })
                 .collect(),

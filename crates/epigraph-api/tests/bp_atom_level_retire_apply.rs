@@ -148,18 +148,45 @@ async fn bba(pool: &PgPool, claim: Uuid, frame: Uuid, agent: Uuid, support: f64)
     .expect("seed a BBA");
 }
 
+/// The readable edge a seeded factor row is keyed to
+/// (`properties.source_edge_id`): since backlog afc304eb the BP loader
+/// (`FactorRepository::load_bp_scope`) loads no factor row that names no edge.
+/// `elaborates` mints no factor of its own and is no decomposition, and the
+/// edge takes the tenancy the edge trigger derives from its two claims. One
+/// edge per ordered pair, reused by a second factor.
+async fn factor_key_edge(pool: &PgPool, a: Uuid, b: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "WITH ins AS (INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                         relationship) \
+                      VALUES ($1, 'claim', $2, 'claim', 'elaborates') \
+                      ON CONFLICT DO NOTHING RETURNING id) \
+         SELECT id FROM ins \
+         UNION ALL \
+         SELECT id FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'elaborates' \
+         LIMIT 1",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("seed the edge a factor is keyed to")
+}
+
 /// A symmetric `evidential_support` factor over `a` and `b`: a BP coupling
 /// that names a compound and that read-only BP must still load (D4).
 async fn evidential_factor(pool: &PgPool, a: Uuid, b: Uuid, frame: Option<Uuid>) {
     let mut vars = [a, b];
     vars.sort();
+    let edge = factor_key_edge(pool, a, b).await;
     sqlx::query(
         "INSERT INTO factors (factor_type, variable_ids, potential, frame_id, properties) \
          VALUES ('evidential_support', $1, '{\"strength\": 0.8}', $2, \
-                 '{\"relationship\": \"supports\"}')",
+                 jsonb_build_object('relationship', 'supports', 'source_edge_id', $3::uuid))",
     )
     .bind(vars.to_vec())
     .bind(frame)
+    .bind(edge)
     .execute(pool)
     .await
     .expect("seed an evidential_support factor");
@@ -553,18 +580,27 @@ async fn bp_loaders_skip_legacy_unkeyed_decomposes_to(pool: PgPool) {
 
             let edge = decomposes_to(&pool, t.k, t.a).await;
             let factor = trigger_factor(&pool, edge).await;
-            // The shape rows minted before the trigger keyed them: no
-            // properties, and the pair in the order this case pins.
+            // The legacy shape the predicate's legacy arm matches: no
+            // `relationship` key, and the pair in the order this case pins.
+            // The row still names a readable edge on the pair (not the
+            // decomposition): since backlog afc304eb the loader reads no row
+            // that names no edge at all, so a row with no properties would
+            // be skipped whatever this arm decided.
+            let key = factor_key_edge(&pool, t.a, t.k).await;
             let vars = if compound_first {
                 vec![t.k, t.a]
             } else {
                 vec![t.a, t.k]
             };
             sqlx::query(
-                "UPDATE factors SET properties = '{}'::jsonb, variable_ids = $2 WHERE id = $1",
+                "UPDATE factors \
+                    SET properties = jsonb_build_object('source_edge_id', $3::uuid), \
+                        variable_ids = $2 \
+                  WHERE id = $1",
             )
             .bind(factor)
             .bind(&vars)
+            .bind(key)
             .execute(&pool)
             .await
             .expect("reshape the row to a legacy row in the pinned order");
@@ -586,9 +622,11 @@ async fn bp_loaders_skip_legacy_unkeyed_decomposes_to(pool: PgPool) {
             sorted.sort();
             let evidential: Uuid = sqlx::query_scalar(
                 "INSERT INTO factors (factor_type, variable_ids, potential, properties) \
-                 VALUES ('evidential_support', $1, '{\"strength\": 0.8}', '{}') RETURNING id",
+                 VALUES ('evidential_support', $1, '{\"strength\": 0.8}', \
+                         jsonb_build_object('source_edge_id', $2::uuid)) RETURNING id",
             )
             .bind(sorted.to_vec())
+            .bind(key)
             .fetch_one(&pool)
             .await
             .expect("seed an unkeyed evidential_support row on the decomposition pair");
@@ -809,7 +847,12 @@ async fn bp_legacy_skip_holds_on_the_app_role_for_the_callers_private_edge(pool:
                 "CALIBRATION: the edge carries the tenancy this arm is about"
             );
             let factor = trigger_factor(&pool, edge).await;
-            set_factor_properties(&pool, factor, json!({})).await;
+            // The legacy shape (no `relationship` key), naming a readable
+            // edge on the pair that is not the decomposition: since backlog
+            // afc304eb a row that names no edge is never loaded, which would
+            // make both the skip and its control below vacuous.
+            let key = factor_key_edge(&pool, t.a, t.k).await;
+            set_factor_properties(&pool, factor, json!({"source_edge_id": key})).await;
 
             let (legacy, _) = diagnose(&pool, &state, t.agent, mode).await;
             let gap = max_gap(&without, &legacy);

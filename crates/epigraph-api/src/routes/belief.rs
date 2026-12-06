@@ -574,6 +574,31 @@ pub struct ScopedBeliefQuery {
     pub scope_id: Option<Uuid>,
 }
 
+/// Query parameters for `GET /api/v1/claims/:id/belief/lensed`: the reader's
+/// lens, both halves required.
+#[derive(Debug, Deserialize)]
+pub struct LensedBeliefQuery {
+    pub frame_id: Uuid,
+    pub perspective_id: Uuid,
+}
+
+/// A claim's belief recomputed on read under the reader's lens (backlog
+/// a4fc9750): the stored BBAs the reader can trace, re-discounted by the
+/// perspective's reliability maps and folded in the frame. Nothing is
+/// written; the claim's stored `truth_value` and belief cache are untouched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LensedBeliefResponse {
+    pub claim_id: Uuid,
+    pub frame_id: Uuid,
+    pub perspective_id: Uuid,
+    /// Dempster-Shafer belief (lower bound) of the claim's hypothesis.
+    pub belief: f64,
+    /// Dempster-Shafer plausibility (upper bound).
+    pub plausibility: f64,
+    /// Pignistic probability (BetP) under the lens: the displayed value.
+    pub pignistic_prob: f64,
+}
+
 /// Response for an all-scopes belief comparison
 #[derive(Debug, Serialize)]
 pub struct AllScopesBeliefResponse {
@@ -2843,6 +2868,97 @@ pub async fn get_scoped_belief(
     Ok(Json(row.map(scoped_belief_to_entry)))
 }
 
+/// A claim's belief under a reader-selected lens, computed on read
+///
+/// `GET /api/v1/claims/:id/belief/lensed?frame_id=<uuid>&perspective_id=<uuid>`
+///
+/// The same compute-on-read path as the MCP `get_claim` / `recall` lens
+/// (`epigraph_engine::belief_query::get_perspective_belief_conn`), on the
+/// caller's viewer-stamped connection, so the fold takes only the BBAs whose
+/// every source the reader can read and never aggregates two agents of one
+/// human as independent sources. Read-only: it writes no belief and never
+/// `claims.truth_value` (backlog a4fc9750).
+///
+/// A claim, frame or perspective the reader cannot see is 404, as an absent
+/// one. The perspective is checked here because the engine reduces an
+/// unknown perspective to no opinion, which would serve the unlensed value
+/// as if lensed.
+#[cfg(feature = "db")]
+pub async fn get_lensed_belief(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    Path(claim_id): Path<Uuid>,
+    Query(lens): Query<LensedBeliefQuery>,
+) -> Result<Json<LensedBeliefResponse>, ApiError> {
+    use epigraph_engine::BeliefQueryError;
+
+    let not_found = |entity: &str, id: Uuid| ApiError::NotFound {
+        entity: entity.to_string(),
+        id: id.to_string(),
+    };
+    let mut read = state.read_as(&viewer).await.map_err(|e| {
+        tracing::error!(
+            target: "tenancy.scoped_read",
+            error = %e,
+            handler = "get_lensed_belief",
+            "could not acquire a viewer-stamped connection"
+        );
+        ApiError::InternalError {
+            message: "Failed to acquire a scoped connection".to_string(),
+        }
+    })?;
+
+    if epigraph_db::ClaimRepository::get_by_id(
+        &mut *read,
+        &viewer,
+        epigraph_core::ClaimId::from_uuid(claim_id),
+    )
+    .await?
+    .is_none()
+    {
+        return Err(not_found("claim", claim_id));
+    }
+    if epigraph_db::FrameRepository::get_by_id(&mut *read, &viewer, lens.frame_id)
+        .await?
+        .is_none()
+    {
+        return Err(not_found("frame", lens.frame_id));
+    }
+    if epigraph_db::PerspectiveRepository::get_by_id(&mut *read, &viewer, lens.perspective_id)
+        .await?
+        .is_none()
+    {
+        return Err(not_found("perspective", lens.perspective_id));
+    }
+
+    let interval = epigraph_engine::belief_query::get_perspective_belief_conn(
+        &mut read,
+        &viewer,
+        claim_id,
+        lens.frame_id,
+        lens.perspective_id,
+    )
+    .await
+    .map_err(|e| match e {
+        BeliefQueryError::FrameNotFound(id) => not_found("frame", id),
+        BeliefQueryError::ClaimNotFound(id) => not_found("claim", id),
+        other => ApiError::InternalError {
+            message: format!("Lensed belief failed: {other}"),
+        },
+    })?;
+
+    crate::routes::finish_scoped_read(read, "get_lensed_belief").await?;
+
+    Ok(Json(LensedBeliefResponse {
+        claim_id,
+        frame_id: lens.frame_id,
+        perspective_id: lens.perspective_id,
+        belief: interval.belief,
+        plausibility: interval.plausibility,
+        pignistic_prob: interval.pignistic_prob,
+    }))
+}
+
 /// Get all scoped beliefs for a claim (global + all perspective/community scopes)
 ///
 /// `GET /api/v1/claims/:id/belief/all-scopes`
@@ -3297,6 +3413,16 @@ pub async fn get_scoped_belief(
     Query(_params): Query<ScopedBeliefQuery>,
 ) -> Result<Json<Option<ScopedBeliefEntry>>, ApiError> {
     Ok(Json(None))
+}
+
+#[cfg(not(feature = "db"))]
+pub async fn get_lensed_belief(
+    Path(_claim_id): Path<Uuid>,
+    Query(_lens): Query<LensedBeliefQuery>,
+) -> Result<Json<LensedBeliefResponse>, ApiError> {
+    Err(ApiError::ServiceUnavailable {
+        service: "Lensed belief requires database".to_string(),
+    })
 }
 
 #[cfg(not(feature = "db"))]

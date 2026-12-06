@@ -6,12 +6,209 @@ use rmcp::model::*;
 
 pub type McpError = ErrorData;
 
-pub fn invalid_params(msg: impl Into<String>) -> McpError {
-    McpError {
-        code: ErrorCode::INVALID_PARAMS,
-        message: Cow::from(msg.into()),
-        data: None,
+/// What kind of failure a tool error reports (backlog 63e7fa8d), carried in
+/// its `data` as `{"kind": "<kind>", "code": <refusal code or null>}`.
+///
+/// The JSON-RPC code alone cannot say it: this crate answers a denial of
+/// authority and a routing failure both as `INVALID_REQUEST`, and a missing
+/// row as `INVALID_PARAMS` ("claim <id> not found"), so a client used to parse
+/// the message's prefix. The kind is additive: every error keeps its code and
+/// its message.
+///
+/// Set by the helpers in this module ([`invalid_params`], [`denied`],
+/// [`refused`], [`mcp_error`], the `internal_error*` family) and, for an error
+/// built anywhere else (rmcp's own constructors, a tool's designed `data`
+/// body), by [`with_kind`] in the dispatcher. It is derived only from what the
+/// caller already reads (the code and the message), or, for a refusal the
+/// codebase authored, from the refusal's own class (the one the HTTP layer
+/// already answers as 400 / 403 / 409), so a row the caller cannot see and a
+/// row that does not exist get the same kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpErrorKind {
+    /// The caller may not do this: a missing or insufficient credential, a
+    /// denied write, an elevated request asked to write.
+    Forbidden,
+    /// The named thing does not exist, or this caller cannot see it (the two
+    /// are never told apart).
+    NotFound,
+    /// The request is well formed and permitted, but the target's current
+    /// state does not admit it (already superseded, held by a row the caller
+    /// cannot read).
+    Conflict,
+    /// The request itself is malformed or out of bounds.
+    Invalid,
+    /// A dependency (a federated extension) could not be reached, so the call
+    /// was not run; the same call may succeed later. A call that was sent
+    /// but not answered in time is `internal`: it may have run, so a retry
+    /// is not safe to make blindly.
+    Unavailable,
+    /// A server fault.
+    Internal,
+}
+
+impl McpErrorKind {
+    /// The wire name, as `data.kind` carries it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::Invalid => "invalid",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal",
+        }
     }
+
+    /// The kind of an error that does not name one, from its JSON-RPC code and
+    /// its message: the one place the crate's message conventions are read.
+    ///
+    /// * `INTERNAL_ERROR` is `internal`, whatever the text.
+    /// * A message opening `Forbidden:`, `Unauthorized:` or
+    ///   `ELEVATED READ-ONLY` (the dispatcher's gates) is `forbidden`.
+    /// * A message saying ` not found` (`claim <id> not found`, the answer
+    ///   for a missing row and for one the caller cannot read alike) is
+    ///   `not_found`.
+    /// * Otherwise `INVALID_PARAMS` and `PARSE_ERROR` are `invalid`,
+    ///   `INVALID_REQUEST` (this crate's class for a denial of authority; see
+    ///   [`to_service`]) is `forbidden`, `METHOD_NOT_FOUND` and
+    ///   `RESOURCE_NOT_FOUND` are `not_found`, and anything else `internal`.
+    #[must_use]
+    pub fn classify(code: ErrorCode, message: &str) -> Self {
+        if code == ErrorCode::INTERNAL_ERROR {
+            return Self::Internal;
+        }
+        if ["Forbidden:", "Unauthorized:", "ELEVATED READ-ONLY"]
+            .iter()
+            .any(|p| message.starts_with(p))
+        {
+            return Self::Forbidden;
+        }
+        if message.contains(" not found") {
+            return Self::NotFound;
+        }
+        if code == ErrorCode::INVALID_PARAMS || code == ErrorCode::PARSE_ERROR {
+            Self::Invalid
+        } else if code == ErrorCode::INVALID_REQUEST {
+            Self::Forbidden
+        } else if code == ErrorCode::METHOD_NOT_FOUND || code == ErrorCode::RESOURCE_NOT_FOUND {
+            Self::NotFound
+        } else {
+            Self::Internal
+        }
+    }
+
+    /// The kind of a repository refusal (`DbError::Refused`): `Input` is
+    /// `invalid`, `Authority` `forbidden`, `State` `conflict` (the HTTP
+    /// layer's 400 / 403 / 409).
+    #[must_use]
+    pub const fn of_refusal(kind: epigraph_db::errors::RefusalKind) -> Self {
+        use epigraph_db::errors::RefusalKind as K;
+        match kind {
+            K::Input => Self::Invalid,
+            K::Authority => Self::Forbidden,
+            K::State => Self::Conflict,
+        }
+    }
+}
+
+/// The refusal code `message` opens with (`OPL02` of `"OPL02: ..."`), in the
+/// grammar [`coded`] admits, or `None`.
+#[must_use]
+pub fn refusal_code(message: &str) -> Option<&str> {
+    if !coded(message) {
+        return None;
+    }
+    message.split_once(':').map(|(code, _)| code)
+}
+
+/// The `data` an error of `kind` with `message` carries:
+/// `{"kind": "<kind>", "code": <refusal code or null>}`.
+#[must_use]
+pub fn error_data(kind: McpErrorKind, message: &str) -> serde_json::Value {
+    serde_json::json!({ "kind": kind.as_str(), "code": refusal_code(message) })
+}
+
+/// An error with JSON-RPC `code`, caller-facing `message`, and `data` naming
+/// `kind` ([`error_data`]). The constructor every other helper here builds
+/// on; a site whose kind is not what [`McpErrorKind::classify`] would read
+/// from its code (an ownership denial sent as `INVALID_PARAMS`) uses it
+/// directly.
+pub fn mcp_error(
+    code: ErrorCode,
+    kind: McpErrorKind,
+    message: impl Into<Cow<'static, str>>,
+) -> McpError {
+    let message = message.into();
+    McpError {
+        code,
+        data: Some(error_data(kind, &message)),
+        message,
+    }
+}
+
+/// An `INVALID_PARAMS` error: `not_found` when the message reports a missing
+/// row, `invalid` otherwise ([`McpErrorKind::classify`]).
+pub fn invalid_params(msg: impl Into<String>) -> McpError {
+    let msg = msg.into();
+    let kind = McpErrorKind::classify(ErrorCode::INVALID_PARAMS, &msg);
+    mcp_error(ErrorCode::INVALID_PARAMS, kind, msg)
+}
+
+/// A denial of authority: `INVALID_REQUEST`, this crate's class for one
+/// ([`to_service`]), with designed text. Its kind is `forbidden` (or
+/// `not_found` for a message reporting a missing row).
+pub fn denied(msg: impl Into<Cow<'static, str>>) -> McpError {
+    let msg = msg.into();
+    let kind = McpErrorKind::classify(ErrorCode::INVALID_REQUEST, &msg);
+    mcp_error(ErrorCode::INVALID_REQUEST, kind, msg)
+}
+
+/// A repository refusal (`DbError::Refused`) sent as `INVALID_REQUEST` with
+/// its own text, its kind from its [`RefusalKind`](epigraph_db::errors::RefusalKind)
+/// ([`McpErrorKind::of_refusal`]). A site that answers an `Input` refusal as
+/// `INVALID_PARAMS` matches that arm first ([`invalid_params`]).
+pub fn refused(kind: epigraph_db::errors::RefusalKind, message: impl Into<String>) -> McpError {
+    mcp_error(
+        ErrorCode::INVALID_REQUEST,
+        McpErrorKind::of_refusal(kind),
+        message.into(),
+    )
+}
+
+/// `e` with its kind in `data` (backlog 63e7fa8d): the dispatcher's last step
+/// for every kernel tool error, so an error built outside this module's
+/// helpers (rmcp's own constructors, a tool's designed `data` body) still
+/// names its kind on the wire.
+///
+/// * no `data`: [`error_data`] of the [`McpErrorKind::classify`] kind;
+/// * an object without `kind`: `kind` added, and `code` when it has none
+///   (a body's own `code`, `label_dedup`'s `RESOURCE_CAP`, is kept);
+/// * an object that names its kind, or a non-object `data`: unchanged.
+#[must_use]
+pub fn with_kind(mut e: McpError) -> McpError {
+    let kind = McpErrorKind::classify(e.code, &e.message);
+    match e.data.as_mut() {
+        None => e.data = Some(error_data(kind, &e.message)),
+        Some(serde_json::Value::Object(map)) if !map.contains_key("kind") => {
+            map.insert("kind".into(), kind.as_str().into());
+            if !map.contains_key("code") {
+                map.insert("code".into(), refusal_code(&e.message).into());
+            }
+        }
+        Some(_) => {}
+    }
+    e
+}
+
+/// The caller's `v` for parameter `name` when it is in `[0.0, 1.0]`, else
+/// INVALID_PARAMS naming both: a confidence, strength, reliability or truth
+/// value the caller sent is refused, never clamped (backlog 41cd11dd). The
+/// check is `epigraph_core::validate_unit_interval`, the one the REST routes
+/// answer 400 with.
+pub fn unit_interval(name: &str, v: f64) -> Result<f64, McpError> {
+    epigraph_core::validate_unit_interval(name, v).map_err(|e| invalid_params(e.to_string()))
 }
 
 /// The message every redacted [`internal_error`] carries in place of the
@@ -36,7 +233,10 @@ pub const INTERNAL_ERROR_MESSAGE: &str = "internal error; the detail is in the s
 /// the HTTP mapper logs it. It is recognised from the error's type, never from the
 /// rendered `Display` of `e`, so it only applies where `e` reaches this call
 /// unwrapped (`.map_err(internal_error)`): a coded refusal formatted into a
-/// `String` first (`internal_error(format!("ctx: {e}"))`) is redacted.
+/// `String` first (`internal_error(format!("ctx: {e}"))`) is redacted. It
+/// keeps `INTERNAL_ERROR` on the wire, but its `data.kind` is the refusal's
+/// class ([`designed_refusal_kind`]), not `internal`: a client keyed on the
+/// kind must not retry a refusal that cannot succeed.
 ///
 /// Text the CALLER must read (an operator remedy, "Nothing was written") is
 /// [`internal_error_text`], or [`internal_error_logged`] when there is also an
@@ -44,13 +244,60 @@ pub const INTERNAL_ERROR_MESSAGE: &str = "internal error; the detail is in the s
 pub fn internal_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
     if let Some(text) = designed_refusal(&e) {
         log_designed_refusal(&e, &text);
-        return internal_error_text(text);
+        return mcp_error(ErrorCode::INTERNAL_ERROR, designed_refusal_kind(&e), text);
     }
     tracing::error!(target: "mcp.internal_error", detail = %e, "internal error");
-    McpError {
-        code: ErrorCode::INTERNAL_ERROR,
-        message: Cow::Borrowed(INTERNAL_ERROR_MESSAGE),
-        data: None,
+    mcp_error(
+        ErrorCode::INTERNAL_ERROR,
+        McpErrorKind::Internal,
+        INTERNAL_ERROR_MESSAGE,
+    )
+}
+
+/// Run `fut` under an `error`-level tracing span carrying a fresh correlation
+/// id, and name that id on the INTERNAL error it returns.
+///
+/// Every line `fut` logs carries the span, so the redacted cause an
+/// [`internal_error`] logs inside it shares the id with the reply: the
+/// caller quotes the id, the operator finds the cause. The span is
+/// `error`-level so it is enabled wherever the cause's own `error` line is
+/// (a production `RUST_LOG=warn` included).
+///
+/// An INTERNAL error gets the id appended to its message and set as
+/// `data.correlation_id` (`data`, when already an object, keeps its other
+/// keys; a non-object `data` is left as it is and only the message names the
+/// id). Every other result is returned unchanged: a caller error is the
+/// caller's to fix and names its own cause.
+pub async fn with_correlation_id<T, F>(operation: &'static str, fut: F) -> Result<T, McpError>
+where
+    F: std::future::Future<Output = Result<T, McpError>>,
+{
+    use tracing::Instrument;
+    let id = uuid::Uuid::new_v4();
+    let span = tracing::error_span!("mcp_call", operation, correlation_id = %id);
+    match fut.instrument(span).await {
+        Err(mut e) if e.code == ErrorCode::INTERNAL_ERROR => {
+            e.message = Cow::from(format!(
+                "{} (correlation id {id}: quote it to the operator; the server log records the \
+                 cause under it)",
+                e.message
+            ));
+            match e.data.take() {
+                None => {
+                    e.data = Some(serde_json::json!({ "correlation_id": id.to_string() }));
+                }
+                Some(serde_json::Value::Object(mut map)) => {
+                    map.insert(
+                        "correlation_id".to_string(),
+                        serde_json::Value::String(id.to_string()),
+                    );
+                    e.data = Some(serde_json::Value::Object(map));
+                }
+                Some(other) => e.data = Some(other),
+            }
+            Err(e)
+        }
+        other => other,
     }
 }
 
@@ -86,7 +333,7 @@ pub fn federated_call_error(
     e: crate::federation::client::FederationError,
 ) -> McpError {
     use crate::federation::client::FederationError as F;
-    let message = match e {
+    let (kind, message) = match e {
         F::Downstream(downstream) if downstream.code == ErrorCode::INTERNAL_ERROR => {
             return internal_error_logged(
                 format!(
@@ -112,40 +359,48 @@ pub fn federated_call_error(
         }
         F::CallTimeout { timeout, .. } => {
             tracing::warn!(target: "mcp.federation", extension, tool, ?timeout, "federated call timed out");
-            format!(
+            let message = format!(
                 "extension `{extension}` did not answer `{tool}` within {}s; the gateway \
                  abandoned the call. It may still have run in the extension, so check before \
                  retrying a write.",
                 timeout.as_secs()
-            )
+            );
+            // Not `unavailable`: the call may have run in the extension, and
+            // a client keyed on the kind must not retry a write blindly.
+            (McpErrorKind::Internal, message)
         }
         ref unreachable @ (F::Timeout(..) | F::Connect { .. }) => {
             tracing::warn!(target: "mcp.federation", extension, tool, detail = %unreachable, "federated call could not reach the extension");
-            format!(
-                "extension `{extension}` is unavailable; `{tool}` was not run. The gateway \
-                 re-dials it on a timer and its tools return when it answers."
+            (
+                McpErrorKind::Unavailable,
+                format!(
+                    "extension `{extension}` is unavailable; `{tool}` was not run. The gateway \
+                     re-dials it on a timer and its tools return when it answers."
+                ),
             )
         }
         F::Exchange(ref detail) => {
             tracing::warn!(target: "mcp.federation", extension, tool, detail = %detail, "federated call refused: no extension token");
-            format!(
-                "the gateway could not obtain a token for extension `{extension}` ({detail}); \
-                 `{tool}` was not run"
+            (
+                McpErrorKind::Internal,
+                format!(
+                    "the gateway could not obtain a token for extension `{extension}` \
+                     ({detail}); `{tool}` was not run"
+                ),
             )
         }
         F::Request(ref detail) => {
             tracing::error!(target: "mcp.federation", extension, tool, detail = %detail, "federated call failed");
-            format!(
-                "the request to extension `{extension}` for `{tool}` failed; the detail is in \
-                 the server log"
+            (
+                McpErrorKind::Internal,
+                format!(
+                    "the request to extension `{extension}` for `{tool}` failed; the detail is \
+                     in the server log"
+                ),
             )
         }
     };
-    McpError {
-        code: ErrorCode::INTERNAL_ERROR,
-        message: Cow::from(message),
-        data: None,
-    }
+    mcp_error(ErrorCode::INTERNAL_ERROR, kind, message)
 }
 
 /// The caller-facing text of a refusal the codebase authored, or `None`.
@@ -186,6 +441,37 @@ fn designed_refusal(e: &dyn std::any::Any) -> Option<String> {
         };
     }
     e.downcast_ref::<sqlx::Error>().and_then(database)
+}
+
+/// The kind of a refusal [`designed_refusal`] relays: its class, the one the
+/// HTTP layer answers as 400 / 403 / 409 (backlog 63e7fa8d).
+///
+/// * `DbError::Refused { kind, .. }`: [`McpErrorKind::of_refusal`] of `kind`
+///   (`mark_duplicate`'s "canonical ... is not current" is `conflict`);
+/// * a classified write-authority refusal (RVK01/RVK02, OPL01/OPL02, ROL01):
+///   `forbidden`, as [`db_caller_error`] answers it;
+/// * a coded database refusal: the class its registry entry names
+///   (`epigraph_db::refusal_codes::Answer::kind`);
+/// * anything else (an unregistered code, a code a route answers itself):
+///   `internal`, which tells no client the refusal is the caller's to fix.
+fn designed_refusal_kind(e: &dyn std::any::Any) -> McpErrorKind {
+    use epigraph_db::DbError as D;
+    let database = |s: &sqlx::Error| match s {
+        sqlx::Error::Database(d) => {
+            epigraph_db::refusal_codes::lookup(&**d).and_then(|c| c.answer.kind())
+        }
+        _ => None,
+    };
+    let kind = match e.downcast_ref::<D>() {
+        Some(D::Refused { kind, .. }) => Some(*kind),
+        Some(D::QueryFailed { source }) => database(source),
+        Some(db) if write_authority_refusal_text(db).is_some() => {
+            Some(epigraph_db::RefusalKind::Authority)
+        }
+        Some(_) => None,
+        None => e.downcast_ref::<sqlx::Error>().and_then(database),
+    };
+    kind.map_or(McpErrorKind::Internal, McpErrorKind::of_refusal)
 }
 
 /// The OPL02 text every MCP surface answers in place of the database's words,
@@ -232,11 +518,11 @@ fn write_authority_refusal_text(e: &epigraph_db::DbError) -> Option<String> {
 pub(crate) fn write_authority_caller_error(e: &epigraph_db::DbError) -> Option<McpError> {
     let text = write_authority_refusal_text(e)?;
     tracing::warn!(detail = %e, "the database refused the writer's authority");
-    Some(McpError {
-        code: ErrorCode::INVALID_REQUEST,
-        message: Cow::from(text),
-        data: None,
-    })
+    Some(mcp_error(
+        ErrorCode::INVALID_REQUEST,
+        McpErrorKind::Forbidden,
+        text,
+    ))
 }
 
 /// Log a designed refusal [`internal_error`] is about to send as written
@@ -303,11 +589,11 @@ pub(crate) fn coded(message: &str) -> bool {
 /// [`internal_error_logged`] exist to keep out of a response. Identifiers the
 /// caller already holds (its tool name, its agent id) are fine.
 pub fn internal_error_text(message: impl Into<String>) -> McpError {
-    McpError {
-        code: ErrorCode::INTERNAL_ERROR,
-        message: Cow::from(message.into()),
-        data: None,
-    }
+    mcp_error(
+        ErrorCode::INTERNAL_ERROR,
+        McpErrorKind::Internal,
+        message.into(),
+    )
 }
 
 /// [`internal_error_text`] for a site that also holds the error that caused
@@ -346,6 +632,8 @@ pub fn edge_not_owner(
         code: ErrorCode::INVALID_REQUEST,
         message: Cow::from(refusal.message(edge_id, action)),
         data: Some(serde_json::json!({
+            "kind": McpErrorKind::Forbidden.as_str(),
+            "code": null,
             "error": "not_owner",
             "rule": refusal.rule(),
             "edge_id": edge_id,
@@ -369,6 +657,8 @@ pub fn claim_not_writer(claim_id: uuid::Uuid, action: &str) -> McpError {
             claim_id, action,
         )),
         data: Some(serde_json::json!({
+            "kind": McpErrorKind::Forbidden.as_str(),
+            "code": null,
             "error": "not_owner",
             "rule": epigraph_auth::claim_act::NOT_CLAIM_WRITER_RULE,
             "claim_id": claim_id,
@@ -377,8 +667,11 @@ pub fn claim_not_writer(claim_id: uuid::Uuid, action: &str) -> McpError {
     }
 }
 
+/// Parse a caller-supplied UUID: `invalid_params` `invalid UUID: <reason>`
+/// for a malformed one. The text is `epigraph_service::errors::parse_uuid`'s,
+/// which the service-crate cores and the HTTP twins parse with.
 pub fn parse_uuid(s: &str) -> Result<uuid::Uuid, McpError> {
-    uuid::Uuid::parse_str(s).map_err(|e| invalid_params(format!("invalid UUID: {e}")))
+    epigraph_service::errors::parse_uuid(s).map_err(from_service)
 }
 
 /// Map a repository error onto the right JSON-RPC code, keeping
@@ -415,28 +708,18 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
         epigraph_db::DbError::InvalidData { reason } => invalid_params(reason),
         // Row security let the caller read the row but not change it
         // (migrations 115/117): the same class of denial.
-        e @ epigraph_db::DbError::WriteRefused { .. } => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(e.to_string()),
-            data: None,
-        },
+        e @ epigraph_db::DbError::WriteRefused { .. } => denied(e.to_string()),
         // An elevated request asked to write (elevation plan EL-6).
-        e @ epigraph_db::DbError::ElevatedReadOnly => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(e.to_string()),
-            data: None,
-        },
+        e @ epigraph_db::DbError::ElevatedReadOnly => denied(e.to_string()),
         // A supersede-architecture refusal (SPEC section 7.2; migration 194's
         // SR09): the database's coded MESSAGE, reviewed for the caller (row ids
         // are in DETAIL), as a caller error. `internal_error` would send the
         // same text as -32603.
         epigraph_db::DbError::QueryFailed {
             source: sqlx::Error::Database(db),
-        } if epigraph_db::supersede_refusal_code(db.message()).is_some() => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(db.message().to_string()),
-            data: None,
-        },
+        } if epigraph_db::supersede_refusal_code(db.message()).is_some() => {
+            denied(db.message().to_string())
+        }
         // Migration 370's AGS01 (an armed agent outside its declared write
         // scopes): the database's coded text names the caller's own agent,
         // the class and the group, never an operator; a caller error.
@@ -445,11 +728,7 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
         } if epigraph_db::refusal_codes::lookup(&*db).map(|c| c.code)
             == Some(epigraph_db::refusal_codes::AGENT_SCOPE_REFUSED) =>
         {
-            McpError {
-                code: ErrorCode::INVALID_REQUEST,
-                message: Cow::from(db.message().to_string()),
-                data: None,
-            }
+            denied(db.message().to_string())
         }
         other => internal_error(other),
     }
@@ -485,6 +764,11 @@ pub fn executor_caller_error(
         e @ epigraph_ingest_executor::IngestExecutorError::InvalidContent { .. } => {
             invalid_params(format!("{context}: {e}"))
         }
+        // A step confidence outside [0.0, 1.0], refused by the pre-flight:
+        // the caller's payload error, naming the field.
+        e @ epigraph_ingest_executor::IngestExecutorError::ConfidenceOutOfRange(_) => {
+            invalid_params(format!("{context}: {e}"))
+        }
         // A generation-0 payload naming a parent it could never link
         // (backlog 26a436c6): the caller's payload error.
         e @ epigraph_ingest_executor::IngestExecutorError::GenerationZeroNamesParent { .. } => {
@@ -492,30 +776,26 @@ pub fn executor_caller_error(
         }
         // A tenancy refusal (the caller does not write the declared or
         // inherited group, or names no principal): a denial, as OPL02 is.
-        e if e.is_declared_tenancy_refusal() => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(format!("{context}: {e}")),
-            data: None,
-        },
+        e if e.is_declared_tenancy_refusal() => denied(format!("{context}: {e}")),
         // The plan's (canonical_name, generation) is held by a `workflows` row
         // the ingest cannot read (migration 183), or the lineage it writes has
         // generations the caller cannot read (migration 202): a caller
         // conflict, so an agent reads the reason instead of a logged internal
         // error.
         //
+        e @ (epigraph_ingest_executor::IngestExecutorError::WorkflowOutsideView { .. }
+        | epigraph_ingest_executor::IngestExecutorError::LineageOutsideView { .. }) => mcp_error(
+            ErrorCode::INVALID_REQUEST,
+            McpErrorKind::Conflict,
+            format!("{context}: {e}"),
+        ),
         // A walk stopped at an existing row it was not admitted over
         // (`ExistingWorkflowNeedsAuthority`): an entry point checks its
         // authority and retries, so it reaches here only unhandled. Its text
-        // names the workflow by name and generation, never by id.
-        e @ (epigraph_ingest_executor::IngestExecutorError::WorkflowOutsideView { .. }
-        | epigraph_ingest_executor::IngestExecutorError::LineageOutsideView { .. }
-        | epigraph_ingest_executor::IngestExecutorError::ExistingWorkflowNeedsAuthority {
+        // names the workflow by name and generation, never by id. A denial.
+        e @ epigraph_ingest_executor::IngestExecutorError::ExistingWorkflowNeedsAuthority {
             ..
-        }) => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(format!("{context}: {e}")),
-            data: None,
-        },
+        } => denied(format!("{context}: {e}")),
         // Migration 148's armed-and-unregistered refusal: its text is the
         // operator's remedy (no driver error in it), so the caller reads it.
         e @ epigraph_ingest_executor::IngestExecutorError::SystemAgentUnregistered { .. } => {
@@ -554,8 +834,8 @@ pub fn to_service(e: &McpError) -> ServiceError {
 ///
 /// * [`ServiceError::InvalidParams`], [`ServiceError::Denied`] and
 ///   [`ServiceError::Internal`] carry designed, caller-facing text (the service
-///   crate's contract), sent as written: [`invalid_params`], an
-///   `INVALID_REQUEST` with no `data`, or [`internal_error_text`]. These three
+///   crate's contract), sent as written: [`invalid_params`], [`denied`], or
+///   [`internal_error_text`]. These three
 ///   are the inverse of [`to_service`].
 /// * [`ServiceError::InternalLogged`]: [`internal_error_logged`], its message
 ///   to the caller and its cause to the server log.
@@ -574,11 +854,7 @@ pub fn to_service(e: &McpError) -> ServiceError {
 pub fn from_service(e: ServiceError) -> McpError {
     match e {
         ServiceError::InvalidParams(m) => invalid_params(m),
-        ServiceError::Denied(m) => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(m),
-            data: None,
-        },
+        ServiceError::Denied(m) => denied(m),
         ServiceError::Internal(m) => internal_error_text(m),
         ServiceError::InternalLogged { message, cause } => internal_error_logged(message, cause),
         ServiceError::Repository(e) => crate::claim_helper::visibility_caller_error(e),
@@ -891,7 +1167,11 @@ mod tests {
             "the error text reached the caller: {}",
             e.message
         );
-        assert!(e.data.is_none(), "no detail in data either: {:?}", e.data);
+        assert_eq!(
+            e.data,
+            Some(serde_json::json!({ "kind": "internal", "code": null })),
+            "no detail in data either, only the kind"
+        );
         assert!(
             logs_contain("secret_table_7f3a"),
             "the withheld detail must reach the server log"
@@ -1232,11 +1512,11 @@ mod tests {
         );
         assert_eq!(http_class(&internal_error_text("x")), HttpClass::Internal);
         assert_eq!(
-            http_class(&McpError {
-                code: ErrorCode::METHOD_NOT_FOUND,
-                message: Cow::Borrowed("no such method"),
-                data: None,
-            }),
+            http_class(&McpError::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "no such method",
+                None
+            )),
             HttpClass::Internal
         );
     }
@@ -1257,7 +1537,10 @@ mod tests {
             let class = e.http_class();
             let mcp = from_service(e);
             assert_eq!(http_class(&mcp), class, "{again:?}");
-            assert_eq!(mcp.data, None, "{again:?}");
+            assert!(
+                mcp.data.as_ref().is_some_and(|d| d.get("kind").is_some()),
+                "{again:?}: {mcp:?}"
+            );
             let back = to_service(&mcp);
             assert_eq!(back.http_class(), class, "{again:?}");
             assert_eq!(back.message(), again.message());
@@ -1340,6 +1623,394 @@ mod tests {
         assert_eq!(
             from_service(ServiceError::Repository(DbError::ElevatedReadOnly)).message,
             DbError::ElevatedReadOnly.to_string()
+        );
+    }
+
+    /// A refusal the codebase authored, relayed by [`internal_error`], keeps
+    /// its `INTERNAL_ERROR` code and its text but names its class in
+    /// `data.kind` (backlog 63e7fa8d): a state refusal is
+    /// `conflict` and a write-authority refusal `forbidden`, as
+    /// [`db_caller_error`] and [`refused`] answer the same refusals, so a
+    /// client keyed on the kind does not retry it. A coded refusal the
+    /// registry does not classify stays `internal`.
+    ///
+    /// Red before: every relayed refusal was `{"kind": "internal"}`.
+    #[test]
+    fn a_relayed_designed_refusal_names_its_class_not_internal() {
+        use epigraph_db::errors::RefusalKind;
+        use epigraph_db::DbError;
+        use serde_json::json;
+        #[derive(Debug)]
+        struct FakeDbError(&'static str);
+        impl std::fmt::Display for FakeDbError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for FakeDbError {}
+        impl sqlx::error::DatabaseError for FakeDbError {
+            fn message(&self) -> &str {
+                self.0
+            }
+            fn code(&self) -> Option<Cow<'_, str>> {
+                Some(Cow::Borrowed("P0001"))
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::Other
+            }
+        }
+        let raw = |m: &'static str| sqlx::Error::Database(Box::new(FakeDbError(m)));
+        const NOT_CURRENT: &str = "mark_duplicate: canonical c is not current; refusing";
+        const FA04: &str = "FA04: canonical c is not public and this session cannot write it";
+        const VIS04: &str = "VIS04: a probe state refusal";
+        const ZZ99: &str = "ZZ99: a probe refusal no registry entry names";
+
+        let cases: Vec<(&str, McpError, &str, serde_json::Value)> = vec![
+            (
+                "a repo state refusal",
+                internal_error(DbError::Refused {
+                    kind: RefusalKind::State,
+                    message: NOT_CURRENT.into(),
+                }),
+                NOT_CURRENT,
+                json!({ "kind": "conflict", "code": null }),
+            ),
+            (
+                "a repo authority refusal",
+                internal_error(DbError::Refused {
+                    kind: RefusalKind::Authority,
+                    message: FA04.into(),
+                }),
+                FA04,
+                json!({ "kind": "forbidden", "code": "FA04" }),
+            ),
+            (
+                "a repo input refusal",
+                internal_error(DbError::Refused {
+                    kind: RefusalKind::Input,
+                    message: "pair: a claim cannot duplicate itself".into(),
+                }),
+                "pair: a claim cannot duplicate itself",
+                json!({ "kind": "invalid", "code": null }),
+            ),
+            (
+                "a write-authority refusal (OPL02's fixed text)",
+                internal_error(DbError::OperatorScopeRefused {
+                    message: "OPL02: agent a writes for b".into(),
+                }),
+                OPERATOR_SCOPE_REFUSED_TEXT,
+                json!({ "kind": "forbidden", "code": "OPL02" }),
+            ),
+            (
+                "a registered coded database refusal, raw",
+                internal_error(raw(VIS04)),
+                VIS04,
+                json!({ "kind": "conflict", "code": "VIS04" }),
+            ),
+            (
+                "the same refusal inside QueryFailed",
+                internal_error(DbError::QueryFailed { source: raw(VIS04) }),
+                VIS04,
+                json!({ "kind": "conflict", "code": "VIS04" }),
+            ),
+            (
+                "an unregistered code: no class to name",
+                internal_error(raw(ZZ99)),
+                ZZ99,
+                json!({ "kind": "internal", "code": "ZZ99" }),
+            ),
+        ];
+        for (row, e, message, want) in cases {
+            assert_eq!(e.code, ErrorCode::INTERNAL_ERROR, "{row}: the code is kept");
+            assert_eq!(e.message, message, "{row}: the text is kept");
+            assert_eq!(wire_data(&e), want, "{row}");
+            assert_eq!(with_kind(e.clone()), e, "{row}: the dispatcher keeps it");
+        }
+    }
+
+    /// The kind a client reads from `data` (backlog 63e7fa8d), read as JSON
+    /// so a test pins the wire shape, not the enum.
+    fn wire_data(e: &McpError) -> serde_json::Value {
+        e.data.clone().unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Every helper names the failure's kind, and the message's refusal code
+    /// when it opens with one, in `data: {kind, code}` (backlog 63e7fa8d). The
+    /// JSON-RPC code and the message are what they were: the field is
+    /// additive.
+    ///
+    /// Red on the old code: every helper below answered `data: None`.
+    #[test]
+    fn every_helper_names_its_error_kind_in_data() {
+        use epigraph_db::errors::RefusalKind;
+        use epigraph_db::DbError;
+        use serde_json::json;
+        let missing = format!("claim {} not found", uuid::Uuid::nil());
+        let cases: Vec<(&str, McpError, ErrorCode, serde_json::Value)> = vec![
+            (
+                "a malformed parameter",
+                invalid_params("`limit` must be positive"),
+                ErrorCode::INVALID_PARAMS,
+                json!({ "kind": "invalid", "code": null }),
+            ),
+            (
+                "a missing row, still INVALID_PARAMS on the wire",
+                invalid_params(missing.clone()),
+                ErrorCode::INVALID_PARAMS,
+                json!({ "kind": "not_found", "code": null }),
+            ),
+            (
+                "a redacted fault",
+                internal_error("driver text"),
+                ErrorCode::INTERNAL_ERROR,
+                json!({ "kind": "internal", "code": null }),
+            ),
+            (
+                "a designed fault",
+                internal_error_text("the operator must register the agent"),
+                ErrorCode::INTERNAL_ERROR,
+                json!({ "kind": "internal", "code": null }),
+            ),
+            (
+                "a logged fault",
+                internal_error_logged("tool: could not commit", "driver text"),
+                ErrorCode::INTERNAL_ERROR,
+                json!({ "kind": "internal", "code": null }),
+            ),
+            (
+                "a rejected value",
+                db_caller_error(DbError::InvalidData {
+                    reason: "bad label".into(),
+                }),
+                ErrorCode::INVALID_PARAMS,
+                json!({ "kind": "invalid", "code": null }),
+            ),
+            (
+                "a row-security write refusal",
+                db_caller_error(DbError::WriteRefused {
+                    entity: "claim".into(),
+                    id: uuid::Uuid::nil(),
+                    action: "update".into(),
+                }),
+                ErrorCode::INVALID_REQUEST,
+                json!({ "kind": "forbidden", "code": null }),
+            ),
+            (
+                "a coded write-authority refusal carries its code",
+                db_caller_error(DbError::OperatorScopeRefused {
+                    message: "OPL02: agent a writes for human h".into(),
+                }),
+                ErrorCode::INVALID_REQUEST,
+                json!({ "kind": "forbidden", "code": "OPL02" }),
+            ),
+            (
+                "an elevated write",
+                db_caller_error(DbError::ElevatedReadOnly),
+                ErrorCode::INVALID_REQUEST,
+                json!({ "kind": "forbidden", "code": null }),
+            ),
+            (
+                "a service denial",
+                from_service(ServiceError::Denied("not yours".into())),
+                ErrorCode::INVALID_REQUEST,
+                json!({ "kind": "forbidden", "code": null }),
+            ),
+            (
+                "a repository input refusal",
+                crate::claim_helper::visibility_caller_error(DbError::Refused {
+                    kind: RefusalKind::Input,
+                    message: "malformed".into(),
+                }),
+                ErrorCode::INVALID_PARAMS,
+                json!({ "kind": "invalid", "code": null }),
+            ),
+            (
+                "a repository authority refusal",
+                crate::claim_helper::visibility_caller_error(DbError::Refused {
+                    kind: RefusalKind::Authority,
+                    message: "FA07: not yours".into(),
+                }),
+                ErrorCode::INVALID_REQUEST,
+                json!({ "kind": "forbidden", "code": "FA07" }),
+            ),
+            (
+                "a repository state refusal is a conflict",
+                crate::claim_helper::visibility_caller_error(DbError::Refused {
+                    kind: RefusalKind::State,
+                    message: "already superseded".into(),
+                }),
+                ErrorCode::INVALID_REQUEST,
+                json!({ "kind": "conflict", "code": null }),
+            ),
+            (
+                "a row the caller cannot see answers as missing",
+                crate::claim_helper::visibility_caller_error(DbError::NotFound {
+                    entity: "claim".into(),
+                    id: uuid::Uuid::nil(),
+                }),
+                ErrorCode::INVALID_PARAMS,
+                json!({ "kind": "not_found", "code": null }),
+            ),
+        ];
+        for (row, e, code, data) in cases {
+            assert_eq!(e.code, code, "{row}: the JSON-RPC code is unchanged");
+            assert_eq!(wire_data(&e), data, "{row}: {e:?}");
+        }
+    }
+
+    /// A refusal that already carries machine-keyed `data` keeps every key and
+    /// gains the kind (backlog 63e7fa8d).
+    #[test]
+    fn a_designed_refusal_body_gains_its_kind_and_keeps_its_keys() {
+        let claim = uuid::Uuid::new_v4();
+        let data = wire_data(&claim_not_writer(claim, "supersede"));
+        assert_eq!(data["kind"], "forbidden", "{data}");
+        assert_eq!(data["error"], "not_owner", "{data}");
+        assert_eq!(data["claim_id"], claim.to_string(), "{data}");
+
+        let edge = uuid::Uuid::new_v4();
+        let data = wire_data(&edge_not_owner(
+            epigraph_db::EdgeRefusal::Administrative,
+            edge,
+            "delete",
+        ));
+        assert_eq!(data["kind"], "forbidden", "{data}");
+        assert_eq!(data["error"], "not_owner", "{data}");
+        assert_eq!(data["edge_id"], edge.to_string(), "{data}");
+    }
+
+    /// The dispatcher's classification of an error no helper built (backlog
+    /// 63e7fa8d): rmcp's constructors, a tool's designed `data` body.
+    #[test]
+    fn with_kind_names_the_kind_of_an_error_no_helper_built() {
+        use serde_json::json;
+        let rows: Vec<(&str, McpError, serde_json::Value)> = vec![
+            (
+                "rmcp's invalid_request: a denial",
+                McpError::invalid_request("token carries no agent principal", None),
+                json!({ "kind": "forbidden", "code": null }),
+            ),
+            (
+                "a missing row sent as invalid_request",
+                McpError::invalid_request("claim 00000000 not found", None),
+                json!({ "kind": "not_found", "code": null }),
+            ),
+            (
+                "rmcp's argument refusal",
+                McpError::invalid_params("failed to deserialize parameters", None),
+                json!({ "kind": "invalid", "code": null }),
+            ),
+            (
+                "rmcp's internal_error",
+                McpError::internal_error("could not check the delegation", None),
+                json!({ "kind": "internal", "code": null }),
+            ),
+            (
+                "a coded refusal keeps its code",
+                McpError::invalid_request("SR09: a reviewed refusal", None),
+                json!({ "kind": "forbidden", "code": "SR09" }),
+            ),
+            (
+                "an unknown method",
+                McpError::new(ErrorCode::METHOD_NOT_FOUND, "no such method", None),
+                json!({ "kind": "not_found", "code": null }),
+            ),
+            (
+                "a body with its own code keeps it",
+                McpError::invalid_params(
+                    "RESOURCE_CAP: too many pairs",
+                    Some(json!({ "code": "RESOURCE_CAP" })),
+                ),
+                json!({ "kind": "invalid", "code": "RESOURCE_CAP" }),
+            ),
+            (
+                "a designed body gains the kind and keeps its keys",
+                McpError::invalid_request(
+                    "refused",
+                    Some(json!({ "error": "not_owner", "retryable": false })),
+                ),
+                json!({
+                    "kind": "forbidden",
+                    "code": null,
+                    "error": "not_owner",
+                    "retryable": false,
+                }),
+            ),
+            (
+                "a body that names its kind is left alone",
+                McpError::invalid_request("x", Some(json!({ "kind": "conflict" }))),
+                json!({ "kind": "conflict" }),
+            ),
+            (
+                "a non-object body is left alone",
+                McpError::invalid_request("x", Some(json!("opaque"))),
+                json!("opaque"),
+            ),
+        ];
+        for (row, e, want) in rows {
+            let (code, message) = (e.code, e.message.clone());
+            let got = with_kind(e);
+            assert_eq!(got.code, code, "{row}");
+            assert_eq!(got.message, message, "{row}");
+            assert_eq!(wire_data(&got), want, "{row}");
+            assert_eq!(with_kind(got.clone()), got, "{row}: idempotent");
+        }
+    }
+
+    /// Only a leading code in the [`coded`] grammar is a refusal code.
+    #[test]
+    fn refusal_code_reads_only_a_leading_code() {
+        assert_eq!(refusal_code("OPL02: the write is outside"), Some("OPL02"));
+        assert_eq!(refusal_code("FA07: x"), Some("FA07"));
+        assert_eq!(refusal_code("claim abc: not found"), None);
+        assert_eq!(refusal_code("supersede: SR09: nested"), None);
+        assert_eq!(refusal_code("Forbidden: tool"), None);
+        assert_eq!(refusal_code(""), None);
+    }
+
+    /// A federated failure names the extension as unavailable only when it
+    /// could not be reached (the call was not run), so a client may retry
+    /// it; a call abandoned after it was sent (it may have run) and every
+    /// other failure is internal.
+    #[test]
+    fn a_federated_failure_is_unavailable_only_when_the_extension_is_down() {
+        use crate::federation::client::FederationError as F;
+        let kind = |e: F| wire_data(&federated_call_error("ext", "ext_tool", e))["kind"].clone();
+        assert_eq!(
+            kind(F::CallTimeout {
+                timeout: std::time::Duration::from_secs(3),
+                tool: "ext_tool".into(),
+            }),
+            "internal",
+            "an abandoned call may have run: not a retry signal"
+        );
+        assert_eq!(
+            kind(F::Connect {
+                uri: "http://127.0.0.1:9/mcp".into(),
+                cause: "connection refused".into(),
+            }),
+            "unavailable"
+        );
+        assert_eq!(kind(F::Request("bad frame".into())), "internal");
+        assert_eq!(
+            kind(F::Downstream(McpError::internal_error("driver text", None))),
+            "internal"
+        );
+        let refusal =
+            McpError::invalid_params("a downstream refusal", Some(serde_json::json!({ "x": 1 })));
+        assert_eq!(
+            federated_call_error("ext", "ext_tool", F::Downstream(refusal.clone())),
+            refusal,
+            "a downstream's own refusal is returned unchanged, data included"
         );
     }
 }

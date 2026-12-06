@@ -31,8 +31,10 @@
 //!    one retracted before then, with no backfill, may still serve the
 //!    retracted fold, which is the d33a5c9f (2) shape on a non-compound:
 //!    `all_retracted && !vacuous` (counted as
-//!    `ownerless_cached_retracted_not_vacuous`). Report-only too:
-//!    `recompute_claim_belief` skips a claim with no owner.
+//!    `ownerless_cached_retracted_not_vacuous`). Report-only here; the repair
+//!    is `recompute_claim_belief` on those claims, which vacates a claim whose
+//!    last cache-owning BBA was retracted (backlog 8b3401d2) and leaves every
+//!    other claim with no owner as it was.
 //! 3. **`edge_without_bba`**: in-force claim-to-claim edges whose relationship
 //!    the edge wire treats as epistemic (`restriction_kind_with_profile` is
 //!    not `Neutral`, decided by the engine function per stored relationship)
@@ -249,8 +251,9 @@ pub struct Report {
     /// retracted, or only ingest-template or inadmissible rows left). A claim
     /// whose last BBA was retracted gets a vacuous cache only since the
     /// retract path learned to vacate (2026-10-27); older ones may still
-    /// serve the retracted fold. Report-only (`recompute_claim_belief` skips a
-    /// claim with no owner).
+    /// serve the retracted fold. Report-only (`recompute_claim_belief` vacates
+    /// the claims whose last cache-owning BBA was retracted, backlog 8b3401d2,
+    /// and leaves the others as they were).
     pub ownerless_cached: Category,
     /// Of `ownerless_cached`, the claims whose every input is retracted and
     /// whose cache is NOT vacuous: the d33a5c9f (2) shape on a non-compound.

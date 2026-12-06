@@ -74,12 +74,13 @@
 //!   went to every subscriber unconditionally.
 //!
 //!   What has changed is the CALLER that exercised it.
-//!   `routes/batch.rs::batch_create_claims` inserted only into
+//!   `routes/batch.rs::batch_create_claims` (since removed with its route,
+//!   backlog b8f4cb10) inserted only into
 //!   `AppState::claim_store` — never into `claims` — and published a
 //!   `ClaimSubmitted` per item, so every batch import sent a claim id, a
 //!   synthetic agent id and a truth value to every active subscription with no
-//!   tenancy decision possible. That handler no longer publishes; the reasoning
-//!   is in its own doc. The filter is unchanged, so this bullet stands as a
+//!   tenancy decision possible. That handler stopped publishing, and is now
+//!   gone. The filter is unchanged, so this bullet stands as a
 //!   statement about the filter. It is no longer reachable from a request path
 //!   that manufactures unknown claim ids on purpose.
 //! * **"No claim uuid" is not the same as "no cross-tenant content."** Four
@@ -471,7 +472,7 @@ impl WebhookSecretKey {
 /// Only what the API's in-memory event bus carries, which today is three
 /// publishers: `submit::submit_packet` and `versioning::supersede_claim`
 /// (`ClaimSubmitted`) and `challenge::submit_challenge` (`ClaimChallenged`).
-/// `POST /api/v1/claims`, `POST /api/v1/claims/batch`, every other route and
+/// `POST /api/v1/claims`, every other route and
 /// every MCP tool publish nothing, so a subscriber never hears of those
 /// writes. Delivery is in-process and best-effort: lost on restart, publish
 /// errors discarded, no durable retry. `docs/deploy.md` ("What webhooks see",
@@ -1164,7 +1165,8 @@ pub fn subscriptions_matching(
 ///   "What this filter does NOT decide" for why both available fixes are
 ///   worse than the condition. The branch is unchanged: what changed is that
 ///   `routes/batch.rs::batch_create_claims` no longer exercises it, having
-///   stopped publishing events for claims it never persisted. The permissive
+///   stopped publishing events for claims it never persisted (and since been
+///   removed with its route, backlog b8f4cb10). The permissive
 ///   contract itself is still permissive, and this bullet stays because of it.
 ///
 /// A database outage therefore stops webhook delivery rather than flooding

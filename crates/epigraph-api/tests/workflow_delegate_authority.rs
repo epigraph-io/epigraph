@@ -256,6 +256,11 @@ impl Via<'_> {
                 if let Some(t) = &tenancy {
                     params["tenancy"] = t.clone();
                 }
+                // This suite's MCP servers embed every text to ONE fixed vector, so every
+                // goal is a 1.0 match of every other: mint each name as asked rather than
+                // land on another lineage (the goal match, backlog 1e56802f, is pinned in
+                // `epigraph-mcp/tests/ingest_workflow_matches_existing.rs`).
+                params["force_new"] = json!(true);
                 let params = serde_json::from_value(params).expect("ingest params");
                 epigraph_mcp::tools::workflow_ingest::ingest_workflow(
                     server,
@@ -2137,9 +2142,15 @@ async fn d_claim_verb(w: &World, target: Uuid, verb: &str) -> Result<(), String>
 
 /// R-183 widened the claim ownership gate: `d` now OWNS `p`'s own claims by
 /// authorship, wherever they live. Tenancy is the only barrier left for a
-/// `p`-authored claim owned by a group `d` does not write, and it must hold:
-/// on `PUB`'s step (public, authored by `p`, owned by `t`) every verb is
-/// refused by ROW SECURITY, not by the ownership gate, and nothing changes.
+/// `p`-authored claim owned by a group `d` does not write. Migration 392 then
+/// gave an operated agent its operator's team writer grant for labels and
+/// belief only, and `p` writes `t`. So on `PUB`'s step (public, authored by
+/// `p`, owned by `t`) the two rulings compose: the supersede (a content and
+/// lineage change) is refused by the database's operator-team guard (`OPW01`),
+/// not by the ownership gate, with nothing written; the label verbs (the two
+/// `resolve` transports and `update_labels resolved`) are admitted through the
+/// operator-team arm and change only the claim's labels (it stays current,
+/// `p`'s and `t`-owned).
 /// CALIBRATION on the same app-role servers: the same verbs on `p`-authored
 /// claims owned by `p_g` (which `d` writes through its link) succeed.
 #[sqlx::test(migrations = "../../migrations")]
@@ -2159,35 +2170,50 @@ async fn a_delegate_owns_but_cannot_write_its_operators_claim_in_a_group_it_does
     );
     let state_before = claim_state(&pool, foreign).await;
     let counts_before = row_counts(&pool).await;
-    let mut outcomes = Vec::new();
-    for verb in CLAIM_VERBS {
-        outcomes.push((verb, d_claim_verb(&w, foreign, verb).await));
-    }
-    for (verb, out) in &outcomes {
-        let err = out
-            .as_ref()
-            .expect_err(&format!("{verb}: refused on a t-owned claim: {outcomes:?}"));
-        // Each verb's own write-time refusal (measured): the database refused
-        // the write on the caller's stamp; the ownership gate had admitted it.
-        let tenancy = match *verb {
-            "supersede (stdio)" => "no write authority over the group that owns this claim",
-            "update_labels resolved (stdio)" => "holds no live writer or admin membership",
-            _ => "could not label",
-        };
-        assert!(
-            !err.contains(CLAIM_GATE_STDIO)
-                && !err.contains(CLAIM_GATE_HTTP)
-                && err.contains(tenancy)
-                && (err.contains("Nothing was written") || err.contains("nothing was written")),
-            "{verb}: refused by tenancy ({tenancy:?}), not by the ownership gate: {err}"
-        );
-    }
+
+    // The supersede: refused by the operator-team guard on the caller's
+    // stamp (the ownership gate had admitted it), nothing written.
+    let verb = CLAIM_VERBS[0];
+    let err = d_claim_verb(&w, foreign, verb)
+        .await
+        .expect_err(&format!("{verb}: refused on a t-owned claim"));
+    assert!(
+        !err.contains(CLAIM_GATE_STDIO)
+            && !err.contains(CLAIM_GATE_HTTP)
+            && err.contains("OPW01")
+            && err.contains("admits labels and belief only")
+            && err.contains("nothing was written"),
+        "{verb}: refused by the operator-team guard (OPW01), not by the ownership gate: {err}"
+    );
     assert_eq!(
         claim_state(&pool, foreign).await,
         state_before,
-        "the claim is unchanged"
+        "{verb}: the claim is unchanged"
     );
-    assert_eq!(row_counts(&pool).await, counts_before, "nothing written");
+    assert_eq!(
+        row_counts(&pool).await,
+        counts_before,
+        "{verb}: nothing written"
+    );
+
+    // The label verbs: admitted through the operator-team arm; only the
+    // claim's labels move.
+    for verb in &CLAIM_VERBS[1..] {
+        d_claim_verb(&w, foreign, verb).await.unwrap_or_else(|e| {
+            panic!("{verb}: admitted on p's t-owned claim through the operator-team arm: {e}")
+        });
+        let (current, labels) = claim_state(&pool, foreign).await;
+        assert!(current, "{verb}: the claim stays current");
+        assert!(
+            labels.iter().any(|l| l == "resolved"),
+            "{verb}: the claim carries `resolved`: {labels:?}"
+        );
+        assert_eq!(
+            claim_row(&pool, foreign).await,
+            (w.p, "public".to_string(), w.t),
+            "{verb}: still p's claim, owned by t"
+        );
+    }
 
     // CALIBRATION: p-authored claims in p_g, one per verb.
     let p_rest = Via::Rest(

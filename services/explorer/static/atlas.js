@@ -9,8 +9,9 @@
  * provide the zoom interpolator, easing, packing and the collision pass;
  * small local fallbacks keep the map usable if they fail to load.
  *
- * - Colour: fill comes from the authored truth value alone, through the
- *   --atlas-belief-0..6 tokens in atlas.css; no belief figure is read.
+ * - Colour: fill comes from a claim's truth value on the region and theme
+ *   levels alone (a nested leaf's claims carry none, backlog a4fc9750, and
+ *   are drawn grey), through the --atlas-belief-0..6 tokens in atlas.css; no belief figure is read.
  * - Level of detail: a region, theme or claim fetches its children once its
  *   screen radius reaches a third of the view; a failed level keeps its
  *   parent drawn with a retry chip, and the map never goes blank.
@@ -1033,7 +1034,8 @@
           key: p.kind === 'claim' ? 'c-' + simple(p.id) : null,
           sub: p.kind,
           label: n.label || '',
-          truth: p.kind === 'claim' ? num(n.truth_value) : null,
+          // A leaf claim carries no colour value (backlog a4fc9750).
+          truth: null,
           x: p.x,
           y: p.y,
           r: p.r,

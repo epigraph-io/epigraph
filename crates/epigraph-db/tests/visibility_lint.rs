@@ -850,6 +850,48 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          maintenance role (ADS02) and the table's own trigger audits the change.",
     ),
     (
+        "belief_recompute_queue.rs",
+        "take_next",
+        "READ and row lock of `belief_recompute_queue` (migration 386, backlog d67397eb) for the \
+         maintenance drain `recompute_claim_belief --from-queue` only: a work queue of claim ids \
+         with no `visibility` / `owner_group_id`, on which the application role holds no \
+         privilege at all (an application connection gets 42501), so there is no viewer to \
+         filter by. It returns one queued claim id and its queue row ids, never a claim's content.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "lock_claim_nowait",
+        "Row lock of ONE `claims` row by id (`SELECT id ... FOR UPDATE NOWAIT`, migration 386's \
+         drain) on the MAINTENANCE connection only, before that claim's belief cache is refolded \
+         with the bypass viewer: it returns only whether the id exists and whether the lock was \
+         free, never a column of the claim. The id comes from `belief_recompute_queue`, which \
+         no application session can read.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "lock_claim_rows",
+        "READ and row lock of `belief_recompute_queue` (migration 386) for the maintenance \
+         drain only, after it holds the claim's lock: the same work queue as `take_next`, with \
+         no `visibility` / `owner_group_id` and no application privilege, so there is no viewer \
+         to filter by. It returns one claim's queue row ids, never a claim's content.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "dequeue",
+        "DELETE of `belief_recompute_queue` rows by the ids `take_next` locked in the same \
+         transaction (migration 386): a maintenance-only work queue of claim ids with no \
+         `visibility` / `owner_group_id`, on which the application role holds no privilege, so \
+         there is nothing a viewer could scope.",
+    ),
+    (
+        "belief_recompute_queue.rs",
+        "queued_at_or_before",
+        "COUNT of the distinct claim ids in `belief_recompute_queue` (migration 386) queued at \
+         or before the drain run's start, for the maintenance drain's run header only: a \
+         maintenance-only work queue with no `visibility` / `owner_group_id`, on which the \
+         application role holds no privilege; it returns one number.",
+    ),
+    (
         "bug_report.rs",
         "list_mine_conn",
         "READ through migration 207's principal-bound app-callable definer \
@@ -1011,6 +1053,42 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          passkey a verified ceremony registered, consuming its enrollment. Every rule is the \
          tables' (ELV01/ELV03/ELV04, user verification a CHECK) and the audit row their \
          trigger's; nothing for a viewer to filter.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "pending",
+        "READ of ONE enrollment's pending credential by id through migration 387's \
+         app-callable SECURITY DEFINER `epigraph_enrollment_pending`, for the anonymous \
+         enrollment page's anchor confirmation: the credential held pending on a live \
+         enrollment, its anchor ceremony state and the anchor's signature counter, only while \
+         the enrollment is live; it enumerates nothing. Authentication records about one \
+         principal, not corpus rows, and the page has no principal a Viewer could carry.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "store_pending",
+        "WRITE through 387's app-callable definer `epigraph_set_passkey_enrollment_pending` \
+         (the credential an anchored ceremony registered, held pending on one live act \
+         enrollment, by id). The table's guard decides (ELV03 once only, ELV04 not live); \
+         nothing for a viewer to filter.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "store_anchor_challenge",
+        "WRITE through 387's app-callable definer `epigraph_set_enrollment_anchor_challenge` \
+         (the anchor ceremony's state on one live enrollment holding a pending credential, by \
+         id). The table's guard refuses one with nothing pending (ELV04); nothing for a viewer \
+         to filter.",
+    ),
+    (
+        "passkey_ceremony.rs",
+        "admit",
+        "WRITE through 387's app-callable definer `epigraph_admit_pending_passkey_enrollment`: \
+         the pending credential of one live enrollment, by id, recorded from its stored \
+         columns after the API verified the anchor's assertion, consuming the enrollment. \
+         Every rule is the definer's and the tables' (ELV04 / 124's guards; a counter that \
+         did not advance is returned as NULL and audited) and the audit rows its own; \
+         nothing for a viewer to filter.",
     ),
     (
         "ego.rs",
@@ -2187,6 +2265,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent_disclosure.rs",
+        "session_is_privileged",
+        "reads no table: whether the STAMPED session is privileged (`epigraph_bypass()` / \
+         `epigraph_is_elevated()`), the audience shown an author's identity edge keys; \
+         returns no row of any table.",
+    ),
+    (
+        "agent_disclosure.rs",
         "names_for_audience",
         "untenanted `agents`; for a stored Atlas document the audience is the MAP's (the public \
          outsider, or one team's members), passed to 309's explicit-audience core, which only \
@@ -2213,6 +2298,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE through 206's definer `epigraph_share_claims_with_team` on a STAMPED \
          transaction: as `publicize_conn`, classified against the session's readable groups, \
          the principal's home group and its writable teams, all or nothing, audited.",
+    ),
+    (
+        "claim_visibility.rs",
+        "narrow_conn",
+        "WRITE through 396's definer `epigraph_narrow_claims` on a STAMPED transaction: the \
+         definer classifies every id against the session's own readable groups (an unreadable \
+         id is `not_found`), the principal's personhood, authorship and memberships, and the \
+         window of its own audited acts, all or nothing, audited. The viewer is spent on the \
+         stamp.",
     ),
     (
         "claim_visibility.rs",
@@ -2872,6 +2966,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          edges_tenancy's WITH CHECK.",
     ),
     (
+        "claim_retraction.rs",
+        "retract_act_conn",
+        "WRITE. Migration 398's retraction act on the caller's stamped transaction (the \
+         server agent's on the MCP claims:admin borrow): its two claim reads decide the act \
+         (currency, the FA04 predicate) and answer an unreadable claim as NotFound; \
+         claims_tenancy's UPDATE policy authorises the retirement, as for supersede_act_conn \
+         and mark_duplicate_act_conn; the retracted_by edge is attested at INSERT.",
+    ),
+    (
+        "claim_retraction.rs",
+        "retraction_recorded_conn",
+        "MAINTENANCE. The retraction cascade's re-check of the committed act, on the \
+         maintenance connection (admin_cascade::apply_after_retraction); returns one boolean, \
+         no row content.",
+    ),
+    (
         "claim.rs",
         "lock_dedup_sources_conn",
         "WRITE. Locks (FOR NO KEY UPDATE) the claims a batch of dedup acts will mark, and their \
@@ -2971,7 +3081,10 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          on the CALLER's connection. That is the point of the form: the edge's owner is \
          derived from its claims by migration 070's trigger, so the caller passes a transaction \
          stamped from the deciding agent and `edges_tenancy`'s WITH CHECK decides admission. \
-         The caller's viewer-filtered `are_all_current` guard runs on the same transaction.",
+         The caller's viewer-filtered `are_all_current` guard runs on the same transaction. Its \
+         one read, of the two endpoints' `properties->>'level'` (the structural-endpoint \
+         refusal), runs on that same connection, so row security admits exactly the claims \
+         the caller may read and it projects only their ids.",
     ),
     (
         "match_candidate.rs",
@@ -3068,6 +3181,30 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          must see an existing record whoever asks, or a re-run writes a duplicate); the INSERT \
          goes through EdgeRepository::create_signed_conn and is authorised by edges_tenancy's \
          WITH CHECK.",
+    ),
+    (
+        "claim_withdrawal.rs",
+        "record",
+        "WRITE of one migration 395 `claim_withdrawals` row (no `visibility` / \
+         `owner_group_id`; maintenance-only, REVOKE ALL from epigraph_app) on the \
+         `epigraph-operator withdraw-claims` maintenance transaction. It reads nothing for \
+         display; an application session is refused 42501.",
+    ),
+    (
+        "claim_withdrawal.rs",
+        "live_among",
+        "READ of migration 395's maintenance-only `claim_withdrawals` (no tenancy columns, no \
+         application privilege) for the operator verb's plan: which listed claims carry a live \
+         withdrawal record. Only the maintenance DSN reaches it; an application session is \
+         refused 42501.",
+    ),
+    (
+        "claim_withdrawal.rs",
+        "revive",
+        "WRITE. `withdraw-claims-reverse` on the maintenance transaction: one statement revives \
+         a claim this run withdrew and stamps its migration 395 record reverted; its probe reads \
+         the claim and the record only to name why nothing was revived. Maintenance-only (the \
+         record table grants the application role nothing).",
     ),
     (
         "edge.rs",
@@ -3309,6 +3446,23 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          CHECK on the walk's stamped transaction) with the ingest-written marker added and \
          migration 198's transaction-local declaration set around that INSERT only. Reads \
          nothing a viewer could filter; the walk spends its viewer on the stamp.",
+    ),
+    (
+        "claim_ingest.rs",
+        "declare_ingest_record",
+        "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \
+         `INGEST_RECORD_SETTING` (set_config(..., true)) on the caller's connection (backlog \
+         9fbd69f7); touches no table, so there is nothing a viewer could filter. Called only \
+         around the document ingest record's own INSERT (record_signed_conn).",
+    ),
+    (
+        "claim.rs",
+        "declare_supersede_act",
+        "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \
+         `SUPERSEDE_ACT_SETTING` (set_config(..., true)) on the caller's connection (backlog \
+         9fbd69f7); touches no table, so there is nothing a viewer could filter. Called only \
+         around the supersede act's act-edge INSERT (supersede_act_conn), in a savepoint of \
+         its own.",
     ),
     (
         "ingest_written.rs",
@@ -3613,6 +3767,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          STAMPED transaction; the INSERT policy's WITH CHECK admits only the session \
          principal's own `principal_id`. The table has no tenancy columns; it returns only \
          whether it wrote.",
+    ),
+    (
+        "frame.rs",
+        "set_validated_belief_profile",
+        "WRITE of one key (`belief_profile`) of one `frames.properties` row by primary key, \
+         through `write_property`; it reads and returns no tenant content (only the seen and \
+         changed counts of that one row). Migration 117's owner-scoped UPDATE policy on \
+         `frames` gates which rows the session may change, and migration 404's guard refuses \
+         an invalid object. Its only production caller is the maintenance-only operator verb \
+         `epigraph-operator frame-belief-profile set`, which takes a connection so the write, \
+         404's queued recompute and the read-back that refuses a write which queued nothing \
+         share ONE transaction. No viewer filter to splice.",
     ),
 ];
 
@@ -5145,6 +5311,18 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          parent (115's `epigraph_session_writes_node`) and it has an in-force `decomposes_to` \
          edge: one bit per caller-supplied id, never a count or an owner.",
     ),
+    (
+        "frame.rs",
+        "write_property",
+        "WRITE of one key of one `frames.properties` row by primary key, the single-key \
+         UPDATE behind `set_property` (pool) and `set_validated_belief_profile` (connection). \
+         It returns only the seen and changed counts of that one row, no tenant content. \
+         Migration 117's owner-scoped UPDATE policy on `frames` gates which rows the session \
+         may change. Generic over the executor so the maintenance-only operator verb \
+         `epigraph-operator frame-belief-profile set` can run it inside the transaction that \
+         checks migration 404 queued the frame's recompute. SCOPE: executor only; the SQL is \
+         unchanged.",
+    ),
 ];
 
 /// A generic-executor repo fn must spend a viewer, or say in writing why it has
@@ -5835,12 +6013,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // untenanted: the operator binding at a time (`epigraph_operator_bound_at`), `agents`
     // display names, and the prompt snapshot definer (which applies its own audience), all
-    // keyed on agents the viewed ingest read returned.
+    // keyed on agents the viewed ingest read returned; and whether the stamped session is
+    // privileged (reads no table), which gates the `replaces` note.
     (
         "authored_by.rs",
         "for_claim",
         &[
             "AgentDisclosureRepository::names",
+            "AgentDisclosureRepository::session_is_privileged",
             "Self::bound_at",
             "Self::snapshot_at",
         ],

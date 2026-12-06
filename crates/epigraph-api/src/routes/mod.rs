@@ -42,7 +42,6 @@ pub mod assess;
 pub mod atlas_maps;
 #[cfg(feature = "db")]
 pub mod audit;
-pub mod batch;
 #[cfg(feature = "db")]
 pub mod bba_retract;
 pub mod belief;
@@ -424,20 +423,21 @@ pub const ANONYMOUS_BODY_LIMIT: usize = 64 * 1024;
 /// token, with 401 and an RFC 6750 `WWW-Authenticate: Bearer …,
 /// error="invalid_token"` challenge.
 ///
-/// ## `public` — the anonymous ALLOWLIST, eighteen routes
+/// ## `public` — the anonymous ALLOWLIST, twenty routes
 ///
 /// - `GET /health` — static, stateless
 /// - `GET /api/v1/openapi.json` — static schema document
 /// - four `GET /api/v1/guest/*` public-only reads (backlog `1deb9dbf`): a
 ///   public claim's card, its ego, and the theme overview and layout without
 ///   stored labels, each read as `Viewer::public_only()` (`routes/guest.rs`)
-/// - twelve `/elevate/*` ceremony routes, anonymous by design (the ceremony's
+/// - fourteen `/elevate/*` ceremony routes, anonymous by design (the ceremony's
 ///   id and the passkey are its credentials): passkey enrollment
-///   (`/elevate/enroll/:id` with its `challenge` and `finish`), the elevation
+///   (`/elevate/enroll/:id` with its `challenge` and `finish`, and an
+///   anchored enrollment's `anchor/challenge` and `anchor/finish`), the elevation
 ///   ticket (`/elevate/:ticket` with its `challenge` and `assert`), the
 ///   admin-act confirmation (`/elevate/act/:id` with its `challenge` and
-///   `assert`), and three static assets under `/elevate/assets/`. Six of the
-///   twelve are `POST`.
+///   `assert`), and three static assets under `/elevate/assets/`. Eight of the
+///   fourteen are `POST`.
 ///
 /// Enforced by `crates/epigraph-api/tests/public_router_allowlist.rs`, which
 /// fails if a route appears here that its `PUBLIC_ALLOWLIST_DB` does not name;
@@ -580,10 +580,6 @@ pub fn create_router_with_extensions(
             "/api/v1/frames/:id/assign-claim",
             post(crud::assign_claim_to_frame),
         )
-        .route(
-            "/api/v1/edges-staging/promote",
-            post(crud::promote_staged_edges),
-        )
         .route("/api/v1/submit/packet", post(submit::submit_packet))
         .route(
             "/api/v1/claims/:id/challenge",
@@ -594,10 +590,18 @@ pub fn create_router_with_extensions(
             post(challenge::resolve_challenge),
         )
         .route(
+            "/api/v1/challenges/:id/withdraw",
+            post(challenge::withdraw_challenge),
+        )
+        .route(
             "/api/v1/claims/:id/supersede",
             post(versioning::supersede_claim),
         )
         .route("/api/v1/claims/:id/dedup", post(versioning::mark_duplicate))
+        .route(
+            "/api/v1/claims/:id/retract",
+            post(versioning::retract_claim),
+        )
         .route(
             "/api/v1/claims/:id/undedup",
             post(versioning::unmark_duplicate),
@@ -606,7 +610,6 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/revoke-signature",
             post(revoke_signature::revoke_claim_signature),
         )
-        .route("/api/v1/claims/batch", post(batch::batch_create_claims))
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
         .route(
             "/api/v1/webhooks",
@@ -674,6 +677,11 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/claims/share-with-team",
             post(claim_visibility::share_claims_with_team),
+        )
+        // Migration 396: a person narrows their own claims.
+        .route(
+            "/api/v1/claims/narrow",
+            post(claim_visibility::narrow_claims),
         )
         .route(
             "/api/v1/agents/me/default-group",
@@ -1007,7 +1015,8 @@ pub fn create_router_with_extensions(
     // The rule is not "audit N handlers" — it is invert the split. `public` is
     // now an ALLOWLIST (built below: two routes when PR-03 landed, fourteen
     // with the `/elevate/*` ceremonies, eighteen with the public-only
-    // `/api/v1/guest/*` reads); every other registration is
+    // `/api/v1/guest/*` reads, twenty with an anchored enrollment's anchor
+    // confirmation); every other registration is
     // appended to `protected` and inherits `bearer_auth_middleware`.
     //
     // Axum permits repeated `.route()` calls on the same path with different
@@ -1249,6 +1258,10 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/belief/all-scopes",
             get(belief::all_scopes_belief),
         )
+        .route(
+            "/api/v1/claims/:id/belief/lensed",
+            get(belief::get_lensed_belief),
+        )
         .route("/api/v1/perspectives", get(perspective::list_perspectives))
         .route(
             "/api/v1/perspectives/:id",
@@ -1363,6 +1376,10 @@ pub fn create_router_with_extensions(
             get(mcp_twins::query_undecomposed_claims),
         )
         .route("/api/v1/claims/:id/verify", get(mcp_twins::verify_claim))
+        .route(
+            "/api/v1/claims/:id/compare-methods",
+            get(mcp_twins::compare_methods),
+        )
         .route(
             "/api/v1/alternative-sets/suggestions",
             get(mcp_twins::suggest_alternative_sets),
@@ -1486,6 +1503,14 @@ pub fn create_router_with_extensions(
             post(elevate::enroll_challenge),
         )
         .route("/elevate/enroll/:id/finish", post(elevate::enroll_finish))
+        .route(
+            "/elevate/enroll/:id/anchor/challenge",
+            post(elevate::enroll_anchor_challenge),
+        )
+        .route(
+            "/elevate/enroll/:id/anchor/finish",
+            post(elevate::enroll_anchor_finish),
+        )
         .route("/elevate/assets/enroll.js", get(elevate::enroll_js))
         .route("/elevate/assets/elevate.css", get(elevate::elevate_css))
         .route("/elevate/:ticket", get(elevate::ticket_page))
@@ -1702,10 +1727,6 @@ pub fn create_router_with_extensions(
             "/api/v1/frames/:id/assign-claim",
             post(crud::assign_claim_to_frame),
         )
-        .route(
-            "/api/v1/edges-staging/promote",
-            post(crud::promote_staged_edges),
-        )
         .route("/api/v1/submit/packet", post(submit::submit_packet))
         .route(
             "/api/v1/claims/:id/challenge",
@@ -1719,7 +1740,6 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/revoke-signature",
             post(revoke_signature::revoke_claim_signature),
         )
-        .route("/api/v1/claims/batch", post(batch::batch_create_claims))
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
         .route(
             "/api/v1/webhooks",
@@ -1889,6 +1909,10 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/claims/:id/belief/all-scopes",
             get(belief::all_scopes_belief),
+        )
+        .route(
+            "/api/v1/claims/:id/belief/lensed",
+            get(belief::get_lensed_belief),
         )
         .route("/api/v1/perspectives", get(perspective::list_perspectives))
         .route(

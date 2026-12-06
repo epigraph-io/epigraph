@@ -186,12 +186,30 @@
       <section class="card claim-panel" aria-labelledby="belief-title">
         <h2 id="belief-title" class="section__title">Truth and belief</h2>
         <dl class="meta">
+          {%- if view.lens.is_some() %}
+          <dt>Truth value under your lens</dt>
+          <dd data-lensed-truth><span class="num">{{ view.truth_display() }}</span>{% if let Some(t) = truth() %} <meter class="claim-meter" min="0" max="1" value="{{ t }}">{{ view.truth_display() }}</meter>{% endif %}</dd>
+          <dt>Stored truth value</dt>
+          <dd><span class="num">{{ view.stored_truth_display() }}</span></dd>
+          {%- else %}
           <dt>Truth value</dt>
           <dd><span class="num">{{ view.truth_display() }}</span>{% if let Some(t) = truth() %} <meter class="claim-meter" min="0" max="1" value="{{ t }}">{{ view.truth_display() }}</meter>{% endif %}</dd>
+          {%- endif %}
           <dt>Belief (BetP)</dt>
           <dd><span class="num">{{ betp_display() }}</span>{% if let Some(p) = betp() %} <meter class="claim-meter" min="0" max="1" value="{{ p }}">{{ betp_display() }}</meter>{% endif %}</dd>
         </dl>
         <p class="small muted">The truth value is derived from evidence; belief is the Dempster–Shafer pignistic probability.</p>
+        {%- if let Some(lens) = view.lens %}
+        <p class="small muted">Under your lens the truth value is the pignistic probability recomputed now in frame <a href="{{ lens.frame_href }}">{{ lens.frame_id }}</a> from perspective {{ lens.perspective_id }}, from the evidence you can read. Nothing is stored. <a href="{{ lens.clear_href }}">Clear the lens</a></p>
+        {%- if let Some(reason) = lens.value.reason() %}
+        <p class="section-unavailable">{{ reason }}</p>
+        {%- endif %}
+        {%- endif %}
+        <form class="claim-lens small" method="get" action="{{ view.urls.page }}" aria-label="Pick a lens">
+          <label>Frame id <input name="frame_id" required pattern="[0-9a-fA-F-]{36}"{% if let Some(lens) = view.lens %} value="{{ lens.frame_id }}"{% endif %}></label>
+          <label>Perspective id <input name="perspective_id" required pattern="[0-9a-fA-F-]{36}"{% if let Some(lens) = view.lens %} value="{{ lens.perspective_id }}"{% endif %}></label>
+          <button type="submit">Apply lens</button>
+        </form>
         {%- if let Some(reason) = view.belief.reason() %}
         <p class="section-unavailable">{{ reason }}</p>
         {%- else %}

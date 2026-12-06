@@ -87,14 +87,10 @@ pub async fn list_my_groups(
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     if auth.is_some_and(crate::auth::is_principal_less) {
-        return Err(McpError {
-            code: rmcp::model::ErrorCode::INVALID_REQUEST,
-            message: std::borrow::Cow::Borrowed(
-                "list_my_groups needs an authenticated principal; a principal-less listener \
-                 has no groups",
-            ),
-            data: None,
-        });
+        return Err(crate::errors::denied(
+            "list_my_groups needs an authenticated principal; a principal-less listener has \
+             no groups",
+        ));
     }
     let scoped = server.scoped.as_ref().ok_or_else(|| {
         crate::errors::internal_error_text(

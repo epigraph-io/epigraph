@@ -524,15 +524,15 @@ async fn a_viewer_holding_handlers_edge_is_the_callers(pool: PgPool) {
     );
 }
 
-/// `W`'s `AUTHORED` edge to `claim` with `properties`, as `POST /api/v1/edges`
+/// `W`'s own `asserts` edge to `claim` with `properties`, as `POST /api/v1/edges`
 /// takes it.
-fn authored_body(w: Uuid, claim: Uuid, properties: serde_json::Value) -> CreateEdgeRequest {
+fn asserts_body(w: Uuid, claim: Uuid, properties: serde_json::Value) -> CreateEdgeRequest {
     CreateEdgeRequest {
         source_id: w,
         target_id: claim,
         source_type: "agent".to_string(),
         target_type: "claim".to_string(),
-        relationship: "AUTHORED".to_string(),
+        relationship: "asserts".to_string(),
         properties: Some(properties),
         labels: None,
         valid_from: None,
@@ -555,7 +555,9 @@ async fn marked_into(pool: &PgPool, claim: Uuid) -> i64 {
 /// `properties.supersede_act` marks a supersession's own `AUTHORED` edge (its
 /// acting agent), which the arming census and the edge migration key on, so
 /// only the act writes it: `POST /api/v1/edges` refuses a body carrying it
-/// (400, nothing written). The same AUTHORED shape without the marker, even
+/// (400, nothing written). The same agent-sourced shape without the marker
+/// (W's own `asserts`: `AUTHORED` itself is the act's alone since backlog
+/// 5fb527c4 and refused by name), even
 /// spelling a supersession `tool`, is written (201), so the refusal is the
 /// key's.
 #[sqlx::test(migrations = "../../migrations")]
@@ -569,21 +571,21 @@ async fn an_http_edge_create_cannot_carry_the_supersede_act_marker(pool: PgPool)
         ViewerExtractor(viewer(&pool, w).await),
         State(state.clone()),
         auth(w),
-        Json(authored_body(
+        Json(asserts_body(
             w,
             plain,
             serde_json::json!({"tool": "supersede_claim", "was_created": true}),
         )),
     )
     .await
-    .expect("CALIBRATION: W writes an AUTHORED edge spelling a supersession tool");
+    .expect("CALIBRATION: W writes its own edge spelling a supersession tool");
     assert_eq!(status.as_u16(), 201);
 
     let refused = create_edge(
         ViewerExtractor(viewer(&pool, w).await),
         State(state.clone()),
         auth(w),
-        Json(authored_body(
+        Json(asserts_body(
             w,
             forged,
             serde_json::json!({
@@ -612,7 +614,7 @@ async fn an_http_edge_create_cannot_carry_the_supersede_act_marker(pool: PgPool)
 /// `properties.ingest_written` is the document ingest's proof that it wrote an
 /// `authored` / `asserts` edge, the only edges a provenance read counts. Over
 /// HTTP it is refused like the act marker: a create carrying it (here the
-/// caller's own AUTHORED edge, which is otherwise writable) is a 400 naming
+/// caller's own asserts edge, which is otherwise writable) is a 400 naming
 /// the key, with nothing written, and so is a patch adding it to the caller's
 /// own edge. (The database refuses it to every writer as well; this is the
 /// readable refusal.)
@@ -627,7 +629,7 @@ async fn an_http_edge_write_cannot_carry_the_ingest_written_marker(pool: PgPool)
         ViewerExtractor(viewer(&pool, w).await),
         State(state.clone()),
         auth(w),
-        Json(authored_body(
+        Json(asserts_body(
             w,
             forged,
             serde_json::json!({"ingest_written": "ingest_document"}),
@@ -652,14 +654,14 @@ async fn an_http_edge_write_cannot_carry_the_ingest_written_marker(pool: PgPool)
         ViewerExtractor(viewer(&pool, w).await),
         State(state.clone()),
         auth(w),
-        Json(authored_body(
+        Json(asserts_body(
             w,
             claim,
             serde_json::json!({"tool": "submit_claim"}),
         )),
     )
     .await
-    .expect("CALIBRATION: W writes its own AUTHORED edge");
+    .expect("CALIBRATION: W writes its own asserts edge");
     let refused = patch_edge(
         ViewerExtractor(viewer(&pool, w).await),
         State(state.clone()),
@@ -685,27 +687,27 @@ async fn an_http_edge_write_cannot_carry_the_ingest_written_marker(pool: PgPool)
 }
 
 /// `PATCH /api/v1/edges/:id` refuses a merge carrying `properties.supersede_act`
-/// (400, the edge unchanged), on W's own `AUTHORED` edge (to a claim of W's
+/// (400, the edge unchanged), on W's own `asserts` edge (to a claim of W's
 /// group), which W may patch otherwise (the calibration merge, spelling a supersession `tool`, lands).
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_http_edge_patch_cannot_set_the_supersede_act_marker(pool: PgPool) {
     let state = app_role_state(&pool).await;
     let (w, w_g) = seed_agent_with_group(&pool, "http-act-marker-patch-w").await;
-    // A claim of W's own group, so W's AUTHORED edge to it is W's to patch (an
+    // A claim of W's own group, so W's asserts edge to it is W's to patch (an
     // agent -> public-claim edge is world-owned, administrative).
     let claim = seed_group_claim(&pool, w, w_g, "act marker patch target").await;
     let (_, Json(created)) = create_edge(
         ViewerExtractor(viewer(&pool, w).await),
         State(state.clone()),
         auth(w),
-        Json(authored_body(
+        Json(asserts_body(
             w,
             claim,
             serde_json::json!({"tool": "submit_claim", "was_created": true}),
         )),
     )
     .await
-    .expect("W writes its AUTHORED edge");
+    .expect("W writes its asserts edge");
     let edge = created.edge.id;
 
     let Json(patched) = patch_edge(

@@ -102,3 +102,18 @@ No `CLAUDE.md` section states this rule. The code states it:
 - Commit 3db16f202 (2026-10-23) folds every stored BBA under a resolved
   `BeliefProfile`. `effective_source_strength_profiled` is the current
   entry point.
+- Backlog 331f7e57 removed the weight from the stored mass. The "No double
+  discount" quote above describes `mass = confidence * weight`, but the
+  fold then discounted that mass by the same evidence-type weight again, so
+  one BBA read `Bel = c x w^2`. A `ds_auto` BBA now stores `mass = confidence`
+  and the weight is applied once, by the fold.
+  - The number an agent supplies (`submit_claim` / `memorize` confidence,
+    `update_with_evidence` strength, `report_workflow_outcome` quality) is
+    stored under the `agent_assessment` evidence type, weighted as testimony,
+    whatever type the agent declared; the declared type stays on the evidence
+    row.
+  - An ingest atom keeps its methodology weight as a separate factor: in the
+    mass for a typed atom, as the fold's discount for an untyped one
+    (`BatchDsEntry::ingest_atom`).
+  - Rows written before the change still carry `mass = confidence * weight`
+    until they are rewritten.

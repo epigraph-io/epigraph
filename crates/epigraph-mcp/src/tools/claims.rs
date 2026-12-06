@@ -3,10 +3,16 @@
 use rmcp::model::*;
 
 use crate::caller_authority::CallerAuthority;
-use crate::errors::{db_caller_error, internal_error, invalid_params, parse_uuid, McpError};
+use crate::errors::{
+    db_caller_error, from_service, internal_error, invalid_params, parse_uuid, McpError,
+};
+// The twin cores of `verify_claim` and `query_undecomposed_claims` (backlog
+// 36c354e5): defined in the service crate, re-exported here under their old
+// paths.
 use crate::server::EpiGraphMcpFull;
 use crate::tools::ds_auto;
 use crate::types::*;
+pub use epigraph_service::claims_read::{undecomposed_claims_page, verify_claim_report};
 
 use epigraph_core::{
     AgentId, Claim, ClaimId, Evidence, EvidenceType, Methodology, ReasoningTrace, TraceInput,
@@ -328,7 +334,6 @@ async fn corroborate_submission(
                 .as_deref()
                 .or_else(|| EvidenceRepository::source_url_of(&evidence.evidence_type)),
             strength: sub.confidence,
-            evidence_type: &sub.params.evidence_type,
             tenancy: &sub.tenancy,
             distance,
             tool: "submit_claim",
@@ -536,6 +541,9 @@ struct Submission {
     /// Why the novelty gate could not run, when it should have (backlog
     /// 8482b8fc). Reported on the response.
     gate_skipped: Option<crate::tools::novelty_gate::GateSkip>,
+    /// How the write path classified this submission, recorded on its
+    /// AUTHORED edge for `memory_health_stats` (backlog c9e81bb0).
+    gate: crate::tools::novelty_gate::GateTelemetry,
     /// Why a near-duplicate was inserted instead of corroborating the claim the
     /// gate matched (backlogs 5578f693, fef24216). Reported on the response.
     corroboration: Option<crate::types::Corroboration>,
@@ -574,6 +582,8 @@ async fn prepare_submission(
     // `batch_submit_claims` (per entry) and `resolve_backlog_item` all pass
     // through here.
     check_claim_content_length(&params.content)?;
+    // Refused, not clamped, before anything is resolved or written.
+    let confidence = crate::errors::unit_interval("confidence", params.confidence)?;
     let methodology = parse_methodology(&params.methodology).map_err(invalid_params)?;
     let evidence_type = submission_evidence_type(
         &params.evidence_type,
@@ -615,12 +625,12 @@ async fn prepare_submission(
     let agent_id_typed = AgentId::from_uuid(agent_id);
     let signer_agent_id = server.signer_agent_id().await?;
     let pub_key = server.signer.public_key();
-    let confidence = params.confidence.clamp(0.0, 1.0);
 
-    // The served calibration (`CALIBRATION_PATH`, else the compiled-in copy),
-    // never a cwd file with a 0.7 fallback (backlog d83b998a).
-    let weight = epigraph_engine::calibration::CalibrationConfig::cached()
-        .get_evidence_type_weight(&params.evidence_type);
+    // `confidence` is the caller's own number, so it is an agent assessment
+    // (backlog 331f7e57), weighted as testimony by the served calibration
+    // (`CALIBRATION_PATH`, else the compiled-in copy; backlog d83b998a).
+    // `params.evidence_type` describes the evidence row, not this weight.
+    let weight = epigraph_engine::calibration::agent_assessment_weight();
     let raw_truth = (confidence * weight).clamp(0.01, 0.99);
     let truth_value = TruthValue::clamped(raw_truth);
 
@@ -647,6 +657,7 @@ async fn prepare_submission(
     let mut pending_embedding: Option<String> = None;
     let mut gate_skipped: Option<crate::tools::novelty_gate::GateSkip> = None;
     let mut near_duplicate: Option<(Uuid, Option<f64>)> = None;
+    let mut gate = crate::tools::novelty_gate::GateTelemetry::exact_resubmit();
     if !is_exact_resubmit {
         let novelty_threshold = params
             .novelty_threshold
@@ -664,12 +675,20 @@ async fn prepare_submission(
             // The gate could not run: fall through exactly as before this
             // feature existed (insert, then embed best-effort post-insert),
             // and say so on the response (backlog 8482b8fc).
-            Err(skip) => gate_skipped = Some(skip),
-            Ok(crate::tools::novelty_gate::GateVerdict {
-                decision,
-                embedding: pgvec,
-                nearest_distance,
-            }) => {
+            Err(skip) => {
+                gate_skipped = Some(skip);
+                gate = crate::tools::novelty_gate::GateTelemetry::skipped(skip);
+            }
+            Ok(verdict) => {
+                // Measured against the neighbours the claim's own audience can
+                // read: the AUTHORED edge carrying it has that audience.
+                gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(&verdict, &tenancy);
+                let crate::tools::novelty_gate::GateVerdict {
+                    decision,
+                    embedding: pgvec,
+                    nearest_distance,
+                    ..
+                } = verdict;
                 // Every decision keeps the already-generated, pgvector-formatted
                 // embedding, so an insert below (a fresh claim, a flagged one,
                 // or a near-duplicate that may not corroborate) stores it
@@ -715,6 +734,7 @@ async fn prepare_submission(
         pending_embedding,
         tenancy,
         gate_skipped,
+        gate,
         corroboration: None,
     });
     Ok(match near_duplicate {
@@ -784,7 +804,7 @@ async fn write_submission(
     // The AUTHORED / DERIVED_FROM / HAS_TRACE verb-edges are attested at
     // INSERT by this server's key (R-49/R-50); the signer is not their author.
     let edge_key = server.edge_signing_key().await?;
-    let (claim, was_created) = crate::claim_helper::create_claim_idempotent(
+    let (claim, was_created) = crate::claim_helper::create_claim_idempotent_gated(
         &mut *conn,
         viewer,
         claim,
@@ -792,6 +812,7 @@ async fn write_submission(
         tool_name,
         Some(edge_key),
         sub.tenancy.decl,
+        Some(&sub.gate),
     )
     .await?;
     let claim_uuid = claim.id.as_uuid();
@@ -960,7 +981,12 @@ async fn write_submission(
                     confidence,
                     weight,
                     supports: true,
-                    evidence_type: Some(&params.evidence_type),
+                    // The caller's confidence, not the declared type's
+                    // (backlog 331f7e57); the declared type is on the
+                    // evidence row below.
+                    evidence_type: Some(
+                        epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE,
+                    ),
                     // Written above in this transaction, so the FK holds.
                     evidence_id: Some(evidence_with_sig.id.as_uuid()),
                 },
@@ -1270,6 +1296,13 @@ pub async fn get_claim(
     let classification = ClaimRepository::get_classification(&mut *read, viewer, id)
         .await
         .map_err(internal_error)?;
+    // The typed retirement record (migration 398; backlog 5f0c974a): which
+    // relation a retired claim's retirement asserts and, for a retraction,
+    // the retracting claim, which is named only when this caller may read it.
+    // Absent for a current claim and for a retirement not yet typed.
+    let retirement = ClaimRepository::retirement_record(&mut *read, viewer, id)
+        .await
+        .map_err(internal_error)?;
 
     // The URLs of the claim's evidence, always (possibly empty): one
     // single-id call to the batched, per-evidence-row-filtered read, so a
@@ -1376,6 +1409,8 @@ pub async fn get_claim(
         datasets_truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         authored_by: Option<epigraph_db::AuthoredBy>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retirement: Option<epigraph_db::repos::claim_retraction::RetirementRecord>,
     }
 
     success_json(&GetClaimResponse {
@@ -1397,6 +1432,7 @@ pub async fn get_claim(
         datasets,
         datasets_truncated,
         authored_by,
+        retirement,
     })
 }
 
@@ -1440,166 +1476,12 @@ pub async fn verify_claim(
     // Every read on ONE connection stamped with the caller's viewer (the plain
     // pool's session sees public rows only).
     let mut read = server.read_as(viewer, "verify_claim").await?;
-    let report = verify_claim_report(&mut read, viewer, id).await?;
+    let report = verify_claim_report(&mut read, viewer, id)
+        .await
+        .map_err(from_service)?;
     read.commit().await.map_err(internal_error)?;
     let report = report.ok_or_else(|| invalid_params(format!("claim {id} not found")))?;
     success_json(&report)
-}
-
-/// The report `verify_claim` gives, read on `conn`, the caller's viewer-stamped
-/// read: the ONE implementation the MCP tool and its HTTP twin
-/// (`GET /api/v1/claims/:id/verify`, in `epigraph-api`'s `routes::mcp_twins`)
-/// both run, so the two cannot drift. The caller commits.
-///
-/// `Ok(None)` when no claim `id` exists or the viewer may not read it: the
-/// same answer for both, so it is no existence oracle. The MCP tool reports
-/// it as `invalid_params` ("claim … not found"), the HTTP route as a 404.
-///
-/// # Errors
-/// A redacted internal error when a read fails.
-pub async fn verify_claim_report(
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    id: Uuid,
-) -> Result<Option<VerifyResponse>, McpError> {
-    let claim_id = ClaimId::from_uuid(id);
-    let Some(claim) = ClaimRepository::get_by_id(&mut *conn, viewer, claim_id)
-        .await
-        .map_err(internal_error)?
-    else {
-        return Ok(None);
-    };
-
-    // Integrity: BLAKE3 over the body vs. the digest STORED on the row.
-    //
-    // `ClaimRepository::get_by_id` projects `claims.content_hash` (backlog
-    // `49c17386`). It used to inherit `claim_from_row`'s placeholder, which was
-    // itself `ContentHasher::hash(content)` — so this comparison ran a value
-    // against itself, the answer was unconditionally "matches", and a claim
-    // whose body had been mutated without rewriting its digest verified clean.
-    let computed_hash = ContentHasher::hash(claim.content.as_bytes());
-    let hash_check = if computed_hash == claim.content_hash {
-        HashCheck::Match
-    } else {
-        // The digest is not blake3(body). Two very different causes, and only
-        // one of them is tampering. Classify by how the row was WRITTEN — the
-        // predicate lives next to the writer that creates the class.
-        //
-        // Second query, on this branch only: the matching case needs no
-        // `properties` read at all, so the common path is unchanged.
-        let properties = ClaimRepository::get_properties(&mut *conn, viewer, claim_id)
-            .await
-            .map_err(internal_error)?
-            .unwrap_or(serde_json::Value::Null);
-        if epigraph_ingest::document::stored_content_hash_is_canonical_name_scoped(&properties) {
-            // Workflow structural row: the seed is the canonical_name of the
-            // workflow that executes it — recovered from the edge, not guessed.
-            // On the caller's read: the executing `workflows` rows carry
-            // their plan's tenancy (migration 183, ruling R-74).
-            let names =
-                epigraph_db::WorkflowRepository::executing_canonical_names(&mut *conn, viewer, id)
-                    .await
-                    .map_err(internal_error)?;
-            match epigraph_ingest::workflow::builder::canonical_name_scoped_hash_matches(
-                &claim.content,
-                &claim.content_hash,
-                names.iter().map(String::as_str),
-            ) {
-                Some(true) => HashCheck::Match,
-                Some(false) => HashCheck::Mismatch,
-                None => HashCheck::NotApplicable,
-            }
-        } else if epigraph_ingest::document::stored_content_hash_is_seed_scoped(&properties) {
-            // A non-public document atom stores
-            // `blake3(blake3(body) || owner_group)` (backlog 8f56a641):
-            // re-derive it from the row's current owner, read through the
-            // caller's viewer, so an honest row still reports `match`. A
-            // disagreement stays `not_applicable`, never `mismatch`: sharing
-            // a claim with a team moves its owner but not its digest.
-            let owner = ClaimRepository::tenancy_of_conn(&mut *conn, viewer, &[id])
-                .await
-                .map_err(internal_error)?
-                .first()
-                .map(|(_, _, group)| *group);
-            match owner.and_then(|group| {
-                epigraph_ingest::document::scoped_atom_hash_matches(
-                    &properties,
-                    &claim.content,
-                    &claim.content_hash,
-                    group,
-                )
-            }) {
-                Some(true) => HashCheck::Match,
-                _ => HashCheck::NotApplicable,
-            }
-        } else {
-            HashCheck::Mismatch
-        }
-    };
-
-    // Authenticity: the stored Ed25519 signature over the stored digest,
-    // checked against the SIGNER's public key (resolved by `get_by_id` through
-    // `claims.signer_id -> agents.public_key`) and, since agent identity
-    // lineage design D2, against the attested `agent_keys` rows (`signing`,
-    // `identity-legacy`) of the claim's signer and author. In the
-    // separate-signing-key mode the signer's `agents.public_key` is its
-    // IDENTITY key, which signs nothing, so the signature verifies only under
-    // its registered signing key. `key_bound` then asks whether that key is
-    // the AUTHOR's and was valid at `created_at` (`bind_signature`).
-    //
-    // `signed` keeps "no signature to check" distinguishable from "signature
-    // present and rejected" — both of which report `signature_valid = false`.
-    //
-    // The signer's bare `agents.public_key` is offered to the binder only when
-    // it is a signature VERIFIER (`key_kind = 'ed25519'`, the rule
-    // `AgentRepository::public_key_if_signer` applies by id). A `seed-derived`
-    // key (migration 230: an ingested author's name / ORCID key, an org key,
-    // the legacy system constant, the unkeyed LLM identity) has a private half
-    // anyone can compute from its public seed, and the `derived` OAuth
-    // placeholder has none at all; a signature under either proves nothing
-    // (backlog 57943a39). The all-zero key of a claim with no signer is held
-    // by no agent, so it is never offered.
-    let signed = claim.signature.is_some();
-    let (keys, signer_key_is_verifier) = if signed {
-        let keys = epigraph_db::AgentKeyRepository::attested_keys_for_claim(&mut *conn, viewer, id)
-            .await
-            .map_err(internal_error)?;
-        let kind = epigraph_db::AgentRepository::key_kind_of_public_key(
-            &mut *conn,
-            claim.public_key.as_slice(),
-        )
-        .await
-        .map_err(internal_error)?;
-        (keys, kind.as_deref() == Some("ed25519"))
-    } else {
-        (Vec::new(), false)
-    };
-    let binding = crate::signing_identity::bind_signature(
-        &claim.content_hash,
-        claim.signature.as_ref(),
-        signer_key_is_verifier.then_some(&claim.public_key),
-        claim.agent_id.as_uuid(),
-        claim.created_at,
-        &keys,
-    );
-    let signature_valid = binding.signature_valid;
-
-    Ok(Some(VerifyResponse {
-        claim_id: id.to_string(),
-        signature_valid,
-        signed,
-        key_bound: binding.key_bound,
-        key_kind: binding.key_kind,
-        signature_scheme: binding.signature_scheme,
-        hash_check,
-        hash_matches: match hash_check {
-            HashCheck::Match => Some(true),
-            HashCheck::Mismatch => Some(false),
-            // `null`, never `false`: see `VerifyResponse::hash_matches`.
-            HashCheck::NotApplicable => None,
-        },
-        truth_value: claim.truth_value.value(),
-    }))
 }
 
 /// The steps of `ds_auto::auto_wire_ds_update` (and the helpers it calls)
@@ -1670,14 +1552,16 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     evidence_id: Uuid,
     strength: f64,
     supports: bool,
-    evidence_type: &str,
     seed_truth: bool,
     tool: &'static str,
 ) -> Result<ds_auto::DsAutoResult, McpError> {
-    // Type weight from the served calibration (`CALIBRATION_PATH`, else the
-    // compiled-in copy), never a cwd file with a 0.7 fallback (backlog d83b998a).
-    let weight = epigraph_engine::calibration::CalibrationConfig::cached()
-        .get_evidence_type_weight(evidence_type);
+    // `strength` is the CALLER's number, so its BBA is an agent assessment
+    // (backlog 331f7e57), weighted as testimony by the served calibration
+    // (`CALIBRATION_PATH`, else the compiled-in copy; backlog d83b998a). The
+    // evidence type the caller declared is on the evidence row this BBA cites;
+    // it describes what was cited and no longer picks the weight: "empirical,
+    // 0.9" used to read Bel 0.9 on the caller's say-so.
+    let weight = epigraph_engine::calibration::agent_assessment_weight();
 
     // ── CDST UPDATE — A FAILURE IS A RETURNED ERROR THAT ROLLS EVERYTHING BACK ──
     //
@@ -1730,7 +1614,7 @@ pub(crate) async fn wire_attached_evidence_in_tx(
         strength,
         weight, // from calibration.toml (C1 fix: single weight source)
         supports,
-        Some(evidence_type),
+        Some(epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE),
         Some(evidence_id), // C-1: evidence UUID prevents BBA upsert overwrite
         seed_truth,
         file_on,
@@ -1805,6 +1689,8 @@ pub async fn update_with_evidence(
     params: UpdateWithEvidenceParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    // Refused, not clamped, before the claim is resolved or anything written.
+    let strength = crate::errors::unit_interval("strength", params.strength)?;
     // Two addressing modes, exactly one required: id-mode (`claim_id`) or
     // name-mode (`canonical_name` + `step_index`), the latter resolved through
     // the same `executes`-edge walk `report_hierarchical_outcome` uses (#352).
@@ -2023,7 +1909,6 @@ pub async fn update_with_evidence(
     .map_err(|e| evidence_insert_error(e, claim_id, foreign_claim))?;
 
     let before = claim.truth_value.value();
-    let strength = params.strength.clamp(0.0, 1.0);
 
     // Capture pre-combination pignistic to detect the counterintuitive-but-correct
     // case where SUPPORTING evidence lowers belief (Task 3.6, backlog 3b60a785).
@@ -2049,7 +1934,6 @@ pub async fn update_with_evidence(
         evidence.id.as_uuid(),
         strength,
         params.supports,
-        &params.evidence_type,
         // Seed the authored truth_value only on a claim this caller writes.
         !foreign_claim,
         "update_with_evidence",
@@ -2474,19 +2358,20 @@ pub(crate) async fn require_owner_or_admin(
         if allow_actor && delegate_arm_allows(&mut *conn, caller_agent, target_agent_id).await? {
             return Ok(OwnershipGrant::Delegate);
         }
-        return Err(McpError {
-            code: rmcp::model::ErrorCode::INVALID_PARAMS,
-            message: format!(
+        // INVALID_PARAMS as it always was; the kind says what it is, a
+        // denial of authority (backlog 63e7fa8d).
+        return Err(crate::errors::mcp_error(
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            crate::errors::McpErrorKind::Forbidden,
+            format!(
                 "claim is owned by agent {target_agent_id}; \
                  caller agent {caller_agent} (client {client}) cannot retire it \
                  (requires claims:admin scope or ownership: authorship, being the author's \
                  operator, or, through a live delegated run token, acting for the author or \
                  its operator through a live operator link)",
                 client = auth.client_id,
-            )
-            .into(),
-            data: None,
-        });
+            ),
+        ));
     }
 
     if caller_agent == target_agent_id {
@@ -2523,9 +2408,10 @@ pub(crate) async fn require_owner_or_admin(
         return Ok(OwnershipGrant::Delegate);
     }
 
-    Err(McpError {
-        code: rmcp::model::ErrorCode::INVALID_PARAMS,
-        message: format!(
+    Err(crate::errors::mcp_error(
+        rmcp::model::ErrorCode::INVALID_PARAMS,
+        crate::errors::McpErrorKind::Forbidden,
+        format!(
             "claim is owned by agent {target_agent_id}; \
              caller agent {caller_agent} cannot retire it. This transport carries no \
              AuthContext, and {caller_agent} is this server's declared signer identity \
@@ -2534,10 +2420,8 @@ pub(crate) async fn require_owner_or_admin(
              author's operator through a live operator link, may. Use an \
              authenticated HTTP listener with a claims:admin token, or run this server \
              under the owning agent's key."
-        )
-        .into(),
-        data: None,
-    })
+        ),
+    ))
 }
 
 /// Which arm of [`require_owner_or_admin`] admitted a caller.
@@ -3616,87 +3500,11 @@ pub async fn query_undecomposed_claims(
     params: crate::types::QueryUndecomposedClaimsParams,
 ) -> Result<CallToolResult, McpError> {
     let mut read = server.read_as(viewer, "query_undecomposed_claims").await?;
-    let results = undecomposed_claims_page(&mut read, viewer, params).await?;
+    let results = undecomposed_claims_page(&mut read, viewer, params)
+        .await
+        .map_err(from_service)?;
     read.commit().await.map_err(internal_error)?;
     success_json(&results)
-}
-
-/// The page `query_undecomposed_claims` answers with, read on `conn`, the
-/// caller's viewer-stamped read: the ONE implementation the MCP tool and its
-/// HTTP twin (`GET /api/v1/claims/undecomposed`, in `epigraph-api`'s
-/// `routes::mcp_twins`) both run, so the two cannot drift. The caller commits.
-///
-/// # Errors
-/// A redacted internal error when a read fails.
-pub async fn undecomposed_claims_page(
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    params: crate::types::QueryUndecomposedClaimsParams,
-) -> Result<Vec<crate::types::UndecomposedClaimResponse>, McpError> {
-    let limit = params.limit.unwrap_or(50).clamp(1, 1000);
-    let offset = params.offset.unwrap_or(0).max(0);
-
-    let claims = ClaimRepository::list_undecomposed(&mut *conn, viewer, limit, offset)
-        .await
-        .map_err(internal_error)?;
-
-    // `list_undecomposed` is spliced with `viewer`. This path once bypassed the
-    // redaction layer entirely — a finding fixed by adding a second pass; the
-    // durable fix is that the read itself filters, so there is no second pass
-    // left to forget.
-    //
-    // Labels: one batched, viewer-spliced read over the page, as `query_claims`
-    // does — not a hardcoded `[]` (drain unit U008, backlog `1e6efd2d`
-    // residual).
-    let ids: Vec<uuid::Uuid> = claims.iter().map(|c| c.id.as_uuid()).collect();
-    let labels_map = ClaimRepository::labels_by_ids(&mut *conn, viewer, &ids)
-        .await
-        .map_err(internal_error)?;
-
-    // `looks_atomic`: the same heuristic `decompose_claims` skips on, so an
-    // agent can tell the terminal-by-policy rows (U073, backlog `5e1debbc`)
-    // from the ones the CLI will actually decompose. Computed per row, not
-    // filtered: dropping rows after the LIMIT would break offset paging.
-    let results: Vec<crate::types::UndecomposedClaimResponse> = claims
-        .into_iter()
-        .map(|c| {
-            let id = c.id.as_uuid();
-            let looks_atomic = epigraph_core::atomicity::looks_atomic(&c.content);
-            // Advisory conjunct count (backlog `72850d43`): reported next to
-            // `looks_atomic`, never used to filter or to override it. The
-            // count is `conjunct_screen`'s, the one canonical count every
-            // surface reports (backlog `74580d03`), so this row and
-            // `screen_claim_atomicity` cannot disagree on the same text.
-            // `conjunct_estimate`'s own rules ride along as diagnostic
-            // signals only.
-            let count = epigraph_core::atomicity::conjunct_screen(&c.content).conjunct_count;
-            let signals = epigraph_core::atomicity::conjunct_estimate(&c.content).signals;
-            let claim = ClaimResponse {
-                id: id.to_string(),
-                content: c.content.clone(),
-                truth_value: c.truth_value.value(),
-                agent_id: c.agent_id.as_uuid().to_string(),
-                content_hash: ContentHasher::to_hex(&c.content_hash),
-                created_at: c.created_at.to_rfc3339(),
-                labels: labels_map.get(&id).cloned().unwrap_or_default(),
-                // True by `list_undecomposed`'s `COALESCE(is_current, true) =
-                // true` predicate — no superseded row reaches this map.
-                is_current: true,
-                // A current claim that replaced another DOES carry a link;
-                // `list_undecomposed` projects and post-fixes it.
-                supersedes: c.supersedes.map(|s| s.as_uuid().to_string()),
-                belief_score: None,
-            };
-            crate::types::UndecomposedClaimResponse {
-                claim,
-                looks_atomic,
-                conjunct_estimate: count,
-                conjunct_signals: signals,
-            }
-        })
-        .collect();
-
-    Ok(results)
 }
 
 #[cfg(test)]

@@ -28,6 +28,27 @@
 //! ceremony state (which the request DSN can write); a first passkey's
 //! maintenance enrollment has no anchor and is always attested.
 //!
+//! An anchored enrollment takes TWO ceremonies (backlog 904b99cb, e4dda9cb;
+//! migration 387). The act's confirmation commits to the person and the
+//! label, not to a credential, so the finish does not record the registered
+//! credential: it holds it PENDING on the enrollment (202, with a
+//! fingerprint), and refuses any other registration on the same enrollment
+//! from then on (409 `passkey_pending`). The anchor (the passkey that
+//! confirmed the act, and only it) then asserts at
+//! `/elevate/enroll/:id/anchor/challenge` and `/anchor/finish` over
+//! `epigraph_passkey::anchor_challenge` of the enrollment id, the pending
+//! credential's id and public key, and a stored server nonce; the challenge
+//! is recomputed from the rows at the finish, the anchor must still anchor
+//! the enrollment, and only then does migration 387's admit definer record
+//! the pending credential (from its stored columns) with the assertion as
+//! evidence. As for the ticket and act confirmations below, the anchor's
+//! signature counter is the definer's to check (under the anchor's row
+//! lock): a counter that did not advance is refused (403
+//! `counter_regressed`) with a `platform.passkey_counter_regressed` row, and
+//! the credential stays pending. A pending credential is in no `person_authenticators` row, so it
+//! elevates and confirms nothing. The page shows the pending credential's
+//! fingerprint on both devices.
+//!
 //! # Elevation: `/elevate/:ticket`
 //!
 //! `POST /api/v1/elevation/tickets` (`routes/elevation.rs`) opens a ticket for
@@ -113,8 +134,8 @@
 // UNSCOPED-POOL-EXEMPT: Pre-authentication. The ceremony pages are anonymous by
 // design (the enrollment or ticket id and the authenticator are their
 // credentials), so no principal exists to stamp a connection from; each site
-// calls one of migration 124's, 125's, 130's or 200's ceremony definers keyed by
-// that id, which need no stamp.
+// calls one of migration 124's, 125's, 130's, 200's or 387's ceremony definers
+// keyed by that id, which need no stamp.
 
 use std::sync::Arc;
 
@@ -130,15 +151,15 @@ use base64::Engine as _;
 use epigraph_db::{
     record_standing_refusal, ActConfirmation, AdminActCeremony, AssertedCredential, CeremonyAct,
     CeremonyEnrollment, CeremonyTicket, Confirmation, DbError, ElevationCeremony, EnrollmentAnchor,
-    PasskeyCeremony, StandingCeremony, TicketPasskey, VerifiedPasskey,
+    PasskeyCeremony, PendingEnrollment, StandingCeremony, TicketPasskey, VerifiedPasskey,
 };
 // The ceremony definers' refusals each route answers itself (migrations
 // 124, 125, 130), recognised through the refusal-code registry.
 use epigraph_db::refusal_codes::{route_code, ELV01, ELV03, ELV04, ELV06, ELV08};
 use epigraph_passkey::{
     act_challenge as act_challenge_of, ActAnchor, AuthenticationState, LineagePasskey,
-    PasskeyError, Passkeys, RegistrationState, StandingAnchor, StandingRefusal, StoredPasskey,
-    ACT_NONCE_LEN,
+    PasskeyError, Passkeys, PendingCredential, RegistrationState, StandingAnchor, StandingRefusal,
+    StoredPasskey, ACT_NONCE_LEN, ANCHOR_NONCE_LEN,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -439,12 +460,44 @@ fn user_name(e: &CeremonyEnrollment) -> String {
         .map_or_else(|| "EpiGraph operator".to_string(), str::to_string)
 }
 
-/// The enrollment page.
-fn render_page(id: Uuid, e: &CeremonyEnrollment) -> String {
+/// The enrollment page. With no credential pending it registers one (and,
+/// on the anchored path, then runs the anchor confirmation in the
+/// `anchor-step` section the script reveals); with one pending (`pending`,
+/// its fingerprint) it shows that fingerprint and runs only the anchor
+/// confirmation.
+fn render_page(id: Uuid, e: &CeremonyEnrollment, pending: Option<&str>) -> String {
     let label = e
         .label
         .as_deref()
         .map_or_else(|| "(none)".to_string(), html_escape);
+    let (title, intro, fingerprint, register, anchor_hidden) = match pending {
+        None => (
+            "Register a passkey",
+            "<p>An operator opened this enrollment. Registering adds a passkey for the\n\
+             principal below, which elevation and administrative confirmations will ask\n\
+             for. Your authenticator will ask you to verify yourself (PIN or biometric).</p>\n\
+             <p>Only continue if you expected this, on the device that holds your\n\
+             authenticator.</p>",
+            String::new(),
+            "<button id=\"register\" type=\"button\">Register passkey</button>\n",
+            " hidden",
+        ),
+        Some(fp) => (
+            "Confirm a pending passkey",
+            "<p>A new passkey was registered on this enrollment and is PENDING: it is\n\
+             added only when the passkey that confirmed the <code>passkey.register</code>\n\
+             act confirms this exact credential. Confirm only if the fingerprint below\n\
+             is the one the device you registered on showed. If you did not register a\n\
+             passkey here, or the fingerprints differ, do not confirm: let this\n\
+             enrollment expire and ask the operator for a new one.</p>",
+            format!(
+                "<dt>Fingerprint</dt><dd><code>{}</code></dd>\n",
+                html_escape(fp)
+            ),
+            "",
+            "",
+        ),
+    };
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -452,24 +505,24 @@ fn render_page(id: Uuid, e: &CeremonyEnrollment) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Register a passkey</title>
+<title>{title}</title>
 <link rel="stylesheet" href="{css}">
 </head>
 <body>
 <main id="ceremony" data-enrollment="{id}">
-<h1>Register a passkey</h1>
-<p>An operator opened this enrollment. Registering adds a passkey for the
-principal below, which elevation and administrative confirmations will ask
-for. Your authenticator will ask you to verify yourself (PIN or biometric).</p>
+<h1>{title}</h1>
+{intro}
 <dl>
 <dt>Principal</dt><dd><code>{person}</code></dd>
 <dt>Reason</dt><dd id="reason">{reason}</dd>
 <dt>Passkey name</dt><dd>{label}</dd>
 <dt>Expires</dt><dd>{expires}</dd>
-</dl>
-<p>Only continue if you expected this, on the device that holds your
-authenticator.</p>
-<button id="register" type="button">Register passkey</button>
+{fingerprint}</dl>
+{register}<section id="anchor-step"{anchor_hidden}>
+<h2>Confirm it with the passkey that confirmed the act</h2>
+<p>Pending credential: <code id="fingerprint">{pending_fp}</code></p>
+<button id="confirm" type="button">Confirm with my existing passkey</button>
+</section>
 <p id="status" role="status" aria-live="polite"></p>
 </main>
 <script src="{js}"></script>
@@ -483,6 +536,54 @@ authenticator.</p>
         reason = html_escape(&e.reason),
         label = label,
         expires = e.expires_at.format("%Y-%m-%d %H:%M:%S UTC"),
+        pending_fp = pending.map(html_escape).unwrap_or_default(),
+    )
+}
+
+/// The PENDING credential of the live enrollment `id`, if it holds one
+/// (migration 387).
+async fn pending_of(
+    state: &AppState,
+    id: Uuid,
+) -> Result<Option<PendingEnrollment>, Box<Response>> {
+    let mut conn = state
+        .db_pool
+        .acquire()
+        .await
+        .map_err(|e| Box::new(internal("acquire", &e)))?;
+    PasskeyCeremony::pending(&mut conn, id)
+        .await
+        .map_err(|e| Box::new(internal("read the enrollment's pending credential", &e)))
+}
+
+fn pending_credential(p: &PendingEnrollment) -> PendingCredential {
+    PendingCredential {
+        credential_id: p.credential_id.clone(),
+        passkey: p.passkey.clone(),
+    }
+}
+
+/// A credential is already pending on the enrollment: no other registers on
+/// the same link (backlog 904b99cb).
+fn passkey_pending() -> Response {
+    json_error(
+        StatusCode::CONFLICT,
+        "passkey_pending",
+        "a passkey is already pending on this enrollment, and no other passkey registers on it. \
+         If you did not register it, do not confirm it: let this enrollment expire and ask the \
+         operator for a new one",
+    )
+}
+
+/// The enrollment's act no longer anchors it (the anchored setting is off,
+/// the anchor was revoked, or its attestation is no longer trusted): a
+/// pending credential can no longer be admitted.
+fn anchor_unavailable() -> Response {
+    json_error(
+        StatusCode::CONFLICT,
+        "anchor_refused",
+        "the passkey.register act no longer anchors this enrollment, so its pending passkey \
+         cannot be admitted; propose and confirm a new passkey.register act",
     )
 }
 
@@ -495,7 +596,19 @@ pub async fn enroll_page(State(state): State<AppState>, Path(id): Path<Uuid>) ->
         Ok(e) => e,
         Err(resp) => return *resp,
     };
-    let mut resp = (StatusCode::OK, render_page(id, &e)).into_response();
+    let pending = match pending_of(&state, id).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let fingerprint = match pending
+        .as_ref()
+        .map(|p| pending_credential(p).fingerprint())
+    {
+        None => None,
+        Some(Ok(fp)) => Some(fp),
+        Some(Err(err)) => return internal("read the pending credential", &err),
+    };
+    let mut resp = (StatusCode::OK, render_page(id, &e, fingerprint.as_deref())).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
@@ -512,6 +625,11 @@ pub async fn enroll_challenge(State(state): State<AppState>, Path(id): Path<Uuid
         Ok(e) => e,
         Err(resp) => return *resp,
     };
+    match pending_of(&state, id).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return passkey_pending(),
+        Err(resp) => return *resp,
+    }
     let anchor = match anchored(&state, &rp, id).await {
         Ok(a) => a,
         Err(resp) => return *resp,
@@ -533,12 +651,20 @@ pub async fn enroll_challenge(State(state): State<AppState>, Path(id): Path<Uuid
     match PasskeyCeremony::store_challenge(&mut conn, id, &ceremony.to_json()).await {
         Ok(()) => harden((StatusCode::OK, Json(options)).into_response()),
         Err(err) if route_code(&err) == Some(ELV04) => not_live(),
+        // A credential became pending since the read above (migration 387's
+        // guard freezes the registration challenge then).
+        Err(err) if route_code(&err) == Some(ELV03) => passkey_pending(),
         Err(err) => internal("store the challenge", &err),
     }
 }
 
 /// `POST /elevate/enroll/:id/finish`: verify the authenticator's response and
-/// record the passkey.
+/// record the passkey. On the ANCHORED path the credential is not recorded
+/// as a passkey: it is held PENDING on the enrollment (202, with its
+/// fingerprint) until the anchor confirms it
+/// ([`enroll_anchor_challenge`], [`enroll_anchor_finish`]); a credential
+/// already pending refuses every other registration on the same enrollment
+/// (409 `passkey_pending`).
 pub async fn enroll_finish(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -551,6 +677,11 @@ pub async fn enroll_finish(
         Ok(e) => e,
         Err(resp) => return *resp,
     };
+    match pending_of(&state, id).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return passkey_pending(),
+        Err(resp) => return *resp,
+    }
     let Some(stored) = e.challenge_state.clone() else {
         return json_error(
             StatusCode::CONFLICT,
@@ -616,6 +747,56 @@ pub async fn enroll_finish(
         user_verified: registered.user_verified,
         backup_eligible: registered.backup_eligible,
     };
+    if anchor.is_some() {
+        // The anchored path: held PENDING, admitted only by the anchor's
+        // confirmation of this credential.
+        let fingerprint = match (PendingCredential {
+            credential_id: registered.credential_id.clone(),
+            passkey: registered.passkey.clone(),
+        })
+        .fingerprint()
+        {
+            Ok(fp) => fp,
+            Err(err) => return internal("fingerprint the registered credential", &err),
+        };
+        return match PasskeyCeremony::store_pending(&mut conn, id, verified).await {
+            Ok(()) => {
+                tracing::info!(
+                    target: "elevate.enroll",
+                    enrollment = %id,
+                    format = %registered.attestation_format,
+                    fingerprint = %fingerprint,
+                    "anchored registration held pending; awaiting the anchor's confirmation"
+                );
+                harden(
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "status": "pending_anchor",
+                            "fingerprint": fingerprint,
+                            "attestation_format": registered.attestation_format,
+                            "anchored_by": anchored_by,
+                            "detail": "registered and held pending: confirm it with the passkey \
+                                       that confirmed the passkey.register act, on this page or \
+                                       by opening this enrollment's link on that passkey's \
+                                       device, before the enrollment expires",
+                        })),
+                    )
+                        .into_response(),
+                )
+            }
+            Err(DbError::DuplicateKey { .. }) => json_error(
+                StatusCode::CONFLICT,
+                "credential_already_registered",
+                "this authenticator credential is already registered",
+            ),
+            Err(err) => match route_code(&err) {
+                Some(ELV04) => not_live(),
+                Some(ELV03) => passkey_pending(),
+                _ => internal("hold the passkey pending", &err),
+            },
+        };
+    }
     match PasskeyCeremony::complete(&mut conn, id, verified).await {
         Ok(passkey_id) => {
             tracing::info!(
@@ -657,6 +838,210 @@ pub async fn enroll_finish(
                 "the principal of this enrollment may no longer hold a passkey",
             ),
             _ => internal("record the passkey", &err),
+        },
+    }
+}
+
+/// `POST /elevate/enroll/:id/anchor/challenge`: start (or restart) the
+/// ANCHOR CONFIRMATION of the credential pending on the enrollment (backlog
+/// e4dda9cb). Only the anchor (the passkey that confirmed the enrollment's
+/// `passkey.register` act) is allowed; the challenge commits to the
+/// enrollment id, the pending credential's id and public key, and a fresh
+/// server nonce (`epigraph_passkey::anchor_challenge`); user verification is
+/// required. The anchor must still anchor the enrollment
+/// (`Passkeys::check_anchor`, re-run here).
+pub async fn enroll_anchor_challenge(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let Some(rp) = passkeys(&state) else {
+        return not_configured();
+    };
+    if let Err(resp) = live(&state, id).await {
+        return *resp;
+    }
+    let pending = match pending_of(&state, id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return no_pending_passkey(),
+        Err(resp) => return *resp,
+    };
+    let Some(anchor) = (match anchored(&state, &rp, id).await {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    }) else {
+        return anchor_unavailable();
+    };
+    let nonce: [u8; ANCHOR_NONCE_LEN] = rand::random();
+    let (options, ceremony) =
+        match rp.start_anchor_confirmation(id, &anchor, &pending_credential(&pending), &nonce) {
+            Ok(v) => v,
+            Err(PasskeyError::Anchor(_) | PasskeyError::Config(_)) => return anchor_unavailable(),
+            Err(err) => return internal("start the anchor confirmation", &err),
+        };
+    let mut conn = match state.db_pool.acquire().await {
+        Ok(c) => c,
+        Err(err) => return internal("acquire", &err),
+    };
+    match PasskeyCeremony::store_anchor_challenge(&mut conn, id, &ceremony).await {
+        Ok(()) => harden((StatusCode::OK, Json(options)).into_response()),
+        Err(err) if route_code(&err) == Some(ELV04) => not_live(),
+        Err(err) => internal("store the anchor challenge", &err),
+    }
+}
+
+/// No credential is pending on the enrollment: nothing for an anchor to
+/// confirm.
+fn no_pending_passkey() -> Response {
+    json_error(
+        StatusCode::CONFLICT,
+        "no_pending_passkey",
+        "no passkey is pending on this enrollment; register one first",
+    )
+}
+
+/// `POST /elevate/enroll/:id/anchor/finish`: verify the anchor's assertion
+/// over the challenge RECOMPUTED from the enrollment id, the credential
+/// pending on it NOW and the stored nonce
+/// (`Passkeys::finish_anchor_confirmation`: by the anchor, with user
+/// verification), then admit the pending credential through migration 387's
+/// definer, which checks the anchor's counter under its row lock (a counter
+/// that did not advance: 403 `counter_regressed`, audited, nothing
+/// admitted), records the credential from the pending columns and keeps the
+/// assertion, and the anchor state (nonce) it
+/// was verified against, as evidence. Answers as the
+/// one-ceremony finish did (`passkey_id`, `aaguid`, `attestation_format`,
+/// `anchored_by`).
+pub async fn enroll_anchor_finish(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Response {
+    let Some(rp) = passkeys(&state) else {
+        return not_configured();
+    };
+    if let Err(resp) = live(&state, id).await {
+        return *resp;
+    }
+    let pending = match pending_of(&state, id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return no_pending_passkey(),
+        Err(resp) => return *resp,
+    };
+    let Some(stored) = pending.anchor_challenge_state.clone() else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "no_ceremony_started",
+            "request an anchor challenge for this enrollment first",
+        );
+    };
+    let response: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "malformed_response",
+                err.to_string(),
+            )
+        }
+    };
+    let Some(anchor) = (match anchored(&state, &rp, id).await {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    }) else {
+        return anchor_unavailable();
+    };
+    let a = match rp.finish_anchor_confirmation(
+        id,
+        &anchor,
+        &pending_credential(&pending),
+        &stored,
+        &response,
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            tracing::warn!(
+                target: "elevate.enroll",
+                enrollment = %id,
+                act = %anchor.act_id,
+                error = %err,
+                "anchor confirmation refused"
+            );
+            let (status, code) = match err {
+                PasskeyError::Anchor(_) | PasskeyError::Config(_) => {
+                    return anchor_unavailable();
+                }
+                PasskeyError::NotTheAnchor(_) => (StatusCode::FORBIDDEN, "not_the_anchor"),
+                PasskeyError::UserNotVerified => (StatusCode::BAD_REQUEST, "user_not_verified"),
+                PasskeyError::State(_) => (StatusCode::BAD_REQUEST, "ceremony_state_unusable"),
+                PasskeyError::Malformed { .. } => (StatusCode::BAD_REQUEST, "malformed_response"),
+                _ => (StatusCode::BAD_REQUEST, "assertion_refused"),
+            };
+            return json_error(status, code, err.to_string());
+        }
+    };
+    let mut conn = match state.db_pool.acquire().await {
+        Ok(c) => c,
+        Err(err) => return internal("acquire", &err),
+    };
+    // The state verified against is recorded with the admission (its nonce
+    // recomputes the challenge): the stored one may be replaced by a new
+    // anchor challenge before the admit, and the undo drops it.
+    match PasskeyCeremony::admit(&mut conn, id, i64::from(a.counter), &a.evidence, &stored).await {
+        Ok(None) => {
+            // The definer refused the anchor's counter (it did not advance:
+            // a cloned anchor, or a race with another use) and audited it.
+            tracing::warn!(
+                target: "elevate.enroll",
+                enrollment = %id,
+                act = %anchor.act_id,
+                counter = a.counter,
+                "anchor confirmation refused: the anchor's signature counter did not advance"
+            );
+            json_error(
+                StatusCode::FORBIDDEN,
+                "counter_regressed",
+                "the anchor's signature counter did not advance; the passkey stays pending",
+            )
+        }
+        Ok(Some(passkey_id)) => {
+            // As the one-ceremony finish answered: the act a `none` passkey
+            // holds through; one recorded attested stands on its own.
+            let anchored_by = (pending.attestation_format == "none").then_some(anchor.act_id);
+            tracing::info!(
+                target: "elevate.enroll",
+                enrollment = %id,
+                passkey = %passkey_id,
+                aaguid = %pending.aaguid,
+                format = %pending.attestation_format,
+                anchored_by = ?anchored_by,
+                "pending passkey admitted on its anchor's confirmation"
+            );
+            harden(
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "passkey_id": passkey_id,
+                        "aaguid": pending.aaguid,
+                        "attestation_format": pending.attestation_format,
+                        "anchored_by": anchored_by,
+                    })),
+                )
+                    .into_response(),
+            )
+        }
+        Err(DbError::DuplicateKey { .. }) => json_error(
+            StatusCode::CONFLICT,
+            "credential_already_registered",
+            "this authenticator credential is already registered",
+        ),
+        Err(err) => match route_code(&err) {
+            Some(ELV04) => not_live(),
+            Some(ELV01) => json_error(
+                StatusCode::FORBIDDEN,
+                "subject_not_eligible",
+                "the principal of this enrollment may no longer hold a passkey",
+            ),
+            _ => internal("admit the pending passkey", &err),
         },
     }
 }

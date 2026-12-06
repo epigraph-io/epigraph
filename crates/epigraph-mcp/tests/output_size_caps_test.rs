@@ -79,6 +79,8 @@ async fn get_provenance_bounds_nodes_and_content_by_default(pool: PgPool) {
         &viewer,
         GetProvenanceParams {
             claim_id: target.to_string(),
+            shape: None,
+            relationships: None,
             // NOTHING supplied: this is the defaults-only path, the one the
             // failing enrichment workflow actually took.
             max_depth: None,
@@ -178,6 +180,8 @@ async fn get_provenance_bounds_nodes_and_content_by_default(pool: PgPool) {
         &viewer,
         GetProvenanceParams {
             claim_id: target.to_string(),
+            shape: None,
+            relationships: None,
             max_depth: Some(1),
             max_nodes: Some(PARENTS + 1),
             max_content_chars: Some(CONTENT_CHARS + 10),
@@ -292,6 +296,8 @@ async fn get_provenance_bounds_total_output_when_evidence_dense(pool: PgPool) {
             &viewer,
             GetProvenanceParams {
                 claim_id: target.to_string(),
+                shape: None,
+                relationships: None,
                 max_depth: None,
                 max_nodes: None,
                 max_content_chars: None,
@@ -458,6 +464,8 @@ async fn get_provenance_bounds_total_output_when_evidence_dense(pool: PgPool) {
             &viewer,
             GetProvenanceParams {
                 claim_id: parents[0].to_string(),
+                shape: None,
+                relationships: None,
                 max_depth: None,
                 max_nodes: None,
                 max_content_chars: None,
@@ -525,6 +533,8 @@ async fn get_provenance_reports_untruncated_when_the_lineage_fits(pool: PgPool) 
         &viewer,
         GetProvenanceParams {
             claim_id: target.to_string(),
+            shape: None,
+            relationships: None,
             max_depth: None,
             max_nodes: None,
             max_content_chars: None,
@@ -951,6 +961,8 @@ async fn get_provenance_truncated_is_exact_at_max_depth(pool: PgPool) {
                 viewer,
                 GetProvenanceParams {
                     claim_id: target.to_string(),
+                    shape: None,
+                    relationships: None,
                     max_depth: Some(CUT),
                     max_nodes: None,
                     max_content_chars: None,

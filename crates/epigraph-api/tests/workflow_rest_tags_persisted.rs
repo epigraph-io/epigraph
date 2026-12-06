@@ -194,6 +194,7 @@ async fn rest_ingest_and_read_metadata(
             extraction,
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         }),
     )
     .await

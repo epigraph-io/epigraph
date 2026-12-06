@@ -67,24 +67,21 @@
 //!
 //! # The third register: unstamped raw-pool TRANSACTIONS that write edges
 //!
-//! `crud.rs::promote_staged_edges` (claims:admin) left the second register
-//! (backlog `dae795f8`) when its two raw `INSERT INTO edges` statements became
-//! one `EdgeRepository::create_signed_conn` per staged row, each on a SAVEPOINT
-//! of one transaction. That transaction is still begun on `state.db_pool`
-//! with no principal stamped, so every copy lands world-owned exactly as
-//! before: the copies are SIGNED now, not STAMPED. The [`UNSTAMPED`] scanner
-//! does not see it (its executor is the savepoint handle `&mut sp`, not the
-//! raw pool), so it is named in [`UNSTAMPED_TRANSACTIONS`], and
+//! A handler that writes edges through `EdgeRepository` on a SAVEPOINT (or
+//! `&mut *tx`) of a transaction begun on `state.db_pool` with no principal
+//! stamped is invisible to the [`UNSTAMPED`] scanner (its executor is the
+//! savepoint handle, not the raw pool), so it is named in
+//! [`UNSTAMPED_TRANSACTIONS`], and
 //! [`the_unstamped_edge_transactions_are_still_unstamped`] checks each named
 //! handler still begins its transaction on the raw pool and still writes
 //! through `EdgeRepository`. Delete a row when its handler is stamped.
 //!
-//! | file | handler | endpoints -> relationship | executor | in migration 120's scope |
-//! |---|---|---|---|---|
-//! | crud.rs | promote_staged_edges (claims:admin) | any staged pair (one signed insert per row) | a savepoint of a `state.db_pool` transaction | when the staged pair is claim/evidence at both ends |
-//!
-//! `no_unscoped_pool.rs`'s per-file count for `routes/crud.rs` counts the same
-//! raw-pool `begin()`.
+//! The register is EMPTY. Its one row was `crud.rs::promote_staged_edges`
+//! (claims:admin), which copied each approved `edges_staging` row into
+//! `edges` with one `EdgeRepository::create_signed_conn` per row on a
+//! savepoint of one `state.db_pool` transaction (backlog `dae795f8`): signed,
+//! never stamped, so every copy landed world-owned. The handler and its route
+//! `POST /api/v1/edges-staging/promote` were removed (backlog b8f4cb10).
 //!
 //! # What this file does NOT see
 //!
@@ -209,7 +206,9 @@ const RAW_INSERTS: &[(&str, usize)] = &[];
 /// derived from a transaction begun on the UNSTAMPED raw pool (a savepoint, a
 /// `&mut *tx`), which [`UNSTAMPED`]'s executor scan cannot see. Per (file,
 /// handler). Delete a row when its handler moves onto a stamped transaction.
-const UNSTAMPED_TRANSACTIONS: &[(&str, &str)] = &[("crud.rs", "promote_staged_edges")];
+/// Empty since `crud.rs::promote_staged_edges` was removed with its route
+/// (backlog b8f4cb10).
+const UNSTAMPED_TRANSACTIONS: &[(&str, &str)] = &[];
 
 /// Whether `line` (trimmed) opens with a test-gating `cfg` attribute.
 fn is_cfg_test(line: &str) -> bool {

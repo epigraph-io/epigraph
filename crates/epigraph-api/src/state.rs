@@ -20,7 +20,6 @@ use epigraph_core::Claim;
 use epigraph_embeddings::EmbeddingService;
 use epigraph_engine::{DatabasePropagator, PropagationConfig, PropagationOrchestrator};
 use epigraph_events::EventBus;
-use epigraph_interfaces::PolicyGate;
 use serde::{Deserialize, Serialize};
 
 /// Thread-safe propagation orchestrator type alias
@@ -244,13 +243,6 @@ pub async fn hydrate_webhook_store(
 /// When present, it provides real vector embeddings for semantic search.
 /// When absent, semantic search falls back to mock embeddings.
 pub type SharedEmbeddingService = Arc<dyn EmbeddingService>;
-
-/// Thread-safe write-authorization gate.
-///
-/// Defaults to [`epigraph_authz::GroupPolicyGate`] — **fail-closed**. Before
-/// PR-11 this defaulted to an allow-all no-op that nothing ever called;
-/// `with_policy_gate` replaces it for a deployment with its own policy.
-pub type SharedPolicyGate = Arc<dyn PolicyGate>;
 
 /// Application state shared across all request handlers
 #[derive(Clone)]
@@ -478,20 +470,6 @@ pub struct AppState {
     ///
     /// Stored once at startup via `Arc` to avoid recreating per request.
     pub jwt_config: Arc<crate::oauth::JwtConfig>,
-    /// Write-authorization gate.
-    ///
-    /// Defaults to [`epigraph_authz::GroupPolicyGate`], which denies unless the
-    /// principal owns the resource or holds `admin`/`writer` in its owning
-    /// group. `with_policy_gate` replaces it.
-    ///
-    /// **No handler consults it at present.** Its only callers were the
-    /// ownership routes (`assign_ownership` / `update_partition`), which PR-14
-    /// deleted together with their route file. The field is assigned in every
-    /// constructor and by `with_policy_gate`, and read only by this file's
-    /// `extension_wiring_tests`; write authorization on the request path is
-    /// row security plus each handler's own checks.
-    pub policy_gate: SharedPolicyGate,
-
     /// External identity provider registry. Built once at startup from `providers.toml`.
     /// Empty by default — server still works for agent/service auth and existing tokens,
     /// but external `grant_type=*` requests return 400 unsupported_grant_type.
@@ -1406,7 +1384,6 @@ impl AppState {
             webhook_store: Arc::new(RwLock::new(HashMap::new())),
             webhook_egress: epigraph_jobs::egress::EgressGuard::system(),
             jwt_config: Self::default_jwt_config(),
-            policy_gate: Arc::new(epigraph_authz::GroupPolicyGate::new()),
             providers: Arc::new(ProviderRegistry::empty()),
             oauth_redirect_origins: crate::oauth::redirect::RedirectOrigins::default(),
             assertion_v1: crate::oauth::assertion::AssertionV1Policy::Accept,
@@ -1468,7 +1445,6 @@ impl AppState {
             webhook_store: Arc::new(RwLock::new(HashMap::new())),
             webhook_egress: epigraph_jobs::egress::EgressGuard::system(),
             jwt_config: Self::default_jwt_config(),
-            policy_gate: Arc::new(epigraph_authz::GroupPolicyGate::new()),
             providers: Arc::new(ProviderRegistry::empty()),
             oauth_redirect_origins: crate::oauth::redirect::RedirectOrigins::default(),
             assertion_v1: crate::oauth::assertion::AssertionV1Policy::Accept,
@@ -1962,7 +1938,8 @@ impl AppState {
     /// policy"): every failure is warned and reported as `false`, never
     /// returned, because a failed embed must not unwind a committed claim.
     ///
-    /// `false` also when no embedding service is configured.
+    /// `false` also when no embedding service is configured, or when its
+    /// provider does not own `claims.embedding`.
     #[cfg(feature = "db")]
     pub async fn embed_claim_as(
         &self,
@@ -1971,8 +1948,11 @@ impl AppState {
         text: &str,
         handler: &'static str,
     ) -> bool {
-        let Some(embedder) = self.embedding_service() else {
-            tracing::debug!(claim_id = %claim_id, handler, "embedding_service not configured; skipping embed");
+        // The storing accessor (backlog 211bd623): a non-owning provider makes
+        // no provider call, where `store_claim_embedding_as` would refuse its
+        // vector anyway.
+        let Some(embedder) = self.storing_embedding_service() else {
+            tracing::debug!(claim_id = %claim_id, handler, "no embedding service that may store claim vectors; skipping embed");
             return false;
         };
         let embedding = match embedder.generate(text).await {
@@ -2060,7 +2040,6 @@ impl AppState {
             webhook_store: Arc::new(RwLock::new(HashMap::new())),
             webhook_egress: epigraph_jobs::egress::EgressGuard::system(),
             jwt_config: Self::default_jwt_config(),
-            policy_gate: Arc::new(epigraph_authz::GroupPolicyGate::new()),
             providers: Arc::new(ProviderRegistry::empty()),
             oauth_redirect_origins: crate::oauth::redirect::RedirectOrigins::default(),
             assertion_v1: crate::oauth::assertion::AssertionV1Policy::Accept,
@@ -2111,7 +2090,6 @@ impl AppState {
             webhook_store: Arc::new(RwLock::new(HashMap::new())),
             webhook_egress: epigraph_jobs::egress::EgressGuard::system(),
             jwt_config: Self::default_jwt_config(),
-            policy_gate: Arc::new(epigraph_authz::GroupPolicyGate::new()),
             providers: Arc::new(ProviderRegistry::empty()),
             oauth_redirect_origins: crate::oauth::redirect::RedirectOrigins::default(),
             assertion_v1: crate::oauth::assertion::AssertionV1Policy::Accept,
@@ -2850,17 +2828,6 @@ impl AppState {
         self
     }
 
-    /// Inject a deployment's own policy gate (builder pattern).
-    ///
-    /// Replaces the default [`epigraph_authz::GroupPolicyGate`] with a
-    /// deployment's own implementation.
-    /// Must be called at startup before the router is created.
-    #[must_use]
-    pub fn with_policy_gate(mut self, gate: SharedPolicyGate) -> Self {
-        self.policy_gate = gate;
-        self
-    }
-
     /// Set the extra OAuth redirect origins; see
     /// [`Self::oauth_redirect_origins`].
     #[must_use]
@@ -2940,104 +2907,6 @@ impl Default for ApiConfig {
             // say so with EPIGRAPH_ALLOW_ALL_IDENTITIES=true.
             allow_all_identities: false,
         }
-    }
-}
-
-/// PR-11's second acceptance criterion: *a fresh `AppState` denies by default*.
-///
-/// Before PR-11 this module held `appstate_accepts_noop_providers`, which
-/// asserted the three `Shared*` aliases were `Send + Sync` by constructing a
-/// no-op for each. Two of the three traits are gone; the surviving one changed
-/// from a compile-only assertion to a behavioural one, because "the field
-/// accepts a trait object" was exactly the property that was true while the
-/// gate was never called.
-///
-/// # Why this does not build an `AppState`
-///
-/// Every `AppState` constructor needs a live `PgPool` (or, in the no-db arm,
-/// the whole set of embedding/event/challenge services). What is under test is
-/// the *default the constructors install*, and all four install the identical
-/// expression `Arc::new(epigraph_authz::GroupPolicyGate::new())`. Asserting
-/// against that value directly keeps this a unit test;
-/// [`the_default_gate_is_installed_at_every_constructor`] pins that the four
-/// sites and the value here have not drifted apart, by reading this file.
-#[cfg(test)]
-mod extension_wiring_tests {
-    use super::SharedPolicyGate;
-    use epigraph_interfaces::{Action, Principal, ResourceKind, ResourceRef};
-    use std::sync::Arc;
-    use uuid::Uuid;
-
-    /// The value every `AppState` constructor assigns to `policy_gate`.
-    fn default_gate() -> SharedPolicyGate {
-        Arc::new(epigraph_authz::GroupPolicyGate::new())
-    }
-
-    #[tokio::test]
-    async fn a_fresh_appstates_gate_denies_a_principal_with_no_writable_group() {
-        let decision = default_gate()
-            .authorize(
-                &Principal::without_groups(Uuid::new_v4()),
-                &Action::Create,
-                &ResourceRef::new(ResourceKind::Claim, Uuid::new_v4())
-                    .owned_by_group(Uuid::new_v4()),
-            )
-            .await;
-        assert!(!decision.is_allowed(), "got {decision:?}");
-    }
-
-    /// The undeclared-resource case, at the state layer: a write whose resource
-    /// names no owner at all is refused rather than waved through.
-    #[tokio::test]
-    async fn a_fresh_appstates_gate_denies_an_undeclared_resource() {
-        let group = Uuid::new_v4();
-        let decision = default_gate()
-            .authorize(
-                &Principal::new(Uuid::new_v4(), vec![group]),
-                &Action::Create,
-                &ResourceRef::new(ResourceKind::Claim, Uuid::new_v4()),
-            )
-            .await;
-        assert!(!decision.is_allowed(), "got {decision:?}");
-    }
-
-    #[tokio::test]
-    async fn a_fresh_appstates_gate_allows_a_group_writer() {
-        let group = Uuid::new_v4();
-        let decision = default_gate()
-            .authorize(
-                &Principal::new(Uuid::new_v4(), vec![group]),
-                &Action::Create,
-                &ResourceRef::new(ResourceKind::Claim, Uuid::new_v4()).owned_by_group(group),
-            )
-            .await;
-        assert!(decision.is_allowed(), "got {decision:?}");
-    }
-
-    /// Four assignment sites cover six public entry points: `AppState::new`
-    /// (db) and `with_scoped_pool` delegate to `with_db` rather than assigning
-    /// their own. Counting the literal is how the three tests above stay
-    /// connected to the constructors they claim to describe — a fifth
-    /// constructor that installed something else would show up here. (The
-    /// two request-signing-middleware constructors were deleted with that
-    /// middleware, backlog 67f71b76.)
-    #[test]
-    fn the_default_gate_is_installed_at_every_constructor() {
-        let src = include_str!("state.rs");
-        // Split so the needle itself is not a fifth occurrence of the thing
-        // being counted.
-        let needle = concat!(
-            "policy_gate: Arc::new(epigraph_authz::",
-            "GroupPolicyGate::new())"
-        );
-        let installs = src.matches(needle).count();
-        assert_eq!(
-            installs, 4,
-            "expected the fail-closed default at all four `policy_gate:` \
-             assignment sites (AppState::new(no-db), with_db, \
-             with_propagation_config, with_db_and_propagation_config), found \
-             {installs}"
-        );
     }
 }
 

@@ -237,8 +237,11 @@ async fn a_stale_theme_cluster_call_is_refused_as_unknown_and_writes_nothing(poo
             message.starts_with(&format!("Unknown or unavailable tool '{tool}'")),
             "{tool}: the routing refusal, not a registered tool's answer: {answer}"
         );
-        assert!(
-            error.get("data").is_none_or(serde_json::Value::is_null),
+        // Every tool error names its kind (`data: {kind, code}`); the routing
+        // refusal carries exactly that and no retirement data.
+        assert_eq!(
+            error.get("data"),
+            Some(&serde_json::json!({"kind": "not_found", "code": null})),
             "{tool}: no retirement data rides on the routing refusal: {answer}"
         );
     }

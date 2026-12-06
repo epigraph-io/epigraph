@@ -23,6 +23,12 @@
 //! `embedding_service()`, the `Mock` arm of its test fails and nothing else.
 //! `workflows.goal_embedding` was already gated (by 211bd623); its test is a
 //! regression pin, verified the same way against `store_workflow`.
+//!
+//! The last two tests are the `claims.embedding` residual of 211bd623:
+//! `evolve_step` handed the query accessor to its store, and
+//! `create_hypothesis` bound its vector into its INSERT unconditionally. Both
+//! `Mock` arms failed on that code (the claim carried a vector) and pass with
+//! `storing_embedding_service()` / `may_store_embeddings()`.
 
 mod common;
 mod viewer_fixture;
@@ -322,6 +328,92 @@ async fn an_added_step_is_embedded_only_from_the_owning_provider(pool: PgPool) {
         assert_eq!(
             embedded, stores,
             "{provider:?}: the added step's claims.embedding"
+        );
+    }
+}
+
+/// `(is_current, embedding IS NOT NULL)` of one claim, on the harness superuser.
+async fn current_and_embedded(pool: &PgPool, claim: Uuid) -> (bool, bool) {
+    sqlx::query_as("SELECT is_current, embedding IS NOT NULL FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("the claim")
+}
+
+/// `POST /api/v1/workflows/steps/:id/evolve` embeds the new step (backlog
+/// 7628ab2c) into `claims.embedding`, so only the owning provider stores it
+/// (backlog 211bd623: the route handed `embedding_service()`, the query
+/// accessor, to its store).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolved_step_is_embedded_only_from_the_owning_provider(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "evolve-gate").await;
+    for (provider, stores) in ARMS {
+        let router = router(&pool, provider).await;
+        let parent = viewer_fixture::seed_group_claim(
+            &pool,
+            agent,
+            group,
+            &format!("G1: grind the sample ({provider:?})"),
+        )
+        .await;
+        let (status, out) = post(
+            &router,
+            &format!("/api/v1/workflows/steps/{parent}/evolve"),
+            agent,
+            &json!({
+                "parent_id": parent,
+                "content": format!("G1 v2 ({provider:?})"),
+                "edge_type": "revises",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{provider:?}: {out}");
+        let step = Uuid::parse_str(out["claim_id"].as_str().expect("claim_id")).expect("uuid");
+        assert_eq!(
+            current_and_embedded(&pool, step).await,
+            (true, stores),
+            "{provider:?}: the evolved step is current; its claims.embedding: {out}"
+        );
+    }
+}
+
+/// `POST /api/v1/hypothesis` writes the hypothesis claim WITH its vector in
+/// one INSERT. The vector still ranks the hypothesis's neighbourhood (a query
+/// use, which any provider may serve), but it is stored in
+/// `claims.embedding` only from the owning provider.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_hypothesis_vector_is_stored_only_from_the_owning_provider(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
+         VALUES ('hypothesis_assessment', ARRAY['true','false'], 'public', \
+                 '00000000-0000-0000-0000-000000000000'::uuid) \
+         ON CONFLICT (name) DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed the hypothesis_assessment frame");
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "hypothesis-gate").await;
+    for (provider, stores) in ARMS {
+        let router = router(&pool, provider).await;
+        let (status, out) = post(
+            &router,
+            "/api/v1/hypothesis",
+            agent,
+            &json!({
+                "statement": format!("HYP provider gate {provider:?} {}", Uuid::new_v4()),
+                "research_question": "does the provider gate hold?",
+                "agent_id": agent.to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{provider:?}: {out}");
+        let claim =
+            Uuid::parse_str(out["hypothesis_id"].as_str().expect("hypothesis_id")).expect("uuid");
+        assert_eq!(
+            current_and_embedded(&pool, claim).await,
+            (true, stores),
+            "{provider:?}: the hypothesis is current; its claims.embedding: {out}"
         );
     }
 }

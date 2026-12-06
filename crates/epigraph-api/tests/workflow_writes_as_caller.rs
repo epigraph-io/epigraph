@@ -257,6 +257,11 @@ impl Via<'_> {
                 if let Some(t) = &tenancy {
                     params["tenancy"] = t.clone();
                 }
+                // This suite's MCP servers embed every text to ONE fixed vector, so every
+                // goal is a 1.0 match of every other: mint each name as asked rather than
+                // land on another lineage (the goal match, backlog 1e56802f, is pinned in
+                // `epigraph-mcp/tests/ingest_workflow_matches_existing.rs`).
+                params["force_new"] = json!(true);
                 let params = serde_json::from_value(params).expect("ingest params");
                 epigraph_mcp::tools::workflow_ingest::ingest_workflow(
                     server,

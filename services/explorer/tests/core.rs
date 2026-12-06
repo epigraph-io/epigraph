@@ -438,6 +438,147 @@ async fn claim_page_groups_outlinks_by_family_and_direction() {
     )));
 }
 
+/// Backlog a4fc9750: a reader-selected lens changes the displayed truth
+/// value. With `?frame_id=&perspective_id=` the claim page shows the BetP
+/// the kernel recomputes under that lens (`/claims/:id/belief/lensed`, with
+/// the reader's own bearer) and keeps the stored value beside it; without a
+/// lens the lensed read is never made and the stored value is shown. The
+/// BFF serves the same lens section. Half a lens is a 400.
+#[tokio::test]
+async fn a_reader_lens_changes_the_displayed_truth_value() {
+    const FRAME: &str = "c1c1c1c1-0000-4000-8000-0000000000c1";
+    const PERSPECTIVE: &str = "d2d2d2d2-0000-4000-8000-0000000000d2";
+    let app = spawn().await;
+    let sid = app.sign_in("tok");
+    mount_claim_page(&app, 3).await;
+    Mock::given(method("GET"))
+        .and(path(claim_path("/belief/lensed")))
+        .and(query_param("frame_id", FRAME))
+        .and(query_param("perspective_id", PERSPECTIVE))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "claim_id": CLAIM, "frame_id": FRAME, "perspective_id": PERSPECTIVE,
+            "belief": 0.2, "plausibility": 0.4, "pignistic_prob": 0.31
+        })))
+        .expect(2)
+        .mount(&app.upstream)
+        .await;
+
+    // No lens: the stored value (claim_json's 0.8), and no lensed read.
+    let res = app.get_as(&format!("/explorer/claim/{CLAIM}"), &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("<dt>Truth value</dt>"), "{}", res.body);
+    assert!(res.body.contains("<span class=\"num\">0.80</span>"));
+    assert!(!res.body.contains("under your lens"));
+    assert!(
+        !upstream_paths(&app)
+            .await
+            .iter()
+            .any(|p| p.ends_with("/belief/lensed")),
+        "a lensed read without a lens"
+    );
+
+    // The reader's lens: the recomputed value is the displayed one.
+    let q = format!("frame_id={FRAME}&perspective_id={PERSPECTIVE}");
+    let res = app
+        .get_as(&format!("/explorer/claim/{CLAIM}?{q}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(
+        res.body
+            .contains("<dd data-lensed-truth><span class=\"num\">0.31</span>"),
+        "the lensed value is not the displayed truth value: {}",
+        res.body
+    );
+    assert!(res.body.contains("Stored truth value"));
+    assert!(res.body.contains("<span class=\"num\">0.80</span>"));
+    assert!(res.body.contains(&format!("value=\"{PERSPECTIVE}\"")));
+
+    let res = app
+        .get_as(&format!("/explorer/bff/claim/{CLAIM}?{q}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let lens = &res.json()["lens"];
+    assert_eq!(lens["frame_id"], FRAME);
+    assert_eq!(lens["perspective_id"], PERSPECTIVE);
+    assert_eq!(lens["value"]["status"], "ok");
+    assert_eq!(lens["value"]["data"]["pignistic_prob"], 0.31);
+
+    let res = app
+        .get_as(
+            &format!("/explorer/claim/{CLAIM}?frame_id={FRAME}&perspective_id="),
+            &sid,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+}
+
+/// Backlog a4fc9750: when the kernel cannot answer the reader's lens (the
+/// lensed read is a 404, e.g. a frame or perspective the reader cannot see,
+/// or a 5xx), the lensed truth value is a dash and the section says why. The
+/// stored value is never shown under the "under your lens" label, and the
+/// rest of the page still renders.
+#[tokio::test]
+async fn an_unanswered_lens_shows_no_value_never_the_stored_one() {
+    const FRAME: &str = "c1c1c1c1-0000-4000-8000-0000000000c1";
+    const PERSPECTIVE: &str = "d2d2d2d2-0000-4000-8000-0000000000d2";
+    for status in [404_u16, 500] {
+        let app = spawn().await;
+        let sid = app.sign_in("tok");
+        mount_claim_page(&app, 2).await;
+        Mock::given(method("GET"))
+            .and(path(claim_path("/belief/lensed")))
+            .and(query_param("frame_id", FRAME))
+            .and(query_param("perspective_id", PERSPECTIVE))
+            .and(header("authorization", "Bearer tok"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(json!({"error": "NotFound", "message": "not found"})),
+            )
+            .expect(2)
+            .mount(&app.upstream)
+            .await;
+
+        let q = format!("frame_id={FRAME}&perspective_id={PERSPECTIVE}");
+        let res = app
+            .get_as(&format!("/explorer/claim/{CLAIM}?{q}"), &sid)
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{status}: {}", res.body);
+        assert!(
+            res.body
+                .contains("<dd data-lensed-truth><span class=\"num\">\u{2014}</span></dd>"),
+            "an unanswered lens ({status}) must show a dash with no meter, \
+             not the stored value: {}",
+            res.body
+        );
+        assert!(
+            !res.body
+                .contains("<dd data-lensed-truth><span class=\"num\">0.80</span>"),
+            "the stored value was passed off as the lensed one ({status})"
+        );
+        assert!(res.body.contains("Stored truth value"), "{status}");
+        let lens_note = res
+            .body
+            .split_once("Clear the lens</a></p>")
+            .and_then(|(_, rest)| rest.split_once("<form class=\"claim-lens"))
+            .map(|(note, _)| note)
+            .unwrap_or_else(|| panic!("no lens section ({status}): {}", res.body));
+        assert!(
+            lens_note.contains("<p class=\"section-unavailable\">"),
+            "an unanswered lens ({status}) must say the lensed value is unavailable: {}",
+            res.body
+        );
+
+        let res = app
+            .get_as(&format!("/explorer/bff/claim/{CLAIM}?{q}"), &sid)
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{status}: {}", res.body);
+        let lens = &res.json()["lens"];
+        assert_eq!(lens["value"]["status"], "unavailable", "{status}");
+        assert!(lens["value"]["data"].is_null(), "{status}");
+    }
+}
+
 /// Fewer edges than `total_edges` is not, on its own, truncation: `/ego`
 /// counts `total_edges` inside its viewer-filtered read and reserves
 /// `truncated` for its degree cap. Raising the notice anyway offered a dead
@@ -1262,11 +1403,133 @@ async fn landing_shows_stats_themes_and_communities() {
     assert!(body.contains("action=\"/explorer/search\""));
     assert!(body.contains("<option value=\"evidence\">"));
 
-    // Cached per viewer for 60 s: a second view makes no upstream calls
-    // (each mock expects exactly one hit).
+    // Cached per viewer for 60 s: a second view makes no data calls (each
+    // mock expects exactly one hit), only the membership read that scopes
+    // the cache.
     let res = app.get_as("/explorer/", &sid).await;
     assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(upstream_paths(&app).await.len(), 3);
+    assert_eq!(app.data_requests().await.len(), 3);
+}
+
+/// Backlog 757d5cdb: the landing page's 60 s per-viewer entries are filed
+/// under the viewer's membership set, so a viewer removed from a team within
+/// the TTL is not shown the team themes cached while they were a member.
+#[tokio::test]
+async fn a_revoked_viewer_gets_no_cached_team_rows_on_the_landing_page() {
+    let app = spawn().await;
+    app.memberships_change(
+        "tok",
+        common::my_groups_json(&[("9c9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a10", "reader")]),
+        common::my_groups_json(&[]),
+    )
+    .await;
+    mount_get(&app, "/api/v1/stats", 200, stats_json(), 2).await;
+    mount_get(
+        &app,
+        "/api/v1/graph/communities/overview",
+        200,
+        communities_json(),
+        2,
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/themes/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(themes_json()))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/themes/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"themes": [
+            {"id": "9b9b9b9b-0000-4000-8000-000000000019", "label": "Optics", "claim_count": 12}
+        ]})))
+        .with_priority(2)
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+
+    let member = app.get_as("/explorer/", &sid).await;
+    assert_eq!(member.status, StatusCode::OK, "{}", member.body);
+    assert!(member.body.contains("Thermodynamics"));
+    let revoked = app.get_as("/explorer/", &sid).await;
+    assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.body);
+    assert!(
+        !revoked.body.contains("Thermodynamics"),
+        "served the team theme cached before the revocation"
+    );
+    assert!(revoked.body.contains("Optics"));
+    app.upstream.verify().await;
+}
+
+/// Review of 757d5cdb: the landing page reads the viewer's memberships
+/// before, not alongside, the data the cache files under them. A data call
+/// made concurrently could return rows from before a revocation and file
+/// them under the post-revocation set.
+#[tokio::test]
+async fn the_landing_page_reads_memberships_before_its_data() {
+    let app = spawn().await;
+    let arrivals = common::Arrivals::default();
+    let delay = Duration::from_millis(250);
+    app.slow_memberships(&arrivals, delay).await;
+    for (p, body) in [
+        ("/api/v1/stats", stats_json()),
+        ("/api/v1/graph/themes/overview", themes_json()),
+        ("/api/v1/graph/communities/overview", communities_json()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(arrivals.answer(ResponseTemplate::new(200).set_body_json(body)))
+            .mount(&app.upstream)
+            .await;
+    }
+    let sid = app.sign_in("tok");
+
+    let res = app.get_as("/explorer/", &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("Thermodynamics"), "{}", res.body);
+    arrivals.assert_memberships_read_first(delay);
+}
+
+/// Review of 757d5cdb: a 429 on the membership read that scopes the landing
+/// page's cache degrades every section with it and makes none of their data
+/// calls, which a per-principal rate limit would refuse too.
+#[tokio::test]
+async fn a_rate_limited_membership_read_degrades_the_landing_page_without_data_calls() {
+    let app = spawn().await;
+    Mock::given(method("GET"))
+        .and(path(common::GROUPS_MINE))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "error": "RateLimited", "message": "slow down"
+        })))
+        .mount(&app.upstream)
+        .await;
+    mount_get(&app, "/api/v1/stats", 200, stats_json(), 0).await;
+    mount_get(&app, "/api/v1/graph/themes/overview", 200, themes_json(), 0).await;
+    mount_get(
+        &app,
+        "/api/v1/graph/communities/overview",
+        200,
+        communities_json(),
+        0,
+    )
+    .await;
+    let sid = app.sign_in("tok");
+
+    let res = app.get_as("/explorer/", &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(
+        res.body
+            .matches("<p class=\"section-unavailable\">The EpiGraph API rejected this request.</p>")
+            .count(),
+        3,
+        "{}",
+        res.body
+    );
+    assert!(!res.body.contains("Thermodynamics"));
+    assert_eq!(app.data_requests().await.len(), 0);
+    app.upstream.verify().await;
+    assert!(app.state.sessions.get(&sid).is_some(), "a 429 ends nothing");
 }
 
 #[tokio::test]

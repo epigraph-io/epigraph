@@ -91,6 +91,9 @@ async fn recall_falls_back_to_scope_honoring_lexical_when_embedder_down(pool: Pg
         diversity_radius: None,
         route: None,
         include_superseded: None,
+        recency_weight: None,
+        half_life_days: None,
+        retention_diagnostics: None,
     };
     let out = recall(&server, &viewer, params).await.expect("recall ok");
     let arr = parse_results(out);

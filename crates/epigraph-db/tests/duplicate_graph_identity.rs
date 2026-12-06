@@ -920,7 +920,8 @@ async fn false_bound_duplicate(
 
 /// An edge into `dup` written on the harness. One carrying the dedup identity
 /// key stands in for an earlier mark's identity edge, so it is written as the
-/// act writes it, declared (migration 369 refuses it otherwise).
+/// act writes it, declared (migration 369 refuses it otherwise); one carrying
+/// the supersede act's marker likewise (migration 399).
 async fn edge_into(
     pool: &PgPool,
     (source, source_type): (Uuid, &str),
@@ -938,6 +939,16 @@ async fn edge_into(
             .execute(&mut *tx)
             .await
             .expect("declare the dedup act");
+    }
+    if properties
+        .get(epigraph_db::SUPERSEDE_ACT_PROPERTY)
+        .is_some()
+    {
+        sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+            .bind(epigraph_db::SUPERSEDE_ACT_SETTING)
+            .execute(&mut *tx)
+            .await
+            .expect("declare the supersede act");
     }
     let id = sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \

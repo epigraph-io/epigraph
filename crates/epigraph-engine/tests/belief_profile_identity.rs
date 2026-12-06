@@ -1,5 +1,6 @@
-//! A belief read's profile identity: `{name, hash}` (addendum §3.1, SPEC §3.5
-//! `BeliefView.profile`). The name is the named global profile the lens was
+//! A belief read's profile identity: `{name, hash}`, carried on every
+//! `BeliefView` so a served number names the parameters it was computed
+//! with. The name is the named global profile the lens was
 //! resolved over; the hash is over the RESOLVED parameters. So two lenses over
 //! the same global profile share the name and differ in hash exactly when
 //! their resolved parameters differ.

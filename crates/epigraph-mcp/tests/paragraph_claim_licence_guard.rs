@@ -407,6 +407,14 @@ async fn a_converged_paragraph_and_the_other_levels_publicize(pool: PgPool) {
             .fetch_one(&pool)
             .await
             .expect("the closed paper");
+    // Hand-written, as a record from before migration 399 would be: it admits
+    // the record's keys only to the record writer's declaration.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+        .bind(epigraph_db::INGEST_RECORD_SETTING)
+        .execute(&mut *tx)
+        .await
+        .expect("declare the ingest record's writer");
     sqlx::query(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
                             properties) \
@@ -418,9 +426,10 @@ async fn a_converged_paragraph_and_the_other_levels_publicize(pool: PgPool) {
         serde_json::json!({"ingested_by": alice.to_string(), "created_claim": false,
                              "tool": "ingest_document"}),
     )
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .expect("the converging record");
+    tx.commit().await.expect("commit");
     publicize(&pool, &server, alice, &[converged])
         .await
         .expect("a paragraph the closed paper only converged on publicizes");

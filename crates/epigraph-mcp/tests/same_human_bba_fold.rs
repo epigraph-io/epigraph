@@ -293,6 +293,7 @@ async fn compare(
             claim_id: claim.to_string(),
             frame_id: frame.to_string(),
             hypothesis_index: 0,
+            perspective_id: None,
         },
     )
     .await

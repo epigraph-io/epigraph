@@ -43,6 +43,7 @@ async fn register(pool: &PgPool, identity: [u8; 32], signing: [u8; 32], group: &
         model: "test-model-s2".to_string(),
         prompt_hash: blake3::hash(&identity).to_hex().to_string(),
         group_folder: group.to_string(),
+        group_id: None,
         signing_pubkey: Some(signing),
         identity_md: PromptFile::Absent,
         global_claude_md: PromptFile::Absent,

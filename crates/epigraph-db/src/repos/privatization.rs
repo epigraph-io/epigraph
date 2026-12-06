@@ -923,6 +923,50 @@ pub(crate) const SEAL_EVIDENCE_SENTINEL: &str = "[sealed]";
 const SEAL_EVIDENCE_DIGEST_SENTINEL: &str =
     "sha256(convert_to('[sealed:x' || replace(e.id::text, '-', '') || ']', 'UTF8'))";
 
+/// The `security_events.event_type` of the record a seal writes of the themes
+/// it took sealed members out of (backlog ab53f23d), in the seal's own
+/// transaction and only when there is at least one.
+///
+/// # Why a record, and why not the theme row itself
+///
+/// A theme's `label` and `description` are a summary of what its members
+/// said, written by `scripts/label_themes_llm.py` from member text. The seal
+/// recomputes a theme's centroid and count without the sealed member (step 2b
+/// of [`PrivatizationRepository::seal_claims_conn`]), but the label may still
+/// summarise the sealed text. Clearing or flagging the label on the theme row
+/// would itself tell every reader of the theme that one of its members was
+/// just sealed, so the seal leaves `claim_themes` alone and records the ids
+/// here instead; `label_themes_llm.py --relabel-sealed-since <ts>` reads them
+/// on the maintenance connection and relabels exactly those themes from their
+/// remaining public members.
+///
+/// # Who can read it
+///
+/// The row is UNATTRIBUTED (`agent_id` NULL). `security_events_read`
+/// (migration 169) admits a non-bypassing session to a row only through its
+/// own-principal arm, which a NULL `agent_id` never matches, or as an instance
+/// admin (an elevated session once admin scopes are armed). So no group
+/// member's application session reads it, and the maintenance role does.
+///
+/// An instance admin's session DOES read it while admin scopes are unarmed
+/// (an elevated one once they are armed), as it reads every `security_events`
+/// row. The seal routes require an instance admin, so that includes the
+/// sealing actor's own session. Closing that needs a SELECT policy that
+/// admits only the maintenance role to this event type, or a maintenance-only
+/// table, either of which is a migration.
+///
+/// # What it does not prove
+///
+/// `security_events_append` admits an unattributed row from any session, so a
+/// row of this type is not proof that a seal wrote it. A forged one can only
+/// make the relabel script re-derive a theme's label from its public members,
+/// which `--relabel-all` does for every theme; it discloses nothing.
+pub const SEAL_THEMES_TOUCHED_EVENT: &str = "privatization.seal_themes_touched";
+
+/// The `details` key of a [`SEAL_THEMES_TOUCHED_EVENT`] row: a JSON array of
+/// theme ids (`claim_themes.id`).
+pub const SEAL_TOUCHED_THEME_IDS_KEY: &str = "touched_theme_ids";
+
 /// Which of a sealed claim's evidence rows the seal covers: those owned by the
 /// claim's OWNER (operator ruling R-78). A SQL predicate over the aliases `e`
 /// (evidence) and `c` (its claim).
@@ -3559,6 +3603,18 @@ impl PrivatizationRepository {
     /// completeness check refuses loudly, rather than one that is too large,
     /// which nothing would catch.
     ///
+    /// # Only the items the plan's target group still owns
+    ///
+    /// The item set is frozen when the plan is created, but a claim's owner
+    /// can change after the plan is applied (an operator re-own, or another
+    /// group's restrict plan whose frozen set overlaps: its apply moves a row
+    /// whatever group holds it). The disclosure is authorised for the TARGET
+    /// group's admins, over the TARGET group's rows, so a frozen item another
+    /// group owns now is not served: its plaintext is that group's, and a seal
+    /// of it would put it under the wrong group's key, which
+    /// [`Self::seal_claims_conn`] refuses. Its version and evidence rows are
+    /// read for the served heads only, so they are not served either.
+    ///
     /// # Paging is keyset, on `claims.id`
     ///
     /// `after` is exclusive. An OFFSET page over a set that a concurrent seal is
@@ -3581,8 +3637,10 @@ impl PrivatizationRepository {
               FROM public.claims c
               JOIN public.privatization_plan_items i
                 ON i.entity_id = c.id AND i.kind = 'claim'
+              JOIN public.privatization_plans p ON p.id = i.plan_id
              WHERE i.plan_id = $1
                AND ($2::uuid IS NULL OR c.id > $2)
+               AND c.owner_group_id = p.target_group_id
                /* {VISIBILITY:c} */
              ORDER BY c.id
              LIMIT $3
@@ -3858,7 +3916,9 @@ impl PrivatizationRepository {
     ///    from the remaining embedded members (backlogs f43ef0a6, 288801f8): a
     ///    centroid is an aggregate of member vectors, so nulling the claim's
     ///    vector without recomputing it leaves the sealed vector folded into
-    ///    the theme.
+    ///    the theme. The theme's label is left as it is, and the ids of the
+    ///    themes the seal touched are recorded for a maintenance relabel
+    ///    ([`SEAL_THEMES_TOUCHED_EVENT`], backlog ab53f23d).
     ///    Step 2c deletes the `cluster_centroids` row of every clustering
     ///    run's cluster whose members are all sealed (backlog 06cdffaa,
     ///    [`Self::delete_sealed_only_cluster_centroids_conn`]).
@@ -3886,6 +3946,18 @@ impl PrivatizationRepository {
     /// unsigned. Statement 6 leaves the stashed evidence rows unsigned: their
     /// digest becomes an id-derived sentinel, which a signature would not
     /// describe. [`Self::unseal_claims_conn`] restores the originals.
+    ///
+    /// # Owner: only the sealing group's own claims (backlog e06b0444)
+    ///
+    /// Every claim of `items` must be owned by `group_id`, checked after the
+    /// row locks below, or the whole call is refused (`DbError::Conflict`) and
+    /// nothing is written. This connection passes row security, so migration
+    /// 232's binding of a `claim_encryption` row to its claim's owner admits
+    /// anything here; without the check a claim another group came to own
+    /// after the plan was applied would be sealed under the plan's group key
+    /// (one the owner's members hold no share of), its plaintext served to the
+    /// plan group's admins first by the manifest
+    /// ([`Self::seal_manifest_page_conn`], which leaves such a claim out).
     ///
     /// # Ordering: restrict first, then seal
     ///
@@ -3952,6 +4024,32 @@ impl PrivatizationRepository {
         let items = ordered;
         let claim_ids: Vec<Uuid> = items.iter().map(|i| i.claim_id).collect();
         Self::lock_claims_in_id_order_conn(conn, &claim_ids).await?;
+        // Every claim is `group_id`'s, read under the lock just taken, so no
+        // re-own can land between this check and the writes (see "Owner"
+        // above). An id with no row is left to the foreign key, as before.
+        let foreign: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
+            r"
+            SELECT c.id FROM public.claims c
+             WHERE c.id = ANY($1) AND c.owner_group_id IS DISTINCT FROM $2
+             ORDER BY c.id
+            ",
+        )
+        .bind(&claim_ids)
+        .bind(group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        if !foreign.is_empty() {
+            return Err(DbError::Conflict {
+                reason: format!(
+                    "{} of the claims in this seal are not owned by the sealing group (first: \
+                     {}); a claim is sealed only under its owner group's key, so nothing was \
+                     sealed",
+                    foreign.len(),
+                    foreign[0]
+                ),
+            });
+        }
         let content_cts: Vec<Vec<u8>> = items.iter().map(|i| i.content_ct.clone()).collect();
         let labels_cts: Vec<Vec<u8>> = items.iter().map(|i| i.labels_ct.clone()).collect();
         let props_cts: Vec<Vec<u8>> = items.iter().map(|i| i.properties_ct.clone()).collect();
@@ -4179,6 +4277,19 @@ impl PrivatizationRepository {
                      3072-d embedding (if it commits): their centroid_3072 is now NULL"
                 );
             }
+            // The theme LABEL channel (backlog ab53f23d). See
+            // [`SEAL_THEMES_TOUCHED_EVENT`]: the ids are recorded for the
+            // maintenance relabel, and `claim_themes` is not written.
+            sqlx::query(
+                "INSERT INTO public.security_events (event_type, agent_id, success, details) \
+                 VALUES ($1, NULL, true, jsonb_build_object($2::text, to_jsonb($3::uuid[])))",
+            )
+            .bind(SEAL_THEMES_TOUCHED_EVENT)
+            .bind(SEAL_TOUCHED_THEME_IDS_KEY)
+            .bind(&themes)
+            .execute(&mut *conn)
+            .await
+            .map_err(|source| DbError::QueryFailed { source })?;
         }
 
         // 2c. The k-means cluster channel (backlog 06cdffaa). See

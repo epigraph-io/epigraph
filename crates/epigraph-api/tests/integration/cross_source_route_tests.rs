@@ -738,6 +738,64 @@ async fn promote_and_reject_still_refuse_an_already_decided_candidate(pool: PgPo
     assert_eq!(status_of(&pool, candidate).await, "stale");
 }
 
+/// Backlog 642a3c93, the HTTP twin of MCP `decide_match_candidate`'s
+/// refusal: a candidate with a structural endpoint (`properties.level` 0, 1
+/// or 2: thesis, section, paragraph) is refused with 422, the named code in
+/// `details.code`, and nothing written. Control: an atom-atom candidate
+/// (level 3) still promotes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn promote_refuses_a_candidate_with_a_structural_endpoint(pool: PgPool) {
+    let agent = insert_agent(&pool).await;
+    let set_level = |claim: Uuid, level: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE claims SET properties = COALESCE(properties, '{}'::jsonb) || \
+                 jsonb_build_object('level', $2) WHERE id = $1",
+            )
+            .bind(claim)
+            .bind(level)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let section = insert_claim(&pool, agent).await;
+    let atom = insert_claim(&pool, agent).await;
+    set_level(section, 1).await;
+    set_level(atom, 3).await;
+    let candidate = insert_pending_candidate(&pool, section, atom).await;
+    let token = decide_bearer_token(Uuid::new_v4(), Some(agent), "agent");
+
+    let resp = post_decide(pool.clone(), candidate, &token, "promote").await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["details"]["code"],
+        serde_json::json!(epigraph_db::repos::match_candidate::STRUCTURAL_ENDPOINT),
+        "{body}"
+    );
+    assert_eq!(
+        body["details"]["claim_ids"],
+        serde_json::json!([section]),
+        "{body}"
+    );
+    assert_eq!(status_of(&pool, candidate).await, "pending");
+    assert_eq!(matcher_edge_footprint(&pool, section, atom).await.0, 0);
+
+    let atom_b = insert_claim(&pool, agent).await;
+    set_level(atom_b, 3).await;
+    let control = insert_pending_candidate(&pool, atom, atom_b).await;
+    let resp = post_decide(pool.clone(), control, &token, "promote").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "an atom-atom candidate still promotes"
+    );
+    assert_eq!(status_of(&pool, control).await, "promoted");
+}
+
 // NOTE: this route is registered in routes/mod.rs (Task 3 of the
 // 2026-07-11 xsm-telegram-approval plan) — this test only passes once
 // that registration lands.

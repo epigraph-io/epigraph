@@ -276,9 +276,10 @@ operator notes). Several ride along with
 
 ## §5 — Investigations, with stated unknown yield
 
-**Six `EMPTY-NEEDS-RE-DERIVATION` findings cannot be estimated**, because nobody knows what
+**Five `EMPTY-NEEDS-RE-DERIVATION` findings cannot be estimated**, because nobody knows what
 they contain: `F-PR28-claims-list-projection`, `F-PR28-route-arm-extractor-parity`,
-`F-PR18a-B1`, `F-PR20-A`, `F-PR20-B`, `F-PR21-A`.
+`F-PR18a-B1`, `F-PR20-A`, `F-PR20-B`. (`F-PR21-A` was the sixth; it was re-derived and
+closed on 2026-12-04, backlog e06b0444; see its `closed_findings` entry in `progress.json`.)
 
 Each says its detail is held outside the repository and **no such record was ever written**.
 They are content-free: a location and a shape, no analysis. Re-derive each from the code and
