@@ -639,7 +639,9 @@ Then sign in through the browser and open a claim.
   read, so the landing page's numbers are "rows you can see", not the size of
   the corpus, and two signed-in readers get different ones. The page says so.
 - **Sign-in** uses the authorization-code flow with mandatory PKCE S256
-  against the API's own authorization server, with `scope=claims:read`. The
+  against the API's own authorization server, with `scope=claims:read
+  groups:read` (`groups:read` lets the response cache key on the viewer's
+  group memberships; a token without it bypasses that cache). The
   code lives 60 s upstream and is redeemed immediately. No token ever appears
   in a URL.
 - **Session cookie** `epx_session` has `HttpOnly`, `Secure`, `SameSite=Lax`,
