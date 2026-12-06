@@ -41,14 +41,17 @@ use std::collections::HashMap;
 /// 1,900 each so that the open PRs growing other descriptions still fit:
 /// measured total 145,539.
 ///
-/// Lowered to 118,000 when split 3/4 (backlog 12244c11) trimmed the
+/// Lowered to 121,000 when split 3/4 (backlog 12244c11) trimmed the
 /// remaining 18 descriptions over 2,000 characters (moving their mechanics
 /// and history to the reference doc) and the three dormant triple/entity
-/// tools left the manifest (backlog 164ff184): measured 116,734 after the
-/// trim, with the two one-sentence contract additions of the same change
-/// (recall's historical path, the novelty gate's corroboration) still to
-/// land under it.
-const TOTAL_CEILING: usize = 118_000;
+/// tools left the manifest (backlog 164ff184): measured 117,542 with the
+/// same change's two one-sentence contract additions (recall's historical
+/// path, the novelty gate's corroboration). The ceiling sits above that
+/// measurement on purpose: changes open at the same time add three new tools
+/// (1,712 characters together) and grow two more descriptions, and a ceiling
+/// at 118,000 would fail them all when they merge. The next trim lowers it to
+/// its own measurement.
+const TOTAL_CEILING: usize = 121_000;
 
 /// The cap on any one tool's description that is not in
 /// [`OVERSIZE_ALLOWLIST`], in characters.
