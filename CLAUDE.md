@@ -168,8 +168,11 @@ retires a row, and the filter each reader applies:
   literal. Otherwise decode a runtime query through `query_as` into a
   `FromRow` struct, never `Row::get`, which panics on a missing column or a
   type mismatch.
-- A migration that changes an authority object (a function, policy,
-  trigger, grant, role, or a table's row security) regenerates
+- A migration that changes an authority object (any function; a view's
+  options or definition; a table's row security or a policy; a grant or a
+  default privilege; a role's attributes, settings or memberships; a
+  database setting; a trigger on claims, edges, papers or mass_functions;
+  the list is the header of `scripts/authority_snapshot.sql`) regenerates
   `docs/tenancy/authority-snapshot.txt` in the same pull request
   (`scripts/authority_snapshot.sh` on a fresh database migrated from empty;
   `crates/epigraph-db/tests/authority_snapshot.rs` fails until you do), and
