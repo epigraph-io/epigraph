@@ -1733,7 +1733,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::embed_opt_out_any",
             "WorkflowRepository::step_lineage_executors",
             "claim_helper::begin_caller_workflow_tx",
-            "epigraph_ingest_executor::add_step",
+            "epigraph_ingest_executor::add_step_as",
             "epigraph_ingest_executor::record_caller_authorship",
             "workflow_authority::record_workflow_write",
             "workflow_ingest::embed_created_workflow_claims",

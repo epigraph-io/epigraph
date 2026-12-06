@@ -588,6 +588,23 @@ async fn caller_writes(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<CallerWrite
     .expect("provenance rows")
 }
 
+/// The arms of migration 410's `workflows.plan_member_write` rows about
+/// `wf` written by `acting`: one per `executes` edge the plan membership
+/// definer wrote for a caller that does not write the plan's group.
+async fn definer_arms(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT details->>'arm' FROM security_events \
+          WHERE event_type = 'workflows.plan_member_write' \
+            AND details->>'workflow_id' = $1::text AND details->>'acting_agent' = $2::text \
+          ORDER BY created_at, id",
+    )
+    .bind(wf)
+    .bind(acting)
+    .fetch_all(pool)
+    .await
+    .expect("definer audit rows")
+}
+
 /// The number of `workflows.admin_write` rows about `wf`.
 async fn admin_writes(pool: &PgPool, wf: Uuid) -> i64 {
     sqlx::query_scalar(
@@ -973,6 +990,14 @@ async fn a_live_delegate_of_the_submitter_writes_its_public_workflow(pool: PgPoo
         "the stdio write is recorded: {transports:?}"
     );
     assert_eq!(admin_writes(&pool, w.pub_wf).await, 0, "no admin arm ran");
+    // The delegate does not write `t`, which owns the plan's `executes`
+    // edges (409): each went through migration 410's definer, which
+    // re-checked the live delegation itself.
+    assert_eq!(
+        definer_arms(&pool, w.pub_wf, w.d).await,
+        vec!["delegate", "delegate", "delegate"],
+        "every executes edge was written by the plan membership definer"
+    );
 }
 
 /// Where the owner-group writer arm would ALSO admit (the submitter's own
@@ -1495,6 +1520,11 @@ async fn the_owner_group_writer_arm_is_unchanged(pool: PgPool) {
         .map(|r| r.1)
         .collect();
     assert_eq!(arms, vec!["owner_group_writer", "owner_group_writer"]);
+    assert!(
+        definer_arms(&pool, w.pub_wf, m).await.is_empty(),
+        "a writer of the plan's group writes its executes edge on its own stamp, not through \
+         migration 410's definer"
+    );
 }
 
 /// The audited admin arm is unchanged: a live `claims:admin` holder with no
@@ -1536,6 +1566,14 @@ async fn the_admin_arm_is_unchanged(pool: PgPool) {
     assert!(
         caller_writes(&pool, w.pub_wf, z).await.is_empty(),
         "an admin write records no caller-write row"
+    );
+    // `z` writes no group of the plan: each executes edge went through
+    // migration 410's definer, which re-checked the client record's live
+    // claims:admin grant (237's predicate).
+    assert_eq!(
+        definer_arms(&pool, w.pub_wf, z).await,
+        vec!["admin", "admin"],
+        "the admin's executes edges were written through the audited definer arm"
     );
 }
 

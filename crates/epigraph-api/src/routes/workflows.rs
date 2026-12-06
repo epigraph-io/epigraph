@@ -3425,7 +3425,8 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> ApiError {
         E::Invalid(msg) => ApiError::BadRequest { message: msg },
         e @ (E::ChainRewireRefused { .. }
         | E::StepNotWritable { .. }
-        | E::GroupNotWritable { .. }) => ApiError::Forbidden {
+        | E::GroupNotWritable { .. }
+        | E::PlanMemberRefused { .. }) => ApiError::Forbidden {
             reason: e.to_string(),
         },
         E::Repo(db) if db.is_write_authority_refusal() => ApiError::from(db),
@@ -4366,10 +4367,20 @@ pub async fn add_step(
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows/steps").await?;
     let authority =
         require_api_workflow_authority(&mut tx, &auth, &viewer, &req.canonical_name).await?;
-    let r = epigraph_ingest_executor::add_step(
+    // The audited admin arm's act, which migration 410's plan membership
+    // definer re-checks when the step's `executes` edge goes through it (a
+    // public plan in a group the caller does not write).
+    let admin_act = authority.filter(|(_, grant)| grant.is_admin()).map(|_| {
+        epigraph_db::repos::PlanMemberAdminAct {
+            client_id: auth.client_id,
+            token_jti: auth.jti,
+        }
+    });
+    let r = epigraph_ingest_executor::add_step_as(
         &mut tx,
         state.edge_signing_key(),
         author,
+        admin_act,
         &req.canonical_name,
         &req.step_text,
         req.position,

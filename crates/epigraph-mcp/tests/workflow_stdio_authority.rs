@@ -694,10 +694,10 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
 /// The undeclared-signer arm (`--agent-key` / `--agent-model` absent) admits
 /// a non-submitter with a WARN only AFTER the read and group-write checks. An
 /// outsider server with a generated signer identity is refused by every tool
-/// on a group-private lineage, nothing written and the id not named. The
-/// accepted residual is pinned too: on a PUBLIC lineage another agent
-/// submitted, that server is admitted and the write is recorded as
-/// `arm = undeclared_signer` over stdio.
+/// on a group-private lineage, nothing written and the id not named. On a
+/// PUBLIC lineage another agent submitted in its own group, the gate's
+/// residual arm admits that server, and the plan membership definer
+/// (migration 410) refuses the step's `executes` edge, nothing written.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_undeclared_signer_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
     let member_server = app_role_server(&pool, MEMBER_SEED).await;
@@ -727,23 +727,33 @@ async fn an_undeclared_signer_stdio_outsider_cannot_mutate_a_group_private_linea
     }
     assert_eq!(snapshot(&pool, name).await, before, "nothing written");
 
-    // The residual, pinned: a PUBLIC lineage the member submitted.
+    // The residual's edge, pinned: a PUBLIC lineage the member submitted, in
+    // the member's group. The gate still admits the undeclared signer (its
+    // `undeclared_signer` arm), but since migration 409 the plan's `executes`
+    // edge is the plan group's, which the outsider does not write, so it goes
+    // through migration 410's definer, and the database admits no such arm:
+    // the database's own authority check refuses it, nothing is written and
+    // no provenance row survives (operator ruling 2026-12-06, option 1).
     let (member_viewer, _) = stdio(&pool, &member_server, MEMBER_SEED).await;
     let public = "stdio-auth-undeclared-public";
     ingest_public(&pool, &member_server, &member_viewer, public).await;
-    tools::step_ops::add_step(
+    let before = snapshot(&pool, public).await;
+    let refused = tools::step_ops::add_step(
         &outsider_server,
         &outsider_viewer,
         add(public, "undeclared public add"),
         None,
     )
     .await
-    .unwrap_or_else(|e| {
-        panic!(
-            "the accepted residual: an undeclared stdio signer is admitted on a public lineage: {}",
-            e.message
-        )
-    });
+    .expect_err("the definer refuses an undeclared signer on another group's public plan");
+    assert!(
+        refused
+            .message
+            .contains("the database found no live workflow authority"),
+        "refused by the plan membership definer: {}",
+        refused.message
+    );
+    assert_eq!(snapshot(&pool, public).await, before, "nothing written");
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT details FROM security_events WHERE event_type = 'workflows.caller_write' \
           AND details->>'acting_agent' = $1",
@@ -752,14 +762,7 @@ async fn an_undeclared_signer_stdio_outsider_cannot_mutate_a_group_private_linea
     .fetch_all(&pool)
     .await
     .expect("caller writes");
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["arm"], "undeclared_signer", "{}", rows[0]);
-    assert_eq!(rows[0]["transport"], "stdio", "{}", rows[0]);
-    assert!(
-        rows[0]["client_id"].is_null() && rows[0]["token_jti"].is_null(),
-        "{}",
-        rows[0]
-    );
+    assert!(rows.is_empty(), "no provenance row survives: {rows:?}");
 }
 
 /// A stdio server whose ONE pool holds a single connection: its plain pool
