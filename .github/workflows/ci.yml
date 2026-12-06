@@ -331,6 +331,13 @@ jobs:
         # teardown only of what carries the run's marker. Stub binaries
         # only: no database, no network, no docker.
         run: experiments/memory-bench/test-scratch-db.sh
+      - name: Self-test the memory-bench adapter and the ontology-triples pilot
+        # Offline stdlib unit tests with a fake API, LLM, harness and
+        # extractor: no database, no network beyond loopback, no claude CLI.
+        run: |
+          python3 -m unittest discover -s experiments/memory-bench/tests
+          python3 -m unittest discover -s experiments/ontology-triples-pilot/tests
+          python3 -m unittest scripts/lib/test_claude_cli.py
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
