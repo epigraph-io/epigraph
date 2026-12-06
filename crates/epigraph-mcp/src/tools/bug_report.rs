@@ -18,8 +18,7 @@
 //! then it embeds and writes. It maps the definers' `BUGnn:` refusals to the
 //! caller's error.
 
-use rmcp::model::{CallToolResult, ContentBlock, ErrorCode};
-use std::borrow::Cow;
+use rmcp::model::{CallToolResult, ContentBlock};
 
 use crate::errors::{db_caller_error, internal_error, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
@@ -40,11 +39,7 @@ const EMBEDDING_DIM: usize = 1536;
 /// error with the database's text; everything else as [`db_caller_error`].
 fn intake_error(e: epigraph_db::DbError) -> McpError {
     match e {
-        epigraph_db::DbError::Refused { message, .. } => McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::from(message),
-            data: None,
-        },
+        epigraph_db::DbError::Refused { kind, message } => crate::errors::refused(kind, message),
         other => db_caller_error(other),
     }
 }
@@ -225,14 +220,10 @@ pub async fn list_my_bug_reports(
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     if auth.is_some_and(crate::auth::is_principal_less) {
-        return Err(McpError {
-            code: ErrorCode::INVALID_REQUEST,
-            message: Cow::Borrowed(
-                "list_my_bug_reports needs an authenticated principal; a principal-less \
-                 listener lists no reports",
-            ),
-            data: None,
-        });
+        return Err(crate::errors::denied(
+            "list_my_bug_reports needs an authenticated principal; a principal-less listener \
+             lists no reports",
+        ));
     }
     let limit = i32::try_from(params.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50);
     let scoped = server.scoped.as_ref().ok_or_else(|| {

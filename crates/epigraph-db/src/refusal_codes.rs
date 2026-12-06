@@ -145,6 +145,14 @@ pub const DECOMPOSES_TO_ROOT_ATTACH_REFUSED: &str = "DCR01";
 /// MCP error mappings answer it (403, and a coded caller error), not a route.
 pub const AGENT_SCOPE_REFUSED: &str = "AGS01";
 
+/// `AUT02: ` as `42501` (migration 391): an application session inserted an
+/// `AUTHORED` edge from an agent that is not its principal, an agent it
+/// operates through a live binding, the target claim's own recorded author,
+/// or a supersession's actor in the act that wrote the successor. Raised by a
+/// trigger any edge INSERT can reach, so it is answered for every caller as an
+/// authority refusal ([`Answer::Guard`]).
+pub const AUTHORED_SOURCE_REFUSED: &str = "AUT02";
+
 /// `AGS02: ` (migrations 356 and 370, SQLSTATE `55000`): the agent-scope
 /// guard and maintenance verbs refuse a scope row (a human or role node as
 /// the agent, a back-dated `valid_from`, a role attachment that is not live).
@@ -345,6 +353,9 @@ pub const REGISTRY: &[RefusalCode] = &[
     // 42501, answered by the REST and MCP error mappings (any write path can
     // reach it).
     in_42501(AGENT_SCOPE_REFUSED, Answer::Route),
+    // Migration 391: an AUTHORED edge from an agent the session does not
+    // write as, by any statement. Only as 42501.
+    in_42501(AUTHORED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
     // Migrations 356 and 370: the agent-scope guard's refusal, answered by
     // the operator CLI that calls the maintenance verbs (`agent-scopes`).
     prefix(AGENT_SCOPE_GUARD_REFUSED, Answer::Route),

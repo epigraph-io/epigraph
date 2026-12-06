@@ -330,7 +330,6 @@ fn claim_node(id: Uuid, label: &str, x: f64) -> Node {
         label: label.into(),
         x,
         y: 0.1,
-        truth_value: Some(0.5),
     })
 }
 

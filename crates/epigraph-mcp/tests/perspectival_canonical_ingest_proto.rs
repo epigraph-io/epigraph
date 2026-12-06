@@ -10,17 +10,31 @@
 //!   source_survey       → statistical
 //!   source_tradition    → regulatory   (tradition canon as authoritative source)
 //!
-//! WHAT THIS PROVES (the part that holds up):
+//! WHAT THIS PROVED before backlog 331f7e57 (see below; the part that held up):
 //!   - canonical evidence_type survives ingestion (no normalize-drop), and
 //!   - the per-perspective frame function discounts each BBA by the asking
 //!     lens's reliability for that canonical type — so the tradition_observer (high
 //!     testimonial) moves a lot while the skeptic (≈0 testimonial) stays put,
 //!     exactly the demo's behaviour — all through the real API tool.
 //!
+//! BACKLOG 331f7e57 MOVED THE DEMO. `update_with_evidence`'s `strength` is the
+//! caller's own number, so it is now stored as an `agent_assessment` BBA,
+//! whatever `evidence_type` the call declares (the declared type stays on the
+//! evidence row). A lens therefore no longer tells a declared-`testimonial`
+//! update from a declared-`empirical` one on that path: the declared type was
+//! the agent choosing the weight of its own number, which the item removes. Its
+//! stated replacement is per-agent reliability through perspective
+//! `source_reliability`, a later step. So this file now pins two things:
+//!   - `declared_type_no_longer_steers_a_lens_on_update_with_evidence`: the new
+//!     contract, every lens moves both claims by the same amount;
+//!   - `canonical_typed_bba_preserves_per_lens_discount`: the per-lens discount
+//!     itself, on the path that still stores the declared canonical type
+//!     (`submit_ds_evidence` with `evidence_type`, not routed by 331f7e57).
+//!
 //! WHAT THIS EXPOSES (the part that flattens — see eprintln + the doc on C2):
 //!   `update_with_evidence`/`ds_auto` write a ONE-SIDED simple-support BBA on a
 //!   SHARED BINARY {TRUE,FALSE} frame (`build_binary_bba`: m({TRUE|FALSE}) =
-//!   conf*weight, m(Θ) = rest). The demo's TWO-SIDED, TYPED-frame BBAs
+//!   conf, m(Θ) = rest). The demo's TWO-SIDED, TYPED-frame BBAs
 //!   ({efficacious,no_effect}, {safe,harmful}) cannot ride this path: e.g.
 //!   treatment-d safety {safe 0.20, harmful 0.55, θ 0.25} can only be expressed as
 //!   `supports=false, strength≈0.55`, losing the explicit 0.20 safe mass and
@@ -39,7 +53,7 @@ use epigraph_db::PerspectiveRepository;
 use epigraph_engine::belief_query::get_perspective_belief;
 use epigraph_mcp::tools::claims::update_with_evidence;
 use epigraph_mcp::tools::ds_auto::ensure_binary_frame;
-use epigraph_mcp::types::UpdateWithEvidenceParams;
+use epigraph_mcp::types::{SubmitDsEvidenceParams, UpdateWithEvidenceParams};
 use uuid::Uuid;
 
 async fn add_evidence(
@@ -71,17 +85,9 @@ async fn add_evidence(
     .expect("update_with_evidence");
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn canonical_ingest_preserves_per_lens_discount(pool: sqlx::PgPool) {
-    let viewer = fixture::public_viewer(&pool).await;
-    // Scoped: `update_with_evidence` now writes its evidence row and its
-    // truth_value update on author-stamped transactions, and a server with no
-    // `ScopedPool` refuses the tool by name rather than writing on the unstamped
-    // pool, where `evidence` and `claims` both refuse it with 42501.
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-
-    // ── 4 observer lenses, reliability keyed on the CANONICAL vocabulary ──
-    let lenses: [(&str, HashMap<String, f64>); 4] = [
+/// The four observer lenses, reliability keyed on the CANONICAL vocabulary.
+fn lenses() -> [(&'static str, HashMap<String, f64>); 4] {
+    [
         (
             "tradition_observer",
             HashMap::from([
@@ -118,11 +124,14 @@ async fn canonical_ingest_preserves_per_lens_discount(pool: sqlx::PgPool) {
                 ("testimonial".into(), 0.02),
             ]),
         ),
-    ];
+    ]
+}
+
+async fn create_lenses(pool: &sqlx::PgPool) -> Vec<(String, Uuid)> {
     let mut persp: Vec<(String, Uuid)> = Vec::new();
-    for (name, rel) in &lenses {
+    for (name, rel) in &lenses() {
         let row = PerspectiveRepository::create(
-            &pool,
+            pool,
             name,
             None,
             None,
@@ -133,150 +142,161 @@ async fn canonical_ingest_preserves_per_lens_discount(pool: sqlx::PgPool) {
         )
         .await
         .expect("create perspective");
-        PerspectiveRepository::set_source_reliability(&pool, row.id, rel)
+        PerspectiveRepository::set_source_reliability(pool, row.id, rel)
             .await
             .expect("set reliability");
         persp.push(((*name).to_string(), row.id));
     }
+    persp
+}
 
+/// Each lens's BetP for `claim` on `frame`. An `async fn` rather than a
+/// closure: `epigraph_db::Viewer` is not `Clone`, and taking every input by
+/// reference avoids duplicating read authority per call.
+async fn read(
+    pool: &sqlx::PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+    persp: &[(String, Uuid)],
+    claim: Uuid,
+    frame: Uuid,
+) -> Vec<(String, f64)> {
+    let mut out: Vec<(String, f64)> = Vec::new();
+    for (k, id) in persp {
+        let b = get_perspective_belief(pool, viewer, claim, frame, *id)
+            .await
+            .expect("belief");
+        out.push((k.clone(), b.pignistic_prob));
+    }
+    out
+}
+
+fn lens_value(rows: &[(String, f64)], lens: &str) -> f64 {
+    rows.iter().find(|(k, _)| k == lens).expect("lens row").1
+}
+
+/// Backlog 331f7e57: through `update_with_evidence`, the same strength
+/// declared `testimonial` on one claim and `empirical` on another reads the
+/// same for EVERY lens, because both are stored as the caller's
+/// `agent_assessment`. Before the fix the tradition lens (testimonial 0.85,
+/// empirical 0.30) and the clinical lens (testimonial 0.10, empirical 0.90)
+/// moved the two claims in opposite directions.
+#[sqlx::test(migrations = "../../migrations")]
+async fn declared_type_no_longer_steers_a_lens_on_update_with_evidence(pool: sqlx::PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    // Scoped: `update_with_evidence` writes on author-stamped transactions.
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let persp = create_lenses(&pool).await;
     let frame = ensure_binary_frame(&mut pool.acquire().await.expect("acquire"), &viewer)
         .await
         .expect("binary frame");
 
-    // An `async fn` rather than a closure returning `async move`. The closure
-    // form had to clone the viewer, because `async move` would otherwise have
-    // moved the single `viewer` binding into the first call and made `read`
-    // `FnOnce`. `epigraph_db::Viewer` is no longer `Clone`; taking every input
-    // by reference expresses the same thing without duplicating read authority
-    // per call.
-    async fn read(
-        pool: &sqlx::PgPool,
-        viewer: &epigraph_db::visibility::Viewer,
-        persp: &[(String, Uuid)],
-        claim: Uuid,
-        frame: Uuid,
-    ) -> Vec<(String, f64)> {
-        let mut out: Vec<(String, f64)> = Vec::new();
-        for (k, id) in persp {
-            let b = get_perspective_belief(pool, viewer, claim, frame, *id)
-                .await
-                .expect("belief");
-            out.push((k.clone(), b.pignistic_prob));
-        }
-        out
-    }
-
-    // ── representative claims ──
-    let c_eff = seed_claim(&pool, "treatment-e is efficacious for symptom-5.", 0.5).await;
-    let c_saf = seed_claim(
-        &pool,
-        "treatment-d is safe at therapeutic dose for chronic use.",
-        0.5,
-    )
-    .await;
-    let c_novel = seed_claim(&pool, "treatment-a is efficacious for symptom-6.", 0.5).await;
-
-    // ── prior (discovery) evidence, mapped to canonical types ──
+    let c_testimony = seed_claim(&pool, "treatment-e is efficacious for symptom-5.", 0.5).await;
+    let c_trial = seed_claim(&pool, "treatment-a is efficacious for symptom-6.", 0.5).await;
     add_evidence(
         &server,
         &viewer,
-        c_eff,
-        "empirical",
-        true,
-        0.55,
-        "source_clinical: modest RCT signal",
-    )
-    .await; // source_clinical→empirical
-    add_evidence(
-        &server,
-        &viewer,
-        c_saf,
-        "statistical",
-        true,
-        0.60,
-        "source_survey: largely safe in practice",
-    )
-    .await; // source_survey→statistical
-            // c_novel: no prior evidence (practitioner-only signal)
-
-    let before_eff = read(&pool, &viewer, &persp, c_eff, frame).await;
-    let before_saf = read(&pool, &viewer, &persp, c_saf, frame).await;
-    let before_novel = read(&pool, &viewer, &persp, c_novel, frame).await;
-
-    // ── the INTERVIEW, ingested via the real path as canonical `testimonial` ──
-    add_evidence(
-        &server,
-        &viewer,
-        c_eff,
+        c_testimony,
         "testimonial",
         true,
-        0.82,
+        0.8,
         "practitioner: foremost treatment, strong in symptom-5",
     )
     .await;
-    // treatment-d: two-sided {safe 0.20, harmful 0.55} → can only be one-sided refutation
     add_evidence(
         &server,
         &viewer,
-        c_saf,
-        "testimonial",
-        false,
-        0.55,
-        "practitioner: caution in chronic use of the condition cluster",
-    )
-    .await;
-    add_evidence(
-        &server,
-        &viewer,
-        c_novel,
-        "testimonial",
+        c_trial,
+        "empirical",
         true,
-        0.80,
-        "practitioner: calms symptom-6",
+        0.8,
+        "source_clinical: RCT signal",
     )
     .await;
 
-    let after_eff = read(&pool, &viewer, &persp, c_eff, frame).await;
-    let after_saf = read(&pool, &viewer, &persp, c_saf, frame).await;
-    let after_novel = read(&pool, &viewer, &persp, c_novel, frame).await;
-
-    let show = |label: &str, before: &[(String, f64)], after: &[(String, f64)]| {
-        eprintln!("\n  {label}");
-        for ((k, b), (_, a)) in before.iter().zip(after.iter()) {
-            eprintln!("    {k:24} {b:.3} -> {a:.3}   Δ {:+.3}", a - b);
-        }
-    };
-    eprintln!("\n=== option ii: interview ingested via update_with_evidence (canonical types), per-lens BetP ===");
-    show(
-        "treatment-e efficacious (practitioner=testimonial, supports)",
-        &before_eff,
-        &after_eff,
-    );
-    show("treatment-d safe (practitioner=testimonial, REFUTES — one-sided collapse of {safe .20, harmful .55})", &before_saf, &after_saf);
-    show(
-        "treatment-a efficacious — NOVEL practitioner-only",
-        &before_novel,
-        &after_novel,
-    );
-
-    // ── core (ii) claim: the per-lens discount survives the canonical mapping ──
-    let d = |rows_b: &[(String, f64)], rows_a: &[(String, f64)], lens: &str| -> f64 {
-        let b = rows_b.iter().find(|(k, _)| k == lens).unwrap().1;
-        let a = rows_a.iter().find(|(k, _)| k == lens).unwrap().1;
-        a - b
-    };
-    let tradition = d(&before_eff, &after_eff, "tradition_observer");
-    let skeptic = d(&before_eff, &after_eff, "skeptic_observer");
-    eprintln!("\n  efficacy lift — tradition {tradition:+.3} vs skeptic {skeptic:+.3}");
+    let testimony = read(&pool, &viewer, &persp, c_testimony, frame).await;
+    let trial = read(&pool, &viewer, &persp, c_trial, frame).await;
+    for (lens, _) in &persp {
+        let (t, e) = (lens_value(&testimony, lens), lens_value(&trial, lens));
+        eprintln!("  {lens:24} declared testimonial {t:.3} | declared empirical {e:.3}");
+        assert!(
+            (t - e).abs() < 1e-9,
+            "{lens}: the declared type must not steer the lens on an agent number \
+             (testimonial {t} vs empirical {e})"
+        );
+    }
+    // Non-vacuity: the evidence moved belief off the indifferent 0.5.
     assert!(
-        tradition > skeptic + 0.10,
-        "per-lens discount must survive canonical mapping: tradition ({tradition:+.3}) should outrun skeptic ({skeptic:+.3})"
+        lens_value(&testimony, "tradition_observer") > 0.5 + 1e-6,
+        "the update must register for the lens: {testimony:?}"
     );
-    // safety must fall (or at least not rise) for the trusting lens on a refutation
-    let tradition_saf = d(&before_saf, &after_saf, "tradition_observer");
-    eprintln!("  treatment-d safety — tradition Δ {tradition_saf:+.3} (refutation; one-sided)");
+}
+
+fn typed_bba(claim: Uuid, frame: Uuid, evidence_type: &str) -> SubmitDsEvidenceParams {
+    SubmitDsEvidenceParams {
+        claim_id: claim.to_string(),
+        frame_id: frame.to_string(),
+        hypothesis_index: 0,
+        masses: serde_json::json!({"0": 0.8, "~": 0.2}),
+        reliability: None,
+        combination_method: None,
+        gamma: None,
+        perspective_id: None,
+        evidence_type: Some(evidence_type.to_string()),
+        locality_tag: None,
+    }
+}
+
+/// The per-lens discount itself survives the canonical mapping, on a BBA that
+/// still carries its declared canonical type (`submit_ds_evidence` with
+/// `evidence_type`): the testimony-trusting lens reads the `testimonial` BBA
+/// above the `empirical` one, and the trial-trusting lens the reverse.
+#[sqlx::test(migrations = "../../migrations")]
+async fn canonical_typed_bba_preserves_per_lens_discount(pool: sqlx::PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let persp = create_lenses(&pool).await;
+    let frame = ensure_binary_frame(&mut pool.acquire().await.expect("acquire"), &viewer)
+        .await
+        .expect("binary frame");
+
+    let c_testimony = seed_claim(&pool, "treatment-e is efficacious for symptom-5.", 0.5).await;
+    let c_trial = seed_claim(&pool, "treatment-a is efficacious for symptom-6.", 0.5).await;
+    epigraph_mcp::tools::ds::submit_ds_evidence(
+        &server,
+        &viewer,
+        typed_bba(c_testimony, frame, "testimonial"),
+        None,
+    )
+    .await
+    .expect("submit_ds_evidence testimonial");
+    epigraph_mcp::tools::ds::submit_ds_evidence(
+        &server,
+        &viewer,
+        typed_bba(c_trial, frame, "empirical"),
+        None,
+    )
+    .await
+    .expect("submit_ds_evidence empirical");
+
+    let testimony = read(&pool, &viewer, &persp, c_testimony, frame).await;
+    let trial = read(&pool, &viewer, &persp, c_trial, frame).await;
+    for (lens, _) in &persp {
+        eprintln!(
+            "  {lens:24} testimonial BBA {:.3} | empirical BBA {:.3}",
+            lens_value(&testimony, lens),
+            lens_value(&trial, lens)
+        );
+    }
+    let tradition =
+        lens_value(&testimony, "tradition_observer") - lens_value(&trial, "tradition_observer");
+    let clinical =
+        lens_value(&testimony, "clinical_observer") - lens_value(&trial, "clinical_observer");
     assert!(
-        tradition_saf < 0.0,
-        "practitioner caution must lower safety for the trusting lens"
+        tradition > 0.10,
+        "the testimony-trusting lens must read the testimonial BBA higher: {tradition:+.3}"
+    );
+    assert!(
+        clinical < -0.10,
+        "the trial-trusting lens must read the empirical BBA higher: {clinical:+.3}"
     );
 }

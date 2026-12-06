@@ -217,6 +217,7 @@ async fn add_step_text_already_used_by_another_workflow_succeeds(pool: PgPool) {
         None,
         None,
         false,
+        false,
     )
     .await
     .expect("ingest workflow A");
@@ -686,6 +687,7 @@ async fn step_text_equal_to_another_workflows_operation_atom_succeeds(pool: PgPo
         &extraction_a,
         None,
         None,
+        false,
         false,
     )
     .await

@@ -56,7 +56,7 @@ async fn run_update(
 /// SOME case: the claim holds an opposing BBA {F 0.5, Θ 0.5} and a cached
 /// `pignistic_prob` of 0.9 that its BBAs cannot support. Supporting evidence
 /// {T e, Θ 1-e} combines to Pl(T) = 1 - 0.5(1-e)/(1-0.5e), which is below 0.9
-/// for any e < 0.9 (e = 0.6 x the evidence-type weight here). The clamp lifts
+/// for any e < 0.9 (e = 0.6 x the agent-assessment weight here). The clamp lifts
 /// BetP to min(0.9, Pl) = Pl, still below the prior 0.9, so belief dropped and
 /// `warning` is present.
 #[sqlx::test(migrations = "../../migrations")]
@@ -104,7 +104,11 @@ async fn supporting_evidence_lowers_belief_emits_warning(pool: sqlx::PgPool) {
             .fetch_one(&pool)
             .await
             .expect("the evidence's BBA");
-    let e = ev["0"].as_f64().expect("a supporting evidence BBA");
+    // As the fold reads it: the stored m = strength, discounted once by the
+    // agent-assessment weight the caller's strength is stored under (backlog
+    // 331f7e57).
+    let e = ev["0"].as_f64().expect("a supporting evidence BBA")
+        * epigraph_engine::calibration::agent_assessment_weight();
     let pl = 1.0 - 0.5 * (1.0 - e) / (1.0 - 0.5 * e);
     assert!(pl < 0.9, "fixture: Pl {pl} must sit below the cached prior");
     assert!(

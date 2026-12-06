@@ -189,8 +189,11 @@ pub fn theme_coverage_allows_diverse<E: std::fmt::Display>(
 /// `repos_dir()` is a non-recursive `read_dir` over `epigraph-db/src/repos`.
 /// The remaining caller, enumerated rather than gestured at:
 /// `epigraph-engine/tests/diverse_retrieval_integration.rs`.
-/// [`run_diverse_pipeline_conn`] (and so MCP `recall.rs`) calls the repo
-/// function directly on its stamped connection, for the reason above.
+/// [`run_diverse_pipeline_conn`] (and so MCP `recall.rs`) does not call it:
+/// it ranks with `ClaimThemeRepository::find_similar_visible_themes_at_dim`
+/// on its stamped connection, which shortlists only the themes whose
+/// centroid the viewer may be served (backlog 408e1f7a). This wrapper ranks
+/// every theme row and takes no viewer, so it is not for a request path.
 pub async fn find_similar_themes_at_dim(
     pool: &PgPool,
     query_pgvec: &str,
@@ -431,8 +434,14 @@ pub async fn run_diverse_pipeline_conn(
     // reaches the offline-only `centroid_3072` / `embedding_3072`.
     crate::recall::refuse_offline_dim(usize::try_from(config.centroid_dim).unwrap_or(usize::MAX))
         .map_err(db_error_to_sqlx)?;
-    let themes = ClaimThemeRepository::find_similar_themes_at_dim(
+    // The shortlist is ranked by theme centroid, so it holds only themes
+    // whose centroid this viewer may be served (backlog 408e1f7a): at least
+    // one current member the viewer reads, and at least half of them. A
+    // theme of claims the viewer cannot read would otherwise take a slot and
+    // route the viewer by a centroid those claims make up.
+    let themes = ClaimThemeRepository::find_similar_visible_themes_at_dim(
         &mut *conn,
+        viewer,
         query_pgvec,
         config.max_themes,
         config.centroid_dim,

@@ -83,7 +83,7 @@ fn layout_kind(kind: NodeKind) -> LayoutNodeKind {
 }
 
 /// A leaf document's layout input: its node ids and kinds and its edges as
-/// undirected pairs. Labels, truth values and flow weights are not read.
+/// undirected pairs. Labels and flow weights are not read.
 ///
 /// # Errors
 /// What [`LeafInput::new`] refuses (a document that passes
@@ -808,10 +808,7 @@ mod tests {
         };
         for n in &mut l.nodes {
             match n {
-                Node::Claim(c) => {
-                    c.label = "another label".into();
-                    c.truth_value = Some(0.5);
-                }
+                Node::Claim(c) => c.label = "another label".into(),
                 Node::Agent(p) | Node::Evidence(p) => p.label = "renamed".into(),
             }
         }

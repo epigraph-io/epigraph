@@ -509,17 +509,36 @@ pub async fn add_measurements(
 
 /// POST /api/v1/experiments/:eid/results/:rid/analyze
 ///
-/// Creates an analysis node, computes error-derived mass function,
-/// submits to hypothesis_assessment frame, creates provides_evidence edge
-/// (which triggers shared_evidence factor if multi-hypothesis).
+/// Files the result as an evidence row on the hypothesis, creates an
+/// analysis node that interprets it, computes the error-derived mass
+/// function, concludes on the hypothesis and submits the mass function to the
+/// hypothesis's evidence frame.
+///
+/// # What it writes (backlog 6e68279f)
+///
+/// * an `evidence` row on the hypothesis (`observation`): the result's
+///   experiment, id, data source and measurements as `raw_content`, hashed as
+///   every evidence row is, with its own `evidence -> claim` edge in the
+///   analysis's direction. A second analysis of the SAME result files nothing
+///   new: the same-tenancy duplicate is found and interpreted again;
+/// * `evidence --interpreted_by--> analysis`: the analysis's input, read back
+///   by `AnalysisRepository` (the `input_evidence_ids` array is not written);
+/// * `analysis --analyzes--> experiment_result`, as before;
+/// * `analysis --concludes--> hypothesis`, carrying the direction and the
+///   error-derived masses in its properties. It replaces the
+///   `provides_evidence` edge this used to write, a relationship the edge
+///   route does not admit and with no evidence row behind it. Readers of the
+///   analysis's scope read both relationships, so analyses filed before this
+///   still count. Neither edge mints a belief factor (factors are claim to
+///   claim only).
 ///
 /// Everything after the gate runs on ONE transaction stamped with the caller's
-/// viewer (backlog 30c84267): the analysis, both edges, the BBA and the two
-/// status marks commit together or not at all. On the unstamped application
-/// pool row security refused the `provides_evidence` edge and the BBA (both
-/// take the hypothesis's tenancy), so a group writer's analysis answered 500
-/// after its analysis row, its `analyzes` edge and the `analyzing` status had
-/// already committed.
+/// viewer (backlog 30c84267): the evidence row, the analysis, its edges, the
+/// BBA and the two status marks commit together or not at all. On the
+/// unstamped application pool row security refused the then
+/// `provides_evidence` edge and the BBA (both take the hypothesis's tenancy),
+/// so a group writer's analysis answered 500 after its analysis row, its
+/// `analyzes` edge and the `analyzing` status had already committed.
 #[cfg(feature = "db")]
 pub async fn analyze_result(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -530,9 +549,10 @@ pub async fn analyze_result(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     use epigraph_engine::{build_error_mass, ErrorBudget, EvidenceDirection, ScopeLimitation};
 
-    // An analysis files evidence (an analysis node, a `provides_evidence` edge
-    // and a BBA) on the hypothesis, so it takes the scope every other evidence
-    // writer takes (operator ruling R-52), before anything is read.
+    // An analysis files evidence (an evidence row, an analysis node, its
+    // `concludes` edge and a BBA) on the hypothesis, so it takes the scope
+    // every other evidence writer takes (see `require_write_scope`),
+    // before anything is read.
     let auth = auth_ctx
         .ok_or_else(|| ApiError::Unauthorized {
             reason: "POST /api/v1/experiments/:eid/results/:rid/analyze requires authentication"
@@ -655,6 +675,7 @@ pub async fn analyze_result(
     } else {
         EvidenceDirection::Refutes
     };
+    let supports = direction == EvidenceDirection::Supports;
 
     let budget = ErrorBudget {
         random_error: random_err,
@@ -667,6 +688,18 @@ pub async fn analyze_result(
     let mass_result = build_error_mass(&budget).map_err(|e| ApiError::InternalError {
         message: format!("Mass function error: {e}"),
     })?;
+
+    // The result, filed as evidence on the hypothesis (backlog 6e68279f).
+    let evidence_id = file_result_evidence(
+        &mut tx,
+        &state,
+        &viewer,
+        author,
+        hypothesis_id,
+        &result,
+        supports,
+    )
+    .await?;
 
     // Create analysis node
     let analysis_id: (Uuid,) = sqlx::query_as(
@@ -711,8 +744,24 @@ pub async fn analyze_result(
     .await
     .map_err(|e| stamped_write_failed("Failed to create analyzes edge", e))?;
 
-    // Create provides_evidence edge (analysis → hypothesis)
-    // CRITICAL: This triggers the shared_evidence factor creation if multi-hypothesis.
+    // The analysis's input: the evidence row it interprets.
+    epigraph_db::EdgeRepository::create_signed_conn(
+        &mut tx,
+        state.edge_signing_key(),
+        evidence_id,
+        "evidence",
+        analysis_id.0,
+        "analysis",
+        "interpreted_by",
+        None,
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| stamped_write_failed("Failed to create interpreted_by edge", e))?;
+
+    // What the analysis concludes on the hypothesis, with its direction and
+    // the error-derived masses (analysis → hypothesis).
     epigraph_db::EdgeRepository::create_signed_conn(
         &mut tx,
         state.edge_signing_key(),
@@ -720,17 +769,20 @@ pub async fn analyze_result(
         "analysis",
         hypothesis_id,
         "claim",
-        "provides_evidence",
+        "concludes",
         Some(serde_json::json!({
-            "direction": req.direction,
+            "direction": if supports { "supports" } else { "refutes" },
             "precision_ratio": mass_result.precision_ratio,
             "evidence_strength": mass_result.evidence_strength,
+            "m_evidence": mass_result.m_evidence,
+            "m_frame_ignorance": mass_result.m_frame_ignorance,
+            "m_open_world": mass_result.m_open_world,
         })),
         None,
         None,
     )
     .await
-    .map_err(|e| stamped_write_failed("Failed to create provides_evidence edge", e))?;
+    .map_err(|e| stamped_write_failed("Failed to create concludes edge", e))?;
 
     // Submit the mass function to the frame the hypothesis's readers read:
     // hypothesis_assessment, or research_validity once it is promoted (writers
@@ -789,6 +841,83 @@ pub async fn analyze_result(
             "m_open_world": mass_result.m_open_world,
         },
     })))
+}
+
+/// File `result` as an `observation` evidence row on the hypothesis, on the
+/// caller's stamped transaction, and return its id (backlog 6e68279f).
+///
+/// `raw_content` is the result's experiment, id, data source and
+/// measurements as JSON, so the row says what was observed and is distinct
+/// per result; `content_hash` is its BLAKE3, the convention every evidence
+/// row follows. The row's `evidence -> claim` edge carries `supports`'s
+/// direction ([`epigraph_db::EvidenceRepository::create`] writes it in the
+/// same savepoint). The row takes the hypothesis's tenancy, so a caller that
+/// may write the hypothesis may file it.
+///
+/// A second analysis of the same result is refused by `create` as a
+/// same-tenancy duplicate and writes nothing; the stored row is then read back
+/// as the caller and interpreted again, so one result is one evidence row
+/// however often it is analyzed. Its edge keeps the direction of the analysis
+/// that filed it; each analysis's own direction is on its `concludes` edge.
+#[cfg(feature = "db")]
+async fn file_result_evidence(
+    tx: &mut sqlx::PgConnection,
+    state: &AppState,
+    viewer: &epigraph_db::visibility::Viewer,
+    author: Uuid,
+    hypothesis_id: Uuid,
+    result: &epigraph_db::ExperimentResultRow,
+    supports: bool,
+) -> Result<Uuid, ApiError> {
+    let raw_content = serde_json::json!({
+        "experiment_id": result.experiment_id,
+        "result_id": result.id,
+        "data_source": result.data_source,
+        "measurements": result.raw_measurements,
+    })
+    .to_string();
+    let content_hash = epigraph_crypto::ContentHasher::hash(raw_content.as_bytes());
+    let evidence = epigraph_core::Evidence::new(
+        epigraph_core::AgentId::from_uuid(author),
+        // Not stored: the evidence row records no public key.
+        [0u8; 32],
+        content_hash,
+        epigraph_core::EvidenceType::Observation {
+            observed_at: result.created_at,
+            method: format!("experiment result ({})", result.data_source),
+            location: None,
+        },
+        Some(raw_content),
+        epigraph_core::ClaimId::from_uuid(hypothesis_id),
+    );
+    match epigraph_db::EvidenceRepository::create(
+        &mut *tx,
+        &evidence,
+        epigraph_db::EvidenceEdge::new(state.edge_signing_key(), supports),
+    )
+    .await
+    {
+        Ok(created) => Ok(created.id.into()),
+        Err(epigraph_db::DbError::DuplicateKey { .. }) => {
+            epigraph_db::EvidenceRepository::id_by_content_on_claim(
+                &mut *tx,
+                viewer,
+                hypothesis_id,
+                content_hash.as_slice(),
+            )
+            .await
+            .map_err(|e| stamped_write_failed("Failed to read the result's evidence", e))?
+            .ok_or_else(|| ApiError::InternalError {
+                message: "the result's evidence was refused as a duplicate, and no stored \
+                          row with its content is readable on the hypothesis"
+                    .into(),
+            })
+        }
+        Err(e) => Err(stamped_write_failed(
+            "Failed to file the result as evidence",
+            e,
+        )),
+    }
 }
 
 /// GET /api/v1/experiments?hypothesis_id=:id — List experiments for a hypothesis.

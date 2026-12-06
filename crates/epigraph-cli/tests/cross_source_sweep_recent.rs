@@ -19,12 +19,17 @@
 //!   up; the cap takes the oldest first;
 //! * with the matcher's gate turned off (`exclude_labels = []`, which also
 //!   turns off its `event` filter) the matcher-only drops come back, while
-//!   the status claims and the unembedded claim stay out.
+//!   the status claims and the unembedded claim stay out;
+//! * neither seed selection (`--recent` nor the default sweep's) takes a
+//!   structural claim (`properties.level` 0, 1 or 2), whatever the label
+//!   gate says (backlog 642a3c93).
 
 #![cfg(feature = "db")]
 
 use async_trait::async_trait;
-use epigraph_cli::cross_source_recent::{select_recent_seeds, sweep_seeds, SweepInputs};
+use epigraph_cli::cross_source_recent::{
+    select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs,
+};
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient};
 use sqlx::PgPool;
@@ -62,6 +67,8 @@ struct Claim<'a> {
     paper_doi: &'a str,
     embedding: Option<f32>,
     event: Option<&'a str>,
+    /// `properties.level`: 0 thesis, 1 section, 2 paragraph, 3 atom.
+    level: Option<i32>,
 }
 
 impl<'a> Claim<'a> {
@@ -75,6 +82,7 @@ impl<'a> Claim<'a> {
             paper_doi: "10.1/recent-default",
             embedding: Some(0.5),
             event: None,
+            level: None,
         }
     }
 }
@@ -89,6 +97,9 @@ async fn insert_claim(pool: &PgPool, c: Claim<'_>) -> Uuid {
     let mut properties = serde_json::json!({ "paper_doi": c.paper_doi });
     if let Some(e) = c.event {
         properties["event"] = serde_json::json!(e);
+    }
+    if let Some(l) = c.level {
+        properties["level"] = serde_json::json!(l);
     }
     sqlx::query(
         "INSERT INTO claims
@@ -391,5 +402,72 @@ async fn recent_selection_skips_status_scanned_superseded_and_old_claims(pool: P
     assert_eq!(
         open, expected,
         "exclude_labels = [] keeps workflow_step, daily-journal and event claims"
+    );
+}
+
+/// Backlog 642a3c93: a structural claim (thesis, section or paragraph,
+/// `properties.level` 0, 1 or 2) can never be a match candidate, so neither
+/// seed selection spends the cap (or the stance-probe embedding calls) on
+/// one. Atoms (level 3) and claims with no level are kept; the rule holds
+/// with the label gate off. The default sweep's selection
+/// (`select_due_seeds`) takes stale-stamped claims too, newest first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn seed_selection_skips_structural_claims(pool: PgPool) {
+    let a = insert_agent(&pool).await;
+    let mut structural = Vec::new();
+    for level in [0, 1, 2] {
+        structural.push(
+            insert_claim(
+                &pool,
+                Claim {
+                    level: Some(level),
+                    ..Claim::fresh(a)
+                },
+            )
+            .await,
+        );
+    }
+    let atom = insert_claim(
+        &pool,
+        Claim {
+            level: Some(3),
+            age: "3 hours",
+            ..Claim::fresh(a)
+        },
+    )
+    .await;
+    let plain = insert_claim(
+        &pool,
+        Claim {
+            age: "2 hours",
+            ..Claim::fresh(a)
+        },
+    )
+    .await;
+
+    for eligibility in [
+        served_config().eligibility,
+        EligibilityConfig {
+            exclude_labels: vec![],
+        },
+    ] {
+        let seeds = select_recent_seeds(&pool, DAY, 200, &eligibility)
+            .await
+            .expect("select recent");
+        assert_eq!(
+            seeds,
+            vec![atom, plain],
+            "--recent keeps the atom and the unlevelled claim, oldest first, and drops \
+             structural {structural:?} (exclude_labels = {:?})",
+            eligibility.exclude_labels
+        );
+    }
+
+    let due = select_due_seeds(&pool, 200).await.expect("select due");
+    assert_eq!(
+        due,
+        vec![plain, atom],
+        "the default sweep keeps the unlevelled claim and the atom, newest first, and \
+         drops structural {structural:?}"
     );
 }

@@ -125,6 +125,7 @@ async fn ingest(
             extraction: extraction(canonical, authors),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         }),
     )
     .await

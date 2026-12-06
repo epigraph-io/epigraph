@@ -75,7 +75,11 @@ const PUBLIC_ALLOWLIST: &[&str] = &["/health", "/api/v1/openapi.json"];
 /// enrollment id (random, live for at most 15 minutes, consumed once) and the
 /// authenticator are its credentials, every handler reads only that one
 /// enrollment through migration 124's ceremony definers, and all of it answers
-/// 503 when no relying party is configured. The two assets are static text
+/// 503 when no relying party is configured. An ANCHORED enrollment's second
+/// ceremony (`/elevate/enroll/:id/anchor/challenge` and `/finish`, backlog
+/// e4dda9cb) is the same enrollment's, keyed by the same id, through
+/// migration 387's definers: the anchor's passkey confirms the credential held
+/// pending on it. The two assets are static text
 /// from the binary, served here because the page's CSP admits script and style
 /// from its own origin only. `db` only: the ceremony needs the database.
 ///
@@ -101,7 +105,7 @@ const PUBLIC_ALLOWLIST: &[&str] = &["/health", "/api/v1/openapi.json"];
 /// server started with `EPIGRAPH_GUEST_READS=on` (a bare 404 otherwise).
 /// Their own tests are `tests/guest_public_reads.rs`.
 ///
-/// Eighteen application routes + the 12 OAuth/discovery routes = 30 paths
+/// Twenty application routes + the 12 OAuth/discovery routes = 32 paths
 /// reachable with no `Authorization` header.
 const PUBLIC_ALLOWLIST_DB: &[&str] = &[
     "/health",
@@ -109,6 +113,8 @@ const PUBLIC_ALLOWLIST_DB: &[&str] = &[
     "/elevate/enroll/:id",
     "/elevate/enroll/:id/challenge",
     "/elevate/enroll/:id/finish",
+    "/elevate/enroll/:id/anchor/challenge",
+    "/elevate/enroll/:id/anchor/finish",
     "/elevate/assets/enroll.js",
     "/elevate/assets/elevate.css",
     "/elevate/:ticket",
@@ -689,6 +695,8 @@ async fn the_enrollment_ceremony_answers_anonymously() {
         ("GET", format!("/elevate/enroll/{id}")),
         ("POST", format!("/elevate/enroll/{id}/challenge")),
         ("POST", format!("/elevate/enroll/{id}/finish")),
+        ("POST", format!("/elevate/enroll/{id}/anchor/challenge")),
+        ("POST", format!("/elevate/enroll/{id}/anchor/finish")),
         ("GET", format!("/elevate/{id}")),
         ("POST", format!("/elevate/{id}/challenge")),
         ("POST", format!("/elevate/{id}/assert")),

@@ -130,6 +130,7 @@ async fn public_plan(pool: &PgPool, canonical: &str, submitter: Uuid) -> (Uuid, 
             extraction: extraction(canonical),
             tenancy: Some(common::public_tenancy_for(&writer_viewer)),
             embed: None,
+            force_new: None,
         },
         Some(&writer_token),
     )

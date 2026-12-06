@@ -702,8 +702,48 @@ pub async fn restore_rows(
     snapshot_audit: Option<Uuid>,
     dry_run: bool,
 ) -> anyhow::Result<RowRestoreReport> {
-    let mut report = RowRestoreReport::default();
     let mut tx = conn.begin().await?;
+    let report = reinsert_rows(&mut tx, deleted).await?;
+    if dry_run {
+        tx.rollback().await?;
+        return Ok(report);
+    }
+    if !report.restored.is_empty() {
+        audit(
+            &mut tx,
+            EVENT_UNDONE,
+            serde_json::json!({
+                "tool": BIN,
+                "acting_agent": operator.acting_agent,
+                "reason": operator.reason,
+                "undoes": snapshot_audit,
+                "rows_restored": report.restored,
+                "rows_already_restored": report.already_restored,
+                "rows_superseded_since_sweep": report.superseded_since_sweep,
+                "rows_missing": report.missing,
+                "rows_failed": report.failed.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(report)
+}
+
+/// The re-insert step of [`restore_rows`], on a transaction the CALLER owns
+/// and ends, writing no audit row: every deleted row (last deleted first)
+/// from its image, each in its own savepoint so one failure is reported
+/// alone. For another verb's undo that re-inserts edge-keyed BBA images taken
+/// by [`sweep_retired_source_bbas`] and records the act in its own audit row
+/// (`epigraph-operator withdraw-claims-reverse`).
+///
+/// # Errors
+/// A database error outside a row's savepoint (a savepoint, the probe).
+pub async fn reinsert_rows(
+    tx: &mut sqlx::PgConnection,
+    deleted: &[DeletedEdgeBba],
+) -> anyhow::Result<RowRestoreReport> {
+    let mut report = RowRestoreReport::default();
     for d in deleted.iter().rev() {
         let image = row_image(d);
         let mut sp = Acquire::begin(&mut *tx).await?;
@@ -744,29 +784,6 @@ pub async fn restore_rows(
             ));
         }
     }
-    if dry_run {
-        tx.rollback().await?;
-        return Ok(report);
-    }
-    if !report.restored.is_empty() {
-        audit(
-            &mut tx,
-            EVENT_UNDONE,
-            serde_json::json!({
-                "tool": BIN,
-                "acting_agent": operator.acting_agent,
-                "reason": operator.reason,
-                "undoes": snapshot_audit,
-                "rows_restored": report.restored,
-                "rows_already_restored": report.already_restored,
-                "rows_superseded_since_sweep": report.superseded_since_sweep,
-                "rows_missing": report.missing,
-                "rows_failed": report.failed.iter().map(|(id, _)| id).collect::<Vec<_>>(),
-            }),
-        )
-        .await?;
-    }
-    tx.commit().await?;
     Ok(report)
 }
 

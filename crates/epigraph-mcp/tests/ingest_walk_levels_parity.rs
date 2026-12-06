@@ -417,10 +417,12 @@ async fn spine_then_full_walk_write_the_recorded_graph(pool: PgPool) {
                 "position": 0,
                 "status": "matched"
             }],
+            "atom_bbas_backfilled": 0,
             "claims_ds_wired": 4,
             "claims_embedded": 0,
             "claims_embedding_queued": 0,
             "claims_ingested": 4,
+            "claims_missing_bba": 0,
             "claims_skipped_dedup": 6,
             "converged_claims_caller_labels_withheld": 0,
             "converged_claims_unlabelled": 0,
@@ -460,10 +462,12 @@ async fn full_then_spine_walk_write_the_recorded_graph(pool: PgPool) {
                 "position": 0,
                 "status": "created"
             }],
+            "atom_bbas_backfilled": 0,
             "claims_ds_wired": 4,
             "claims_embedded": 0,
             "claims_embedding_queued": 0,
             "claims_ingested": 10,
+            "claims_missing_bba": 0,
             "claims_skipped_dedup": 0,
             "converged_claims_caller_labels_withheld": 0,
             "converged_claims_unlabelled": 0,
@@ -494,7 +498,8 @@ async fn full_then_spine_walk_write_the_recorded_graph(pool: PgPool) {
     assert_recorded("spine after full", &dump(&pool, ingester).await, AFTER_FULL);
 }
 
-/// Recorded from the pre-fold walkers.
+/// Recorded from the pre-fold walkers; the `INGESTER -AUTHORED->` lines are
+/// the ingester's authorship of each claim a walk created (backlog 261a3bba).
 const AFTER_SPINE: &[&str] = &[
     r##"claim L0:One walker serves both ingest levels labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
     r##"claim L1:Background labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
@@ -516,6 +521,12 @@ const AFTER_SPINE: &[&str] = &[
     r##"edge EVIDENCE[L2:A level filter keeps the two walks from drifting apart]:evidence -supports-> L2:A level filter keeps the two walks from drifting apart:claim signed=true props={}"##,
     r##"edge EVIDENCE[L2:Spine ingests write structure only, and full ingests add atoms]:evidence -supports-> L2:Spine ingests write structure only, and full ingests add atoms:claim signed=true props={}"##,
     r##"edge EVIDENCE[L2:The characterization pins every row the walks write]:evidence -supports-> L2:The characterization pins every row the walks write:claim signed=true props={}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L0:One walker serves both ingest levels:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L1:Background:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L1:Method:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L2:A level filter keeps the two walks from drifting apart:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L2:Spine ingests write structure only, and full ingests add atoms:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L2:The characterization pins every row the walks write:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
     r##"edge L0:One walker serves both ingest levels:claim -decomposes_to-> L1:Background:claim signed=true props={}"##,
     r##"edge L0:One walker serves both ingest levels:claim -decomposes_to-> L1:Method:claim signed=true props={}"##,
     r##"edge L1:Background:claim -decomposes_to-> L2:A level filter keeps the two walks from drifting apart:claim signed=true props={}"##,
@@ -538,7 +549,8 @@ const AFTER_SPINE: &[&str] = &[
     r##"edge PAPER:paper -processed_by-> INGESTER:agent signed=true props={"pipeline":"hierarchical_extraction_v2","tool":"ingest_document_spine"}"##,
 ];
 
-/// Recorded from the pre-fold walkers.
+/// Recorded from the pre-fold walkers; the `INGESTER -AUTHORED->` lines are
+/// the ingester's authorship of each claim a walk created (backlog 261a3bba).
 const AFTER_SPINE_THEN_FULL: &[&str] = &[
     r##"claim L0:One walker serves both ingest levels labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
     r##"claim L1:Background labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
@@ -572,6 +584,16 @@ const AFTER_SPINE_THEN_FULL: &[&str] = &[
     r##"edge EVIDENCE[L3:Full ingests add atoms beneath the structure]:evidence -supports-> L3:Full ingests add atoms beneath the structure:claim signed=true props={}"##,
     r##"edge EVIDENCE[L3:Spine ingests write structure only]:evidence -supports-> L3:Spine ingests write structure only:claim signed=true props={}"##,
     r##"edge EVIDENCE[L3:The characterization pins every row the walks write]:evidence -supports-> L3:The characterization pins every row the walks write:claim signed=true props={}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L0:One walker serves both ingest levels:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L1:Background:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L1:Method:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L2:A level filter keeps the two walks from drifting apart:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L2:Spine ingests write structure only, and full ingests add atoms:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L2:The characterization pins every row the walks write:claim signed=true props={"tool":"ingest_document_spine","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L3:A level filter keeps the two walks from drifting apart:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L3:Full ingests add atoms beneath the structure:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L3:Spine ingests write structure only:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L3:The characterization pins every row the walks write:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
     r##"edge L0:One walker serves both ingest levels:claim -decomposes_to-> L1:Background:claim signed=true props={}"##,
     r##"edge L0:One walker serves both ingest levels:claim -decomposes_to-> L1:Method:claim signed=true props={}"##,
     r##"edge L1:Background:claim -decomposes_to-> L2:A level filter keeps the two walks from drifting apart:claim signed=true props={}"##,
@@ -607,7 +629,8 @@ const AFTER_SPINE_THEN_FULL: &[&str] = &[
     r##"edge PAPER:paper -processed_by-> INGESTER:agent signed=true props={"pipeline":"hierarchical_extraction_v2","tool":"ingest_document_spine"}"##,
 ];
 
-/// Recorded from the pre-fold walkers.
+/// Recorded from the pre-fold walkers; the `INGESTER -AUTHORED->` lines are
+/// the ingester's authorship of each claim a walk created (backlog 261a3bba).
 const AFTER_FULL: &[&str] = &[
     r##"claim L0:One walker serves both ingest levels labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
     r##"claim L1:Background labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
@@ -641,6 +664,16 @@ const AFTER_FULL: &[&str] = &[
     r##"edge EVIDENCE[L3:Full ingests add atoms beneath the structure]:evidence -supports-> L3:Full ingests add atoms beneath the structure:claim signed=true props={}"##,
     r##"edge EVIDENCE[L3:Spine ingests write structure only]:evidence -supports-> L3:Spine ingests write structure only:claim signed=true props={}"##,
     r##"edge EVIDENCE[L3:The characterization pins every row the walks write]:evidence -supports-> L3:The characterization pins every row the walks write:claim signed=true props={}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L0:One walker serves both ingest levels:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L1:Background:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L1:Method:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L2:A level filter keeps the two walks from drifting apart:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L2:Spine ingests write structure only, and full ingests add atoms:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L2:The characterization pins every row the walks write:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L3:A level filter keeps the two walks from drifting apart:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L3:Full ingests add atoms beneath the structure:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L3:Spine ingests write structure only:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
+    r##"edge INGESTER:agent -AUTHORED-> L3:The characterization pins every row the walks write:claim signed=true props={"tool":"ingest_document","was_created":true}"##,
     r##"edge L0:One walker serves both ingest levels:claim -decomposes_to-> L1:Background:claim signed=true props={}"##,
     r##"edge L0:One walker serves both ingest levels:claim -decomposes_to-> L1:Method:claim signed=true props={}"##,
     r##"edge L1:Background:claim -decomposes_to-> L2:A level filter keeps the two walks from drifting apart:claim signed=true props={}"##,

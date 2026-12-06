@@ -45,15 +45,42 @@ async fn betp(pool: &PgPool, claim: Uuid) -> Option<f64> {
         .expect("read BetP")
 }
 
+/// The readable edge a seeded factor row is keyed to
+/// (`properties.source_edge_id`): since backlog afc304eb the BP loader
+/// (`FactorRepository::load_bp_scope`) loads no factor row that names no edge.
+/// `elaborates` mints no factor of its own, and the edge takes the tenancy the
+/// edge trigger derives from its two claims, so it is readable exactly where
+/// both claims are. One edge per ordered pair, reused by a second factor.
+async fn factor_key_edge(pool: &PgPool, a: Uuid, b: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "WITH ins AS (INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                         relationship) \
+                      VALUES ($1, 'claim', $2, 'claim', 'elaborates') \
+                      ON CONFLICT DO NOTHING RETURNING id) \
+         SELECT id FROM ins \
+         UNION ALL \
+         SELECT id FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'elaborates' \
+         LIMIT 1",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("seed the edge a factor is keyed to")
+}
+
 async fn factor(pool: &PgPool, frame: Uuid, a: Uuid, b: Uuid) {
+    let edge = factor_key_edge(pool, a, b).await;
     sqlx::query(
-        "INSERT INTO factors (id, factor_type, variable_ids, potential, frame_id) \
-         VALUES ($1, 'evidential_support', $2, $3, $4)",
+        "INSERT INTO factors (id, factor_type, variable_ids, potential, frame_id, properties) \
+         VALUES ($1, 'evidential_support', $2, $3, $4, $5)",
     )
     .bind(Uuid::new_v4())
     .bind(vec![a, b])
     .bind(serde_json::json!({"strength": 0.8}))
     .bind(frame)
+    .bind(serde_json::json!({"source_edge_id": edge}))
     .execute(pool)
     .await
     .expect("seed factor");

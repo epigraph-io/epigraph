@@ -584,6 +584,15 @@ async fn rewire_one(
     // at the key the wire writes.
     let duplicate_rows_deleted = others.iter().filter(|(id, _)| *id != selected_id).count();
     let other_frames: Vec<Uuid> = others.iter().map(|(_, f)| *f).collect();
+    // The deletes left the edge's slot EMPTY (the selected row was off the
+    // wire's key): to `auto_wire_ds_for_edge` the row it stores is then a
+    // first wire, and a first wire whose row the target's cache may not fold
+    // stores it without a refold. The cache may still hold the deleted row's
+    // fold, so `binary_truth` is recomputed below like a frame that lost a row.
+    let slot_emptied = !others.is_empty()
+        && !epigraph_db::MassFunctionRepository::exists_for_edge(&mut *tx, viewer, edge.edge_id)
+            .await
+            .map_err(|e| format!("exists_for_edge: {e}"))?;
     let outcome = auto_wire_ds_for_edge(
         &mut tx,
         viewer,
@@ -630,8 +639,9 @@ async fn rewire_one(
             .map_err(|e| format!("keep the selected row's owner: {e}"))?;
             // A frame other than binary_truth that lost a row is recomputed,
             // then binary_truth again so it stays the cache's last writer
-            // (the wire recomputed it before those).
-            if other_frames.iter().any(|f| *f != binary) {
+            // (the wire recomputed it before those, unless it stored a first
+            // wire it may not fold: then `slot_emptied` recomputes it here).
+            if slot_emptied || other_frames.iter().any(|f| *f != binary) {
                 let mut frames = other_frames.clone();
                 frames.push(binary);
                 recompute_after_removal(&mut tx, viewer, edge.target_id, &frames, binary, cause)

@@ -9,7 +9,9 @@
 # binary over a unix socket as `epigraph_app` against `epigraph_e2e_test`), and it
 # takes the SAME advisory lock, because it truncates a shared database and then
 # counts rows. The schema configuration is switched INSIDE the lock so a
-# concurrent run cannot flip it underneath this one.
+# concurrent run cannot flip it underneath this one. Every call is a write
+# or hangs off one, so the listener is the AUTHENTICATED one with a writer
+# bearer (auth-lib.sh); the unauthenticated listener is read-only.
 # --- credentials come from the environment, never from this file -------------
 # Required:
 #   E2E_SU_DSN   superuser DSN with DDL rights on the throwaway DB (migrations,
@@ -75,25 +77,30 @@ echo "### serialized on advisory lock 918273645"
 # things this probe counts, and without it the count is cumulative across runs.
 q "TRUNCATE claims, evidence, edges, reasoning_traces, mass_functions, claim_frames, recall_events, challenges, events CASCADE;" >/dev/null
 
+# shellcheck source=auth-lib.sh
+. "$E2E/auth-lib.sh"
+e2e_auth_init "$LABEL"
+
 rm -f "$SOCK"
-DATABASE_URL="$DSN" RUST_LOG=warn "$BIN" \
+DATABASE_URL="$DSN" RUST_LOG=warn e2e_writer_exec "$BIN" \
   --agent-key "$E2E_AGENT_KEY" \
-  --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} > "$E2E/probe.$LABEL.log" 2>&1 &
+  --listen "unix:$SOCK" > "$E2E/probe.$LABEL.log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null; release_lock' EXIT
 for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 1; done
 [ -S "$SOCK" ] || { echo "FAIL: socket never appeared"; tail -20 "$E2E/probe.$LABEL.log"; exit 1; }
 
-call() { curl -s --unix-socket "$SOCK" "${H[@]}" -H "mcp-session-id: $SID" \
+call() { curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -H "mcp-session-id: $SID" \
            -X POST http://localhost/mcp -d "$1" | grep '^data: {' | tail -1; }
 
-curl -s --unix-socket "$SOCK" "${H[@]}" -X POST http://localhost/mcp -D "$E2E/ph.$LABEL" -o /dev/null \
+curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -X POST http://localhost/mcp -D "$E2E/ph.$LABEL" -o /dev/null \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
 SID=$(grep -i '^mcp-session-id:' "$E2E/ph.$LABEL" | tr -d '\r' | cut -d' ' -f2)
 call '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
 
-# The claim every arm below hangs off. Authored by the MCP server's own agent, so
-# it is owned by that agent's personal group — the shape production writes.
+# The claim every arm below hangs off. Authored by the writer agent (the
+# bearer's), so it is owned by that agent's personal group — the shape an
+# authenticated HTTP write takes in production.
 SUB=$(call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit_claim","arguments":{"content":"Probe parent claim for the unconverted tools","methodology":"extraction","evidence_data":"probe-parent","evidence_type":"empirical","confidence":0.9,"novelty_threshold":0.0}}}')
 CLAIM=$(echo "$SUB" | grep -oE '"claim_id\\": \\"[0-9a-f-]{36}' | head -1 | grep -oE '[0-9a-f-]{36}')
 echo "--- parent claim: ${CLAIM:-NONE} ---"

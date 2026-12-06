@@ -358,10 +358,12 @@ fn the_tool_descriptions_state_the_step_less_refusal_and_parent_linking() {
             .and_then(|t| t.description.as_deref().map(str::to_string))
             .unwrap_or_else(|| panic!("tool {name} has a description"))
     };
+    // Since the description trim of backlog 12244c11 the served text says it
+    // in short (the pre-trim wording is in the tool reference doc).
     let improve = describe("improve_workflow_hierarchy");
     assert!(
-        improve.contains("an extraction with no steps")
-            && improve.contains("mints no generation")
+        improve.contains("one with no steps")
+            && improve.contains("mints nothing")
             && improve.contains("rather than retrying"),
         "{improve}"
     );

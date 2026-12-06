@@ -2,8 +2,8 @@
 //! The post-commit embedding of the HTTP claim-write routes, on the
 //! APPLICATION ROLE, for a bound writer that is not the claim's owner.
 //!
-//! `POST /api/v1/submit/packet`, `POST /api/v1/claims` and
-//! `POST /api/v1/claims/batch` write the claim on a transaction stamped with
+//! `POST /api/v1/submit/packet` and `POST /api/v1/claims` write the claim on a
+//! transaction stamped with
 //! the CALLER's viewer (`AppState::begin_claim_write`), then embed it
 //! best-effort after the commit. When that embed ran on the unstamped
 //! `state.db_pool`, migration 077's `claims_tenancy` let the session see the
@@ -23,8 +23,8 @@
 //! therefore owned by H's group. Both pools of the `AppState` are separate
 //! `epigraph_app` pools and no orphan permissive `claims_privacy` policy is
 //! installed: with one (`USING (true)`), the unstamped `UPDATE` would be
-//! admitted and these arms would prove nothing. The `create_claim` and batch
-//! arms use a registered human operator writing as itself (see
+//! admitted and these arms would prove nothing. The `create_claim` arm uses a
+//! registered human operator writing as itself (see
 //! [`human_writer`] for why not the allowlisted client).
 //!
 //! # Verified to fail
@@ -518,45 +518,5 @@ async fn supersede_embeds_the_replacement_on_the_callers_stamp(pool: PgPool) {
             .await
             .expect("the retired claim");
     assert!(!old_embedded, "the retired claim keeps no vector");
-    logs_assert(no_store_refusal);
-}
-
-/// `POST /api/v1/claims/batch` shares `create_claim_core`, one call per item:
-/// every created item carries a vector.
-#[sqlx::test(migrations = "../../migrations")]
-#[traced_test]
-async fn batch_create_claims_embeds_every_claim_on_the_callers_stamp(pool: PgPool) {
-    let (state, h, h_group) = human_writer(&pool).await;
-
-    let tag = Uuid::new_v4();
-    let contents = [
-        format!("batch embedding one {tag}"),
-        format!("batch embedding two {tag}"),
-    ];
-    let req: epigraph_api::routes::batch::BatchClaimRequest =
-        serde_json::from_value(serde_json::json!({
-            "claims": contents
-                .iter()
-                .map(|c| serde_json::json!({ "content": c, "truth_value": 0.6 }))
-                .collect::<Vec<_>>()
-        }))
-        .expect("request");
-    let Json(body) = epigraph_api::routes::batch::batch_create_claims(
-        ViewerExtractor(Viewer::resolve(&pool, h).await.expect("viewer")),
-        State(state),
-        Some(human_token(h)),
-        Json(req),
-    )
-    .await
-    .map_err(|e| format!("{e:?}"))
-    .expect("batch_create_claims succeeds");
-    assert_eq!(body.created, 2, "{body:?}");
-    for content in &contents {
-        assert_eq!(
-            claim_rows(&pool, content).await,
-            vec![(h, h_group, true)],
-            "{content:?}: H's, in H's group, and carrying an embedding"
-        );
-    }
     logs_assert(no_store_refusal);
 }

@@ -537,6 +537,23 @@ class ChildEnvTests(unittest.TestCase):
         argv = seen[0][0]
         self.assertEqual(argv[argv.index("--author-key-file") + 1], "/env/k")
 
+    def test_orchestrator_key_file_reaches_the_argv_from_config_or_env(self):
+        # Backlog 7d9e60c6: the PR node is signed with the orchestrator's own
+        # key, so the run hands ingest_git the key file's PATH (not its content).
+        cfg = gir.Config(repos=["o/r"], endpoint="http://x", state_dir="/tmp/st",
+                         author_key_file=KEYF, orchestrator_key_file="/s/orch.key")
+        _, seen, _ = self._run(cfg, {"PATH": "/usr/bin"})
+        argv = seen[0][0]
+        self.assertEqual(argv[argv.index("--orchestrator-key-file") + 1], "/s/orch.key")
+        cfg = gir.Config(repos=["o/r"], endpoint="http://x", state_dir="/tmp/st",
+                         author_key_file=KEYF)
+        _, seen, _ = self._run(cfg, {"PATH": "/usr/bin", "EPIGRAPH_ORCHESTRATOR_KEY_FILE": "/env/o"})
+        argv = seen[0][0]
+        self.assertEqual(argv[argv.index("--orchestrator-key-file") + 1], "/env/o")
+        # Without one the flag is absent (ingest_git then ships the PR node unsigned).
+        _, seen, _ = self._run(cfg, {"PATH": "/usr/bin"})
+        self.assertNotIn("--orchestrator-key-file", seen[0][0])
+
     def test_default_orchestrator_is_an_env_fallback_not_a_flag(self):
         # `--orchestrator-id` beats a PR's Epigraph-Orchestrator-Id trailer in
         # ingest_git; the env fallback does not.
@@ -550,9 +567,10 @@ class ChildEnvTests(unittest.TestCase):
 
     def test_config_reads_token_file_key(self):
         cfg = gir.load_config_str('token_file = "/s/tok"\ndefault_orchestrator_id = "%s"\n'
-                                  'author_key_file = "/s/key"\n' % ORCH)
-        self.assertEqual((cfg.token_file, cfg.default_orchestrator_id, cfg.author_key_file),
-                         ("/s/tok", ORCH, "/s/key"))
+                                  'author_key_file = "/s/key"\norchestrator_key_file = "/s/orch"\n' % ORCH)
+        self.assertEqual((cfg.token_file, cfg.default_orchestrator_id, cfg.author_key_file,
+                          cfg.orchestrator_key_file),
+                         ("/s/tok", ORCH, "/s/key", "/s/orch"))
 
 def _resolve_ingest_git():
     """Locate the built `ingest_git` binary across the tree's possible target

@@ -364,12 +364,13 @@ fn slugify_workflow_goal(s: &str) -> String {
 
 const DEFAULT_WORKFLOW_CONFIDENCE: f64 = 0.8;
 
-/// Resolve the caller-supplied workflow confidence: `None` and NaN fall back to
-/// 0.8; every other value (including +/-inf) is clamped to 0.0..=1.0.
-fn resolve_workflow_confidence(c: Option<f64>) -> f64 {
+/// Resolve the caller-supplied workflow confidence: `None` falls back to 0.8;
+/// a value outside 0.0..=1.0 (NaN and +/-inf included) is refused with
+/// INVALID_PARAMS, not clamped (backlog 41cd11dd).
+fn resolve_workflow_confidence(c: Option<f64>) -> Result<f64, McpError> {
     match c {
-        Some(v) if !v.is_nan() => v.clamp(0.0, 1.0),
-        _ => DEFAULT_WORKFLOW_CONFIDENCE,
+        Some(v) => crate::errors::unit_interval("confidence", v),
+        None => Ok(DEFAULT_WORKFLOW_CONFIDENCE),
     }
 }
 
@@ -390,6 +391,8 @@ pub async fn store_workflow(
     use epigraph_ingest::workflow::schema::{Phase, Step, WorkflowSource};
     use epigraph_ingest::workflow::WorkflowExtraction;
 
+    // Refused before the goal is embedded or matched, so a refusal costs nothing.
+    let confidence = resolve_workflow_confidence(params.confidence)?;
     let canonical_name = slugify_workflow_goal(&params.goal);
 
     // Embed the goal ONCE, best-effort: it decides whether this goal is a
@@ -407,8 +410,16 @@ pub async fn store_workflow(
     if !params.force_new.unwrap_or(false) {
         if let Some(qvec) = goal_vec.as_deref() {
             let declared = params.tenancy.map(|t| t.decl());
-            if let Some(hit) =
-                matching_workflow(server, viewer, auth, declared, &canonical_name, qvec).await?
+            if let Some(hit) = matching_workflow(
+                server,
+                viewer,
+                auth,
+                declared,
+                &canonical_name,
+                qvec,
+                "store_workflow",
+            )
+            .await?
             {
                 return success_json(&StoreWorkflowResponse {
                     workflow_id: hit.id.to_string(),
@@ -428,7 +439,6 @@ pub async fn store_workflow(
 
     let prereqs = params.prerequisites.unwrap_or_default();
     let tags = params.tags.unwrap_or_default();
-    let confidence = resolve_workflow_confidence(params.confidence);
 
     let phases = if params.steps.is_empty() {
         vec![]
@@ -532,32 +542,30 @@ pub use epigraph_ingest_executor::STORE_WORKFLOW_MATCH_THRESHOLD;
 
 /// [`epigraph_ingest_executor::matching_workflow_conn`] for this store's
 /// caller: the rule (tenancy, heads, an identical goal is no match) lives
-/// there, shared with REST `POST /api/v1/workflows` (backlog 51d599a9). Here
+/// there, shared with REST `POST /api/v1/workflows` (backlog 51d599a9) and
+/// with `ingest_workflow` on both transports (backlog 1e56802f; `tool` names
+/// the calling tool in the stamp and the log). Here
 /// the caller is the write identity (on stdio this server's own agent,
 /// whatever viewer a driver passed), read on a transaction stamped from it
 /// and rolled back. A failed match READ is logged and matches nothing, so the
 /// store goes on as it would without matching, as REST does: one input, one
 /// answer on either transport (review of 51d599a9). Resolving the caller and
 /// opening its transaction still fail the call, as the store itself would.
-async fn matching_workflow(
+pub(crate) async fn matching_workflow(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,
     declared: Option<epigraph_core::TenancyDecl>,
     canonical_name: &str,
     qvec: &[f32],
+    tool: &'static str,
 ) -> Result<Option<epigraph_ingest_executor::WorkflowGoalMatch>, McpError> {
     let caller = server.write_identity(auth, viewer).await?;
-    let resolved = crate::tools::workflow_ingest::caller_viewer(
-        server,
-        viewer,
-        caller.agent_id(),
-        "store_workflow",
-    )
-    .await?;
+    let resolved =
+        crate::tools::workflow_ingest::caller_viewer(server, viewer, caller.agent_id(), tool)
+            .await?;
     let caller_viewer = resolved.as_ref().unwrap_or(viewer);
-    let mut tx =
-        crate::claim_helper::begin_caller_workflow_tx(server, caller, "store_workflow").await?;
+    let mut tx = crate::claim_helper::begin_caller_workflow_tx(server, caller, tool).await?;
     let found = epigraph_ingest_executor::matching_workflow_conn(
         &mut tx,
         caller_viewer,
@@ -569,12 +577,12 @@ async fn matching_workflow(
     .await;
     // Read-only: roll back whatever the read left, before branching on it.
     if let Err(e) = tx.rollback().await {
-        tracing::warn!(error = %e, "store_workflow: could not end the match read");
+        tracing::warn!(error = %e, tool, "could not end the goal match read");
     }
     match found {
         Ok(found) => Ok(found),
         Err(e) => {
-            tracing::warn!(error = %e, "store_workflow: goal match failed; not matching");
+            tracing::warn!(error = %e, tool, "goal match failed; not matching");
             Ok(None)
         }
     }
@@ -1515,12 +1523,13 @@ pub async fn report_workflow_outcome(
     let before = claim.truth_value.value();
 
     // CDST update: replace Bayesian update with calibration-weighted DS combination.
-    // Evidence type "observation" (matches the EvidenceType::Observation created above).
     // quality is the confidence signal; success determines supports/refutes direction.
-    // The served calibration (`CALIBRATION_PATH`, else the compiled-in copy),
-    // never a cwd file with a 0.7 fallback (backlog d83b998a).
-    let weight = epigraph_engine::calibration::CalibrationConfig::cached()
-        .get_evidence_type_weight("observation");
+    // `quality` is the REPORTING agent's own number, so its BBA is an agent
+    // assessment (backlog 331f7e57), weighted as testimony, not as the
+    // `observation` its evidence row above is typed (that tag describes the
+    // row). The served calibration (`CALIBRATION_PATH`, else the compiled-in
+    // copy), never a cwd file with a 0.7 fallback (backlog d83b998a).
+    let weight = epigraph_engine::calibration::agent_assessment_weight();
     let ds = ds_auto::auto_wire_ds_update(
         &mut tx,
         viewer,
@@ -1529,7 +1538,7 @@ pub async fn report_workflow_outcome(
         quality,
         weight,
         params.success,
-        Some("observation"),
+        Some(epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE),
         Some(evidence.id.as_uuid()), // unique perspective per evidence submission
         !foreign_claim, // seed the authored truth_value only on a claim this caller writes
     )
@@ -2016,16 +2025,12 @@ fn deprecate_write_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
                 error = %e,
                 "row security refused the deprecation write"
             );
-            return McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: std::borrow::Cow::from(
-                    "deprecate_workflow: refused: the caller does not write the group that owns \
-                     this workflow or a claim it executes, so row security refused the \
-                     deprecation. It needs write authority over that owner group as well as \
-                     authority over the workflow. Nothing was written.",
-                ),
-                data: None,
-            };
+            return crate::errors::denied(
+                "deprecate_workflow: refused: the caller does not write the group that owns \
+                 this workflow or a claim it executes, so row security refused the \
+                 deprecation. It needs write authority over that owner group as well as \
+                 authority over the workflow. Nothing was written.",
+            );
         }
     }
     internal_error(e)
@@ -2356,34 +2361,29 @@ pub mod __test_only {
 mod tests {
     use super::resolve_workflow_confidence;
 
+    use rmcp::model::ErrorCode;
+
     #[test]
     fn none_defaults_to_0_8() {
-        assert_eq!(resolve_workflow_confidence(None), 0.8);
+        assert_eq!(resolve_workflow_confidence(None).unwrap(), 0.8);
     }
 
     #[test]
-    fn in_range_passes_through() {
-        assert_eq!(resolve_workflow_confidence(Some(0.3)), 0.3);
+    fn in_range_passes_through_ends_included() {
+        for v in [0.0, 0.3, 1.0] {
+            assert_eq!(resolve_workflow_confidence(Some(v)).unwrap(), v);
+        }
     }
 
+    /// Above one, below zero, NaN and both infinities are refused as the
+    /// caller's error naming the field; they used to clamp (or, for NaN,
+    /// silently take the default).
     #[test]
-    fn above_one_clamps_to_one() {
-        assert_eq!(resolve_workflow_confidence(Some(1.7)), 1.0);
-    }
-
-    #[test]
-    fn negative_clamps_to_zero() {
-        assert_eq!(resolve_workflow_confidence(Some(-0.5)), 0.0);
-    }
-
-    #[test]
-    fn nan_falls_back_to_default() {
-        assert_eq!(resolve_workflow_confidence(Some(f64::NAN)), 0.8);
-    }
-
-    #[test]
-    fn infinities_clamp() {
-        assert_eq!(resolve_workflow_confidence(Some(f64::INFINITY)), 1.0);
-        assert_eq!(resolve_workflow_confidence(Some(f64::NEG_INFINITY)), 0.0);
+    fn out_of_range_nan_and_infinities_are_refused() {
+        for v in [1.7, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = resolve_workflow_confidence(Some(v)).expect_err("refused");
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{v}");
+            assert!(err.message.contains("confidence"), "{}", err.message);
+        }
     }
 }

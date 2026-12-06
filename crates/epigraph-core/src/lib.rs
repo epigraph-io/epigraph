@@ -33,6 +33,8 @@
 //! - [`projection`] holds the deterministic 2-D projection served in place of
 //!   raw embeddings.
 //! - [`errors`] holds [`CoreError`].
+//! - [`unit_interval`] holds [`validate_unit_interval`], the one range check
+//!   for a caller's confidence, strength or truth value.
 //!
 //! # Tenancy
 //!
@@ -42,8 +44,7 @@
 //! across groups.
 //!
 //! [`canonical_scopes`] holds the scope sets of the service roles, and
-//! [`extensions`] re-exports the [`PolicyGate`] extension point (deny-all by
-//! default).
+//! [`extensions`] re-exports [`InterfaceError`] from `epigraph-interfaces`.
 //!
 //! # Relationship vocabulary
 //!
@@ -64,6 +65,7 @@ pub mod prov;
 pub mod tenancy;
 pub mod traits;
 pub mod truth;
+pub mod unit_interval;
 
 // Re-export primary types at crate root
 pub use errors::CoreError;
@@ -75,15 +77,13 @@ pub use tenancy::{
 };
 pub use traits::{ContentAddressable, Signable, Verifiable};
 pub use truth::TruthValue;
+pub use unit_interval::{validate_unit_interval, UnitIntervalError};
 
 pub use challenge::{
     auto_create_challenge, Challenge, ChallengeError, ChallengeId, ChallengeResolution,
     ChallengeService, ChallengeState, ChallengeType,
 };
-pub use extensions::{
-    Action, Decision, DenyAllPolicyGate, InterfaceError, PolicyError, PolicyGate, Principal,
-    ResourceKind, ResourceRef,
-};
+pub use extensions::InterfaceError;
 
 // Re-export domain types for convenience
 pub use domain::{

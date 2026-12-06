@@ -37,7 +37,9 @@ PR #784, decisions D-V1..D-V5), [papers-tenancy-followup.md](papers-tenancy-foll
   * An edge whose other endpoint stays private becomes **co-owned**, so the team cannot read it.
   * Pinned evidence, writer-owned rows and outsiders' challenges **never** move with the claim.
   * Sealed rows are refused.
-  * Anything that removes a current reader is a **narrowing**, and is maintenance-only (R2).
+  * Anything that removes a current reader is a **narrowing**, and is maintenance-only (R2),
+    except a person narrowing their own claims when no reader loses them or inside the undo
+    window of their own publicize or share (migration 396, section 4.5).
 * **Operator rulings 2026-11-12** (section 0.1, R1–R8) settle eight questions:
   * a human is required for every act;
   * team → team is allowed, but any narrowing is maintenance-only;
@@ -45,13 +47,18 @@ PR #784, decisions D-V1..D-V5), [papers-tenancy-followup.md](papers-tenancy-foll
   * that app undo refuses once anyone outside the original audience has built on the item;
   * the maintenance undo keeps attached rows in the team;
   * boundary edges are included at their most private meet.
+* **Operator rulings 2026-11-30** (section 0.1, R9–R10) settle two more, on this spec's own
+  recommendations:
+  * a claim-set share includes the lineage hull by default;
+  * a workflow share takes every generation of the name.
 * **Phases:** seven implementable PRs (section 7.1). **Open
-  questions:** numbered in section 8.
+  questions:** numbered in section 8. Each one still open is ruled with the phase that needs it.
 
-### 0.1 Operator rulings 2026-11-12
+### 0.1 Operator rulings (2026-11-12 and 2026-11-30)
 
-The operator's words are quoted. Each is followed by how this spec applies it, and the sections
-that implement it.
+R1–R8 were ruled on 2026-11-12; the operator's words are quoted. R9 and R10 were ruled on
+2026-11-30 (backlog d622d4af), which adopted this spec's recommended answer for each. Each ruling
+is followed by how this spec applies it, and the sections that implement it.
 
 * **R1 (question 1): "Yes, requires me."**
   * Every share, move and publicize needs the **human**. The session principal must satisfy
@@ -130,6 +137,22 @@ that implement it.
     is readable by the caller, because it hangs off an item the caller's group owns, or is
     public.
   * Section 4.8.
+* **R9 (question 5), 2026-11-30: the lineage hull is included by default.**
+  * A claim-set share includes the lineage hull: the `supersedes` chain and the
+    `step_lineage_id` siblings of every named claim. This is the safe choice: a shared
+    successor whose predecessor stays private hands every reader a `supersedes` UUID that
+    resolves to nothing, an existence oracle on the private corpus.
+  * The caller may still opt out (the `hull?` argument of `share_preview`, 5.1). Hull
+    members that are not in the source group, or are sealed, are held (3.1).
+  * Sections 3.1, 5.1 and 7.1 (P1).
+* **R10 (question 7), 2026-11-30: a workflow share takes every generation.**
+  * A workflow share always moves every generation of its `canonical_name`. A head-only share
+    is not offered: after one, 202's hidden-row check would refuse teammates' `add_step`,
+    `delete_step` and `ingest_workflow` on the name, and `find_workflow` would resolve a stale
+    head for them.
+  * A generation ingested into the source group after the share is brought in by the catch-up
+    (3.2), not by a second partial share.
+  * Sections 3.2 and 7.1 (P3).
 
 ## 1. Where we are
 
@@ -277,7 +300,7 @@ stay listed here because no share unit moves them: `papers` (migration 246) and
 | `graph_cluster_runs`, `graph_clusters`, `cluster_centroids`, `cluster_edges`, `cluster_labels`, `graph_neighborhoods`, `neighborhood_edges` | `claim_cluster_membership`, `claim_neighborhood_membership` | aggregates; section 6.2 |
 | `workflow_executions`, `tasks` | `workflows` (by `workflow_id`, no FK) | execution telemetry; section 3.2 |
 | `events`, `webhook_subscriptions` | event payloads name claim ids | `webhook_subscriptions` is agent-keyed: `routes/webhooks.rs::deliver_event` drops events naming a claim the subscriber cannot read (`ClaimRepository::hidden_claim_ids`); section 6.4 |
-| `provenance_log`, `factors`, `bp_messages`, `trace_parents`, `source_artifacts`, `experiment_results`, `analyses`, `gap_analyses`, `edges_staging` | various | not reached by any share unit; listed so that the ratchet's "no columns" set is explicit |
+| `provenance_log`, `factors`, `bp_messages`, `trace_parents`, `source_artifacts`, `experiment_results`, `analyses`, `gap_analyses` | various | not reached by any share unit; listed so that the ratchet's "no columns" set is explicit |
 | `harvester_enriched_concepts` | none (no foreign key in or out) | tenanted since migration 347 (root posture: declared at write, row security as `harvester_fragments`), but not reached by any share unit: no claim, fragment or source names a concept, so a share moves none |
 
 ### 2.6 Control plane: never shared (21 tables with RLS, plus credentials)
@@ -316,7 +339,7 @@ everything in terms of that set.
 * **Items:**
   * each id, after the visibility check (an unreadable id is `not_found`, never "exists but
     forbidden");
-  * plus the **lineage hull**, unless the caller opts out (open question 5).
+  * plus the **lineage hull**, unless the caller opts out (included by default, R9).
 * **The lineage hull.** `epigraph_content_lineage_hull` (080) walks the `supersedes` chain in both
   directions, plus `step_lineage_id` siblings at one hop.
   * The problem it solves: share a successor and leave its predecessor private, and every team
@@ -340,8 +363,7 @@ everything in terms of that set.
   `epigraph_workflow_name_has_hidden_rows` returns true for every teammate. Teammates' `add_step`,
   `delete_step` and `ingest_workflow` on the name are then refused, and `find_workflow` resolves
   the head to the latest generation *they* can read, not the real one. A head-only share would
-  break the lineage for the very team it was shared with. (Open question 7 asks whether to allow
-  it anyway, with a refusal.)
+  break the lineage for the very team it was shared with, so none is offered (R10).
 * **Level-3 operation atoms** are content-addressed (`atom_id`) in the namespace every document
   shares, so they are not the plan's own.
   * An atom whose tenancy is the source group **and** that only this lineage references follows
@@ -440,7 +462,7 @@ everything in terms of that set.
 | private (home) → team | `share` | no, for practical purposes: readers go from the home group to the team (section 4.5) | claims: 206. Others: new. |
 | team A → team B | `move` | only if some reader of A cannot read B (`readers_losing > 0`); then maintenance-only (R2) | CLI `regroup-claims` / `reown-workflows` only. **R2:** app-callable when nothing narrows. |
 | team → public, private → public | `publicize` | no | claims: 206 (D-V2). Others: new. |
-| public → group, team → private | privatization | yes | **Maintenance-only (R2)**: CLI `restrict-claims`, admin privatization pipeline. Out of scope except as the undo of this feature's own acts (4.8). The one app exception is the undo window (R3, R7), refused once others have built on the item (R8). |
+| public → group, team → private | privatization | yes | **Maintenance-only (R2)**: CLI `restrict-claims`, admin privatization pipeline. The app exception (migration 396, section 4.5): a person's own claims, by `narrow_claims`, when `readers_losing = 0` or inside the undo window of the person's own publicize or share (R3, R7), refused once others have built on them (R8). |
 
 ### 4.2 Who may do it
 
@@ -455,8 +477,9 @@ The roles:
 | share private → team | a **human** (R1) who is a live admin of the home group (in practice, the human whose personal group it is) and who writes the target by **own** membership (`via = 'own'`) | author **or** home admin; the target is any team in `epigraph_writable_teams(caller)`, including `via = 'operator'`. An operated agent passed until migration 242, which refuses it (`refused_not_human`) and takes the target by `via = 'own'` only; the author arm remains. |
 | move A → B | a **human** (R1) with its own live admin membership of A and writer membership of B; refused when `readers_losing > 0` (R2) | not app-callable |
 | publicize | a **human** (R1) with its own live admin membership of the owning group (D-V2) | D-V2; since migration 242 an operated agent is refused (`refused_not_human`), an unlinked agent is not yet |
-| undo a publicize | inside the window (R3): a **human** live admin of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | none |
-| undo a share or move | inside the window (R7): a **human** live admin of the source group (home, or team A); refused if anyone outside that group has built on it (R8). After the window, or when refused: maintenance only (`reown-reverse`), which keeps attached claims in the team (R4). | none |
+| undo a publicize | inside the window (R3): the **person** who publicized, on their own claims, with a live membership (any role; admin is not required) of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | `narrow_claims` with `to: group` (migration 396, row below) |
+| undo a share or move | undo a share, inside the window (R7): the **person** who shared, on their own claims, back to their home group (no admin role of the team is required); refused if anyone outside the home group has built on it (R8). A move is not app-callable, so neither is its undo. After the window, or when refused: maintenance only (`reown-reverse`), which keeps attached claims in the team (R4). | share: `narrow_claims` with `to: private` (migration 396, row below); move: none |
+| narrow own claims (`narrow_claims`, migration 396) | a **person** (a human principal, not an operated agent) on a claim it wrote or an agent it operates wrote; `group` (public → its owning group) needs a live membership of that group, `private` (team → home) goes to the caller's home group; admitted when `readers_losing = 0`, or inside the undo window of the caller's own act naming the claim, unless built on (R8) | claims only, one call of up to 500 ids, all or nothing |
 
 * **Operated agents (verified at `55b524f37`).** 206's classification together with
   `epigraph_writable_teams`'s `operator` arm lets an operated epiclaw agent move work it authored
@@ -518,12 +541,57 @@ The roles:
   read it after.
 * **The preview computes `readers_losing`**: the count of live readers of the source group who
   are not readers of the target.
-* **R2: an app session never narrows.** A nonzero `readers_losing` refuses with `SHR11
-  narrowing: maintenance only` and names the CLI verb that does the move. There is no
+* **R2, as amended by the operator's ruling recorded in backlog c83619e4: an app session
+  narrows only a person's own claims, and only when nobody loses them or inside the undo window
+  of the person's own act.** Every other narrowing is maintenance-only: a nonzero
+  `readers_losing` outside the window refuses with `SHR11 narrowing: maintenance only` and names
+  the CLI verbs that do the move (`restrict-claims`, `regroup-claims`). There is no
   acknowledgement flag in the app. A maintenance verb (`regroup-claims`, `restrict-claims`,
   `reown-reverse`) may narrow, and it still prints the count and requires
   `--acknowledge-readers-losing`, which is privatization's `acknowledge_author_loss` applied
   to readers.
+* **The person's narrowing (migration 396, `epigraph_narrow_claims`; MCP `narrow_claims`, REST
+  `POST /api/v1/claims/narrow`).** Claims only, by explicit ids (1 to 500), all or nothing, one
+  `claim.narrowed` audit row:
+  * `to: group` takes PUBLIC claims back to `('group', owner)`, the inverse of publicize; the
+    caller must be a live member of the owning group. `to: private` takes TEAM claims back to
+    the caller's home group, the inverse of share. A public claim goes to `group` first, so each
+    call is the inverse of exactly one widening act.
+  * **Who:** a person (309's human principal) that is not an operated agent, on a claim it
+    wrote or an agent it operates wrote. Another agent's claim is refused (`refused_not_own`).
+  * **`readers_losing`**, computed in the definer: group S → group T counts the candidate
+    readers of S (its unrevoked members and the agents they operate) that read S and do not
+    read T by the resolved viewer's rule (live memberships with their lapse and role-derived
+    arms, and the operated-agent team arm), plus one per live role binding on S with no binding
+    of the same role on T (role-derived readers are not enumerated). Leaving public counts the
+    guest audience and every agent that does not read T, so it is never 0.
+  * **Admitted** when `readers_losing = 0` (`admitted_by: no_reader_loses`), or when a
+    `claim.publicized` (for `group`) or `claim.shared_with_team` (for `private`) audit row by the
+    caller names the claim and its current groups and is younger than
+    `share_settings.undo_window` (default 48 h, maintenance-written; no row, no window), and
+    nobody outside the narrower audience has built on the claim since (R8: a writer-owned
+    evidence row, BBA, trace or challenge, or a BBA, challenge or signed edge by an agent that
+    does not read the target); `admitted_by: undo_window`. Inside the window but built on, the
+    refusal is `SHR13 built on: maintenance only`. Residual: an unsigned edge, or an evidence row
+    or trace a member of the source group wrote through its membership, is not seen by R8.
+  * Those audit rows are written by the definers only (a restrictive policy on
+    `security_events`, whose privileged arms also pin `created_at = now()`), so an app session
+    cannot forge a window; and a row counts only when dated between 396's apply time
+    (`share_settings.audit_trusted_from`) and now, so one appended before 396 or dated in the
+    future opens nothing.
+  * **Dependent rows** narrow with the claim through 070 arm (d); the edges on the claims'
+    evidence are re-met by the act (declared edges by 284's rule; an edge off its meet keeps
+    the intersection of its tuple and the new meet). Nothing is refolded.
+  * **What "narrowing" guarantees per direction.** `to: group` (public → the owning group) is a
+    pure narrowing: the group's readers are a subset of the public audience, so no row is
+    widened and a value folded for the wider audience leaks nothing to the narrower one.
+    `to: private` (team → home) is a narrowing for the claim's audience, but the home group's
+    readers need not be a subset of the team's (an agent with its own membership of the
+    person's home group that does not read the team). Rows the claim carries from the team to
+    home that the person did not write (a teammate's evidence or trace R8 does not see, a
+    cached fold over the team's evidence) become readable to such an agent. The undo window
+    bounds this to what was added while the claim was in the team; when that matters, the
+    operator's `regroup-claims` is the alternative.
 * **Private → team** is a narrowing only for readers of the home group who are not in the team.
   A personal group's readers are the human and its role-attached agents. The human must write
   the target (R1), so the set is normally empty. When it is not, R2 applies. Open question 20
@@ -531,9 +599,10 @@ The roles:
 * **Team → team** is always computed this way. Under R2 and R6 the app performs it only when
   the target's readers include every reader of the source.
 * **Publicize** never narrows.
-* **The one app exception is the undo window (R3, R7).** Undoing a share, move or publicize
-  inside the window is allowed, and only while nobody outside the original audience has built
-  on it (R8). See 4.8.
+* **The app exceptions are a person's own claims with no reader losing them, and the undo window
+  (R3, R7).** Undoing a share, move or publicize inside the window is allowed, and only while
+  nobody outside the original audience has built on it (R8). For claims this is
+  `narrow_claims` (above); for the plan units, 4.8.
 
 ### 4.6 How dependent rows follow
 
@@ -604,7 +673,8 @@ The roles:
   * `share.claims_shared`, `share.workflow_shared`, `share.selection_shared`, `share.moved`,
     `share.publicized`, `share.reversed`;
   * plus 206's existing `claim.shared_with_team` and `claim.publicized`, kept for the one-shot
-    tools.
+    tools, and 396's `claim.narrowed`. Since 396 all three are written by the definers only (a
+    RESTRICTIVE INSERT policy), because the first two open a person's undo window.
 * **`details`:**
   * `plan_id`, `plan_digest`, `batch`, `from_group_id`, `to_group_id`, `reason`;
   * counts per dependent class: moved, held, `evidence_kept_private`, `edges_rewritten`,
@@ -703,6 +773,7 @@ The same rules apply on all three surfaces:
 | `share_status` | `plan_id` | `claims:read` | the plan's state, cursor and per-batch outcomes; readable by the actor and by admins of either group |
 | `share_undo` | `plan_id`, `reason` | `claims:write` | Undoes a share, move or publicize inside the window (R3, R7). Callable by a human live admin of the source group (share, move) or of the owning group (publicize). Outside the window it answers `SHR12 window closed: maintenance only`. If anyone outside the original audience has built on the plan, it answers `SHR13 built on: maintenance only` and lists the blocking rows (R8). All or nothing. |
 | `share_claims_with_team`, `publicize_claims` (206) | unchanged, plus `dry_run: bool`, **default true** after P1 | `claims:write` | human only after P1 (R1); kept for one-shot use of up to 500 ids; internally a one-batch plan, so each gets the windowed undo too |
+| `narrow_claims` (396, built) | `claim_ids`, `to: group\|private`, `reason` | `claims:write` | a person's own claims; admitted when `readers_losing = 0` or inside the undo window of the caller's own act, else `SHR11` / `SHR13` (section 4.5) |
 
 Past the window, or after an R8 refusal, an undo is maintenance-only (section 5.3).
 
@@ -715,6 +786,7 @@ Past the window, or after an R8 refusal, an undo is maintenance-only (section 5.
 | `GET /api/v1/shares/{plan_id}` | `share_status` |
 | `POST /api/v1/shares/{plan_id}/undo` | `share_undo` |
 | `POST /api/v1/claims/share-with-team`, `POST /api/v1/claims/publicize` (206) | unchanged, plus `?dry_run=` |
+| `POST /api/v1/claims/narrow` (396, built) | `narrow_claims` |
 
 * Refusals map as in 206: input → 400, authority → 403, state (held, digest mismatch,
   `VIS04` / `SHR04`) → 409.
@@ -847,7 +919,7 @@ registrations listed after the table.
 
 | phase | content | migration |
 |---|---|---|
-| **P1: claim-set hardening** | **R1's human-only gate on both 206 acts** (`refused_not_human`; drop share's author arm; the target writable by own membership); **recompute or vacate the DS cache of every moved claim (the leak in 4.6)**; `preview` mode on the two 206 acts (classification and dependent counts, no write); re-meet of evidence-endpoint edges in share and publicize; `harvester_sources` follow; `shared-fragment` hold; the lineage hull as an option (default per open question 5); the missing HTTP test for `share-with-team` | yes: `CREATE OR REPLACE` of the 206 definers with a new signature, keeping the old one as a wrapper |
+| **P1: claim-set hardening** | **R1's human-only gate on both 206 acts** (`refused_not_human`; drop share's author arm; the target writable by own membership); **recompute or vacate the DS cache of every moved claim (the leak in 4.6)**; `preview` mode on the two 206 acts (classification and dependent counts, no write); re-meet of evidence-endpoint edges in share and publicize; `harvester_sources` follow; `shared-fragment` hold; the lineage hull, on by default with an opt-out (R9); the missing HTTP test for `share-with-team` | yes: `CREATE OR REPLACE` of the 206 definers with a new signature, keeping the old one as a wrapper |
 | **P2: share plans and the windowed undo** | `share_plans`, `share_plan_items`, `share_plan_rows` (FORCE RLS); `share_settings` (maintenance-written, `undo_window` default 48 h); definers `epigraph_share_preview`, `epigraph_share_apply`, `epigraph_share_undo` (R3, R7; refuses all or nothing with `SHR13` when built on, R8); the `share.` prefix policy; MCP and REST surfaces; claim-set unit on plans; boundary edges included at the most restrictive meet (R5) | yes |
 | **P3: workflow unit** | `epigraph_share_workflow_preview/apply`: every generation, level 0–2 claims, siblings, plan edges, exclusive atoms; catch-up; interaction with 202 tested | yes (definers) |
 | **P4: subgraph selection** | the selection grammar, evaluated on the caller's connection, frozen; boundary report (edges included per R5) | yes (one STABLE invoker function; no new table) |
@@ -930,8 +1002,9 @@ wrong implementation. A test that only round-trips a happy path does not count.
 8. **Workflow-specific.**
    * After a share, a teammate's `add_step` on the lineage succeeds and `find_workflow` resolves
      the true head.
-   * After a forced head-only share (if open question 7 allows one), the teammate's write is
-     refused by 202 and not silently forked.
+   * No unit offers a head-only share (R10). A generation left behind in the source group (one
+     ingested after the share and not yet caught up) still makes the teammate's write refused
+     by 202, not silently forked.
 9. **DS cache.**
    * Fixture: a claim in the home group whose cached belief folds three things: a pinned
      evidence BBA, an edge-factor BBA from a home-private source, and a public source.
@@ -965,40 +1038,46 @@ wrong implementation. A test that only round-trips a happy path does not count.
 
 ## 8. Open questions for the operator
 
-Questions 1–4, 6 and 17–19 were ruled on 2026-11-12 (section 0.1). They keep their numbers so that
-earlier references stay valid.
+Questions 1–4, 6 and 17–19 were ruled on 2026-11-12, and 5 and 7 on 2026-11-30 (section 0.1).
+Question 10 is moot since migration 354. They keep their numbers so that earlier references stay
+valid. The 2026-11-30 ruling (backlog
+d622d4af) left the rest to be ruled with the phase that needs each one; that phase is named after
+each open question below.
 
 1. *Resolved by R1:* every act needs the human.
 2. *Resolved by R2:* team → team is allowed in the app; narrowing is maintenance-only.
 3. *Resolved by R3:* app undo within a configurable window, default 48 h; maintenance-only
    after it.
 4. *Resolved by R4:* on the maintenance undo, attached rows and their claims stay in the team.
-5. **Lineage hull for a claim-set share.** Include the `supersedes` chain and `step_lineage`
-   siblings by default (the safe choice), or only on request?
+5. *Resolved by R9:* the lineage hull is included by default; the caller may opt out.
 6. *Resolved by R5:* included, at the most restrictive meet of the endpoints.
-7. **Workflow generations.** Always share every generation of a `canonical_name` (the
-   recommendation, because of 202), or allow a head-only share that teammates cannot then
-   extend?
+7. *Resolved by R10:* a workflow share always takes every generation; no head-only share.
 8. **Level-3 atoms** that only this plan references and that are private in the source group:
-   move them with the plan, or hold?
+   move them with the plan, or hold? *Ruled with P3* (the workflow unit, whose row in 7.1 names
+   the exclusive atoms).
 9. **Papers.** Should sharing or publicizing claims from an ingested document be refused until
    `papers` has tenancy (papers-tenancy-followup option 2)? Or should the existing residual be
-   accepted and named in the preview?
-10. **`harvester_sources` with mixed fragments.** Hold the whole share, or move the claims and
-    leave the source behind, reported?
+   accepted and named in the preview? *Ruled with the papers tenancy work* (backlog 34864fb5;
+   [papers-tenancy-followup.md](papers-tenancy-followup.md)).
+10. *Moot since migration 354:* `harvester_sources` with mixed fragments (hold the whole share, or
+    move the claims and leave the source behind, reported?) no longer arises, because 354 drops
+    the harvester tables (see the note at the top of this spec).
 11. **Webhook fan-out.** Should a share emit an event that newly admitted subscribers receive?
-    (See section 6.4.)
+    (See section 6.4.) *Ruled with P2.*
 12. **Size.** Keep 500 roots per batch? Is there a cap on a whole plan (privatization's are
-    unbounded but cursor-driven)?
+    unbounded but cursor-driven)? *Ruled with P2.*
 13. **Large publicizes.** D-V2 says there is no second approver. Should that still hold above a
-    size threshold (privatization's four-eyes applies only to narrowing)?
+    size threshold (privatization's four-eyes applies only to narrowing)? *Ruled with P2.*
 14. **Group-owned registry rows** (`frames`, `contexts`, `perspectives`, `communities`). Should
-    they be shareable roots, or only ever instance-wide?
+    they be shareable roots, or only ever instance-wide? *Ruled with P6* (the generic registry,
+    whose row in 7.1 names registries as roots).
 15. **Atlas after a publicize.** `atlas_layout` is a manual operator binary with no schedule.
     Should apply queue a rebuild, or should the layout stay stale until the next manual run?
+    *Ruled with P2.*
 16. **The DS cache fix for claims already shared or publicized under 206.** Should P1 include a
     one-off recompute of every claim named in a `claim.publicized` or `claim.shared_with_team`
-    row, run on the maintenance connection?
+    row, run on the maintenance connection? *Ruled with P1*, the phase it names (tracked as
+    backlog 8ada90ac).
 17. *Resolved by R6:* a move that any source reader cannot follow is a narrowing; the app
     refuses it.
 18. *Resolved by R7:* the undo window also covers shares (and moves).
@@ -1006,4 +1085,5 @@ earlier references stay valid.
     original audience has built on the item.
 20. **The human's own agents as readers.** When a human shares out of their personal group,
     should their own role-attached agents, which read that group, count as readers lost (and so
-    make the app refuse under R2), or be treated as part of the human?
+    make the app refuse under R2), or be treated as part of the human? *Ruled with P5* (the
+    phase that computes `readers_losing` and refuses a narrowing).

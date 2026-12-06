@@ -305,18 +305,48 @@ pub struct Bundle {
 /// stored evidence-to-claim edges, so a served BetP would rest on evidence
 /// the leaf cannot show. Adding one is a later schema version. A document
 /// carrying `betp` fails as an unknown key.
+///
+/// Nor does it carry a colour value (backlog a4fc9750). It used to serve
+/// the claim's stored `truth_value`, and for a claim whose value is derived
+/// from evidence that column is refreshed as a mirror of the belief cache,
+/// so the colour was a belief value under another name, folded from inputs
+/// the map's audience may not all read. A document stored before that
+/// change may still hold a `truth_value` key: it is accepted on read and
+/// dropped (`StoredClaimNode`), so a leaf stored by an earlier night keeps
+/// being served (without it) until the nightly rebuilds it. Every other
+/// unknown key still fails.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "StoredClaimNode")]
 pub struct ClaimNode {
     pub id: Uuid,
     pub label: String,
     pub x: f64,
     pub y: f64,
-    /// The colour value, as at the region and theme levels, and nothing
-    /// more: the view never sorts, compares or folds it, and no flow weight
-    /// is computed from it.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub truth_value: Option<f64>,
+}
+
+/// A claim node as a stored v1 document may hold it: [`ClaimNode`] plus the
+/// retired `truth_value` key, read and discarded. Strict otherwise.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredClaimNode {
+    id: Uuid,
+    label: String,
+    x: f64,
+    y: f64,
+    /// Retired (backlog a4fc9750): never written, never served.
+    #[serde(default, rename = "truth_value")]
+    _retired_truth_value: Option<serde::de::IgnoredAny>,
+}
+
+impl From<StoredClaimNode> for ClaimNode {
+    fn from(s: StoredClaimNode) -> Self {
+        ClaimNode {
+            id: s.id,
+            label: s.label,
+            x: s.x,
+            y: s.y,
+        }
+    }
 }
 
 /// An agent or evidence node of a leaf.
@@ -929,11 +959,6 @@ fn validate_leaf(l: &LeafLevel, v: &mut Vec<String>) {
         }
         check_coord(&format!("{p}/x"), x, v);
         check_coord(&format!("{p}/y"), y, v);
-        if let Node::Claim(c) = n {
-            if let Some(t) = c.truth_value {
-                check_unit(&format!("{p}/truth_value"), t, v);
-            }
-        }
     }
 
     let mut triples = BTreeSet::new();

@@ -2936,6 +2936,76 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // row-security probe already answered and a hidden decomposition is
     // missed again: fail OPEN (quiet, the parent is decomposed twice).
     ("epigraph_decomposition_exists", 379),
+    // 386 (backlog d67397eb), the belief recompute queue's enqueue triggers on
+    // `mass_functions` and `edges`. Each writes the queue, on which the
+    // application role holds no privilege, through its owner's grants. Under
+    // a non-superuser owner without them every BBA and edge write is refused
+    // 42501 (loud, an outage of every belief write path); under the migration
+    // runner's superuser they keep working with more authority than intended.
+    ("epigraph_enqueue_belief_recompute_bbas", 386),
+    ("epigraph_enqueue_belief_recompute_edges", 386),
+    // 387 (backlog 904b99cb, e4dda9cb), an anchored enrollment's pending
+    // credential. The reader, the two writers and the admission read and
+    // write the FORCEd `passkey_enrollments`, `pending_admin_acts` and
+    // `person_authenticators`, and the admission writes a `platform.` row,
+    // all admitted only from a maintenance-owned definer frame. Under a
+    // non-member owner the reader answers no row (every anchor confirmation
+    // answers that nothing is pending: fail CLOSED, nothing admitted) and the
+    // writers and the admission update or read no enrollment (ELV04, loud).
+    // The two BEFORE INSERT guards read no enrollment: the birth guard is a
+    // shape check and still holds; the pending-credential insert guard lets a
+    // direct insert through (quiet; only a maintenance or definer frame
+    // inserts there).
+    ("epigraph_enrollment_pending", 387),
+    ("epigraph_set_passkey_enrollment_pending", 387),
+    ("epigraph_set_enrollment_anchor_challenge", 387),
+    ("epigraph_admit_pending_passkey_enrollment", 387),
+    ("epigraph_passkey_enrollments_guard_insert_pending", 387),
+    ("epigraph_person_authenticators_guard_insert_pending", 387),
+    // 392 (backlog bc68d4f8), an operated agent's inherited team writer
+    // grant: the team groups in which the session principal's live human
+    // operator holds a direct writer or admin membership. Its reads of the
+    // FORCEd `group_memberships` and `groups` are filtered under a non-member
+    // owner, so it answers "no team" and the operator-team policies admit
+    // nothing: an operated agent's evidence, label and edge writes on its
+    // human's team claims are refused again, as before 392 (fail CLOSED, loud
+    // for the write). The owner is load-bearing.
+    ("epigraph_session_operator_teams", 392),
+    // 393 (backlog 408e1f7a), the per-viewer theme-centroid test the recall
+    // theme leg and both diverse shortlists apply. Its count of a theme's
+    // members reads the FORCEd `claims` through `epigraph_definer_bypass()`
+    // (the owner), so the total includes the members the session cannot
+    // read. Under a non-member owner the total is filtered to what the session
+    // reads, every theme with a readable member looks fully readable, and the
+    // centroid is served again to a caller who reads a minority of the
+    // members: fail OPEN (quiet), which this entry reports.
+    ("epigraph_theme_centroid_servable", 393),
+    // 396 (backlog c83619e4), a person narrows their own claims. The act
+    // locks and updates the FORCEd `claims` and `edges`, reads the FORCEd
+    // `security_events` (the window's audit row) and writes its own
+    // `claim.narrowed` row past 396's restrictive policy, all admitted only
+    // from a maintenance-owned definer frame; the three helpers read the
+    // FORCEd `group_memberships`, `operator_links`, `group_role_bindings`
+    // and the claim-derived tables the same way. Under a non-member owner the
+    // window's audit row is not seen (only `readers_losing = 0` admits:
+    // closed), the membership reads see only the caller's own rows (fewer
+    // readers counted: a narrowing that drops a reader could be admitted,
+    // OPEN), and the audit INSERT is refused by the restrictive policy (every
+    // narrowing fails, loud).
+    ("epigraph_reads_group", 396),
+    ("epigraph_narrowing_readers_losing", 396),
+    ("epigraph_narrowing_built_on", 396),
+    ("epigraph_narrow_claims", 396),
+    // 404 (backlog 8773a687), the frame-tier enqueue trigger on `frames`: it
+    // reads `mass_functions` and `claims` (FORCEd; admitted whatever the
+    // row's tenancy by `epigraph_definer_bypass()`, the owner) and writes the
+    // queue, on which the application role holds no privilege. Under a
+    // non-superuser owner without the maintenance grants every write of a
+    // frame's belief tier is refused 42501 (loud); under a non-member owner
+    // with them it reads only the rows the writer's session sees and queues
+    // a subset of the frame's claims (quiet: the rest keep a stale cache, and
+    // `epigraph-operator frame-belief-profile` refuses the write).
+    ("epigraph_enqueue_belief_recompute_frame", 404),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4428,6 +4498,93 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_decomposition_exists(uuid, uuid)",
         true,
     ),
+    // 386: the belief recompute queue's enqueue triggers. Fired by their
+    // triggers on every role's BBA and edge writes (a trigger's firing checks
+    // no EXECUTE); no role calls them, and EXECUTE is revoked from PUBLIC.
+    (
+        "epigraph_enqueue_belief_recompute_bbas",
+        "public.epigraph_enqueue_belief_recompute_bbas()",
+        false,
+    ),
+    (
+        "epigraph_enqueue_belief_recompute_edges",
+        "public.epigraph_enqueue_belief_recompute_edges()",
+        false,
+    ),
+    // 387: the anonymous enrollment page's anchor confirmation calls all four
+    // on the request DSN, keyed by the enrollment id (the ceremony's
+    // capability, as 124's ceremony definers are); without the grant every
+    // anchored enrollment fails (42501) and nothing is admitted.
+    (
+        "epigraph_enrollment_pending",
+        "public.epigraph_enrollment_pending(uuid)",
+        true,
+    ),
+    (
+        "epigraph_set_passkey_enrollment_pending",
+        "public.epigraph_set_passkey_enrollment_pending(uuid, bytea, jsonb, uuid, text, boolean)",
+        true,
+    ),
+    (
+        "epigraph_set_enrollment_anchor_challenge",
+        "public.epigraph_set_enrollment_anchor_challenge(uuid, jsonb)",
+        true,
+    ),
+    (
+        "epigraph_admit_pending_passkey_enrollment",
+        "public.epigraph_admit_pending_passkey_enrollment(uuid, bigint, jsonb, jsonb)",
+        true,
+    ),
+    // 392: the operator-team row-security policies on evidence, edges,
+    // BBAs, frames, combined beliefs, divergences and claims call it on the
+    // application login. Without the grant those application-role writes
+    // can error (42501), an outage of the write paths, not the arm quietly off.
+    (
+        "epigraph_session_operator_teams",
+        "public.epigraph_session_operator_teams(text[])",
+        true,
+    ),
+    // 393: the recall theme leg and the diverse shortlists ask it on the
+    // application login. Without the grant every such read errors (42501).
+    // It answers one bit per theme, never a count.
+    (
+        "epigraph_theme_centroid_servable",
+        "public.epigraph_theme_centroid_servable(uuid, boolean, uuid[])",
+        true,
+    ),
+    // 396: the MCP tool narrow_claims and POST /api/v1/claims/narrow call the
+    // act on the request DSN; without the grant every narrowing is 42501. The
+    // three helpers are called only by the act: an application-callable one
+    // would answer "does agent X read group G" (a roster oracle) or count a
+    // group's readers.
+    (
+        "epigraph_narrow_claims",
+        "public.epigraph_narrow_claims(uuid[], text, text)",
+        true,
+    ),
+    (
+        "epigraph_reads_group",
+        "public.epigraph_reads_group(uuid, uuid)",
+        false,
+    ),
+    (
+        "epigraph_narrowing_readers_losing",
+        "public.epigraph_narrowing_readers_losing(boolean, uuid, uuid)",
+        false,
+    ),
+    (
+        "epigraph_narrowing_built_on",
+        "public.epigraph_narrowing_built_on(uuid, uuid, timestamptz)",
+        false,
+    ),
+    // 404: the frame-tier enqueue trigger. Fired by its trigger on every
+    // role's frame writes (a trigger's firing checks no EXECUTE); no role
+    // calls it, and EXECUTE is revoked from PUBLIC.
+    (
+        "epigraph_enqueue_belief_recompute_frame",
+        "public.epigraph_enqueue_belief_recompute_frame()",
+        false,
+    ),
 ];
 
 /// The EXECUTE grants to `epigraph_app` of the definers in
@@ -5194,6 +5351,12 @@ mod definer_register_tests {
         // `pg_catalog.lower(p_key)`, that `papers_doi_fold_idx` indexes. It
         // reads no table at all; its owner changes no answer.
         "epigraph_document_key_fold",
+        // 392 (backlog bc68d4f8): the operator-team column guard on `claims`
+        // and the BBA source guard on `mass_functions`, AFTER UPDATE triggers
+        // that must see the role the statement runs as (370's row-door
+        // shape); EXECUTE is revoked from PUBLIC and the application role.
+        "epigraph_operator_team_claim_guard",
+        "epigraph_operator_team_bba_guard",
     ];
 
     /// `SECURITY DEFINER` bodies re-owned ONLY by migrations at or below 110,
@@ -6217,6 +6380,9 @@ mod definer_register_tests {
         "epigraph_workflow_outcome_reports_follow",
         // 368: a workflow row's edges re-met on its re-tenant.
         "epigraph_workflow_edges_follow",
+        // 387: an anchored enrollment's two pending-credential guards.
+        "epigraph_passkey_enrollments_guard_insert_pending",
+        "epigraph_person_authenticators_guard_insert_pending",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

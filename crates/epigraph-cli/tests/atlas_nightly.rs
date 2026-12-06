@@ -2301,10 +2301,12 @@ async fn a_leaf_over_the_outgoing_cap_keeps_its_heaviest_targets_and_the_night_r
     }
 }
 
-/// Done when: a leaf claim's `truth_value` is its stored one (the colour
-/// value; `claims.truth_value` is NOT NULL, so every drawn claim has one).
+/// Done when (backlog a4fc9750): no stored leaf claim carries a
+/// `truth_value`, whatever the claims' stored values. The column mirrors the
+/// belief cache for a claim derived from evidence, so serving it as the
+/// leaf's colour served a belief value under another name.
 #[sqlx::test(migrations = "../../migrations")]
-async fn leaf_claims_carry_their_stored_truth_value(pool: PgPool) {
+async fn leaf_claims_carry_no_truth_value_mirror(pool: PgPool) {
     let (_scoped, viewer) = fixture::bypass(&pool).await;
     let l = Linked::new(&pool).await;
     for (i, c) in l.a.iter().chain(&l.t).enumerate() {
@@ -2317,30 +2319,28 @@ async fn leaf_claims_carry_their_stored_truth_value(pool: PgPool) {
     }
     l.build(&pool, &viewer).await;
     night(&pool, &viewer, &namer(), &opts()).await;
-    let stored: BTreeMap<Uuid, f64> = sqlx::query_as::<_, (Uuid, f64)>(
-        "SELECT id, truth_value FROM claims WHERE theme_id = ANY($1)",
-    )
-    .bind(vec![l.x1, l.x2])
-    .fetch_all(&pool)
-    .await
-    .unwrap()
-    .into_iter()
-    .collect();
+    let drawn: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE theme_id = ANY($1)")
+        .bind(vec![l.x1, l.x2])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let run = latest(&pool, l.map()).await;
     let mut seen = 0;
-    for h in [M, L] {
-        for doc in docs_of(&pool, run, h).await.values() {
-            if let LevelDocument::Leaf(x) = doc {
-                for n in &x.nodes {
-                    if let Node::Claim(c) = n {
-                        assert_eq!(c.truth_value, Some(stored[&c.id]), "claim {}", c.id);
-                        seen += 1;
-                    }
-                }
+    for (_, payload) in levels(&pool, run).await.values() {
+        if payload["kind"] != "leaf" {
+            continue;
+        }
+        for n in payload["nodes"].as_array().unwrap() {
+            if n["kind"] == "claim" {
+                assert!(
+                    n.get("truth_value").is_none(),
+                    "a stored leaf claim carries a truth_value: {n}"
+                );
+                seen += 1;
             }
         }
     }
-    assert_eq!(seen, 2 * stored.len());
+    assert_eq!(seen, 2 * drawn, "every drawn claim, in both hierarchies");
 }
 
 // ── the off-box hook (backlog 691d283a) ─────────────────────────────────────

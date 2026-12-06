@@ -413,6 +413,24 @@ impl FactorRepository {
     /// otherwise carry that group's coupling into anyone's run. A keyed row whose
     /// edge no longer exists is not loaded either.
     ///
+    /// # A row that names no edge is never loaded (backlog afc304eb)
+    ///
+    /// Every edge trigger since migration 001 stamps `source_edge_id`, so a
+    /// row without one (or with one that is not a uuid) was written some other
+    /// way: by an application session before migration 217 took that write
+    /// away, by an import, or by a maintenance restore. Nothing says which
+    /// edge, if any, it stands for, so the edge check above has nothing to
+    /// test, and such a row used to be loaded for everyone. Where a group's
+    /// private edge joins the row's claim pair, the row carried that group's
+    /// coupling into a stranger's run. The safe rule is "load it only when the
+    /// caller can read EVERY edge between its claims", but this connection is
+    /// under row security and cannot see the edges it is not allowed to read,
+    /// so it cannot tell "no hidden edge" from "a hidden edge". The row is
+    /// therefore refused to every caller, members included. Keying a
+    /// multi-edge pair per edge, which would let a reader of any one of its
+    /// edges load it, is deferred; operator `factor-audit` class A lists these
+    /// rows for deletion.
+    ///
     /// Run it on the caller's stamped connection: the predicate's legacy arm
     /// reads `edges`, which row security filters (see
     /// [`bp_readable_factor_sql`]).
@@ -436,10 +454,9 @@ impl FactorRepository {
                             AND NOT EXISTS (SELECT 1 FROM unnest(f.variable_ids) AS fv(id) \
                                  WHERE NOT EXISTS (SELECT 1 FROM claims bpv \
                                     WHERE bpv.id = fv.id /* {{VISIBILITY:bpv}} */)) \
-                            AND (NOT (f.properties ? 'source_edge_id') \
-                                 OR EXISTS (SELECT 1 FROM edges bpe \
-                                             WHERE bpe.id = {FACTOR_SOURCE_EDGE_ID} \
-                                             /* {{EDGE_VISIBILITY:bpe}} */)) \
+                            AND EXISTS (SELECT 1 FROM edges bpe \
+                                         WHERE bpe.id = {FACTOR_SOURCE_EDGE_ID} \
+                                         /* {{EDGE_VISIBILITY:bpe}} */) \
                           ORDER BY f.created_at, f.id LIMIT $2",
                         bp_readable_factor_sql()
                     ),
@@ -475,10 +492,9 @@ impl FactorRepository {
                                 AND NOT EXISTS (SELECT 1 FROM unnest(f.variable_ids) AS fv(id) \
                                      WHERE NOT EXISTS (SELECT 1 FROM claims bpv \
                                         WHERE bpv.id = fv.id /* {{VISIBILITY:bpv}} */)) \
-                                AND (NOT (f.properties ? 'source_edge_id') \
-                                     OR EXISTS (SELECT 1 FROM edges bpe \
-                                                 WHERE bpe.id = {FACTOR_SOURCE_EDGE_ID} \
-                                                 /* {{EDGE_VISIBILITY:bpe}} */)) \
+                                AND EXISTS (SELECT 1 FROM edges bpe \
+                                             WHERE bpe.id = {FACTOR_SOURCE_EDGE_ID} \
+                                             /* {{EDGE_VISIBILITY:bpe}} */) \
                               ORDER BY f.created_at, f.id LIMIT $4",
                             bp_readable_factor_sql()
                         ),

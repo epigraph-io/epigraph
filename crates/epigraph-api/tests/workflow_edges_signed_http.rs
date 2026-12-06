@@ -186,6 +186,7 @@ async fn ingest(pool: &PgPool, state: &AppState, caller: Uuid, canonical: &str, 
             extraction: extraction(canonical, generation),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         }),
     )
     .await

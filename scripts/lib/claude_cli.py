@@ -13,9 +13,29 @@ import os
 import re
 import shutil
 
+# Flags that leave the CLI no tool and no customisation, for pure text-in,
+# JSON-out calls:
+# - `--tools ""` disables every built-in tool;
+# - `--strict-mcp-config` with no `--mcp-config` loads no MCP server, so a
+#   prompt cannot reach an MCP server configured for the calling user (such
+#   as an EpiGraph one);
+# - `--safe-mode` loads no CLAUDE.md, plugin, hook, skill or custom agent, so
+#   the model's context does not depend on the directory the caller runs
+#   from, and no user hook sees the prompt. Auth works as usual.
+# A CLI too old to know a flag fails the call (it does not silently drop it).
+NO_TOOLS_ARGS = ("--tools", "", "--strict-mcp-config", "--safe-mode")
 
-async def claude_cli_call(prompt: str, timeout_secs: int = 90, model: str | None = None) -> str:
+
+async def claude_cli_call(
+    prompt: str,
+    timeout_secs: int = 90,
+    model: str | None = None,
+    extra_args: list[str] | tuple[str, ...] | None = None,
+) -> str:
     """Call claude CLI and return the result text.
+
+    `extra_args` are appended to the command line after the base flags (for
+    example NO_TOOLS_ARGS).
 
     Raises RuntimeError if claude is not found or the call fails/times out.
     """
@@ -26,6 +46,8 @@ async def claude_cli_call(prompt: str, timeout_secs: int = 90, model: str | None
     cmd = [claude_bin, "-p", "--output-format", "json", "--max-turns", "1"]
     if model:
         cmd.extend(["--model", model])
+    if extra_args:
+        cmd.extend(extra_args)
 
     env = {k: v for k, v in os.environ.items()
            if k not in ("CLAUDECODE", "ANTHROPIC_API_KEY")}

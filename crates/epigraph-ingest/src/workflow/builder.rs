@@ -308,7 +308,9 @@ pub fn build_ingest_plan(extraction: &WorkflowExtraction) -> IngestPlan {
         });
     }
 
-    // Cross-references from extraction.relationships
+    // Cross-references from extraction.relationships. One whose path names no
+    // node is skipped, because this builder is infallible; every write path
+    // refuses such an extraction first ([`unresolved_relationship_paths`]).
     for rel in &extraction.relationships {
         let src_path = normalize_claim_path(&rel.source_path);
         let tgt_path = normalize_claim_path(&rel.target_path);
@@ -337,7 +339,12 @@ pub fn build_ingest_plan(extraction: &WorkflowExtraction) -> IngestPlan {
         });
     }
 
-    // Author → claim edges (same as documents; resolved by MCP layer to real agent UUIDs)
+    // Author → claim edges (same as documents; resolved by MCP layer to real agent UUIDs).
+    // `source: "workflow_attribution"` marks them as unverified author NAMES:
+    // they carry no ingest-written marker, so the agent card's counts and a
+    // claim's `authored_by` never credit them (the operator marker backfill
+    // skips them too). The calling agent is recorded by its own `AUTHORED`
+    // edge on the claims the ingest created.
     for (author_idx, _author) in extraction.source.authors.iter().enumerate() {
         for planned_claim in &claims {
             edges.push(PlannedEdge {
@@ -368,6 +375,19 @@ pub fn root_workflow_id(extraction: &WorkflowExtraction) -> Uuid {
     workflow_root_id(
         &extraction.source.canonical_name,
         extraction.source.generation,
+    )
+}
+
+/// The relationship paths of `extraction` that name no thesis, phase, step or
+/// operation of it, which [`build_ingest_plan`] would skip. Looked up in the
+/// builder's own `path_index`, so the two cannot disagree.
+#[must_use]
+pub fn unresolved_relationship_paths(
+    extraction: &WorkflowExtraction,
+) -> Vec<crate::common::paths::UnresolvedRelationshipPath> {
+    crate::common::paths::unresolved_paths(
+        &extraction.relationships,
+        &build_ingest_plan(extraction).path_index,
     )
 }
 

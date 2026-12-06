@@ -50,7 +50,7 @@
 # default group, PRIVATE to that group unless the call declares
 # `{"visibility":"public","owner_group_id":G}`. The FOREIGN arm below therefore
 # seeds its claims under a freshly minted agent's group, never under a workflow
-# claim's author (which is now the MCP agent itself).
+# claim's author (which is now the caller itself).
 #
 # This probe therefore seeds through `store_workflow` and then addresses
 # `deprecate_workflow` / `report_workflow_outcome` at the ids `store_workflow`
@@ -130,19 +130,26 @@ echo "### seeding on config $SEED, measuring on config $MEASURE"
 q "TRUNCATE claims, evidence, edges, reasoning_traces, mass_functions, claim_frames,
            recall_events, challenges, events, workflows, behavioral_executions CASCADE;" >/dev/null 2>&1
 
+# Every arm writes, so the listener is the AUTHENTICATED one and each call
+# carries a writer bearer (auth-lib.sh): the unauthenticated listener is
+# read-only. The CALLER (the writer agent) authors and stamps every write.
+# shellcheck source=auth-lib.sh
+. "$E2E/auth-lib.sh"
+e2e_auth_init "$LABEL"
+
 rm -f "$SOCK"
-DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn "$BIN" \
+DATABASE_URL="$E2E_APP_DSN" RUST_LOG=warn e2e_writer_exec "$BIN" \
   --agent-key "$E2E_AGENT_KEY" \
-  --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} > "$E2E/wf.$LABEL.log" 2>&1 &
+  --listen "unix:$SOCK" > "$E2E/wf.$LABEL.log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null; release_lock' EXIT
 for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 1; done
 [ -S "$SOCK" ] || { echo "FAIL: socket never appeared"; tail -20 "$E2E/wf.$LABEL.log"; exit 1; }
 
-call() { curl -s --unix-socket "$SOCK" "${H[@]}" -H "mcp-session-id: $SID" \
+call() { curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -H "mcp-session-id: $SID" \
            -X POST http://localhost/mcp -d "$1" | grep '^data: {' | tail -1; }
 
-curl -s --unix-socket "$SOCK" "${H[@]}" -X POST http://localhost/mcp -D "$E2E/wh.$LABEL" -o /dev/null \
+curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -X POST http://localhost/mcp -D "$E2E/wh.$LABEL" -o /dev/null \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"wf-probe","version":"1"}}}'
 SID=$(grep -i '^mcp-session-id:' "$E2E/wh.$LABEL" | tr -d '\r' | cut -d' ' -f2)
 call '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
@@ -250,41 +257,42 @@ echo "# so ARM 2 above did not exercise the author-stamped flat code either."
 echo "#"
 echo "# No tool creates that population any more, so it is seeded here as the"
 echo "# superuser in the two ownership shapes that decide the question:"
-echo "#   OWN     owned by the MCP process agent's personal group"
+echo "#   OWN     owned by the calling agent's personal group"
 echo "#   FOREIGN owned by a group that agent is not a member of"
-echo "# The stamp is from server.agent_id(), so OWN is the case it can serve and"
-echo "# FOREIGN is the case it cannot."
+echo "# The stamp is the caller's (the writer bearer's agent on this listener), so"
+echo "# OWN is the case it can serve and FOREIGN is the case it cannot."
 echo "############################################################################"
 
-# THE SERVER'S OWN AGENT, DERIVED FROM A WRITE IT MADE -- never by display_name.
+# THE CALLER'S AGENT, DERIVED FROM A WRITE IT MADE -- never by display_name.
 # MEASURED TRAP: `agents.display_name = 'mcp-agent'` is NOT unique. Every run of
 # this harness with a different --agent-key mints another row with that same
 # display_name (14 of them on the shared e2e database at the time of writing), so
 # `WHERE display_name='mcp-agent' LIMIT 1` picks an ARBITRARY previous run's
 # agent. Seeding the "own-group" arm into that agent's group produced a 42501
 # that looked exactly like the refusal this probe exists to detect -- a FALSE
-# POSITIVE for the defect. `submit_claim` is authored by the server's own agent
-# by construction, so reading `claims.agent_id` back off it is the only
-# identification that cannot drift.
+# POSITIVE for the defect. `submit_claim` is authored by the caller by
+# construction (the writer bearer's agent on the authenticated listener, the
+# server's own agent on an old binary's unauthenticated one), so reading
+# `claims.agent_id` back off it is the only identification that cannot drift.
 SUB=$(call '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"submit_claim","arguments":{"content":"Identify the MCP server process agent for the legacy flat arms","methodology":"extraction","evidence_data":"probe","evidence_type":"empirical","confidence":0.9,"novelty_threshold":0.0}}}')
 SUBID=$(echo "$SUB" | grep -oE '"claim_id\\": \\"[0-9a-f-]{36}' | head -1 | grep -oE '[0-9a-f-]{36}')
-MCP_AGENT=$(q "SELECT agent_id FROM claims WHERE id='${SUBID:-00000000-0000-0000-0000-000000000000}'" | head -1)
-if [ -z "$MCP_AGENT" ]; then
-  echo "SKIP arms 3-4: could not identify the server's own agent; submit_claim said: $SUB"
+CALLER_AGENT=$(q "SELECT agent_id FROM claims WHERE id='${SUBID:-00000000-0000-0000-0000-000000000000}'" | head -1)
+if [ -z "$CALLER_AGENT" ]; then
+  echo "SKIP arms 3-4: could not identify the caller's agent; submit_claim said: $SUB"
 else
   echo "mcp-agent rows sharing that display_name: $(q "SELECT count(*) FROM agents WHERE display_name='mcp-agent'")"
-  OWN_GROUP=$(q "SELECT public.epigraph_ensure_personal_group('$MCP_AGENT')")
+  OWN_GROUP=$(q "SELECT public.epigraph_ensure_personal_group('$CALLER_AGENT')")
   # A FOREIGN AGENT, MINTED HERE -- never by display_name (not unique, see
   # `mcp-agent` above) and no longer off a workflow claim: workflow writes are
   # authored by the caller, so the author of the claims `store_workflow` just
-  # wrote is the MCP agent itself, and seeding the FOREIGN arm there would
-  # silently test the OWN case. A fresh agent's personal group is one the MCP
-  # agent is certainly not a member of.
+  # wrote is the caller itself, and seeding the FOREIGN arm there would
+  # silently test the OWN case. A fresh agent's personal group is one the
+  # caller is certainly not a member of.
   FOREIGN_AGENT=$(q "INSERT INTO agents (public_key, display_name)
                      VALUES (decode(md5(random()::text) || md5(random()::text), 'hex'),
                              'probe-workflow-foreign-$LABEL') RETURNING id" | head -1)
   FOREIGN_GROUP=$(q "SELECT public.epigraph_ensure_personal_group('$FOREIGN_AGENT')")
-  echo "mcp-agent=$MCP_AGENT own_group=$OWN_GROUP"
+  echo "caller-agent=$CALLER_AGENT own_group=$OWN_GROUP"
   echo "foreign-agent=$FOREIGN_AGENT foreign_group=$FOREIGN_GROUP"
 
   seed_flat() {   # $1 = label suffix, $2 = owner group, $3 = author agent
@@ -297,7 +305,7 @@ else
                'public', '$2')
        RETURNING id"
   }
-  FLAT_OWN=$(seed_flat own "$OWN_GROUP" "$MCP_AGENT" | head -1)
+  FLAT_OWN=$(seed_flat own "$OWN_GROUP" "$CALLER_AGENT" | head -1)
   FLAT_FOREIGN=$(seed_flat foreign "$FOREIGN_GROUP" "$FOREIGN_AGENT" | head -1)
   echo "flat_own=$FLAT_OWN flat_foreign=$FLAT_FOREIGN"
   q "SELECT 'seeded as_claim_own='||(SELECT count(*) FROM claims WHERE id='$FLAT_OWN')

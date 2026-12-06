@@ -140,6 +140,8 @@ const ACTED_ON_BY: &[(&str, &[&str])] = &[
         &[
             // The CLI wave bins' refusal of a fold their writers lack.
             "crates/epigraph-cli/src/belief_mode_check.rs",
+            // The framed and lens reads' choice of fold per claim.
+            "crates/epigraph-engine/src/belief_query.rs",
             // The single atom-cache writer's settings.
             "crates/epigraph-engine/src/edge_factor.rs",
         ],
@@ -173,6 +175,8 @@ const ACTED_ON_BY: &[(&str, &[&str])] = &[
             "crates/epigraph-cli/src/shadow_report.rs",
             "crates/epigraph-engine/src/atom_items.rs",
             "crates/epigraph-engine/src/bba_retract.rs",
+            // The framed and lens reads' AEF input.
+            "crates/epigraph-engine/src/belief_query.rs",
             "crates/epigraph-engine/src/edge_factor.rs",
         ],
     ),

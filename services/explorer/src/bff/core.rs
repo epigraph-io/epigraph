@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::SignedIn;
 use crate::error::AppError;
-use crate::pages::core::claim_view::compose;
+use crate::pages::core::claim_view::{compose, RawLensQuery};
 use crate::pages::core::parse_claim_id;
 use crate::pages::core::search_view::{self, RawSearchQuery, SearchOutcome, SearchParams};
 use crate::state::AppState;
@@ -36,11 +36,13 @@ async fn claim(
     State(state): State<AppState>,
     user: SignedIn,
     Path(raw): Path<String>,
+    Query(raw_lens): Query<RawLensQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let id = parse_claim_id(&raw)?;
+    let lens = raw_lens.parse()?;
     let api = user.api(&state);
-    let view = compose(&api, &state.links, id).await?;
+    let view = compose(&api, &state.links, id, lens).await?;
     let body = serde_json::to_vec(&view)
         .map_err(|e| AppError::Internal(format!("serializing claim view: {e}")))?;
     let etag = weak_etag(&body);

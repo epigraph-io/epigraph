@@ -94,13 +94,15 @@ use crate::{errors::ApiError, state::AppState};
 // PAGINATION CONSTANTS
 // =============================================================================
 
-/// Default number of items to return when no limit is specified
-pub const DEFAULT_PAGE_LIMIT: i64 = 20;
+// `DEFAULT_PAGE_LIMIT` (20) and `MAX_PAGE_LIMIT` (100) are the pagination
+// convention's defaults (`routes/pagination.rs`), re-exported under the names
+// `crud.rs`, `tasks.rs` and tests import. This file's list endpoints clamp
+// with `PageParams::limit(DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT)`.
+use super::pagination::PageParams;
+pub use super::pagination::{DEFAULT_LIMIT as DEFAULT_PAGE_LIMIT, MAX_LIMIT as MAX_PAGE_LIMIT};
 
-/// Maximum number of items that can be requested in a single page
-pub const MAX_PAGE_LIMIT: i64 = 100;
-
-/// Minimum number of items that can be requested (must be at least 1)
+/// Minimum number of items that can be requested (must be at least 1); the
+/// floor `PageParams::limit` applies.
 pub const MIN_PAGE_LIMIT: i64 = 1;
 
 /// Default truth value for claims when not explicitly specified
@@ -389,6 +391,13 @@ pub struct PaperAuthorView {
     pub named_by: Option<AuthorRefView>,
     /// On an added author, the ingester whose ingest added the authorship.
     pub added_by: Option<AuthorRefView>,
+    /// On an author of the creating document (primary, or pending its
+    /// countersignature) that the operator's author replacement put in place
+    /// of a recorded author whose authorship it retracted: that replaced
+    /// author, shown to a privileged (maintenance or elevated) session only.
+    /// Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<AuthorRefView>,
 }
 
 /// One agent: the two fields `GET /api/v1/agents/:id` names.
@@ -451,6 +460,7 @@ impl From<epigraph_db::PaperAuthorship> for PaperAuthorshipView {
             pending_countersign: a.pending_countersign,
             named_by: a.named_by.map(Into::into),
             added_by: a.added_by.map(Into::into),
+            replaces: a.replaces.map(Into::into),
         };
         Self {
             paper: PaperRefView {
@@ -603,7 +613,11 @@ impl ValidatedPagination {
     #[must_use]
     pub fn from_params(params: &PaginationParams) -> Self {
         Self {
-            limit: params.limit.clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT),
+            limit: PageParams {
+                after: None,
+                limit: Some(params.limit),
+            }
+            .limit(DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT),
             offset: params.offset.max(0),
         }
     }
@@ -619,7 +633,7 @@ pub struct PaginatedResponse<T> {
 }
 
 /// The 400 reason for `privacy_tier = "fully_private"` on `POST /api/v1/claims`
-/// and each item of `POST /api/v1/claims/batch` (backlog 900c2cb0).
+/// (backlog 900c2cb0).
 pub const FULLY_PRIVATE_CREATE_RETIRED: &str = "the fully_private create tier is retired: \
      create the claim (visibility \"private\" or \"team\" keeps it from other tenants), \
      then seal it through the privatization seal flow (POST \
@@ -678,9 +692,7 @@ fn validate_privacy_fields(req: &CreateClaimRequest) -> Result<(), ApiError> {
 ///   or 0.5 when it is omitted, and applies no weight.
 ///
 /// The gate and the seeding are MCP-side steps that run before the claim
-/// write. A client that wants either one calls MCP or applies it itself. The
-/// same contract holds for `POST /api/v1/claims/batch`, which runs this
-/// route's code once per item.
+/// write. A client that wants either one calls MCP or applies it itself.
 #[cfg(feature = "db")]
 pub async fn create_claim(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -702,9 +714,7 @@ pub async fn create_claim(
     .map(Json)
 }
 
-/// The body of `POST /api/v1/claims`, shared with `POST /api/v1/claims/batch`
-/// (one call per item) so the two cannot drift. Opens and commits its own
-/// transaction.
+/// The body of `POST /api/v1/claims`. Opens and commits its own transaction.
 ///
 /// It runs no novelty gate and no calibrated truth seeding; see
 /// [`create_claim`]'s "Transport contract" (backlog 9cd904df). Do not add
@@ -2000,7 +2010,7 @@ pub async fn list_claim_evidence(
 
 #[derive(Debug, Deserialize)]
 pub struct NeedingEmbeddingsQuery {
-    /// Max claims to return (default 100, max 500)
+    /// Max claims to return (default 100, clamped to `1..=500`)
     pub limit: Option<i64>,
 }
 
@@ -2022,7 +2032,13 @@ pub async fn find_claims_needing_embeddings(
     _admin: crate::middleware::bearer::RequireScopeAdmin,
     Query(params): Query<NeedingEmbeddingsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let limit = params.limit.unwrap_or(100).min(500);
+    // Default 100, max 500, floor 1: a `limit` of 0 or below is served as 1
+    // rather than reaching SQL `LIMIT` (where a negative value is an error).
+    let limit = PageParams {
+        after: None,
+        limit: params.limit,
+    }
+    .limit(100, 500);
     // MAINTENANCE ROUTE, not a content read. A `ViewerExtractor` here would be
     // wrong in the dangerous direction: the caller's group set would decide
     // which rows the embedder is told about, so every claim outside the
@@ -3045,10 +3061,11 @@ pub async fn list_by_labels(
         .collect();
     let current_only = q.current_only.unwrap_or(false);
     let min_truth = q.min_truth.unwrap_or(0.0);
-    let limit = q
-        .limit
-        .unwrap_or(DEFAULT_PAGE_LIMIT)
-        .clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT);
+    let limit = PageParams {
+        after: None,
+        limit: q.limit,
+    }
+    .limit(DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
     let offset = q.offset.unwrap_or(0).max(0);
     let after = match q.after.as_deref().map(str::trim) {
         None | Some("") => None,

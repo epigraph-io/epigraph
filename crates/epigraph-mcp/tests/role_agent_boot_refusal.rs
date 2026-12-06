@@ -156,6 +156,7 @@ async fn registered_agent(
         model: "test-model-166-boot".to_string(),
         prompt_hash: blake3::hash(&identity).to_hex().to_string(),
         group_folder: format!("g-166-boot-{seed}"),
+        group_id: None,
         signing_pubkey: Some(signing),
         identity_md: PromptFile::Absent,
         global_claude_md: PromptFile::Absent,

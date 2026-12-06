@@ -1964,16 +1964,27 @@ async fn the_sheaf_shadow_maps_each_changed_obstruction_to_a_cause(pool: PgPool)
 /// written, so 0). The like-for-like `served` reads `mass_on_missing`, the
 /// column the candidate's open-world mass is compared with. With
 /// `mass_on_missing` .2 on t, only `served` carries an open-world component.
+///
+/// Both leave out a positive edge into a `workflow_step` claim (backlog
+/// cfebefb5): `s -> w`, with `w` a step, is read by neither.
 #[sqlx::test(migrations = "../../migrations")]
 async fn served_as_tool_reads_what_the_sheaf_tool_reads(pool: PgPool) {
     let author = agent(&pool).await;
     let s = claim(&pool, author, "s").await;
     let t = claim(&pool, author, "t").await;
+    let w = claim(&pool, author, "w").await;
     support(&pool, s, 0.9).await;
     support(&pool, t, 0.9).await;
+    support(&pool, w, 0.9).await;
     edge(&pool, s, t, "supports").await;
+    edge(&pool, s, w, "supports").await;
+    sqlx::query("UPDATE claims SET labels = array_append(labels, 'workflow_step') WHERE id = $1")
+        .bind(w)
+        .execute(&pool)
+        .await
+        .expect("label w a workflow step");
     let (_scoped, maint) = fixture::bypass(&pool).await;
-    single_writer(&pool, &maint, &[s, t]).await;
+    single_writer(&pool, &maint, &[s, t, w]).await;
     sqlx::query("UPDATE claims SET mass_on_missing = 0.2 WHERE id = $1")
         .bind(t)
         .execute(&pool)
@@ -1981,12 +1992,12 @@ async fn served_as_tool_reads_what_the_sheaf_tool_reads(pool: PgPool) {
         .expect("open-world mass on t");
 
     let public = fixture::public_viewer(&pool).await;
-    let (summary, _) = report(&pool, &public, &maint, &opts(Scope::Ids(vec![s, t]))).await;
+    let (summary, _) = report(&pool, &public, &maint, &opts(Scope::Ids(vec![s, t, w]))).await;
     let sh = &summary.sheaf;
     assert_eq!(
         (sh.served_as_tool.edge_count, sh.served.edge_count),
         (1, 1),
-        "both read s -> t"
+        "both read s -> t, and neither s -> w into the workflow step"
     );
     assert!(
         sh.served_as_tool.open_world_h1.abs() < 1e-12 && sh.served.open_world_h1 > 1e-6,

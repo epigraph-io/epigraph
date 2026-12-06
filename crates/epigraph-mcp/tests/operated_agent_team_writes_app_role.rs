@@ -1,0 +1,725 @@
+//! Migration 392 (backlog bc68d4f8): an operated agent inherits its live
+//! human operator's writer grant in a team for EVIDENCE, LABEL and EDGE writes
+//! on claims that team already owns, driven through the real MCP tools on an
+//! APPLICATION-ROLE server (both pools downgraded to `epigraph_app`; a
+//! superuser pool bypasses row security, so every arm here would be vacuous on
+//! it).
+//!
+//! The shape: a registered human operator `H` administers a team `T`; the
+//! server's own agent `A` (stdio: no `AuthContext`) is live-linked to `H`
+//! (`operator_links`) and holds NO membership of its own in `T`. Migration
+//! 234 already lets `A` READ `T`'s claims; before 392 every write onto one of
+//! them was refused by row security (the stamp's writable set is `A`'s own
+//! memberships), so `update_with_evidence` answered `not_writer`.
+//!
+//! What is pinned:
+//!
+//! * `update_with_evidence` with labels on a `T` claim lands: the evidence,
+//!   its BBA (filed by `A`), the claim's moved truth and the merged labels;
+//! * `update_labels`, `link_epistemic` and `link_hierarchical` between two
+//!   `T` claims land, each edge owned by `T`;
+//! * the evidence attach files exactly `A`'s evidence BBA and the claim
+//!   author's (`H`'s) truth-value seed, `ds_auto`'s convention for any writer;
+//!   the fixture's truth is NOT 0.5 (where the seed is vacuous and unfiled);
+//! * with 370's scopes armed: `submit_ds_evidence` with no declared scope in
+//!   `T` (or one in another group) files no BBA and moves no belief; with
+//!   `evidence_write` it lands; `edge_write` alone links (the edge's factor
+//!   BBA, under the source claim's author, and the target's recompute) but
+//!   does not attach evidence;
+//! * `patch_claim` of a `T` claim's properties is still refused (the arm is
+//!   labels and belief only, not every column);
+//! * the same `update_with_evidence` is refused `not_writer`, nothing
+//!   written, once `H` is only a READER of `T` (the claim is still readable,
+//!   so the write arm decides), and refused once the link is retired;
+//! * `share_claims_with_team` and `publicize_claims` by `A` stay refused
+//!   `refused_not_human` (migration 242), the grant notwithstanding.
+//!
+//! # Verified to fail
+//!
+//! Without migration 392 (the file moved out of `migrations/`): the
+//! "lands" tests fail with the `not_writer` / row-security refusal; the
+//! refusal and share/publicize tests pass either way (they pin what 392 must
+//! not widen). With the definer's armed-scope conjunct removed,
+//! `armed_scopes_narrow_submit_ds_evidence_through_the_arm` files the BBA
+//! undeclared. With the fixture truth at 0.5, the attach test's seed premise
+//! fails (no seed is filed). With `classification` dropped from 392's claims
+//! column allowlist, `submit_ds_evidence` fails `OPW01` even declared (its
+//! verdict label is a belief cache column). With the edge-factor attribution
+//! arm dropped, `link_epistemic`'s edge wiring is refused by row security and
+//! swallowed (`belief_wired: false`), so the armed link test finds no factor.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+mod common;
+use common::*;
+
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools::claims::{patch_claim, update_labels, update_with_evidence};
+use epigraph_mcp::tools::ds::submit_ds_evidence;
+use epigraph_mcp::tools::ds_auto::ensure_binary_frame;
+use epigraph_mcp::tools::link_epistemic::link_epistemic;
+use epigraph_mcp::tools::link_hierarchical::link_hierarchical;
+use epigraph_mcp::tools::visibility::{publicize_claims, share_claims_with_team};
+use epigraph_mcp::types::{
+    LinkEpistemicParams, LinkHierarchicalParams, PatchClaimParams, PublicizeClaimsParams,
+    ShareClaimsWithTeamParams, SubmitDsEvidenceParams, UpdateLabelsParams,
+    UpdateWithEvidenceParams,
+};
+use rmcp::model::ErrorCode;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// The actors: the server's agent `agent`, live-linked to the registered
+/// human `human`, who administers `team`; `claim` and `claim2` are
+/// group-visible `team` claims authored by `human`.
+struct World {
+    server: EpiGraphMcpFull,
+    agent: Uuid,
+    human: Uuid,
+    team: Uuid,
+    claim: Uuid,
+    claim2: Uuid,
+}
+
+async fn world(pool: &PgPool) -> World {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: every arm here is vacuous"
+    );
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let server = build_scoped_test_server(plain, scoped);
+    let agent = server.server_agent_id().await.expect("server agent");
+
+    let (human, _) = fixture::seed_human_operator(pool, "bc68d4f8-human").await;
+    let team = team(pool).await;
+    add_member(pool, team, human, "admin").await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, agent, human)
+            .await
+            .expect("live link");
+    }
+    let claim = team_claim(pool, human, team, "one").await;
+    let claim2 = team_claim(pool, human, team, "two").await;
+    let own: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM group_memberships WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(team)
+    .bind(agent)
+    .fetch_one(pool)
+    .await
+    .expect("count");
+    assert_eq!(own, 0, "PREMISE: the agent holds no membership of its own");
+    World {
+        server,
+        agent,
+        human,
+        team,
+        claim,
+        claim2,
+    }
+}
+
+/// A keyed TEAM group with no members.
+async fn team(pool: &PgPool) -> Uuid {
+    let id = Uuid::new_v4();
+    let key: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, 'bc68d4f8 team', 'did:epigraph:test-team:' || $1::text, $2, 'team')",
+    )
+    .bind(id)
+    .bind(&key)
+    .execute(pool)
+    .await
+    .expect("seed team");
+    id
+}
+
+async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+/// The fixture claims' authored truth. NOT 0.5: at 0.5 the truth-value seed
+/// is the vacuous BBA, which `ds_auto` does not file, so a 0.5 fixture would
+/// hide the seed BBA the first evidence attach files under the author.
+/// Also BELOW what the operated agent's supporting evidence carries: the seed
+/// is filed under the human, the evidence under its operated agent, and
+/// across agents of one human the fold keeps the stronger of two supports
+/// (the same-human rule's cautious combine). At 0.8 the seed is m(true) =
+/// 0.6, which outweighs the evidence's 0.9 strength after the
+/// `agent_assessment` discount (0.6 x 0.9 = 0.54), so the truth would not
+/// move; at 0.7 the seed is m(true) = 0.4 and the evidence moves it.
+const SEED_TRUTH: f64 = 0.7;
+
+/// A group-visible claim owned by `group`, authored by `agent`, labelled
+/// `backlog`, `truth_value = SEED_TRUTH`.
+async fn team_claim(pool: &PgPool, agent: Uuid, group: Uuid, tag: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let hash: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, labels) \
+         VALUES ($1, $2, $3, $4, $5, true, 'group', $6, ARRAY['backlog'])",
+    )
+    .bind(id)
+    .bind(format!("bc68d4f8 team claim {tag} {id}"))
+    .bind(&hash)
+    .bind(SEED_TRUTH)
+    .bind(agent)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
+async fn viewer(pool: &PgPool, agent: Uuid) -> Viewer {
+    Viewer::resolve(pool, agent).await.expect("resolve")
+}
+
+fn evidence_params(claim: Uuid, labels: &[&str]) -> UpdateWithEvidenceParams {
+    UpdateWithEvidenceParams {
+        claim_id: claim.to_string(),
+        canonical_name: None,
+        step_index: None,
+        evidence_data: format!("bc68d4f8 observation {}", Uuid::new_v4()),
+        evidence_type: "empirical".into(),
+        supports: true,
+        strength: 0.9,
+        source_url: None,
+        labels: labels.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+/// `(labels, truth_value, properties, evidence rows, BBA rows)` of `claim`,
+/// read on the superuser harness connection so nothing is filtered.
+async fn state_of(pool: &PgPool, claim: Uuid) -> (Vec<String>, f64, serde_json::Value, i64, i64) {
+    let (labels, truth, props): (Vec<String>, f64, serde_json::Value) = sqlx::query_as(
+        "SELECT COALESCE(labels, ARRAY[]::text[]), truth_value, COALESCE(properties, '{}') \
+           FROM claims WHERE id = $1",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("claim");
+    let evidence: i64 = sqlx::query_scalar("SELECT count(*) FROM evidence WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("evidence");
+    let bbas: i64 = sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("mass_functions");
+    (labels, truth, props, evidence, bbas)
+}
+
+fn assert_not_writer(e: &rmcp::ErrorData, what: &str) {
+    assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{what}: {e:?}");
+    let data = e.data.clone().expect("the refusal carries data");
+    assert_eq!(data["error"], "not_writer", "{what}: {data}");
+}
+
+/// Migration 242's refusal of an operated agent's own share or publicize:
+/// the act refuses the whole call and says why.
+fn assert_refused_not_human(out: &Result<rmcp::model::CallToolResult, rmcp::ErrorData>, act: &str) {
+    let e = out
+        .as_ref()
+        .expect_err("an operated agent's share or publicize is refused");
+    assert!(
+        e.message.contains("refused") && e.message.contains("you are an operated agent"),
+        "{act} by an operated agent is migration 242's refused_not_human: {e:?}"
+    );
+}
+
+/// The reported case: the operated agent attaches evidence, with a run label,
+/// to a claim its operator's team owns, holding no membership of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agent_attaches_evidence_and_labels_to_its_operators_team_claim(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+
+    update_with_evidence(
+        &w.server,
+        &v,
+        evidence_params(w.claim, &["run-bc68d4f8"]),
+        None,
+    )
+    .await
+    .expect("the operated agent attaches evidence to its operator's team claim");
+
+    let (labels, truth, _, evidence, bbas) = state_of(&pool, w.claim).await;
+    assert_eq!(evidence, 1, "the evidence landed");
+    assert!(bbas >= 1, "its BBA landed");
+    assert!(
+        labels.contains(&"run-bc68d4f8".to_string()) && labels.contains(&"backlog".to_string()),
+        "the run label merged into the claim's labels: {labels:?}"
+    );
+    assert!(
+        (truth - SEED_TRUTH).abs() > f64::EPSILON,
+        "supporting evidence moved the claim's truth: {truth}"
+    );
+    // The acting agent is the operated agent, not its operator.
+    let (owner, source_agent): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT ev.owner_group_id, mf.source_agent_id \
+           FROM evidence ev JOIN mass_functions mf ON mf.evidence_id = ev.id \
+          WHERE ev.claim_id = $1",
+    )
+    .bind(w.claim)
+    .fetch_one(&pool)
+    .await
+    .expect("the evidence and its BBA");
+    assert_eq!(owner, w.team, "the evidence is the team's, as the claim is");
+    assert_eq!(
+        source_agent, w.agent,
+        "the BBA is filed by the acting agent"
+    );
+    assert_ne!(source_agent, w.human, "never by its operator");
+}
+
+/// Labels and an edge between two of the team's claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agent_relabels_and_links_its_operators_team_claims(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+
+    update_labels(
+        &w.server,
+        &v,
+        UpdateLabelsParams {
+            claim_id: w.claim.to_string(),
+            add: vec!["triaged-bc68d4f8".to_string()],
+            remove: vec![],
+        },
+        None,
+    )
+    .await
+    .expect("the operated agent relabels its operator's team claim");
+    let (labels, ..) = state_of(&pool, w.claim).await;
+    assert!(
+        labels.contains(&"triaged-bc68d4f8".to_string()),
+        "{labels:?}"
+    );
+
+    link_epistemic(
+        &w.server,
+        &v,
+        LinkEpistemicParams {
+            source_claim_id: w.claim.to_string(),
+            target_claim_id: w.claim2.to_string(),
+            relationship: "supports".to_string(),
+            properties: None,
+        },
+        None,
+    )
+    .await
+    .expect("the operated agent links two of its operator's team claims");
+    let owner: Uuid = sqlx::query_scalar(
+        "SELECT owner_group_id FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'supports'",
+    )
+    .bind(w.claim)
+    .bind(w.claim2)
+    .fetch_one(&pool)
+    .await
+    .expect("the edge");
+    assert_eq!(owner, w.team, "the edge is the team's");
+}
+
+/// A structural edge between two of the team's claims (`link_hierarchical`
+/// reaches the edge write through its own Rust path).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agent_decomposes_its_operators_team_claim(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    link_hierarchical(
+        &w.server,
+        &v,
+        LinkHierarchicalParams {
+            source_claim_id: w.claim.to_string(),
+            target_claim_id: w.claim2.to_string(),
+            relationship: "decomposes_to".to_string(),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .expect("the operated agent links two of its operator's team claims hierarchically");
+    let owner: Uuid = sqlx::query_scalar(
+        "SELECT owner_group_id FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'decomposes_to'",
+    )
+    .bind(w.claim)
+    .bind(w.claim2)
+    .fetch_one(&pool)
+    .await
+    .expect("the edge");
+    assert_eq!(owner, w.team, "the edge is the team's");
+}
+
+/// The BBAs the attach files on the claim: the acting agent's evidence BBA,
+/// and the claim AUTHOR's truth-value seed (the claim had no BBA, and
+/// `ds_auto` files the authored scalar as its author's opinion for every
+/// writer). Nothing else is filed under the operator's id.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_attach_files_the_agents_bba_and_the_authors_seed(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    update_with_evidence(&w.server, &v, evidence_params(w.claim, &[]), None)
+        .await
+        .expect("attach");
+    let mut rows: Vec<(Option<Uuid>, bool, Option<String>)> = sqlx::query_as(
+        "SELECT source_agent_id, evidence_id IS NOT NULL, combination_method \
+           FROM mass_functions WHERE claim_id = $1",
+    )
+    .bind(w.claim)
+    .fetch_all(&pool)
+    .await
+    .expect("bbas");
+    rows.sort_by_key(|(_, has_evidence, _)| !*has_evidence);
+    assert_eq!(
+        rows.len(),
+        2,
+        "PREMISE: the evidence BBA and the seed: {rows:?}"
+    );
+    assert_eq!(
+        (rows[0].0, rows[0].1),
+        (Some(w.agent), true),
+        "the evidence BBA is the acting agent's: {rows:?}"
+    );
+    assert_eq!(
+        rows[1],
+        (Some(w.human), false, Some("truth_value_seed".to_string())),
+        "the only other BBA is the claim author's truth-value seed: {rows:?}"
+    );
+}
+
+/// Arm 370's scope switch (test-only, on the superuser pool).
+async fn arm_scopes(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE public.agent_scope_arming \
+            SET armed = true, changed_at = now(), changed_by = session_user, \
+                reason = 'bc68d4f8 test'",
+    )
+    .execute(pool)
+    .await
+    .expect("arm the scopes");
+}
+
+/// Declare `class` for `agent` in `group`, as a maintenance session does.
+async fn declare_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &str) {
+    let mut m = pool.acquire().await.expect("acquire");
+    sqlx::query("SET SESSION AUTHORIZATION epigraph_maintenance")
+        .execute(&mut *m)
+        .await
+        .expect("as maintenance");
+    let r = sqlx::query(
+        "SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)",
+    )
+    .bind(agent)
+    .bind(group)
+    .bind(class)
+    .execute(&mut *m)
+    .await;
+    sqlx::query("RESET SESSION AUTHORIZATION")
+        .execute(&mut *m)
+        .await
+        .expect("reset");
+    r.expect("declare the scope");
+}
+
+/// `(BBA rows, pignistic_prob, belief)` of `claim`, unfiltered.
+async fn ds_state_of(pool: &PgPool, claim: Uuid) -> (i64, Option<f64>, Option<f64>) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM mass_functions m WHERE m.claim_id = c.id), \
+                c.pignistic_prob, c.belief \
+           FROM claims c WHERE c.id = $1",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("ds state")
+}
+
+fn ds_params(claim: Uuid, frame: Uuid) -> SubmitDsEvidenceParams {
+    SubmitDsEvidenceParams {
+        claim_id: claim.to_string(),
+        frame_id: frame.to_string(),
+        hypothesis_index: 0,
+        masses: serde_json::json!({"0": 0.8, "~": 0.2}),
+        reliability: None,
+        combination_method: None,
+        gamma: None,
+        perspective_id: None,
+        evidence_type: None,
+        locality_tag: None,
+    }
+}
+
+/// The review's case: with 370's scopes armed, `submit_ds_evidence` on a team
+/// claim by an operated agent with NO declared scope there files no BBA and
+/// moves no belief (370 doors no DS row; 392 narrows its own DS arm). With
+/// `evidence_write` declared in the team it lands, filed by the agent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_narrow_submit_ds_evidence_through_the_arm(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let frame = ensure_binary_frame(&mut pool.acquire().await.expect("acquire"), &v)
+        .await
+        .expect("binary frame");
+    arm_scopes(&pool).await;
+    let before = ds_state_of(&pool, w.claim).await;
+
+    submit_ds_evidence(&w.server, &v, ds_params(w.claim, frame), None)
+        .await
+        .expect_err("armed and undeclared: refused");
+    assert_eq!(
+        ds_state_of(&pool, w.claim).await,
+        before,
+        "no BBA filed and no belief moved"
+    );
+
+    // A scope in another group does not count.
+    declare_scope(
+        &pool,
+        w.agent,
+        personal_group_of(&pool, w.agent).await,
+        "evidence_write",
+    )
+    .await;
+    submit_ds_evidence(&w.server, &v, ds_params(w.claim, frame), None)
+        .await
+        .expect_err("armed, scoped elsewhere: refused");
+    assert_eq!(ds_state_of(&pool, w.claim).await, before, "still nothing");
+
+    declare_scope(&pool, w.agent, w.team, "evidence_write").await;
+    submit_ds_evidence(&w.server, &v, ds_params(w.claim, frame), None)
+        .await
+        .expect("armed and declared: lands");
+    let sources: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT source_agent_id FROM mass_functions WHERE claim_id = $1")
+            .bind(w.claim)
+            .fetch_all(&pool)
+            .await
+            .expect("bbas");
+    assert_eq!(sources, vec![Some(w.agent)], "filed by the acting agent");
+}
+
+/// With 370's scopes armed, an operated agent declared only `edge_write` in
+/// the team links two team claims (the edge's factor BBA, under the source
+/// claim's author by `link_epistemic`'s convention, and the target's
+/// recompute included) but cannot attach evidence; with `evidence_write`
+/// added it attaches evidence (no labels: those are `label_write`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_admit_each_half_with_its_own_class(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    arm_scopes(&pool).await;
+
+    declare_scope(&pool, w.agent, w.team, "edge_write").await;
+    let before = state_of(&pool, w.claim).await;
+    update_with_evidence(&w.server, &v, evidence_params(w.claim, &[]), None)
+        .await
+        .expect_err("edge_write does not attach evidence");
+    assert_eq!(state_of(&pool, w.claim).await, before, "nothing written");
+
+    // The source needs a belief interval for the edge to carry a factor.
+    sqlx::query("UPDATE claims SET belief = 0.7, plausibility = 0.9 WHERE id = $1")
+        .bind(w.claim)
+        .execute(&pool)
+        .await
+        .expect("give the source a belief");
+    let target_before = ds_state_of(&pool, w.claim2).await;
+    link_epistemic(
+        &w.server,
+        &v,
+        LinkEpistemicParams {
+            source_claim_id: w.claim.to_string(),
+            target_claim_id: w.claim2.to_string(),
+            relationship: "supports".to_string(),
+            properties: None,
+        },
+        None,
+    )
+    .await
+    .expect("edge_write links two team claims");
+    let edge_bbas: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT source_agent_id FROM mass_functions \
+          WHERE claim_id = $1 AND slot_kind = 'edge'",
+    )
+    .bind(w.claim2)
+    .fetch_all(&pool)
+    .await
+    .expect("edge bbas");
+    assert_eq!(
+        edge_bbas,
+        vec![Some(w.human)],
+        "the edge's factor BBA, filed under the source claim's author (link_epistemic's \
+         convention for every writer)"
+    );
+    let target_after = ds_state_of(&pool, w.claim2).await;
+    assert_ne!(
+        target_after, target_before,
+        "the target's belief was recomputed through the DS arm"
+    );
+
+    declare_scope(&pool, w.agent, w.team, "evidence_write").await;
+    update_with_evidence(&w.server, &v, evidence_params(w.claim, &[]), None)
+        .await
+        .expect("evidence_write attaches evidence");
+    let (_, truth, _, evidence, _) = state_of(&pool, w.claim).await;
+    assert_eq!(evidence, 1, "the evidence landed");
+    assert!(
+        (truth - SEED_TRUTH).abs() > f64::EPSILON,
+        "and moved the truth: {truth}"
+    );
+}
+
+/// The arm is labels and belief, not every column: a properties patch of the
+/// same claim by the same agent is still refused, nothing changed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agent_cannot_patch_other_columns_of_its_operators_team_claim(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let before = state_of(&pool, w.claim).await;
+
+    patch_claim(
+        &w.server,
+        &v,
+        PatchClaimParams {
+            claim_id: w.claim.to_string(),
+            trace_id: None,
+            properties: Some(serde_json::json!({"bc68d4f8": "patched"})),
+            add_labels: vec![],
+            remove_labels: vec![],
+        },
+        None,
+    )
+    .await
+    .expect_err("a properties patch is not a label or belief write");
+    assert_eq!(state_of(&pool, w.claim).await, before, "nothing changed");
+}
+
+/// The operator demoted to a READER of the team: the claim is still readable
+/// (234), and the write is refused `not_writer`, nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn refused_once_the_operator_only_reads_the_team(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'reader' WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(w.team)
+    .bind(w.human)
+    .execute(&pool)
+    .await
+    .expect("demote the operator");
+    let v = viewer(&pool, w.agent).await;
+    let before = state_of(&pool, w.claim).await;
+
+    let e = update_with_evidence(&w.server, &v, evidence_params(w.claim, &[]), None)
+        .await
+        .expect_err("the operator no longer writes the team");
+    assert_not_writer(&e, "operator demoted to reader");
+    assert_eq!(state_of(&pool, w.claim).await, before, "nothing written");
+}
+
+/// The link retired: nothing is inherited (and the team is no longer read).
+#[sqlx::test(migrations = "../../migrations")]
+async fn refused_once_the_link_is_retired(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::query("UPDATE operator_links SET retired = true WHERE agent_id = $1")
+        .bind(w.agent)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+    let v = viewer(&pool, w.agent).await;
+    let before = state_of(&pool, w.claim).await;
+
+    update_with_evidence(&w.server, &v, evidence_params(w.claim, &[]), None)
+        .await
+        .expect_err("a retired link inherits nothing");
+    assert_eq!(state_of(&pool, w.claim).await, before, "nothing written");
+}
+
+/// Share and publicize stay the human's own acts (migration 242): the
+/// operated agent is refused both on a claim it can now write.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_and_publicize_stay_refused_to_the_operated_agent(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+
+    let out = publicize_claims(
+        &w.server,
+        &v,
+        PublicizeClaimsParams {
+            claim_ids: vec![w.claim.to_string()],
+            reason: "bc68d4f8 publicize probe".to_string(),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    assert_refused_not_human(&out, "publicize");
+
+    let mine = team_claim(
+        &pool,
+        w.agent,
+        personal_group_of(&pool, w.agent).await,
+        "own",
+    )
+    .await;
+    let out = share_claims_with_team(
+        &w.server,
+        &v,
+        ShareClaimsWithTeamParams {
+            claim_ids: vec![mine.to_string()],
+            group_id: w.team.to_string(),
+            reason: "bc68d4f8 share probe".to_string(),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    assert_refused_not_human(&out, "share");
+    let (_, mine_owner): (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM claims WHERE id = $1")
+            .bind(mine)
+            .fetch_one(&pool)
+            .await
+            .expect("own claim");
+    assert_ne!(
+        mine_owner, w.team,
+        "the agent's own claim did not move into the team"
+    );
+    let (vis, owner): (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM claims WHERE id = $1")
+            .bind(w.claim)
+            .fetch_one(&pool)
+            .await
+            .expect("claim");
+    assert_eq!((vis.as_str(), owner), ("group", w.team), "nothing widened");
+}

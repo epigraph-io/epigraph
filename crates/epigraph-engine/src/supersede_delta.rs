@@ -1,5 +1,8 @@
-//! The edge and BBA selections of the supersede belief fixes (supersede SPEC
-//! §11 K3, K10(2), K12(b)), shared by the fixes and by the read-only dry-run
+//! The edge and BBA selections of the supersede belief fixes (K3: an edge the
+//! supersede migration moves gets its BP factor regenerated; K10(2): a
+//! retired claim exerts no belief, so what its stayed edges froze onto
+//! current claims is invalidated; K12(b): a `supersedes` edge is lineage and
+//! carries no belief), shared by the fixes and by the read-only dry-run
 //! delta that measures them (K0, X-3), so the measurement and the fix cannot
 //! select different rows.
 //!
@@ -244,7 +247,7 @@ pub struct DeltaBlock {
 /// The K10(3) measurement.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct K10RetroReport {
-    /// Live rows the invalidation would delete (SPEC §11 K0 (ii)).
+    /// Live rows the invalidation would delete.
     pub live_rows: usize,
     pub edges: usize,
     pub edges_not_in_force: usize,
@@ -262,8 +265,8 @@ pub struct K10RetroReport {
 /// The K12(b) measurement.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct K12bReport {
-    /// Live BBAs keyed on `supersedes` edges held by current claims (SPEC
-    /// §11 K0 (iii)); by spelling in `ds_rows_by_spelling`.
+    /// Live BBAs keyed on `supersedes` edges held by current claims; by
+    /// spelling in `ds_rows_by_spelling`.
     pub ds_rows: usize,
     pub ds_rows_by_spelling: std::collections::BTreeMap<String, usize>,
     /// No deployed code path removes these rows: the delta is what a
@@ -275,7 +278,7 @@ pub struct K12bReport {
 /// The R-131 measurement.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct R131Report {
-    /// Factorless edges (SPEC §11 K0 (i)).
+    /// Factorless edges.
     pub edges: usize,
     pub by_relationship: std::collections::BTreeMap<String, usize>,
     pub likely_migrated: usize,
@@ -519,7 +522,8 @@ async fn measure(
     opts: &DeltaOptions,
 ) -> Result<DeltaReport, String> {
     // Read back from the server, so a report proves the transaction it was
-    // measured in (SPEC §11 K0: one REPEATABLE READ READ ONLY transaction).
+    // measured in: every figure comes from one REPEATABLE READ READ ONLY
+    // transaction, so the figures are consistent with each other.
     let (read_only, isolation) = SupersedeDeltaRepository::transaction_mode(&mut *conn)
         .await
         .map_err(|e| format!("read the transaction's mode: {e}"))?;

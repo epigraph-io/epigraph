@@ -1071,6 +1071,24 @@ pub trait EmbeddingJobService: Send + Sync {
     /// classifies it like a store error.
     async fn already_embedded(&self, claim_id: Uuid) -> Result<bool, EmbeddingJobError>;
 
+    /// Whether the claim is one the corpus must NOT embed by its author's
+    /// request: the plan of a workflow that opted out of embedding
+    /// (`workflows.embed_opt_out`, backlog ef753ae9).
+    ///
+    /// The handler asks this after [`already_embedded`](Self::already_embedded)
+    /// and, on `Ok(true)`, completes the job as a skip (`"skipped":
+    /// "embed_opt_out"`) without reading the text or calling the provider.
+    /// A skip, not a failure: the job was enqueued by a trigger that cannot see
+    /// the opt-out, so nothing is owed and a failure would turn every drain run
+    /// red. Required rather than defaulted to `Ok(false)`, for the same reason
+    /// as `already_embedded`: a default would send opted-out text to the
+    /// provider without a word.
+    ///
+    /// # Errors
+    /// An `EmbeddingJobError` when the check itself could not run; the handler
+    /// classifies it like a store error.
+    async fn embedding_declined(&self, claim_id: Uuid) -> Result<bool, EmbeddingJobError>;
+
     /// Generate an embedding for the text and store it for the claim, without
     /// overwriting a vector the claim gained in the meantime.
     ///
@@ -1149,6 +1167,19 @@ impl<S: EmbeddingJobService + 'static> JobHandler for ConfigurableEmbeddingHandl
             return Ok(already_embedded_result(claim_id, start.elapsed()));
         }
 
+        // Step 2b: A claim its author opted out of embedding (an `embed:
+        // false` workflow plan, backlog ef753ae9) is done too: the outbox
+        // trigger enqueued it without seeing the opt-out, and reading its
+        // text here would send it to the provider.
+        if self
+            .embedding_service
+            .embedding_declined(claim_id)
+            .await
+            .map_err(embedding_job_error)?
+        {
+            return Ok(skipped_result(claim_id, "embed_opt_out", start.elapsed()));
+        }
+
         // Step 3: Get the claim text from the service. `None` stays TRANSIENT:
         // the service also answers `None` when it could not get a connection
         // or the read failed, which a later run may not hit.
@@ -1224,12 +1255,18 @@ impl<S: EmbeddingJobService + 'static> JobHandler for ConfigurableEmbeddingHandl
 /// The result of an `embedding_generation` job whose claim already carries a
 /// vector: completed, nothing generated or stored (backlog 1b83b2a1).
 fn already_embedded_result(claim_id: Uuid, execution_duration: Duration) -> JobResult {
+    skipped_result(claim_id, "already_embedded", execution_duration)
+}
+
+/// The result of an `embedding_generation` job completed without generating
+/// or storing anything, for the reason `skipped`.
+fn skipped_result(claim_id: Uuid, skipped: &str, execution_duration: Duration) -> JobResult {
     let mut extra = std::collections::HashMap::new();
-    extra.insert("skipped".to_string(), serde_json::json!("already_embedded"));
+    extra.insert("skipped".to_string(), serde_json::json!(skipped));
     JobResult {
         output: serde_json::json!({
             "claim_id": claim_id,
-            "skipped": "already_embedded",
+            "skipped": skipped,
         }),
         execution_duration,
         metadata: JobResultMetadata {

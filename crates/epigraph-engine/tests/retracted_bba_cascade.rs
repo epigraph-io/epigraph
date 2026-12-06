@@ -1,10 +1,11 @@
-//! SPEC §11 phase 1, K4a, at the administrative cascades: a RETRACTED mass
+//! The retracted-row rules (K4a) at the administrative cascades: a RETRACTED mass
 //! function (migration 184, rulings R-79 / R-103) survives the supersede
 //! cascade's invalidate-and-rewire and the un-mark's reversal, and each
 //! cascade completes and says what it kept.
 //!
-//! Every cascade runs on a NOSUPERUSER `epigraph_maintenance` session (SPEC
-//! §12), the session the request paths and the replay timer use; every
+//! Every cascade runs on a NOSUPERUSER `epigraph_maintenance` session, the
+//! session the request paths and the replay timer use, so no guard under
+//! test is skipped by a superuser connection; every
 //! retracted row is made by migration 184's definer on the application role.
 
 #[path = "viewer_fixture.rs"]
@@ -226,7 +227,7 @@ async fn the_supersede_cascade_keeps_retracted_edge_bbas_and_counts_them(pool: P
     );
 }
 
-/// The K10(2) arm (supersede SPEC §11 K10(2)), mixed case: a stayed
+/// The K10(2) arm (a retired claim exerts no belief), mixed case: a stayed
 /// (weakening) edge from the retired claim holds one live row and one row
 /// retracted through migration 184's definer. The supersede cascade, on the
 /// NOSUPERUSER maintenance session, invalidates the live row, keeps the
@@ -477,8 +478,8 @@ async fn live_rows_at(pool: &PgPool, claim: Uuid, edge: Uuid, agent: Uuid) -> i6
     .expect("count live rows at the key")
 }
 
-/// Site 8 on the DEDUP path (SPEC §11 K4a item 8: "the re-wire skips any KEY
-/// that holds a retracted row"). `cascade_after_dedup` re-sources the
+/// Site 8 on the DEDUP path (the re-wire skips any KEY that holds a
+/// retracted row). `cascade_after_dedup` re-sources the
 /// duplicate's OUTGOING edges onto the canonical and re-wires them from the
 /// canonical's interval, under the CANONICAL's author. The duplicate and the
 /// canonical have different authors here, so a retracted row written under
@@ -625,7 +626,7 @@ async fn the_dedup_cascade_rewires_a_resourced_edge_past_another_keys_retracted_
         live_rows_at(&pool, x, ex, canon_author).await,
         1,
         "the edge is re-wired from the canonical: its key holds no retracted row \
-         (SPEC K4a item 8 skips per key, not per edge)"
+         (the re-wire skips per key, not per edge)"
     );
     assert_eq!(
         live_rows_at(&pool, y, ey, canon_author).await,
@@ -651,9 +652,9 @@ async fn the_dedup_cascade_rewires_a_resourced_edge_past_another_keys_retracted_
     );
 }
 
-/// Site 3, second clause (SPEC §11 K4a item 3: the un-mark's snapshot
-/// re-insert "skips a key that holds a retracted row and reports it as
-/// drifted"). A REGRESSION PIN, not a red-first test (SPEC §12): the
+/// Site 3, second clause (the un-mark's snapshot re-insert skips a key that
+/// holds a retracted row and reports it as drifted). A REGRESSION PIN, not a
+/// red-first test: the
 /// re-insert's `ON CONFLICT DO NOTHING` has no conflict target, so on
 /// `origin/main` it already skips a key that any row, retracted or not, holds.
 /// This pins that the K4a changes keep it so.

@@ -9,6 +9,14 @@
 //! writer that does not know the type stores NULL; nothing here guesses.
 //!
 //! Each test goes through the real tool, then reads the stored row back.
+//!
+//! The four tools that wire a number the CALLER supplied (`memorize`,
+//! `submit_claim`, `update_with_evidence`, `report_workflow_outcome`) store
+//! that BBA under the canonical key `agent_assessment` (backlog 331f7e57),
+//! weighted as testimony: the type the caller declared stays on the evidence
+//! row, as a description of what was cited, and no longer picks the weight of
+//! the caller's own number. Their tests check both rows, and the cached
+//! belief: `Bel = c x w(agent_assessment)` whatever type was declared.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -16,6 +24,7 @@ mod fixture;
 mod common;
 use common::*;
 
+use epigraph_engine::calibration::{agent_assessment_weight, AGENT_ASSESSMENT_EVIDENCE_TYPE};
 use epigraph_mcp::tools;
 use epigraph_mcp::tools::ds_auto::{auto_wire_ds_batch, auto_wire_ds_update, BatchDsEntry};
 use epigraph_mcp::types::{
@@ -37,6 +46,42 @@ async fn auto_wire_types(pool: &PgPool, claim_id: Uuid) -> Vec<Option<String>> {
     .expect("read auto_wire BBAs")
 }
 
+/// The claim's cached `belief`.
+async fn cached_belief(pool: &PgPool, claim_id: Uuid) -> f64 {
+    sqlx::query_scalar::<_, Option<f64>>("SELECT belief FROM claims WHERE id = $1")
+        .bind(claim_id)
+        .fetch_one(pool)
+        .await
+        .expect("read belief")
+        .expect("belief cached by the DS writer")
+}
+
+/// The DB tags of the claim's evidence rows.
+async fn evidence_row_types(pool: &PgPool, claim_id: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT evidence_type FROM evidence WHERE claim_id = $1")
+        .bind(claim_id)
+        .fetch_all(pool)
+        .await
+        .expect("evidence rows")
+}
+
+/// The single agent-number BBA must read `Bel = c x w(agent_assessment)`: the
+/// declared type's own weight (1.0 for `empirical`) must not reach it, and the
+/// weight must be applied once.
+async fn assert_agent_weighted(pool: &PgPool, claim_id: Uuid, c: f64) {
+    let w = agent_assessment_weight();
+    assert!(
+        w < 0.99,
+        "agent_assessment weight {w} must be below 1 to test anything"
+    );
+    let bel = cached_belief(pool, claim_id).await;
+    assert!(
+        (bel - c * w).abs() < 1e-9,
+        "an agent number c = {c} must read Bel = c x w(agent_assessment) = {}, got {bel}",
+        c * w
+    );
+}
+
 async fn claim_id_by_content(pool: &PgPool, content: &str) -> Uuid {
     sqlx::query_scalar("SELECT id FROM claims WHERE content = $1")
         .bind(content)
@@ -46,11 +91,11 @@ async fn claim_id_by_content(pool: &PgPool, content: &str) -> Uuid {
 }
 
 /// `memorize` writes its own evidence row as `EvidenceType::Testimony`
-/// (DB tag `testimony`) in the same transaction as the BBA. That row is the
-/// caller's own evidence, so the BBA carries its alias-resolved canonical type,
-/// `testimonial`. It used to store NULL.
+/// (DB tag `testimony`) in the same transaction as the BBA. The BBA is the
+/// caller's confidence, so it is an `agent_assessment` (backlog 331f7e57; it
+/// was `testimonial`, and before bc06ec6f NULL).
 #[sqlx::test(migrations = "../../migrations")]
-async fn memorize_types_its_bba_from_its_own_testimony_evidence(pool: PgPool) {
+async fn memorize_stores_its_confidence_as_an_agent_assessment(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let content = format!("bc06ec6f memorize typing {}", Uuid::new_v4());
@@ -72,30 +117,25 @@ async fn memorize_types_its_bba_from_its_own_testimony_evidence(pool: PgPool) {
     .expect("memorize");
 
     let claim_id = claim_id_by_content(&pool, &content).await;
-    // Non-vacuity: the evidence row the type comes from is the one memorize wrote.
-    let ev_types: Vec<String> =
-        sqlx::query_scalar("SELECT evidence_type FROM evidence WHERE claim_id = $1")
-            .bind(claim_id)
-            .fetch_all(&pool)
-            .await
-            .expect("evidence rows");
     assert_eq!(
-        ev_types,
+        evidence_row_types(&pool, claim_id).await,
         vec!["testimony".to_string()],
         "memorize's own evidence row"
     );
     assert_eq!(
         auto_wire_types(&pool, claim_id).await,
-        vec![Some("testimonial".to_string())],
-        "memorize's BBA must carry the canonical type of its own evidence row"
+        vec![Some(AGENT_ASSESSMENT_EVIDENCE_TYPE.to_string())],
+        "memorize's BBA is the caller's confidence: an agent assessment"
     );
+    assert_agent_weighted(&pool, claim_id, 0.7).await;
 }
 
-/// `submit_claim` accepts its `evidence_type` case-insensitively
-/// (`parse_evidence_type`), so the stored tag must be the canonical lowercase
-/// key, not the caller's spelling. It used to store the raw string.
+/// `submit_claim`: a caller who declares `Empirical` (calibrated at 1.0) and
+/// confidence 0.7 used to get Bel 0.7 on its own say-so. The BBA is now an
+/// `agent_assessment`, and the declared type is on the evidence row (as the
+/// `observation` tag `parse_evidence_type` maps it to).
 #[sqlx::test(migrations = "../../migrations")]
-async fn submit_claim_stores_the_canonical_key_not_the_callers_spelling(pool: PgPool) {
+async fn submit_claim_weights_its_confidence_as_an_agent_assessment(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let content = format!("bc06ec6f submit_claim typing {}", Uuid::new_v4());
@@ -124,14 +164,23 @@ async fn submit_claim_stores_the_canonical_key_not_the_callers_spelling(pool: Pg
 
     let claim_id = claim_id_by_content(&pool, &content).await;
     assert_eq!(
-        auto_wire_types(&pool, claim_id).await,
-        vec![Some("empirical".to_string())]
+        evidence_row_types(&pool, claim_id).await,
+        vec!["observation".to_string()],
+        "the declared type stays on the evidence row"
     );
+    assert_eq!(
+        auto_wire_types(&pool, claim_id).await,
+        vec![Some(AGENT_ASSESSMENT_EVIDENCE_TYPE.to_string())]
+    );
+    assert_agent_weighted(&pool, claim_id, 0.7).await;
 }
 
-/// `update_with_evidence`: same contract as `submit_claim`.
+/// `update_with_evidence`: same contract as `submit_claim`, for its
+/// `strength`. The fold also holds the truth_value seed (the claim has no BBA
+/// yet), so only the stored types are checked here; the single-BBA weight is
+/// `ds_auto_single_discount`'s.
 #[sqlx::test(migrations = "../../migrations")]
-async fn update_with_evidence_stores_the_canonical_key(pool: PgPool) {
+async fn update_with_evidence_weights_its_strength_as_an_agent_assessment(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let claim_id = seed_claim(&pool, &format!("bc06ec6f uwe {}", Uuid::new_v4()), 0.5).await;
@@ -143,7 +192,7 @@ async fn update_with_evidence_stores_the_canonical_key(pool: PgPool) {
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),
-            evidence_type: "Logical".to_string(),
+            evidence_type: "Empirical".to_string(),
             evidence_data: "a derivation".to_string(),
             source_url: None,
             supports: true,
@@ -156,17 +205,22 @@ async fn update_with_evidence_stores_the_canonical_key(pool: PgPool) {
     .expect("update_with_evidence");
 
     assert_eq!(
+        evidence_row_types(&pool, claim_id).await,
+        vec!["observation".to_string()],
+        "the declared type stays on the evidence row"
+    );
+    assert_eq!(
         auto_wire_types(&pool, claim_id).await,
-        vec![Some("logical".to_string())]
+        vec![Some(AGENT_ASSESSMENT_EVIDENCE_TYPE.to_string())]
     );
 }
 
 /// `report_workflow_outcome` (legacy claim-backed workflow) writes its own
-/// evidence row as `EvidenceType::Observation` and used to copy the raw DB tag
-/// `observation` onto the BBA. The BBA must carry the canonical key
-/// `empirical` that tag resolves to.
+/// evidence row as `EvidenceType::Observation`. Its BBA is the reporter's
+/// `quality`, so it is an `agent_assessment` (it was `empirical`, weight 1.0,
+/// and before bc06ec6f the raw tag `observation`).
 #[sqlx::test(migrations = "../../migrations")]
-async fn report_workflow_outcome_stores_the_canonical_key_of_its_observation(pool: PgPool) {
+async fn report_workflow_outcome_weights_its_quality_as_an_agent_assessment(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let claim_id = seed_workflow_claim(&pool, "bc06ec6f workflow outcome", &["s1"]).await;
@@ -194,20 +248,14 @@ async fn report_workflow_outcome_stores_the_canonical_key_of_its_observation(poo
     .await
     .expect("report_workflow_outcome");
 
-    let ev_types: Vec<String> =
-        sqlx::query_scalar("SELECT evidence_type FROM evidence WHERE claim_id = $1")
-            .bind(claim_id)
-            .fetch_all(&pool)
-            .await
-            .expect("evidence rows");
     assert_eq!(
-        ev_types,
+        evidence_row_types(&pool, claim_id).await,
         vec!["observation".to_string()],
         "its own evidence row"
     );
     assert_eq!(
         auto_wire_types(&pool, claim_id).await,
-        vec![Some("empirical".to_string())]
+        vec![Some(AGENT_ASSESSMENT_EVIDENCE_TYPE.to_string())]
     );
 }
 

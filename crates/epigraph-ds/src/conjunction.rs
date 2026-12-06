@@ -48,12 +48,23 @@
 //! open-world state is neither support nor refutation. OR is computed
 //! directly; 1 − Pl(∧¬L) is not Bel(∨L) once `~` exists.
 //!
-//! The SPEC sections this implements are §3.3 (R-DEP, the DP, the cap and the
-//! single negative sibling), §3.6 (the `not_all` valuation) and §2.2 (the
-//! spine profile). The SPEC is the atom-level belief design document, which
-//! is not part of this repository: every rule of it that this module relies
-//! on is stated here and on the items below, so the section numbers are
-//! cross-references only.
+//! # Rule names
+//!
+//! - **R-DEP**: the exact item-structured conjunction above, computed by a DP
+//!   over the joint of the items' couplings. It counts an item that touches
+//!   several leaves once, not once per leaf.
+//! - **R-IND**: the product of each leaf queried alone, as if the leaves were
+//!   independent. It is the over-cap fallback ([`MAX_LEAVES`],
+//!   [`MAX_STATES`]) and is flagged `exact: false`.
+//! - **R-FRE**: the Fréchet envelope of the leaves' marginals ([`Frechet`]),
+//!   the bounds that hold whatever the dependence between leaves.
+//!
+//! A compound may also carry a `not_all` valuation: mass on ¬(∧L), "not every
+//! leaf holds", from evidence aimed at the compound itself. Spine nodes are
+//! served a [`Profile`] of their leaves instead of a conjunction. A spine node
+//! is a compound at level 0 or 1 of its document's claim tree (such as "the
+//! whole paper is true"), or one with more visible leaves than the spine leaf
+//! cap; the caller decides which, this module only computes the profile.
 
 use crate::errors::DsError;
 use std::collections::BTreeSet;
@@ -282,10 +293,14 @@ impl<A: Ord + Clone> Item<A> {
 // The exact DP
 // ---------------------------------------------------------------------------
 
-/// Most leaves the exact DP takes (SPEC §3.3 cap; the spine cutoff).
+/// Most leaves the exact DP takes; above it R-DEP falls back to R-IND. Its
+/// value equals the spine leaf cap (`SPINE_LEAF_CAP` in epigraph-db's claim
+/// role repo), but that is a separate constant and the one that decides which
+/// nodes are profiled: changing this one does not move the spine cutoff.
 pub const MAX_LEAVES: usize = 16;
 
-/// Most live states the exact DP keeps before it gives up (SPEC §3.3 cap).
+/// Most live states the exact DP keeps before it gives up and falls back to
+/// R-IND, which bounds its memory whatever the items' overlap.
 pub const MAX_STATES: usize = 100_000;
 
 /// Fréchet envelope of a conjunction: the bounds that hold whatever the
@@ -362,7 +377,8 @@ const fn code(letter: Letter) -> u8 {
     }
 }
 
-/// The meet table of SPEC §3.3; `None` is ⊥.
+/// The per-atom meet table of the module docs (`*` is the identity, O ∧ O is
+/// O, O against Θ, T or F is ⊥, and T ∧ F is ⊥); `None` is ⊥.
 const fn meet(a: u8, b: u8) -> Option<u8> {
     if a == STAR {
         return Some(b);
@@ -720,8 +736,8 @@ fn envelope(
 }
 
 /// R-DEP: belief in the conjunction of `query`, from the items over its
-/// atoms, with an optional `not_all` valuation m on ¬(∧L) (SPEC §3.6; pass
-/// 0 for none).
+/// atoms, with an optional `not_all` valuation m on ¬(∧L), "not every leaf
+/// holds" (pass 0 for none).
 ///
 /// Exact (`exact: true`) up to [`MAX_LEAVES`] leaves and [`MAX_STATES`] live
 /// states. Above either cap it returns R-IND over each leaf queried alone,
@@ -904,7 +920,8 @@ pub fn conj_belief_with_valuation<A: Ord + Clone>(
 /// is a subset of the query literals and `covered_bel` = Bel(∧C) in the
 /// same joint (C = L for `not_all`, a sibling pair for a negative edge).
 ///
-/// The closed-world (ow = 0) form of SPEC §3.3 / §3.6. States that fix C
+/// The closed-world (ow = 0) form of the DP with a negative valuation: it is
+/// exact only when no leaf carries open-world mass. States that fix C
 /// meet ¬(∧C) as ⊥ (mass m·`covered_bel` = K'); every other surviving
 /// state that carries the valuation refutes ∧L, because ∧L ⊆ ∧C:
 ///
@@ -965,7 +982,7 @@ fn apply_negative_valuation(
 // Closed forms for negative valuations (ow = 0)
 // ---------------------------------------------------------------------------
 
-/// The `not_all` closed form of SPEC §3.6: `base` (an R-DEP result without
+/// The `not_all` closed form: `base` (an R-DEP result without
 /// the valuation) combined with mass `m` on ¬(∧L).
 ///
 /// It equals [`conj_belief`] with `not_all = m` whenever no leaf carries
@@ -981,7 +998,7 @@ pub fn not_all_closed_form(base: &ConjResult, m: f64) -> Result<ConjResult, DsEr
     apply_negative_valuation(base, base.bel, m)
 }
 
-/// The single-negative-sibling closed form of SPEC §3.3: one contradicts or
+/// The single-negative-sibling closed form: one contradicts or
 /// refutes edge of strength `m` between two leaves aᵢ, aⱼ of the compound.
 ///
 /// `base` is R-DEP over the compound with that edge's own BBA dropped from
@@ -989,7 +1006,7 @@ pub fn not_all_closed_form(base: &ConjResult, m: f64) -> Result<ConjResult, DsEr
 /// joint** ([`joint_bel`] with the two positions). With K' = m·`pair_bel`,
 /// Bel and Pl scale by (1 − m)/(1 − K'); NR, `BetP`, Bel(∨L) and K follow
 /// the same valuation. Two or more negative siblings have no closed form
-/// here (the SPEC serves R-FRE with `internally_contested`).
+/// here: the engine serves R-FRE for them, labelled `internally_contested`.
 ///
 /// **Precondition: no `~` on the query's atoms** (ow = 0). When
 /// `base.open_world` is set the value is not exact CDST and is returned with
@@ -1045,8 +1062,10 @@ impl Summary {
 }
 
 /// A profile of a node's leaves, served instead of a conjunction for spine
-/// nodes (SPEC §2.2): "the whole paper is true" has Bel ≈ 0 by construction,
-/// so a conjunction there carries no information.
+/// nodes. At level 0 or 1 of a document's claim tree, "the whole paper is
+/// true" has Bel ≈ 0 by construction, so a conjunction there carries no
+/// information; a node over the spine leaf cap is past the exact DP's
+/// [`MAX_LEAVES`], so its conjunction could only be the inexact R-IND.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
     /// Always [`PROFILE_RULE`].

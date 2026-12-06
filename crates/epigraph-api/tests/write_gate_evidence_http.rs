@@ -24,7 +24,8 @@
 //! the caller cannot write to. That is a **disclosure control**, and it was
 //! asserted in a doc comment and nowhere else — which is precisely the shape
 //! this PR exists to reject. A doc comment claiming a security property is the
-//! same defect class as `PolicyGate::authorize`, one level down.
+//! same defect class as PR-11's Rust write-gate trait (installed everywhere,
+//! called nowhere; deleted by backlog c7571618), one level down.
 //!
 //! # The discriminating pair
 //!

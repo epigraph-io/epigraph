@@ -38,6 +38,7 @@ fn registration(files: [PromptFile; 4]) -> IdentityRegistration {
         model: "test-model-1".to_string(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
         group_folder: "g-repo".to_string(),
+        group_id: None,
         signing_pubkey: Some(random32()),
         identity_md,
         global_claude_md,
@@ -59,6 +60,9 @@ async fn register(pool: &PgPool, reg: IdentityRegistration) -> epigraph_db::Iden
 }
 
 /// A registered human operator, linked to `agent` by the maintenance path.
+/// Since migration 388 a non-admin operator reads a snapshot only when it
+/// writes the snapshot's group, so `agent`'s group-less snapshots are put in
+/// a team group the operator administers.
 async fn operate(pool: &PgPool, agent: Uuid) -> Uuid {
     let operator = Uuid::new_v4();
     sqlx::query("INSERT INTO agents (id, public_key, agent_type) VALUES ($1, $2, 'system')")
@@ -74,6 +78,20 @@ async fn operate(pool: &PgPool, agent: Uuid) -> Uuid {
     })
     .await
     .expect("link");
+    let g = fixture::verb_team_group(
+        pool,
+        &format!("prompt history writers {}", operator.simple()),
+        operator,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE agent_prompt_snapshots SET group_id = $1 WHERE agent_id = $2 AND group_id IS NULL",
+    )
+    .bind(g)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("scope the snapshots");
     operator
 }
 

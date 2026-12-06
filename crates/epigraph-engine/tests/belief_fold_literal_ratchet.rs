@@ -44,6 +44,7 @@ const FOLD_MODULES: &[&str] = &[
     "source_dependence.rs",
     "atom_items.rs",
     "belief_profile.rs",
+    "rule_comparison.rs",
     "../../epigraph-service/src/ds_auto.rs",
 ];
 

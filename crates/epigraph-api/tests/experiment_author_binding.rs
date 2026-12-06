@@ -214,7 +214,8 @@ async fn ensure_hypothesis_frame(pool: &PgPool) {
 
 /// Everything an analyze writes, by author: (error-derived BBAs on the
 /// hypothesis authored by `agent`, analyses authored by `agent`, every
-/// `provides_evidence` edge on the hypothesis, the experiment's status).
+/// `concludes` / legacy `provides_evidence` edge on the hypothesis, the
+/// experiment's status).
 async fn footprint(
     pool: &PgPool,
     hypothesis: Uuid,
@@ -236,7 +237,8 @@ async fn footprint(
         .await
         .expect("count analyses");
     let edges: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM edges WHERE target_id = $1 AND relationship = 'provides_evidence'",
+        "SELECT count(*) FROM edges WHERE target_id = $1 \
+         AND relationship IN ('concludes', 'provides_evidence')",
     )
     .bind(hypothesis)
     .fetch_one(pool)

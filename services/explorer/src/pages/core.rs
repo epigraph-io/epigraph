@@ -20,7 +20,9 @@ use axum::routing::get;
 use axum::Router;
 use uuid::Uuid;
 
-use self::claim_view::{compose, og_for_claim, og_generic, ClaimView, EdgeEvidenceRow, Og};
+use self::claim_view::{
+    compose, og_for_claim, og_generic, ClaimView, EdgeEvidenceRow, Og, RawLensQuery,
+};
 use self::search_view::{Mode, RawSearchQuery, SearchOutcome, SearchParams};
 use self::vocab::{fmt_count, fmt_datetime, fmt_prob};
 use crate::auth::{Caller, PageCtx, SignedIn};
@@ -92,19 +94,19 @@ struct LandingPage {
 
 async fn landing(State(state): State<AppState>, user: SignedIn) -> Result<Html<String>, AppError> {
     let api = user.api(&state);
-    let who = user.auth.cache_key();
+    // Read before the data it keys (see `SignedIn::cache_scope`).
+    // A failure each section's data call would share degrades every section
+    // with it, without making those calls (`cached`).
+    let scope = user.cache_scope(&api).await;
+    let key = |what: &str| {
+        scope
+            .clone()
+            .map(|s| s.map(|who| format!("core:landing:{what}:{who}")))
+    };
     let (stats, themes, communities) = tokio::join!(
-        cached(&state, format!("core:landing:stats:{who}"), api.stats()),
-        cached(
-            &state,
-            format!("core:landing:themes:{who}"),
-            api.landing_themes()
-        ),
-        cached(
-            &state,
-            format!("core:landing:communities:{who}"),
-            api.landing_communities()
-        ),
+        cached(&state, key("stats"), api.stats()),
+        cached(&state, key("themes"), api.landing_themes()),
+        cached(&state, key("communities"), api.landing_communities()),
     );
     let links = &state.links;
     render(&LandingPage {
@@ -117,21 +119,28 @@ async fn landing(State(state): State<AppState>, user: SignedIn) -> Result<Html<S
 }
 
 /// Per-viewer TTL cache in front of an upstream call. Only successes are
-/// cached; the key must carry `RequestAuth::cache_key` (upstream visibility
+/// cached; the key must carry `SignedIn::cache_scope` (upstream visibility
 /// differs per viewer, so two viewers get different result sets from the
-/// same URL). `call` is not polled on a hit.
-async fn cached<T, F>(state: &AppState, key: String, call: F) -> Result<Arc<T>, UpstreamError>
+/// same URL, and changes with the viewer's group memberships). An `Ok(None)`
+/// key bypasses the cache; an `Err` key is returned as is. `call` is not
+/// polled on a hit or an `Err` key.
+async fn cached<T, F>(
+    state: &AppState,
+    key: Result<Option<String>, UpstreamError>,
+    call: F,
+) -> Result<Arc<T>, UpstreamError>
 where
     T: Send + Sync + 'static,
     F: Future<Output = Result<T, UpstreamError>>,
 {
-    if let Some(hit) = state.cache.get::<T>(&key) {
+    let key = key?;
+    if let Some(hit) = key.as_ref().and_then(|k| state.cache.get::<T>(k)) {
         return Ok(hit);
     }
     let value = Arc::new(call.await?);
-    state
-        .cache
-        .insert(key, Arc::clone(&value), LANDING_CACHE_TTL);
+    if let Some(k) = key {
+        state.cache.insert(k, Arc::clone(&value), LANDING_CACHE_TTL);
+    }
     Ok(value)
 }
 
@@ -274,8 +283,9 @@ impl ClaimPage {
         fmt_prob(self.betp())
     }
 
+    /// The displayed truth value (lensed when the reader picked a lens).
     fn truth(&self) -> Option<f64> {
-        self.view.claim.truth_value.filter(|t| t.is_finite())
+        self.view.displayed_truth()
     }
 
     /// `(key, title, section)` for the two edge-based evidence lists.
@@ -306,6 +316,7 @@ async fn claim(
     State(state): State<AppState>,
     caller: Caller,
     Path(raw): Path<String>,
+    Query(raw_lens): Query<RawLensQuery>,
 ) -> Result<Html<String>, AppError> {
     let id = parse_claim_id(&raw)?;
     let canonical = state.links.absolute(&state.links.claim(id));
@@ -321,8 +332,9 @@ async fn claim(
         });
     }
 
+    let lens = raw_lens.parse()?;
     let api = caller.api(&state);
-    let view = compose(&api, &state.links, id).await?;
+    let view = compose(&api, &state.links, id, lens).await?;
     let og = og_for_claim(&view.claim, view.belief.get(), canonical);
     render(&ClaimPage {
         ctx: caller.ctx,

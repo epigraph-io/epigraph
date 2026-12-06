@@ -46,8 +46,9 @@ use epigraph_mcp::embed::McpEmbedder;
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools;
 use epigraph_mcp::types::{
-    FindAgentParams, GetAgentParams, IngestDocumentInlineParams, IngestDocumentParams,
-    IngestDocumentSpineParams, IngestWorkflowParams, QueryPaperParams, SubmitClaimParams,
+    FindAgentParams, GetAgentParams, GetClaimParams, IngestDocumentInlineParams,
+    IngestDocumentParams, IngestDocumentSpineParams, IngestWorkflowParams, QueryPaperParams,
+    SubmitClaimParams,
 };
 use rmcp::model::CallToolResult;
 use serde_json::{json, Value};
@@ -213,6 +214,36 @@ async fn card_counts(server: &EpiGraphMcpFull, pool: &PgPool, id: Uuid) -> Value
     .await
     .expect("get_agent");
     text(&r)["counts"].clone()
+}
+
+/// `get_claim`'s `authored_by` block for `claim`, as a third party who wrote
+/// nothing.
+async fn authored_by_block(server: &EpiGraphMcpFull, pool: &PgPool, claim: Uuid) -> Value {
+    let viewer = fixture::public_viewer(pool).await;
+    let r = tools::claims::get_claim(
+        server,
+        &viewer,
+        GetClaimParams {
+            claim_id: claim.to_string(),
+            frame_id: None,
+            perspective_id: None,
+        },
+    )
+    .await
+    .expect("get_claim");
+    text(&r)["authored_by"].clone()
+}
+
+/// The ids listed under `authored_by.paper.<list>`.
+fn listed_ids(block: &Value, list: &str) -> Vec<String> {
+    block["paper"][list]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn papers_with_doi(pool: &PgPool, doi: &str) -> i64 {
@@ -1070,6 +1101,16 @@ async fn the_operator_cli_replaces_the_name_derived_author_and_a_name_only_reing
         2,
         "CALIBRATION"
     );
+    // The claim the first ingest of doi1 created names the name-derived node
+    // as its primary author.
+    let created = claim_of(&pool, doi1, "Only in the first.").await;
+    let block = authored_by_block(&reader, &pool, created).await;
+    assert_eq!(block["source"], "literature", "{block}");
+    assert_eq!(
+        listed_ids(&block, "authors"),
+        vec![key.to_string()],
+        "CALIBRATION: {block}"
+    );
 
     let json = core(doc_with_atoms(
         doi1,
@@ -1136,6 +1177,24 @@ async fn the_operator_cli_replaces_the_name_derived_author_and_a_name_only_reing
         1,
         "a retracted authorship leaves the card"
     );
+    // get_claim shows the replacing author in the replaced node's place. The
+    // CLI's ingester does not speak for the person, so its naming awaits the
+    // person's countersignature: pending, never primary. Whom it replaced is
+    // shown to privileged sessions only.
+    let block = authored_by_block(&reader, &pool, created).await;
+    assert_eq!(
+        listed_ids(&block, "pending_authors"),
+        vec![human.to_string()],
+        "the replacing author stands in the node's place, pending: {block}"
+    );
+    assert!(
+        block["paper"]["pending_authors"][0]
+            .get("replaces")
+            .is_none(),
+        "{block}"
+    );
+    assert!(listed_ids(&block, "authors").is_empty(), "{block}");
+    assert!(listed_ids(&block, "added_authors").is_empty(), "{block}");
 
     // A name-only re-ingest (a pipeline re-run) keeps the explicit author.
     let json = core(doc_with_atoms(
@@ -1159,6 +1218,36 @@ async fn the_operator_cli_replaces_the_name_derived_author_and_a_name_only_reing
         "not brought back"
     );
     assert_eq!(authored_in_force(&pool, human, doi1).await, 1);
+
+    // Once the person confirms the authorship, it is the claim's primary
+    // author in the node's place.
+    let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+        .bind(doi1)
+        .fetch_one(&pool)
+        .await
+        .expect("the paper");
+    let as_human = epigraph_db::visibility::Viewer::resolve(&pool, human)
+        .await
+        .expect("resolve the person");
+    tools::agent_lookup::countersign_authorship(
+        &reader,
+        &as_human,
+        epigraph_mcp::types::CountersignAuthorshipParams {
+            paper_id: paper.to_string(),
+            decision: "confirm".to_string(),
+            agent_id: None,
+            ingested_by: None,
+        },
+    )
+    .await
+    .expect("the person confirms the authorship");
+    let block = authored_by_block(&reader, &pool, created).await;
+    assert_eq!(
+        listed_ids(&block, "authors"),
+        vec![human.to_string()],
+        "the replacing author is primary once confirmed: {block}"
+    );
+    assert!(listed_ids(&block, "pending_authors").is_empty(), "{block}");
 }
 
 /// The default path is unchanged for a name listed twice: one node, one
@@ -1357,6 +1446,7 @@ async fn workflow_ingest_refuses_an_author_agent_id(pool: PgPool) {
             ),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         },
         Some(&auth),
     )
@@ -1376,6 +1466,7 @@ async fn workflow_ingest_refuses_an_author_agent_id(pool: PgPool) {
             extraction: workflow("author-wf-control", json!([{"name": "A Designer"}])),
             tenancy: None,
             embed: Some(false),
+            force_new: None,
         },
         Some(&auth),
     )

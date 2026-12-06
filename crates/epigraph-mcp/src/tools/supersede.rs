@@ -2,7 +2,9 @@ use rmcp::model::{CallToolResult, ContentBlock};
 
 use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
-use crate::types::{MarkDuplicateParams, SupersedeClaimParams, UnmarkDuplicateParams};
+use crate::types::{
+    MarkDuplicateParams, RetractClaimParams, SupersedeClaimParams, UnmarkDuplicateParams,
+};
 use epigraph_auth::claim_act::ClaimActRefusal;
 use epigraph_core::{ClaimId, TruthValue};
 use epigraph_db::{ClaimRepository, DuplicateProvenance};
@@ -21,13 +23,17 @@ pub async fn supersede_claim(
     // The replacement's size cap, before the act's transaction opens: a refusal
     // leaves the old claim current.
     crate::tools::claims::check_claim_content_length(&params.content)?;
+    // The replacement's truth value, refused (not clamped) before the act, as
+    // its HTTP twin refuses it (backlog 41cd11dd).
+    let truth_value = crate::errors::unit_interval("truth_value", params.truth_value)?;
     let old_claim_id = ClaimId::from_uuid(old);
 
     // The gate read, the authority decision and the stamped transaction the
     // act runs on (batch OA1): see [`begin_claim_act`]. `actor` is the
     // principal that transaction is stamped as, which the cascade's audit row
     // names; `caller` is the agent that called (the same agent unless a
-    // `claims:admin` caller borrowed this server's stamp).
+    // `claims:admin` caller borrowed this server's stamp, in which case the
+    // operator binding is still checked on the caller: migration 389).
     // The act's edges are attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
@@ -42,11 +48,24 @@ pub async fn supersede_claim(
     )
     .await?;
 
+    // THE DEPENDENTS (backlog 80ab341f): every current claim the retired claim
+    // supports or corroborates, with its cached belief, read BEFORE the act and
+    // the cascade move those edges onto the replacement. The cascade's report
+    // names only the dependents it found a derived record to repair on, and a
+    // deferred cascade names none, so this is the caller's one complete list.
+    // Read through the CALLER's viewer (edge and claim predicates both) on the
+    // act's own transaction: on the `claims:admin` borrow that transaction is
+    // stamped as this server's agent, and the caller's predicate still bounds
+    // what is named. A failed read fails the call before anything commits.
+    let dependents = epigraph_db::EdgeRepository::claim_dependents(&mut *tx, viewer, old)
+        .await
+        .map_err(internal_error)?;
+
     // THE ACT (migration 117): retire the claim, insert the replacement and the
     // `supersedes` edge. It does NOT migrate the old claim's other edges: an
     // incoming edge is its source writer's assertion, and re-pointing another
     // writer's edge is the administrative cascade's job below.
-    let truth = TruthValue::clamped(params.truth_value);
+    let truth = TruthValue::clamped(truth_value);
     //
     // The replacement keeps the retired claim's author; the CALLER is recorded
     // as its `AUTHORED` edge (backlog 73085534, ruling R-23), the #600
@@ -127,6 +146,7 @@ pub async fn supersede_claim(
             "embedded": embedded,
             "cascade": cascade,
             "belief_cascade": belief_cascade,
+            "dependents": dependents,
         }))
         .map_err(internal_error)?,
     )]))
@@ -170,6 +190,55 @@ pub fn supersede_refusal(claim: uuid::Uuid, e: epigraph_db::DbError) -> McpError
 pub fn supersede_deferral_refusal(claim: uuid::Uuid, e: epigraph_db::DbError) -> McpError {
     let kind = admin_cascade::cascade_deferral_refusal(&e);
     claim_act_refusal(kind, claim, e)
+}
+
+/// A refusal that rolled back `mark_duplicates_onto`'s one transaction of
+/// `n` marks, as the caller's error, its message saying nothing was marked.
+///
+/// * A source another writer changed (or removed) since the gates is a
+///   `State` refusal: `INVALID_PARAMS` as before, its kind `conflict`
+///   (backlog 63e7fa8d), what [`crate::errors::refused`] names the same
+///   refusal on every other tool. A malformed pair (`Input`) or a missing row
+///   is `INVALID_PARAMS` with its own kind (`invalid`, `not_found`): the
+///   caller's to re-read, not a fault to retry blindly.
+/// * A denial of the caller's authority the gates do not predict (the act's
+///   FA04 / FA07 refusals, a row-security refusal): the denial class, as
+///   `db_caller_error` answers it on every write tool, not a server fault an
+///   agent would retry.
+fn dedup_rollback_error(n: usize, e: epigraph_db::DbError) -> McpError {
+    let mut err = match e {
+        epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::State,
+            message,
+        } => crate::errors::mcp_error(
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            crate::errors::McpErrorKind::Conflict,
+            message,
+        ),
+        epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::Input,
+            message,
+        } => invalid_params(message),
+        e @ epigraph_db::DbError::NotFound { .. } => invalid_params(e.to_string()),
+        epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::Authority,
+            message,
+        } => crate::errors::refused(epigraph_db::RefusalKind::Authority, message),
+        other
+            if matches!(other, epigraph_db::DbError::WriteRefused { .. })
+                || other.is_write_authority_refusal() =>
+        {
+            crate::errors::db_caller_error(other)
+        }
+        other => internal_error(other),
+    };
+    err.message = format!(
+        "{} (no source was marked: the {n} marks are one transaction, and this refusal \
+         rolled it back)",
+        err.message
+    )
+    .into();
+    err
 }
 
 /// A claim act's refusal of kind `kind` (classified by `epigraph-auth`, once
@@ -281,11 +350,7 @@ fn borrow_server_cannot_write_group(claim: uuid::Uuid, group: uuid::Uuid) -> Mcp
 
 /// A denial of authority: `INVALID_REQUEST` with designed text.
 fn caller_denial(message: String) -> McpError {
-    McpError {
-        code: rmcp::model::ErrorCode::INVALID_REQUEST,
-        message: std::borrow::Cow::from(message),
-        data: None,
-    }
+    crate::errors::denied(message)
 }
 
 /// [`admin_session_or_deferral`] for `supersede_claim`: the deferral's own
@@ -385,6 +450,12 @@ pub struct BorrowedStamp {
 ///    stamp that cannot write the row is refused and nothing commits. On the
 ///    borrow, `supersede_claim` answers that refusal with
 ///    [`BORROW_SERVER_CANNOT_WRITE_GROUP`] ([`borrowed_supersede_refusal`]).
+///    The borrow lends the server agent's ROW-LEVEL reach only: the borrowed
+///    transaction names the caller ([`epigraph_db::stamp_borrow_actor`]), and
+///    once the operator binding is armed the claims trigger binds THAT agent
+///    in place of the stamp (migration 389, backlog 199f9c76): a caller bound
+///    to no human is refused `OPL01`, and one whose human does not write the
+///    owning group `OPL02`, however the server agent is bound.
 ///
 /// The caller's own stamp is its WRITE IDENTITY (batch H-b, D1):
 /// `EpiGraphMcpFull::write_identity(auth, viewer)`, which also refuses a
@@ -506,7 +577,18 @@ async fn begin_claim_act<'p>(
         .admin_borrowed_server_identity(token, &mut caller_tx)
         .await?;
     drop(caller_tx);
-    let tx = crate::claim_helper::begin_author_stamped_tx(server, server_agent, tool).await?;
+    let mut tx = crate::claim_helper::begin_author_stamped_tx(server, server_agent, tool).await?;
+    // The borrow lends the server agent's row-level reach, not its operator
+    // binding (migration 389, backlog 199f9c76): name the CALLER on the
+    // borrowed transaction, so the claims trigger binds the caller (bound, a
+    // writer of the owner group through its own human) in place of the
+    // server agent. Transaction-local: it ends with this transaction.
+    // `mark_duplicate`'s borrow sets it too: the dedup act's retiring UPDATE
+    // returns before the trigger's writer checks, and any write that does
+    // reach them is bound on the caller, as the supersede is.
+    epigraph_db::stamp_borrow_actor(&mut tx, caller.agent_id())
+        .await
+        .map_err(internal_error)?;
     Ok((
         tx,
         server_agent.agent_id(),
@@ -578,6 +660,145 @@ pub async fn mark_duplicate(
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&out).map_err(internal_error)?,
     )]))
+}
+
+/// Retire a claim as RETRACTED by a named current claim (backlog 5f0c974a;
+/// migration 398): no new content, no `supersedes`; the typed retirement
+/// record on the row and a `retracted_by` edge to the retracting claim. The
+/// HTTP twin is `POST /api/v1/claims/{id}/retract`.
+///
+/// 1. The retracting claim is read through the CALLER's viewer first: one it
+///    cannot read is `claim <id> not found`, as a missing one. It needs no
+///    write authority (the act writes nothing on it); the act refuses it
+///    unless it is current and public or written by the stamp (FA04).
+/// 2. The retracted claim's gate, authority and stamp are
+///    [`begin_claim_act`]'s, as for `supersede_claim`.
+/// 3. The act, then the cascade (cause `retraction`): deferred with the act
+///    when this server holds no maintenance connection, applied on it
+///    otherwise, and filtered to the caller.
+pub async fn retract_claim(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: RetractClaimParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<CallToolResult, McpError> {
+    let claim = parse_uuid(&params.claim_id)?;
+    let retracted_by = parse_uuid(&params.retracted_by)?;
+    if params.reason.trim().is_empty() {
+        return Err(invalid_params(
+            "reason is required: say why the claim is retracted".to_string(),
+        ));
+    }
+    if params.reason.len() > MAX_RETRACT_REASON_LENGTH {
+        return Err(invalid_params(format!(
+            "reason exceeds {MAX_RETRACT_REASON_LENGTH} bytes"
+        )));
+    }
+    if claim == retracted_by {
+        return Err(invalid_params(
+            "retracted_by cannot equal the retracted claim".to_string(),
+        ));
+    }
+    {
+        let mut read = server.read_as(viewer, "retract_claim").await?;
+        ClaimRepository::write_target_of(&mut *read, viewer, retracted_by)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| invalid_params(format!("claim {retracted_by} not found")))?;
+    }
+
+    let edge_key = server.edge_signing_key().await?;
+    let (mut tx, actor, _, _, _) = begin_claim_act(
+        server,
+        viewer,
+        auth,
+        claim,
+        None,
+        "retract_claim",
+        "retract",
+    )
+    .await?;
+    // Write authority is the STAMP's row security: the caller's own, or on the
+    // `claims:admin` borrow the server agent's, whose write authority the
+    // borrowed transaction carries (as for supersede and mark_duplicate).
+    let act = ClaimRepository::retract_act_conn(
+        &mut tx,
+        Some(edge_key),
+        ClaimId::from_uuid(claim),
+        ClaimId::from_uuid(retracted_by),
+        "retract_claim",
+        &params.reason,
+    )
+    .await
+    .map_err(|e| retract_refusal(claim, e))?;
+
+    let trigger = CascadeTrigger::new(
+        CascadeCause::Retraction,
+        Some(actor),
+        auth.map(OauthPrincipal::from),
+        claim,
+        Some(retracted_by),
+    );
+    let (mut session, deferred) = admin_session_or_deferral(server, &mut tx, &trigger).await?;
+    tx.commit().await.map_err(internal_error)?;
+
+    // THE CASCADE, with administrative authority on the maintenance
+    // connection: the BBAs it invalidates are other writers'. Best-effort and
+    // audited, filtered to the caller, as for a supersession.
+    let (cascade, belief_cascade) = match (session.as_mut(), deferred) {
+        (Some(session), _) => {
+            let (conn, v) = session.split();
+            admin_cascade::apply_after_retraction(conn, v, viewer, &trigger, claim, retracted_by)
+                .await
+        }
+        (None, status) => (status, CascadeReport::default()),
+    };
+
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        serde_json::to_string_pretty(&serde_json::json!({
+            "retracted_id": act.retracted,
+            "retracted_by": act.retracted_by,
+            "edge_id": act.edge_id,
+            "mode": "retraction",
+            "reason": params.reason,
+            "cascade": cascade,
+            "belief_cascade": belief_cascade,
+        }))
+        .map_err(internal_error)?,
+    )]))
+}
+
+/// The longest `reason` `retract_claim` records, in bytes (the HTTP twin's
+/// bound for a supersession reason).
+const MAX_RETRACT_REASON_LENGTH: usize = 32_768;
+
+/// The answer `retract_claim` gives when the database refuses its act on
+/// `claim`: row security's uncoded `42501` (the stamp does not write the
+/// claim's owning group) in the HTTP route's words
+/// ([`SUPERSEDE_GROUP_WRITE_REFUSED`]); a missing or unreadable claim as not
+/// found; the act's own designed refusals (FA04, a retired claim, a retired
+/// retraction) as the caller's `INVALID_REQUEST` with their text; anything
+/// else through [`crate::errors::db_caller_error`].
+fn retract_refusal(claim: uuid::Uuid, e: epigraph_db::DbError) -> McpError {
+    match admin_cascade::supersede_act_refusal(&e) {
+        ClaimActRefusal::NotWriter => {
+            tracing::warn!(
+                target: "tenancy.scoped_write",
+                tool = "retract_claim",
+                claim = %claim,
+                error = %e,
+                "the database refused the retraction"
+            );
+            caller_denial(SUPERSEDE_GROUP_WRITE_REFUSED.to_string())
+        }
+        _ => match e {
+            epigraph_db::DbError::NotFound { id, .. } => {
+                invalid_params(format!("claim {id} not found"))
+            }
+            epigraph_db::DbError::Refused { message, .. } => caller_denial(message),
+            other => crate::errors::db_caller_error(other),
+        },
+    }
 }
 
 /// The gate `mark_duplicate` applies before it writes `dup` onto `canon`,
@@ -711,44 +932,7 @@ pub(crate) async fn mark_duplicates_onto(
         .await?;
     }
     let n = dups.len();
-    let rolled_back = |e: epigraph_db::DbError| -> McpError {
-        let mut err = match e {
-            // A source another writer changed (or removed) since the gates,
-            // or a malformed pair: the caller's to re-read, not a fault to
-            // retry blindly.
-            epigraph_db::DbError::Refused {
-                kind: epigraph_db::RefusalKind::State | epigraph_db::RefusalKind::Input,
-                message,
-            } => invalid_params(message),
-            e @ epigraph_db::DbError::NotFound { .. } => invalid_params(e.to_string()),
-            // A denial of the caller's authority the gates do not predict
-            // (the act's FA04 / FA07 refusals, a row-security refusal): the
-            // denial class, as `db_caller_error` answers it on every write
-            // tool, not a server fault an agent would retry.
-            epigraph_db::DbError::Refused {
-                kind: epigraph_db::RefusalKind::Authority,
-                message,
-            } => McpError {
-                code: rmcp::model::ErrorCode::INVALID_REQUEST,
-                message: message.into(),
-                data: None,
-            },
-            other
-                if matches!(other, epigraph_db::DbError::WriteRefused { .. })
-                    || other.is_write_authority_refusal() =>
-            {
-                crate::errors::db_caller_error(other)
-            }
-            other => internal_error(other),
-        };
-        err.message = format!(
-            "{} (no source was marked: the {n} marks are one transaction, and this refusal \
-             rolled it back)",
-            err.message
-        )
-        .into();
-        err
-    };
+    let rolled_back = |e: epigraph_db::DbError| dedup_rollback_error(n, e);
 
     // 3. Lock and re-check every duplicate, then every act.
     ClaimRepository::lock_dedup_sources_conn(&mut tx, dups, canon)
@@ -1136,10 +1320,8 @@ pub(crate) async fn unmark_duplicate_expecting(
     // No administrative connection: refuse before anything is written.
     let mut session = crate::maintenance::admin_cascade_session(server)
         .await
-        .map_err(|reason| McpError {
-            code: rmcp::model::ErrorCode::INVALID_REQUEST,
-            message: format!("{UNMARK_NEEDS_ADMIN_CONNECTION} ({reason})").into(),
-            data: None,
+        .map_err(|reason| {
+            crate::errors::denied(format!("{UNMARK_NEEDS_ADMIN_CONNECTION} ({reason})"))
         })?;
 
     let trigger = CascadeTrigger::new(
@@ -1222,6 +1404,61 @@ mod tests {
         ));
         assert_eq!(failed.code, ErrorCode::INTERNAL_ERROR, "{failed:?}");
         assert!(!failed.message.contains("lock timeout"), "{failed:?}");
+    }
+
+    /// A refusal that rolls back `mark_duplicates_onto`'s transaction names
+    /// its class in `data.kind` (backlog 63e7fa8d): a source
+    /// another writer changed (`State`) is `conflict`, as `errors::refused`
+    /// names it on every other tool, while the JSON-RPC code stays
+    /// `INVALID_PARAMS`; a malformed pair stays `invalid`; an authority
+    /// refusal stays the `forbidden` denial. Every message says the batch was
+    /// rolled back.
+    ///
+    /// Red before: the `State` row answered `{"kind": "invalid"}`.
+    #[test]
+    fn a_rolled_back_dedup_names_its_refusal_class() {
+        use super::dedup_rollback_error;
+        use epigraph_db::DbError;
+        use serde_json::json;
+        let rows = [
+            (
+                RefusalKind::State,
+                "mark_duplicate: source s is not current; refusing",
+                ErrorCode::INVALID_PARAMS,
+                json!({ "kind": "conflict", "code": null }),
+            ),
+            (
+                RefusalKind::Input,
+                "mark_duplicate: a claim cannot duplicate itself",
+                ErrorCode::INVALID_PARAMS,
+                json!({ "kind": "invalid", "code": null }),
+            ),
+            (
+                RefusalKind::Authority,
+                "FA04: canonical c is not public and this session cannot write it",
+                ErrorCode::INVALID_REQUEST,
+                json!({ "kind": "forbidden", "code": "FA04" }),
+            ),
+        ];
+        for (kind, message, code, data) in rows {
+            let got = dedup_rollback_error(
+                2,
+                DbError::Refused {
+                    kind,
+                    message: message.to_string(),
+                },
+            );
+            assert_eq!(got.code, code, "{kind:?}");
+            assert_eq!(
+                got.message,
+                format!(
+                    "{message} (no source was marked: the 2 marks are one transaction, and \
+                     this refusal rolled it back)"
+                ),
+                "{kind:?}"
+            );
+            assert_eq!(got.data, Some(data), "{kind:?}");
+        }
     }
 
     /// The supersede refusal mappers, pinned byte for byte by refusal kind
@@ -1357,7 +1594,21 @@ mod tests {
                 let got = supersede_refusal(c, e);
                 assert_eq!(got.code, code, "{row}: {got:?}");
                 assert_eq!(got.message, message, "{row}");
-                assert_eq!(got.data, None, "{row}");
+                // No designed body: only the kind (a denial, or a fault) and
+                // the message's refusal code (backlog 63e7fa8d).
+                let kind = if code == ErrorCode::INVALID_REQUEST {
+                    "forbidden"
+                } else {
+                    "internal"
+                };
+                assert_eq!(
+                    got.data,
+                    Some(serde_json::json!({
+                        "kind": kind,
+                        "code": crate::errors::refusal_code(&message),
+                    })),
+                    "{row}"
+                );
             }
 
             // An uncoded fault on another SQLSTATE stays a redacted fault.

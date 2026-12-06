@@ -57,6 +57,7 @@
 //!
 //! All migrations are in `/migrations/` and should be run with `sqlx migrate run`.
 
+pub mod authored_act;
 pub mod bba_write_outcome;
 pub mod errors;
 pub mod label_validation;
@@ -76,6 +77,10 @@ pub mod visibility;
 // it, and it re-exported `COARSE_EDGE_TYPES` from `repos::structural` purely to
 // keep that module path resolving. The constant is unaffected and is exported
 // below from where PR-08 actually put it.
+pub use authored_act::{
+    authored_act_only_refusal, is_act_only_authored, AUTHORED_ACT_ONLY_CODE,
+    AUTHORED_ACT_ONLY_REFUSAL, AUTHORED_RELATIONSHIP,
+};
 pub use errors::{
     DbError, RefusalKind, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED,
     PERSONAL_GROUP_NOT_OWNED, PERSONAL_MEMBERSHIP_REVOKED, ROLE_HOLDER_REQUIRED,
@@ -87,10 +92,11 @@ pub use pool::{
     apply_statement_timeout, assert_maintenance_privilege, create_pool, create_pool_from_options,
     create_pool_with_options, maintenance_database_url, maintenance_verdict,
     probe_maintenance_privilege, probe_maintenance_privilege_conn,
-    request_unit_maintenance_dsn_check, resolve_maintenance_url, MaintenanceConn,
-    MaintenanceDsnSource, MaintenancePrivilege, MaintenanceSession, MaintenanceVerdict, ScopedConn,
-    ScopedPool, ScopedPoolOptions, ScopedRead, ScopedTx, SessionGucMode, ACCESS_RECORDER_GUC,
-    MAINTENANCE_DATABASE_URL, MAINTENANCE_SURFACE_NOT_SERVED, REQUEST_UNIT_HOLDS_MAINTENANCE_DSN,
+    request_unit_maintenance_dsn_check, resolve_maintenance_url, stamp_borrow_actor,
+    MaintenanceConn, MaintenanceDsnSource, MaintenancePrivilege, MaintenanceSession,
+    MaintenanceVerdict, ScopedConn, ScopedPool, ScopedPoolOptions, ScopedRead, ScopedTx,
+    SessionGucMode, ACCESS_RECORDER_GUC, BORROW_ACTOR_GUC, MAINTENANCE_DATABASE_URL,
+    MAINTENANCE_SURFACE_NOT_SERVED, REQUEST_UNIT_HOLDS_MAINTENANCE_DSN,
 };
 pub use refusal_codes::{
     caller_refusal_code, supersede_refusal_code, CALLER_REFUSAL_CODES, SUPERSEDE_REFUSAL_CODES,
@@ -159,7 +165,7 @@ pub use repos::{
     ProvenanceEdge, ProvenanceLogRow, ProvenanceNode, ProvenanceRepository,
     ReasoningTraceRepository, RecallEventRepository, RecallEventRow, RefreshCheck,
     RefreshRevokeReason, RefreshRotateOutcome, RefreshTokenRepository, RefreshTokenRow,
-    ReporterStanding, ResolvedStep, RetiredLinkOutcome, RevokeOutcome,
+    ReporterStanding, ResolvedStep, RetiredLinkOutcome, Retraction, RevokeOutcome,
     RevokedAccessTokenRepository, RoleAgentRunGate, RotateOutcome, ScopedBeliefRepository,
     ScoredHierarchicalWorkflowRow, SecurityEventRepository, SecurityEventRow, SemanticFlatPage,
     SemanticSelectedClaim, SheafRepository, SortDirection, StructuralRepository, SupersedeActor,
@@ -169,22 +175,24 @@ pub use repos::{
     WorkflowExecutionRepository, WorkflowExecutionRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
     WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository, DEDUP_IDENTITY_KEY_RESERVED,
     DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
-    EXPANSION_RELATIONSHIPS, PRUNABLE_EVENT_TYPES, RESERVED_EDGE_PROPERTIES,
-    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_TOOLS,
+    EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM, PRUNABLE_EVENT_TYPES,
+    RESERVED_EDGE_PROPERTIES, RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP,
+    RETRACTION_PROPERTY, SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING,
+    SUPERSEDE_ACT_TOOLS,
 };
 pub use repos::{
     create_ingest_written_edge_if_absent_conn, credited_agent_end, ingest_only_edge_refusal,
     ingest_written, ingest_written_by_sql, ingest_written_edge_sql, is_agent_attribution,
-    same_ingest_sql, staged_provenance_refusal_sql, without_ingest_marker, ClaimIngestRecord,
-    ClaimIngestRepository, ClaimIngests, CreditedEnd, AGENT_ATTRIBUTION_REFUSAL,
-    AGENT_SOURCE_AUTHORSHIP, AGENT_TARGET_AUTHORSHIP, CREATED_CLAIM_PROPERTY, INGESTED_BY_PROPERTY,
-    INGEST_ONLY_REFUSAL, INGEST_RECORD_KEYS_RESERVED, INGEST_RECORD_RELATIONSHIP,
-    INGEST_WRITTEN_BY_FIELD, INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY,
-    INGEST_WRITTEN_SETTING, INGEST_WRITTEN_SHAPES, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
+    same_ingest_sql, without_ingest_marker, ClaimIngestRecord, ClaimIngestRepository, ClaimIngests,
+    CreditedEnd, AGENT_ATTRIBUTION_REFUSAL, AGENT_SOURCE_AUTHORSHIP, AGENT_TARGET_AUTHORSHIP,
+    CREATED_CLAIM_PROPERTY, INGESTED_BY_PROPERTY, INGEST_AUTHORSHIP_SETTING, INGEST_ONLY_REFUSAL,
+    INGEST_RECORD_KEYS_RESERVED, INGEST_RECORD_RELATIONSHIP, INGEST_WRITTEN_BY_FIELD,
+    INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING,
+    INGEST_WRITTEN_SHAPES, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
 pub use repos::{
-    preview_refusal, ChoiceResolution, DefaultGroupSetting, ResolvedWriteDecl, TeamWriteGrant,
-    VisibilityActOutcome, WriteTenancyReport,
+    preview_refusal, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
+    ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
 };
 pub use repos::{
     record_standing_refusal, AssertedCredential, CeremonyTicket, Confirmation, ElevationCeremony,
@@ -197,7 +205,10 @@ pub use repos::{
 };
 pub use repos::{AtomicityScreenRepository, ScreenPopulation, ScreenRow};
 pub use repos::{AuthorNaming, AuthorNamingFacts};
-pub use repos::{CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, VerifiedPasskey};
+pub use repos::{
+    CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, PendingEnrollment, VerifiedPasskey,
+};
+pub use repos::{ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND};
 pub use repos::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use repos::{CountersignDecision, CountersignRepository, CountersignedRow};
 pub use repos::{
@@ -211,7 +222,7 @@ pub use repos::{
 pub use repos::{RoleAssignmentRepository, RoleAssignmentRow};
 pub use repos::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use repos::{CLIENT_ALLOWLIST_BINDING, HUMAN_OPERATOR_BINDING, LIVE_LINK_BINDING};
-pub use repos::{INGEST_AUTHORS_PROPERTY, MAX_RECORDED_AUTHORS};
+pub use repos::{INGEST_AUTHORS_PROPERTY, INGEST_RECORD_SETTING, MAX_RECORDED_AUTHORS};
 // The Atlas layout reads and the operator build (migration 197).
 pub use repos::AtlasLayoutRepository;
 pub use repos::AtlasMapRepository;
@@ -254,10 +265,11 @@ pub use repos::conflict_density::{
 pub use repos::context::ContextRow;
 pub use repos::divergence::DivergenceRow;
 pub use repos::edge::{
-    AttributedClaimRow, BbaCleanup, ClaimLinkRow, EdgeRefusal, EdgeRow, EdgeWithdrawal,
-    SymmetricEdgeUpsert, WithdrawnEdgeBbas, EDGE_MOVES_BELIEF_SQL, EDGE_RETRACT_DEFERRAL_REASON,
-    EPISTEMIC_RELATIONSHIPS, MOVES_BELIEF_PROPERTY, PAIR_UNIQUE_RELATIONSHIPS,
-    SHIFTED_TO_PAIR_INDEX, SHIFTED_TO_PAIR_REFUSAL,
+    AttributedClaimRow, AuthoredWriteTelemetry, BbaCleanup, ClaimDependentRow, ClaimLinkRow,
+    EdgeRefusal, EdgeRow, EdgeWithdrawal, SymmetricEdgeUpsert, WithdrawnEdgeBbas,
+    EDGE_MOVES_BELIEF_SQL, EDGE_RETRACT_DEFERRAL_REASON, EPISTEMIC_RELATIONSHIPS,
+    MOVES_BELIEF_PROPERTY, PAIR_UNIQUE_RELATIONSHIPS, SHIFTED_TO_PAIR_INDEX,
+    SHIFTED_TO_PAIR_REFUSAL,
 };
 pub use repos::factor::{BpMessageRow, FactorRow};
 pub use repos::frame::{ClaimFrameRow, FrameRow};

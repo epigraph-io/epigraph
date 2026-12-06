@@ -534,20 +534,25 @@ impl FrameRepository {
     ///
     /// # Errors
     /// As [`Self::set_property`], without the key refusal.
+    ///
+    /// Takes a connection, not a pool, so a caller can write the object in
+    /// the same transaction as its other statements (the operator verb checks
+    /// in that transaction that migration 404's trigger queued the frame's
+    /// recompute).
     #[doc(hidden)]
-    #[instrument(skip(pool, overrides))]
+    #[instrument(skip(conn, overrides))]
     pub async fn set_validated_belief_profile(
-        pool: &PgPool,
+        conn: &mut sqlx::PgConnection,
         frame_id: Uuid,
         overrides: &serde_json::Value,
     ) -> Result<(), DbError> {
-        Self::write_property(pool, frame_id, Self::BELIEF_PROFILE_KEY, overrides).await
+        Self::write_property(conn, frame_id, Self::BELIEF_PROFILE_KEY, overrides).await
     }
 
     /// The one `frames.properties` single-key write behind
     /// [`Self::set_property`] and [`Self::set_validated_belief_profile`].
-    async fn write_property(
-        pool: &PgPool,
+    async fn write_property<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         frame_id: Uuid,
         key: &str,
         value: &serde_json::Value,
@@ -568,7 +573,7 @@ impl FrameRepository {
         .bind(frame_id)
         .bind(key)
         .bind(value)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
         if counts == (0, 0) {
             return Err(DbError::NotFound {

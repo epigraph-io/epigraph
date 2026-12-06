@@ -1213,6 +1213,106 @@ async fn a_commit_missing_a_tcb_member_is_refused_and_seals_nothing(pool: PgPool
     assert_eq!(ciphertext_rows, 0);
 }
 
+/// Backlog e06b0444: a frozen item another group came to own after the plan
+/// was applied is neither served by the manifest nor sealed by a commit.
+///
+/// The re-own is the real one a second group's restrict apply performs
+/// (`restrict_claims_conn` moves a row whatever group holds it). Before this,
+/// the manifest served that group's plaintext to the plan group's admin, and
+/// the commit sealed it under the plan group's key (the maintenance
+/// connection passes 232's owner binding). The claim the plan group still
+/// owns is the calibration: it is served, and it seals once the foreign
+/// item is left out of the commit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_frozen_item_another_group_now_owns_is_neither_served_nor_sealed(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let kept_text = "a subject the plan group still owns";
+    let moved_text = "a subject another group's restrict took after the apply";
+    let kept = seed_subject(&pool, &world, kept_text).await;
+    let moved = seed_subject(&pool, &world, moved_text).await;
+    let plan = applied_seal_plan(&pool, &world, &[kept, moved]).await;
+
+    let before = fetch_seal_manifest(&pool, &world, plan)
+        .await
+        .expect("seal manifest");
+    let mut served: Vec<Uuid> = before.items.iter().map(|i| i.claim_id).collect();
+    served.sort();
+    let mut both = vec![kept, moved];
+    both.sort();
+    assert_eq!(
+        served, both,
+        "CALIBRATION: while the plan group owns both, both are served"
+    );
+    let stale_body = seal_body(&before).await;
+
+    let (_other_actor, other_group) =
+        viewer_fixture::seed_agent_with_group(&pool, "e06b-other").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let moved_rows =
+        epigraph_db::repos::privatization::PrivatizationRepository::restrict_claims_conn(
+            &mut conn,
+            &[moved],
+            other_group,
+        )
+        .await
+        .expect("another group's restrict apply");
+    drop(conn);
+    assert_eq!(moved_rows, vec![moved], "PREMISE: the re-own moved the row");
+
+    let after = fetch_seal_manifest(&pool, &world, plan)
+        .await
+        .expect("seal manifest after the re-own");
+    let served: Vec<Uuid> = after.items.iter().map(|i| i.claim_id).collect();
+    assert_eq!(
+        served,
+        vec![kept],
+        "the manifest must not serve a claim the plan's target group no longer owns"
+    );
+    assert!(
+        after
+            .items
+            .iter()
+            .all(|i| i.content != moved_text && i.versions.iter().all(|v| v.content != moved_text)),
+        "the re-owned claim's plaintext must not be served"
+    );
+
+    let err = post_seal_commit(&pool, &world, plan, stale_body)
+        .await
+        .expect_err("a commit naming a claim another group owns must be refused");
+    assert!(
+        matches!(&err, ApiError::Conflict { reason } if reason.contains("not owned by the sealing group")),
+        "expected a 409 naming the owner, got {err:?}"
+    );
+    let ciphertext_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM claim_encryption WHERE claim_id = ANY($1)")
+            .bind(&both)
+            .fetch_one(&pool)
+            .await
+            .expect("count ciphertext rows");
+    assert_eq!(
+        ciphertext_rows, 0,
+        "a refused commit seals nothing, the plan group's claim included"
+    );
+    let moved_content: String = sqlx::query_scalar("SELECT content FROM claims WHERE id = $1")
+        .bind(moved)
+        .fetch_one(&pool)
+        .await
+        .expect("read the re-owned claim");
+    assert_eq!(
+        moved_content, moved_text,
+        "the re-owned claim keeps its plaintext"
+    );
+
+    // CONTROL: the commit the fresh manifest describes seals the plan group's
+    // own claim.
+    let body = seal_body(&after).await;
+    let done = post_seal_commit(&pool, &world, plan, body)
+        .await
+        .expect("a commit of the plan group's own claim seals");
+    assert_eq!(done.committed, 1);
+}
+
 /// A stale manifest digest is a 409, and it is stale because the TCB GREW.
 ///
 /// This is the whole reason the digest is recomputed from the database rather
