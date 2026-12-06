@@ -291,11 +291,13 @@ never as primary, and moves to `paper.authors` once it confirms with
 
 `replaces {id, display_name}` (the replaced author) is shown on the replacing
 author's entry to a privileged session only (maintenance, or an elevated
-admin), like `replaces_author` on the edge itself: it ties the replacing
-agent to the replaced name-derived node's name, so showing it to a reader
-the person is not named to would name an unnamed person. It is withheld from
+admin), like `replaces_author` on the edge itself: the edge key ties the
+replacing agent to the replaced name-derived node's name. It is withheld from
 every other reader, whoever the replacing author is, so its absence marks no
-one.
+one. Withholding the field does not hide that a replacement happened: the
+replacing author's `position` and its place among the primary authors are
+shown to every reader who can read the claim, as the replacement's retracted
+and added edges were before.
 
 A `replaces_author` naming an author whose edge is still in force, an
 author the record never named, or an author whose edge was retracted after

@@ -627,7 +627,9 @@ impl AuthoredByRepository {
         // node's name, so, as on the edge itself, only a privileged session
         // is shown it (`AgentDisclosureRepository::redact_authored_edges`;
         // never per agent, so its absence marks no one). Every other reader
-        // still sees the replacing author in the replaced one's place.
+        // still sees the replacing author in the replaced one's place, so
+        // its position can still tell a reader of the record whom it
+        // replaced: the gate withholds the edge key, not the replacement.
         if !replaced_by.is_empty()
             && !crate::repos::agent_disclosure::AgentDisclosureRepository::session_is_privileged(
                 &mut *conn,
