@@ -416,6 +416,7 @@ async fn ingest_workflow_refuses_a_step_confidence_outside_the_unit_interval(poo
                 extraction: workflow_extraction(&name, v),
                 tenancy: Some(tenancy),
                 embed: Some(false),
+                force_new: None,
             },
             None,
         )
