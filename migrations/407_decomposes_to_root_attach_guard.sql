@@ -45,13 +45,23 @@
 --     the parents EVERY reader can see. A private in-edge does not count even
 --     when the writer can read it: a reader who cannot would see the target
 --     as a root whose only parent is the new one, which is the attack;
---   * the session does not write the target's owner group
---     (115's caller-bound `epigraph_session_writes_node(id, 'claim')`).
+--   * the session does not write the target's owner group, by the same
+--     arms the edges row security admits an INSERT with: the session's own
+--     write set (115's caller-bound `epigraph_session_writes_node(id,
+--     'claim')`, `epigraph_writable_groups()`, as `edges_tenancy`'s WITH
+--     CHECK), or, on an INSERT by the application role, the operator teams
+--     392 lets an operated agent write through its live human operator's
+--     writer membership (`epigraph_session_operator_teams(NULL)`, the call
+--     `edges_operator_team_insert` makes). That arm is not credited on an
+--     UPDATE: 392 grants no edge UPDATE, and 117's `edges_update_owner`
+--     asks the session's own write set only.
 --
 -- So a writer may still decompose its own claim into new atoms it wrote (the
 -- atoms are its group's), attach anything under a node that already has a
--- public parent, and attach above a root of a group it writes. A writer of
--- the root's group is the one who may change what the tree is.
+-- public parent, and attach above a root of a group it writes, directly or
+-- through its operator's team membership. A writer of the root's group is
+-- the one who may change what the tree is; an operated agent whose operator
+-- does not write that group is refused.
 --
 -- INVOKER, no definer probe: the probe reads only public rows, which every
 -- session reads, so its answer does not depend on who asks, and it discloses
@@ -76,10 +86,12 @@
 -- Shape: plpgsql, SECURITY INVOKER, `SET search_path = pg_catalog, pg_temp`
 -- (271's rule for trigger functions), every relation and function
 -- schema-qualified. EXECUTE revoked from PUBLIC (a trigger function needs
--- none to fire). It calls `epigraph_session_writes_node`, EXECUTE-granted to
--- `epigraph_app` and `epigraph_maintenance` by 115, only after the privilege
--- and root tests, so no other role reaches it unless that role writes a
--- decomposes_to edge onto a root without privilege.
+-- none to fire). It calls `epigraph_session_writes_node` (EXECUTE-granted to
+-- `epigraph_app` and `epigraph_maintenance` by 115) and, for a member of
+-- `epigraph_app` only, `epigraph_session_operator_teams` (granted to the same
+-- two roles by 392), only after the privilege and root tests, so no other
+-- role reaches them unless that role writes a decomposes_to edge onto a root
+-- without privilege.
 --
 -- The application reads DCR01 through `epigraph_db::refusal_codes`
 -- (`DECOMPOSES_TO_ROOT_ATTACH_REFUSED`): `From<sqlx::Error>` answers it as
@@ -87,13 +99,14 @@
 -- text. `decompose_claims` skips and reports the one atom it refuses.
 --
 -- ===================================================================
--- DEPLOY: the pre-deploy breakdown of backlog bf139ec8 was recorded on the
--- item on 2026-12-06: over a 14-day sample of decomposes_to writes, none
--- met the refusal conditions (every cross-group attach came from a session
--- that writes the target's group, and none targeted a world-owned root), so
--- the expected refusal rate on the observed workload is about zero. Where it
--- does refuse, `decompose_claims` and the document walk skip and report the
--- one edge instead of failing the run.
+-- DEPLOY: the pre-deploy breakdown of backlog bf139ec8 is recorded on the
+-- item: the measured cross-group decomposes_to workload is dominated by
+-- operated agents writing into their operator's teams through the
+-- operator's writer membership, not through a membership of their own. The
+-- guard credits that inherited membership exactly as the edges row security
+-- does (section 2), so that workload is not refused. Where it does refuse,
+-- `decompose_claims` and the document walk skip and report the one edge
+-- instead of failing the run.
 -- No binary depends on it; a binary built without the DCR01 registry entry
 -- answers the refusal as the redacted 500.
 --
@@ -148,6 +161,18 @@ BEGIN
         RETURN NEW;
     END IF;
     IF public.epigraph_session_writes_node(NEW.target_id, 'claim') THEN
+        RETURN NEW;
+    END IF;
+    -- 392's inherited arm, as `edges_operator_team_insert` admits it: an
+    -- INSERT by the application role onto a claim of a team the session's
+    -- live human operator writes.
+    IF TG_OP = 'INSERT'
+       AND pg_catalog.pg_has_role(current_user, 'epigraph_app', 'USAGE')
+       AND EXISTS (SELECT 1
+                     FROM public.claims c
+                    WHERE c.id = NEW.target_id
+                      AND c.owner_group_id = ANY (
+                          public.epigraph_session_operator_teams(NULL::text[]))) THEN
         RETURN NEW;
     END IF;
     RAISE EXCEPTION 'DCR01: a decomposes_to edge may not attach above a claim that is the '
