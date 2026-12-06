@@ -2190,7 +2190,11 @@ async fn a_delegate_owns_but_cannot_write_its_operators_claim_in_a_group_it_does
         state_before,
         "{verb}: the claim is unchanged"
     );
-    assert_eq!(row_counts(&pool).await, counts_before, "{verb}: nothing written");
+    assert_eq!(
+        row_counts(&pool).await,
+        counts_before,
+        "{verb}: nothing written"
+    );
 
     // The label verbs: admitted through the operator-team arm; only the
     // claim's labels move.
