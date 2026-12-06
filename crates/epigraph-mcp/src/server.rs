@@ -3200,7 +3200,7 @@ impl ServerHandler for EpiGraphMcpFull {
                         ToolCaller::of(is_http_call, auth_owned.as_ref()),
                     )
                     .await;
-                    return Err(err);
+                    return Err(crate::errors::with_kind(err));
                 }
             };
         // THE CHECK CHOKEPOINT's switch (elevation plan EL-10): whether the
@@ -3233,7 +3233,9 @@ impl ServerHandler for EpiGraphMcpFull {
         let elevated = if tools::elevation::acts_on_the_elevation(&request.name) {
             None
         } else {
-            self.elevation_at_dispatch(auth_owned.as_mut()).await?
+            self.elevation_at_dispatch(auth_owned.as_mut())
+                .await
+                .map_err(crate::errors::with_kind)?
         };
         if let (Some(viewer), Some(auth)) = (elevated.as_ref(), auth_owned.as_mut()) {
             auth.elevation = viewer.elevation().map(|e| epigraph_auth::ElevationRef {
@@ -3358,7 +3360,7 @@ impl ServerHandler for EpiGraphMcpFull {
                     ToolCaller::of(is_http_call, auth_owned.as_ref()),
                 )
                 .await;
-                return Err(err);
+                return Err(crate::errors::with_kind(err));
             }
             // An elevated request is read-only: every write tool is refused
             // here, before dispatch (elevation plan §1.4).
@@ -3371,7 +3373,7 @@ impl ServerHandler for EpiGraphMcpFull {
                     ToolCaller::of(is_http_call, auth_owned.as_ref()),
                 )
                 .await;
-                return Err(err);
+                return Err(crate::errors::with_kind(err));
             }
             // An HTTP listener must never serve as an operator-linked signer
             // (migration 107): it authors every caller's claims as this one
@@ -3388,7 +3390,7 @@ impl ServerHandler for EpiGraphMcpFull {
                     ToolCaller::of(is_http_call, auth_owned.as_ref()),
                 )
                 .await;
-                return Err(err);
+                return Err(crate::errors::with_kind(err));
             }
         }
 
@@ -3460,7 +3462,7 @@ impl ServerHandler for EpiGraphMcpFull {
             self.tool_router.call(tcc),
         )
         .await;
-        match (elevated, recording) {
+        let answer = match (elevated, recording) {
             (Some(viewer), Some((tool, arguments, jti))) => {
                 // An elevated call is recorded from its COMPLETE result. rmcp
                 // 3.x lets a tool answer with an intermediate result instead
@@ -3488,7 +3490,13 @@ impl ServerHandler for EpiGraphMcpFull {
                 .map(rmcp::model::CallToolResponse::from)
             }
             _ => result,
-        }
+        };
+        // Every kernel tool error leaves with its kind in `data` (backlog
+        // 63e7fa8d): a helper in `errors` has set it already; this names it
+        // for an error built elsewhere (rmcp's argument refusal, a tool's own
+        // `data` body). A federated answer returned above and is not touched:
+        // a downstream's refusal reaches the caller unchanged.
+        answer.map_err(crate::errors::with_kind)
     }
 
     async fn list_tools(
