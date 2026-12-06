@@ -16,6 +16,15 @@ downstream product's federated tool.
   `crates/epigraph-service/src/catalog.rs` (a coverage test fails until you
   do). `epigraph-mcp/src/scope_map.rs` only re-exports that table and holds
   the coverage tests; do not add a table there.
+- **Where a kernel tool's logic goes** → the `#[tool_router]` method stays a
+  thin wrapper. Logic another front end also needs goes into
+  `epigraph-service` ("Crate layering" below), never into `epigraph-mcp` for
+  the others to import. A workflow plan's persistence belongs to
+  `epigraph-ingest-executor`; document ingest orchestration belongs to
+  `epigraph-service` (`ds_auto` is there; the document walk still lives in
+  `epigraph-mcp/src/tools/ingestion.rs` until backlog 15f37caf moves it), so
+  a new ingest tool reuses that walk rather than adding another. Each
+  crate's doc, "Plan ownership", states its half.
 - **Downstream product** → run a separate `rmcp` server on loopback
   streamable-HTTP and mount it via `EPIGRAPH_MCP_EXTENSIONS`. See
   `epigraph-mcp/src/federation/` and
