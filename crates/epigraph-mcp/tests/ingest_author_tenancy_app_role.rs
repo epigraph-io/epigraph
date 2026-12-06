@@ -209,7 +209,10 @@ async fn a_private_ingests_author_is_invisible_to_a_stranger(pool: PgPool) {
     let own = card(&pool, &server, member, node)
         .await
         .expect("member's card");
-    assert_eq!(own["id"], node.to_string(), "{own}");
+    assert_eq!(
+        own["kind"], "ingest_author",
+        "the member's card reads the group's node as an ingest author: {own}"
+    );
 
     let seen = found(&pool, &server, stranger, name).await;
     assert!(

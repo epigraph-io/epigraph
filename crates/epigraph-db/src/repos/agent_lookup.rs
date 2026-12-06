@@ -835,11 +835,15 @@ impl AgentLookupRepository {
         //    reverse binding, roles and attachments are all withheld below,
         //    and its name is the `oauth:<client row id>` placeholder
         //    (migration 322), so its card reads as a nameless service
-        //    principal's (operator ruling C7).
+        //    principal's (operator ruling C7). The key the name evidence is
+        //    tested against is a group author node's scoped name key
+        //    (migration 405: its `public_key` is a random non-verifier, so the
+        //    public node of the name keeps the name's key); the row is read
+        //    under `agents_identity`, so only its group's members see it.
         let sql = format!(
             "SELECT a.id, CASE WHEN d_a.named THEN a.display_name \
                                ELSE public.epigraph_unnamed_agent_name(a.id) END AS display_name, \
-                    a.created_at, a.public_key, \
+                    a.created_at, COALESCE(a.scoped_name_key, a.public_key), \
                     COALESCE(a.agent_type = 'role', false) AS is_role_node, \
                     EXISTS (SELECT 1 FROM public.system_agents sa WHERE sa.agent_id = a.id) \
                         AS is_system, \
