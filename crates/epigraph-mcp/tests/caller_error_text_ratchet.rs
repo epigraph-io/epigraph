@@ -458,9 +458,11 @@ const SERVICE_MESSAGE_FIELD_EXEMPT: &[(&str, &str)] = &[(
 const SERVICE_ALLOWED: &[(&str, &[&str], &str)] = &[
     (
         "errors.rs",
-        &[r#"format!("invalid UUID: {e}")"#],
+        &[r#"format!("invalid UUID: {e}")"#, "e.to_string()"],
         "parse_uuid's `invalid UUID: {e}` (backlog 36c354e5; the MCP crate's errors::parse_uuid \
-         now answers with it): `e` is uuid's parse error, which renders the caller's own input",
+         now answers with it): `e` is uuid's parse error, which renders the caller's own input; \
+         unit_interval's `e.to_string()` (backlog 41cd11dd): `e` is epigraph_core's \
+         UnitIntervalError, which renders only the parameter's name and the caller's own value",
     ),
     (
         "ingest.rs",

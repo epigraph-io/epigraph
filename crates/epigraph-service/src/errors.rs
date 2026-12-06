@@ -189,6 +189,20 @@ pub fn parse_uuid(s: &str) -> Result<uuid::Uuid, ServiceError> {
     uuid::Uuid::parse_str(s).map_err(|e| ServiceError::InvalidParams(format!("invalid UUID: {e}")))
 }
 
+/// A caller's `v` for parameter `name` when it is in `[0.0, 1.0]`, else
+/// [`ServiceError::InvalidParams`] naming both: a strength or confidence the
+/// caller sent is refused, never clamped (backlog 41cd11dd). The text is
+/// `epigraph_core::validate_unit_interval`'s, which the MCP crate's
+/// `errors::unit_interval` and the REST routes answer with too.
+///
+/// # Errors
+/// [`ServiceError::InvalidParams`] when `v` is outside `[0.0, 1.0]`, `NaN` or
+/// infinite.
+pub fn unit_interval(name: &str, v: f64) -> Result<f64, ServiceError> {
+    epigraph_core::validate_unit_interval(name, v)
+        .map_err(|e| ServiceError::InvalidParams(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

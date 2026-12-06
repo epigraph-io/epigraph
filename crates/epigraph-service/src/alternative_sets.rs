@@ -108,9 +108,7 @@ pub async fn scan_suggestions(
 ) -> Result<SuggestAlternativeSetsResponse, ServiceError> {
     // Refused, not clamped (backlog 41cd11dd): the MCP tool and its HTTP twin
     // answer the same INVALID_PARAMS text naming the field.
-    let min_strength =
-        epigraph_core::validate_unit_interval("min_pair_strength", params.min_pair_strength)
-            .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
+    let min_strength = crate::errors::unit_interval("min_pair_strength", params.min_pair_strength)?;
     let candidates = epigraph_db::AlternativeSetRepository::scan_candidates(
         &mut *conn,
         viewer,
