@@ -6633,6 +6633,36 @@ the commit that closes it. No block is open.
   and drops the predicate; source-owned edges written in between stay their groups'). **Deploy
   order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
   database.**
+- **410**: `add_plan_member_definer` (backlog 0239f852; operator ruling 2026-12-06, option 1:
+  "delegates write executes edges only through the workflow tools, via a SECURITY DEFINER function
+  that checks live workflow authority and stamps the plan's group"). `epigraph_add_plan_member(
+  p_workflow, p_step, p_properties, p_id, p_created_at, p_digest, p_signature, p_signer,
+  p_admin_client, p_admin_jti)`, SECURITY DEFINER on `pg_catalog, pg_temp`, owned by
+  `epigraph_maintenance`, EXECUTE revoked from PUBLIC and granted to `epigraph_app`. `add_step` (MCP
+  and HTTP) writes a PUBLIC plan's `executes` edge through it ONLY when the caller does not write the
+  plan's group (since 409 the edge is that group's); otherwise the ordinary INSERT is unchanged. In
+  order: an elevated session is refused (`WFO01`); ADMISSION, re-checked in the database, by the
+  workflow gate's arms: the row's recorded submitter, the submitter's operator
+  (`epigraph_operator_of_author`), a delegate whose acting link (`epigraph_operator_actor`, after
+  107's link lock in shared mode) names either, a writer of the row's owner group (stamp and live
+  membership), or, with `p_admin_client`, 237's admin-definer predicate (an active client record
+  bound to the principal granting `claims:admin`); otherwise `WFO07` (42501); 370's `edge_write`
+  scope once armed; SHAPE (`WFO08`, 22023): the public head of its lineage in a real group, an
+  existing public claim, properties keyed only `level` / `plan_index`, the attestation all or
+  none; the INSERT binds `visibility = 'public'` and the plan's group, and a stored row that is
+  not exactly that is refused `WFO09` (42501, loud); one `workflows.plan_member_write`
+  `security_events` row names the arm. The edge is attested at INSERT by the transport's key
+  (ruling R-50): the digest and signature are computed in Rust
+  (`edge_signature::insert_plan_member_by_definer_conn`, behind
+  `EdgeRepository::create_plan_member_by_definer_signed_conn` and its in-force dedup probe) and
+  bound as passed; `edge_writer_signing_ratchet` registers the function `CallerAttested`. The
+  generic edge tools never call it. Pinned by `epigraph-db/tests/workflow_add_plan_member_410.rs`
+  (application role, each arm admitted and stamped with a verifying attestation; every caller
+  without live authority refused `WFO07` with nothing written; the shape refusals; one write per
+  membership) and, through the tools, `epigraph-api/tests/workflow_delegate_authority.rs` and
+  `workflow_pin_read_contract.rs`. Undo: `docs/runbooks/410-undo.sql` (roll the binary back first;
+  drops the function; edges it wrote stay their plan groups'). **Deploy order:** migrate, then the
+  binary. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
