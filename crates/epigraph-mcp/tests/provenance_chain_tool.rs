@@ -1,19 +1,23 @@
 //! The derivation-chain MCP surface (backlog 3216b086 / design F2): served as
-//! `get_provenance` with `shape="chain"` (backlog 20e616ce) and as
-//! `get_provenance_chain`.
+//! `get_provenance` with `shape="chain"`, and by the deprecated
+//! `get_provenance_chain` alias until it is retired (backlog 20e616ce).
 //!
 //! The repo-layer traversal contract is pinned in
 //! `epigraph-db/tests/provenance_chain_test.rs`. This test covers what those
 //! cannot see: that the tool is actually reachable, that a mixed-direction
 //! chain survives serialization, that topological order is preserved in the
-//! JSON a caller receives and that `get_provenance` shape=chain returns exactly
-//! that chain.
+//! JSON a caller receives, that `get_provenance` shape=chain returns exactly
+//! that chain, and the alias's dated forward/refuse contract.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use chrono::NaiveDate;
 use epigraph_mcp::tools::provenance::get_provenance;
-use epigraph_mcp::tools::provenance_chain::chain_response;
+use epigraph_mcp::tools::provenance_chain::{
+    chain_alias_forward, chain_alias_verdict, chain_response, retired_refusal, AliasVerdict,
+    GET_PROVENANCE_CHAIN_REFUSES_FROM,
+};
 use epigraph_mcp::types::{GetProvenanceChainParams, GetProvenanceParams};
 use rmcp::model::{CallToolResult, ErrorCode};
 use serde_json::{json, Value};
@@ -352,6 +356,57 @@ async fn get_provenance_refuses_an_unknown_shape_and_relationships_with_bundle(p
     assert!(bundle.get("entities").is_some(), "{bundle}");
 }
 
+/// While it forwards, the alias returns the chain shape plus a `deprecated`
+/// notice naming the replacement and the refusal date.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_alias_forwards_the_chain_with_a_deprecated_notice(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let (root, ..) = seed_mixed_chain(&pool).await;
+    let server = build_test_server(pool);
+
+    let mut alias = json_of(
+        &chain_alias_forward(&server, &viewer, chain_params(root, None))
+            .await
+            .expect("alias ok"),
+    );
+    assert_eq!(
+        alias["deprecated"],
+        json!({"use": "get_provenance with shape=\"chain\"", "refuses_from": "2027-01-31"})
+    );
+    alias.as_object_mut().unwrap().remove("deprecated");
+    let shaped = json_of(
+        &get_provenance(&server, &viewer, provenance(root, Some("chain"), None))
+            .await
+            .expect("shape=chain ok"),
+    );
+    assert!(shaped.get("deprecated").is_none(), "{shaped}");
+    assert_eq!(edges_sorted(alias), edges_sorted(shaped));
+}
+
+#[test]
+fn the_alias_forwards_on_2027_01_30_and_refuses_from_2027_01_31() {
+    let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    assert_eq!(GET_PROVENANCE_CHAIN_REFUSES_FROM, day(2027, 1, 31));
+    assert_eq!(chain_alias_verdict(day(2027, 1, 30)), AliasVerdict::Forward);
+    assert_eq!(chain_alias_verdict(day(2027, 1, 31)), AliasVerdict::Refuse);
+    assert_eq!(chain_alias_verdict(day(2027, 2, 1)), AliasVerdict::Refuse);
+}
+
+#[test]
+fn the_retired_refusal_is_a_non_retryable_caller_error_naming_the_replacement() {
+    let err = retired_refusal();
+    assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert_eq!(
+        err.data,
+        Some(json!({
+            "status": "retired",
+            "surface": "get_provenance_chain",
+            "replacement": "get_provenance shape=chain",
+            "retryable": false,
+        }))
+    );
+}
+
 fn description(name: &str) -> String {
     epigraph_mcp::EpiGraphMcpFull::all_tools_json()
         .as_array()
@@ -364,7 +419,14 @@ fn description(name: &str) -> String {
 }
 
 #[test]
-fn the_get_provenance_description_names_the_chain_shape() {
+fn the_descriptions_name_the_chain_shape_and_the_deprecation() {
+    let alias = description("get_provenance_chain");
+    assert!(
+        alias.starts_with(
+            "DEPRECATED: use get_provenance with shape=\"chain\"; refuses from 2027-01-31."
+        ),
+        "{alias}"
+    );
     let shaped = description("get_provenance");
     assert!(shaped.contains("shape=\"chain\""), "{shaped}");
 }

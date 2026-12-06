@@ -1903,20 +1903,24 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Trace the full derivation chain behind a conclusion claim in ONE call \
-                       — walks supports/corroborates/elaborates/decomposes_to backwards and \
-                       supersedes forwards, returning nodes in topological order (evidence \
-                       first, conclusion last) plus the connecting edges. Cycles are reported, \
-                       not errors; superseded ancestors are included and flagged."
+        description = "DEPRECATED: use get_provenance with shape=\"chain\"; refuses from 2027-01-31. \
+                       Until then, that response plus a `deprecated` notice; from then (UTC), \
+                       refused (-32600, data.status=retired). Details: \
+                       docs/architecture/mcp-tool-reference.md#get_provenance"
     )]
     async fn get_provenance_chain(
         &self,
         Parameters(params): Parameters<crate::types::GetProvenanceChainParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
+        use tools::provenance_chain::{chain_alias_verdict, AliasVerdict};
+        // Decided before the viewer is resolved, so a retired call touches nothing.
+        if chain_alias_verdict(chrono::Utc::now().date_naive()) == AliasVerdict::Refuse {
+            return Err(tools::provenance_chain::retired_refusal());
+        }
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        tools::provenance_chain::chain_tool_response(self, viewer, params).await
+        tools::provenance_chain::chain_alias_forward(self, viewer, params).await
     }
 
     #[tool(
