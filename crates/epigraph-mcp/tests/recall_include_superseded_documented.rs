@@ -39,6 +39,24 @@ fn the_recall_description_names_the_historical_path() {
     }
 }
 
+/// `results` is current-only because every leg filters to current rows (the
+/// lexical leg and the embedder-down fallback included), not because retired
+/// rows lack an embedding: a lexical-only recall would otherwise look like a
+/// way to reach retired rows in `results`. Review finding on 4a76e787.
+#[test]
+fn the_recall_description_gives_the_right_reason_results_are_current() {
+    let d = recall_description();
+    assert!(
+        d.contains("`results` holds current claims only, on every leg"),
+        "recall's description must say `results` is current-only on every leg; got: {d}"
+    );
+    assert!(
+        !d.contains("Because retired claims carry no embedding"),
+        "recall's description must not give the missing embedding as the reason `results` \
+         is current-only (the lexical leg filters to current rows too); got: {d}"
+    );
+}
+
 #[test]
 fn the_embedding_policy_names_the_historical_path() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../CLAUDE.md");
