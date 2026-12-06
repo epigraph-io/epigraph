@@ -1362,45 +1362,76 @@ async fn recall_post_embed(
     // the same viewer-stamped connection: the retired predecessors of this
     // page's claims, and the retired claims whose own text matches the query
     // within the page's scope. `results` is untouched and holds current
-    // claims only; see `assemble_historical` for the merge and the score cap.
+    // claims only; see `merge_historical` and `cap_historical` for the merge and
+    // the score cap.
+    //
+    // The retention diagnostic (backlog bd1ab376) reads the SAME two legs, so
+    // what it counts is exactly what `include_superseded` could serve: a
+    // retired row has no embedding (`chk_deprecated_no_embedding`), so lineage
+    // from the page (the successor's embedding standing in for the retired
+    // row's) and the lexical match are the only relevance signals it has.
+    // Both legs carry the viewer predicate on every returned row, so a claim
+    // the caller cannot read is never counted. Run once when either flag is
+    // set.
     let include_superseded = params.include_superseded.unwrap_or(false);
-    let historical: Option<Vec<HistoricalHit>> = if include_superseded {
-        let page_ids: Vec<uuid::Uuid> = results
-            .iter()
-            .filter(|r| r.result_type.is_none())
-            .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
-            .collect();
-        let lineage = ClaimRepository::predecessors_of(
-            &mut read,
-            viewer,
-            &page_ids,
-            epigraph_db::repos::MAX_PREDECESSOR_DEPTH,
-            HISTORICAL_LINEAGE_FETCH,
-        )
-        .await
-        .map_err(internal_error)?;
-        let lexical = ClaimRepository::search_retired_lexical_scoped(
-            &mut read,
-            viewer,
-            &params.query,
-            epigraph_db::repos::RetiredLexicalScope {
-                tags: tags_opt,
-                agent_id: agent_filter,
-                since: params.since,
-                theme_id: theme_filter,
-            },
-            HISTORICAL_LEG_FETCH,
-        )
-        .await
-        .map_err(internal_error)?;
-        let floor = results
-            .iter()
-            .map(|r| r.rrf_score)
-            .fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.min(s))));
-        Some(assemble_historical(&page_ids, lineage, lexical, floor))
-    } else {
-        None
-    };
+    let want_retention = params.retention_diagnostics.unwrap_or(false);
+    let (historical, retention): (Option<Vec<HistoricalHit>>, Option<RetentionDiagnostics>) =
+        if include_superseded || want_retention {
+            let page_ids: Vec<uuid::Uuid> = results
+                .iter()
+                .filter(|r| r.result_type.is_none())
+                .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
+                .collect();
+            // The diagnostic counts, so its lexical leg reads to the module's
+            // row ceiling. `historical` is unchanged by the wider read: it
+            // keeps the top `HISTORICAL_CAP` by per-leg rank, and a row past
+            // that rank in its own leg already has that many rows ahead of it.
+            let lexical_fetch = if want_retention {
+                epigraph_db::repos::MAX_HISTORY_ROWS
+            } else {
+                HISTORICAL_LEG_FETCH
+            };
+            let lineage = ClaimRepository::predecessors_of(
+                &mut read,
+                viewer,
+                &page_ids,
+                epigraph_db::repos::MAX_PREDECESSOR_DEPTH,
+                HISTORICAL_LINEAGE_FETCH,
+            )
+            .await
+            .map_err(internal_error)?;
+            let lexical = ClaimRepository::search_retired_lexical_scoped(
+                &mut read,
+                viewer,
+                &params.query,
+                epigraph_db::repos::RetiredLexicalScope {
+                    tags: tags_opt,
+                    agent_id: agent_filter,
+                    since: params.since,
+                    theme_id: theme_filter,
+                },
+                lexical_fetch,
+            )
+            .await
+            .map_err(internal_error)?;
+            let saturated = lineage.len() as i64 >= HISTORICAL_LINEAGE_FETCH
+                || lexical.len() as i64 >= lexical_fetch;
+            let floor = results
+                .iter()
+                .map(|r| r.rrf_score)
+                .fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.min(s))));
+            let evicted = merge_historical(&page_ids, lineage, lexical);
+            // Current relevant claims: the hybrid pool's well-matched count,
+            // the same number `n_total_candidates` reports; on the paths with
+            // no pool (embedder down, hierarchical route), the page's claims.
+            let current = candidates.map_or(page_ids.len() as i64, |c| c.matched.max(0));
+            let retention =
+                want_retention.then(|| retention_diagnostics(&evicted, current, saturated));
+            let historical = include_superseded.then(|| cap_historical(evicted, floor));
+            (historical, retention)
+        } else {
+            (None, None)
+        };
 
     // Id is minted HERE, not read back from the insert: the write is spawned,
     // so the response must be able to cite the event without awaiting it.
@@ -1477,6 +1508,10 @@ async fn recall_post_embed(
             "historical_claim_ids": historical
                 .as_ref()
                 .map(|h| h.iter().map(|x| x.claim_id.clone()).collect::<Vec<_>>()),
+            // The diagnostic names retired claims, so the row records the flag
+            // and the ids it disclosed, as for `historical_claim_ids`.
+            "retention_diagnostics": want_retention,
+            "evicted_claim_ids": retention.as_ref().map(|d| d.top_evicted_ids.clone()),
         });
         let scoped = server.scoped.clone();
         // Tracked, like `recall_with_context`'s (backlog 8a23217d): the stdio
@@ -1596,6 +1631,7 @@ async fn recall_post_embed(
         historical,
         // Echoed when either parameter was passed, so a recall without them
         // is byte-identical to before they existed.
+        retention_diagnostics: retention,
         recency: (params.recency_weight.is_some() || params.half_life_days.is_some()).then_some(
             RecencyOut {
                 recency_weight,
@@ -1927,6 +1963,10 @@ struct RecallEnvelope {
     /// `recency_weight` or `half_life_days`.
     #[serde(skip_serializing_if = "Option::is_none")]
     recency: Option<RecencyOut>,
+    /// Present exactly when the caller passed `retention_diagnostics: true`
+    /// (backlog bd1ab376); see [`RetentionDiagnostics`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retention_diagnostics: Option<RetentionDiagnostics>,
 }
 
 /// `recency` in a recall response: the weight and half-life applied.
@@ -1947,7 +1987,7 @@ const HISTORICAL_LEG_FETCH: i64 = 2 * HISTORICAL_CAP as i64;
 
 /// Rows the lineage leg fetches: the read's own ceiling, not
 /// [`HISTORICAL_LEG_FETCH`]. `predecessors_of` orders by `(depth, id)`, while
-/// `assemble_historical` ranks by the page position of each row's seed, so a
+/// `merge_historical` ranks by the page position of each row's seed, so a
 /// small cut in SQL kept depth-1 rows by UUID and could drop the top hit's
 /// direct predecessor while serving a lower hit's. At this ceiling a page's
 /// rows are cut only when its predecessors run past 200, and then the deepest
@@ -1978,7 +2018,64 @@ struct HistoricalHit {
     score: f64,
 }
 
-/// Merge the two historical legs into `recall`'s `historical` array.
+/// The most ids `retention_diagnostics.top_evicted_ids` carries.
+const RETENTION_TOP_IDS: usize = 5;
+
+/// `retention_diagnostics` in a recall response (backlog bd1ab376): how much
+/// of what is relevant to the query was retired out of the current corpus.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct RetentionDiagnostics {
+    /// Distinct retired claims the caller may read that the two historical
+    /// legs reach (see `recall`). A lower bound when `saturated`.
+    n_evicted_relevant: usize,
+    /// `current / (current + n_evicted_relevant)`, where `current` is the
+    /// well-matched current candidates (`n_total_candidates`), or the page's
+    /// claims on a path with no candidate pool; `1.0` when both are zero. The
+    /// most of the relevant record a current-only recall could ever return.
+    estimated_retention_ceiling: f64,
+    /// The first [`RETENTION_TOP_IDS`] of them, in `historical` order.
+    top_evicted_ids: Vec<String>,
+    /// A leg returned as many rows as it fetches, so more may exist.
+    saturated: bool,
+}
+
+/// Build the diagnostic from the merged, uncapped historical rows.
+fn retention_diagnostics(
+    evicted: &[HistoricalHit],
+    current: i64,
+    saturated: bool,
+) -> RetentionDiagnostics {
+    let n = evicted.len();
+    let current = current.max(0) as f64;
+    let total = current + n as f64;
+    RetentionDiagnostics {
+        n_evicted_relevant: n,
+        estimated_retention_ceiling: if total == 0.0 { 1.0 } else { current / total },
+        top_evicted_ids: evicted
+            .iter()
+            .take(RETENTION_TOP_IDS)
+            .map(|h| h.claim_id.clone())
+            .collect(),
+        saturated,
+    }
+}
+
+/// Cut merged historical rows to [`HISTORICAL_CAP`] and scale their scores:
+/// `floor` is the lowest score in `results`. When present every score is
+/// scaled so the best one is `HISTORICAL_SCORE_CEILING * floor`; with an
+/// empty page the leg scores are reported as they are.
+fn cap_historical(mut out: Vec<HistoricalHit>, floor: Option<f64>) -> Vec<HistoricalHit> {
+    out.truncate(HISTORICAL_CAP);
+    if let (Some(floor), Some(best)) = (floor, out.first().map(|h| h.score)) {
+        let factor = HISTORICAL_SCORE_CEILING * floor / best;
+        for h in &mut out {
+            h.score *= factor;
+        }
+    }
+    out
+}
+
+/// Merge the two historical legs, best first, uncapped and unscaled.
 ///
 /// - Lineage rows rank by the page position of the current claim their walk
 ///   started from, then by depth (a direct predecessor of the top hit first);
@@ -1987,15 +2084,11 @@ struct HistoricalHit {
 /// - A claim both legs reach is kept once, at its better score, as
 ///   `lineage` (which names its successor) on a tie.
 /// - A row whose id is on the page is dropped (both legs read retired rows,
-///   so this is defensive), then the rest is cut to [`HISTORICAL_CAP`].
-/// - `floor` is the lowest score in `results`. When present every score is
-///   scaled so the best one is `HISTORICAL_SCORE_CEILING * floor`; with an
-///   empty page the leg scores are reported as they are.
-fn assemble_historical(
+///   so this is defensive).
+fn merge_historical(
     page_ids: &[uuid::Uuid],
     lineage: Vec<epigraph_db::repos::PredecessorHit>,
     lexical: Vec<epigraph_db::repos::RetiredLexicalHit>,
-    floor: Option<f64>,
 ) -> Vec<HistoricalHit> {
     let k = HYBRID_RRF_K as f64;
     let on_page = |id: &uuid::Uuid| page_ids.contains(id);
@@ -2067,13 +2160,6 @@ fn assemble_historical(
             .then_with(|| (a.leg != "lineage").cmp(&(b.leg != "lineage")))
             .then_with(|| a.claim_id.cmp(&b.claim_id))
     });
-    out.truncate(HISTORICAL_CAP);
-    if let (Some(floor), Some(best)) = (floor, out.first().map(|h| h.score)) {
-        let factor = HISTORICAL_SCORE_CEILING * floor / best;
-        for h in &mut out {
-            h.score *= factor;
-        }
-    }
     out
 }
 
@@ -2166,6 +2252,55 @@ mod tests {
             rank: 0.1,
             successor_id: successor.map(id),
         }
+    }
+
+    /// What `recall` serves as `historical`: the merge, then the cap.
+    fn assemble_historical(
+        page_ids: &[uuid::Uuid],
+        lineage: Vec<epigraph_db::repos::PredecessorHit>,
+        lexical: Vec<epigraph_db::repos::RetiredLexicalHit>,
+        floor: Option<f64>,
+    ) -> Vec<HistoricalHit> {
+        cap_historical(merge_historical(page_ids, lineage, lexical), floor)
+    }
+
+    /// The retention diagnostic counts the whole merged list, not the ten
+    /// `historical` keeps; names its first five in that order; and its
+    /// ceiling is current / (current + evicted), 1.0 when both are zero.
+    #[test]
+    fn retention_diagnostics_counts_the_uncapped_merge() {
+        let page = [id(100), id(200)];
+        let lineage = vec![pred(21, 200, 1), pred(12, 11, 2), pred(11, 100, 1)];
+        let mut lexical = vec![lex(11, Some(100)), lex(100, None)];
+        lexical.extend((30..42).map(|n| lex(n, None)));
+        let merged = merge_historical(&page, lineage, lexical);
+        // 3 lineage + 12 lexical; 11 is in both legs, 100 is on the page.
+        assert_eq!(merged.len(), 15);
+
+        let d = retention_diagnostics(&merged, 5, true);
+        assert_eq!(
+            d.n_evicted_relevant, 15,
+            "uncapped: more than HISTORICAL_CAP"
+        );
+        let first_five: Vec<String> = merged.iter().take(5).map(|h| h.claim_id.clone()).collect();
+        assert_eq!(d.top_evicted_ids, first_five);
+        assert!((d.estimated_retention_ceiling - 0.25).abs() < 1e-12);
+        assert!(d.saturated);
+
+        let none = retention_diagnostics(&[], 0, false);
+        assert_eq!(none.n_evicted_relevant, 0);
+        assert_eq!(none.estimated_retention_ceiling, 1.0);
+        assert!(none.top_evicted_ids.is_empty());
+        assert_eq!(
+            retention_diagnostics(&merged[..2], 0, false).estimated_retention_ceiling,
+            0.0,
+            "everything relevant is retired"
+        );
+        assert_eq!(
+            retention_diagnostics(&[], -3, false).estimated_retention_ceiling,
+            1.0,
+            "a negative count is read as zero"
+        );
     }
 
     /// The historical merge: lineage rows follow their seed's page position,

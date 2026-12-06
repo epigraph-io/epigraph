@@ -1138,6 +1138,20 @@ pub struct RecallParams {
     )]
     #[serde(default)]
     pub half_life_days: Option<f64>,
+
+    #[schemars(
+        description = "When true, also return retention_diagnostics {n_evicted_relevant, \
+                       estimated_retention_ceiling, top_evicted_ids, saturated}: how many RETIRED \
+                       claims you may read are relevant (a predecessor of a claim on this page, or \
+                       own text matching the query within tags/agent_id/since/theme scope: the \
+                       include_superseded legs), up to 5 of their ids, and current / (current + \
+                       evicted), where current is n_total_candidates, or the page's claims on the \
+                       lexical fallback (1.0 when both are 0). The count is a lower bound; \
+                       saturated=true when a leg hit its fetch cap. Changes neither results nor \
+                       historical. Default false: no key."
+    )]
+    #[serde(default)]
+    pub retention_diagnostics: Option<bool>,
 }
 
 /// `recall`'s default `half_life_days` (backlog 86516894).
