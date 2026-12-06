@@ -3307,6 +3307,142 @@ pub struct LinkEpistemicResponse {
         Option<epigraph_engine::contradiction_guard::PartialContradictionRisk>,
 }
 
+/// One edge of a `batch_link_epistemic` call: exactly a `link_epistemic`
+/// request (see [`LinkEpistemicParams`]).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct BatchLinkEpistemicEdge {
+    #[schemars(description = "UUID of the source claim, as link_epistemic's source_claim_id.")]
+    pub source_claim_id: String,
+
+    #[schemars(description = "UUID of the target claim, as link_epistemic's target_claim_id.")]
+    pub target_claim_id: String,
+
+    #[schemars(
+        description = "The relationship, exactly as link_epistemic accepts it (same list, same spellings)."
+    )]
+    pub relationship: String,
+
+    #[schemars(
+        with = "Option<std::collections::BTreeMap<String, serde_json::Value>>",
+        description = "Optional JSON object attached to the edge, as link_epistemic's properties (reserved keys are refused)."
+    )]
+    #[serde(default)]
+    pub properties: Option<serde_json::Value>,
+}
+
+/// How `batch_link_epistemic` treats a row it cannot write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchLinkMode {
+    /// Write every valid row, each in its own savepoint; report the others.
+    #[default]
+    PerEdge,
+    /// Write nothing unless every row is valid and every write succeeds.
+    AllOrNothing,
+}
+
+impl BatchLinkMode {
+    /// The wire spelling, echoed in the response.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerEdge => "per_edge",
+            Self::AllOrNothing => "all_or_nothing",
+        }
+    }
+}
+
+/// Parameters for the `batch_link_epistemic` MCP tool (backlog 2ab4d695).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BatchLinkEpistemicParams {
+    #[schemars(
+        description = "The edges, 1 to 1000, each {source_claim_id, target_claim_id, relationship, properties?} exactly as link_epistemic takes them, written in input order on one transaction. Before any write every row is checked; a row is rejected, with link_epistemic's text for the same request, for a missing or unreadable claim, an invalid relationship or spelling, a self-loop, a reserved property key, a refused compound contradiction target, a repeat of an earlier row (contradicts / corroborates in both directions is one edge) or a shifted_to pair in both directions. The response is {mode, dry_run, committed, totals {requested, created, existing, rejected, failed, belief_wired, refolds}, results (one per edge in input order: status created / existing / rejected / failed, and link_epistemic's edge_id, owned_by_caller, belief_wired, belief_wired_reason, belief_target_claim_id, partial_contradiction_risk, or error), targets (each recomputed claim's belief after the batch)}. Each touched target's belief is recomputed once, after its last edge (earlier only when a later edge reads it as its source), so the result equals the same link_epistemic calls made one by one."
+    )]
+    pub edges: Vec<BatchLinkEpistemicEdge>,
+
+    #[schemars(
+        description = "per_edge (default): write every valid row, each in its own savepoint, and report the others (a write the database refuses is status failed, rolled back alone). all_or_nothing: write nothing unless every row is valid and every write succeeds; otherwise the call is refused with data.rejected (the invalid rows) or data.failed_index (the write that failed)."
+    )]
+    #[serde(default)]
+    pub mode: Option<BatchLinkMode>,
+
+    #[schemars(
+        description = "true: validate and run the whole batch, report what it would do, then roll it back so nothing is written. Default false."
+    )]
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+/// One row of a [`BatchLinkEpistemicResponse`], in input order.
+#[derive(Debug, Serialize)]
+pub struct BatchLinkEpistemicRow {
+    pub index: usize,
+    /// `created`, `existing` (an idempotent re-hit), `rejected` (refused by
+    /// validation, nothing attempted) or `failed` (the write was refused and
+    /// rolled back to the row's savepoint).
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relationship: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owned_by_caller: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief_wired: Option<bool>,
+    /// As `link_epistemic`'s `belief_wired_reason`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief_wired_reason: Option<&'static str>,
+    /// As `link_epistemic`'s: the claim the wire recomputed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief_target_claim_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_contradiction_risk:
+        Option<epigraph_engine::contradiction_guard::PartialContradictionRisk>,
+    /// Why the row was rejected or failed: `link_epistemic`'s own text for
+    /// the same request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The refusal's structured data, when it has one (the compound
+    /// contradiction guard's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_data: Option<serde_json::Value>,
+}
+
+/// The counts of a [`BatchLinkEpistemicResponse`].
+#[derive(Debug, Default, Serialize)]
+pub struct BatchLinkEpistemicTotals {
+    pub requested: usize,
+    pub created: usize,
+    pub existing: usize,
+    pub rejected: usize,
+    pub failed: usize,
+    pub belief_wired: usize,
+    /// Belief recomputes run: one per touched target, plus one for a target
+    /// a later row reads as its source.
+    pub refolds: usize,
+}
+
+/// A target whose belief the batch wired, after the batch.
+#[derive(Debug, Serialize)]
+pub struct BatchLinkEpistemicTarget {
+    pub claim_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief: Option<LinkEpistemicBelief>,
+}
+
+/// Response for the `batch_link_epistemic` MCP tool.
+#[derive(Debug, Serialize)]
+pub struct BatchLinkEpistemicResponse {
+    pub mode: &'static str,
+    pub dry_run: bool,
+    /// Whether the batch's writes were committed: false on a dry run.
+    pub committed: bool,
+    pub totals: BatchLinkEpistemicTotals,
+    pub results: Vec<BatchLinkEpistemicRow>,
+    /// Every claim a written row's belief wire touched, with its cached
+    /// belief after the batch, in first-touched order.
+    pub targets: Vec<BatchLinkEpistemicTarget>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct IngestDocumentResponse {
     pub paper_id: String,

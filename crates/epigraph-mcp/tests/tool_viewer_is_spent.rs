@@ -1417,6 +1417,31 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // The per-edge steps moved into helpers shared with `batch_link_epistemic`
     // (backlog 2ab4d695); none of the three is handed the viewer:
+    // The batch twin of `do_link_epistemic` (backlog 2ab4d695): opener:
+    // `claim_helper::begin_author_stamped_tx`; stamped: `screen_compound_target`
+    // (the compound-target decomposition test, on the author-stamped transaction,
+    // over the text the fn already read through the viewer). Its endpoint reads
+    // take the viewer.
+    (
+        "batch_link_epistemic.rs",
+        "batch_link_epistemic",
+        &[
+            "claim_helper::begin_author_stamped_tx",
+            "screen_compound_target",
+        ],
+    ),
+    // One batch row, the same steps as `do_link_epistemic`: write:
+    // `upsert_link_edge`; authority: `EdgeRepository::owned_by_session`; audit:
+    // `announce_link_edge`. The wire and the refold take the viewer.
+    (
+        "batch_link_epistemic.rs",
+        "write_row",
+        &[
+            "EdgeRepository::owned_by_session",
+            "announce_link_edge",
+            "upsert_link_edge",
+        ],
+    ),
     // write: `upsert_link_edge` (`EdgeRepository::create_if_not_exists_signed_conn`,
     // `EdgeRepository::create_symmetric_if_absent_oriented_signed_conn`); opener:
     // `claim_helper::begin_author_stamped_tx`; authority: `EdgeRepository::owned_by_session`;

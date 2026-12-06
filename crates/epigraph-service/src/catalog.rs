@@ -150,6 +150,7 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("propose_admin_act", "claims:read"),
     // ─── claims:write ──────────────────────────────────────────────────
     ("add_step", "claims:write"),
+    ("batch_link_epistemic", "claims:write"),
     ("batch_submit_claims", "claims:write"),
     ("challenge_claim", "claims:write"),
     // The claim owner's twin of `POST /api/v1/challenges/:id/resolve`

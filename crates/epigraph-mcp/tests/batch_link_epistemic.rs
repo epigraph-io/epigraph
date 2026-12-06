@@ -1,0 +1,752 @@
+//! `batch_link_epistemic` (backlog 2ab4d695): many `link_epistemic` edges in
+//! one call, validated first, with one belief recompute per touched target.
+//!
+//! The contract under test, each against a fresh migrated database:
+//!
+//! * PARITY: a 500-edge batch leaves the same edges, mass functions and
+//!   cached beliefs as the same 500 `link_epistemic` calls made one by one,
+//!   including rows whose source is a target an earlier row wired (a chain).
+//! * ONE RECOMPUTE per touched target, plus one for a target a later row
+//!   reads as its source.
+//! * `dry_run` writes nothing; `all_or_nothing` rolls every row back when a
+//!   late write fails, and refuses an invalid batch with nothing written;
+//!   `per_edge` keeps the rows that succeed.
+//! * Validation rejects each class of bad row with `link_epistemic`'s text,
+//!   and the two tools accept and refuse the same relationship spellings
+//!   (they share ONE check, `check_link_request`).
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+mod common;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use common::{
+    build_scoped_test_server, first_text, personal_group_of, seed_agent, seed_claim,
+    seed_claim_with_belief, stamp_group_private,
+};
+use epigraph_engine::belief_modes::ContradictCompoundGuard;
+use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools::batch_link_epistemic::batch_link_epistemic;
+use epigraph_mcp::tools::link_epistemic::do_link_epistemic;
+use epigraph_mcp::types::{
+    BatchLinkEpistemicEdge, BatchLinkEpistemicParams, BatchLinkMode, LinkEpistemicParams,
+};
+use serde_json::Value;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const TOL: f64 = 1e-9;
+
+async fn server(pool: &PgPool) -> EpiGraphMcpFull {
+    build_scoped_test_server(pool.clone(), fixture::scoped_pool(pool).await)
+}
+
+fn edge(source: Uuid, target: Uuid, relationship: &str) -> BatchLinkEpistemicEdge {
+    BatchLinkEpistemicEdge {
+        source_claim_id: source.to_string(),
+        target_claim_id: target.to_string(),
+        relationship: relationship.to_string(),
+        properties: None,
+    }
+}
+
+fn link(source: Uuid, target: Uuid, relationship: &str) -> LinkEpistemicParams {
+    LinkEpistemicParams {
+        source_claim_id: source.to_string(),
+        target_claim_id: target.to_string(),
+        relationship: relationship.to_string(),
+        properties: None,
+    }
+}
+
+fn batch(
+    edges: Vec<BatchLinkEpistemicEdge>,
+    mode: BatchLinkMode,
+    dry_run: bool,
+) -> BatchLinkEpistemicParams {
+    BatchLinkEpistemicParams {
+        edges,
+        mode: Some(mode),
+        dry_run: Some(dry_run),
+    }
+}
+
+async fn run(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: BatchLinkEpistemicParams,
+) -> Value {
+    first_text(
+        &batch_link_epistemic(server, viewer, params, None)
+            .await
+            .expect("batch_link_epistemic"),
+    )
+}
+
+fn statuses(resp: &Value) -> Vec<String> {
+    resp["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| r["status"].as_str().expect("status").to_string())
+        .collect()
+}
+
+/// The cached `(belief, plausibility, pignistic_prob)` of a claim.
+async fn cache(pool: &PgPool, id: Uuid) -> (Option<f64>, Option<f64>, Option<f64>) {
+    sqlx::query_as("SELECT belief, plausibility, pignistic_prob FROM claims WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("read cache")
+}
+
+fn close(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() <= TOL,
+        _ => false,
+    }
+}
+
+/// Edges between claims of `ids`, any relationship.
+async fn edges_among(pool: &PgPool, ids: &[Uuid]) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = ANY($1) AND target_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_one(pool)
+    .await
+    .expect("count edges")
+}
+
+/// Edge-slot mass functions on claims of `ids`.
+async fn edge_bbas_on(pool: &PgPool, ids: &[Uuid]) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM mass_functions WHERE slot_kind = 'edge' AND claim_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_one(pool)
+    .await
+    .expect("count edge BBAs")
+}
+
+/// `edge.added` events naming a claim of `ids` as either end.
+async fn edge_added_among(pool: &PgPool, ids: &[Uuid]) -> i64 {
+    let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE event_type = 'edge.added' \
+          AND (payload->>'source_id' = ANY($1) OR payload->>'target_id' = ANY($1))",
+    )
+    .bind(&ids)
+    .fetch_one(pool)
+    .await
+    .expect("count edge.added")
+}
+
+/// One edge-slot mass function: the edge's source and relationship, then the
+/// row's masses, source strength and evidence type.
+type BbaRow = (Uuid, String, Value, Option<f64>, Option<String>);
+
+/// The edge-slot mass functions stored on `claim`, keyed by the edge's
+/// `(source position, relationship)` so two isomorphic claim sets compare.
+async fn bbas_by_edge(
+    pool: &PgPool,
+    claim: Uuid,
+    position: &HashMap<Uuid, usize>,
+) -> BTreeMap<(usize, String), (Value, Option<f64>, Option<String>)> {
+    let rows: Vec<BbaRow> = sqlx::query_as(
+        "SELECT e.source_id, e.relationship, mf.masses, mf.source_strength, mf.evidence_type \
+           FROM mass_functions mf JOIN edges e ON e.id = mf.slot_id \
+          WHERE mf.slot_kind = 'edge' AND mf.claim_id = $1",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("read edge BBAs");
+    rows.into_iter()
+        .map(|(s, rel, masses, strength, et)| ((position[&s], rel), (masses, strength, et)))
+        .collect()
+}
+
+fn masses_close(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    a.len() == b.len()
+        && a.iter().all(|(k, x)| {
+            b.get(k).is_some_and(|y| match (x.as_f64(), y.as_f64()) {
+                (Some(x), Some(y)) => (x - y).abs() <= TOL,
+                _ => x == y,
+            })
+        })
+}
+
+/// One isomorphic claim set: believed sources, factorless sources, targets.
+struct Set {
+    believed: Vec<Uuid>,
+    factorless: Vec<Uuid>,
+    targets: Vec<Uuid>,
+}
+
+impl Set {
+    fn all(&self) -> Vec<Uuid> {
+        self.believed
+            .iter()
+            .chain(&self.factorless)
+            .chain(&self.targets)
+            .copied()
+            .collect()
+    }
+    /// Claim at a position of `all()`.
+    fn at(&self, pos: usize) -> Uuid {
+        self.all()[pos]
+    }
+}
+
+const N_BELIEVED: usize = 40;
+const N_FACTORLESS: usize = 5;
+const N_TARGETS: usize = 30;
+
+async fn seed_set(pool: &PgPool, tag: &str) -> Set {
+    let mut believed = Vec::new();
+    for k in 0..N_BELIEVED {
+        let bel = 0.2 + 0.7 * ((k % 8) as f64) / 7.0;
+        let pl = (bel + 0.05 * ((k % 3) as f64)).min(1.0);
+        believed.push(seed_claim_with_belief(pool, bel, pl, Some((bel + pl) / 2.0)).await);
+    }
+    let mut factorless = Vec::new();
+    for k in 0..N_FACTORLESS {
+        factorless.push(seed_claim(pool, &format!("{tag} factorless source {k}"), 0.5).await);
+    }
+    let mut targets = Vec::new();
+    for k in 0..N_TARGETS {
+        targets.push(seed_claim(pool, &format!("{tag} target {k}"), 0.5).await);
+    }
+    Set {
+        believed,
+        factorless,
+        targets,
+    }
+}
+
+const RELATIONSHIPS: &[&str] = &[
+    "supports",
+    "contradicts",
+    "corroborates",
+    "elaborates",
+    "refutes",
+    "generalizes",
+    "specializes",
+    "cites",
+    "qualifies",
+    "supports",
+];
+
+/// 500 rows over positions of a [`Set`]: no repeats, no self-loops, no
+/// symmetric reversals. About one row in five takes a TARGET as its source,
+/// so a later row reads a cache an earlier row wired (the chain case).
+fn parity_rows() -> Vec<(usize, usize, &'static str)> {
+    let n_sources = N_BELIEVED + N_FACTORLESS;
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut x: u64 = 0x2ab4_d695;
+    let mut next = || {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (x >> 33) as usize
+    };
+    while rows.len() < 500 {
+        let rel = RELATIONSHIPS[next() % RELATIONSHIPS.len()];
+        let target = n_sources + next() % N_TARGETS;
+        let source = if next() % 5 == 0 {
+            n_sources + next() % N_TARGETS
+        } else {
+            next() % n_sources
+        };
+        if source == target {
+            continue;
+        }
+        let key = if matches!(rel, "contradicts" | "corroborates") {
+            (source.min(target), source.max(target), rel)
+        } else {
+            (source, target, rel)
+        };
+        if seen.insert(key) {
+            rows.push((source, target, rel));
+        }
+    }
+    rows
+}
+
+// ── parity ──────────────────────────────────────────────────────────────────
+
+/// DONE criterion of 2ab4d695: a 500-edge batch equals 500 sequential
+/// `link_epistemic` calls, in edges, mass functions and beliefs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_500_edge_batch_equals_500_sequential_link_epistemic_calls(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+    let seq = seed_set(&pool, "sequential").await;
+    let bat = seed_set(&pool, "batch").await;
+    let rows = parity_rows();
+    assert!(
+        rows.iter().any(|(s, _, _)| *s >= N_BELIEVED + N_FACTORLESS),
+        "CALIBRATION: the fixture must hold chain rows (a target as a later source)"
+    );
+
+    for (s, t, rel) in &rows {
+        do_link_epistemic(&server, &viewer, link(seq.at(*s), seq.at(*t), rel), None)
+            .await
+            .unwrap_or_else(|e| panic!("sequential link_epistemic {s}->{t} {rel}: {e:?}"));
+    }
+    let edges: Vec<_> = rows
+        .iter()
+        .map(|(s, t, rel)| edge(bat.at(*s), bat.at(*t), rel))
+        .collect();
+    let resp = run(
+        &server,
+        &viewer,
+        batch(edges, BatchLinkMode::PerEdge, false),
+    )
+    .await;
+    assert_eq!(resp["committed"], true);
+    assert_eq!(resp["totals"]["created"], 500, "{}", resp["totals"]);
+    assert!(statuses(&resp).iter().all(|s| s == "created"));
+
+    let (seq_all, bat_all) = (seq.all(), bat.all());
+    assert_eq!(
+        edges_among(&pool, &seq_all).await,
+        edges_among(&pool, &bat_all).await,
+        "edge count"
+    );
+    assert_eq!(edges_among(&pool, &bat_all).await, 500);
+    let seq_bbas = edge_bbas_on(&pool, &seq_all).await;
+    assert!(
+        seq_bbas > 100,
+        "CALIBRATION: most rows wire a BBA, got {seq_bbas}"
+    );
+    assert_eq!(
+        seq_bbas,
+        edge_bbas_on(&pool, &bat_all).await,
+        "edge BBA count"
+    );
+    assert_eq!(
+        edge_added_among(&pool, &seq_all).await,
+        edge_added_among(&pool, &bat_all).await,
+        "edge.added count"
+    );
+
+    let seq_pos: HashMap<Uuid, usize> = seq_all.iter().enumerate().map(|(i, u)| (*u, i)).collect();
+    let bat_pos: HashMap<Uuid, usize> = bat_all.iter().enumerate().map(|(i, u)| (*u, i)).collect();
+    let mut wired_targets = 0;
+    for pos in 0..seq_all.len() {
+        let (a, b) = (seq.at(pos), bat.at(pos));
+        let (ca, cb) = (cache(&pool, a).await, cache(&pool, b).await);
+        assert!(
+            close(ca.0, cb.0) && close(ca.1, cb.1) && close(ca.2, cb.2),
+            "claim at position {pos}: sequential cache {ca:?} != batch cache {cb:?}"
+        );
+        let (ma, mb) = (
+            bbas_by_edge(&pool, a, &seq_pos).await,
+            bbas_by_edge(&pool, b, &bat_pos).await,
+        );
+        assert_eq!(
+            ma.keys().collect::<Vec<_>>(),
+            mb.keys().collect::<Vec<_>>(),
+            "claim at position {pos}: which edges carry a BBA"
+        );
+        for (k, (va, sa, ea)) in &ma {
+            let (vb, sb, eb) = &mb[k];
+            assert!(
+                masses_close(va, vb) && close(*sa, *sb) && ea == eb,
+                "claim at position {pos}, edge {k:?}: {va} {sa:?} {ea:?} != {vb} {sb:?} {eb:?}"
+            );
+        }
+        if !ma.is_empty() {
+            wired_targets += 1;
+        }
+    }
+    assert!(
+        wired_targets >= 20,
+        "CALIBRATION: {wired_targets} wired targets"
+    );
+}
+
+// ── one recompute per target ────────────────────────────────────────────────
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn many_edges_into_one_target_recompute_it_once(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+    let target = seed_claim(&pool, "many-into-one target", 0.5).await;
+    let mut edges = Vec::new();
+    for k in 0..6 {
+        let bel = 0.5 + 0.08 * f64::from(k);
+        let s = seed_claim_with_belief(&pool, bel, bel, Some(bel)).await;
+        edges.push(edge(
+            s,
+            target,
+            if k == 3 { "contradicts" } else { "supports" },
+        ));
+    }
+    let resp = run(
+        &server,
+        &viewer,
+        batch(edges, BatchLinkMode::PerEdge, false),
+    )
+    .await;
+    assert_eq!(resp["totals"]["belief_wired"], 6, "{resp}");
+    assert_eq!(
+        resp["totals"]["refolds"], 1,
+        "one recompute for one target: {resp}"
+    );
+    let reported = &resp["targets"][0];
+    assert_eq!(reported["claim_id"], target.to_string());
+    let (bel, pl, betp) = cache(&pool, target).await;
+    assert!(betp.is_some(), "the target's cache was refolded");
+    assert!(close(reported["belief"]["belief"].as_f64(), bel));
+    assert!(close(reported["belief"]["plausibility"].as_f64(), pl));
+    assert!(close(reported["belief"]["pignistic_prob"].as_f64(), betp));
+}
+
+/// S -> T1, then T1 -> T2: T1 is refolded before the second row reads it, and
+/// not again at the end; T2 once at the end. Two recomputes, and T1's wire
+/// into T2 sees T1's belief (it is not `source_has_no_belief`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_chain_refolds_the_middle_claim_before_it_is_read(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+    let s = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let t1 = seed_claim(&pool, "chain middle", 0.5).await;
+    let t2 = seed_claim(&pool, "chain end", 0.5).await;
+    let resp = run(
+        &server,
+        &viewer,
+        batch(
+            vec![edge(s, t1, "supports"), edge(t1, t2, "supports")],
+            BatchLinkMode::PerEdge,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(resp["results"][1]["belief_wired"], true, "{resp}");
+    assert_eq!(resp["totals"]["refolds"], 2, "{resp}");
+}
+
+// ── dry_run ─────────────────────────────────────────────────────────────────
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn dry_run_reports_the_batch_and_writes_nothing(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+    let s1 = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let s2 = seed_claim_with_belief(&pool, 0.7, 0.8, Some(0.75)).await;
+    let t = seed_claim(&pool, "dry run target", 0.5).await;
+    let ids = [s1, s2, t];
+    let before = cache(&pool, t).await;
+
+    let resp = run(
+        &server,
+        &viewer,
+        batch(
+            vec![edge(s1, t, "supports"), edge(s2, t, "corroborates")],
+            BatchLinkMode::PerEdge,
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(resp["dry_run"], true);
+    assert_eq!(resp["committed"], false);
+    assert_eq!(
+        resp["totals"]["created"], 2,
+        "the dry run reports the writes: {resp}"
+    );
+    assert_eq!(resp["totals"]["belief_wired"], 2, "{resp}");
+    assert!(
+        resp["targets"][0]["belief"]["pignistic_prob"]
+            .as_f64()
+            .is_some(),
+        "the dry run reports the belief the batch would leave: {resp}"
+    );
+
+    assert_eq!(edges_among(&pool, &ids).await, 0, "no edge written");
+    assert_eq!(
+        edge_bbas_on(&pool, &ids).await,
+        0,
+        "no mass function written"
+    );
+    assert_eq!(
+        edge_added_among(&pool, &ids).await,
+        0,
+        "no edge.added written"
+    );
+    assert_eq!(
+        cache(&pool, t).await,
+        before,
+        "the target's cache is unchanged"
+    );
+}
+
+// ── modes ───────────────────────────────────────────────────────────────────
+
+/// A late row the DATABASE refuses (a `shifted_to` reversal of an edge that
+/// already exists, which validation cannot see): `all_or_nothing` rolls back
+/// the rows already written; `per_edge` keeps them and reports the failure.
+#[sqlx::test(migrations = "../../migrations")]
+async fn all_or_nothing_rolls_back_every_row_when_a_late_write_fails(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+    let s1 = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let s2 = seed_claim_with_belief(&pool, 0.8, 0.9, Some(0.85)).await;
+    let t1 = seed_claim(&pool, "rollback target one", 0.5).await;
+    let t2 = seed_claim(&pool, "rollback target two", 0.5).await;
+    let earlier = seed_claim(&pool, "earlier value", 0.5).await;
+    let later = seed_claim(&pool, "later value", 0.5).await;
+    do_link_epistemic(&server, &viewer, link(earlier, later, "shifted_to"), None)
+        .await
+        .expect("the existing shifted_to edge");
+    let written = [s1, s2, t1, t2];
+    let rows = || {
+        vec![
+            edge(s1, t1, "supports"),
+            edge(s2, t2, "supports"),
+            edge(later, earlier, "shifted_to"),
+        ]
+    };
+
+    let err = batch_link_epistemic(
+        &server,
+        &viewer,
+        batch(rows(), BatchLinkMode::AllOrNothing, false),
+        None,
+    )
+    .await
+    .expect_err("all_or_nothing refuses the batch");
+    assert!(err.message.contains("edge 2"), "{}", err.message);
+    assert_eq!(err.data.as_ref().unwrap()["failed_index"], 2);
+    assert_eq!(
+        edges_among(&pool, &written).await,
+        0,
+        "rows 0 and 1 rolled back"
+    );
+    assert_eq!(edge_bbas_on(&pool, &written).await, 0);
+    assert_eq!(edge_added_among(&pool, &written).await, 0);
+    assert_eq!(
+        cache(&pool, t1).await.2,
+        None,
+        "t1's cache was not refolded"
+    );
+
+    let resp = run(
+        &server,
+        &viewer,
+        batch(rows(), BatchLinkMode::PerEdge, false),
+    )
+    .await;
+    assert_eq!(statuses(&resp), ["created", "created", "failed"], "{resp}");
+    assert_eq!(resp["committed"], true);
+    assert_eq!(edges_among(&pool, &written).await, 2);
+    assert_eq!(edge_bbas_on(&pool, &written).await, 2);
+    assert!(cache(&pool, t1).await.2.is_some());
+}
+
+// ── validation ──────────────────────────────────────────────────────────────
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn validation_rejects_each_bad_row_before_anything_is_written(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool)
+        .await
+        .with_contradict_compound_guard(ContradictCompoundGuard::Refuse);
+    let s = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let t = seed_claim(&pool, "validation target", 0.5).await;
+    let u = seed_claim(&pool, "validation other", 0.5).await;
+    let compound = seed_claim(
+        &pool,
+        "the catalyst raised the yield, but it shortened the column life.",
+        0.5,
+    )
+    .await;
+    let hidden = seed_claim(&pool, "someone else's private claim", 0.5).await;
+    let stranger = seed_agent(&pool).await;
+    stamp_group_private(&pool, hidden, personal_group_of(&pool, stranger).await).await;
+    let missing = Uuid::new_v4();
+
+    let mut reserved = edge(s, u, "supports");
+    reserved.properties = Some(serde_json::json!({"dedup": {"rule": "x"}}));
+    let mut rows = vec![
+        edge(s, t, "supports"),       // 0 valid
+        edge(s, t, "supports"),       // 1 repeats 0
+        edge(t, u, "contradicts"),    // 2 valid
+        edge(u, t, "CONTRADICTS"),    // 3 the same edge as 2
+        edge(s, s, "supports"),       // 4 self-loop
+        edge(s, t, "supersedes"),     // 5 not on the allow-list
+        edge(s, missing, "supports"), // 6 target missing
+        edge(hidden, t, "supports"),  // 7 source unreadable
+        edge(s, compound, "refutes"), // 8 refused compound target
+        reserved,                     // 9 reserved property
+        edge(t, u, "shifted_to"),     // 10 valid
+        edge(u, t, "shifted_to"),     // 11 reverses 10
+    ];
+    rows.push(BatchLinkEpistemicEdge {
+        source_claim_id: "not-a-uuid".into(),
+        ..edge(s, t, "supports")
+    }); // 12
+
+    // all_or_nothing: refused, nothing written.
+    let all = [s, t, u, compound, hidden];
+    let err = batch_link_epistemic(
+        &server,
+        &viewer,
+        batch(rows.clone(), BatchLinkMode::AllOrNothing, false),
+        None,
+    )
+    .await
+    .expect_err("an invalid all_or_nothing batch is refused");
+    assert!(
+        err.message.contains("nothing was written"),
+        "{}",
+        err.message
+    );
+    let rejected: Vec<u64> = err.data.as_ref().unwrap()["rejected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(rejected, [1, 3, 4, 5, 6, 7, 8, 9, 11, 12]);
+    assert_eq!(edges_among(&pool, &all).await, 0);
+
+    // per_edge: the three valid rows land, every other row is rejected with
+    // the text link_epistemic gives the same request.
+    let resp = run(
+        &server,
+        &viewer,
+        batch(rows.clone(), BatchLinkMode::PerEdge, false),
+    )
+    .await;
+    let st = statuses(&resp);
+    for (i, s) in st.iter().enumerate() {
+        let want = if [0, 2, 10].contains(&i) {
+            "created"
+        } else {
+            "rejected"
+        };
+        assert_eq!(s, want, "row {i}: {}", resp["results"][i]);
+    }
+    assert_eq!(edges_among(&pool, &all).await, 3);
+    let err_of = |i: usize| resp["results"][i]["error"].as_str().unwrap().to_string();
+    assert!(err_of(1).contains("repeats row 0"));
+    assert!(err_of(3).contains("repeats row 2"));
+    assert!(err_of(11).contains("reverses row 10"));
+    assert_eq!(
+        resp["results"][8]["error_data"]["error"],
+        "compound_contradiction_target"
+    );
+    for i in [4, 5, 6, 7, 8, 9, 12] {
+        let r = &rows[i];
+        let single = do_link_epistemic(
+            &server,
+            &viewer,
+            LinkEpistemicParams {
+                source_claim_id: r.source_claim_id.clone(),
+                target_claim_id: r.target_claim_id.clone(),
+                relationship: r.relationship.clone(),
+                properties: r.properties.clone(),
+            },
+            None,
+        )
+        .await
+        .expect_err("link_epistemic refuses the same request");
+        assert_eq!(err_of(i), single.message, "row {i}");
+    }
+}
+
+/// The batch and `link_epistemic` share ONE check, so they accept and refuse
+/// exactly the same relationship spellings, with the same text. (When a
+/// spelling is retired from `link_epistemic`, this keeps the batch from
+/// accepting it.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn batch_and_link_epistemic_accept_the_same_spellings(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+    for spelling in [
+        "supports",
+        "SUPPORTS",
+        "Contradicts",
+        "corroborates",
+        "elaborates",
+        "ELABORATES",
+        "cites",
+        "CITES",
+        "qualifies",
+        "EQUIVALENT_TO",
+        "equivalent_to",
+        "Equivalent_To",
+        "same_as",
+        "SAME_MEANING_AS",
+        "same_meaning_as",
+        "shifted_to",
+        "supersedes",
+        "decomposes_to",
+        "",
+    ] {
+        let (a1, b1) = (
+            seed_claim(&pool, &format!("single {spelling} a"), 0.5).await,
+            seed_claim(&pool, &format!("single {spelling} b"), 0.5).await,
+        );
+        let (a2, b2) = (
+            seed_claim(&pool, &format!("batch {spelling} a"), 0.5).await,
+            seed_claim(&pool, &format!("batch {spelling} b"), 0.5).await,
+        );
+        let single = do_link_epistemic(&server, &viewer, link(a1, b1, spelling), None).await;
+        let resp = run(
+            &server,
+            &viewer,
+            batch(vec![edge(a2, b2, spelling)], BatchLinkMode::PerEdge, false),
+        )
+        .await;
+        let row = &resp["results"][0];
+        match single {
+            Ok(ok) => {
+                assert_eq!(row["status"], "created", "{spelling:?}: {row}");
+                assert_eq!(
+                    row["relationship"],
+                    first_text(&ok)["relationship"],
+                    "{spelling:?}: the same stored spelling"
+                );
+            }
+            Err(e) => {
+                assert_eq!(row["status"], "rejected", "{spelling:?}: {row}");
+                assert_eq!(row["error"].as_str(), Some(&*e.message), "{spelling:?}");
+            }
+        }
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_empty_or_oversized_batch_is_refused(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+    let (a, b) = (
+        seed_claim(&pool, "cap a", 0.5).await,
+        seed_claim(&pool, "cap b", 0.5).await,
+    );
+    for n in [0, 1001] {
+        let edges = (0..n).map(|_| edge(a, b, "supports")).collect();
+        let err = batch_link_epistemic(
+            &server,
+            &viewer,
+            batch(edges, BatchLinkMode::PerEdge, false),
+            None,
+        )
+        .await
+        .expect_err("refused");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{n}");
+    }
+    assert_eq!(edges_among(&pool, &[a, b]).await, 0);
+}

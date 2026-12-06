@@ -1,0 +1,450 @@
+//! `batch_link_epistemic` — many `link_epistemic` edges in one call (backlog
+//! 2ab4d695).
+//!
+//! Each row is a `link_epistemic` request and goes through the SAME steps
+//! (`super::link_epistemic`): the static checks (`check_link_request`), the
+//! viewer-checked endpoint reads, the compound-contradiction guard, the signed
+//! idempotent upsert, the savepointed belief wire and the `edge.added` event,
+//! all on ONE author-stamped transaction. What the batch adds:
+//!
+//! - **Validate first.** Every row is checked before anything is written:
+//!   the static checks, a repeat of an earlier row (a symmetric relationship
+//!   filed in both directions is one edge, so the second is a repeat), a
+//!   `shifted_to` pair filed in both directions (migration 358 holds one per
+//!   pair), a claim the caller cannot read, and a refused compound
+//!   contradiction target.
+//! - **Modes.** `per_edge` writes every valid row, each in its own SAVEPOINT,
+//!   and reports the rest. `all_or_nothing` refuses the whole call when any
+//!   row is invalid, and rolls everything back when any write fails.
+//! - **dry_run** runs the whole batch on the transaction and rolls it back.
+//! - **One recompute per target.** Each wire stores its BBA and defers the
+//!   target's refold (`TargetRefold::Deferred`); the batch refolds each
+//!   touched target once, after its last row. The fold reads every stored BBA
+//!   of the target, so the cache equals the one N sequential calls leave. The
+//!   one exception keeps that equality: a sequential call reads its source's
+//!   cache as the earlier calls left it, so a row whose source is a target an
+//!   earlier row wired has that source refolded first.
+
+use std::collections::{HashMap, HashSet};
+
+use rmcp::model::*;
+use sqlx::Acquire as _;
+use uuid::Uuid;
+
+use crate::errors::{internal_error, internal_error_logged, invalid_params, McpError};
+use crate::server::EpiGraphMcpFull;
+use crate::tools::link_epistemic::{
+    announce_link_edge, check_link_request, is_symmetric_link, read_target_belief,
+    screen_compound_target, upsert_link_edge, wire_link_belief, CheckedLink,
+};
+use crate::types::{
+    BatchLinkEpistemicParams, BatchLinkEpistemicResponse, BatchLinkEpistemicRow,
+    BatchLinkEpistemicTarget, BatchLinkEpistemicTotals, BatchLinkMode,
+};
+
+use epigraph_core::ClaimId;
+use epigraph_db::{ClaimRepository, EdgeRepository};
+use epigraph_engine::contradiction_guard::PartialContradictionRisk;
+use epigraph_engine::edge_factor::{refold_target_after_edge_wires, TargetRefold};
+
+/// The most edges one call may carry.
+pub const MAX_BATCH_LINKS: usize = 1000;
+
+const TOOL: &str = "batch_link_epistemic";
+
+/// The relationship whose pair carries at most one edge in EITHER direction
+/// (migration 358's `edges_shifted_to_pair_uniq`).
+const PAIR_UNIQUE: &str = "shifted_to";
+
+fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        serde_json::to_string_pretty(value).map_err(internal_error)?,
+    )]))
+}
+
+fn row(index: usize, status: &'static str) -> BatchLinkEpistemicRow {
+    BatchLinkEpistemicRow {
+        index,
+        status,
+        edge_id: None,
+        relationship: None,
+        owned_by_caller: None,
+        belief_wired: None,
+        belief_wired_reason: None,
+        belief_target_claim_id: None,
+        partial_contradiction_risk: None,
+        error: None,
+        error_data: None,
+    }
+}
+
+fn refused(index: usize, status: &'static str, e: McpError) -> BatchLinkEpistemicRow {
+    BatchLinkEpistemicRow {
+        error: Some(e.message.into_owned()),
+        error_data: e.data,
+        ..row(index, status)
+    }
+}
+
+/// The identity of the edge a checked row names: the unordered pair for a
+/// symmetric relationship (both directions are one edge), else the directed
+/// triple.
+fn edge_key(link: &CheckedLink) -> (Uuid, Uuid, String) {
+    let (a, b) = (link.source_id, link.target_id);
+    if is_symmetric_link(&link.relationship) && b < a {
+        (b, a, link.relationship.clone())
+    } else {
+        (a, b, link.relationship.clone())
+    }
+}
+
+/// A row that passed validation, waiting for the write phase.
+struct ValidRow {
+    index: usize,
+    link: CheckedLink,
+    risk: Option<PartialContradictionRisk>,
+}
+
+/// The touched targets whose refold is still due, in first-touched order.
+#[derive(Default)]
+struct DueRefolds {
+    order: Vec<Uuid>,
+    due: HashSet<Uuid>,
+}
+
+impl DueRefolds {
+    fn mark(&mut self, id: Uuid) {
+        if self.due.insert(id) {
+            self.order.push(id);
+        }
+    }
+    fn take(&mut self, id: Uuid) -> bool {
+        if self.due.remove(&id) {
+            self.order.retain(|x| *x != id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Refold one target inside its own savepoint, so a failure leaves the
+/// transaction usable.
+async fn refold(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    target: Uuid,
+) -> Result<(), McpError> {
+    let mut sp = (&mut *conn).begin().await.map_err(internal_error)?;
+    match refold_target_after_edge_wires(&mut sp, viewer, target).await {
+        Ok(_) => sp.commit().await.map_err(internal_error),
+        Err(e) => {
+            sp.rollback().await.map_err(internal_error)?;
+            Err(internal_error_logged(
+                format!("belief recompute of claim {target} failed"),
+                e,
+            ))
+        }
+    }
+}
+
+/// What one written row produced.
+struct Written {
+    row: BatchLinkEpistemicRow,
+    /// The target the row's wire left a refold due on.
+    due: Option<Uuid>,
+    /// The source the row refolded before its wire read it.
+    flushed: Option<Uuid>,
+}
+
+/// Write one valid row inside a savepoint of `conn`: the same steps, in the
+/// same order, as `do_link_epistemic`, with the target's refold deferred.
+async fn write_row(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    edge_signing_key: epigraph_db::repos::EdgeSigningKey<'_>,
+    actor_id: Uuid,
+    v: &ValidRow,
+    due: &DueRefolds,
+) -> Result<Written, McpError> {
+    let edge = upsert_link_edge(conn, edge_signing_key, &v.link).await?;
+    // The wire reads its source's cached belief. A sequential call would see
+    // the cache every earlier call refolded, so a source with a refold still
+    // due is refolded first.
+    let flushed = if due.due.contains(&edge.wire_source) {
+        refold(conn, viewer, edge.wire_source).await?;
+        Some(edge.wire_source)
+    } else {
+        None
+    };
+    let wire = wire_link_belief(
+        conn,
+        viewer,
+        &edge,
+        &v.link.relationship,
+        TargetRefold::Deferred,
+    )
+    .await?;
+    announce_link_edge(conn, actor_id, &edge, &v.link.relationship).await;
+    let owned_by_caller = EdgeRepository::owned_by_session(&mut *conn, edge.edge_id)
+        .await
+        .map_err(internal_error)?;
+    Ok(Written {
+        row: BatchLinkEpistemicRow {
+            edge_id: Some(edge.edge_id.to_string()),
+            relationship: Some(v.link.relationship.clone()),
+            owned_by_caller: Some(owned_by_caller),
+            belief_wired: Some(wire.belief_wired),
+            belief_wired_reason: wire.reason,
+            belief_target_claim_id: Some(edge.wire_target.to_string()),
+            partial_contradiction_risk: v.risk.clone(),
+            ..row(
+                v.index,
+                if edge.was_created {
+                    "created"
+                } else {
+                    "existing"
+                },
+            )
+        },
+        due: wire.refold_due.then_some(edge.wire_target),
+        flushed,
+    })
+}
+
+pub async fn batch_link_epistemic(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: BatchLinkEpistemicParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<CallToolResult, McpError> {
+    if params.edges.is_empty() {
+        return Err(invalid_params("edges cannot be empty"));
+    }
+    if params.edges.len() > MAX_BATCH_LINKS {
+        return Err(invalid_params(format!(
+            "at most {MAX_BATCH_LINKS} edges per batch (got {})",
+            params.edges.len()
+        )));
+    }
+    let mode = params.mode.unwrap_or_default();
+    let dry_run = params.dry_run.unwrap_or(false);
+    let requested = params.edges.len();
+
+    // ── 1. Static checks and in-batch repeats, before any read ──────────────
+    let mut results: Vec<Option<BatchLinkEpistemicRow>> = (0..requested).map(|_| None).collect();
+    let mut checked: Vec<(usize, CheckedLink)> = Vec::with_capacity(requested);
+    let mut seen: HashMap<(Uuid, Uuid, String), usize> = HashMap::new();
+    for (i, e) in params.edges.into_iter().enumerate() {
+        let link = match check_link_request(
+            &e.source_claim_id,
+            &e.target_claim_id,
+            &e.relationship,
+            e.properties,
+        ) {
+            Ok(link) => link,
+            Err(err) => {
+                results[i] = Some(refused(i, "rejected", err));
+                continue;
+            }
+        };
+        if let Some(&first) = seen.get(&edge_key(&link)) {
+            results[i] = Some(refused(
+                i,
+                "rejected",
+                invalid_params(format!(
+                    "repeats row {first}: the same edge (for {}, both directions are one edge)",
+                    link.relationship
+                )),
+            ));
+            continue;
+        }
+        if link.relationship == PAIR_UNIQUE {
+            let reverse = (link.target_id, link.source_id, link.relationship.clone());
+            if let Some(&first) = seen.get(&reverse) {
+                results[i] = Some(refused(
+                    i,
+                    "rejected",
+                    invalid_params(format!(
+                        "reverses row {first}: a pair carries at most one shifted_to edge"
+                    )),
+                ));
+                continue;
+            }
+        }
+        seen.insert(edge_key(&link), i);
+        checked.push((i, link));
+    }
+
+    // ── 2. One transaction, stamped from the write identity ─────────────────
+    // As `do_link_epistemic`: the endpoint reads, every edge, every wire, the
+    // events and the refolds run on it, and it commits once (or, on a dry
+    // run, rolls back once).
+    let actor = server.write_identity(auth, viewer).await?;
+    let actor_id = actor.agent_id();
+    let mut tx = crate::claim_helper::begin_author_stamped_tx(server, actor, TOOL).await?;
+
+    // Each distinct endpoint is read once, through the viewer: a claim the
+    // caller cannot read is reported exactly as a missing one.
+    let mut content: HashMap<Uuid, Option<String>> = HashMap::new();
+    for (_, link) in &checked {
+        for id in [link.source_id, link.target_id] {
+            if let std::collections::hash_map::Entry::Vacant(slot) = content.entry(id) {
+                let claim = ClaimRepository::get_by_id(&mut *tx, viewer, ClaimId::from_uuid(id))
+                    .await
+                    .map_err(internal_error)?;
+                slot.insert(claim.map(|c| c.content));
+            }
+        }
+    }
+
+    let mut valid: Vec<ValidRow> = Vec::with_capacity(checked.len());
+    for (i, link) in checked {
+        if content.get(&link.source_id).is_none_or(Option::is_none) {
+            results[i] = Some(refused(
+                i,
+                "rejected",
+                invalid_params(format!("source_claim_id {} not found", link.source_id)),
+            ));
+            continue;
+        }
+        let Some(Some(target_content)) = content.get(&link.target_id) else {
+            results[i] = Some(refused(
+                i,
+                "rejected",
+                invalid_params(format!("target_claim_id {} not found", link.target_id)),
+            ));
+            continue;
+        };
+        match screen_compound_target(server, &mut tx, &link, target_content, TOOL, actor_id).await {
+            Ok(risk) => valid.push(ValidRow {
+                index: i,
+                link,
+                risk,
+            }),
+            // The guard's refusal is the row's; any other error is the
+            // transaction's, which may no longer be usable.
+            Err(e) if e.code == ErrorCode::INVALID_PARAMS => {
+                results[i] = Some(refused(i, "rejected", e));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let rejected = results.iter().filter(|r| r.is_some()).count();
+    if mode == BatchLinkMode::AllOrNothing && rejected > 0 {
+        // Nothing was written; dropping the transaction rolls back the reads.
+        let rows: Vec<BatchLinkEpistemicRow> = results.into_iter().flatten().collect();
+        return Err(McpError {
+            code: ErrorCode::INVALID_PARAMS,
+            message: std::borrow::Cow::from(format!(
+                "batch refused: {rejected} of {requested} edges are invalid \
+                 (mode all_or_nothing); nothing was written"
+            )),
+            data: Some(serde_json::json!({ "rejected": rows })),
+        });
+    }
+
+    // ── 3. Write phase ───────────────────────────────────────────────────────
+    let key = server.edge_signing_key().await?;
+    let mut due = DueRefolds::default();
+    let mut refolds = 0_usize;
+    let mut touched: Vec<Uuid> = Vec::new();
+    let mut warned: Vec<PartialContradictionRisk> = Vec::new();
+    for v in &valid {
+        let mut sp = (&mut *tx).begin().await.map_err(internal_error)?;
+        match write_row(&mut sp, viewer, key, actor_id, v, &due).await {
+            Ok(written) => {
+                sp.commit().await.map_err(internal_error)?;
+                if let Some(id) = written.flushed {
+                    due.take(id);
+                    refolds += 1;
+                }
+                if let Some(id) = written.due {
+                    due.mark(id);
+                    if !touched.contains(&id) {
+                        touched.push(id);
+                    }
+                }
+                if let Some(risk) = &v.risk {
+                    warned.push(risk.clone());
+                }
+                results[v.index] = Some(written.row);
+            }
+            Err(e) => {
+                sp.rollback().await.map_err(internal_error)?;
+                if mode == BatchLinkMode::AllOrNothing {
+                    // Dropping the transaction rolls back every earlier row.
+                    return Err(McpError {
+                        code: e.code,
+                        message: std::borrow::Cow::from(format!(
+                            "batch rolled back: edge {} failed: {} (mode all_or_nothing); \
+                             nothing was written",
+                            v.index, e.message
+                        )),
+                        data: Some(serde_json::json!({ "failed_index": v.index })),
+                    });
+                }
+                results[v.index] = Some(refused(v.index, "failed", e));
+            }
+        }
+    }
+
+    // ── 4. One refold per target still due, after its last row ──────────────
+    for target in std::mem::take(&mut due.order) {
+        match refold(&mut tx, viewer, target).await {
+            Ok(()) => refolds += 1,
+            Err(e) if mode == BatchLinkMode::AllOrNothing => return Err(e),
+            // per_edge: the rows stand (their BBAs are stored); the target's
+            // cache keeps its earlier value until the next recompute.
+            Err(e) => tracing::warn!(target = %target, error = %e.message, "{TOOL}: refold failed"),
+        }
+    }
+
+    let mut targets = Vec::with_capacity(touched.len());
+    for id in touched {
+        targets.push(BatchLinkEpistemicTarget {
+            claim_id: id.to_string(),
+            belief: read_target_belief(&mut tx, viewer, id).await?,
+        });
+    }
+
+    let committed = if dry_run {
+        tx.rollback().await.map_err(internal_error)?;
+        false
+    } else {
+        tx.commit().await.map_err(internal_error)?;
+        // The edges have landed: only now do they count in the guard's journal.
+        for risk in &warned {
+            risk.log_accepted(TOOL, Some(actor_id));
+        }
+        true
+    };
+
+    let results: Vec<BatchLinkEpistemicRow> = results.into_iter().flatten().collect();
+    let mut totals = BatchLinkEpistemicTotals {
+        requested,
+        refolds,
+        ..Default::default()
+    };
+    for r in &results {
+        match r.status {
+            "created" => totals.created += 1,
+            "existing" => totals.existing += 1,
+            "rejected" => totals.rejected += 1,
+            _ => totals.failed += 1,
+        }
+        if r.belief_wired == Some(true) {
+            totals.belief_wired += 1;
+        }
+    }
+
+    success_json(&BatchLinkEpistemicResponse {
+        mode: mode.as_str(),
+        dry_run,
+        committed,
+        totals,
+        results,
+        targets,
+    })
+}
