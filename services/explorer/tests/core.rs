@@ -1403,11 +1403,133 @@ async fn landing_shows_stats_themes_and_communities() {
     assert!(body.contains("action=\"/explorer/search\""));
     assert!(body.contains("<option value=\"evidence\">"));
 
-    // Cached per viewer for 60 s: a second view makes no upstream calls
-    // (each mock expects exactly one hit).
+    // Cached per viewer for 60 s: a second view makes no data calls (each
+    // mock expects exactly one hit), only the membership read that scopes
+    // the cache.
     let res = app.get_as("/explorer/", &sid).await;
     assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(upstream_paths(&app).await.len(), 3);
+    assert_eq!(app.data_requests().await.len(), 3);
+}
+
+/// Backlog 757d5cdb: the landing page's 60 s per-viewer entries are filed
+/// under the viewer's membership set, so a viewer removed from a team within
+/// the TTL is not shown the team themes cached while they were a member.
+#[tokio::test]
+async fn a_revoked_viewer_gets_no_cached_team_rows_on_the_landing_page() {
+    let app = spawn().await;
+    app.memberships_change(
+        "tok",
+        common::my_groups_json(&[("9c9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a10", "reader")]),
+        common::my_groups_json(&[]),
+    )
+    .await;
+    mount_get(&app, "/api/v1/stats", 200, stats_json(), 2).await;
+    mount_get(
+        &app,
+        "/api/v1/graph/communities/overview",
+        200,
+        communities_json(),
+        2,
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/themes/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(themes_json()))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/themes/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"themes": [
+            {"id": "9b9b9b9b-0000-4000-8000-000000000019", "label": "Optics", "claim_count": 12}
+        ]})))
+        .with_priority(2)
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+
+    let member = app.get_as("/explorer/", &sid).await;
+    assert_eq!(member.status, StatusCode::OK, "{}", member.body);
+    assert!(member.body.contains("Thermodynamics"));
+    let revoked = app.get_as("/explorer/", &sid).await;
+    assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.body);
+    assert!(
+        !revoked.body.contains("Thermodynamics"),
+        "served the team theme cached before the revocation"
+    );
+    assert!(revoked.body.contains("Optics"));
+    app.upstream.verify().await;
+}
+
+/// Review of 757d5cdb: the landing page reads the viewer's memberships
+/// before, not alongside, the data the cache files under them. A data call
+/// made concurrently could return rows from before a revocation and file
+/// them under the post-revocation set.
+#[tokio::test]
+async fn the_landing_page_reads_memberships_before_its_data() {
+    let app = spawn().await;
+    let arrivals = common::Arrivals::default();
+    let delay = Duration::from_millis(250);
+    app.slow_memberships(&arrivals, delay).await;
+    for (p, body) in [
+        ("/api/v1/stats", stats_json()),
+        ("/api/v1/graph/themes/overview", themes_json()),
+        ("/api/v1/graph/communities/overview", communities_json()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(arrivals.answer(ResponseTemplate::new(200).set_body_json(body)))
+            .mount(&app.upstream)
+            .await;
+    }
+    let sid = app.sign_in("tok");
+
+    let res = app.get_as("/explorer/", &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("Thermodynamics"), "{}", res.body);
+    arrivals.assert_memberships_read_first(delay);
+}
+
+/// Review of 757d5cdb: a 429 on the membership read that scopes the landing
+/// page's cache degrades every section with it and makes none of their data
+/// calls, which a per-principal rate limit would refuse too.
+#[tokio::test]
+async fn a_rate_limited_membership_read_degrades_the_landing_page_without_data_calls() {
+    let app = spawn().await;
+    Mock::given(method("GET"))
+        .and(path(common::GROUPS_MINE))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "error": "RateLimited", "message": "slow down"
+        })))
+        .mount(&app.upstream)
+        .await;
+    mount_get(&app, "/api/v1/stats", 200, stats_json(), 0).await;
+    mount_get(&app, "/api/v1/graph/themes/overview", 200, themes_json(), 0).await;
+    mount_get(
+        &app,
+        "/api/v1/graph/communities/overview",
+        200,
+        communities_json(),
+        0,
+    )
+    .await;
+    let sid = app.sign_in("tok");
+
+    let res = app.get_as("/explorer/", &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(
+        res.body
+            .matches("<p class=\"section-unavailable\">The EpiGraph API rejected this request.</p>")
+            .count(),
+        3,
+        "{}",
+        res.body
+    );
+    assert!(!res.body.contains("Thermodynamics"));
+    assert_eq!(app.data_requests().await.len(), 0);
+    app.upstream.verify().await;
+    assert!(app.state.sessions.get(&sid).is_some(), "a 429 ends nothing");
 }
 
 #[tokio::test]
