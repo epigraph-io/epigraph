@@ -13,7 +13,12 @@
 //!   enqueue trigger disabled, the write schedules no recompute and the verb
 //!   REFUSES it, exit 1, nothing written;
 //! - an object the read path would ignore is refused before any connection;
-//! - the same object again is UNCHANGED, nothing written.
+//! - the same object again is UNCHANGED, nothing written, including the same
+//!   object with a number spelt differently (`1` for a stored `1.0`: one
+//!   jsonb value, which 401's trigger treats as no change);
+//! - a `frame_profile` row another session commits for the same claim while
+//!   the verb runs does not satisfy the read-back: with this frame's enqueue
+//!   trigger disabled the verb still REFUSES.
 
 mod viewer_fixture;
 
@@ -265,4 +270,153 @@ async fn an_object_the_read_path_would_ignore_is_refused_before_any_connection(p
     assert_eq!(r.code, 1, "{}", r.show());
     assert!(r.stderr.contains("override refused"), "{}", r.show());
     assert_eq!(stored(&pool, f).await, None);
+}
+
+fn set_args<'a>(fid: &'a str, object: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut v = vec![
+        "frame-belief-profile",
+        "set",
+        "--frame",
+        fid,
+        "--json",
+        object,
+        "--reason",
+        "probe",
+    ];
+    v.extend_from_slice(extra);
+    v
+}
+
+/// The stored `{"testimonial_ceiling": 1.0}` and a new `{"testimonial_ceiling":
+/// 1}` are one jsonb value: 401's trigger sees no tier change and queues
+/// nothing. The verb must call that UNCHANGED (compared in the database), not
+/// write it and then refuse for a missing trigger.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_same_object_with_a_number_spelt_differently_is_unchanged(pool: PgPool) {
+    let (_login, dsn) = maintenance_login(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "frame-profile-num").await;
+    let f = frame(&pool).await;
+    let a = fixture::seed_group_claim(&pool, agent, group, "frame profile num").await;
+    bba(&pool, a, f, agent).await;
+    sqlx::query(
+        "UPDATE frames SET properties = properties || \
+         '{\"belief_profile\": {\"testimonial_ceiling\": 1.0}}'::jsonb WHERE id = $1",
+    )
+    .bind(f)
+    .execute(&pool)
+    .await
+    .expect("store 1.0");
+    clear_queue(&pool).await;
+
+    let fid = f.to_string();
+    let r = run_with(
+        &set_args(
+            &fid,
+            r#"{"testimonial_ceiling": 1}"#,
+            &["--apply", "--confirm-count", "1"],
+        ),
+        Some(&dsn),
+    );
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert!(r.stdout.contains("UNCHANGED"), "{}", r.show());
+    assert_eq!(queued(&pool).await, vec![], "nothing queued");
+    assert!(audit_rows(&pool, f).await.is_empty(), "no audit row");
+}
+
+/// The read-back counts only rows THIS transaction inserted. Another session
+/// queues a `frame_profile` row for the frame's claim and commits it after
+/// the verb took its queue mark and wrote, but before the read-back (the
+/// verb is parked on an advisory lock that session holds, from a test
+/// trigger on `frames`). With this frame's enqueue trigger disabled the
+/// write scheduled nothing itself, so it must still be REFUSED.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_another_session_commits_does_not_satisfy_the_read_back(pool: PgPool) {
+    let (_login, dsn) = maintenance_login(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "frame-profile-race").await;
+    let f = frame(&pool).await;
+    let a = fixture::seed_group_claim(&pool, agent, group, "frame profile race").await;
+    bba(&pool, a, f, agent).await;
+    clear_queue(&pool).await;
+    for stmt in [
+        "ALTER TABLE frames DISABLE TRIGGER frames_enqueue_belief_recompute_profile",
+        "CREATE FUNCTION public.test_park_frame_write() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(401401); RETURN NULL; END $$",
+        "GRANT EXECUTE ON FUNCTION public.test_park_frame_write() TO epigraph_maintenance",
+        "CREATE TRIGGER test_park_frame_write AFTER UPDATE ON frames \
+         FOR EACH ROW EXECUTE FUNCTION public.test_park_frame_write()",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.expect(stmt);
+    }
+
+    // The other session: holds the lock and queues the claim, uncommitted.
+    let mut other = pool.begin().await.expect("begin the other session");
+    sqlx::query("SELECT pg_advisory_xact_lock(401401)")
+        .execute(&mut *other)
+        .await
+        .expect("take the lock");
+    sqlx::query(
+        "INSERT INTO belief_recompute_queue (claim_id, reason, enqueued_at) \
+         VALUES ($1, 'frame_profile', clock_timestamp())",
+    )
+    .bind(a)
+    .execute(&mut *other)
+    .await
+    .expect("queue the claim in the other session");
+
+    let fid = f.to_string();
+    let args: Vec<String> = set_args(
+        &fid,
+        r#"{"testimonial_ceiling": 0.2}"#,
+        &["--apply", "--confirm-count", "1"],
+    )
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let child = Command::new(BIN)
+        .args(&args)
+        .env("RUST_LOG", "warn")
+        .env_remove("DATABASE_URL")
+        .env_remove("MAINTENANCE_DATABASE_URL")
+        .env(DSN_ENV, &dsn)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn epigraph-operator");
+
+    // Wait until the verb has written and is parked on the lock.
+    let mut parked = false;
+    for _ in 0..600 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read pg_locks");
+        if waiting > 0 {
+            parked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(parked, "the verb never reached the parked write");
+    other.commit().await.expect("commit the other session");
+
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .expect("join")
+        .expect("wait for epigraph-operator");
+    let r = Run {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    assert_eq!(r.code, 1, "{}", r.show());
+    assert!(r.stderr.contains("REFUSED"), "{}", r.show());
+    assert_eq!(stored(&pool, f).await, None, "nothing written");
+    assert!(audit_rows(&pool, f).await.is_empty(), "no audit row");
+    assert_eq!(
+        queued(&pool).await,
+        vec![(a, "frame_profile".to_string())],
+        "only the other session's committed row is queued"
+    );
 }

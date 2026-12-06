@@ -10,15 +10,19 @@
 //!    the frame wait, BBA and cache writes that reference it do not) and its
 //!    current object read; an object equal to the stored one is reported
 //!    UNCHANGED and nothing is written (it would queue nothing and move no
-//!    cache);
+//!    cache). Equal is jsonb equality, compared in the database, the same
+//!    test 401's trigger uses to decide whether the tier changed (`1` and
+//!    `1.0` are one value there; they are not as `serde_json::Value`s);
 //! 2. the object is written with `set_frame_overrides` (the Rust check, then
 //!    401's guard in the database);
 //! 3. the claims the frame's tier folds into are counted: every claim with a
 //!    BBA on the frame and every claim whose cache records it
 //!    (`claims.belief_frame_id`), the set migration 401's enqueue trigger
-//!    queues. Each must have a `frame_profile` queue row added by this
-//!    write, else the run is REFUSED and rolled back (nothing written,
-//!    nothing queued). That is the
+//!    queues. Each must have a `frame_profile` queue row inserted by THIS
+//!    transaction (its `xmin` is this transaction's id, so a row another
+//!    session committed meanwhile for the same claim does not count), else
+//!    the run is REFUSED and rolled back (nothing written, nothing queued).
+//!    That is the
 //!    ruling's "refuse an override write unless it schedules the affected
 //!    frame's recompute", checked rather than assumed: a database without
 //!    401's trigger (or with it disabled) refuses here;
@@ -123,14 +127,22 @@ pub async fn run(
     out: &mut impl Write,
 ) -> anyhow::Result<Report> {
     let mut tx = conn.begin().await?;
-    let row: Option<(String, Option<Value>)> = sqlx::query_as(
-        "SELECT name, properties -> 'belief_profile' FROM public.frames WHERE id = $1 \
+    // `unchanged` is jsonb equality in the database, as 401's trigger WHEN
+    // clause tests it: comparing `serde_json::Value`s instead would call
+    // `{"x": 1}` and `{"x": 1.0}` different, write, queue nothing (the
+    // trigger sees no change) and refuse with a message about a missing
+    // trigger.
+    let row: Option<(String, Option<Value>, bool)> = sqlx::query_as(
+        "SELECT name, properties -> 'belief_profile', \
+                (properties -> 'belief_profile') IS NOT DISTINCT FROM $2::jsonb \
+           FROM public.frames WHERE id = $1 \
          FOR NO KEY UPDATE",
     )
     .bind(o.frame)
+    .bind(&o.overrides)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((name, old)) = row else {
+    let Some((name, old, unchanged)) = row else {
         bail!("no frame {}; nothing was changed", o.frame);
     };
     writeln!(out, "frame {} ({name:?})", o.frame)?;
@@ -141,7 +153,7 @@ pub async fn run(
             .map_or_else(|| "absent".to_string(), Value::to_string),
         o.overrides
     )?;
-    if old.as_ref() == Some(&o.overrides) {
+    if unchanged {
         tx.rollback().await?;
         writeln!(
             out,
@@ -172,6 +184,14 @@ pub async fn run(
     // Counted in the database: a world frame's set is nearly the corpus. A
     // BBA committed on the frame since the write is counted unscheduled
     // (its row is 386's `mass_function`), which refuses: the safe side.
+    // "This write added" is `q.xmin` = this transaction's id, not only
+    // `id > mark`: under READ COMMITTED a `frame_profile` row another
+    // session commits for the same claim after `mark` (a tier write on
+    // another frame sharing the claim) would otherwise satisfy the check
+    // even with this frame's trigger disabled. `run` opens a top-level
+    // transaction and 401's trigger has no exception block, so the rows it
+    // inserts carry the top-level id; were they ever in a subtransaction
+    // the check would refuse, not pass.
     let (affected, unscheduled): (i64, i64) = sqlx::query_as(
         "WITH affected AS ( \
              SELECT mf.claim_id FROM public.mass_functions mf WHERE mf.frame_id = $1 \
@@ -180,7 +200,8 @@ pub async fn run(
          SELECT count(*), \
                 count(*) FILTER (WHERE NOT EXISTS ( \
                     SELECT 1 FROM public.belief_recompute_queue q \
-                     WHERE q.claim_id = a.claim_id AND q.id > $2 AND q.reason = $3)) \
+                     WHERE q.claim_id = a.claim_id AND q.id > $2 AND q.reason = $3 \
+                       AND q.xmin = pg_catalog.pg_current_xact_id()::xid)) \
            FROM affected a",
     )
     .bind(o.frame)
