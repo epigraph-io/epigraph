@@ -6594,8 +6594,8 @@ the commit that closes it. No block is open.
   DELETE on `claim_frames`, whose consumers are the duplicate un-mark (not a custodial act) and
   `scripts/migrate_provenance_bba.py`'s `rollback` (see 410's header); the actor is a
   caller-supplied id (123's limit). Needs a superuser migration login (42501, as 274 already does)
-  and the maintenance role (55000). `tenancy_backfill verify` re-checks the owner, the revoke and
-  the role's isolation.
+  and the maintenance role (55000). `tenancy_backfill verify` re-checks the owner, the revoke, the
+  role's attributes, memberships and isolation, and a missing definer while 410 is recorded.
   Pinned by `epigraph-db/tests/frame_delete_custodian.rs` and
   `epigraph-cli/tests/operator_delete_frames.rs`. Undo: `docs/runbooks/410-undo.sql`. **Deploy
   order:** install the `delete-frames` built with 410 together with it (an older binary's DELETE is
