@@ -711,11 +711,16 @@ it back with `committed: false`. Edges, mass functions, belief caches and
   cached belief as the earlier calls left it. So a row whose source is a
   target an earlier row wired has that source refolded first; it is refolded
   again at the end only if later rows wire it again.
-- `totals.refolds` counts every refold run.
-- In `per_edge` mode, a refold that fails is logged. The rows stand with
-  their mass functions stored, and the target's cache keeps its earlier value
-  until the next recompute. In `all_or_nothing` mode the failure rolls the
-  batch back.
+- `totals.refolds` counts every refold that succeeded.
+- In `per_edge` mode, a refold that fails is logged and drops no row. The
+  rows stand with their mass functions stored, the target's cache keeps its
+  earlier value until the next recompute, and the target's entry carries
+  `refold_failed: true`. If the failed refold was of a later row's source,
+  that row is wired on the source's unchanged cache (what a sequential call
+  reads after its predecessor's refold rolled back) and the source is retried
+  at the end. In a batch, a row's `belief_wired: true` therefore means its
+  mass function is stored; whether its target was recomputed is the target's
+  `refold_failed`. In `all_or_nothing` mode the failure rolls the batch back.
 
 **Response.**
 - `{mode, dry_run, committed, totals {requested, created, existing, rejected,
@@ -723,8 +728,8 @@ it back with `committed: false`. Edges, mass functions, belief caches and
 - `results` has one row per input edge, in input order. Each row carries
   `link_epistemic`'s fields for a written row (`edge_id`, `owned_by_caller`,
   `belief_wired`, `belief_wired_reason`, `belief_target_claim_id`).
-- `targets` lists each refolded claim's cached `{belief, plausibility,
-  pignistic_prob}` after the batch.
+- `targets` lists each touched claim's cached `{belief, plausibility,
+  pignistic_prob}` after the batch, and `refold_failed`.
 
 **Cost.** The whole batch is one transaction: it holds row locks on every
 touched claim, and each written row opens several savepoints (the edge

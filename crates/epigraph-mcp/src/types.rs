@@ -3427,6 +3427,10 @@ pub struct BatchLinkEpistemicTarget {
     pub claim_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub belief: Option<LinkEpistemicBelief>,
+    /// The end-of-batch recompute of this target failed (`per_edge` only):
+    /// its rows' mass functions are stored, but `belief` is the cache from
+    /// before the batch until the next recompute of the claim.
+    pub refold_failed: bool,
 }
 
 /// Response for the `batch_link_epistemic` MCP tool.

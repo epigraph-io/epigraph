@@ -14,6 +14,8 @@
 //! * Validation rejects each class of bad row with `link_epistemic`'s text,
 //!   and the two tools accept and refuse the same relationship spellings
 //!   (they share ONE check, `check_link_request`).
+//! * A refold the database refuses drops no row: `per_edge` keeps the edge
+//!   and names the target `refold_failed`; `all_or_nothing` rolls back.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -749,4 +751,99 @@ async fn an_empty_or_oversized_batch_is_refused(pool: PgPool) {
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{n}");
     }
     assert_eq!(edges_among(&pool, &[a, b]).await, 0);
+}
+
+// ── a refold the database refuses ───────────────────────────────────────────
+
+/// Make every cache write of `claim` fail, as a database fault during its
+/// refold would. Nothing else in a link writes that claim's cache column.
+async fn refuse_refolds_of(pool: &PgPool, claim: Uuid) {
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION test_refuse_refold() RETURNS trigger \
+         LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'test: refold refused'; END$$",
+    )
+    .execute(pool)
+    .await
+    .expect("the refusing trigger function");
+    sqlx::query(&format!(
+        "CREATE TRIGGER test_refuse_refold BEFORE UPDATE OF pignistic_prob ON claims \
+         FOR EACH ROW WHEN (NEW.id = '{claim}'::uuid) EXECUTE FUNCTION test_refuse_refold()"
+    ))
+    .execute(pool)
+    .await
+    .expect("the refusing trigger");
+}
+
+/// S -> T1, T1 -> T2, S -> T3 where T1's refold always fails. Row 1 reads T1
+/// as its source while T1's refold is still due, and that refold fails: the
+/// row is written anyway on T1's unchanged cache (as a sequential call would
+/// read it, its predecessor's refold having rolled back), and T1's failure is
+/// reported on T1's target entry, not hidden behind `committed: true`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_refold_drops_no_row_and_is_reported_on_its_target(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+    let s = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let t1 = seed_claim(&pool, "refold fault middle", 0.5).await;
+    let t2 = seed_claim(&pool, "refold fault end", 0.5).await;
+    let t3 = seed_claim(&pool, "refold fault bystander", 0.5).await;
+    refuse_refolds_of(&pool, t1).await;
+    let ids = [s, t1, t2, t3];
+    let rows = || {
+        vec![
+            edge(s, t1, "supports"),
+            edge(t1, t2, "supports"),
+            edge(s, t3, "supports"),
+        ]
+    };
+
+    batch_link_epistemic(
+        &server,
+        &viewer,
+        batch(rows(), BatchLinkMode::AllOrNothing, false),
+        None,
+    )
+    .await
+    .expect_err("all_or_nothing refuses a batch whose refold fails");
+    assert_eq!(
+        edges_among(&pool, &ids).await,
+        0,
+        "all_or_nothing rolled back"
+    );
+
+    let resp = run(
+        &server,
+        &viewer,
+        batch(rows(), BatchLinkMode::PerEdge, false),
+    )
+    .await;
+    assert_eq!(
+        statuses(&resp),
+        ["created", "created", "created"],
+        "a failed refold of its source must not drop row 1: {resp}"
+    );
+    assert_eq!(resp["committed"], true);
+    assert_eq!(edges_among(&pool, &ids).await, 3);
+    let entry = |id: Uuid| {
+        resp["targets"]
+            .as_array()
+            .expect("targets")
+            .iter()
+            .find(|t| t["claim_id"] == id.to_string())
+            .unwrap_or_else(|| panic!("target {id} reported: {resp}"))
+            .clone()
+    };
+    assert_eq!(entry(t1)["refold_failed"], true, "{resp}");
+    assert_eq!(entry(t3)["refold_failed"], false, "{resp}");
+    assert_eq!(
+        cache(&pool, t1).await.2,
+        None,
+        "CALIBRATION: the trigger refused T1's refold"
+    );
+    assert!(cache(&pool, t3).await.2.is_some(), "T3 refolded");
+    assert_eq!(
+        edge_bbas_on(&pool, &[t1]).await,
+        1,
+        "row 0's mass function is stored"
+    );
 }

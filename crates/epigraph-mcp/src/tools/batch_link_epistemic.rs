@@ -163,14 +163,31 @@ async fn write_row(
     actor_id: Uuid,
     v: &ValidRow,
     due: &DueRefolds,
+    mode: BatchLinkMode,
 ) -> Result<Written, McpError> {
     let edge = upsert_link_edge(conn, edge_signing_key, &v.link).await?;
     // The wire reads its source's cached belief. A sequential call would see
     // the cache every earlier call refolded, so a source with a refold still
     // due is refolded first.
+    //
+    // If that refold fails, `all_or_nothing` gives up the batch (as its
+    // end-of-batch refold does). `per_edge` keeps the row: the wire reads the
+    // source's unchanged cache, which is what a sequential call reads after
+    // its predecessor's failed refold rolled back, and the source stays due,
+    // so the end-of-batch refold retries it and reports it `refold_failed`.
     let flushed = if due.due.contains(&edge.wire_source) {
-        refold(conn, viewer, edge.wire_source).await?;
-        Some(edge.wire_source)
+        match refold(conn, viewer, edge.wire_source).await {
+            Ok(()) => Some(edge.wire_source),
+            Err(e) if mode == BatchLinkMode::AllOrNothing => return Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    source = %edge.wire_source,
+                    error = %e.message,
+                    "{TOOL}: refold of a row's source failed; wiring on its unchanged cache"
+                );
+                None
+            }
+        }
     } else {
         None
     };
@@ -357,10 +374,10 @@ pub async fn batch_link_epistemic(
         // any failure there drops the whole transaction, so a per-row
         // savepoint would only add a subtransaction per row.
         let outcome = if mode == BatchLinkMode::AllOrNothing {
-            write_row(&mut tx, viewer, key, actor_id, v, &due).await
+            write_row(&mut tx, viewer, key, actor_id, v, &due, mode).await
         } else {
             let mut sp = (&mut *tx).begin().await.map_err(internal_error)?;
-            let outcome = write_row(&mut sp, viewer, key, actor_id, v, &due).await;
+            let outcome = write_row(&mut sp, viewer, key, actor_id, v, &due, mode).await;
             if outcome.is_ok() {
                 sp.commit().await.map_err(internal_error)?;
             } else {
@@ -404,13 +421,19 @@ pub async fn batch_link_epistemic(
     }
 
     // ── 4. One refold per target still due, after its last row ──────────────
+    let mut refold_failed: HashSet<Uuid> = HashSet::new();
     for target in std::mem::take(&mut due.order) {
         match refold(&mut tx, viewer, target).await {
             Ok(()) => refolds += 1,
             Err(e) if mode == BatchLinkMode::AllOrNothing => return Err(e),
             // per_edge: the rows stand (their BBAs are stored); the target's
-            // cache keeps its earlier value until the next recompute.
-            Err(e) => tracing::warn!(target = %target, error = %e.message, "{TOOL}: refold failed"),
+            // cache keeps its earlier value until the next recompute, and its
+            // entry says so (`refold_failed`), since `committed: true` and the
+            // rows' `belief_wired: true` cannot.
+            Err(e) => {
+                tracing::warn!(target = %target, error = %e.message, "{TOOL}: refold failed");
+                refold_failed.insert(target);
+            }
         }
     }
 
@@ -419,6 +442,7 @@ pub async fn batch_link_epistemic(
         targets.push(BatchLinkEpistemicTarget {
             claim_id: id.to_string(),
             belief: read_target_belief(&mut tx, viewer, id).await?,
+            refold_failed: refold_failed.contains(&id),
         });
     }
 
