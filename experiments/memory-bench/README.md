@@ -92,3 +92,98 @@ Environment (optional):
   falls back to lexical search.
 
 Binaries: `--bin-dir <dir>`, otherwise `${CARGO_TARGET_DIR:-target}/debug`.
+
+## The EpiGraph adapter (backlog f571353e)
+
+`epigraph_adapter.py` connects EpiGraph to
+[memory-benchmark-harness](https://github.com/dl1683/memory-benchmark-harness)
+as a CommandAdapter. For each event, the harness starts the adapter command
+with the request JSON on stdin and reads the response JSON from stdout. The
+adapter uses only the scratch API's HTTP routes.
+`bench-config.json` pins:
+- the harness repository and commit;
+- the benchmark, AMA-Bench, as a smoke subset of 2 episodes with at most 3
+  questions each;
+- the recall size `k`;
+- the LLM model;
+- a seed (recorded only; see below);
+- the two token scopes.
+
+```bash
+eval "$(experiments/memory-bench/scratch-db.sh up --build)"
+git clone https://github.com/dl1683/memory-benchmark-harness <harness dir>
+git -C <harness dir> checkout <the commit bench-config.json pins>
+(cd <harness dir> && uv venv && uv pip install -e ".[datasets]")
+python3 experiments/memory-bench/epigraph_adapter.py init \
+  --config experiments/memory-bench/bench-config.json \
+  --state-dir "$MEMBENCH_STATE_DIR" --bench-env "$MEMBENCH_STATE_DIR/bench.env"
+python3 experiments/memory-bench/epigraph_adapter.py run \
+  --config experiments/memory-bench/bench-config.json \
+  --state-dir "$MEMBENCH_STATE_DIR" --harness-dir <harness dir> --out <dir>/score.json
+experiments/memory-bench/scratch-db.sh teardown "$MEMBENCH_STATE_DIR"
+```
+
+`init` does the following, refusing an API that is not on loopback:
+1. Mints a write token (`claims:read claims:write groups:write`) from the
+   admin client in `bench.env`.
+2. Creates a keyed bench group of kind `team`, whose only member is the
+   bench agent.
+3. Mints the answer-phase token with `claims:read` only.
+4. Checks that this token was granted no write scope and that a claim write
+   with it is refused. If it was not refused, `init` fails.
+
+The tokens go into `<state dir>/adapter-state.json` (mode 0600).
+
+The events work as follows:
+- **observe**: writes the finished turn (question and ground-truth answer)
+  as one claim in the bench group, with the write token.
+- **answer**: makes one `POST /api/v1/search/semantic`, which over-fetches
+  `recall.overfetch` hits and keeps the first `k` from this scenario, and
+  one LLM call (`claude -p` with the pinned model, no tools and no MCP
+  server). It uses only the read-only token, through a client that can send
+  only GETs and that one POST. It reads the visible claim count before and
+  after, and fails the event if the count changed.
+- The harness has no seed event, and AMA-Bench's memory is the agent
+  trajectory in each request's `seed_context`. So a scenario's first
+  answer event first writes the task and one claim per trajectory step with
+  the write token. Only then does the read-only answer phase start.
+  `memories_from_seed` is the one place that knows a benchmark's seed
+  shape.
+
+`run` does the following:
+1. Refuses a harness checkout that is not at the pinned commit.
+2. Runs `memorybench run` at concurrency 1 with this adapter and writes the
+   harness's score JSON to `--out`.
+3. Writes `<out>.epigraph.json`, which holds:
+   - the pins;
+   - the number of answer events;
+   - the claims each answer phase added, which must be 0;
+   - the claims the seed and observe phases created;
+   - the change in the visible claim count over the run.
+
+`no_answer_phase_writes` is true only when the answer phases added nothing
+AND the claim count grew by exactly the seed and observe writes. If it is
+false, `run` exits 1.
+
+Limits:
+- **Recall ranking.** It needs an embedder. Without `OPENAI_API_KEY`, the
+  server ranks semantic search with a deterministic mock vector, so the hits
+  come back in an arbitrary order and the score measures nothing.
+- **Scenario isolation.** Every scenario shares one group, and the
+  semantic-search route has no group or label filter. So isolation comes
+  from a per-run, per-scenario marker at the start of each claim, plus the
+  over-fetch. A scenario with fewer than `k` marked hits in the over-fetch
+  window gets fewer memories.
+- **Seed.** The seed is recorded in the audit. Neither the harness nor
+  `claude -p` takes a sampling seed, so it does not make the LLM
+  deterministic.
+- **Model id.** The pinned model id is the one the repository's theme
+  labeller already uses with `claude -p`.
+
+Tests (offline: a fake API that enforces the real routes' scopes, a fake LLM
+and a fake harness that drives the adapter as the harness's CommandAdapter
+does):
+
+```bash
+python3 -m unittest discover -s experiments/memory-bench/tests
+```

@@ -1,0 +1,35 @@
+{
+  "harness": {
+    "repository": "https://github.com/dl1683/memory-benchmark-harness",
+    "commit": "d70be5f449e841770492608e0f5dfc334c3546aa",
+    "package_version": "0.1.0",
+    "command": ["uv", "run", "--project", "{harness_dir}", "memorybench"]
+  },
+  "benchmark": {
+    "name": "ama_bench",
+    "limit": 2,
+    "offset": 0,
+    "max_turns_per_scenario": 3,
+    "concurrency": 1
+  },
+  "recall": {
+    "k": 8,
+    "overfetch": 100,
+    "min_similarity": 0.0
+  },
+  "llm": {
+    "provider": "claude-cli",
+    "model": "claude-haiku-4-5-20251001",
+    "timeout_secs": 120,
+    "command": null
+  },
+  "seed": 20261206,
+  "memory": {
+    "max_seed_items": 200,
+    "max_chars": 4000
+  },
+  "scopes": {
+    "write": "claims:read claims:write groups:write",
+    "read": "claims:read"
+  }
+}
