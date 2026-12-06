@@ -408,21 +408,40 @@ async fn owned_workflow(pool: &PgPool, canonical: &str, group: Uuid) -> Uuid {
     id
 }
 
-/// An `executes` edge written on the harness's unstamped privileged session,
-/// as the shared system agent's legacy plans were: owned by a group no
-/// application caller writes. Returns `(edge, owner_group_id)`.
+/// An `executes` edge as the shared system agent's legacy plans left them:
+/// owned by a group no application caller writes (the world group). Since
+/// migration 409 a both-public edge with a workflow end takes its source
+/// end's group at INSERT, so the legacy owner is put back with the triggers
+/// off (`session_replication_role = replica`, the harness superuser only), the
+/// state 409's deploy-time re-own has not yet moved. Returns `(edge,
+/// owner_group_id)`.
 async fn legacy_executes(pool: &PgPool, workflow: Uuid, claim: Uuid) -> (Uuid, Option<Uuid>) {
-    sqlx::query_as(
+    let mut tx = pool.begin().await.expect("begin");
+    let edge: Uuid = sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
                             properties) \
          VALUES ($1, 'workflow', $2, 'claim', 'executes', '{\"plan_index\": 0}'::jsonb) \
-         RETURNING id, owner_group_id",
+         RETURNING id",
     )
     .bind(workflow)
     .bind(claim)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
-    .expect("seed an executes edge")
+    .expect("seed an executes edge");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off for the legacy owner");
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE edges SET owner_group_id = '00000000-0000-0000-0000-000000000000'::uuid \
+          WHERE id = $1 RETURNING owner_group_id",
+    )
+    .bind(edge)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("the legacy world owner");
+    tx.commit().await.expect("commit");
+    (edge, owner)
 }
 
 async fn edge_is_open(pool: &PgPool, edge: Uuid) -> bool {
