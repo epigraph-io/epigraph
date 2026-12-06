@@ -1188,7 +1188,6 @@ pub async fn retract_claim(
     let mut tx = state.write_as(&viewer, "retract_claim").await?;
     let act = ClaimRepository::retract_act_conn(
         &mut tx,
-        &viewer,
         state.edge_signing_key(),
         ClaimId::from_uuid(claim_id),
         ClaimId::from_uuid(req.retracted_by),

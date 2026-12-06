@@ -659,21 +659,11 @@ pub async fn retract_claim(
         "retract",
     )
     .await?;
-    // The write predicate is the STAMP's: the caller's own viewer, or on the
+    // Write authority is the STAMP's row security: the caller's own, or on the
     // `claims:admin` borrow the server agent's, whose write authority the
-    // borrowed transaction carries.
-    let borrowed_viewer = if viewer.principal() == Some(actor) {
-        None
-    } else {
-        Some(
-            epigraph_db::visibility::Viewer::resolve(&server.pool, actor)
-                .await
-                .map_err(internal_error)?,
-        )
-    };
+    // borrowed transaction carries (as for supersede and mark_duplicate).
     let act = ClaimRepository::retract_act_conn(
         &mut tx,
-        borrowed_viewer.as_ref().unwrap_or(viewer),
         Some(edge_key),
         ClaimId::from_uuid(claim),
         ClaimId::from_uuid(retracted_by),

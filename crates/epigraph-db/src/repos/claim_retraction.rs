@@ -94,19 +94,18 @@ impl ClaimRepository {
     /// the surface (`retract_claim`, `http:retract_claim`); `reason` is the
     /// caller's text, recorded on the edge.
     ///
-    /// `viewer` is the identity `conn` is stamped as (the caller's, or the
-    /// server agent's on the MCP `claims:admin` borrow): the retiring UPDATE
-    /// carries its write predicate, and runs under the same session's row
-    /// security, so a claim it may read but not write is refused with nothing
-    /// written.
+    /// Write authority is the stamped session's row security (the caller's
+    /// stamp, or the server agent's on the MCP `claims:admin` borrow), as for
+    /// [`Self::supersede_act_conn`] and [`Self::mark_duplicate_act_conn`]: the
+    /// retiring UPDATE carries no spliced predicate, and a claim the session
+    /// may read but not write is refused with nothing written.
     ///
     /// # Errors
-    /// The refusals of the module docs; `DbError::WriteRefused` when `viewer`
-    /// may not write the claim; `DbError::QueryFailed` for a refused
+    /// The refusals of the module docs; `DbError::WriteRefused` when the
+    /// session may not write the claim; `DbError::QueryFailed` for a refused
     /// statement; `DbError::InvalidData` if the edge cannot be attested.
     pub async fn retract_act_conn(
         conn: &mut sqlx::PgConnection,
-        viewer: &crate::visibility::Viewer,
         key: Option<EdgeSigningKey<'_>>,
         retracted: ClaimId,
         retracted_by: ClaimId,
@@ -204,8 +203,9 @@ impl ClaimRepository {
         // flip (chk_deprecated_no_embedding, migration 052). `retired_by` and
         // `retired_at` are the database's word: 398's guard re-stamps them on
         // an application session; set here too so a privileged session's row
-        // carries them.
-        let sql = viewer.splice_write(
+        // carries them. Row security (claims_tenancy's UPDATE policy) decides
+        // write authority on the stamped session.
+        let flipped = sqlx::query(
             "UPDATE claims AS c \
                 SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
                     retired_kind = $3, retired_into = $2, retired_at = now(), \
@@ -213,21 +213,17 @@ impl ClaimRepository {
                         NULLIF(current_setting('epigraph.borrow_actor_id', true), '')::uuid, \
                         public.epigraph_principal_id()), \
                     updated_at = NOW() \
-              WHERE c.id = $1 AND c.is_current \
-                /* {WRITABLE:c} */",
-            4,
-        );
-        let mut q = sqlx::query(&sql)
-            .bind(x)
-            .bind(y)
-            .bind(RETIRED_KIND_RETRACTION);
-        if let Some(w) = viewer.writable_bind() {
-            q = q.bind(w);
-        }
-        let flipped = q.execute(&mut *tx).await?.rows_affected();
+              WHERE c.id = $1 AND c.is_current",
+        )
+        .bind(x)
+        .bind(y)
+        .bind(RETIRED_KIND_RETRACTION)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         if flipped != 1 {
             // The row is locked and current (above), so the only row the
-            // predicate drops is one `viewer` may not write.
+            // UPDATE policy drops is one this session may not write.
             return Err(DbError::WriteRefused {
                 entity: "Claim".to_string(),
                 id: x,

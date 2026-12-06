@@ -1495,13 +1495,17 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // gated (`write_target_of`, both claims) then write: the retraction act
-    // takes the viewer; the cascade deferral (migration 398's `retraction`
-    // cause) is recorded on the act's caller-stamped transaction by 117's
-    // definer, which checks the act itself (CX03).
+    // runs on the caller-stamped transaction, whose row security decides
+    // write authority (as `supersede_act_conn` below); the cascade deferral
+    // (migration 398's `retraction` cause) is recorded on the same transaction
+    // by 117's definer, which checks the act itself (CX03).
     (
         "versioning.rs",
         "retract_claim",
-        &["admin_session_or_deferral"],
+        &[
+            "ClaimRepository::retract_act_conn",
+            "admin_session_or_deferral",
+        ],
     ),
     // gated (`write_target_of`) then write. The detached factors SELECT that
     // was registered here only logged a count and is deleted (backlog 79e1f75d).
