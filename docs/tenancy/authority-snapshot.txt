@@ -99,6 +99,7 @@ function | epigraph_create_elevation_ticket(p_client uuid, p_family uuid, p_mode
 function | epigraph_create_passkey_enrollment(p_person uuid, p_reason text, p_label text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=24533e01ae9661806a98411ad264345f | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_create_passkey_enrollment(p_person uuid, p_reason text, p_label text, p_act uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=0525137e0195617459528556ead4db6c | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_create_team_group(p_name text, p_admin uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=cbd8ee448d29a8e3c42e8fccef78a5a3 | config=search_path=public, pg_temp | public_execute=false
+function | epigraph_custodial_delete_frames(p_actor uuid, p_frames uuid[], p_reason text, p_details jsonb) | owner=epigraph_frame_purger | security=definer | lang=plpgsql | leakproof=false | md5=7234d23e1f8c7268f41f32a9e15dd6d0 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_decline_group_invitation(p_invitation uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=6e41cdb44e68471afc5479057bcff8e5 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_decomposition_exists(p_parent uuid, p_child uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=94162470a8157e869cf19ddd9c71c5b8 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_dedup_move_bbas(p_dup uuid, p_canonical uuid, p_perspectives uuid[]) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=7b6a5c682c19b76a0291d9f91c2d2cb8 | config=search_path=pg_catalog, public, pg_temp | public_execute=false
@@ -1048,6 +1049,8 @@ grant | function | epigraph_create_elevation_ticket(p_client uuid, p_family uuid
 grant | function | epigraph_create_passkey_enrollment(p_person uuid, p_reason text, p_label text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_create_passkey_enrollment(p_person uuid, p_reason text, p_label text, p_act uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_create_team_group(p_name text, p_admin uuid, p_reason text) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_custodial_delete_frames(p_actor uuid, p_frames uuid[], p_reason text, p_details jsonb) | epigraph_frame_purger | EXECUTE
+grant | function | epigraph_custodial_delete_frames(p_actor uuid, p_frames uuid[], p_reason text, p_details jsonb) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_decline_group_invitation(p_invitation uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_decline_group_invitation(p_invitation uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_decomposition_exists(p_parent uuid, p_child uuid) | epigraph_app | EXECUTE
@@ -1589,7 +1592,8 @@ grant | table | experiments | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | factors | epigraph_app | SELECT
 grant | table | factors | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | frames | epigraph_app | DELETE,INSERT,SELECT,UPDATE
-grant | table | frames | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
+grant | table | frames | epigraph_frame_purger | DELETE
+grant | table | frames | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | gap_analyses | epigraph_app | INSERT,SELECT
 grant | table | gap_analyses | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | graph_cluster_runs | epigraph_app | DELETE,INSERT,SELECT,UPDATE
@@ -1718,11 +1722,13 @@ defacl | <migrator> | public | S | epigraph_app | SELECT,USAGE
 defacl | <migrator> | public | r | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 role | epigraph_app | super=false | bypassrls=false | createrole=false | createdb=false | replication=false | inherit=true
 role | epigraph_bba_guard_owner | super=false | bypassrls=false | createrole=false | createdb=false | replication=false | inherit=false
+role | epigraph_frame_purger | super=false | bypassrls=false | createrole=false | createdb=false | replication=false | inherit=true
 role | epigraph_identity_attestor | super=false | bypassrls=false | createrole=false | createdb=false | replication=false | inherit=true
 role | epigraph_maintenance | super=false | bypassrls=false | createrole=false | createdb=false | replication=false | inherit=true
 role | epigraph_operator_link_retirer | super=false | bypassrls=false | createrole=false | createdb=false | replication=false | inherit=true
 role | epigraph_seed | super=false | bypassrls=false | createrole=false | createdb=false | replication=false | inherit=true
 role | pg_database_owner | super=false | bypassrls=false | createrole=false | createdb=false | replication=false | inherit=true
+member | epigraph_maintenance | epigraph_frame_purger | admin=false
 member | epigraph_maintenance | epigraph_operator_link_retirer | admin=false
 trigger | claims | claims_agent_scope_claim_door | enabled=O | CREATE TRIGGER claims_agent_scope_claim_door AFTER INSERT ON public.claims FOR EACH ROW EXECUTE FUNCTION epigraph_agent_scope_row_door('claim_write')
 trigger | claims | claims_agent_scope_label_door | enabled=O | CREATE TRIGGER claims_agent_scope_label_door AFTER UPDATE OF labels ON public.claims FOR EACH ROW WHEN ((old.labels IS DISTINCT FROM new.labels)) EXECUTE FUNCTION epigraph_agent_scope_row_door('label_write')

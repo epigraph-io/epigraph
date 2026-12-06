@@ -1096,7 +1096,8 @@ schema-wide. Migration 119 grants it DELETE on the tables the job handlers
 delete from (`jobs`, `graph_cluster_runs`, `graph_clusters`, `cluster_edges`,
 `claim_cluster_membership`, `claim_themes`). Migrations 115, 117 and 118
 grant the cascade's. Later migrations add DELETE where a maintenance verb
-needs it: `frames` (158, for `epigraph-operator delete-frames`), and
+needs it: `frames` (158, for `epigraph-operator delete-frames`; moved off the
+role by 410 to the custodial delete definer's owner), and
 `recall_events` and `events` (186, for `prune_recall_events`). The
 sealed-content tables are deliberately not granted. 119 also removes the
 application role's ability to enqueue any job: `jobs_app`'s WITH CHECK admits
@@ -3579,12 +3580,19 @@ per writer (`combination_method`) and reason. Rules and reasons:
 ### `epigraph-operator delete-frames`
 
 `delete-frames --ids-file <f> [--companion-claims-file <f>] --reason <text>
-[--apply --confirm-delete <N>]` removes an explicit list of test or probe
-`frames` rows, with the rows that cascade from them. It refuses any frame
-that a real claim or another row still depends on, and records one
-`operator.frames_deleted` audit row. Exit 3 means at least one listed frame
-was refused, and then nothing is written under `--apply`. It runs on a
-NOSUPERUSER maintenance login from migration 158 on. A `delete-frames`
+[--apply --confirm-delete <N> --actor <custodian>]` removes an explicit list
+of test or probe `frames` rows, with the rows that cascade from them. It
+refuses any frame that a real claim or another row still depends on. Exit 3
+means at least one listed frame was refused, and then nothing is written
+under `--apply`. It runs on a NOSUPERUSER maintenance login. From migration
+410 on, deleting a frame is a custodial act: `--apply` names `--actor`, a
+registered human holding a live `role:platform-custodian` assignment, and
+the delete goes through `epigraph_custodial_delete_frames`, which re-checks
+the custodian and writes one `platform.frames_deleted` row (before 410 the
+tool wrote an `operator.frames_deleted` row itself). The maintenance role no
+longer holds DELETE on `frames` after 410, so a bare `DELETE FROM frames` on
+the maintenance DSN is refused; install the `delete-frames` built with 410
+together with it. A `delete-frames`
 built for migration 194 purges retracted BBAs through the audited purge
 definer (`epigraph_purge_mass_functions`), so install it AFTER 194 is
 applied. It refuses, before connecting, a `--reason` that is blank after
@@ -5209,6 +5217,7 @@ here. Each migration's header is authoritative and holds its full undo.
 | 354 | The five harvester tables (`harvester_sources`, `harvester_fragments`, `harvester_audit_reports`, `harvester_claim_provenance`, `harvester_enriched_concepts`) are dropped with their grants, triggers and policies, and the four shared definers that named them are re-stated without those arms. **Measure first:** `SELECT count(*)` of each as a superuser; 354 refuses (`55000`, nothing changed) while any holds a row. **Migrate FIRST, then the API binary of this change**: that binary's seal no longer blanks harvester fragment text, so it must not serve a database below 354 that holds harvester rows. An older binary boots on 354 but its seal fails (`42P01`). The operator CLI of this change refuses a database below 354. Apply as a superuser. Undo: `docs/runbooks/354-undo.sql` (recreates the tables empty, owned by the login that runs it, with a fresh migrate's grants; run it before any older runbook that names them). **Before 354, record each table's owner and ACL** (`\dp public.harvester_*`) so an undo can be compared against it. |
 | 355 | Declares `papers.abstract_text` (`text`, nullable) and `papers.properties` (`jsonb NOT NULL DEFAULT '{}'`), with `epigraph_app` INSERT (not UPDATE) on both, as a deployed database already carries them. No order against the binaries. Where both columns already exist it runs no ALTER TABLE; where their INSERT grants exist too (255 ran after the columns appeared) it changes nothing, and where they do not it adds `epigraph_app` INSERT on them. A column that already exists with a different definition is left as it is, without a warning; only the end-state comparison below shows it. **After migrating**, the end-state catalog comparison should show no `papers` column or column-ACL difference from a fresh migrate. No undo: reversing it would mean dropping the columns, which destroys their data on a deployed database. |
 | 359 | The three `*_require_tenancy` trigger bodies' caller-reachable refusals carry a refusal code (`TEN03`–`TEN06`): 216's bodies re-stated with only the RAISE text changed (and row ids moved from the message to DETAIL) and every SQLSTATE kept. No order against the binaries: an older binary answers them as before; this change's binary answers each 400 with its code (a coded `23503` is an input refusal, an uncoded one keeps the foreign-key answer). **Precondition** (`55000`, nothing changed): each body must still be 216's (`md5(prosrc)` `f7b1d866f389d2ab9d92c214c3bdd91c` claims, `e2bfce6d72f7ddc4fdbe887239b0e130` derived, `892f65582789246ab3aeaf29213957a2` root); **measure first** that the deployed database's three bodies carry those md5s, and a database where one was re-stated otherwise needs a reconciling migration instead. Undo: `docs/runbooks/359-undo.sql` (re-states 216's bodies; refuses over a body a later migration re-stated). |
+| 410 | **Binding order.** Install the `delete-frames` built with 410 together with it: an older binary's `DELETE FROM frames` is refused 42501 over 410 and a 410 binary finds no definer before it (both roll back, nothing written). Moves DELETE on `frames` from the maintenance role to `epigraph_frame_purger`, the NOLOGIN owner of `epigraph_custodial_delete_frames`, which deletes only for a live `role:platform-custodian` and writes a `platform.frames_deleted` row. Needs a superuser migration login and the maintenance role (it refuses otherwise, nothing changed). `epigraph-tenancy-backfill verify` re-checks the owner, the revoke and the role's isolation. Undo: `docs/runbooks/410-undo.sql`. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
