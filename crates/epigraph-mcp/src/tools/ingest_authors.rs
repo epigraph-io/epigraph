@@ -216,6 +216,35 @@ pub(crate) fn author_scope(decl: epigraph_core::TenancyDecl) -> Result<Option<Uu
     }
 }
 
+/// The name path's node for `key` ON THIS PAPER, in `scope`: [`name_node`],
+/// except that a team or private ingest keeps the PUBLIC node of the name
+/// when this paper already credits it by the name path (`edges`, not
+/// explicit). That is what a non-public ingest from before migration 405
+/// left (the walk had no group node then). Re-crediting it discloses nothing
+/// new (the credit exists, and its edge onto the group's paper is the
+/// group's since 246), while the group's own node beside it would list the
+/// author twice at one position. So does a public node an operator
+/// replacement removed from this paper (`removed`): the name path then
+/// declines to credit it, as before, instead of crediting a new group node.
+async fn paper_name_node(
+    conn: &mut sqlx::PgConnection,
+    scope: Option<Uuid>,
+    key: &[u8; 32],
+    edges: &[PaperAuthorEdge],
+    removed: &HashSet<Uuid>,
+) -> Result<Option<Uuid>, McpError> {
+    if scope.is_some() && (!removed.is_empty() || edges.iter().any(|e| !e.explicit)) {
+        if let Some(public) = name_node(&mut *conn, None, key).await? {
+            if removed.contains(&public)
+                || edges.iter().any(|e| e.agent_id == public && !e.explicit)
+            {
+                return Ok(Some(public));
+            }
+        }
+    }
+    name_node(conn, scope, key).await
+}
+
 /// The name path's node for the name whose key is `key`, in `scope`
 /// ([`author_scope`]), when one exists that the session on `conn` reads.
 async fn name_node(
@@ -410,7 +439,9 @@ async fn retract_replaced_name_nodes(
         if name_path_keys.contains(&key) {
             continue;
         }
-        let Some(node_id) = name_node(&mut *conn, scope, &key).await? else {
+        let Some(node_id) =
+            paper_name_node(&mut *conn, scope, &key, edges, &HashSet::new()).await?
+        else {
             continue;
         };
         // Only a node the NAME path attached: an explicit attachment of the
@@ -695,7 +726,7 @@ pub(crate) async fn resolve_document_authors(
             continue;
         }
         let (agent_uuid, existed): (Uuid, bool) = if let Some(id) =
-            name_node(&mut *conn, scope, &pub_key_bytes).await?
+            paper_name_node(&mut *conn, scope, &pub_key_bytes, &edges, &removed_here).await?
         {
             if registered_system_agents.contains(&id) {
                 tracing::warn!(

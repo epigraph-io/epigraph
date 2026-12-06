@@ -22,7 +22,7 @@ use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools;
 use epigraph_mcp::tools::ingestion::do_ingest_document;
-use epigraph_mcp::types::{FindAgentParams, GetAgentParams};
+use epigraph_mcp::types::{FindAgentParams, GetAgentParams, QueryPaperParams};
 use rmcp::model::{CallToolResult, ContentBlock};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -214,6 +214,31 @@ async fn a_private_ingests_author_is_invisible_to_a_stranger(pool: PgPool) {
         "the member's card reads the group's node as an ingest author: {own}"
     );
 
+    // The paper's author list, read by the member on its stamped connection,
+    // names the group's node: no author reader runs unstamped.
+    let viewer = Viewer::resolve(&pool, member).await.expect("viewer");
+    let paper = json_of(
+        &tools::paper_queries::query_paper(
+            &server,
+            &viewer,
+            QueryPaperParams {
+                doi: "10.9999/author-tenancy-private".to_string(),
+                limit: None,
+                offset: None,
+                ingested_by: None,
+            },
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+        .expect("query_paper"),
+    );
+    assert!(
+        paper["authors"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["agent_id"] == node.to_string())),
+        "the member's query_paper lists the group's author node: {paper}"
+    );
+
     let seen = found(&pool, &server, stranger, name).await;
     assert!(
         seen.is_empty(),
@@ -306,4 +331,74 @@ async fn author_nodes_are_one_per_scope(pool: PgPool) {
         2,
         "the two private nodes are scoped to their groups: {scopes:?}"
     );
+}
+
+/// A document a group ingested privately BEFORE migration 405 credits the
+/// PUBLIC name node (the walk had no other). Re-ingesting it privately keeps
+/// that credit and does not add the group's own node beside it at the same
+/// position: the credit already exists (its edge onto the group's paper is
+/// the group's since 246), so nothing new is disclosed, and the paper keeps
+/// one author per entry.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pre_405_private_paper_keeps_its_public_author_on_reingest(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (member, _) = fixture::seed_agent_with_group(&pool, "author-legacy").await;
+    let name = "Corvina Ashdown-Pell";
+    let public = ingest_as(
+        &pool,
+        &server,
+        member,
+        &extraction(
+            "10.9999/author-tenancy-legacy-open",
+            "Open Legacy Paper",
+            &[name],
+            "Author tenancy legacy open atom",
+        ),
+        VisibilityChoice::Public,
+    )
+    .await;
+
+    // The private ingest, then its author edges moved onto the public node:
+    // the state a pre-405 private ingest left.
+    let doc = extraction(
+        "10.9999/author-tenancy-legacy-private",
+        "Pre-405 Private Paper",
+        &[name],
+        "Author tenancy legacy private atom",
+    );
+    let scoped = ingest_as(&pool, &server, member, &doc, VisibilityChoice::Private).await;
+    assert_ne!(
+        scoped, public,
+        "CALIBRATION: 405 writes the group's own node"
+    );
+    let paper: Uuid = sqlx::query_scalar(
+        "SELECT target_id FROM edges \
+          WHERE source_id = $1 AND relationship = 'authored' AND target_type = 'paper'",
+    )
+    .bind(scoped)
+    .fetch_one(&pool)
+    .await
+    .expect("the private paper");
+    sqlx::query("UPDATE edges SET source_id = $2 WHERE source_id = $1 AND source_type = 'agent'")
+        .bind(scoped)
+        .bind(public)
+        .execute(&pool)
+        .await
+        .expect("re-point the author edges onto the public node");
+
+    let again = ingest_as(&pool, &server, member, &doc, VisibilityChoice::Private).await;
+    let authored: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT source_id FROM edges \
+          WHERE target_id = $1 AND relationship = 'authored' AND source_type = 'agent'",
+    )
+    .bind(paper)
+    .fetch_all(&pool)
+    .await
+    .expect("authored edges");
+    assert_eq!(
+        authored,
+        vec![public],
+        "the re-ingest keeps the one author the paper already credits, not a second node"
+    );
+    assert_eq!(again, public);
 }

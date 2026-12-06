@@ -1261,9 +1261,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `AgentLookupRepository::exact_name_candidates`,
     // `SystemAgentRepository::registered_agent_ids`; stamped:
     // `AgentDisclosureRepository::disclosure` (migration 309's rule on the walk's
-    // stamped transaction, a definer that applies its own audience), `name_node` (the
-    // name path's node in the ingest's scope, read under `agents_identity` on the walk's
-    // stamped transaction since 405; the public node by key, a group's by its scoped key).
+    // stamped transaction, a definer that applies its own audience), `paper_name_node`
+    // (the name path's node in the ingest's scope, read under `agents_identity` on the
+    // walk's stamped transaction since 405; the public node by key, a group's by its
+    // scoped key, or the public node a pre-405 non-public ingest of this paper credits).
     (
         "ingest_authors.rs",
         "resolve_document_authors",
@@ -1276,14 +1277,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "SystemAgentRepository::registered_agent_ids",
             "attributions",
             "check_explicit_author_ids",
-            "name_node",
+            "paper_name_node",
         ],
     ),
-    // stamped: `name_node` (as in `resolve_document_authors`).
+    // stamped: `paper_name_node` (as in `resolve_document_authors`).
     (
         "ingest_authors.rs",
         "retract_replaced_name_nodes",
-        &["name_node"],
+        &["paper_name_node"],
     ),
     // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
     // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk
