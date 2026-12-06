@@ -16,6 +16,8 @@
 //! - the same object again is UNCHANGED, nothing written, including the same
 //!   object with a number spelt differently (`1` for a stored `1.0`: one
 //!   jsonb value, which 401's trigger treats as no change);
+//! - a claim whose cache records the frame (`claims.belief_frame_id`) with no
+//!   BBA on it is counted and queued like a claim with a BBA;
 //! - a `frame_profile` row another session commits for the same claim while
 //!   the verb runs does not satisfy the read-back: with this frame's enqueue
 //!   trigger disabled the verb still REFUSES.
@@ -321,6 +323,54 @@ async fn the_same_object_with_a_number_spelt_differently_is_unchanged(pool: PgPo
     assert!(r.stdout.contains("UNCHANGED"), "{}", r.show());
     assert_eq!(queued(&pool).await, vec![], "nothing queued");
     assert!(audit_rows(&pool, f).await.is_empty(), "no audit row");
+}
+
+/// The second arm of 401's set: a claim whose cache records the frame
+/// (`claims.belief_frame_id`) but has no BBA on it is counted and queued.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_whose_cache_records_the_frame_is_counted_and_queued(pool: PgPool) {
+    let (_login, dsn) = maintenance_login(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "frame-profile-rec").await;
+    let f = frame(&pool).await;
+    let with_bba = fixture::seed_group_claim(&pool, agent, group, "frame profile bba").await;
+    let recorded = fixture::seed_group_claim(&pool, agent, group, "frame profile rec").await;
+    bba(&pool, with_bba, f, agent).await;
+    sqlx::query("UPDATE claims SET belief_frame_id = $2 WHERE id = $1")
+        .bind(recorded)
+        .bind(f)
+        .execute(&pool)
+        .await
+        .expect("record the frame on a cache");
+    let n_bba_on_recorded: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE claim_id = $1")
+            .bind(recorded)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(n_bba_on_recorded, 0, "the recorded claim has no BBA at all");
+    clear_queue(&pool).await;
+
+    let fid = f.to_string();
+    let object = r#"{"testimonial_ceiling": 0.25}"#;
+    let dry = run_with(&set_args(&fid, object, &[]), Some(&dsn));
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        dry.stdout
+            .contains("claims queued for recompute (reason frame_profile): 2"),
+        "{}",
+        dry.show()
+    );
+    let r = run_with(
+        &set_args(&fid, object, &["--apply", "--confirm-count", "2"]),
+        Some(&dsn),
+    );
+    assert_eq!(r.code, 0, "{}", r.show());
+    let mut expected = vec![
+        (with_bba, "frame_profile".to_string()),
+        (recorded, "frame_profile".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(queued(&pool).await, expected);
 }
 
 /// The read-back counts only rows THIS transaction inserted. Another session

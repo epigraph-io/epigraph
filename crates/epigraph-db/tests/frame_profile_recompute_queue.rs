@@ -176,6 +176,13 @@ async fn app_conn(pool: &PgPool, agent: Uuid) -> PgConnection {
 /// The application role: a frame owner's own session is refused an invalid
 /// object (`23514`), and its valid write queues the frame's claims through
 /// the definer although the session holds no privilege on the queue.
+///
+/// Including a claim the writer CANNOT see: another group's private claim
+/// with a BBA on the writer's frame. Its cache folds the frame's tier too,
+/// so it must be queued; the definer reaches it only because its owner
+/// (`epigraph_maintenance`) passes `mass_functions`' and `claims`'
+/// `epigraph_definer_bypass()` arm. An owner change that lost the bypass
+/// would queue only the writer's visible subset.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_application_role_is_refused_an_invalid_override_and_its_valid_write_queues(
     pool: PgPool,
@@ -193,6 +200,23 @@ async fn the_application_role_is_refused_an_invalid_override_and_its_valid_write
     .await
     .expect("the application session creates its own frame");
     bba(&pool, claim, f, agent).await;
+    let (stranger, stranger_group) = fixture::seed_agent_with_group(&pool, "q401-stranger").await;
+    let hidden =
+        fixture::seed_group_claim(&pool, stranger, stranger_group, "q401 hidden claim").await;
+    bba(&pool, hidden, f, stranger).await;
+    let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE id = $1")
+        .bind(hidden)
+        .fetch_one(&mut app)
+        .await
+        .expect("the writer's session reads claims");
+    assert_eq!(seen, 0, "the stranger's claim is hidden from the writer");
+    let seen_bba: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE claim_id = $1")
+            .bind(hidden)
+            .fetch_one(&mut app)
+            .await
+            .expect("the writer's session reads mass_functions");
+    assert_eq!(seen_bba, 0, "and so is its BBA on the writer's frame");
     clear_queue(&pool).await;
 
     let bad = sqlx::query(
@@ -229,7 +253,11 @@ async fn the_application_role_is_refused_an_invalid_override_and_its_valid_write
     assert_eq!(n, 1, "the owner's session updates its own frame");
     assert_eq!(
         queued(&pool).await,
-        vec![(claim, "frame_profile".to_string())],
-        "the write queues the frame's claim through the definer"
+        sorted(vec![
+            (claim, "frame_profile".to_string()),
+            (hidden, "frame_profile".to_string()),
+        ]),
+        "the write queues every claim folded on the frame through the definer, the one \
+         hidden from the writer included"
     );
 }
