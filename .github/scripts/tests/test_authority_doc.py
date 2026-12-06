@@ -5,8 +5,10 @@ model (backlog 886e1e73). It cites functions, policies, tables and roles by
 name; docs/tenancy/authority-snapshot.txt is the generated list of what a
 database migrated from empty actually has (backlog 055c6c0c). This test fails
 when the description names an object the snapshot does not hold (a rename, a
-drop, a typo), when it outgrows its 200-line budget, or when docs/tenancy.md
-or CLAUDE.md stops linking to it.
+drop, a typo), when a count it states (tables with forced row security,
+definers by owner, maintenance-only policies, elevation arms) differs from the
+count in the snapshot, when it outgrows its 200-line budget, or when
+docs/tenancy.md or CLAUDE.md stops linking to it.
 
 A backticked token of the form `snake_case` or `snake_case()` (at least one
 underscore, lowercase, no dots, colons or slashes) is read as an object name.
@@ -89,6 +91,73 @@ def problems(doc_text, snapshot_text):
     return out
 
 
+def snapshot_facts(snapshot_text):
+    """The snapshot figures AUTHORITY.md states, computed from its rows."""
+    force_rls = definers = maintenance_definers = maintenance_only = 0
+    read_arm, no_write_arm = set(), set()
+    for line in snapshot_text.splitlines():
+        fields = [f.strip() for f in line.split(" | ")]
+        kind = fields[0]
+        if kind == "table" and "force_rls=true" in fields:
+            force_rls += 1
+        elif kind == "function" and "security=definer" in fields:
+            definers += 1
+            maintenance_definers += "owner=epigraph_maintenance" in fields
+        elif kind == "policy" and len(fields) >= 3:
+            table, name = fields[1], fields[2]
+            # A maintenance-SESSION-only policy: epigraph_bypass() without
+            # the definer arm, so not even a maintenance-owned definer passes.
+            if "epigraph_bypass()" in line and "epigraph_definer_bypass()" not in line:
+                maintenance_only += 1
+            if name == f"{table}_elevated_read":
+                read_arm.add(table)
+            elif re.fullmatch(rf"{re.escape(table)}_elevated_no_(insert|update|delete)", name):
+                no_write_arm.add(table)
+    read_only = sorted(read_arm - no_write_arm)
+    return {
+        "force_rls": (force_rls,),
+        "definers": (maintenance_definers, definers),
+        "other_definers": (definers - maintenance_definers,),
+        "maintenance_only": (maintenance_only,),
+        "elevated_read": (len(read_arm),),
+        "elevated_no_write": (len(no_write_arm),),
+        "read_arm_only": (len(read_only), *read_only),
+    }
+
+
+# Every figure AUTHORITY.md states, as (fact, pattern): the pattern's groups,
+# in order, must equal snapshot_facts()[fact]. A space in a pattern matches
+# any whitespace, so a reflowed sentence still matches. Rewording one of these
+# sentences means updating its pattern here; dropping the figure means
+# dropping its row.
+COUNT_CLAIMS = [
+    ("force_rls", r"FORCED on (\d+) tables"),
+    ("definers", r"Owns (\d+) of the (\d+) SECURITY DEFINER functions"),
+    ("other_definers", r"the (\d+) definers NOT owned by `epigraph_maintenance`"),
+    ("maintenance_only", r"(\d+) registry write policies that admit a maintenance SESSION only"),
+    ("elevated_read", r"`<table>_elevated_read` for `epigraph_app` on (\d+) tables"),
+    ("elevated_no_write", r"refuse an elevated write on (\d+) tables"),
+    ("read_arm_only",
+     r"The (\d+) tables with the read arm and no write arms, `(\w+)` and `(\w+)`"),
+]
+
+
+def count_problems(doc_text, snapshot_text, claims=None):
+    """Every stated figure in <doc_text> that the snapshot does not bear out."""
+    out = []
+    facts = snapshot_facts(snapshot_text)
+    for fact, pattern in claims if claims is not None else COUNT_CLAIMS:
+        found = re.findall(pattern.replace(" ", r"\s+"), doc_text)
+        if len(found) != 1:
+            out.append(f"{fact}: expected the doc to state it once, found {len(found)}")
+            continue
+        stated = found[0] if isinstance(found[0], tuple) else (found[0],)
+        want = tuple(str(v) for v in facts[fact])
+        if stated != want:
+            out.append(f"{fact}: the doc says {list(stated)}, the snapshot has {list(want)}")
+    return out
+
+
 def read(root, rel):
     with open(os.path.join(root, rel), encoding="utf-8") as fh:
         return fh.read()
@@ -136,12 +205,67 @@ class Checks(unittest.TestCase):
                          [f"{DOC}: {MAX_LINES + 1} lines, over the {MAX_LINES}-line budget"])
 
 
+class Counts(unittest.TestCase):
+    SNAP = SNAP + (
+        "table | claims | owner=<migrator> | rls=true | force_rls=true\n"
+        "table | groups | owner=<migrator> | rls=true | force_rls=false\n"
+        "function | epigraph_retire_link(p uuid) | owner=epigraph_operator_link_retirer | security=definer\n"
+        "policy | claims | claims_elevated_read | PERMISSIVE | SELECT | using=( SELECT epigraph_is_elevated())\n"
+        "policy | claims | claims_elevated_no_insert | RESTRICTIVE | INSERT | with_check=(NOT epigraph_is_elevated())\n"
+        "policy | audit | audit_elevated_read | PERMISSIVE | SELECT | using=( SELECT epigraph_is_elevated())\n"
+        "policy | audit | audit_append | PERMISSIVE | INSERT | with_check=( SELECT epigraph_bypass() AS epigraph_bypass)\n"
+        "policy | groups | groups_tenancy | PERMISSIVE | ALL | using=(epigraph_bypass() OR epigraph_definer_bypass())\n"
+    )
+
+    def test_snapshot_facts_count_each_kind(self):
+        facts = snapshot_facts(self.SNAP)
+        self.assertEqual(facts["force_rls"], (2,))
+        self.assertEqual(facts["definers"], (1, 2))
+        self.assertEqual(facts["other_definers"], (1,))
+        self.assertEqual(facts["maintenance_only"], (1,))
+        self.assertEqual(facts["elevated_read"], (2,))
+        self.assertEqual(facts["elevated_no_write"], (1,))
+        self.assertEqual(facts["read_arm_only"], (1, "audit"))
+
+    def test_a_stated_count_that_matches_passes_across_a_line_break(self):
+        claims = [("definers", COUNT_CLAIMS[1][1])]
+        doc = "It Owns 1 of the 2 SECURITY\nDEFINER functions.\n"
+        self.assertEqual(count_problems(doc, self.SNAP, claims), [])
+
+    def test_a_stale_count_fails(self):
+        claims = [("force_rls", COUNT_CLAIMS[0][1])]
+        self.assertEqual(count_problems("is FORCED on 3 tables\n", self.SNAP, claims),
+                         ["force_rls: the doc says ['3'], the snapshot has ['2']"])
+
+    def test_a_stale_name_in_a_count_claim_fails(self):
+        claims = [("read_arm_only", r"The (\d+) tables with `(\w+)`")]
+        self.assertEqual(count_problems("The 1 tables with `audit_log`\n", self.SNAP, claims),
+                         ["read_arm_only: the doc says ['1', 'audit_log'], the snapshot has ['1', 'audit']"])
+
+    def test_a_dropped_or_reworded_figure_fails_until_its_pattern_is_updated(self):
+        claims = [("force_rls", COUNT_CLAIMS[0][1])]
+        self.assertEqual(count_problems("row security is forced on many tables\n", self.SNAP, claims),
+                         ["force_rls: expected the doc to state it once, found 0"])
+
+
 class LiveTree(unittest.TestCase):
     def test_the_doc_exists_and_names_only_snapshot_objects(self):
         doc = read(ROOT, DOC)
         snapshot = read(ROOT, SNAPSHOT)
         self.assertTrue(cited(doc), "AUTHORITY.md cites no object; the check would be vacuous")
         self.assertEqual(problems(doc, snapshot), [])
+
+    def test_every_figure_the_doc_states_matches_the_snapshot(self):
+        self.assertEqual(count_problems(read(ROOT, DOC), read(ROOT, SNAPSHOT)), [])
+
+    def test_a_new_definer_in_the_live_snapshot_makes_the_doc_stale(self):
+        snapshot = read(ROOT, SNAPSHOT) + (
+            "function | epigraph_new_verb(p uuid) | owner=epigraph_maintenance | security=definer\n"
+        )
+        before = count_problems(read(ROOT, DOC), read(ROOT, SNAPSHOT))
+        new = [p for p in count_problems(read(ROOT, DOC), snapshot) if p not in before]
+        self.assertEqual(len(new), 1, new)
+        self.assertTrue(new[0].startswith("definers: the doc says"), new)
 
     def test_tenancy_md_and_claude_md_link_to_it(self):
         for path, needle in LINKS.items():
