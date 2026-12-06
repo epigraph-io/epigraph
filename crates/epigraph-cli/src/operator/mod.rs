@@ -319,6 +319,7 @@ pub mod system_agent;
 pub mod tables;
 pub mod team_group;
 pub mod withdraw_claims;
+pub mod workflow_edges;
 pub mod workflow_submitter;
 pub mod write_scopes;
 

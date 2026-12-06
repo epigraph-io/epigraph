@@ -66,9 +66,12 @@
 -- 2. WHAT IT DOES NOT CHANGE (stated)
 -- ===================================================================
 --
---   * Existing world-owned workflow-endpoint edges stay world-owned. Re-owning
---     them to their writers (with a before-image) is a separate maintenance
---     step, not run here.
+--   * Existing world-owned workflow-endpoint edges stay world-owned here.
+--     Re-owning them is the deploy-time step `epigraph-operator
+--     reown-workflow-edges` (section 3), not run by this file: edges with a
+--     workflow end follow the workflow's owning group (ownership belongs to
+--     the owning team, not the author), a workflow source's own group, else
+--     the target workflow's, with a before-image manifest.
 --   * BUT edges of that population written by a stamped session after 120
 --     carry a non-NULL `writer_group_id`. A publicize or a privatization
 --     revert that re-meets one of them to both-public now restores the
@@ -99,6 +102,15 @@
 -- ===================================================================
 -- 3. DEPLOY AND UNDO
 -- ===================================================================
+--
+-- Deploy-time step, after this file is applied (the operator binary built
+-- with it, on the maintenance DSN): `epigraph-operator reown-workflow-edges
+-- --operator <uuid>` (a dry run: the measure query above by relationship and
+-- `writer_group_id IS NULL`, and the eligible edges by relationship and target
+-- group kind), then the same with `--apply --confirm-count <ELIGIBLE-EDGES>
+-- --manifest-out <file> --ruling <text> --reason <text>`. Its undo is
+-- `epigraph-operator reverse-workflow-edges --manifest <file> --operator
+-- <uuid> --apply --reason <text>`, compare-and-swapped per edge.
 --
 -- Order: either. A pre-409 binary on a 409 database refuses non-public
 -- workflow references itself and writes writer-owned public ones; a 409

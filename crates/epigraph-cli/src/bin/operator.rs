@@ -27,6 +27,7 @@
 //! * repairs with a reverse verb or an audited record:
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
+//!   `reown-workflow-edges` / `reverse-workflow-edges`,
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
 //!   `split-paper` / `reverse-split-paper`,
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
@@ -127,6 +128,10 @@
 //!     epigraph-operator backfill-evidence-edges [--batch-size N] [--max-batches N] \
 //!         [--apply --confirm-count N --manifest-out ev-edges-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-evidence-edges --manifest ev-edges-1.jsonl [--apply]
+//!     epigraph-operator reown-workflow-edges --operator <uuid> [--apply --confirm-count N \
+//!         --manifest-out wf-edges-1.jsonl --ruling TEXT --reason TEXT]
+//!     epigraph-operator reverse-workflow-edges --manifest wf-edges-1.jsonl --operator <uuid> \
+//!         [--apply --reason TEXT]
 //!     epigraph-operator register-system-agent --role legacy-ingest --create-agent \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator register-human-operator --agent <uuid> --client <uuid> --reason TEXT [--apply]
@@ -247,7 +252,7 @@ use epigraph_cli::operator::{
     human, legacy, link, merge_papers, paper_correct, passkey, privatization, reciprocal_edges,
     regroup, reown, reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse,
     role_agent, role_restore, split_paper, system_agent, team_group, withdraw_claims,
-    workflow_submitter, write_scopes,
+    workflow_edges, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1490,6 +1495,46 @@ enum Command {
         /// `lock_timeout` for each batch.
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
+    },
+    /// Move the world-owned public edges with a WORKFLOW end (migration 409's
+    /// measure) to the owner group of the workflow they belong to: a workflow
+    /// source's own group, else the target workflow's (backlog 367c0615; the
+    /// deploy-time step of 409). Visibility never changes. A dry run unless
+    /// --apply, which needs --confirm-count (the dry run's ELIGIBLE-EDGES),
+    /// --ruling, --reason and --manifest-out; one transaction and one
+    /// security_events row. Reversed by `reverse-workflow-edges --manifest`.
+    ReownWorkflowEdges {
+        /// The registered human operator this act is made under, checked
+        /// live and named in the audit row.
+        #[arg(long)]
+        operator: Uuid,
+        /// Where the undo record is written (create_new) under --apply.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        #[arg(long)]
+        confirm_count: Option<usize>,
+        #[arg(long, default_value = "")]
+        ruling: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Reverse a `reown-workflow-edges` run from its manifest: each recorded
+    /// edge still at its recorded post tuple goes back to its prior tuple
+    /// (compare-and-swap); one moved since is held (exit 3 under --apply).
+    /// One transaction and one security_events row. Dry run rolls back.
+    ReverseWorkflowEdges {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The registered human operator this reversal is made under.
+        #[arg(long)]
+        operator: Uuid,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[arg(long)]
+        apply: bool,
     },
     /// Retire listed claims as WITHDRAWN: no successor, no `supersedes` link.
     /// Each current claim is retired, gets a `claim_withdrawals` record, and
@@ -4438,6 +4483,45 @@ async fn main_inner() -> anyhow::Result<i32> {
             )
             .await?;
             Ok(0)
+        }
+        Command::ReownWorkflowEdges {
+            operator: op,
+            manifest_out,
+            confirm_count,
+            ruling,
+            reason,
+            apply,
+        } => {
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let opts = workflow_edges::Options {
+                operator: op,
+                apply,
+                confirm_count,
+                ruling,
+                reason,
+                manifest_out,
+            };
+            workflow_edges::run(&mut conn, &opts, &who, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::ReverseWorkflowEdges {
+            manifest,
+            operator: op,
+            reason,
+            apply,
+        } => {
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let r = workflow_edges::reverse(
+                &mut conn,
+                &manifest,
+                op,
+                apply,
+                &reason,
+                &who,
+                &mut stdout,
+            )
+            .await?;
+            Ok(if apply && r.held > 0 { 3 } else { 0 })
         }
         Command::RestrictClaims { claims_file, .. } => {
             let opts = restrict_opts.expect("built above");

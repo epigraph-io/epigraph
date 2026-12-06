@@ -6599,7 +6599,19 @@ the commit that closes it. No block is open.
   session after 120 carries a `writer_group_id`, so a publicize or privatization revert that re-meets
   it to both-public now gives it to that writer rather than back to world (never a widening).
   **Measure** before deploy: public world-owned edges with a workflow end in the widened type pairs,
-  by relationship and `writer_group_id IS NULL` (the query is in the migration header). Pinned by
+  by relationship and `writer_group_id IS NULL` (the query is in the migration header).
+  **Deploy-time step (backlog 367c0615):** after the migration, `epigraph-operator
+  reown-workflow-edges --operator <uuid>` (dry run: that measure, and the eligible edges by
+  relationship and target group kind), then `--apply --confirm-count <ELIGIBLE-EDGES> --manifest-out
+  <file> --ruling <text> --reason <text>`: each existing world-owned public edge with a workflow end
+  moves to its WORKFLOW's owning group (a workflow source's own group, else the target workflow's;
+  edges with a workflow end follow the workflow's owning group, ownership belongs to the owning team,
+  not the author), in one transaction with a before-image manifest and one `security_events` row;
+  an edge with a non-public or dangling endpoint, or whose workflow is world- or seed-owned, is held
+  and counted. Undo: `epigraph-operator reverse-workflow-edges --manifest <file> --operator <uuid>
+  --apply --reason <text>` (compare-and-swap per edge; one moved since is held). Pinned by
+  `epigraph-cli/tests/operator_reown_workflow_edges.rs` (dry count, apply, a refused count, the
+  reversal compared row by row with the before-image). Pinned by
   `epigraph-db/tests/workflow_edge_writer_scope.rs` (a stamped writer's both-public workflow edges
   on the application role, a principal-less one world, an agent end still world; attributes kept;
   the refusal over a foreign body; the undo twice and its refusal),
