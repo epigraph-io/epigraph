@@ -30,10 +30,20 @@
 --      or the table's owner on a table that does not FORCE it. Otherwise row
 --      security could hide rows from the count in (c), and a table archived
 --      empty would match 0 while holding rows the session cannot see.
---   b. LOCK every present table ACCESS EXCLUSIVE, in the drop order, held to
---      commit, so no row can land between the count and the drop. A writer's
---      open transaction makes this wait up to `lock_timeout` (3s), then
---      55P03 with nothing changed.
+--   b. LOCK, held to commit, first the tables OUTSIDE the ten that the
+--      present ones reference by foreign key (`agents` and `claims` in the
+--      known shape; read from pg_constraint, in name order), then every
+--      present table, in the drop order. Dropping a table with a foreign key
+--      removes the key's triggers from the referenced table, so (d) takes
+--      ACCESS EXCLUSIVE on `claims` and `agents` anyway; taking it here,
+--      BEFORE any Praxis table, makes 400 wait for the kernel tables while
+--      holding nothing a kernel writer could need (a `DELETE FROM claims`
+--      checks `praxis_claims` through its RESTRICT key: the reverse order
+--      could deadlock). Locking the Praxis tables means no row can land
+--      between the count and the drop. Any open transaction that has
+--      touched one of these tables, even a read, makes this wait up to
+--      `lock_timeout` (3s), then 55P03 with nothing changed. With none of
+--      the ten present nothing is locked.
 --   c. COUNT (55000). Each present table must hold exactly its archived
 --      count. Every mismatch is named in one error, `<table> (found N,
 --      expected M)`. A difference means rows changed after the archive:
@@ -62,7 +72,21 @@
 -- `SELECT relname, pg_get_userbyid(relowner) FROM pg_class
 --   WHERE relname LIKE 'praxis\_%'` (DROP TABLE needs the owner: apply as a
 -- superuser or that owner). A count that differs makes 400 refuse, which
--- stops the migration run and every later file.
+-- stops the migration run and every later file. Also list the tables the
+-- ten reference:
+-- `SELECT DISTINCT confrelid::regclass FROM pg_constraint
+--   WHERE contype = 'f' AND conrelid::regclass::text LIKE 'praxis\_%'`
+-- (`claims` and `agents` in the known shape). Locking them ACCESS EXCLUSIVE
+-- needs their owner, a superuser, or UPDATE, DELETE or TRUNCATE on them.
+--
+-- QUIET WINDOW: 400 holds ACCESS EXCLUSIVE on those kernel tables (not only
+-- on the ten) until it commits. While it waits for them (at most 3s), every
+-- new query on `claims` and `agents` queues behind it; any session that
+-- keeps a transaction open on them past 3s (a long read, a dump, a vacuum
+-- that will not yield, another service) makes 400 fail with 55P03, nothing
+-- changed, and the migration run (and so the API restart) stops. Deploy
+-- when no long transaction touches `claims`, `agents` or the ten, and no
+-- Praxis process is connected.
 --
 -- BEFORE applying, keep a schema-only dump of the ten tables
 -- (`pg_dump --schema-only` with one `--table=public.<name>` per table):
@@ -71,7 +95,8 @@
 -- `docs/runbooks/400-undo.sql` (restore that dump, reload the archived rows,
 -- then run the file to verify the ten tables and their counts).
 --
--- Binary: either order. No code in this repository names the tables.
+-- Binary: either order (no code in this repository names the tables), but
+-- the QUIET WINDOW above applies to the migration run itself.
 SET LOCAL lock_timeout = '3s';
 
 DO $$
@@ -95,9 +120,11 @@ DECLARE
     found bigint;
     rel regclass;
     present text[] := ARRAY[]::text[];
+    present_rels oid[] := ARRAY[]::oid[];
     blind text[] := ARRAY[]::text[];
     mismatched text[] := ARRAY[]::text[];
     sees_all boolean;
+    parent regclass;
 BEGIN
     SELECT r.rolsuper OR r.rolbypassrls INTO sees_all
       FROM pg_catalog.pg_roles r WHERE r.rolname = current_user;
@@ -109,6 +136,7 @@ BEGIN
         rel := to_regclass(format('public.%I', t));
         CONTINUE WHEN rel IS NULL;
         present := present || t;
+        present_rels := present_rels || rel::oid;
         IF NOT sees_all AND EXISTS (
                SELECT 1 FROM pg_catalog.pg_class c
                 WHERE c.oid = rel AND c.relrowsecurity
@@ -127,7 +155,20 @@ BEGIN
             USING ERRCODE = '42501';
     END IF;
 
-    -- (b) hold every present table to commit before counting.
+    -- (b) first the kernel tables the present ones reference (the drop
+    -- would take them anyway, after the Praxis tables), then every present
+    -- table, all held to commit before counting.
+    FOR parent IN
+        SELECT k.rel FROM (
+            SELECT DISTINCT con.confrelid::regclass AS rel
+              FROM pg_catalog.pg_constraint con
+             WHERE con.contype = 'f'
+               AND con.conrelid = ANY (present_rels)
+               AND NOT con.confrelid = ANY (present_rels)) k
+         ORDER BY k.rel::text
+    LOOP
+        EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', parent);
+    END LOOP;
     FOREACH t IN ARRAY present LOOP
         EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE', t);
     END LOOP;

@@ -4,10 +4,14 @@
 //! The tables were created by the separate Praxis service's own migrations,
 //! never by this ledger, so a database built from these migrations alone has
 //! none of them. Each test below that needs them first creates STAND-INS:
-//! tables of the real names carrying only the foreign keys BETWEEN the ten
-//! (the real ones also point out to `claims` and `agents`; nothing points in).
-//! Those inter-table keys are what make the drop order matter: `DROP TABLE`
-//! is RESTRICT, so a parent dropped before its child fails with 2BP01.
+//! tables of the real names carrying the foreign keys BETWEEN the ten and
+//! the ones the deployed tables point OUT with (to `claims` and `agents`;
+//! nothing points in). The inter-table keys are what make the drop order
+//! matter: `DROP TABLE` is RESTRICT, so a parent dropped before its child
+//! fails with 2BP01. The outward keys are what make the drop lock `claims`
+//! and `agents` (it removes their triggers from those tables); they are
+//! nullable here, unlike the deployed NOT NULL columns, so the seeds need no
+//! claim or agent row, and the triggers (hence the locks) are the same.
 //!
 //! [`migration_400_applies_on_a_database_without_the_tables`]: a fresh
 //! database migrates through 400, which records success and leaves no
@@ -26,6 +30,13 @@
 //! [`migration_400_counts_a_row_committed_while_it_runs`]: 400 locks the
 //! present tables before counting, so a writer committing mid-migration is
 //! refused rather than dropped.
+//! [`migration_400_takes_the_kernel_parents_before_any_praxis_table`]: while
+//! another session holds `claims`, 400 waits for it holding no Praxis
+//! table, so a kernel writer that needs a Praxis table is never stuck
+//! behind it; once released, 400 applies.
+//! [`migration_400_gives_up_on_a_held_kernel_parent_with_nothing_changed`]:
+//! a `claims` lock held past `lock_timeout` makes 400 fail with 55P03,
+//! unrecorded and with the ten intact.
 //! [`the_400_undo_verifies_a_complete_restore`]: `docs/runbooks/400-undo.sql`
 //! (the check run after the operator restores the schema dump and the
 //! archived rows) passes over the ten tables at the archived counts and
@@ -102,19 +113,29 @@ CREATE TABLE public.praxis_departments (id varchar(100) PRIMARY KEY);
 CREATE TABLE public.praxis_surfaced_topics (id uuid PRIMARY KEY DEFAULT gen_random_uuid());
 CREATE TABLE public.praxis_claims (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    epigraph_claim_id uuid REFERENCES public.claims(id) ON DELETE RESTRICT,
     department_id varchar(100) NOT NULL REFERENCES public.praxis_departments(id),
     parent_claim_id uuid REFERENCES public.praxis_claims(id));
 CREATE TABLE public.praxis_interviews (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    participant_agent_id uuid REFERENCES public.agents(id),
     department_id varchar(100) REFERENCES public.praxis_departments(id),
     topic_id uuid REFERENCES public.praxis_surfaced_topics(id));
-CREATE TABLE public.praxis_compliance_requirements (id uuid PRIMARY KEY DEFAULT gen_random_uuid());
-CREATE TABLE public.praxis_access_log (id uuid PRIMARY KEY DEFAULT gen_random_uuid());
+CREATE TABLE public.praxis_compliance_requirements (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    claim_id uuid REFERENCES public.claims(id));
+CREATE TABLE public.praxis_access_log (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    accessor_agent_id uuid REFERENCES public.agents(id),
+    target_agent_id uuid REFERENCES public.agents(id),
+    justification_claim_id uuid REFERENCES public.claims(id));
 CREATE TABLE public.praxis_agent_affiliations (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id uuid REFERENCES public.agents(id),
     source_interview_id uuid REFERENCES public.praxis_interviews(id));
 CREATE TABLE public.praxis_corroboration_targets (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id uuid REFERENCES public.agents(id),
     source_interview_id uuid NOT NULL REFERENCES public.praxis_interviews(id));
 CREATE TABLE public.praxis_counterfactuals (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -527,4 +548,120 @@ async fn migration_400_counts_a_row_committed_while_it_runs(pool: PgPool) {
         .await
         .expect("the committed row is still there");
     assert_eq!(kept, 1);
+}
+
+/// The pid of the one session `holder_pid` is blocking, polled for up to 2s
+/// (well inside 400's 3s `lock_timeout`).
+async fn session_blocked_by(pool: &PgPool, holder_pid: i32) -> Option<i32> {
+    for _ in 0..100 {
+        let pid: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+        )
+        .bind(holder_pid)
+        .fetch_optional(pool)
+        .await
+        .expect("blocked sessions");
+        if pid.is_some() {
+            return pid;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    None
+}
+
+/// Open a transaction on its own connection that holds `claims` the way an
+/// ordinary long read does (ACCESS SHARE), and return it with its pid.
+async fn hold_claims(pool: &PgPool) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    let mut tx = pool.begin().await.expect("holder begin");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("holder pid");
+    sqlx::query("LOCK TABLE public.claims IN ACCESS SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .expect("hold claims");
+    (tx, pid)
+}
+
+/// Dropping a table with a foreign key to `claims` takes ACCESS EXCLUSIVE on
+/// `claims`. 400 takes it, and `agents`', BEFORE locking any Praxis table:
+/// while another session holds `claims`, 400 is observed waiting on `claims`
+/// and holding no lock on any `praxis_*` relation, so a kernel writer that
+/// must check a Praxis table (a `DELETE FROM claims` against
+/// `praxis_claims`' RESTRICT key) is never queued behind 400 while 400
+/// queues behind it. Once the holder commits, 400 applies.
+///
+/// Mutation: the kernel-parent `LOCK` loop removed -> 400 locks and counts
+/// the ten, then its `DROP TABLE praxis_claims` waits on `claims` while it
+/// holds all ten (the "holds no Praxis lock" assertion fails).
+#[sqlx::test(migrations = false)]
+async fn migration_400_takes_the_kernel_parents_before_any_praxis_table(pool: PgPool) {
+    below_400_with_stand_ins(&pool).await;
+    let (holder, holder_pid) = hold_claims(&pool).await;
+
+    let m400 = through(400);
+    let observe = async {
+        let pid = session_blocked_by(&pool, holder_pid)
+            .await
+            .expect("PREMISE: 400 waits on the session holding claims");
+        let waiting_on: Vec<String> = sqlx::query_scalar(
+            "SELECT relation::regclass::text FROM pg_locks \
+              WHERE pid = $1 AND NOT granted AND relation IS NOT NULL",
+        )
+        .bind(pid)
+        .fetch_all(&pool)
+        .await
+        .expect("400's waiting lock");
+        let held_praxis: Vec<String> = sqlx::query_scalar(
+            "SELECT relation::regclass::text FROM pg_locks \
+              WHERE pid = $1 AND granted AND relation IS NOT NULL \
+                AND relation::regclass::text LIKE 'praxis\\_%' ORDER BY 1",
+        )
+        .bind(pid)
+        .fetch_all(&pool)
+        .await
+        .expect("400's granted locks");
+        holder.commit().await.expect("holder commit");
+        (waiting_on, held_praxis)
+    };
+    let (run, (waiting_on, held_praxis)) = tokio::join!(migrate(&pool, &m400), observe);
+    assert_eq!(
+        waiting_on,
+        vec!["claims".to_string()],
+        "PREMISE: 400 is waiting on claims"
+    );
+    assert_eq!(
+        held_praxis,
+        Vec::<String>::new(),
+        "400 must hold no Praxis table while it waits on claims"
+    );
+    run.expect("400 applies once claims is free");
+    assert_eq!(recorded_400(&pool).await, Some(true));
+    assert_eq!(praxis_relations(&pool).await, Vec::<String>::new());
+}
+
+/// A session that keeps `claims` past 400's 3s `lock_timeout` makes 400
+/// fail with 55P03: unrecorded, the ten intact. A behaviour pin of the
+/// deploy note (a long transaction on `claims` stops the migration run with
+/// nothing changed), not a mutation proof: without the kernel-parent lock
+/// the `DROP TABLE` would also wait on `claims` and time out the same way.
+#[sqlx::test(migrations = false)]
+async fn migration_400_gives_up_on_a_held_kernel_parent_with_nothing_changed(pool: PgPool) {
+    below_400_with_stand_ins(&pool).await;
+    let (holder, _) = hold_claims(&pool).await;
+    let err = migrate(&pool, &through(400))
+        .await
+        .expect_err("400 must give up on a held claims table");
+    assert!(err.contains("55P03"), "{err}");
+    holder.rollback().await.expect("holder rollback");
+    assert_eq!(recorded_400(&pool).await, None, "400 is not recorded");
+    assert_eq!(praxis_tables(&pool).await, all_ten_sorted());
+
+    migrate(&pool, &through(400))
+        .await
+        .expect("400 applies once claims is free");
+    assert_eq!(praxis_relations(&pool).await, Vec::<String>::new());
 }
