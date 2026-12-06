@@ -133,6 +133,51 @@ pub const SWEEP_DEFERRAL_REASON: &str =
 /// its own deferral.
 pub const SWEEP_REPLAYED_BY: &str = "sweep_semantic_duplicates";
 
+/// Who performs a collapse, for its audit trail: the provenance `tool` its
+/// identity edge records, the reason on its `cascade.deferred` row, and the
+/// `replay_of.replayed_by` of the applied row that answers that deferral. The
+/// sweep's is [`CollapseSpec::SWEEP`]; the operator's id-list verbs name
+/// their own (backlog cfc7ee0a, 5ff7a0c9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollapseSpec<'a> {
+    /// `DuplicateProvenance::tool` on the identity edge.
+    pub tool: &'a str,
+    /// The `cascade.deferred` row's reason. It names no row.
+    pub deferral_reason: &'a str,
+    /// The applied row's `replay_of.replayed_by`.
+    pub replayed_by: &'a str,
+}
+
+impl CollapseSpec<'static> {
+    /// The semantic-duplicate sweep's own spec.
+    pub const SWEEP: CollapseSpec<'static> = CollapseSpec {
+        tool: "sweep_semantic_duplicates",
+        deferral_reason: SWEEP_DEFERRAL_REASON,
+        replayed_by: SWEEP_REPLAYED_BY,
+    };
+}
+
+/// What a caller that chose a pair from an EARLIER read re-checks inside the
+/// act's transaction, before the act ([`collapse_pair_act_guarded`]).
+///
+/// The guard first takes the `(content_hash, agent_id)` dedup lock of both
+/// claims (`ClaimRepository::lock_content_hash_agents`, one statement in key
+/// order, before any row lock, as every multi-pair writer does), so no
+/// writer that takes that lock adds or resolves a row of either pair while
+/// the act runs. It then re-reads the pair and skips it, writing nothing,
+/// unless: both claims are current; the duplicate has no `supersedes`; the
+/// two have the same content hash, the same owner group and the same
+/// visibility (a collapse moves the duplicate's derived rows into the
+/// survivor's tenancy, which an id-list verb never decides); with
+/// [`Self::same_agent`], the same agent; and no retracted dedup identity edge
+/// joins them in either direction (an un-mark ruled them distinct, and an
+/// un-mark sticks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PairGuard {
+    /// Also require the two claims to have the same `agent_id`.
+    pub same_agent: bool,
+}
+
 /// The act half of one collapse, in ONE transaction on `conn`: retire `dup` and
 /// forward it at `survivor` (`ClaimRepository::mark_duplicate_act_conn`), and
 /// record the pair's pending administrative cascade (`cascade.deferred`, cause
@@ -155,17 +200,62 @@ pub async fn collapse_pair_act(
     dup: Uuid,
     survivor: Uuid,
 ) -> Result<(CascadeTrigger, Uuid), epigraph_db::DbError> {
+    match collapse_pair_act_guarded(
+        conn,
+        acting_agent,
+        dup,
+        survivor,
+        &CollapseSpec::SWEEP,
+        None,
+    )
+    .await?
+    {
+        ActOutcome::Acted(trigger, deferral) => Ok((trigger, deferral)),
+        // Unreachable without a guard; reported as the refusal it would be.
+        ActOutcome::Skipped(why) => Err(epigraph_db::DbError::InvalidData { reason: why }),
+    }
+}
+
+/// What [`collapse_pair_act_guarded`] did.
+#[derive(Debug)]
+pub enum ActOutcome {
+    /// The act and its deferral committed: the trigger and the deferral id.
+    Acted(CascadeTrigger, Uuid),
+    /// The [`PairGuard`] found the pair changed since the caller read it;
+    /// nothing was written. The reason names only the two claims.
+    Skipped(String),
+}
+
+/// [`collapse_pair_act`] with the caller's [`CollapseSpec`] and, for a pair
+/// chosen from an earlier read, a [`PairGuard`] checked inside the act's
+/// transaction (`None`: no re-check, the sweep's case, whose pairs come from
+/// the same page).
+///
+/// # Errors
+/// As [`collapse_pair_act`]; a guard's read failing is an error too.
+pub async fn collapse_pair_act_guarded(
+    conn: &mut sqlx::PgConnection,
+    acting_agent: Uuid,
+    dup: Uuid,
+    survivor: Uuid,
+    spec: &CollapseSpec<'_>,
+    guard: Option<PairGuard>,
+) -> Result<ActOutcome, epigraph_db::DbError> {
     use sqlx::Acquire;
     let mut tx = conn.begin().await?;
-    // Its own transaction nests as a savepoint inside this one. The sweep
+    if let Some(guard) = guard {
+        if let Some(why) = check_pair_guard(&mut tx, dup, survivor, guard).await? {
+            tx.rollback().await?;
+            return Ok(ActOutcome::Skipped(why));
+        }
+    }
+    // Its own transaction nests as a savepoint inside this one. Every caller
     // collapses exact restatements only (same content hash), so that is the
     // rule its identity edge records.
-    let provenance = DuplicateProvenance::new(
-        "sweep_semantic_duplicates",
-        DuplicateProvenance::RULE_EXACT_RESTATEMENT,
-    )
-    .marked_by(Some(acting_agent));
-    // Unsigned (`None`): the sweep runs on the maintenance DSN from its
+    let provenance =
+        DuplicateProvenance::new(spec.tool, DuplicateProvenance::RULE_EXACT_RESTATEMENT)
+            .marked_by(Some(acting_agent));
+    // Unsigned (`None`): every caller runs on the maintenance DSN from an
     // operator CLI (a request-serving server refuses it), which holds no
     // entity signer (backlog dae795f8; an open ruling).
     ClaimRepository::mark_duplicate_act_attributed_conn(
@@ -183,14 +273,179 @@ pub async fn collapse_pair_act(
         dup,
         Some(survivor),
     );
-    let status = record_deferral(&mut *tx, &trigger, SWEEP_DEFERRAL_REASON).await?;
+    let status = record_deferral(&mut *tx, &trigger, spec.deferral_reason).await?;
     let deferral = status
         .audit_event_id
         .ok_or_else(|| epigraph_db::DbError::InvalidData {
             reason: "the deferral definer returned no row id".to_string(),
         })?;
     tx.commit().await?;
-    Ok((trigger, deferral))
+    Ok(ActOutcome::Acted(trigger, deferral))
+}
+
+/// The [`PairGuard`] re-check, on the act's transaction: `Some(reason)` when
+/// the pair must be skipped.
+async fn check_pair_guard(
+    tx: &mut sqlx::PgConnection,
+    dup: Uuid,
+    survivor: Uuid,
+    guard: PairGuard,
+) -> Result<Option<String>, epigraph_db::DbError> {
+    // VISIBILITY-EXEMPT: the maintenance connection (every caller's), which
+    // bypasses row security; the read decides only whether to act.
+    let pairs: Vec<(Vec<u8>, Uuid)> = sqlx::query_as(
+        "SELECT content_hash, agent_id FROM claims WHERE id = ANY($1) AND content_hash IS NOT NULL",
+    )
+    .bind([dup, survivor].as_slice())
+    .fetch_all(&mut *tx)
+    .await?;
+    ClaimRepository::lock_content_hash_agents(&mut *tx, &pairs).await?;
+    let row: Option<(bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT COALESCE(d.is_current, true) AND COALESCE(s.is_current, true), \
+                d.supersedes IS NULL, \
+                d.content_hash IS NOT DISTINCT FROM s.content_hash, \
+                d.owner_group_id IS NOT DISTINCT FROM s.owner_group_id \
+                  AND d.visibility::text IS NOT DISTINCT FROM s.visibility::text, \
+                d.agent_id IS NOT DISTINCT FROM s.agent_id, \
+                EXISTS (SELECT 1 FROM edges e \
+                         WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
+                           AND ((e.source_id = d.id AND e.target_id = s.id) \
+                             OR (e.source_id = s.id AND e.target_id = d.id)) \
+                           AND e.relationship = $3 AND e.valid_to IS NOT NULL \
+                           AND e.properties ? $4) \
+           FROM claims d, claims s WHERE d.id = $1 AND s.id = $2",
+    )
+    .bind(dup)
+    .bind(survivor)
+    .bind(epigraph_db::DUPLICATE_IDENTITY_RELATIONSHIP)
+    .bind(epigraph_db::DUPLICATE_IDENTITY_PROPERTY)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((current, unsuperseded, same_hash, same_tenancy, same_agent, unmarked)) = row else {
+        return Ok(Some(format!(
+            "{dup} -> {survivor}: a claim no longer exists"
+        )));
+    };
+    let why = if !current {
+        "a claim is no longer current"
+    } else if !unsuperseded {
+        "the duplicate now supersedes another claim"
+    } else if !same_hash {
+        "the two no longer have the same content hash"
+    } else if !same_tenancy {
+        "the two are in different owner groups or visibilities"
+    } else if guard.same_agent && !same_agent {
+        "the two no longer have the same agent"
+    } else if unmarked {
+        "an un-mark ruled the two distinct (a retracted dedup identity edge joins them)"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(format!("{dup} -> {survivor}: {why}")))
+}
+
+/// What [`collapse_pair`] did with one pair. The strings are the sweep's own
+/// report lines, each naming the pair as `{dup} -> {survivor}`.
+#[derive(Debug, Default)]
+pub struct PairCollapse {
+    /// The act (and its deferral) committed: the duplicate is retired.
+    pub acted: bool,
+    /// The `cascade.deferred` row the act recorded.
+    pub deferral: Option<Uuid>,
+    /// The `cascade.admin_applied` row that answered it, when the cascade
+    /// applied.
+    pub applied_event: Option<Uuid>,
+    /// A replay run held the replay lock, so the pending cascade is left to
+    /// that timer (the act stands).
+    pub left_to_replay: bool,
+    /// The [`PairGuard`] skipped the pair; nothing was written.
+    pub skipped: Option<String>,
+    /// Every failure, of the act or of the cascade after it.
+    pub failures: Vec<String>,
+}
+
+/// One whole collapse: the act ([`collapse_pair_act_guarded`]), then, while
+/// holding the REPLAY's advisory lock, the administrative cascade
+/// ([`apply_after_dedup`]) answering the act's deferral. A pair whose replay
+/// lock is held elsewhere is left to the replay timer.
+///
+/// `viewer` is the maintenance session's bypass viewer (the cascade's admin
+/// and caller viewer alike). Never an `Err`: every failure is in
+/// [`PairCollapse::failures`].
+pub async fn collapse_pair(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    acting_agent: Uuid,
+    dup: Uuid,
+    survivor: Uuid,
+    spec: &CollapseSpec<'_>,
+    guard: Option<PairGuard>,
+) -> PairCollapse {
+    let mut out = PairCollapse::default();
+    // The act and its pending cascade row, in one transaction.
+    let (mut trigger, deferral) =
+        match collapse_pair_act_guarded(&mut *conn, acting_agent, dup, survivor, spec, guard).await
+        {
+            Ok(ActOutcome::Acted(trigger, deferral)) => (trigger, deferral),
+            Ok(ActOutcome::Skipped(why)) => {
+                out.skipped = Some(why);
+                return out;
+            }
+            Err(e) => {
+                out.failures.push(format!("{dup} -> {survivor}: {e}"));
+                return out;
+            }
+        };
+    out.acted = true;
+    out.deferral = Some(deferral);
+    // Apply only while holding the replay's lock, so a replay run cannot apply
+    // the same fresh deferral concurrently.
+    match maintenance_lock::try_take(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY).await {
+        Ok(true) => {}
+        Ok(false) => {
+            out.left_to_replay = true;
+            return out;
+        }
+        Err(e) => {
+            out.failures.push(format!(
+                "{dup} -> {survivor} (cascade): the replay lock could not be \
+                 taken ({e}); the pair is pending for the replay"
+            ));
+            return out;
+        }
+    }
+    // The administrative cascade (D1): repair the edge and derived layers with
+    // its audit row, atomically, then re-derive belief. The acting operator is
+    // the trigger; the applied row answers the deferral just recorded. The
+    // "caller" whose view the report is filtered to is the session's own
+    // bypass viewer.
+    trigger.replay_of = Some(ReplayOrigin {
+        deferred_event_id: deferral,
+        replayed_by: spec.replayed_by.to_string(),
+    });
+    let (status, report) =
+        apply_after_dedup(&mut *conn, viewer, viewer, &trigger, dup, survivor).await;
+    if let Err(e) = maintenance_lock::release(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY).await {
+        // The lock is session-level: it is released when the connection
+        // closes, at the latest.
+        out.failures.push(format!(
+            "{dup} -> {survivor} (cascade): the replay lock was not released ({e})"
+        ));
+    }
+    match status.status {
+        CascadeState::Applied => out.applied_event = status.audit_event_id,
+        CascadeState::Failed | CascadeState::Deferred | CascadeState::Obsolete => {
+            out.failures.push(format!(
+                "{dup} -> {survivor} (cascade): {}",
+                status.reason.unwrap_or_default()
+            ))
+        }
+    }
+    for err in report.errors {
+        out.failures
+            .push(format!("{dup} -> {survivor} (belief cascade): {err}"));
+    }
+    out
 }
 
 /// The order-free key of the pair `a`, `b`: `(least, greatest)`, the shape
@@ -435,70 +690,26 @@ pub async fn sweep(
     if !dry_run {
         for (survivor, duplicates, _) in &exact_clusters {
             for dup in duplicates {
-                // The act and its pending cascade row, in one transaction.
-                let (mut trigger, deferral) =
-                    match collapse_pair_act(&mut *conn, acting_agent, *dup, *survivor).await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            failures.push(format!("{dup} -> {survivor}: {e}"));
-                            continue;
-                        }
-                    };
-                pairs_marked += 1;
-                // Apply only while holding the replay's lock, so a replay run
-                // cannot apply the same fresh deferral concurrently.
-                match maintenance_lock::try_take(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        left_to_replay.push(format!("{dup} -> {survivor}"));
-                        continue;
-                    }
-                    Err(e) => {
-                        failures.push(format!(
-                            "{dup} -> {survivor} (cascade): the replay lock could not be \
-                             taken ({e}); the pair is pending for the replay"
-                        ));
-                        continue;
-                    }
+                // The act, then the administrative cascade under the replay's
+                // lock (`collapse_pair`), with the sweep's own audit strings.
+                let r = collapse_pair(
+                    &mut *conn,
+                    viewer,
+                    acting_agent,
+                    *dup,
+                    *survivor,
+                    &CollapseSpec::SWEEP,
+                    None,
+                )
+                .await;
+                if r.acted {
+                    pairs_marked += 1;
                 }
-                // The administrative cascade (D1): repair the edge and derived
-                // layers with its audit row, atomically, then re-derive belief.
-                // The acting operator is the trigger; the applied row answers
-                // the deferral just recorded. The "caller" whose view the
-                // report is filtered to is the sweep's own bypass viewer.
-                trigger.replay_of = Some(ReplayOrigin {
-                    deferred_event_id: deferral,
-                    replayed_by: SWEEP_REPLAYED_BY.to_string(),
-                });
-                let (status, report) =
-                    apply_after_dedup(&mut *conn, viewer, viewer, &trigger, *dup, *survivor).await;
-                if let Err(e) =
-                    maintenance_lock::release(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY).await
-                {
-                    // The lock is session-level: it is released when the
-                    // connection closes, at the latest.
-                    failures.push(format!(
-                        "{dup} -> {survivor} (cascade): the replay lock was not released ({e})"
-                    ));
+                if r.left_to_replay {
+                    left_to_replay.push(format!("{dup} -> {survivor}"));
                 }
-                match status.status {
-                    CascadeState::Applied => {
-                        if let Some(id) = status.audit_event_id {
-                            audit_event_ids.push(id);
-                        }
-                    }
-                    CascadeState::Failed | CascadeState::Deferred | CascadeState::Obsolete => {
-                        failures.push(format!(
-                            "{dup} -> {survivor} (cascade): {}",
-                            status.reason.unwrap_or_default()
-                        ))
-                    }
-                }
-                for err in report.errors {
-                    failures.push(format!("{dup} -> {survivor} (belief cascade): {err}"));
-                }
+                audit_event_ids.extend(r.applied_event);
+                failures.extend(r.failures);
             }
         }
     }
