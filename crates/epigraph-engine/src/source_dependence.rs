@@ -35,11 +35,14 @@
 //! `get_belief`, `get_perspective_belief` and its batch). For a viewer who can
 //! see the evidence rows its BBAs reference, the next recompute therefore
 //! cannot re-inflate what the write left honest, and those readers agree with
-//! the cache. Two combines that are not a Dempster fold apply the same-human
+//! the cache. One combine that is not a Dempster fold applies the same-human
 //! rule alone ([`reduce_same_owner_siblings`]) before combining: the BP seed's
-//! pairwise adaptive combine (REST `routes/computation.rs`) and MCP
-//! `compare_methods`, which then folds the reduced inputs under each method it
-//! compares. The atom evidence fold (`atom_items::atom_fold`) and its
+//! pairwise adaptive combine (REST `routes/computation.rs`). MCP
+//! `compare_methods` and its REST twin (`crate::rule_comparison`) take the
+//! full reduction's inputs ([`owner_dependence_inputs`]) and fold them under
+//! each rule they compare, Dempster's through
+//! [`dempster_over_owner_inputs`], so their Dempster row is the served value.
+//! The atom evidence fold (`atom_items::atom_fold`) and its
 //! legacy-grouping comparison go through [`combine_with_owner_dependence`]
 //! too (backlog c2ef65a0).
 //!

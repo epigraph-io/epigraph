@@ -127,6 +127,7 @@ pub mod reputation;
 pub mod rerank;
 pub mod retention;
 pub mod retraction_cascade;
+pub mod rule_comparison;
 pub mod scoped_belief;
 pub mod sheaf;
 pub mod silence_alarm;

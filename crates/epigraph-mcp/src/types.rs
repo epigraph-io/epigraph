@@ -1772,6 +1772,16 @@ pub struct CompareMethodsParams {
 
     #[schemars(description = "0-based hypothesis index for Bel/Pl/BetP")]
     pub hypothesis_index: i32,
+
+    #[schemars(
+        description = "Optional perspective UUID. When set, every BBA is discounted by this \
+                       perspective's source/locality-reliability maps before any rule \
+                       combines them, exactly as scoped_belief computes a perspective's \
+                       belief on this frame; the Dempster row then equals that value. An \
+                       unknown perspective is refused."
+    )]
+    #[serde(default)]
+    pub perspective_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3887,23 +3897,11 @@ pub struct FrameEntry {
     pub is_refinable: bool,
 }
 
-#[derive(Debug, Serialize)]
-pub struct CompareMethodResult {
-    pub method: String,
-    pub belief: f64,
-    pub plausibility: f64,
-    pub pignistic_prob: f64,
-    pub mass_on_conflict: f64,
-    pub mass_on_missing: f64,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CompareMethodsResponse {
-    pub claim_id: String,
-    pub frame_id: String,
-    pub hypothesis_index: i32,
-    pub results: Vec<CompareMethodResult>,
-}
+/// `compare_methods`' answer: the engine's comparison, which its REST twin
+/// serializes too.
+pub use epigraph_engine::rule_comparison::{
+    RuleComparison as CompareMethodsResponse, RuleResult as CompareMethodResult,
+};
 
 #[derive(Debug, Serialize)]
 pub struct ScopedBeliefResponse {

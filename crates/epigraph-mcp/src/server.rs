@@ -2785,7 +2785,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Run all 6 CDST combination methods on stored BBAs for a claim, returning side-by-side Bel/Pl/BetP and conflict metrics for comparison."
+        description = "Compare 6 CDST combination rules on a claim's stored BBAs (conjunctive, Dempster, Yager open and closed, Dubois-Prade, Inagaki): per rule Bel/Pl/BetP and conflict/missing mass, plus the conflict K the inputs carry. Dempster's rule is the served fold every belief read uses; the other rules are a read-only research lens over the SAME inputs, nothing is written. The inputs are the BBAs you may read, discounted by reliability (and, with perspective_id, by that perspective's reliability maps, as scoped_belief computes it on this frame) and reduced by the same-source and same-human rules. The non-associative rules fold in a fixed order, (created_at, id), reported as fold_order, so a re-read gives the same numbers."
     )]
     async fn compare_methods(
         &self,

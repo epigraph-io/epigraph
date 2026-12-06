@@ -1,7 +1,5 @@
 #![allow(clippy::wildcard_imports)]
 
-use std::collections::BTreeSet;
-
 use rmcp::model::*;
 
 use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
@@ -11,7 +9,7 @@ use crate::types::*;
 use epigraph_db::{
     DivergenceRepository, FrameRepository, MassFunctionRepository, ScopedBeliefRepository,
 };
-use epigraph_ds::{combination, CombinationMethod, FocalElement, FrameOfDiscernment, MassFunction};
+use epigraph_ds::{CombinationMethod, FocalElement, FrameOfDiscernment, MassFunction};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -31,21 +29,10 @@ fn parse_combination_method(s: &str) -> Result<CombinationMethod, String> {
     }
 }
 
-/// Parse a STORED BBA row into a `MassFunction` using epigraph-ds's lenient
-/// parser. For rows re-read from the database only: caller-supplied masses go
-/// through [`parse_submitted_masses`].
-fn parse_masses_json(
-    frame: &FrameOfDiscernment,
-    masses_json: &serde_json::Value,
-) -> Result<MassFunction, McpError> {
-    MassFunction::from_json_masses(frame.clone(), masses_json)
-        .map_err(|e| invalid_params(format!("invalid mass function: {e}")))
-}
-
 /// Parse the CALLER-SUPPLIED masses of a write (`submit_ds_evidence`).
 ///
-/// Unlike [`parse_masses_json`], which `MassFunction::from_json_masses` backs
-/// for trusted stored rows, nothing here is taken on trust:
+/// Unlike `MassFunction::from_json_masses`, the lenient parser for trusted
+/// stored rows, nothing here is taken on trust:
 ///
 /// - a focal-element key that does not parse is refused. The stored-row parser
 ///   turns it into the empty set, i.e. CONFLICT mass, so `{"true": 0.6,
@@ -83,16 +70,6 @@ fn parse_submitted_masses(
     // inside the frame, the masses summing to 1.
     MassFunction::new(frame.clone(), masses)
         .map_err(|e| invalid_params(format!("invalid mass function: {e}")))
-}
-
-/// Apply combination method to two mass functions via `redistribute()`.
-fn combine_two(
-    m1: &MassFunction,
-    m2: &MassFunction,
-    method: CombinationMethod,
-    gamma: Option<f64>,
-) -> Result<MassFunction, McpError> {
-    combination::redistribute(m1, m2, method, gamma).map_err(internal_error)
 }
 
 pub async fn create_frame(
@@ -1208,132 +1185,53 @@ pub async fn list_frames(
     success_json(&entries)
 }
 
+/// MCP `compare_methods`: every combination rule on the claim's BBAs, under
+/// an optional perspective lens, from
+/// [`epigraph_engine::rule_comparison::compare_rules_conn`] (its REST twin,
+/// `GET /api/v1/claims/:id/compare-methods`, calls the same function).
 pub async fn compare_methods(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: CompareMethodsParams,
 ) -> Result<CallToolResult, McpError> {
-    let claim_id = parse_uuid(&params.claim_id)?;
-    let frame_id = parse_uuid(&params.frame_id)?;
+    use epigraph_engine::rule_comparison::{compare_rules_conn, parse_id};
+    let claim_id = parse_id(&params.claim_id).map_err(compare_rules_error)?;
+    let frame_id = parse_id(&params.frame_id).map_err(compare_rules_error)?;
+    let perspective_id = params
+        .perspective_id
+        .as_deref()
+        .map(parse_id)
+        .transpose()
+        .map_err(compare_rules_error)?;
 
-    // Every read on ONE connection stamped with the caller's viewer, the
-    // frame and the BBAs included: on the plain pool row security admits
-    // public rows only, so a member's own group-private BBAs would be missing.
+    // Every read on ONE connection stamped with the caller's viewer: on the
+    // plain pool row security admits public rows only, so a member's own
+    // group-private claim, frame, perspective and BBAs would read as absent.
     let mut read = server.read_as(viewer, "compare_methods").await?;
-    let frame_row = FrameRepository::get_by_id(&mut *read, viewer, frame_id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| invalid_params(format!("frame {frame_id} not found")))?;
-
-    let frame = FrameOfDiscernment::new(frame_row.name.clone(), frame_row.hypotheses.clone())
-        .map_err(internal_error)?;
-
-    let all_bbas =
-        MassFunctionRepository::get_for_claim_frame(&mut *read, viewer, claim_id, frame_id)
-            .await
-            .map_err(internal_error)?;
-    // Ruling R-22: only the BBAs whose sources this viewer can read; a
-    // reader outside a group never sees a fold of BBAs derived from it.
-    // Each row's source (writing agent and the live human it acts for) is
-    // read on the same connection, for the same-human rule below.
-    let all_bbas =
-        epigraph_engine::derivation_scope::retain_for_viewer(&mut *read, viewer, all_bbas)
-            .await
-            .map_err(internal_error)?;
-    let sources =
-        epigraph_engine::source_dependence::bba_sources_for_rows(&mut read, viewer, &all_bbas)
-            .await
-            .map_err(internal_error)?;
-    read.commit().await.map_err(internal_error)?;
-
-    if all_bbas.is_empty() {
-        return Err(invalid_params("no BBAs stored for this claim/frame"));
-    }
-
-    // Ruling R-36 (backlog fe3ec493): agents of one human replace or contest,
-    // never aggregate. Each same-human sibling group (per agent: same-source
-    // rule, then Dempster) is reduced to one BBA by the cautious rule before
-    // any method combines, so every method compares one owner's evidence as
-    // ONE input; rows of distinct owners are passed through unchanged and in
-    // order, so a claim with no sibling agents compares exactly as before.
-    let mut items = Vec::with_capacity(all_bbas.len());
-    for (row, source) in all_bbas.iter().zip(sources) {
-        items.push((source, parse_masses_json(&frame, &row.masses)?));
-    }
-    let mass_fns = epigraph_engine::source_dependence::reduce_same_owner_siblings(
-        items,
-        epigraph_engine::belief_profile::BeliefProfile::served()
-            .combination
-            .conflict_threshold,
+    let comparison = compare_rules_conn(
+        &mut read,
+        viewer,
+        claim_id,
+        frame_id,
+        perspective_id,
+        params.hypothesis_index,
     )
-    .map_err(internal_error)?;
+    .await
+    .map_err(compare_rules_error)?;
+    read.commit().await.map_err(internal_error)?;
+    success_json(&comparison)
+}
 
-    let hypothesis_index = params.hypothesis_index as usize;
-    let target = FocalElement::positive(BTreeSet::from([hypothesis_index]));
-
-    let methods = [
-        CombinationMethod::Conjunctive,
-        CombinationMethod::Dempster,
-        CombinationMethod::YagerOpen,
-        CombinationMethod::YagerClosed,
-        CombinationMethod::DuboisPrade,
-        CombinationMethod::Inagaki,
-    ];
-
-    let mut results = Vec::new();
-    for method in methods {
-        if mass_fns.len() == 1 {
-            let mf = &mass_fns[0];
-            let bel = epigraph_ds::measures::belief(mf, &target);
-            let pl = epigraph_ds::measures::plausibility(mf, &target);
-            let betp = epigraph_ds::measures::pignistic_probability(mf, hypothesis_index);
-            results.push(CompareMethodResult {
-                method: format!("{method:?}"),
-                belief: bel,
-                plausibility: pl,
-                pignistic_prob: betp,
-                mass_on_conflict: mf.mass_of_conflict(),
-                mass_on_missing: mf.mass_of_missing(),
-            });
-        } else {
-            match (|| -> Result<_, McpError> {
-                let mut result = mass_fns[0].clone();
-                for mf in &mass_fns[1..] {
-                    result = combine_two(&result, mf, method, None)?;
-                }
-                let bel = epigraph_ds::measures::belief(&result, &target);
-                let pl = epigraph_ds::measures::plausibility(&result, &target);
-                let betp = epigraph_ds::measures::pignistic_probability(&result, hypothesis_index);
-                Ok(CompareMethodResult {
-                    method: format!("{method:?}"),
-                    belief: bel,
-                    plausibility: pl,
-                    pignistic_prob: betp,
-                    mass_on_conflict: result.mass_of_conflict(),
-                    mass_on_missing: result.mass_of_missing(),
-                })
-            })() {
-                Ok(r) => results.push(r),
-                Err(_) => {
-                    results.push(CompareMethodResult {
-                        method: format!("{method:?}"),
-                        belief: 0.0,
-                        plausibility: 0.0,
-                        pignistic_prob: 0.0,
-                        mass_on_conflict: 0.0,
-                        mass_on_missing: 0.0,
-                    });
-                }
-            }
+/// A refused comparison, as the tool reports it: a claim the caller cannot
+/// read is "not found" exactly as one that does not exist.
+fn compare_rules_error(e: epigraph_engine::rule_comparison::CompareRulesError) -> McpError {
+    use epigraph_engine::rule_comparison::CompareRulesError;
+    match e {
+        CompareRulesError::ClaimNotFound(_) | CompareRulesError::Invalid(_) => {
+            invalid_params(e.to_string())
         }
+        CompareRulesError::Internal(inner) => internal_error(inner),
     }
-
-    success_json(&CompareMethodsResponse {
-        claim_id: claim_id.to_string(),
-        frame_id: frame_id.to_string(),
-        hypothesis_index: params.hypothesis_index,
-        results,
-    })
 }
 
 pub async fn scoped_belief(
