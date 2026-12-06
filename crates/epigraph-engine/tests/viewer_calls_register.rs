@@ -148,6 +148,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_belief",
         ],
     ),
+    // maintenance: the retraction cascade's re-check of the committed record
+    // (`retraction_recorded_conn`, a keyed boolean inside the
+    // `repair_with_audit!` closure that only refuses), and its audit rows.
+    (
+        "admin_cascade.rs",
+        "apply_after_retraction",
+        &[
+            "ClaimRepository::retraction_recorded_conn",
+            "failed",
+            "record_belief",
+        ],
+    ),
     (
         "admin_cascade.rs",
         "apply_after_supersede",
@@ -328,6 +340,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "GroupMembershipRepository::visible_personal_group_conn",
             "RecallEventRepository::log",
         ],
+    ),
+    // maintenance: the retraction cascade's stayed-edge BBAs, the same read
+    // as the supersede cascade's (`RETIRED_SOURCE_EDGE_BBAS_SQL`).
+    (
+        "retraction_cascade.rs",
+        "cascade_after_retraction",
+        &["supersede_delta::retired_source_edge_bbas"],
     ),
     // maintenance: the supersede cascade's stayed-edge BBAs
     // (`RETIRED_SOURCE_EDGE_BBAS_SQL`).
@@ -535,6 +554,18 @@ const SPLIT_CALLS: &[(&str, &str, &str, &[&str])] = &[
     ),
     (
         "admin_cascade.rs",
+        "apply_after_retraction",
+        "admin_viewer",
+        &["report_for_caller"],
+    ),
+    (
+        "admin_cascade.rs",
+        "apply_after_retraction",
+        "caller",
+        &["cascade_after_retraction"],
+    ),
+    (
+        "admin_cascade.rs",
         "apply_after_supersede",
         "admin_viewer",
         &["report_for_caller"],
@@ -582,6 +613,7 @@ const SPLIT_CALLS: &[(&str, &str, &str, &[&str])] = &[
 /// a statement about.
 const MULTI_VIEWER_FNS: &[(&str, &str)] = &[
     ("admin_cascade.rs", "apply_after_dedup"),
+    ("admin_cascade.rs", "apply_after_retraction"),
     ("admin_cascade.rs", "apply_after_supersede"),
     ("admin_cascade.rs", "apply_match_retire"),
     ("admin_cascade.rs", "apply_unmark"),
