@@ -728,7 +728,7 @@ async fn a_write_run_refuses_an_agent_whose_edges_would_have_no_writer_group(poo
 /// with the id of a pre-seeded public atom and requires the bearer token.
 /// The atoms are owned by the acting agent's group, as the API owns a fresh
 /// atom it creates for that token (an atom in a group the agent does not
-/// write is refused, migration 374:
+/// write is refused, migration 407:
 /// `an_atom_deduped_onto_a_claim_the_runner_cannot_write_is_skipped_and_reported`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_fleet_run_writes_decomposes_to_edges_as_the_acting_agent(pool: PgPool) {
@@ -852,7 +852,7 @@ async fn a_fleet_run_writes_decomposes_to_edges_as_the_acting_agent(pool: PgPool
 /// An atom POST with `if_not_exists` that dedups onto an EXISTING standalone
 /// claim of the parent's author, owned by a group the acting agent does not
 /// write, gets its `decomposes_to` edge refused by the database (DCR01,
-/// migration 374: the claim is the root of its own tree). The run reports
+/// migration 407: the claim is the root of its own tree). The run reports
 /// that ONE atom (`REFUSED-ATTACH`), wires the parent's other atom, and
 /// exits 0: without the per-atom skip the refusal failed the parent's whole
 /// line and a normal run aborted on it. The mocked API answers the first

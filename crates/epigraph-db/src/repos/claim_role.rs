@@ -186,7 +186,7 @@ macro_rules! procedural_root_stamp {
 /// make that node and its subtree procedural for every reader. What this
 /// cannot tell apart by itself is a stamped claim attached above an ordinary
 /// ROOT: that root then has an in-edge, and the stamped claim is the only
-/// root left. The database closes that write (migration 374,
+/// root left. The database closes that write (migration 407,
 /// `edges_decomposes_to_root_attach_guard`): a `decomposes_to` edge INSERTED,
 /// re-pointed or revived onto a claim with no in-force public in-edge from a
 /// current public claim (this root test over the parents every reader sees)
@@ -201,7 +201,7 @@ macro_rules! procedural_root_stamp {
 /// subtree reads procedural. Nor does it see past [`ROLE_MAX_DEPTH`]: an
 /// attach under a node more than the cap below its ordinary root leaves the
 /// outsider's claim the only root a walk from below can reach. Neither is
-/// judged by 374, and neither are edges written before 374.
+/// judged by 407, and neither are edges written before 407.
 macro_rules! is_procedural {
     () => {
         concat!(

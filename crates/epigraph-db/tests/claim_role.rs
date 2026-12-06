@@ -1561,7 +1561,7 @@ fn assert_root_attach_refused(got: Result<Uuid, sqlx::Error>, what: &str) {
 /// `claim_role`, `is_procedural!`): a claim stamped as a workflow root,
 /// attached by `decomposes_to` ABOVE another group's ordinary ROOT, leaves
 /// itself the only root of that tree, so the whole tree would read
-/// procedural for every reader. Migration 374 refuses the attach in the
+/// procedural for every reader. Migration 407 refuses the attach in the
 /// database: G's writer cannot give H's root an in-edge, so H's tree keeps
 /// its roles; H's own writer can (case 2), and attaching under a node that
 /// already has a parent stays open (case 3).

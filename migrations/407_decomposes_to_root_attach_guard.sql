@@ -1,4 +1,4 @@
--- 374: a `decomposes_to` edge does not attach above another group's ROOT
+-- 407: a `decomposes_to` edge does not attach above another group's ROOT
 -- claim (backlog bf139ec8).
 --
 -- ===================================================================
@@ -60,7 +60,7 @@
 --
 -- WHAT IT DOES NOT GUARD. It judges the ATTACH-TIME write only:
 --   * existing rows. No edge already in the graph is judged or changed; a
---     tree some writer attached above before 374 stays as it is until an
+--     tree some writer attached above before 407 stays as it is until an
 --     operator measures and retracts it;
 --   * a node that BECOMES a root later. An outsider may attach under a node
 --     that has a public parent when it writes. If the tree's own group then
@@ -96,7 +96,7 @@
 -- No binary depends on it; a binary built without the DCR01 registry entry
 -- answers the refusal as the redacted 500.
 --
--- UNDO: docs/runbooks/374-undo.sql
+-- UNDO: docs/runbooks/407-undo.sql
 --   DROP TRIGGER IF EXISTS edges_decomposes_to_root_attach_guard ON public.edges;
 --   DROP FUNCTION IF EXISTS public.epigraph_edges_decomposes_to_root_attach_guard();
 -- No rows, tables or policies change here.

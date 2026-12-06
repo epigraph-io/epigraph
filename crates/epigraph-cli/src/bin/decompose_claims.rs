@@ -169,7 +169,7 @@
 //! An atom POST's `if_not_exists` can also dedup onto an EXISTING standalone
 //! claim of the parent's author. When that claim is the root of its tree and
 //! lives in a group this session does not write, the database refuses the
-//! `decomposes_to` edge onto it (migration 374, `DCR01`). The run skips that
+//! `decomposes_to` edge onto it (migration 407, `DCR01`). The run skips that
 //! one atom, prints a `REFUSED-ATTACH <parent>: atom <atom> ...` line, wires
 //! the parent's other atoms and goes on. On the maintenance path the session
 //! is privileged and nothing is refused.
@@ -1480,7 +1480,7 @@ fn report_cycles(cycles: &[(uuid::Uuid, uuid::Uuid)]) {
 }
 
 /// Name every atom whose `decomposes_to` edge the database refused (DCR01,
-/// migration 374): the atom is the root of a tree in a group this session
+/// migration 407): the atom is the root of a tree in a group this session
 /// does not write, usually an existing standalone claim the atom POST's
 /// `if_not_exists` deduped onto. That atom is skipped; the parent's other
 /// atoms are wired, and the run goes on.

@@ -2749,7 +2749,7 @@ async fn symmetric_dedup_holds_when_the_existing_edge_is_invisible_to_the_writer
     // test is that the app role is the filtered one, so the over-broad-refusal
     // this arm guards against has to be measured there.
     //
-    // Migration 374 refuses a non-privileged `decomposes_to` edge onto a ROOT
+    // Migration 407 refuses a non-privileged `decomposes_to` edge onto a ROOT
     // claim whose group the writer does not write, and c3/c4 are world-owned
     // roots no session writes. Each gets a public parent on the owner
     // connection first, so this arm still measures 090's predicate.
@@ -2763,7 +2763,7 @@ async fn symmetric_dedup_holds_when_the_existing_edge_is_invisible_to_the_writer
         .bind(child)
         .execute(&pool)
         .await
-        .expect("seed a public parent so the target is no root (374)");
+        .expect("seed a public parent so the target is no root (407)");
     }
     for (s, t) in [(c3, c4), (c4, c3)] {
         sqlx::query(

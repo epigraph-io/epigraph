@@ -428,7 +428,7 @@ impl From<sqlx::Error> for DbError {
             // RT07's text is built here; only the row id is taken from the
             // database, from DETAIL, parsed as a uuid. A guard trigger's
             // code (`Answer::Guard`, 365's LIC05) is a `Refused` of its kind
-            // with the database's text. Migration 374's
+            // with the database's text. Migration 407's
             // DCR01 (a decomposes_to edge onto another group's root) is an
             // edges trigger's refusal that any edge writer reaches, so it is
             // the caller's authority refusal on every path, with the
@@ -566,7 +566,7 @@ impl DbError {
             )
     }
 
-    /// `true` for migration 374's refusal of a `decomposes_to` edge onto a
+    /// `true` for migration 407's refusal of a `decomposes_to` edge onto a
     /// root claim whose group the session does not write (`DCR01`). A
     /// batch writer that wires many edges (`decompose_claims`) skips and
     /// reports that one edge instead of failing the whole batch.
@@ -791,7 +791,7 @@ mod tests {
             ("55000", "SR09: x", "QueryFailed".to_string()),
             // A custom SQLSTATE no one maps.
             ("ELV05", "ELV05: x", "QueryFailed".to_string()),
-            // 374's DCR01, an edges trigger's refusal, is the caller's
+            // 407's DCR01, an edges trigger's refusal, is the caller's
             // authority refusal with the database's words.
             (
                 "42501",

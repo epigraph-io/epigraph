@@ -398,7 +398,7 @@ async fn hierarchical_and_relate_are_the_callers_and_a_mixed_edge_is_decided_by_
         .await
     };
 
-    // Migration 374: `b` is a world-owned ROOT and W does not write the world
+    // Migration 407: `b` is a world-owned ROOT and W does not write the world
     // group, so W may not attach above it. The route answers the refusal as
     // 403 with the database's DCR01 text, and writes nothing.
     let refused = link(pool.clone(), state.clone())
@@ -794,7 +794,7 @@ fn write_scope() -> epigraph_api::middleware::bearer::RequireScopeWrite {
 }
 
 /// Give `child` a public `decomposes_to` parent, written on the owner pool
-/// (a bypass session), so `child` is no ROOT. Migration 374 refuses a
+/// (a bypass session), so `child` is no ROOT. Migration 407 refuses a
 /// non-privileged `decomposes_to` edge onto a root claim whose group the
 /// writer does not write, and `seed_public_claim` claims are world-owned,
 /// which no session writes.
@@ -894,7 +894,7 @@ async fn hierarchical_and_relate_refuse_every_reserved_edge_property(pool: PgPoo
     let ordinary = serde_json::json!({"tool": "supersede_claim"});
     let a = seed_public_claim(&pool, w, "reserved keys calibration a").await;
     let b = seed_public_claim(&pool, w, "reserved keys calibration b").await;
-    // `b` must not be a world-owned ROOT, or migration 374 refuses the
+    // `b` must not be a world-owned ROOT, or migration 407 refuses the
     // calibration for a reason that is not about the property.
     seed_public_parent(&pool, w, b).await;
     hierarchical(a, b, ordinary.clone())

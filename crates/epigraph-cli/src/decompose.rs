@@ -993,7 +993,7 @@ mod db_writes {
         pub refused_cycle: Option<Uuid>,
         /// Atoms whose `decomposes_to` edge the database refused because the
         /// atom is the ROOT of a tree in a group this session does not write
-        /// (migration 374, `DCR01`). The usual shape: the atom POST's
+        /// (migration 407, `DCR01`). The usual shape: the atom POST's
         /// `if_not_exists` deduped onto an EXISTING standalone claim of the
         /// parent's author, owned by a group the runner does not write. Each
         /// is skipped, not wired, and not in `atom_claim_ids`; the parent's
@@ -1160,7 +1160,7 @@ mod db_writes {
         // decides, as before.
         //
         // The one exception is an atom the database refuses as a root of a
-        // group this session does not write (migration 374, DCR01): the atom
+        // group this session does not write (migration 407, DCR01): the atom
         // POST's `if_not_exists` deduped onto an existing standalone claim.
         // Each edge runs under its own SAVEPOINT, so that refusal rolls back
         // only its own INSERT: the atom is skipped and reported
