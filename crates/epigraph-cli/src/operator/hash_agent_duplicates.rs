@@ -35,6 +35,22 @@
 //! * `unmarked` pairs: a retracted dedup identity edge joins the member and
 //!   the survivor (an un-mark ruled them distinct, and an un-mark sticks).
 //!
+//! # Deploy order
+//!
+//! Run this AFTER `legacy-dedup-residue` (its strip, then its
+//! `--convert-exact`). Nothing here enforces that: run first, a collapse can
+//! retire the claim a legacy P1 row's `deduped_into` names, which turns that
+//! row into a P3 the residue verb strips instead of converting, and the
+//! duplicate signal it carried is lost.
+//!
+//! # Survivor, and an existing canonical
+//!
+//! The survivor rule does not ask whether a member is already the canonical
+//! of retired duplicates. Collapsing such a member chains them onto a retired
+//! canonical, and their un-mark is refused until this collapse is undone.
+//! The semantic sweep's rule (highest truth value, then earliest) does not
+//! ask either; preferring an existing canonical is a follow-up.
+//!
 //! # Run shape
 //!
 //! Maintenance DSN only (`operator::connect`), asserted able to bypass row

@@ -327,7 +327,7 @@ pub fn plan(rows: &[Row]) -> Plan {
     p
 }
 
-/// dry.sql's UUID shape guard: a `deduped_into` that is not a UUID names
+/// The UUID shape guard: a `deduped_into` that is not a UUID names
 /// nothing (and cannot abort the census).
 const UUID_RE: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
