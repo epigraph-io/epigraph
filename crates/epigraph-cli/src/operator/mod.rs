@@ -115,7 +115,9 @@
 //! * `delete-frames` — remove an explicit list of test or probe `frames` rows
 //!   with the companion test-claim rows that cascade from them, refusing every
 //!   frame a real claim's BBA, a factor, a child frame, a cached belief or an
-//!   edge still depends on. Audited (`operator.frames_deleted`).
+//!   edge still depends on. A custodial act since migration 410: `--apply`
+//!   names a live `role:platform-custodian` (`--actor`), and the delete
+//!   definer writes the `platform.frames_deleted` audit row.
 //!
 //! And a claim retirement (backlog 83f392fd; migration 395; see
 //! [`withdraw_claims`]):
