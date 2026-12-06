@@ -22,9 +22,9 @@ use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools;
 use epigraph_mcp::tools::alternative_sets::SuggestAlternativeSetsParams;
 use epigraph_mcp::types::{
-    ConsolidateClaimsParams, IngestDocumentInlineParams, IngestWorkflowParams, MemorizeParams,
-    StoreWorkflowParams, SubmitClaimParams, SubmitDsEvidenceParams, SupersedeClaimParams,
-    UpdateWithEvidenceParams,
+    ConsolidateClaimsParams, IngestDocumentInlineParams, IngestDocumentSpineParams,
+    IngestWorkflowParams, MemorizeParams, StoreWorkflowParams, SubmitClaimParams,
+    SubmitDsEvidenceParams, SupersedeClaimParams, UpdateWithEvidenceParams,
 };
 use rmcp::model::{CallToolResult, ErrorCode};
 use sqlx::PgPool;
@@ -507,6 +507,82 @@ async fn ingest_document_inline_refuses_a_paragraph_confidence_outside_the_unit_
                 res,
             );
             assert_eq!(claims_with_content(&pool, &atom).await, 0, "{v}");
+        }
+    }
+}
+
+// ── ingest_document_spine (the walk's own check: this entry point has no
+//    handler-level check, so it pins the one inside `walk_document`, which
+//    the CLI's document ingest also reaches) ──────────────────────────────
+
+fn spine_extraction(
+    tag: &str,
+    paragraph: &str,
+    confidence: f64,
+) -> epigraph_ingest::document::schema::DocumentExtraction {
+    let mut extraction: epigraph_ingest::document::schema::DocumentExtraction =
+        serde_json::from_value(serde_json::json!({
+            "source": {
+                "title": format!("Unit interval spine {tag}"),
+                "doi": format!("10.0000/unit-interval-spine-{tag}"),
+                "source_type": "Paper",
+                "authors": [{"name": "Alice Author", "affiliations": [], "roles": ["author"]}]
+            },
+            "thesis": format!("Spine thesis of {tag}."),
+            "thesis_derivation": "TopDown",
+            "sections": [{
+                "title": "S",
+                "paragraphs": [{
+                    "text": paragraph,
+                    "atoms": [],
+                    "generality": [],
+                    "confidence": 0.5
+                }]
+            }],
+            "relationships": []
+        }))
+        .expect("fixture parses");
+    extraction.sections[0].paragraphs[0].confidence = confidence;
+    extraction
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ingest_document_spine_refuses_a_paragraph_confidence_outside_the_unit_interval(
+    pool: PgPool,
+) {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(&pool).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let scoped = fixture::scoped_pool(&pool).await;
+    let embedder = McpEmbedder::new(pool.clone(), None).with_scoped_pool(scoped.clone());
+    let server = EpiGraphMcpFull::new(pool.clone(), AgentSigner::generate(), embedder, false)
+        .with_scoped_pool(scoped);
+    for (i, v) in REFUSED.into_iter().chain(ACCEPTED).enumerate() {
+        let tag = format!("{i}-{}", Uuid::new_v4());
+        let paragraph = format!("The unit interval spine paragraph {tag}.");
+        let res = tools::ingestion::ingest_document_spine(
+            &server,
+            &viewer,
+            IngestDocumentSpineParams {
+                extraction: spine_extraction(&tag, &paragraph, v),
+                visibility: Some("public".to_string()),
+                group_id: None,
+                workflow_id: None,
+            },
+            None,
+        )
+        .await;
+        if ACCEPTED.contains(&v) {
+            assert_accepted("ingest_document_spine", v, res);
+            assert_eq!(claims_with_content(&pool, &paragraph).await, 1, "{v}");
+        } else {
+            assert_refused(
+                "ingest_document_spine",
+                v,
+                "sections[0].paragraphs[0].confidence",
+                res,
+            );
+            assert_eq!(claims_with_content(&pool, &paragraph).await, 0, "{v}");
         }
     }
 }
