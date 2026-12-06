@@ -3,6 +3,14 @@
 //! Ports `build_bba_directed()` from `scripts/lib/cdst_bba.py` to Rust.
 //! Produces SciFact-calibrated mass functions over the binary frame
 //! `["supported", "unsupported"]` with optional open-world mass.
+//!
+//! The masses carry NO evidence-class weight (backlog 71d09b8d, the AD-2
+//! slice): the class weight is a fold-time parameter, applied once as the
+//! row's reliability discount
+//! ([`crate::edge_factor::effective_source_strength_profiled`]) from the
+//! `evidence_type` the writer records on the row, so a calibration or a lens
+//! can change it without rewriting the row. Here this differs from the Python
+//! original, which multiplies the type weight into the supporting mass.
 
 use crate::calibration::CalibrationConfig;
 use epigraph_ds::{FocalElement, FrameOfDiscernment, MassFunction};
@@ -13,7 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Parameters for building a directed BBA.
 #[derive(Debug, Clone)]
 pub struct BbaParams {
-    /// Evidence type key (e.g. "empirical", "statistical").
+    /// Evidence type key (e.g. "empirical", "statistical"). Not read by
+    /// [`build_bba_directed`]: the masses carry no class weight. The writer
+    /// records it on the row, where the fold applies its weight.
     pub evidence_type: String,
     /// Methodology key (e.g. "instrumental", "deductive_logic").
     pub methodology: String,
@@ -68,7 +78,10 @@ pub enum BbaError {
 ///
 /// Returns masses over frame `["supported", "unsupported"]` with optional
 /// open-world mass. The algorithm matches `build_bba_directed()` in
-/// `scripts/lib/cdst_bba.py` exactly.
+/// `scripts/lib/cdst_bba.py` except that the evidence-type weight is NOT
+/// multiplied into the supporting mass: the fold applies it, once, from the
+/// row's `evidence_type` (see the module documentation). For a type whose
+/// weight is 1.0 the two agree exactly.
 ///
 /// # Errors
 /// - [`BbaError::InvalidConfidence`] if confidence is outside [0, 1]
@@ -93,19 +106,20 @@ pub fn build_bba_directed(
     let (base_support, base_against, _base_ignorance) =
         config.get_methodology_profile(&params.methodology);
 
-    // 3. Load evidence type weight
-    let type_weight = config.get_evidence_type_weight(&params.evidence_type);
+    // 3. No evidence-type weight: the fold applies it from the row's
+    //    `evidence_type` (backlog 71d09b8d). Multiplying it in here as well
+    //    would apply it twice, and freeze it against every lens.
 
     // 4. Compute directed masses
     let (mut m_sup, mut m_against) = if params.supports {
         (
-            (base_support * type_weight * confidence).min(0.95),
+            (base_support * confidence).min(0.95),
             (base_against * (1.0 - confidence * 0.5)).min(0.3),
         )
     } else {
         (
             (base_against * (1.0 - confidence * 0.5)).min(0.3),
-            (base_support * type_weight * confidence).min(0.95),
+            (base_support * confidence).min(0.95),
         )
     };
 
@@ -475,7 +489,7 @@ mod tests {
         let m_sup = get_mass(&mf, "0");
         let m_theta = get_mass(&mf, "0,1");
 
-        // With confidence=0, m_sup should be 0 (base_support * type_weight * 0)
+        // With confidence=0, m_sup should be 0 (base_support * 0)
         assert!(
             m_sup < 1e-10,
             "m_sup should be ~0 with confidence=0, got {m_sup}"
@@ -503,8 +517,8 @@ mod tests {
         let mf = build_bba_directed(&params, &cfg).unwrap();
 
         let m_sup = get_mass(&mf, "0");
-        // deductive_logic base_support=0.85, empirical type_weight=1.0
-        // m_sup = min(0.85 * 1.0 * 1.0, 0.95) = 0.85
+        // deductive_logic base_support=0.85, no type weight in the masses
+        // m_sup = min(0.85 * 1.0, 0.95) = 0.85
         assert!(
             m_sup > 0.8,
             "m_sup should be high with confidence=1, got {m_sup}"
@@ -582,13 +596,56 @@ mod tests {
         ));
     }
 
+    // ── No evidence-class weight in the masses (backlog 71d09b8d) ─────
+
+    /// The masses are the same whatever the evidence type: the class weight
+    /// is the fold's discount, from the row's `evidence_type`, never part of
+    /// the stored masses. Checked on classes whose calibrated weights differ
+    /// (and below 1, where a baked weight shows), supporting and opposing.
+    #[test]
+    fn the_masses_carry_no_evidence_type_weight() {
+        let cfg = load_config();
+        let types = ["empirical", "testimonial", "circumstantial", "not_a_class"];
+        assert!(
+            cfg.get_evidence_type_weight("testimonial") < 0.99
+                && (cfg.get_evidence_type_weight("testimonial")
+                    - cfg.get_evidence_type_weight("empirical"))
+                .abs()
+                    > 1e-6,
+            "PREMISE: the compared classes carry different weights below 1"
+        );
+        for supports in [true, false] {
+            let masses = |evidence_type: &str| {
+                let params = BbaParams {
+                    evidence_type: evidence_type.into(),
+                    methodology: "instrumental".into(),
+                    confidence: 0.9,
+                    supports,
+                    open_world_fraction: 0.05,
+                    ..Default::default()
+                };
+                build_bba_directed(&params, &cfg).unwrap().masses_to_json()
+            };
+            let want = masses(types[0]);
+            for t in &types[1..] {
+                assert_eq!(
+                    masses(t),
+                    want,
+                    "supports={supports}: {t} stored different masses than {}",
+                    types[0]
+                );
+            }
+        }
+    }
+
     // ── Cross-validate against Python outputs ──────────────────────────
 
     #[test]
     fn test_python_cross_validation_basic() {
         // Python: build_bba_directed("empirical", "instrumental", 0.9, True)
-        // base_support=0.80, base_against=0.05, type_weight=1.0
-        // m_sup = min(0.80 * 1.0 * 0.9, 0.95) = 0.72
+        // base_support=0.80, base_against=0.05; empirical's type weight is
+        // 1.0, so Python's extra factor is 1 and the two agree.
+        // m_sup = min(0.80 * 0.9, 0.95) = 0.72
         // m_against = min(0.05 * (1.0 - 0.9*0.5), 0.3) = min(0.05 * 0.55, 0.3) = 0.0275
         // m_theta = max(1.0 - 0.72 - 0.0275, 0.0) = 0.2525
         // total = 1.0, closed_scale = 1.0

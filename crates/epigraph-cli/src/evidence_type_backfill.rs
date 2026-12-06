@@ -221,8 +221,10 @@ pub fn decide(row: &UntypedBbaProvenance, calibration: &CalibrationConfig) -> De
     let agentless_unscoped =
         row.source_agent_id.is_none() && row.perspective_id.is_none() && row.slot_id.is_none();
     // The assess input: agent-less, perspective-less `discount`, its masses
-    // sized by `build_bba_directed` with the type weight. An anonymous REST
-    // input has the same stored shape and cannot be told apart, so both stay.
+    // sized by `build_bba_directed` with the type weight (before migration
+    // 412, which flags these rows `class_weight_baked`; since 412 assess
+    // stores raw masses and types its own rows). An anonymous REST input has
+    // the same stored shape and cannot be told apart, so both stay.
     if agentless_unscoped && method == "discount" {
         return Decision::LeaveNull(N::MassesAlreadyWeighted);
     }

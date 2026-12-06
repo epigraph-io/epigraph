@@ -1,8 +1,12 @@
-//! `POST /api/v1/claims/:id/assess` must never leave a typed row
-//! (backlog bc06ec6f). Its one stored row is the request's own input BBA, and
-//! it stays untyped: `build_bba_directed` already sized its masses with the
-//! request's type weight, so a typed row would be discounted a second time on
-//! any later fold.
+//! `POST /api/v1/claims/:id/assess` stores exactly one row, its own input BBA,
+//! and that row records the request's evidence class (backlog 71d09b8d).
+//!
+//! Until migration 412 the row stayed untyped on purpose (backlog bc06ec6f):
+//! `build_bba_directed` sized its masses with the request's type weight, so a
+//! typed row would have been discounted a second time on any later fold. The
+//! masses now carry no class weight, so the row is typed with the canonical
+//! key, carries that class's served weight as its fallback strength, and is
+//! not flagged `class_weight_baked`: the fold applies the class weight once.
 //!
 //! Until U027 the handler also stored a "combined result" row on the input's
 //! `(claim, frame, NULL agent, NULL perspective)` key, which replaced the input
@@ -59,7 +63,7 @@ async fn spawn_app(conn_opts: &PgConnectOptions) -> (SocketAddr, oneshot::Sender
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn assess_leaves_only_its_untyped_input_row(
+async fn assess_leaves_only_its_typed_input_row(
     pool_opts: PgPoolOptions,
     conn_opts: PgConnectOptions,
 ) {
@@ -109,8 +113,11 @@ async fn assess_leaves_only_its_untyped_input_row(
 
     // One call stores exactly one row: its own input BBA, in its owner's
     // assessment slot. No combined row is stored beside or over it.
-    let rows: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, combination_method, evidence_type FROM mass_functions WHERE claim_id = $1",
+    // (id, combination_method, evidence_type, source_strength, class_weight_baked)
+    type Row = (Uuid, Option<String>, Option<String>, Option<f64>, bool);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, combination_method, evidence_type, source_strength, class_weight_baked \
+           FROM mass_functions WHERE claim_id = $1",
     )
     .bind(claim)
     .fetch_all(&pool)
@@ -126,7 +133,29 @@ async fn assess_leaves_only_its_untyped_input_row(
         Some("discount"),
         "the surviving row is the discount input, not a combined cache: {rows:?}"
     );
-    assert_eq!(rows[0].2, None, "the input BBA must stay untyped: {rows:?}");
+    // The canonical key of the request's "Observation" (an alias resolves),
+    // and that class's served weight as the fallback strength.
+    let calibration = epigraph_engine::calibration::CalibrationConfig::cached();
+    let want_type = calibration.canonical_evidence_type("Observation");
+    assert!(
+        want_type
+            .as_deref()
+            .is_some_and(|t| calibration.evidence_type_weight_present(t)),
+        "PREMISE: Observation resolves to a calibrated class: {want_type:?}"
+    );
+    assert_eq!(
+        rows[0].2, want_type,
+        "the input BBA records its evidence class: {rows:?}"
+    );
+    assert_eq!(
+        rows[0].3,
+        Some(calibration.get_evidence_type_weight("Observation")),
+        "the fallback strength is the class's served weight: {rows:?}"
+    );
+    assert!(
+        !rows[0].4,
+        "a row written now carries no baked class weight: {rows:?}"
+    );
 
     // Ruling Q-U027F-2: the row is the caller's OWNER's one assessment slot,
     // keyed (claim, frame, owner, the owner's assessment slot: a column since
