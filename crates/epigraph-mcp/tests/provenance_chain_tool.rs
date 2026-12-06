@@ -442,3 +442,57 @@ fn both_names_require_claims_read() {
         );
     }
 }
+
+/// `max_depth` reaches the chain walk through `get_provenance`: on
+/// far -supports-> mid -supports-> root, depth 1 stops at `mid` and reports
+/// `truncated`, while the default depth (4) reaches `far`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn get_provenance_shape_chain_honours_max_depth(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = seed_agent(&pool).await;
+    let root = seed_claim(&pool, agent, "depth conclusion").await;
+    let mid = seed_claim(&pool, agent, "depth intermediate").await;
+    let far = seed_claim(&pool, agent, "depth far evidence").await;
+    seed_edge(&pool, mid, root, "supports").await;
+    seed_edge(&pool, far, mid, "supports").await;
+    let server = build_test_server(pool);
+
+    let node_ids = |v: &Value| -> Vec<String> {
+        v["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let deep = json_of(
+        &get_provenance(&server, &viewer, provenance(root, Some("chain"), None))
+            .await
+            .expect("default depth ok"),
+    );
+    assert!(
+        node_ids(&deep).contains(&far.to_string()),
+        "CALIBRATION: the default depth reaches the far node: {deep}"
+    );
+
+    let shallow = json_of(
+        &get_provenance(
+            &server,
+            &viewer,
+            GetProvenanceParams {
+                max_depth: Some(1),
+                ..provenance(root, Some("chain"), None)
+            },
+        )
+        .await
+        .expect("depth 1 ok"),
+    );
+    let ids = node_ids(&shallow);
+    assert!(ids.contains(&mid.to_string()), "{shallow}");
+    assert!(
+        !ids.contains(&far.to_string()),
+        "depth 1 stops at mid: {shallow}"
+    );
+    assert_eq!(shallow["truncated"], json!(true), "{shallow}");
+}
