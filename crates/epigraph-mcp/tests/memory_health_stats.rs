@@ -354,3 +354,114 @@ async fn the_window_is_bounded_and_an_empty_window_has_no_rates(pool: PgPool) {
     assert!(got["false_create_rate"].is_null(), "{got}");
     assert!(got["dedup_rate"].is_null(), "{got}");
 }
+
+/// The band and distance on an AUTHORED edge are measured against the
+/// nearest claim the EDGE's readers can read (review finding on c9e81bb0).
+///
+/// The gate finds the caller's own nearest claim, which may be private. A
+/// public claim's AUTHORED edge is public, so a band or distance taken from a
+/// private neighbour would tell everyone that a claim they cannot read lies
+/// that close to it, which the `near-duplicate` label rule
+/// (`novelty_gate::neighbour_covers_write`) already refuses to do.
+#[sqlx::test(migrations = "../../migrations")]
+async fn gate_telemetry_names_only_neighbours_the_edge_readers_can_read(pool: PgPool) {
+    binary_truth(&pool).await;
+    let server = server(&pool).await;
+    let agent = server.server_agent_id().await.expect("server agent");
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+
+    // Q: a PUBLIC claim 0.01 from the agent's PRIVATE claim. The corroboration
+    // is refused (other audience) and Q is inserted.
+    let sub = |content: &str, evidence: &str, visibility: &str| {
+        submit_ok(&server, &viewer, submit(content, evidence, visibility))
+    };
+    sub("[4,0] private four", "a", "private").await;
+    let q = sub("[4,0.01] public four", "b", "public").await;
+    assert!(
+        q["corroboration"]["refused"].is_string(),
+        "fixture: the public copy may not corroborate the private claim; got {q}"
+    );
+    let q = claim_id(&q);
+    // T: a PUBLIC claim 0.20 from a PRIVATE one (inside the false-create band).
+    sub("[5,0] private five", "c", "private").await;
+    let t = claim_id(&sub("[5,0.2] public five", "d", "public").await);
+    // Positive control: V is 0.10 from a PUBLIC claim U.
+    sub("[6,0] public six", "e", "public").await;
+    let v = claim_id(&sub("[6,0.1] public six b", "f", "public").await);
+    // X: 0.01 from a PRIVATE claim, ~0.062 from a PUBLIC one (W, itself 0.12
+    // from that private claim). X is measured against W.
+    sub("[7,0] private seven", "g", "private").await;
+    let w = claim_id(&sub("[7,0.12] public seven", "h", "public").await);
+    let x = sub("[7,0.01] public seven b", "i", "public").await;
+    assert!(
+        x["corroboration"]["refused"].is_string(),
+        "fixture: X's nearest is the private claim, which it may not corroborate; got {x}"
+    );
+    let x = claim_id(&x);
+
+    let recorded = |claim: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let row: (String, Option<String>, Option<f64>) = sqlx::query_as(
+                "SELECT visibility::text, properties->>'novelty_band', \
+                        (properties->>'nearest_distance')::float8 \
+                 FROM edges \
+                 WHERE source_id = $1 AND target_id = $2 AND relationship = 'AUTHORED'",
+            )
+            .bind(agent)
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("the AUTHORED edge");
+            row
+        }
+    };
+    let near = |got: Option<f64>, want: f64| got.is_some_and(|d| (d - want).abs() < 1e-3);
+
+    let (vis, band, dist) = recorded(q).await;
+    assert_eq!(vis, "public", "fixture: Q's AUTHORED edge is public");
+    assert_eq!(
+        (band.as_deref(), dist),
+        (Some("fresh"), None),
+        "Q's public edge must carry nothing measured from the private claim 0.01 away"
+    );
+    let (_, band, dist) = recorded(t).await;
+    assert_eq!(band.as_deref(), Some("fresh"));
+    assert!(
+        near(dist, 1.0),
+        "T's distance is to the nearest PUBLIC claim (orthogonal, 1.0), not the private one \
+         at 0.20; got {dist:?}"
+    );
+    let (_, band, dist) = recorded(v).await;
+    assert_eq!(band.as_deref(), Some("near_duplicate"));
+    assert!(
+        near(dist, 0.1),
+        "a public neighbour is still measured; got {dist:?}"
+    );
+    let (_, band, dist) = recorded(w).await;
+    assert_eq!(band.as_deref(), Some("fresh"));
+    assert!(near(dist, 1.0), "W: {dist:?}");
+    let (_, band, dist) = recorded(x).await;
+    assert_eq!(
+        band.as_deref(),
+        Some("near_duplicate"),
+        "X is classified against W, the nearest claim its readers can read"
+    );
+    assert!(near(dist, 0.0618), "X: {dist:?}");
+
+    // A stranger sees the six public submissions, and no trace of the private
+    // claims they sat next to.
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    let stranger_viewer = Viewer::resolve(&pool, stranger).await.expect("viewer");
+    let theirs = stats(&server, &stranger_viewer, agent).await;
+    let n = |k: &str| theirs["operation_distribution"][k].as_i64();
+    assert_eq!(theirs["submissions"].as_i64(), Some(6), "{theirs}");
+    assert_eq!(n("duplicate_inserted"), Some(0), "{theirs}");
+    assert_eq!(n("fresh"), Some(4), "Q, T, U, W; {theirs}");
+    assert_eq!(n("near_duplicate"), Some(2), "V, X; {theirs}");
+    assert_eq!(
+        theirs["false_creates"].as_i64(),
+        Some(2),
+        "V (0.10) and X (~0.062) only: T and W sat near private claims; {theirs}"
+    );
+}

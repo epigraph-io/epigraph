@@ -2113,8 +2113,10 @@ impl EdgeRepository {
     /// `nearest_distance` (`epigraph_mcp::tools::novelty_gate::GateTelemetry`).
     /// So the counts need no table of their own.
     ///
-    /// A false create is a gated insertion whose nearest readable claim was at
-    /// a cosine distance in `[false_create_min, false_create_max)`.
+    /// A false create is a gated insertion whose nearest claim was at a cosine
+    /// distance in `[false_create_min, false_create_max)`. The writer measures
+    /// that distance to the nearest claim the edge's own readers can read, so
+    /// the stored value tells them nothing about a claim outside their view.
     ///
     /// Filtered by the edge predicate AND the authored claim's predicate: a
     /// submission is counted only when the viewer can read both.

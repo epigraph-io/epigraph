@@ -120,15 +120,16 @@ pub async fn memorize(
                 gate_skipped = Some(skip);
                 gate = crate::tools::novelty_gate::GateTelemetry::skipped(skip);
             }
-            Ok(crate::tools::novelty_gate::GateVerdict {
-                decision,
-                embedding: pgvec,
-                nearest_distance,
-            }) => {
-                gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(
+            Ok(verdict) => {
+                // Measured against the neighbours the claim's own audience can
+                // read: the AUTHORED edge carrying it has that audience.
+                gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(&verdict, &tenancy);
+                let crate::tools::novelty_gate::GateVerdict {
                     decision,
+                    embedding: pgvec,
                     nearest_distance,
-                );
+                    ..
+                } = verdict;
                 // Kept on every decision: a near-duplicate that may not
                 // corroborate is inserted below and reuses it.
                 pending_embedding = Some(pgvec);

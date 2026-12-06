@@ -1948,7 +1948,8 @@ impl EpiGraphMcpFull {
                        near_duplicate_labelled. Counted from the AUTHORED edge each submission \
                        writes, so only submissions whose edge and claim you can read count; \
                        unrecorded counts submissions written before the classification was \
-                       recorded."
+                       recorded. A submission's band and distance are measured against the \
+                       nearest claim its own audience can read, never a narrower one."
     )]
     async fn memory_health_stats(
         &self,

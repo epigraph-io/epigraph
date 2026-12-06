@@ -8,6 +8,11 @@
 //! nearest distance (`novelty_gate::GateTelemetry`). This tool counts those
 //! edges, so the telemetry needs no table of its own.
 //!
+//! The band and distance are measured against the nearest claim the
+//! submission's own audience can read (`GateTelemetry::of_verdict`), never a
+//! narrower claim the author alone could see, because the edge carrying them
+//! is read by that audience.
+//!
 //! Read-only, on the caller's stamped read: a submission is counted only when
 //! the caller can read its AUTHORED edge and the claim it names.
 

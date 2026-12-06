@@ -672,15 +672,16 @@ async fn prepare_submission(
                 gate_skipped = Some(skip);
                 gate = crate::tools::novelty_gate::GateTelemetry::skipped(skip);
             }
-            Ok(crate::tools::novelty_gate::GateVerdict {
-                decision,
-                embedding: pgvec,
-                nearest_distance,
-            }) => {
-                gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(
+            Ok(verdict) => {
+                // Measured against the neighbours the claim's own audience can
+                // read: the AUTHORED edge carrying it has that audience.
+                gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(&verdict, &tenancy);
+                let crate::tools::novelty_gate::GateVerdict {
                     decision,
+                    embedding: pgvec,
                     nearest_distance,
-                );
+                    ..
+                } = verdict;
                 // Every decision keeps the already-generated, pgvector-formatted
                 // embedding, so an insert below (a fresh claim, a flagged one,
                 // or a near-duplicate that may not corroborate) stores it
