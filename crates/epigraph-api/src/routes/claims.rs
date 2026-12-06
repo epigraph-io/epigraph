@@ -389,6 +389,13 @@ pub struct PaperAuthorView {
     pub named_by: Option<AuthorRefView>,
     /// On an added author, the ingester whose ingest added the authorship.
     pub added_by: Option<AuthorRefView>,
+    /// On an author of the creating document (primary, or pending its
+    /// countersignature) that the operator's author replacement put in place
+    /// of a recorded author whose authorship it retracted: that replaced
+    /// author, shown to a privileged (maintenance or elevated) session only.
+    /// Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<AuthorRefView>,
 }
 
 /// One agent: the two fields `GET /api/v1/agents/:id` names.
@@ -451,6 +458,7 @@ impl From<epigraph_db::PaperAuthorship> for PaperAuthorshipView {
             pending_countersign: a.pending_countersign,
             named_by: a.named_by.map(Into::into),
             added_by: a.added_by.map(Into::into),
+            replaces: a.replaces.map(Into::into),
         };
         Self {
             paper: PaperRefView {

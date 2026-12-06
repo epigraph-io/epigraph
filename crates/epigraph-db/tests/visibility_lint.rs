@@ -2265,6 +2265,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent_disclosure.rs",
+        "session_is_privileged",
+        "reads no table: whether the STAMPED session is privileged (`epigraph_bypass()` / \
+         `epigraph_is_elevated()`), the audience shown an author's identity edge keys; \
+         returns no row of any table.",
+    ),
+    (
+        "agent_disclosure.rs",
         "names_for_audience",
         "untenanted `agents`; for a stored Atlas document the audience is the MAP's (the public \
          outsider, or one team's members), passed to 309's explicit-audience core, which only \
@@ -5913,12 +5920,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // untenanted: the operator binding at a time (`epigraph_operator_bound_at`), `agents`
     // display names, and the prompt snapshot definer (which applies its own audience), all
-    // keyed on agents the viewed ingest read returned.
+    // keyed on agents the viewed ingest read returned; and whether the stamped session is
+    // privileged (reads no table), which gates the `replaces` note.
     (
         "authored_by.rs",
         "for_claim",
         &[
             "AgentDisclosureRepository::names",
+            "AgentDisclosureRepository::session_is_privileged",
             "Self::bound_at",
             "Self::snapshot_at",
         ],

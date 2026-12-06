@@ -267,6 +267,36 @@ author already at the same position (a differently spelled entry's
 name-derived author included: the agent is then ADDED beside it) is left
 alone and listed in `also_at_position`.
 
+**What `get_claim` shows after a replacement.** A claim's `authored_by`
+names, as its primary authors, the authors its creating ingest RECORDED when
+it created the claim, and a replacement does not rewrite that record. The
+replacing author's authored edge names the author it replaced
+(`properties.replaces_author`, a reserved key only the operator replacement
+writes). `authored_by` lists the replacing author in the replaced one's
+place when both of these hold:
+
+- the creating ingest's own authored edge of the replaced (recorded) author
+  was retracted, and no edge of that author by that ingest is in force;
+- the replacing author's edge is in force and written by an ingest that
+  recorded the claim through the document.
+
+When the replacing ingest did not speak for the new author, its edge awaits
+that author's countersignature: the author is listed under `pending_authors`,
+never as primary, and moves to `paper.authors` once it confirms with
+`countersign_authorship`.
+
+`replaces {id, display_name}` (the replaced author) is shown on the replacing
+author's entry to a privileged session only (maintenance, or an elevated
+admin), like `replaces_author` on the edge itself: it ties the replacing
+agent to the replaced name-derived node's name, so showing it to a reader
+the person is not named to would name an unnamed person. It is withheld from
+every other reader, whoever the replacing author is, so its absence marks no
+one.
+
+A `replaces_author` naming an author whose edge is still in force, or an
+author the record never named, changes nothing: the author whose edge
+carries it stays under `added_authors`.
+
 **The result's `authors[]`** reports each author:
 
 - `agent_id`, `name`, `position`;

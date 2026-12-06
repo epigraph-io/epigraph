@@ -1394,6 +1394,154 @@ async fn a_recorded_author_is_primary_only_on_the_creating_ingests_own_row(pool:
     assert!(p.pending_authors.is_empty(), "{p:?}");
 }
 
+/// Retract `author`'s `authored` edges into `paper` as the operator's
+/// replacement does: the walk's own primitive on a bypass (maintenance)
+/// viewer.
+async fn retract_authorship(pool: &PgPool, paper: Uuid, author: Uuid) {
+    let (_maintenance, viewer) = fixture::bypass(pool).await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let (authored, _) =
+        epigraph_db::PaperRepository::retract_author_conn(&mut conn, &viewer, paper, author)
+            .await
+            .expect("retract the authorship");
+    assert!(authored >= 1, "CALIBRATION: an authorship was retracted");
+}
+
+/// The operator's author replacement shows the replacing author as PRIMARY
+/// in the replaced recorded author's place, and leaves the creation record as
+/// it was. Whom it replaced (`replaces`) is shown to a privileged session
+/// only, as the edge key it comes from is. Only the replacement's own state
+/// counts: a `replaces_author` naming a recorded author whose row is still in
+/// force, or naming an author the record never named, makes nobody primary.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operator_replacement_puts_the_replacing_author_in_the_recorded_ones_place(
+    pool: PgPool,
+) {
+    use epigraph_db::AUTHORED_REPLACES_KEY as REPLACES;
+    let scoped = app_scoped(&pool).await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    let (creator, _) = fixture::seed_agent_with_group(&pool, "creator").await;
+    let claim = fixture::seed_public_claim(&pool, creator, "a replaced-author claim").await;
+    let doc = paper(&pool, "10.0000/fixture.replaced", "Replaced Author Paper").await;
+    let named = author_node(&pool, "Name Derived Lead").await;
+    let second = author_node(&pool, "Kept Second").await;
+    let unrecorded = author_node(&pool, "Never Recorded").await;
+    authored(&pool, named, doc, creator, json!({"position": 0})).await;
+    authored(&pool, second, doc, creator, json!({"position": 1})).await;
+    authored(&pool, unrecorded, doc, creator, json!({"position": 2})).await;
+    ingested(&pool, doc, claim, creator, true, &[named, second]).await;
+
+    // A row naming a recorded author whose own row is still in force, and a
+    // row naming an author the record never named (whose row IS retracted).
+    let premature = author_node(&pool, "Premature Replacer").await;
+    authored(
+        &pool,
+        premature,
+        doc,
+        creator,
+        json!({"position": 0, REPLACES: named.to_string()}),
+    )
+    .await;
+    retract_authorship(&pool, doc, unrecorded).await;
+    let stray = author_node(&pool, "Stray Replacer").await;
+    authored(
+        &pool,
+        stray,
+        doc,
+        creator,
+        json!({"position": 2, REPLACES: unrecorded.to_string()}),
+    )
+    .await;
+    let block = claim_block(&pool, &scoped, stranger, claim, creator).await;
+    let p = &literature(&block).paper;
+    assert_eq!(
+        ids(&p.authors),
+        vec![named, second],
+        "no replacement while the named author's row is in force, and none of an author \
+         the record never named"
+    );
+    assert_eq!(ids(&p.added_authors), vec![premature, stray], "{p:?}");
+    assert!(
+        p.authors
+            .iter()
+            .chain(p.added_authors.iter())
+            .all(|a| a.replaces.is_none()),
+        "{p:?}"
+    );
+
+    // The replacement: the recorded author's row is retracted, and the
+    // replacing author's row names it.
+    let records_before = ingest_records_json(&pool, claim).await;
+    let replacing = author_node(&pool, "Replacing Person").await;
+    retract_authorship(&pool, doc, named).await;
+    authored(
+        &pool,
+        replacing,
+        doc,
+        creator,
+        json!({"position": 0, REPLACES: named.to_string()}),
+    )
+    .await;
+    let block = claim_block(&pool, &scoped, stranger, claim, creator).await;
+    let p = &literature(&block).paper;
+    assert_eq!(
+        ids(&p.authors),
+        vec![premature, replacing, second],
+        "every in-force row naming the replaced author stands in its place (the one written \
+         before the retraction too), in position order"
+    );
+    assert_eq!(ids(&p.added_authors), vec![stray], "{p:?}");
+    assert!(
+        p.authors.iter().all(|a| a.replaces.is_none()),
+        "whom it replaced is the edge's identity key: never shown to an ordinary reader: {p:?}"
+    );
+    let wire = serde_json::to_value(&block).expect("serialize");
+    assert!(
+        wire["paper"]["authors"]
+            .as_array()
+            .expect("authors")
+            .iter()
+            .all(|a| a.get("replaces").is_none()),
+        "absent, not null: {wire}"
+    );
+    assert_eq!(
+        ingest_records_json(&pool, claim).await,
+        records_before,
+        "the creation record is unchanged"
+    );
+
+    // A privileged session (the harness's superuser pool bypasses, as a
+    // maintenance session does) is shown whom each replacing author replaced.
+    let privileged = fixture::scoped_pool(&pool).await;
+    let block = claim_block(&pool, &privileged, stranger, claim, creator).await;
+    let p = &literature(&block).paper;
+    assert_eq!(ids(&p.authors), vec![premature, replacing, second]);
+    let by_id = |id: Uuid| p.authors.iter().find(|a| a.id == id).expect("listed");
+    let replaces = by_id(replacing).replaces.as_ref().expect("names whom");
+    assert_eq!(replaces.id, named);
+    assert_eq!(replaces.display_name.as_deref(), Some("Name Derived Lead"));
+    assert_eq!(by_id(second).replaces, None);
+    let wire = serde_json::to_value(&block).expect("serialize");
+    let authors = wire["paper"]["authors"].as_array().expect("authors");
+    assert_eq!(authors[1]["replaces"]["id"], json!(named.to_string()));
+    assert!(
+        authors[2].get("replaces").is_none(),
+        "absent, not null, on an author that replaced nobody: {wire}"
+    );
+}
+
+/// The claim's ingest records (edge properties), in a stable order.
+async fn ingest_records_json(pool: &PgPool, claim: Uuid) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT properties FROM edges \
+          WHERE target_id = $1 AND relationship = 'ingested_claim' ORDER BY id",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("ingest records")
+}
+
 /// No number of authorships a later ingest adds to the creating document
 /// can push a recorded (primary) author out of the bounded listing: the
 /// recorded authors are listed first in the one bounded read, whatever their

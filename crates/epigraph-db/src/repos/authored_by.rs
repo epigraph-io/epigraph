@@ -88,6 +88,22 @@
 //!   row can only take an author away (retracted, hidden from this caller,
 //!   absent) or mark them pending, never add one.
 //!
+//!   The one exception is the operator's author replacement (the document
+//!   ingest on the maintenance connection replacing a name-derived author by
+//!   an explicit agent). When the creating ingest's own row of a recorded
+//!   author X was retracted, no row of X by that ingest is in force, and an
+//!   in-force authorship row of Y on the document, written by an ingest that
+//!   recorded this claim through it, names X under `replaces_author` (a
+//!   reserved key only that replacement writes), Y stands in the record in
+//!   X's place (`PaperRepository::recorded_author_replacements_conn`), with
+//!   `replaces` naming X for a privileged session only (the edge key ties Y
+//!   to X's name, so it is withheld as on the edge itself): under `authors`,
+//!   or under `pending_authors` while Y's row awaits Y's countersignature
+//!   (the replacing ingest did not speak for Y; a pending author is never
+//!   primary), and under `authors` once Y confirms it. The creation record
+//!   is not changed. A `replaces_author` naming an author whose row is still
+//!   in force, or one the record never named, changes nothing.
+//!
 //! Both carry, beside the tag:
 //!
 //! * **`corroborated_by`**: every OTHER document whose ingest recorded the
@@ -268,6 +284,12 @@ pub struct PaperAuthor {
     /// On an author listed under `added_authors`, the ingester whose ingest
     /// wrote the authorship (its ingest-written marker).
     pub added_by: Option<AuthorRef>,
+    /// On an author of the creating document (primary, or pending its
+    /// countersignature) that an operator replacement put in place of a
+    /// recorded author: the author it replaced, shown to a privileged
+    /// session only (see the module doc). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<AuthorRef>,
 }
 
 /// A document and its authors.
@@ -518,7 +540,7 @@ impl AuthoredByRepository {
         // The creating document's primary authors: the ones its ingest
         // recorded when it created the claim, each backed by that ingest's
         // OWN authorship row (never another ingest's row of the same author).
-        let recorded: Vec<(Uuid, Uuid, Uuid)> = ingests
+        let mut recorded: Vec<(Uuid, Uuid, Uuid)> = ingests
             .creator
             .as_ref()
             .map(|c| {
@@ -528,8 +550,37 @@ impl AuthoredByRepository {
                     .collect()
             })
             .unwrap_or_default();
+        // The operator's replacements of recorded authors: the replacing
+        // author stands in the record in place of the one it replaced, on its
+        // own replacing row, and names it (`replaces`). The creation record
+        // itself is unchanged.
+        let mut replaced_by: HashMap<Uuid, Uuid> = HashMap::new();
+        if let Some(c) = ingests.creator.as_ref() {
+            let paper_writers: Vec<Uuid> = writers
+                .iter()
+                .filter(|(p, _, _)| *p == c.paper_id)
+                .map(|(_, w, _)| *w)
+                .collect();
+            for r in PaperRepository::recorded_author_replacements_conn(
+                &mut *conn,
+                viewer,
+                c.paper_id,
+                c.ingested_by,
+                &c.authors,
+                &paper_writers,
+            )
+            .await?
+            {
+                let entry = (c.paper_id, r.replacing, r.written_by);
+                if !recorded.contains(&entry) {
+                    recorded.push(entry);
+                }
+                replaced_by.entry(r.replacing).or_insert(r.replaced);
+            }
+        }
         // The documents and their authors: two reads, both bounded (at most
-        // 1 + MAX_PAPERS documents, at most MAX_PAPER_AUTHORS + 1 authors each).
+        // 1 + MAX_PAPERS documents, at most MAX_PAPER_AUTHORS + 1 authors each;
+        // the replacements above are bounded by the creation record).
         type Listing = (PaperRef, Vec<(PaperAuthorListing, bool)>, bool);
         let mut listings: HashMap<Uuid, Listing> = HashMap::new();
         if !paper_ids.is_empty() {
@@ -565,9 +616,24 @@ impl AuthoredByRepository {
         }
 
         // Every name in one read; `agents` is readable by every session.
+        // Which author a replacement replaced is the `replaces_author` edge
+        // key: it ties the replacing agent to the replaced name-derived
+        // node's name, so, as on the edge itself, only a privileged session
+        // is shown it (`AgentDisclosureRepository::redact_authored_edges`;
+        // never per agent, so its absence marks no one). Every other reader
+        // still sees the replacing author in the replaced one's place.
+        if !replaced_by.is_empty()
+            && !crate::repos::agent_disclosure::AgentDisclosureRepository::session_is_privileged(
+                &mut *conn,
+            )
+            .await?
+        {
+            replaced_by.clear();
+        }
         let mut wanted: Vec<Uuid> = vec![agent_id];
         wanted.extend(bound.iter().flatten().copied());
         wanted.extend(ingests.records.iter().map(|r| r.ingested_by));
+        wanted.extend(replaced_by.values().copied());
         for (_, authors, _) in listings.values() {
             wanted.extend(
                 authors
@@ -625,6 +691,11 @@ impl AuthoredByRepository {
                     },
                     added_by: if added {
                         a.written_by.map(author_ref)
+                    } else {
+                        None
+                    },
+                    replaces: if creating && *in_record {
+                        replaced_by.get(&a.agent_id).copied().map(author_ref)
                     } else {
                         None
                     },
