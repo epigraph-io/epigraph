@@ -23,7 +23,9 @@
 //!   their rows, and writes one audit row whose authoritative keys (the
 //!   assignment, the actor, the reason) the caller's details cannot override;
 //! * only the maintenance role may EXECUTE the definer; the application role
-//!   may not, and no maintenance login can act as the owner role.
+//!   may not, and no maintenance login can act as the owner role;
+//! * 410 itself refuses a non-superuser migration login (42501) and an
+//!   existing owner role that is not isolated (55000).
 //!
 //! Uses the non-macro `sqlx::query` forms so the offline `.sqlx/` cache is not
 //! extended.
@@ -360,4 +362,77 @@ async fn the_definer_is_maintenance_only_and_its_owner_is_isolated(pool: PgPool)
     login::drop_login(&pool, &role, a).await;
     let (code, message) = refusal(r, "an application login's call");
     assert_eq!(code, "42501", "{message}");
+}
+
+const MIGRATION_410: &str = include_str!("../../../migrations/410_custodial_frame_delete.sql");
+
+/// Replays 410's file in a transaction on `pool` after `stage`, then rolls
+/// back (roles are cluster-wide; nothing staged here is ever committed).
+async fn replay_410_after(pool: &PgPool, stage: &[String]) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await.expect("begin");
+    for s in stage {
+        sqlx::query(s).execute(&mut *tx).await.expect("stage");
+    }
+    let r = sqlx::raw_sql(MIGRATION_410)
+        .execute(&mut *tx)
+        .await
+        .map(|_| ());
+    tx.rollback().await.expect("rollback: nothing is committed");
+    r
+}
+
+/// 410's own refusals (review of backlog e5afc944): replayed over a
+/// migration login that is not a superuser it refuses 42501 (it would
+/// otherwise record 410 with 158's grant standing, or an owner it could not
+/// isolate); over an existing owner role that a non-superuser is a member of,
+/// or that can LOGIN, it refuses 55000 naming the fault. CONTROL: replayed
+/// over the clean database it applies (the file is re-runnable).
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_migration_refuses_a_non_superuser_migrator_or_an_unisolated_owner(pool: PgPool) {
+    let tag = Uuid::new_v4().simple().to_string();
+
+    replay_410_after(&pool, &[])
+        .await
+        .expect("CONTROL: 410 replays over the clean database");
+
+    let migrator = format!("t_frd_mig_{tag}");
+    let (code, message) = refusal(
+        replay_410_after(
+            &pool,
+            &[
+                format!("CREATE ROLE {migrator} NOLOGIN NOSUPERUSER CREATEROLE"),
+                format!("SET LOCAL ROLE {migrator}"),
+            ],
+        )
+        .await,
+        "410 on a non-superuser migration login",
+    );
+    assert_eq!(code, "42501", "{message}");
+    assert!(
+        message.contains("410 refuses") && message.contains("is not a superuser"),
+        "{message}"
+    );
+
+    let member = format!("t_frd_mem_{tag}");
+    let (code, message) = refusal(
+        replay_410_after(
+            &pool,
+            &[format!("CREATE ROLE {member} NOLOGIN IN ROLE {OWNER}")],
+        )
+        .await,
+        "410 over an owner role a non-superuser is a member of",
+    );
+    assert_eq!(code, "55000", "{message}");
+    assert!(
+        message.contains("is not isolated")
+            && message.contains(&format!("{member} is a member of {OWNER}")),
+        "{message}"
+    );
+
+    let (code, message) = refusal(
+        replay_410_after(&pool, &[format!("ALTER ROLE {OWNER} LOGIN")]).await,
+        "410 over an owner role that can LOGIN",
+    );
+    assert_eq!(code, "55000", "{message}");
+    assert!(message.contains(&format!("{OWNER} can LOGIN")), "{message}");
 }
