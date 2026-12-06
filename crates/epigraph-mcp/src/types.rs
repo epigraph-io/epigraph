@@ -1777,8 +1777,10 @@ pub struct CompareMethodsParams {
         description = "Optional perspective UUID. When set, every BBA is discounted by this \
                        perspective's source/locality-reliability maps before any rule \
                        combines them, exactly as scoped_belief computes a perspective's \
-                       belief on this frame; the Dempster row then equals that value. An \
-                       unknown perspective is refused."
+                       belief on this frame; when hypothesis_index is the claim's own \
+                       hypothesis on the frame (the one scoped_belief measures), the \
+                       Dempster row then equals that value. An unknown perspective, or one \
+                       you cannot see, is refused."
     )]
     #[serde(default)]
     pub perspective_id: Option<String>,

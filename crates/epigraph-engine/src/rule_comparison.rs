@@ -16,7 +16,10 @@
 //!
 //! Exactly the served framed read's, so the Dempster row equals that read for
 //! the same claim, frame and perspective (`scoped_belief` with a frame, or
-//! `get_belief`'s lensed belief):
+//! `get_belief`'s lensed belief) when `hypothesis_index` is the hypothesis
+//! that read measures: the claim's own on the frame (its assignment, 0 when
+//! it has none). [`RuleComparison::conflict_k`] equals that read's conflict
+//! for any index.
 //!
 //! 1. the claim's stored BBAs on the frame that the viewer may read (row
 //!    security on the caller's stamped connection, then the derivation scope,
@@ -109,7 +112,12 @@ pub struct RuleComparison {
     pub served_method: String,
     /// The conflict the inputs carry, as the served fold reports it.
     pub conflict_k: f64,
-    /// The BBA rows folded, in fold order: `(created_at, id)`.
+    /// The BBA rows the viewer may read, sorted `(created_at, id)`: the order
+    /// the inputs are built in. It is not a one-row-per-step replay order: the
+    /// rules fold the REDUCED inputs (module doc), where repeats of one source
+    /// become one input at the first repeat's place and each same-human
+    /// sibling group becomes one input after the others. With neither in the
+    /// evidence, each row is one input, folded in this order.
     pub fold_order: Vec<Uuid>,
     /// One row per rule, in [`COMPARED_METHODS`] order.
     pub results: Vec<RuleResult>,
