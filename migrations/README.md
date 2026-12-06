@@ -6499,6 +6499,18 @@ the commit that closes it. No block is open.
   e WHERE e.properties ? 'replaces_author' AND NOT (e.relationship = 'authored' AND e.properties ?
   'ingest_written');` retract (`valid_to = now()`) or drop the key from each forged row. **Applied
   to throwaway databases only, NOT to any deployed database.**
+- **402**: `validate_claim_retraction_record`. VALIDATEs the two CHECKs 398 adds `NOT VALID` on
+  `claims` (`claims_retired_kind_known`, `claims_retraction_record_shape`), in their own
+  transaction, as 076 validates what 062/068/072 left `NOT VALID`: no public constraint may stay
+  unvalidated at head (`epigraph-db/tests/tenancy_required.rs`). `VALIDATE CONSTRAINT` takes SHARE
+  UPDATE EXCLUSIVE, so its scan of `claims` blocks no read or write (only DDL and VACUUM), which
+  keeps 398's reason for `NOT VALID` (no scan under its ACCESS EXCLUSIVE). The scan cannot fail on a
+  database 398 migrated: every row 398 found has the columns NULL and the CHECKs are enforced on
+  every write since. Catalog-guarded and idempotent; sets `lock_timeout = '3s'`. 400 and 401 are
+  claimed by open PRs (#1298, #1304); 402 does not depend on either and applies in any order with
+  them. No undo: a validated CHECK admits exactly what the `NOT VALID` one did; 398's undo drops
+  both. **Deploy order:** after 398, any time; no binary reads `convalidated`. **Applied to
+  throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
