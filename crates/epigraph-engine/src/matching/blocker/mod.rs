@@ -53,6 +53,7 @@ use crate::matching::calibration::EligibilityConfig;
 use crate::matching::source_key::{
     derive_source_key, is_same_source, SourceFilterConfig, SourceKey,
 };
+use epigraph_db::repos::match_candidate::STRUCTURAL_LEVELS;
 use std::collections::{HashMap, HashSet};
 
 /// Recall-stage accounting for one [`union_block_with_stats`] call, so a low
@@ -63,7 +64,9 @@ use std::collections::{HashMap, HashSet};
 pub struct BlockStats {
     /// Distinct canonical pairs produced by all blockers, before any filter.
     pub retrieved: usize,
-    /// Dropped because an endpoint is a non-substantive claim.
+    /// Dropped because an endpoint is a non-substantive claim: a structural
+    /// node (thesis, section or paragraph), an excluded label, or a
+    /// host-provenance event.
     pub ineligible_dropped: usize,
     /// Dropped by the structural same-source filter (shared asserting paper,
     /// shared derivation root, or same-agent non-paper pair).
@@ -90,8 +93,9 @@ pub struct BlockOutcome {
 }
 
 /// Run all blockers on the seed set, union & dedup the results, drop pairs that
-/// touch a non-substantive (ineligible) claim per `eligibility`, then drop
-/// pairs whose source keys are same-source (per `cfg`).
+/// touch a non-substantive (ineligible) claim (a structural node always, plus
+/// what `eligibility` excludes), then drop pairs whose source keys are
+/// same-source (per `cfg`).
 pub async fn union_block(
     pool: &PgPool,
     blockers: &[Box<dyn Blocker>],
@@ -153,13 +157,13 @@ pub async fn union_block_detailed(
         ..BlockStats::default()
     };
 
-    // Candidate hygiene: drop pairs touching a non-substantive claim (e.g.
-    // `workflow_step` artifacts like "Body", or host `telemetry`) before the
-    // more expensive per-claim source-key derivation below. Skipped when no
-    // labels are excluded (`exclude_labels = []`).
-    if !eligibility.exclude_labels.is_empty() {
-        all = filter_ineligible(pool, all, &eligibility.exclude_labels).await?;
-    }
+    // Candidate hygiene: drop pairs touching a non-substantive claim before
+    // the more expensive per-claim source-key derivation below. A structural
+    // node (thesis, section or paragraph) is dropped always (backlog
+    // 642a3c93); `workflow_step` artifacts like "Body", host `telemetry` and
+    // host events only while labels are excluded (`exclude_labels = []` turns
+    // that half off).
+    all = filter_ineligible(pool, all, &eligibility.exclude_labels).await?;
     stats.ineligible_dropped = stats.retrieved - all.len();
 
     let mut keys: HashMap<Uuid, SourceKey> = HashMap::new();
@@ -200,10 +204,17 @@ pub async fn union_block_detailed(
     })
 }
 
-/// Keep only pairs whose BOTH endpoints are eligible to match: not carrying any
-/// `exclude_labels` and without a host-provenance `properties->>'event'`
-/// marker. One batched query over the distinct claim ids. `COALESCE(labels,'{}')`
-/// so a claim with NULL labels is treated as eligible, not excluded.
+/// Keep only pairs whose BOTH endpoints are eligible to match. One batched
+/// query over the distinct claim ids. A claim is ineligible when
+///
+/// * it is a structural node: its `properties->>'level'` is one of
+///   [`STRUCTURAL_LEVELS`] (thesis, section, paragraph). Always applied: a
+///   pair through a generic heading or boilerplate paragraph ties two papers
+///   that share nothing else. A claim with no level, or a level-3 atom, is
+///   eligible;
+/// * or, for a non-empty `exclude_labels`, it carries one of them or a
+///   host-provenance `properties->>'event'` marker. `COALESCE(labels,'{}')`
+///   so a claim with NULL labels is treated as eligible, not excluded.
 async fn filter_ineligible(
     pool: &PgPool,
     pairs: Vec<CandidatePair>,
@@ -215,14 +226,18 @@ async fn filter_ineligible(
     if ids.is_empty() {
         return Ok(pairs);
     }
+    let label_gate = !exclude_labels.is_empty();
     let eligible_rows: Vec<(Uuid,)> = sqlx::query_as(
         "SELECT id FROM claims
          WHERE id = ANY($1)
-           AND NOT (COALESCE(labels, '{}'::text[]) && $2::text[])
-           AND (properties->>'event') IS NULL",
+           AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($4::text[]))
+           AND (NOT $3 OR (NOT (COALESCE(labels, '{}'::text[]) && $2::text[])
+                           AND (properties->>'event') IS NULL))",
     )
     .bind(&ids)
     .bind(exclude_labels)
+    .bind(label_gate)
+    .bind(&STRUCTURAL_LEVELS[..])
     .fetch_all(pool)
     .await?;
     let eligible: std::collections::HashSet<Uuid> =

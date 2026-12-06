@@ -26,6 +26,21 @@ pub struct MatchCandidateRow {
     pub decided_by: Option<Uuid>,
 }
 
+/// The `properties->>'level'` values (after `btrim`) of a STRUCTURAL claim:
+/// a document's thesis (0), a section (1) or a paragraph (2), the levels
+/// `ingest_document` writes above the level-3 atoms (backlog 642a3c93).
+///
+/// A structural node is never a cross-source match: two papers that share a
+/// generic heading ("Introduction", "Methods") or a boilerplate paragraph
+/// would be tied through it, and a matcher edge between them asserts that
+/// the two documents corroborate each other. Candidate generation drops a
+/// pair with a structural endpoint (`epigraph-engine` `matching::blocker`,
+/// and the sweep's seed selection in `epigraph-cli` `cross_source_recent`).
+/// Bind it as `text[]` and compare `btrim(properties->>'level') = ANY(...)`:
+/// a level stored as the JSON number `2` or the string `"2"` reads the same,
+/// and a non-numeric level is not structural (no cast that could fail on it).
+pub const STRUCTURAL_LEVELS: [&str; 3] = ["0", "1", "2"];
+
 /// Result of [`MatchCandidateRepo::upsert`].
 #[derive(Debug, Clone)]
 pub struct UpsertOutcome {
