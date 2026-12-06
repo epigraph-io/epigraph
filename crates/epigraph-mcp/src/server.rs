@@ -2155,6 +2155,20 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
+        description = "Up to 1000 link_epistemic edges per call under link_epistemic's rules. Every row is validated before any write. mode: per_edge (default) or all_or_nothing; dry_run rolls back. One belief recompute per target. Details: docs/architecture/mcp-tool-reference.md#batch_link_epistemic"
+    )]
+    async fn batch_link_epistemic(
+        &self,
+        Parameters(params): Parameters<crate::types::BatchLinkEpistemicParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        self.reject_if_read_only()?;
+        tools::batch_link_epistemic::batch_link_epistemic(self, viewer, params, auth).await
+    }
+
+    #[tool(
         description = "Update an existing edge in place: retire it by closing its lifecycle window (valid_to) and/or shallow-merge a JSON object into its properties. MCP-native wrapper for PATCH /api/v1/edges/:id — before this tool the only way to act on a mislabeled edge from MCP was raw OAuth + curl. At least one of valid_to / properties is required; properties must be a JSON object (a non-object would silently convert the JSONB column to an array via Postgres `||`). valid_to accepts an RFC3339 timestamp or the literal \"now\" (resolved server-side, since an MCP client has no wall clock). Retiring is the NON-DESTRUCTIVE correction: the row and its audit history survive. Emits edge.updated, plus edge.retired when valid_to is set. NOTE: this does not invalidate the Dempster-Shafer mass function that edge creation wired onto the target claim — the target's cached belief still reflects the retired edge. The update and its events commit together, with the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio)'s write authority: an edge the CALLER cannot read, or one owned by a group the calling agent cannot write (one touching another agent's private claim), reports not found and nothing is written. Over HTTP (authenticated) the patch also requires ownership of the edge's SOURCE claim, whose author asserted it: you authored that claim, you are its author's operator, or your token carries claims:admin; an edge whose source is not a claim needs claims:admin. Anyone else is refused with nothing written."
     )]
     async fn patch_edge(

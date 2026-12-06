@@ -261,10 +261,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // derive (the source interval and its locality) + write (the frame
     // assignment and the BBA in the edge's slot) + calibration + keyed (the
-    // stored row's cache admissibility, R-22's viewer-free rule).
+    // stored row's cache admissibility, R-22's viewer-free rule). The body
+    // moved into the refold-policy form (`TargetRefold`, backlog 2ab4d695);
+    // `auto_wire_ds_for_edge` delegates to it with the viewer.
     (
         "edge_factor.rs",
-        "auto_wire_ds_for_edge",
+        "auto_wire_ds_for_edge_with",
         &[
             "DerivationScopeRepository::cache_admissible",
             "FrameRepository::assign_claim",
@@ -273,10 +275,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "edge_source_is_intra",
         ],
     ),
-    // keyed: whether the edge the caller just wrote is in force.
+    // keyed: whether the edge the caller just wrote is in force. In the
+    // refold-policy form `auto_wire_edge_if_epistemic` delegates to.
     (
         "edge_factor.rs",
-        "auto_wire_edge_if_epistemic",
+        "auto_wire_edge_if_epistemic_with",
         &["EdgeRepository::is_in_force"],
     ),
     // calibration (`fold_profile`) + narrows.

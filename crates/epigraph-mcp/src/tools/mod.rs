@@ -3,6 +3,7 @@ pub mod agent_lookup;
 pub mod alternative_sets;
 pub mod atomicity;
 pub mod batch;
+pub mod batch_link_epistemic;
 pub mod bba_retract;
 pub mod bug_report;
 pub mod cdst_maintenance;

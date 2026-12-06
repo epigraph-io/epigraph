@@ -695,9 +695,12 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // The directional and the symmetric arm, moved out of `do_link_epistemic`
+    // into the write step it shares with `batch_link_epistemic` (backlog
+    // 2ab4d695); both signed with the server's key at INSERT.
     site(
         "crates/epigraph-mcp/src/tools/link_epistemic.rs",
-        "do_link_epistemic",
+        "upsert_link_edge",
         2,
         Signed,
     ),

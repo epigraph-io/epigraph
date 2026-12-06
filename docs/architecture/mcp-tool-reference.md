@@ -1926,3 +1926,82 @@ with `data = {"status": "retired", "surface": "get_provenance_chain",
 "replacement": "get_provenance shape=chain", "retryable": false}`. The HTTP
 route `GET /api/v1/claims/:id/provenance-chain` is not affected. Both tool
 names need `claims:read` over HTTP.
+## batch_link_epistemic
+
+Writes up to 1000 `link_epistemic` edges in one call (backlog 2ab4d695). Each
+row is a `link_epistemic` request and goes through the same code
+(`crates/epigraph-mcp/src/tools/link_epistemic.rs`): the static checks in
+`check_link_request`, the endpoint reads through the caller's viewer, the
+compound-contradiction guard, the signed idempotent upsert, the savepointed
+belief wire and the `edge.added` event. Every row runs on one transaction
+stamped with the caller's write identity. The batch adds the following.
+
+**Validation first.** Before anything is written, every row is checked for:
+- the static checks that `link_epistemic` refuses with the same text;
+- a repeat of an earlier row. A `contradicts` or `corroborates` row in the
+  other direction counts as a repeat, because both directions are one edge;
+- a `shifted_to` row that reverses an earlier one (migration 358 allows one
+  per pair);
+- a source or target the caller cannot read, reported as not found, exactly
+  as a missing claim is;
+- a `contradicts` / `refutes` target that the guard refuses (under
+  `EPIGRAPH_CONTRADICT_COMPOUND_GUARD=refuse`). Under `warn`, the row is
+  written and carries `partial_contradiction_risk`.
+
+A rejected row has `status: "rejected"`, the error text and, for a guard
+refusal, `error_data`.
+
+**Modes.**
+- `per_edge` (the default) writes every valid row, each in its own savepoint.
+  A write the database refuses, such as a `shifted_to` reversal of an
+  existing edge, rolls back that row only and is reported as
+  `status: "failed"`.
+- `all_or_nothing` refuses the call with nothing written if any row is
+  invalid. The refusal's `data.rejected` lists the invalid rows. It also
+  rolls back every row if any write or refold fails; `data.failed_index`
+  names the row when a write failed. Its rows are written without a per-row
+  savepoint, since any failure drops the whole transaction.
+
+**dry_run.** Runs the whole batch on the transaction, reports it, and rolls
+it back with `committed: false`. Edges, mass functions, belief caches and
+`edge.added` events are not written. Like every call, the dispatch's
+`tool.invoked` audit event is still recorded.
+
+**One recompute per target.**
+- Each wire stores its mass function and defers the target's belief refold
+  (`epigraph_engine::edge_factor::TargetRefold::Deferred`).
+- The batch refolds each touched target once, after its last row
+  (`refold_target_after_edge_wires`, the same owner-checked refold an
+  immediate wire runs). The fold reads every stored mass function of the
+  target, so the cache equals the one that the same calls made one by one
+  leave behind.
+- One exception keeps that equality. A sequential call reads its source's
+  cached belief as the earlier calls left it. So a row whose source is a
+  target an earlier row wired has that source refolded first; it is refolded
+  again at the end only if later rows wire it again.
+- `totals.refolds` counts every refold that succeeded.
+- In `per_edge` mode, a refold that fails is logged and drops no row. The
+  rows stand with their mass functions stored, the target's cache keeps its
+  earlier value until the next recompute, and the target's entry carries
+  `refold_failed: true`. If the failed refold was of a later row's source,
+  that row is wired on the source's unchanged cache (what a sequential call
+  reads after its predecessor's refold rolled back) and the source is retried
+  at the end. In a batch, a row's `belief_wired: true` therefore means its
+  mass function is stored; whether its target was recomputed is the target's
+  `refold_failed`. In `all_or_nothing` mode the failure rolls the batch back.
+
+**Response.**
+- `{mode, dry_run, committed, totals {requested, created, existing, rejected,
+  failed, belief_wired, refolds}, results, targets}`.
+- `results` has one row per input edge, in input order. Each row carries
+  `link_epistemic`'s fields for a written row (`edge_id`, `owned_by_caller`,
+  `belief_wired`, `belief_wired_reason`, `belief_target_claim_id`).
+- `targets` lists each touched claim's cached `{belief, plausibility,
+  pignistic_prob}` after the batch, and `refold_failed`.
+
+**Cost.** The whole batch is one transaction: it holds row locks on every
+touched claim, and each written row opens several savepoints (the edge
+upsert, the belief wire and the event each run in one), until it commits. A
+large batch therefore keeps many subtransactions open at once; prefer
+several batches of a few hundred rows over one of 1000 when other writers
+are busy.
