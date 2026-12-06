@@ -1,5 +1,5 @@
 //! The fold applies an evidence-class weight only to a row whose masses do
-//! not already carry one (backlog 71d09b8d, the AD-2 slice, shadow-first).
+//! not already carry one (backlog 71d09b8d, shadow-first).
 //!
 //! A row flagged `class_weight_baked` (migration 412) holds masses that were
 //! built with the class weight multiplied in. The fold must read it as an

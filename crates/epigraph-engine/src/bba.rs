@@ -4,8 +4,8 @@
 //! Produces SciFact-calibrated mass functions over the binary frame
 //! `["supported", "unsupported"]` with optional open-world mass.
 //!
-//! The masses carry NO evidence-class weight (backlog 71d09b8d, the AD-2
-//! slice): the class weight is a fold-time parameter, applied once as the
+//! The masses carry NO evidence-class weight (backlog 71d09b8d,
+//! shadow-first): the class weight is a fold-time parameter, applied once as the
 //! row's reliability discount
 //! ([`crate::edge_factor::effective_source_strength_profiled`]) from the
 //! `evidence_type` the writer records on the row, so a calibration or a lens

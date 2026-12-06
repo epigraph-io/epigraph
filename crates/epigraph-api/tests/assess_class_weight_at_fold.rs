@@ -2,7 +2,7 @@
 //! The evidence-class weight of an assessment is applied by the fold, once,
 //! and a lens can change it; a row whose masses already carry the weight
 //! (flagged `class_weight_baked`, migration 412) is never weighted by the fold
-//! (backlog 71d09b8d, the AD-2 slice, shadow-first).
+//! (backlog 71d09b8d, shadow-first).
 //!
 //! # What was wrong
 //!
