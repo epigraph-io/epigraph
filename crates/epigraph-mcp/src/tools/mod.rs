@@ -29,6 +29,7 @@ pub mod link_epistemic;
 pub mod link_hierarchical;
 pub mod matching;
 pub mod memory;
+pub mod memory_health;
 pub mod novelty_gate;
 pub mod paper_queries;
 pub mod perspectives;

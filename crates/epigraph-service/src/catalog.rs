@@ -96,6 +96,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("list_my_bug_reports", "claims:read"),
     ("list_mcp_tools", "claims:read"),
     ("list_perspectives", "claims:read"),
+    // Write-path telemetry (backlog c9e81bb0): counts the caller-readable
+    // AUTHORED edges of one agent's submissions; SELECTs only.
+    ("memory_health_stats", "claims:read"),
     // Enumerates the workflows the caller reads (backlog 039ef40a): SELECTs
     // only, on the caller's viewer-stamped read.
     ("list_workflows", "claims:read"),

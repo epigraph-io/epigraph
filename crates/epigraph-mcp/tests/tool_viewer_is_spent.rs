@@ -1680,10 +1680,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "author_write_authority",
         &["Viewer::resolve"],
     ),
-    // write: `emit_verb_edge_best_effort`.
+    // write: `emit_verb_edge_best_effort` (the AUTHORED edge, with the novelty
+    // gate's telemetry since backlog c9e81bb0; `create_claim_idempotent` now
+    // delegates here).
     (
         "src/claim_helper.rs",
-        "create_claim_idempotent",
+        "create_claim_idempotent_gated",
         &["emit_verb_edge_best_effort"],
     ),
     // write: `ClaimRepository::update_truth_value_conn`.

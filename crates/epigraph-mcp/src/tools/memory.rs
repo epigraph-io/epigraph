@@ -98,6 +98,8 @@ pub async fn memorize(
     let mut pending_embedding: Option<String> = None;
     let mut gate_skipped: Option<crate::tools::novelty_gate::GateSkip> = None;
     let mut near_duplicate: Option<(uuid::Uuid, Option<f64>)> = None;
+    // Recorded on the AUTHORED edge for `memory_health_stats` (c9e81bb0).
+    let mut gate = crate::tools::novelty_gate::GateTelemetry::exact_resubmit();
     if !is_exact_resubmit {
         let novelty_threshold = params
             .novelty_threshold
@@ -115,12 +117,20 @@ pub async fn memorize(
         .await
         {
             // As in `submit_claim`: insert unchecked, and say so (8482b8fc).
-            Err(skip) => gate_skipped = Some(skip),
-            Ok(crate::tools::novelty_gate::GateVerdict {
-                decision,
-                embedding: pgvec,
-                nearest_distance,
-            }) => {
+            Err(skip) => {
+                gate_skipped = Some(skip);
+                gate = crate::tools::novelty_gate::GateTelemetry::skipped(skip);
+            }
+            Ok(verdict) => {
+                // Measured against the neighbours the claim's own audience can
+                // read: the AUTHORED edge carrying it has that audience.
+                gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(&verdict, &tenancy);
+                let crate::tools::novelty_gate::GateVerdict {
+                    decision,
+                    embedding: pgvec,
+                    nearest_distance,
+                    ..
+                } = verdict;
                 // Kept on every decision: a near-duplicate that may not
                 // corroborate is inserted below and reuses it.
                 pending_embedding = Some(pgvec);
@@ -249,7 +259,7 @@ pub async fn memorize(
     let viewer = granted.as_ref().unwrap_or(viewer);
 
     // Idempotent canonical claim create + AUTHORED verb-edge.
-    let (claim, was_created) = crate::claim_helper::create_claim_idempotent(
+    let (claim, was_created) = crate::claim_helper::create_claim_idempotent_gated(
         &mut tx,
         viewer,
         &claim,
@@ -257,6 +267,7 @@ pub async fn memorize(
         "memorize",
         Some(server.edge_signing_key().await?),
         tenancy.decl,
+        Some(&gate),
     )
     .await?;
     let claim_uuid = claim.id.as_uuid();

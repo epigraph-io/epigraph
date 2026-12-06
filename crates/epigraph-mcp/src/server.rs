@@ -1489,7 +1489,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Create a new claim that supersedes an existing one (semantic versioning). Old claim's is_current flips to false; new claim's supersedes column points at the old. NEW CLAIM INHERITS THE OLD CLAIM'S agent_id. NEW CLAIM INHERITS THE OLD CLAIM'S LABELS, except near-duplicate (the novelty gate's flag on the old submission); properties are not carried. WHO MAY: scope claims:write, and the caller must WRITE the group that owns the claim (admin or writer membership; being its author is not enough), or hold claims:admin (which admits any claim it can read). A claim the caller cannot read is reported as not found, exactly like a missing one; one it can read but may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\" and nothing written. The retirement and the new claim commit together on one transaction stamped with the CALLER's own authority (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio); only a claims:admin caller on a claim it does not write acts with this server's agent's authority instead, and only while its token's own client record still grants claims:admin (a de-scoped or revoked client's token, and the injected context of an --allow-unauthenticated-http listener, which has no client record, are refused there with ADM02 and nothing written). The database refuses a row the stamp cannot write. The follow-on cascade (moving other writers' edges onto the replacement, invalidating their frozen BBAs) is administrative: it is reported as cascade.status=\"deferred\" and applied by the replay timer. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim."
+        description = "Create a new claim that supersedes an existing one (semantic versioning). Old claim's is_current flips to false; new claim's supersedes column points at the old. NEW CLAIM INHERITS THE OLD CLAIM'S agent_id. NEW CLAIM INHERITS THE OLD CLAIM'S LABELS, except near-duplicate (the novelty gate's flag on the old submission); properties are not carried. WHO MAY: scope claims:write, and the caller must WRITE the group that owns the claim (admin or writer membership; being its author is not enough), or hold claims:admin (which admits any claim it can read). A claim the caller cannot read is reported as not found, exactly like a missing one; one it can read but may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\" and nothing written. The retirement and the new claim commit together on one transaction stamped with the CALLER's own authority (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio); only a claims:admin caller on a claim it does not write acts with this server's agent's authority instead, and only while its token's own client record still grants claims:admin (a de-scoped or revoked client's token, and the injected context of an --allow-unauthenticated-http listener, which has no client record, are refused there with ADM02 and nothing written). The database refuses a row the stamp cannot write. The follow-on cascade (moving other writers' edges onto the replacement, invalidating their frozen BBAs) is administrative: it is reported as cascade.status=\"deferred\" and applied by the replay timer. dependents lists, on every path (applied or deferred), each current claim the retired claim supports or corroborates that you can read, through an edge you can read, read before the cascade: claim_id, edge_id, relationship, role (a compound's cached belief folds its own BBAs), truth_value and its cached belief, plausibility and pignistic_prob; belief_cascade.targets names only those the cascade found a BBA or cache to repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim."
     )]
     async fn supersede_claim(
         &self,
@@ -1893,6 +1893,32 @@ impl EpiGraphMcpFull {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::recall_events::get_recall_events(self, viewer, params).await
+    }
+
+    #[tool(
+        description = "Write-path health for one agent (default: you) over the last window_days \
+                       (default 7, max 365): how its submit_claim / memorize submissions were \
+                       classified by the novelty gate. Returns submissions, insertions, \
+                       deduplicated {content_hash, corroborated}, dedup_rate, \
+                       operation_distribution {fresh, near_duplicate, duplicate_inserted, \
+                       corroborated, exact_resubmit, skipped, unrecorded}, gated_insertions, \
+                       near_duplicate_rate and false_create_rate (gated insertions whose nearest \
+                       claim was within false_create_band [0.05, 0.30) of cosine distance; both \
+                       rates over gated_insertions, null when there are none), and \
+                       near_duplicate_labelled. Counted from the AUTHORED edge each submission \
+                       writes, so only submissions whose edge and claim you can read count; \
+                       unrecorded counts submissions written before the classification was \
+                       recorded. A submission's band and distance are measured against the \
+                       nearest claim its own audience can read, never a narrower one."
+    )]
+    async fn memory_health_stats(
+        &self,
+        Parameters(params): Parameters<crate::types::MemoryHealthStatsParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::memory_health::memory_health_stats(self, viewer, params).await
     }
 
     #[tool(

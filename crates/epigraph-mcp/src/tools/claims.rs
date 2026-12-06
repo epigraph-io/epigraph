@@ -541,6 +541,9 @@ struct Submission {
     /// Why the novelty gate could not run, when it should have (backlog
     /// 8482b8fc). Reported on the response.
     gate_skipped: Option<crate::tools::novelty_gate::GateSkip>,
+    /// How the write path classified this submission, recorded on its
+    /// AUTHORED edge for `memory_health_stats` (backlog c9e81bb0).
+    gate: crate::tools::novelty_gate::GateTelemetry,
     /// Why a near-duplicate was inserted instead of corroborating the claim the
     /// gate matched (backlogs 5578f693, fef24216). Reported on the response.
     corroboration: Option<crate::types::Corroboration>,
@@ -654,6 +657,7 @@ async fn prepare_submission(
     let mut pending_embedding: Option<String> = None;
     let mut gate_skipped: Option<crate::tools::novelty_gate::GateSkip> = None;
     let mut near_duplicate: Option<(Uuid, Option<f64>)> = None;
+    let mut gate = crate::tools::novelty_gate::GateTelemetry::exact_resubmit();
     if !is_exact_resubmit {
         let novelty_threshold = params
             .novelty_threshold
@@ -671,12 +675,20 @@ async fn prepare_submission(
             // The gate could not run: fall through exactly as before this
             // feature existed (insert, then embed best-effort post-insert),
             // and say so on the response (backlog 8482b8fc).
-            Err(skip) => gate_skipped = Some(skip),
-            Ok(crate::tools::novelty_gate::GateVerdict {
-                decision,
-                embedding: pgvec,
-                nearest_distance,
-            }) => {
+            Err(skip) => {
+                gate_skipped = Some(skip);
+                gate = crate::tools::novelty_gate::GateTelemetry::skipped(skip);
+            }
+            Ok(verdict) => {
+                // Measured against the neighbours the claim's own audience can
+                // read: the AUTHORED edge carrying it has that audience.
+                gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(&verdict, &tenancy);
+                let crate::tools::novelty_gate::GateVerdict {
+                    decision,
+                    embedding: pgvec,
+                    nearest_distance,
+                    ..
+                } = verdict;
                 // Every decision keeps the already-generated, pgvector-formatted
                 // embedding, so an insert below (a fresh claim, a flagged one,
                 // or a near-duplicate that may not corroborate) stores it
@@ -722,6 +734,7 @@ async fn prepare_submission(
         pending_embedding,
         tenancy,
         gate_skipped,
+        gate,
         corroboration: None,
     });
     Ok(match near_duplicate {
@@ -791,7 +804,7 @@ async fn write_submission(
     // The AUTHORED / DERIVED_FROM / HAS_TRACE verb-edges are attested at
     // INSERT by this server's key (R-49/R-50); the signer is not their author.
     let edge_key = server.edge_signing_key().await?;
-    let (claim, was_created) = crate::claim_helper::create_claim_idempotent(
+    let (claim, was_created) = crate::claim_helper::create_claim_idempotent_gated(
         &mut *conn,
         viewer,
         claim,
@@ -799,6 +812,7 @@ async fn write_submission(
         tool_name,
         Some(edge_key),
         sub.tenancy.decl,
+        Some(&sub.gate),
     )
     .await?;
     let claim_uuid = claim.id.as_uuid();

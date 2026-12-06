@@ -351,6 +351,39 @@ pub async fn create_claim_idempotent(
     edge_key: Option<EdgeSigningKey<'_>>,
     decl: epigraph_core::TenancyDecl,
 ) -> Result<(Claim, bool), McpError> {
+    create_claim_idempotent_gated(
+        conn,
+        viewer,
+        claim,
+        signer_agent_id,
+        tool_name,
+        edge_key,
+        decl,
+        None,
+    )
+    .await
+}
+
+/// [`create_claim_idempotent`], recording the novelty gate's outcome for
+/// this submission on its AUTHORED edge (`gate`'s
+/// [`GateTelemetry::properties`](crate::tools::novelty_gate::GateTelemetry::properties),
+/// backlog c9e81bb0), so `memory_health_stats` can aggregate the write path's
+/// classifications without a table of its own. `None` writes the edge as
+/// [`create_claim_idempotent`] does.
+///
+/// # Errors
+/// As [`create_claim_idempotent`].
+#[allow(clippy::too_many_arguments)]
+pub async fn create_claim_idempotent_gated(
+    conn: &mut PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim: &Claim,
+    signer_agent_id: Option<uuid::Uuid>,
+    tool_name: &'static str,
+    edge_key: Option<EdgeSigningKey<'_>>,
+    decl: epigraph_core::TenancyDecl,
+    gate: Option<&crate::tools::novelty_gate::GateTelemetry>,
+) -> Result<(Claim, bool), McpError> {
     // Tenancy declaration. Every MCP writer that reaches this helper
     // (`submit_claim`, `memorize`, `batch_submit_claims`) resolves it from the
     // caller's `visibility` / `group_id` through
@@ -369,6 +402,10 @@ pub async fn create_claim_idempotent(
             .await
             .map_err(internal_error)?;
 
+    let mut properties = json!({"tool": tool_name, "was_created": was_created});
+    if let (Some(gate), Some(props)) = (gate, properties.as_object_mut()) {
+        props.extend(gate.properties());
+    }
     emit_verb_edge_best_effort(
         &mut *conn,
         claim.agent_id.as_uuid(),
@@ -376,7 +413,7 @@ pub async fn create_claim_idempotent(
         claim.id.as_uuid(),
         "claim",
         "AUTHORED",
-        Some(json!({"tool": tool_name, "was_created": was_created})),
+        Some(properties),
         tool_name,
         edge_key,
     )
