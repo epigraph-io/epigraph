@@ -104,7 +104,7 @@ pub struct AdmittedKey {
 
 /// The keys that may verify a signature on a row dated `at` (backlog
 /// `06a50a30`): the ONE admission rule of the claim verifier
-/// (`epigraph-mcp`'s `signing_identity::bind_signature`) and the edge verifier
+/// (`epigraph-service`'s `key_binding::bind_signature`) and the edge verifier
 /// (`repos::edge_signature`).
 ///
 /// * Each ATTESTED row (`signing`, `identity-legacy`) whose status and window

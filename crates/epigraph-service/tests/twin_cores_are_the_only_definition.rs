@@ -1,8 +1,8 @@
 //! The cores the MCP read tools and their HTTP twins share (`epigraph-api`'s
 //! `routes::mcp_twins`) are DEFINED in the service crate and nowhere else
-//! (backlog 22c9321e). The MCP crate re-exports them under their old paths,
-//! and the HTTP twins call them through `epigraph_service`, so the API reaches
-//! none of them through the MCP crate.
+//! (backlog 22c9321e, 36c354e5). The MCP crate re-exports them under their
+//! old paths, and the HTTP twins call them through `epigraph_service`, so the
+//! API reaches none of them through the MCP crate.
 //!
 //! A second definition in a front end is how the two surfaces would drift
 //! apart again: the twins exist so that a tool and its route give the same
@@ -19,6 +19,15 @@ const INGEST: &[(&str, &str)] = &[
     ("refuse_placeholder_document_key", "ingest.rs"),
     ("check_already_ingested_on", "ingest.rs"),
     ("paper_already_ingested_on", "ingest.rs"),
+];
+
+/// As [`INGEST`], for the claim reads and the alternative-set suggestions.
+const CLAIMS_READ_AND_ALTERNATIVE_SETS: &[(&str, &str)] = &[
+    ("undecomposed_claims_page", "claims_read.rs"),
+    ("verify_claim_report", "claims_read.rs"),
+    ("bind_signature", "key_binding.rs"),
+    ("suggest_alternative_sets_on", "alternative_sets.rs"),
+    ("scan_suggestions", "alternative_sets.rs"),
 ];
 
 /// The HTTP twins of the MCP read tools.
@@ -119,6 +128,27 @@ fn the_ingest_twin_cores_live_in_the_service_crate() {
     );
 }
 
+/// Backlog 36c354e5: the claim-read and alternative-set twins' cores live in
+/// `epigraph_service::{claims_read, alternative_sets}` (with the signature
+/// binder `verify_claim_report` runs, `epigraph_service::key_binding`), and
+/// the twins' route file names the MCP crate nowhere, prose included.
+#[test]
+fn the_claims_read_and_alternative_set_twin_cores_live_in_the_service_crate() {
+    let problems = misplaced(CLAIMS_READ_AND_ALTERNATIVE_SETS);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let twins = twins_source();
+    let mentions: Vec<(usize, &str)> = twins
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains(concat!("epigraph", "_mcp")))
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    assert!(
+        mentions.is_empty(),
+        "{TWINS} names the MCP crate:\n{mentions:?}"
+    );
+}
+
 #[test]
 fn the_definition_scan_reads_only_definitions() {
     assert_eq!(
@@ -126,9 +156,12 @@ fn the_definition_scan_reads_only_definitions() {
         vec!["check_already_ingested_on"]
     );
     assert_eq!(
-        definitions("pub fn structure_source_extraction<P>(", INGEST),
-        vec!["structure_source_extraction"]
+        definitions(
+            "pub async fn verify_claim_report<'c>(",
+            CLAIMS_READ_AND_ALTERNATIVE_SETS
+        ),
+        vec!["verify_claim_report"]
     );
     assert!(definitions("check_already_ingested_on(&mut read, v, p)", INGEST).is_empty());
-    assert!(definitions("fn check_already_ingested_on_v2(", INGEST).is_empty());
+    assert!(definitions("fn scan_suggestions_v2(", CLAIMS_READ_AND_ALTERNATIVE_SETS).is_empty());
 }

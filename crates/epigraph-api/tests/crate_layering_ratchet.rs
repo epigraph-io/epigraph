@@ -106,9 +106,9 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     // `epigraph_service::catalog` (backlog 7299e380); the one left is the
     // tool list, the MCP router's.
     ("crates/epigraph-api/src/routes/mcp_tools.rs", 1),
-    // 17 -> 14 (backlog 22c9321e): the ingest twins' cores moved to
-    // `epigraph_service::ingest`.
-    ("crates/epigraph-api/src/routes/mcp_twins.rs", 14),
+    // (routes/mcp_twins.rs: 17 -> 14 -> 0, entry deleted. Backlog 22c9321e and
+    // 36c354e5 moved the MCP read twins' cores to
+    // `epigraph_service::{ingest, claims_read, alternative_sets}`.)
     ("crates/epigraph-cli/src/bin/ingest_document.rs", 5),
     ("crates/epigraph-cli/src/bin/ingest_git/tests.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_literature.rs", 1),

@@ -176,6 +176,16 @@ pub fn db_fault(e: epigraph_db::DbError) -> ServiceError {
     ServiceError::Fault(Fault::Db(e))
 }
 
+/// Parse a caller-supplied UUID; a malformed one is the caller's input,
+/// [`ServiceError::InvalidParams`] `invalid UUID: <reason>`. The MCP crate's
+/// `errors::parse_uuid` answers with this text.
+///
+/// # Errors
+/// [`ServiceError::InvalidParams`] when `s` is not a UUID.
+pub fn parse_uuid(s: &str) -> Result<uuid::Uuid, ServiceError> {
+    uuid::Uuid::parse_str(s).map_err(|e| ServiceError::InvalidParams(format!("invalid UUID: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +281,22 @@ mod tests {
                 constraint: Some("x_key".into()),
             }),
             HttpClass::Internal
+        );
+    }
+
+    /// A malformed UUID is the caller's input, with the text both transports
+    /// answer.
+    #[test]
+    fn a_bad_uuid_is_invalid_params() {
+        let e = parse_uuid("not-a-uuid").expect_err("not a UUID");
+        assert!(matches!(e, ServiceError::InvalidParams(_)), "{e:?}");
+        assert!(
+            e.message().is_some_and(|m| m.starts_with("invalid UUID: ")),
+            "{e:?}"
+        );
+        assert_eq!(
+            parse_uuid(&uuid::Uuid::nil().to_string()).ok(),
+            Some(uuid::Uuid::nil())
         );
     }
 

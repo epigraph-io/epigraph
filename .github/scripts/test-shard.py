@@ -282,8 +282,8 @@ WALKERS = {
     "crates/epigraph-service/tests/claims_write_helpers.rs": ("crates/*/src/*",),
     "crates/epigraph-service/tests/ctx_is_the_only_definition.rs": ("crates/*/src/*", "*Cargo.toml"),
     "crates/epigraph-service/tests/llm_is_the_only_definition.rs": ("crates/*/src/*",),
-    # One home each for the MCP read twins' shared cores (backlog 22c9321e):
-    # every crate's src.
+    # One home each for the MCP read twins' shared cores (backlog 22c9321e,
+    # 36c354e5): every crate's src.
     "crates/epigraph-service/tests/twin_cores_are_the_only_definition.rs": ("crates/*/src/*",),
 }
 

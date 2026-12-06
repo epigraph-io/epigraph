@@ -399,19 +399,9 @@ pub struct QueryClaimsParams {
     pub offset: Option<i64>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct QueryUndecomposedClaimsParams {
-    #[schemars(
-        description = "Maximum number of undecomposed claims to return (default 50, max 1000). Claims are ordered created_at ASC (oldest first), so paging with offset is stable. Atomic rows (looks_atomic=true) never leave this list, so the row count is not a progress measure."
-    )]
-    pub limit: Option<i64>,
-
-    #[schemars(
-        description = "Skip the first N matching claims (default 0). Combine with limit to page through the backlog."
-    )]
-    #[serde(default)]
-    pub offset: Option<i64>,
-}
+// `query_undecomposed_claims`'s parameters: defined in the service crate with
+// the core both its MCP tool and its HTTP twin run (backlog 36c354e5).
+pub use epigraph_service::claims_read::QueryUndecomposedClaimsParams;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GetWorkflowPlanParams {
@@ -1785,28 +1775,10 @@ pub struct EpistemicSummary {
     pub evidence_count: i64,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ClaimResponse {
-    pub id: String,
-    pub content: String,
-    pub truth_value: f64,
-    pub agent_id: String,
-    pub content_hash: String,
-    pub created_at: String,
-    pub labels: Vec<String>,
-    pub is_current: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supersedes: Option<String>,
-    /// The scalar a truth range was compared against (GitHub #395): the
-    /// Dempster-Shafer pignistic probability when the claim carries a DS cache,
-    /// else `truth_value` — the same score `recall`'s `min_truth` gates on.
-    /// Set by `query_claims`, whose `min_truth`/`max_truth` filter on it;
-    /// omitted by tools that apply no truth range. `belief_score !=
-    /// truth_value` means epistemic evidence has moved the claim away from its
-    /// authored value.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub belief_score: Option<f64>,
-}
+// The claim row every claim read answers with, and `query_undecomposed_claims`'
+// row: defined in the service crate with the core both that tool and its HTTP
+// twin run (backlog 36c354e5).
+pub use epigraph_service::claims_read::{ClaimResponse, UndecomposedClaimResponse};
 
 /// A [`ClaimResponse`] with the claim's evidence URLs, for tools that surface
 /// them (`query_claims_by_label`'s `include_source_urls`).
@@ -1822,41 +1794,6 @@ pub struct ClaimWithSources {
     /// (`EvidenceRepository::source_urls_by_claim_ids`). `None` = not requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_urls: Option<Vec<String>>,
-}
-
-/// A [`ClaimResponse`] row of `query_undecomposed_claims`, with whether the
-/// claim is atomic and so terminal.
-///
-/// A flattened wrapper, like [`ClaimWithSources`], so the other tools' claim
-/// literals are untouched and the claim fields serialize as before.
-#[derive(Debug, Serialize)]
-pub struct UndecomposedClaimResponse {
-    #[serde(flatten)]
-    pub claim: ClaimResponse,
-    /// `epigraph_core::atomicity::looks_atomic(content)`: one sentence and at
-    /// most 160 chars. `decompose_claims` skips these by default, and the
-    /// operator ruled them terminal by policy (backlog `5e1debbc`): not a
-    /// backlog and not a defect.
-    pub looks_atomic: bool,
-    /// The claim's conjunct count: `epigraph_core::atomicity::conjunct_screen
-    /// (content).conjunct_count`, the one canonical count of independent
-    /// assertions, the same number `screen_claim_atomicity` and
-    /// `query_compound_claims` report as `conjunct_count` (backlog
-    /// `74580d03`). The field keeps its old name for compatibility; it used
-    /// to carry `conjunct_estimate(content).count`, a second counter with its
-    /// own rules (backlog `72850d43`). Advisory. It does not change
-    /// `looks_atomic` or what `decompose_claims` selects, and the two can
-    /// disagree (`"X rose, but Y fell."` looks atomic and counts 2).
-    pub conjunct_estimate: usize,
-    /// DIAGNOSTIC ONLY: the rules of the retired second counter
-    /// (`epigraph_core::atomicity::conjunct_estimate`) that fire on the text
-    /// (`sentences`, `semicolon`, `coordination`, `enumeration`,
-    /// `respectively`), empty when that counter reads at most 1. They do not
-    /// explain [`Self::conjunct_estimate`], which is `conjunct_screen`'s
-    /// count, and they may fire on a text that count reads as 1 (a
-    /// finite-verb coordination without a comma, `"The test passed and the
-    /// build failed."`).
-    pub conjunct_signals: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2032,149 +1969,9 @@ pub struct Deduplicated {
     pub inputs_discarded: Vec<&'static str>,
 }
 
-/// Outcome of the content-integrity half of MCP `verify_claim`.
-///
-/// Three states, not two, because `claims.content_hash` is NOT `blake3(content)`
-/// for every row. The canonical Tier-1 document pipeline deliberately binds
-/// `compound_content_hash(blake3(text), artifact_seed)` on every level-0/1/2
-/// (thesis / section / paragraph) node —
-/// `epigraph_ingest::common::plan::PlannedClaim::content_hash` states the
-/// contract, and migration 013's `UNIQUE (content_hash, agent_id)` is why it
-/// exists. Collapsing that class into a boolean forces a wrong answer whichever
-/// way the boolean falls: `true` is the always-passing theatre backlog
-/// `49c17386` was filed about, `false` is a confident tampering accusation
-/// against every untampered structural row in the graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HashCheck {
-    /// BLAKE3 over the body reproduces the stored digest. The body is intact
-    /// *with respect to the digest* — who vouched for the digest is
-    /// [`VerifyResponse::signature_valid`]'s question, not this one.
-    Match,
-    /// BLAKE3 over the body does NOT reproduce the stored digest, and this row's
-    /// digest is supposed to be `blake3(content)`. **This is the tampering
-    /// signal** — the body was mutated without rewriting the hash.
-    Mismatch,
-    /// The stored digest is not a function of the body alone, so comparing them
-    /// decides nothing. Reported for document-scoped compound rows (detected
-    /// via `epigraph_ingest::document::stored_content_hash_is_seed_scoped`),
-    /// and for a canonical_name-scoped WORKFLOW row only when no executing
-    /// workflow is visible to recover its seed from — a workflow row whose
-    /// seed is recovered is re-derived and reported [`Self::Match`] or
-    /// [`Self::Mismatch`].
-    ///
-    /// **Undecided, not clean.** Content-hash verification cannot rule tampering
-    /// in *or* out here: the artifact seed that went into the stored digest is
-    /// not carried on the claim, so the digest cannot be recomputed, and a
-    /// guessed seed would manufacture false confidence. Treat this as "no
-    /// integrity evidence available", and use the signature half plus the
-    /// document's own provenance instead.
-    NotApplicable,
-}
-
-/// Result of MCP `verify_claim`.
-///
-/// # A claim is attested only when `signed && signature_valid && hash_check == match`
-///
-/// The two checks are INDEPENDENT and neither implies the other. The signature
-/// attests the digest; the digest attests the body. An attacker who mutates
-/// `claims.content` while leaving `content_hash` and `signature` untouched
-/// yields `{signed: true, signature_valid: true, hash_check: "mismatch"}` — the
-/// signature is genuinely valid over a digest the body no longer matches, so a
-/// caller reading `signature_valid` alone is still fooled. Conversely a
-/// consistent body/digest pair says nothing about who wrote it.
-///
-/// `hash_check: "not_applicable"` is a third outcome and is NOT a failure
-/// report: it means this row's digest is not derivable from its body by
-/// construction (see [`HashCheck::NotApplicable`]), so the body-attests step is
-/// simply unavailable. `{signed: true, signature_valid: true, hash_check:
-/// "not_applicable"}` says a known key vouched for the stored digest and says
-/// nothing at all about whether the body still matches it. Do not read that
-/// combination as attestation of the content.
-#[derive(Debug, Serialize)]
-pub struct VerifyResponse {
-    pub claim_id: String,
-    /// Whether the stored Ed25519 signature verifies over the **stored**
-    /// `content_hash`, under the signer's `agents.public_key` or under an
-    /// attested `agent_keys` key (`signing`, `identity-legacy`) of the claim's
-    /// signer or author. See [`Self::key_bound`] for whether that key vouches
-    /// for the author.
-    ///
-    /// `false` covers two very different states — read it together with
-    /// [`Self::signed`]: `signed = false` means the claim carries no signature
-    /// at all (nothing to verify), `signed = true` with
-    /// `signature_valid = false` means a signature is present and REJECTED.
-    pub signature_valid: bool,
-    /// Whether the claim was signed at all (`claims.signature IS NOT NULL`).
-    ///
-    /// Added with backlog `49c17386`: `signature_valid` alone conflated
-    /// "unsigned" with "bad signature", and while `claim_from_row` hardcoded
-    /// `signature = None` every claim looked like the latter.
-    ///
-    /// The signature belongs to the claim's SIGNER (`claims.signer_id`), which
-    /// is not necessarily its author (`claims.agent_id`). Since batch H-b an MCP
-    /// `submit_claim` / `memorize` / `batch_submit_claims` / resolution claim is
-    /// authored by the calling agent and signed by the MCP server's key, and the
-    /// server's agent is recorded as the signer, so such a claim reports
-    /// `signed = true, signature_valid = true`. Claims written before that, and
-    /// by paths that store no signature, report `signed = false`.
-    pub signed: bool,
-    /// Whether the key that verifies the signature is BOUND to the claim's
-    /// AUTHOR (agent identity lineage design D2): an attested `agent_keys` key
-    /// of `claims.agent_id` (`signing`, or migration 161's `identity-legacy`)
-    /// whose window holds the claim's `created_at` (`[valid_from - 60 s,
-    /// valid_until)`, the 60 s absorbing clock skew; active, or rotated /
-    /// expired with a recorded `valid_until`; never revoked or pending).
-    ///
-    /// `false` with `signature_valid = true` is a real signature by a key that
-    /// does not vouch for the author: a key no attested row carries, a key of
-    /// the SIGNER that is not the author's (an HTTP claim authored by its
-    /// caller and signed by the server), a revoked key, or a claim dated
-    /// outside the key's window.
-    ///
-    /// What `true` does NOT prove:
-    /// * that the author asserted THIS claim. The signature covers
-    ///   `blake3(content)` only: no author and no `created_at`, and under
-    ///   [`Self::signature_scheme`] `legacy` no claim / evidence distinction
-    ///   either. Someone who can write the database directly can copy the
-    ///   author's signature from any claim (or, legacy, evidence) row with the
-    ///   same bytes onto a row naming that author, and it reports bound.
-    /// * the date. `created_at` is set by the writer and is not signed, so the
-    ///   window test trusts it: a backdated row passes it.
-    /// * anything, under an `identity-legacy` key: its private half is
-    ///   computable from public inputs, so such a signature, bound or not, is
-    ///   never evidence of authorship.
-    pub key_bound: bool,
-    /// Which kind of key verified the signature: `"signing"` (a registered
-    /// random signing key), `"identity-legacy"` (an agent's pre-existing
-    /// identity key; under the unkeyed scheme its private half is computable
-    /// from public inputs, so such a signature is forgeable), or
-    /// `"unattested"` (only the signer's `agents.public_key` verifies it, and
-    /// no attested row carries that key). `null` when no key verifies.
-    pub key_kind: Option<&'static str>,
-    /// Which message the verifying signature was made over (ruling R-34):
-    /// `"v1"` (`epigraph-sig-v1:claim:` || digest, bound to the claim type) or
-    /// `"legacy"` (the bare digest, written before v1: it binds no entity
-    /// type, so an evidence row with the same bytes carries an equally valid
-    /// one). `null` when nothing verifies. A v1 signature tagged for evidence
-    /// or an edge never verifies a claim.
-    pub signature_scheme: Option<epigraph_crypto::SignatureScheme>,
-    /// The authoritative integrity verdict. See [`HashCheck`] — in particular,
-    /// only [`HashCheck::Mismatch`] is evidence of tampering.
-    pub hash_check: HashCheck,
-    /// [`Self::hash_check`] as a boolean for callers that only branch two ways:
-    /// `Some(true)` for `match`, `Some(false)` for `mismatch`, and `None` (JSON
-    /// `null`) for `not_applicable`.
-    ///
-    /// Never `false` for the not-applicable class. That is the whole point: a
-    /// `false` here is a positive claim that the body and its digest disagree,
-    /// and emitting it for a row whose digest was never `blake3(content)` would
-    /// libel every thesis/section/paragraph written by `ingest_document`. A
-    /// consumer that treats `null` as untrustworthy fails safe; one that treats
-    /// it as a mismatch is reading a verdict that was not given.
-    pub hash_matches: Option<bool>,
-    pub truth_value: f64,
-}
+// `verify_claim`'s answer: defined in the service crate with the core both the
+// tool and its HTTP twin run (backlog 36c354e5).
+pub use epigraph_service::claims_read::{HashCheck, VerifyResponse};
 
 #[derive(Debug, Serialize)]
 pub struct UpdateResponse {

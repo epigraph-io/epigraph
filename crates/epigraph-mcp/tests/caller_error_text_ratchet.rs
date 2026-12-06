@@ -433,14 +433,22 @@ const SERVICE_MESSAGE_FIELD_EXEMPT: &[(&str, &str)] = &[(
 /// `InvalidParams` whose error is a refusal of the caller's OWN input, the
 /// class the module doc calls designed (`invalid UUID: {e}`), which a front-end
 /// file sends unscanned; it moved here with the code that sends it.
-const SERVICE_ALLOWED: &[(&str, usize, &str)] = &[(
-    "ingest.rs",
-    2,
-    "structure_source_extraction's `segmentation failed: {e}` and `structuring failed: {e}` \
-     (backlog 22c9321e moved them from the MCP crate's tools/ingestion.rs unchanged): `e` is \
-     epigraph_ingest's StructureError, whose every variant renders spans and text of the \
-     caller's own source or segmentation, never driver or server text",
-)];
+const SERVICE_ALLOWED: &[(&str, usize, &str)] = &[
+    (
+        "errors.rs",
+        1,
+        "parse_uuid's `invalid UUID: {e}` (backlog 36c354e5; the MCP crate's errors::parse_uuid \
+         now answers with it): `e` is uuid's parse error, which renders the caller's own input",
+    ),
+    (
+        "ingest.rs",
+        2,
+        "structure_source_extraction's `segmentation failed: {e}` and `structuring failed: {e}` \
+         (backlog 22c9321e moved them from the MCP crate's tools/ingestion.rs unchanged): `e` is \
+         epigraph_ingest's StructureError, whose every variant renders spans and text of the \
+         caller's own source or segmentation, never driver or server text",
+    ),
+];
 
 /// The same scan over `crates/epigraph-service/src`, whose `ServiceError`
 /// messages this server forwards to its callers as written

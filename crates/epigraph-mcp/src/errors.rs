@@ -424,8 +424,11 @@ pub fn claim_not_writer(claim_id: uuid::Uuid, action: &str) -> McpError {
     }
 }
 
+/// Parse a caller-supplied UUID: `invalid_params` `invalid UUID: <reason>`
+/// for a malformed one. The text is `epigraph_service::errors::parse_uuid`'s,
+/// which the service-crate cores and the HTTP twins parse with.
 pub fn parse_uuid(s: &str) -> Result<uuid::Uuid, McpError> {
-    uuid::Uuid::parse_str(s).map_err(|e| invalid_params(format!("invalid UUID: {e}")))
+    epigraph_service::errors::parse_uuid(s).map_err(from_service)
 }
 
 /// Map a repository error onto the right JSON-RPC code, keeping
