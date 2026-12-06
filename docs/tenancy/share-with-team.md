@@ -295,7 +295,7 @@ stay listed here because no share unit moves them: `papers` (migration 246) and
 
 | table(s) | references | note |
 |---|---|---|
-| `papers` | `asserts` / `authored` / `processed_by` edges | Since migration 246 a private ingest's paper row carries the ingest's tenancy and its edges take the meet with it. A share or publicize of the claims does not yet move or merge the paper row (follow-up in [papers-tenancy-followup.md](papers-tenancy-followup.md)): the paper's edges stay its group's. |
+| `papers` | `asserts` / `authored` / `processed_by` edges | Since migration 246 a private ingest's paper row carries the ingest's tenancy and its edges take the meet with it. Since migration 406 a share or publicize that leaves nothing the paper references narrower than the target moves the paper with its claims: in place when the target scope has no row of its document key, else merged into that row (edges re-pointed, ingest records kept, an audited and revertible `paper_merges` record). A paper with a claim still private stays its group's, and so do its edges. |
 | `entities`, `experiment_entities`, `entity_merge_candidates` | `entity_mentions`, `experiment_entity_mentions` | the entity registry is instance-wide; mentions carry the tenancy |
 | `graph_cluster_runs`, `graph_clusters`, `cluster_centroids`, `cluster_edges`, `cluster_labels`, `graph_neighborhoods`, `neighborhood_edges` | `claim_cluster_membership`, `claim_neighborhood_membership` | aggregates; section 6.2 |
 | `workflow_executions`, `tasks` | `workflows` (by `workflow_id`, no FK) | execution telemetry; section 3.2 |
