@@ -339,7 +339,12 @@ pub fn build_ingest_plan(extraction: &WorkflowExtraction) -> IngestPlan {
         });
     }
 
-    // Author → claim edges (same as documents; resolved by MCP layer to real agent UUIDs)
+    // Author → claim edges (same as documents; resolved by MCP layer to real agent UUIDs).
+    // `source: "workflow_attribution"` marks them as unverified author NAMES:
+    // they carry no ingest-written marker, so the agent card's counts and a
+    // claim's `authored_by` never credit them (the operator marker backfill
+    // skips them too). The calling agent is recorded by its own `AUTHORED`
+    // edge on the claims the ingest created.
     for (author_idx, _author) in extraction.source.authors.iter().enumerate() {
         for planned_claim in &claims {
             edges.push(PlannedEdge {

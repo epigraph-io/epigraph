@@ -491,8 +491,13 @@ pub struct CardRole {
 ///
 /// Not counted, by design: edges written before the marker existed (until an
 /// operator backfills them), any edge written over `POST /api/v1/edges`, and
-/// the workflow executor's `agent -asserts-> claim`
-/// attributions (no document, no countersign state behind them).
+/// the author names a workflow ingest attributes
+/// (`agent -asserts-> claim` edges with `properties.source =
+/// "workflow_attribution"`). Those are unverified names: no document, no
+/// ingest-written marker and no countersign state stand behind them, so they
+/// are never credited here or in a claim's `authored_by`. The agent that ran
+/// the workflow ingest is recorded by its own `AUTHORED` edge on each claim
+/// the call created, which these counts do not read either.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CardCounts {
     /// Visible papers the agent has an in-force `authored` edge to that is not

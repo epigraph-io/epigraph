@@ -267,6 +267,44 @@ author already at the same position (a differently spelled entry's
 name-derived author included: the agent is then ADDED beside it) is left
 alone and listed in `also_at_position`.
 
+**What `get_claim` shows after a replacement.** A claim's `authored_by`
+names, as its primary authors, the authors its creating ingest RECORDED when
+it created the claim, and a replacement does not rewrite that record. The
+replacing author's authored edge names the author it replaced
+(`properties.replaces_author`, a reserved key only the operator replacement
+writes). `authored_by` lists the replacing author in the replaced one's
+place when both of these hold:
+
+- the creating ingest's own authored edge of the replaced (recorded) author
+  was retracted, and no edge of that author by that ingest is in force;
+- the replacing author's edge is in force and written by an ingest that
+  recorded the claim through the document;
+- the replacing author's edge was written at or after the latest retraction
+  of the creating ingest's edges of the replaced author. The replacement
+  writes it in the transaction that retracts them, so an edge written
+  earlier records an older state and is no replacement.
+
+When the replacing ingest did not speak for the new author, its edge awaits
+that author's countersignature: the author is listed under `pending_authors`,
+never as primary, and moves to `paper.authors` once it confirms with
+`countersign_authorship`.
+
+`replaces {id, display_name}` (the replaced author) is shown on the replacing
+author's entry to a privileged session only (maintenance, or an elevated
+admin), like `replaces_author` on the edge itself: the edge key ties the
+replacing agent to the replaced name-derived node's name. It is withheld from
+every other reader, whoever the replacing author is, so its absence marks no
+one. Withholding the field does not hide that a replacement happened: the
+replacing author's `position` and its place among the primary authors are
+shown to every reader who can read the claim, as the replacement's retracted
+and added edges were before.
+
+A `replaces_author` naming an author whose edge is still in force, an
+author the record never named, or an author whose edge was retracted after
+it was written changes nothing: the author whose edge carries it is listed
+as it would be without the key, under `added_authors`, or under
+`pending_authors` while its edge awaits its countersignature.
+
 **The result's `authors[]`** reports each author:
 
 - `agent_id`, `name`, `position`;
@@ -399,6 +437,14 @@ text is sent to the embedding provider.
 **Authors.** Workflow authors are resolved by name only.
 `source.authors[].agent_id`, which the shared author schema lists for
 document ingest, is refused here (invalid params, nothing written).
+Each named author gets an `agent -asserts-> claim` edge onto every claim of
+the workflow, with `properties.source = "workflow_attribution"`. Those are
+unverified NAMES: they carry no ingest-written marker, no ingest record and
+no countersign state, so no agent card counts them in `asserted_claims`, no
+claim's `authored_by` lists them, and the operator ingest-marker backfill
+never stamps them. The agent that called is recorded by its own `AUTHORED`
+edge on each claim the call created; the card's counts do not read that
+edge either.
 
 ## add_step
 
@@ -735,7 +781,8 @@ jean pierre, O'Brien = OBrien).
   credits it nothing.
 
 Each is counted once, over in-force edges with the ingest-written marker only,
-which no other writer can set (older unbackfilled edges do not count). A
+which no other writer can set (older unbackfilled edges and
+`workflow_attribution` author names do not count). A
 person's counts include its `linked_identities`' rows. Counts run only over
 what the reader can read, and are capped at 10000 with `capped=true`.
 
