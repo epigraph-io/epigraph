@@ -4633,6 +4633,12 @@ async fn main_inner() -> anyhow::Result<i32> {
             let mut session = db
                 .session(epigraph_db::visibility::SystemReason::DedupSweep)
                 .await?;
+            // The census and the pair guard read claims and edges raw: on a
+            // login that cannot bypass row security they would see a subset,
+            // short the counts, and miss a retracted identity edge.
+            session.assert_privileged().await.map_err(|e| {
+                anyhow::anyhow!("the maintenance connection cannot bypass row security: {e}")
+            })?;
             let report =
                 legacy_dedup_residue::run(&mut session, &opts, &db.session_user, &mut stdout)
                     .await?;
@@ -4665,6 +4671,12 @@ async fn main_inner() -> anyhow::Result<i32> {
             let mut session = db
                 .session(epigraph_db::visibility::SystemReason::DedupSweep)
                 .await?;
+            // The census and the pair guard read claims and edges raw: on a
+            // login that cannot bypass row security they would see a subset,
+            // short the counts, and miss a retracted identity edge.
+            session.assert_privileged().await.map_err(|e| {
+                anyhow::anyhow!("the maintenance connection cannot bypass row security: {e}")
+            })?;
             let report =
                 hash_agent_duplicates::run(&mut session, &opts, &db.session_user, &mut stdout)
                     .await?;

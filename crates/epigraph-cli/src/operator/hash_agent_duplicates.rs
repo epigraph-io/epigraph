@@ -37,7 +37,9 @@
 //!
 //! # Run shape
 //!
-//! Maintenance DSN only (`operator::connect`). The census reads every current
+//! Maintenance DSN only (`operator::connect`), asserted able to bypass row
+//! security (a filtered census would short the counts and miss a retracted
+//! identity edge). The census reads every current
 //! claim grouped by `(content_hash, agent_id)`, ONCE (it is heavy:
 //! `--statement-timeout`); a dry run does it in a READ ONLY transaction and
 //! prints the counts and a bounded sample of groups (ids only). `--apply`

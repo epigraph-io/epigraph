@@ -69,7 +69,8 @@
 //!
 //! # Run shape
 //!
-//! Maintenance DSN only (`operator::connect`). A dry run is a READ ONLY
+//! Maintenance DSN only (`operator::connect`), asserted able to bypass row
+//! security (a filtered census would short the counts). A dry run is a READ ONLY
 //! transaction: the census, per-class counts and a bounded sample of ids (no
 //! content), nothing written. `--sample-p1 N` prints N P1 pairs (duplicate ->
 //! survivor) for the precision sample an operator reads before converting.
