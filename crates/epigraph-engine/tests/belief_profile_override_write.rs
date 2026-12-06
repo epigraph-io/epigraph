@@ -100,7 +100,9 @@ async fn the_engine_setter_refuses_every_object_the_read_path_would_ignore(pool:
             "{what}: the read path accepts it, so the fixture is wrong"
         );
         // ... so the write refuses it, and stores nothing.
-        let err = set_frame_overrides(&pool, f, &bad).await.expect_err(what);
+        let err = set_frame_overrides(pool.acquire().await.unwrap().as_mut(), f, &bad)
+            .await
+            .expect_err(what);
         assert!(
             matches!(err, OverrideWriteError::Invalid(_)),
             "{what}: {err:?}"
@@ -125,7 +127,7 @@ async fn a_valid_override_is_stored_and_the_read_path_resolves_it(pool: PgPool) 
     let ok = serde_json::json!({
         "reliability": { "unknown_evidence_type_weight": moved }
     });
-    set_frame_overrides(&pool, f, &ok)
+    set_frame_overrides(pool.acquire().await.unwrap().as_mut(), f, &ok)
         .await
         .expect("a valid override writes");
     assert_eq!(
@@ -150,7 +152,7 @@ async fn a_valid_override_is_stored_and_the_read_path_resolves_it(pool: PgPool) 
     assert_eq!(resolved, expected, "nothing else moved");
 
     // An unknown frame is the db's NotFound, not a validation error.
-    let err = set_frame_overrides(&pool, Uuid::new_v4(), &ok)
+    let err = set_frame_overrides(pool.acquire().await.unwrap().as_mut(), Uuid::new_v4(), &ok)
         .await
         .expect_err("no such frame");
     assert!(

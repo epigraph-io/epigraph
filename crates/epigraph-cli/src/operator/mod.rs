@@ -117,6 +117,14 @@
 //!   frame a real claim's BBA, a factor, a child frame, a cached belief or an
 //!   edge still depends on. Audited (`operator.frames_deleted`).
 //!
+//! And a frame's belief tier (backlog 8773a687; see [`frame_belief_profile`]):
+//!
+//! * `frame-belief-profile set` — write a frame's `belief_profile` override
+//!   object through the engine's validated writer, refusing the write unless
+//!   migration 401's trigger queued the recompute of every claim folded on
+//!   the frame (ruling a2162099). Audited
+//!   (`operator.frame_belief_profile_set`).
+//!
 //! And keyless team groups (migration 164; see [`team_group`]):
 //!
 //! * `create-group --kind team --name N --admin <person>` — a group with no
@@ -272,6 +280,7 @@ pub mod delete_frames;
 pub mod elevation;
 pub mod evidence_edges;
 pub mod factor_audit;
+pub mod frame_belief_profile;
 pub mod group_role;
 pub mod hallucination_screen;
 pub mod hide;

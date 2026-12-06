@@ -23,6 +23,7 @@
 //!   `reown-workflows`, `hide-evidence`, `set-workflow-submitter`,
 //!   `delete-frames`, `privatization`, and `reown-reverse`, which reverses
 //!   their manifests;
+//! * belief configuration: `frame-belief-profile set`;
 //! * repairs with a reverse verb or an audited record:
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
@@ -228,16 +229,21 @@
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
 //!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
+//!     epigraph-operator frame-belief-profile set --frame <uuid> (--json TEXT | --file F) \
+//!         --reason TEXT [--apply --confirm-count N]
+//!         (exit 1: REFUSED when the write did not queue the recompute of every claim folded
+//!          on the frame, migration 401; nothing is written)
 
 use clap::{Parser, Subcommand};
 use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, factor_audit, group_role, hallucination_screen, hide, human, legacy, link,
-    merge_papers, paper_correct, passkey, privatization, reciprocal_edges, regroup, reown,
-    reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent,
-    role_restore, split_paper, system_agent, team_group, workflow_submitter, write_scopes,
+    evidence_edges, factor_audit, frame_belief_profile, group_role, hallucination_screen, hide,
+    human, legacy, link, merge_papers, paper_correct, passkey, privatization, reciprocal_edges,
+    regroup, reown, reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse,
+    role_agent, role_restore, split_paper, system_agent, team_group, workflow_submitter,
+    write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1831,6 +1837,18 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Write a frame's `belief_profile` override object (backlog 8773a687)
+    /// through the engine's validated writer, refusing the write unless it
+    /// queued the recompute of every claim folded on the frame (migration
+    /// 401's trigger; ruling a2162099). MAINTENANCE-ONLY: it connects on
+    /// EPIGRAPH_OPERATOR_MAINTENANCE_DSN alone. The dry run (default)
+    /// writes, counts the queued claims and rolls back; `--apply` wants that
+    /// count as `--confirm-count` and commits with one
+    /// `operator.frame_belief_profile_set` audit row.
+    FrameBeliefProfile {
+        #[command(subcommand)]
+        act: FrameBeliefProfileAct,
+    },
     /// The declared per-agent write scopes (migration 356): list an agent's
     /// declared rows beside its effective grants, grant, revoke, seed them
     /// from live memberships, and reverse an applied run from its manifest.
@@ -1850,6 +1868,33 @@ enum Command {
 }
 
 /// The checks of `hallucination-screen`.
+#[derive(Subcommand)]
+enum FrameBeliefProfileAct {
+    /// Set (replace) the frame's `belief_profile` object. Refused before any
+    /// connection when the read path would ignore it.
+    Set {
+        /// The frame's id.
+        #[arg(long)]
+        frame: Uuid,
+        /// The override object as JSON text.
+        #[arg(long, conflicts_with = "file")]
+        json: Option<String>,
+        /// A file holding the override object as JSON.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Why (recorded on the audit row).
+        #[arg(long)]
+        reason: String,
+        /// Commit. Without it, the write and its queue rows are rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// The count of claims the dry run said it queues (required with
+        /// `--apply`).
+        #[arg(long)]
+        confirm_count: Option<u64>,
+    },
+}
+
 #[derive(Subcommand)]
 enum HallucinationCheck {
     /// Check 5, corroboration orphans: the current claims with BetP
@@ -2763,6 +2808,32 @@ async fn main_inner() -> anyhow::Result<i32> {
             apply: *apply,
         };
         paper_correct::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // frame-belief-profile's options and object, refused before any
+    // connection.
+    let frame_belief_profile_opts = if let Command::FrameBeliefProfile {
+        act:
+            FrameBeliefProfileAct::Set {
+                frame,
+                json,
+                file,
+                reason,
+                apply,
+                confirm_count,
+            },
+    } = &cli.command
+    {
+        let o = frame_belief_profile::Options {
+            frame: *frame,
+            overrides: frame_belief_profile::read_overrides(json.as_deref(), file.as_deref())?,
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+        };
+        frame_belief_profile::validate(&o)?;
         Some(o)
     } else {
         None
@@ -4398,6 +4469,11 @@ async fn main_inner() -> anyhow::Result<i32> {
         Command::PaperCorrect { .. } => {
             let opts = paper_correct_opts.expect("built above");
             paper_correct::run(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::FrameBeliefProfile { .. } => {
+            let opts = frame_belief_profile_opts.expect("built above");
+            frame_belief_profile::run(&mut conn, &opts, &mut stdout).await?;
             Ok(0)
         }
         Command::AgentScopes { act } => {
