@@ -23,9 +23,13 @@ use crate::auth::RequestAuth;
 /// `GET /api/v1/groups/mine` (`team_groups.rs`, scope `groups:read`). Only
 /// the fields the fingerprint reads; `invitations` is ignored, since a
 /// pending invitation grants nothing.
+///
+/// No field has a serde default: upstream always sends all three, and a
+/// default would turn an answer of the wrong shape (a renamed or wrapped
+/// field, a proxy's `{}`) into a constant fingerprint that survives every
+/// revocation. Missing fields are a decode error, which bypasses the cache.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct MyGroups {
-    #[serde(default)]
     pub groups: Vec<MyGroup>,
 }
 
@@ -34,10 +38,8 @@ pub struct MyGroups {
 pub struct MyGroup {
     pub group_id: Uuid,
     /// The caller's highest live role in the group.
-    #[serde(default)]
     pub role: String,
     /// `active`, `suspended` or `deprovisioned`.
-    #[serde(default)]
     pub status: String,
 }
 
@@ -153,5 +155,31 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(v.groups, vec![g(7, "reader", "active")]);
+    }
+
+    /// Review of 757d5cdb: an answer of the wrong shape must not decode to
+    /// "no groups", whose fingerprint would never change on a revocation.
+    #[test]
+    fn an_answer_of_the_wrong_shape_does_not_decode() {
+        let row = |drop: &str| {
+            let mut r = serde_json::json!({
+                "group_id": Uuid::from_u128(7), "status": "active", "role": "reader"
+            });
+            r.as_object_mut().unwrap().remove(drop);
+            r
+        };
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"memberships": []}),
+            serde_json::json!({"data": {"groups": []}}),
+            serde_json::json!({"groups": [row("role")]}),
+            serde_json::json!({"groups": [row("status")]}),
+            serde_json::json!({"groups": [row("group_id")]}),
+        ] {
+            assert!(
+                serde_json::from_value::<MyGroups>(body.clone()).is_err(),
+                "{body} decoded"
+            );
+        }
     }
 }
