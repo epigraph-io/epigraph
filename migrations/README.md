@@ -6606,8 +6606,11 @@ the commit that closes it. No block is open.
   before 370's and 354's undos). **Locks:** the ADD COLUMN's ACCESS EXCLUSIVE on `agents` is held
   until commit, over the constraint validation and the (empty) index build; token mints queue
   behind it. **Measure first:** `count(*)` and the total size of `agents`; migrate in a quiet
-  window with no long transaction on `agents`. **Deploy order:** either order; an older binary
-  never writes a scoped row. **Applied to throwaway databases only, NOT to any deployed
+  window with no long transaction on `agents`. **Deploy order:** migrate FIRST, then roll the
+  binary: a 405 binary reads `agents.scoped_name_key` on every `find_agent` / `get_agent` card
+  and writes both new columns on every `team` / `private` document ingest, so on a database
+  below 405 those fail with 42703. A pre-405 binary on a 405 database is safe (it never writes a
+  scoped row). **Applied to throwaway databases only, NOT to any deployed
   database.**
 
 ## `-- no-transaction` migrations

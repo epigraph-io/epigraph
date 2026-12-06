@@ -83,7 +83,11 @@
 -- every read of `agents` queue behind it. Measure `SELECT count(*),
 -- pg_size_pretty(pg_total_relation_size('public.agents')) FROM agents`
 -- first, and migrate in a quiet window with no long transaction on `agents`.
--- Either order with the binary: an older binary never writes a scoped row.
+-- Deploy order: migrate FIRST, then roll the binary. A 405 binary reads
+-- `agents.scoped_name_key` on every agent card (`find_agent`, `get_agent`)
+-- and writes both new columns on every team or private document ingest, so
+-- on a database below 405 those fail (42703). A pre-405 binary on a 405
+-- database is safe: it never writes a scoped row.
 -- A scoped node's group cannot be deleted while the node exists (the FK is
 -- ON DELETE RESTRICT). Migrate as the migration role (a superuser or the
 -- table owner). Undo: `docs/runbooks/405-undo.sql` (refuses while any group
