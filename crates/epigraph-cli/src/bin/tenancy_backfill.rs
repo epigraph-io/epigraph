@@ -3006,6 +3006,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // a subset of the frame's claims (quiet: the rest keep a stale cache, and
     // `epigraph-operator frame-belief-profile` refuses the write).
     ("epigraph_enqueue_belief_recompute_frame", 404),
+    // 406: the narrowing guard's count of what references a paper from
+    // outside its new owner group. Under a non-member owner it counts only
+    // the rows the re-tenanting session reads, so it can under-count and
+    // ADMIT a narrowing (fail OPEN on a privileged re-tenant only; an
+    // application session is refused by 246's guards before it is reached).
+    ("epigraph_paper_foreign_references", 406),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4583,6 +4589,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_enqueue_belief_recompute_frame",
         "public.epigraph_enqueue_belief_recompute_frame()",
+        false,
+    ),
+    // 406: called only from the papers narrowing guard, on a privileged
+    // session; an app grant would let the request DSN count references to any
+    // paper, a private one's included.
+    (
+        "epigraph_paper_foreign_references",
+        "public.epigraph_paper_foreign_references(uuid, uuid)",
         false,
     ),
 ];
