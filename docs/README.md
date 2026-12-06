@@ -28,7 +28,8 @@ added here with a line saying what it is for.
 ## Design and conventions
 
 - [`architecture/`](architecture/): living design notes for how the system
-  is built (noun-claims and verb-edges, edge provenance, memory features).
+  is built (noun-claims and verb-edges, edge provenance, memory features,
+  the proposed per-space embedding store).
   A doc with a `**Status:**` line at its top says there whether it is
   canonical or informational; one without that line (the memory-features
   design) makes no claim to match the current code.

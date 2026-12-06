@@ -287,8 +287,7 @@ async fn verify_claim(addr: SocketAddr, token: &str, claim: Uuid) -> serde_json:
 }
 
 /// Backlog 953d5707: the server attests every claim `POST /api/v1/claims`
-/// (and `POST /api/v1/claims/batch`, one call per item) INSERTS with the API's
-/// own key, as MCP's `submit_claim` attests with its server key. The row
+/// INSERTS with the API's own key, as MCP's `submit_claim` attests with its server key. The row
 /// stores a v1 claim signature with `signer_id` = the API's signer agent (not
 /// the author), and the HTTP verifier reports it signed and valid. Both
 /// insert arms (the default strict one and `if_not_exists`) attest.
@@ -337,26 +336,9 @@ async fn create_claim_attests_the_claim_row_with_the_api_key() {
         serde_json::json!(true),
         "{if_absent}"
     );
-    let batch = post(
-        addr,
-        &token,
-        "/api/v1/claims/batch",
-        serde_json::json!({"claims": [{
-            "content": format!("953d5707: a batch HTTP claim is attested {tag}"),
-            "visibility": "public",
-        }]}),
-    )
-    .await;
-    let batch_claim: Uuid = batch["results"][0]["claim_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("batch item id: {batch}"))
-        .parse()
-        .expect("uuid");
-
     for (what, claim) in [
         ("strict", id_of(&strict, "id")),
         ("if_not_exists", id_of(&if_absent, "id")),
-        ("batch", batch_claim),
     ] {
         let (sig, signer) = stored_claim_signature(&pool, claim).await;
         assert_eq!(
@@ -1290,14 +1272,31 @@ async fn the_experiment_loop_attests_its_edges() {
     assert_eq!(props, serde_json::json!({}));
     assert_attested(&pool, e, signer_id, "analyzes").await;
 
-    let (e, source, props) = one("analysis", hypothesis, "provides_evidence").await;
-    assert_eq!(
-        source, analysis,
-        "provides_evidence comes from the same analysis"
-    );
+    // Since backlog 6e68279f the analysis concludes on the hypothesis (no
+    // `provides_evidence` edge) and interprets the result's evidence row,
+    // whose own edge to the hypothesis is written by the evidence writer.
+    let (e, source, props) = one("analysis", hypothesis, "concludes").await;
+    assert_eq!(source, analysis, "concludes comes from the same analysis");
     assert_eq!(props["direction"], serde_json::json!("supports"), "{props}");
-    for k in ["precision_ratio", "evidence_strength"] {
+    for k in [
+        "precision_ratio",
+        "evidence_strength",
+        "m_evidence",
+        "m_frame_ignorance",
+        "m_open_world",
+    ] {
         assert!(props[k].is_number(), "{k} in {props}");
     }
-    assert_attested(&pool, e, signer_id, "provides_evidence").await;
+    assert_attested(&pool, e, signer_id, "concludes").await;
+
+    let (e, evidence, props) = one("evidence", hypothesis, "supports").await;
+    assert_eq!(props, serde_json::json!({}));
+    assert_attested(&pool, e, signer_id, "the evidence row's supports").await;
+    let (e, source, props) = one("evidence", analysis, "interpreted_by").await;
+    assert_eq!(
+        source, evidence,
+        "the analysis interprets that evidence row"
+    );
+    assert_eq!(props, serde_json::json!({}));
+    assert_attested(&pool, e, signer_id, "interpreted_by").await;
 }

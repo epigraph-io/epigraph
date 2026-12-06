@@ -132,6 +132,9 @@ fn params(query: &str, diversity_radius: Option<f64>, include_workflows: bool) -
         diversity_radius,
         route: None,
         include_superseded: None,
+        recency_weight: None,
+        half_life_days: None,
+        retention_diagnostics: None,
     }
 }
 

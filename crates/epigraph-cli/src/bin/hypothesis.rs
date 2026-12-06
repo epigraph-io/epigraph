@@ -381,9 +381,24 @@ async fn status(
             SELECT 1 FROM analyses a
             JOIN edges e ON e.source_id = a.id AND e.source_type = 'analysis'
                         AND e.target_id = $1 AND e.target_type = 'claim'
-                        AND e.relationship = 'provides_evidence'
+                        -- `concludes` from the API's analyze since backlog
+                        -- 6e68279f; `provides_evidence` before it and from
+                        -- this CLI's `experiment analyze`.
+                        AND e.relationship IN ('concludes', 'provides_evidence')
             WHERE a.properties->>'scope_limitations' IS NOT NULL
               AND a.properties->'scope_limitations' != '[]'::jsonb
+              -- Only an analysis of one of this hypothesis's experiments: the
+              -- edge route admits `concludes` from any analysis, but not the
+              -- `analyzes` edge only the experiment loop writes.
+              AND EXISTS (
+                  SELECT 1 FROM edges az
+                  JOIN experiment_results er ON er.id = az.target_id
+                  JOIN experiments x ON x.id = er.experiment_id
+                  WHERE az.source_id = a.id AND az.source_type = 'analysis'
+                    AND az.target_type = 'experiment_result'
+                    AND az.relationship = 'analyzes'
+                    AND x.hypothesis_id = $1
+              )
         )
         "#,
     )
@@ -490,9 +505,24 @@ async fn promote(
             SELECT 1 FROM analyses a
             JOIN edges e ON e.source_id = a.id AND e.source_type = 'analysis'
                         AND e.target_id = $1 AND e.target_type = 'claim'
-                        AND e.relationship = 'provides_evidence'
+                        -- `concludes` from the API's analyze since backlog
+                        -- 6e68279f; `provides_evidence` before it and from
+                        -- this CLI's `experiment analyze`.
+                        AND e.relationship IN ('concludes', 'provides_evidence')
             WHERE a.properties->>'scope_limitations' IS NOT NULL
               AND a.properties->'scope_limitations' != '[]'::jsonb
+              -- Only an analysis of one of this hypothesis's experiments: the
+              -- edge route admits `concludes` from any analysis, but not the
+              -- `analyzes` edge only the experiment loop writes.
+              AND EXISTS (
+                  SELECT 1 FROM edges az
+                  JOIN experiment_results er ON er.id = az.target_id
+                  JOIN experiments x ON x.id = er.experiment_id
+                  WHERE az.source_id = a.id AND az.source_type = 'analysis'
+                    AND az.target_type = 'experiment_result'
+                    AND az.relationship = 'analyzes'
+                    AND x.hypothesis_id = $1
+              )
         )
         "#,
     )

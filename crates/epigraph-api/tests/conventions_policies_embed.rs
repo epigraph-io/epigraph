@@ -173,6 +173,53 @@ async fn share_skill_embeds_the_shared_copy(pool: PgPool) {
     );
 }
 
+/// `share_skill` stores the shared copy's vector only from the provider that
+/// owns `claims.embedding` (backlog 211bd623): over the SAME mock service, a
+/// state declared `Mock` creates the copy with `embedding IS NULL`, and one
+/// declared `OpenAi` stores it. The second arm is the calibration that the
+/// route reached its embed, so a NULL in the first is the gate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_skill_stores_a_vector_only_from_the_owning_provider(pool: PgPool) {
+    use epigraph_api::embedding_restore::EmbeddingProviderKind;
+    let (author, _) = seed_agent_with_group(&pool, "gate-workflow-author").await;
+    let (sharer, _) = seed_agent_with_group(&pool, "gate-sharer").await;
+    for (provider, stores) in [
+        (EmbeddingProviderKind::Mock, false),
+        (EmbeddingProviderKind::Jina, false),
+        (EmbeddingProviderKind::OpenAi, true),
+    ] {
+        let state = privileged_raw_state(&pool)
+            .await
+            .with_embedding_provider(provider);
+        let workflow = seed_public_claim(
+            &pool,
+            author,
+            &format!("a workflow shared under {provider:?}"),
+        )
+        .await;
+        let Some(Extension(write)) = token(sharer, ClientType::Service, "claims:write") else {
+            unreachable!("token always returns a context")
+        };
+        let (status, Json(shared)) = share_skill(
+            epigraph_api::middleware::bearer::RequireScopeWrite(write),
+            ViewerExtractor(Viewer::resolve(&pool, sharer).await.expect("viewer")),
+            State(state),
+            Json(ShareSkillRequest {
+                workflow_id: workflow,
+            }),
+        )
+        .await
+        .expect("the workflow is shared");
+        assert_eq!(status, StatusCode::CREATED, "{provider:?}");
+        assert_eq!(
+            current_and_embedded(&pool, shared.shared_claim_id).await,
+            (true, stores),
+            "{provider:?}: the shared copy is current, and carries a vector only from \
+             the provider that owns claims.embedding"
+        );
+    }
+}
+
 /// `POST /api/v1/policy-challenges` as human A, whose live-linked agent is the
 /// registered system agent, on the application role with operator binding
 /// armed: the shape `claim_routes_bind_the_caller.rs` pins for this route.

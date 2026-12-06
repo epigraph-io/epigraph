@@ -29,9 +29,6 @@
       "maxLength": 160
     },
     "unit_interval": { "type": "number", "minimum": 0, "maximum": 1 },
-    "nullable_unit_interval": {
-      "anyOf": [{ "$ref": "#/$defs/unit_interval" }, { "type": "null" }]
-    },
     "coord": { "type": "number", "minimum": -1, "maximum": 1 },
     "depth": {
       "description": "0 is the theme root of a hierarchy.",
@@ -150,18 +147,14 @@
     "claim_node": {
       "type": "object",
       "additionalProperties": false,
-      "description": "A claim of the leaf. It carries no belief value (no BetP): v1 leaves are drawn before the evidence behind each claim is filed as stored edges, so a served BetP would rest on evidence the leaf cannot show. A later schema version may add one.",
-      "required": ["kind", "id", "label", "x", "y", "truth_value"],
+      "description": "A claim of the leaf. It carries no belief value (no BetP): v1 leaves are drawn before the evidence behind each claim is filed as stored edges, so a served BetP would rest on evidence the leaf cannot show. A later schema version may add one. Nor does it carry a colour value: the stored truth_value it used to carry is, for a claim derived from evidence, a mirror of the belief cache, so it is no longer served (backlog a4fc9750).",
+      "required": ["kind", "id", "label", "x", "y"],
       "properties": {
         "kind": { "const": "claim" },
         "id": { "$ref": "#/$defs/uuid" },
         "label": { "$ref": "#/$defs/label" },
         "x": { "$ref": "#/$defs/coord" },
-        "y": { "$ref": "#/$defs/coord" },
-        "truth_value": {
-          "description": "The colour value, as at the region and theme levels. Colour only: never an input to a flow weight.",
-          "$ref": "#/$defs/nullable_unit_interval"
-        }
+        "y": { "$ref": "#/$defs/coord" }
       }
     },
     "plain_node": {

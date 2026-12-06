@@ -10,7 +10,7 @@
 //! The rule here: BBAs that share a [`SourceKey`] — the same source agent AND
 //! the same evidence `source_url` — and say the same thing (one simple-support
 //! focal element) are folded with Denoeux's cautious rule
-//! ([`combination::cautious_combine`]) into ONE BBA before the Dempster fold.
+//! ([`combination::cautious_rule`]) into ONE BBA before the Dempster fold.
 //! The cautious rule is idempotent, so N copies of one source's verdict carry
 //! exactly the weight of one (the strongest of them). A source that changes
 //! its verdict is changed content, not a repeat, and folds as before.
@@ -35,11 +35,14 @@
 //! `get_belief`, `get_perspective_belief` and its batch). For a viewer who can
 //! see the evidence rows its BBAs reference, the next recompute therefore
 //! cannot re-inflate what the write left honest, and those readers agree with
-//! the cache. Two combines that are not a Dempster fold apply the same-human
+//! the cache. One combine that is not a Dempster fold applies the same-human
 //! rule alone ([`reduce_same_owner_siblings`]) before combining: the BP seed's
-//! pairwise adaptive combine (REST `routes/computation.rs`) and MCP
-//! `compare_methods`, which then folds the reduced inputs under each method it
-//! compares. The atom evidence fold (`atom_items::atom_fold`) and its
+//! pairwise adaptive combine (REST `routes/computation.rs`). MCP
+//! `compare_methods` and its REST twin (`crate::rule_comparison`) take the
+//! full reduction's inputs ([`owner_dependence_inputs`]) and fold them under
+//! each rule they compare, Dempster's through
+//! [`dempster_over_owner_inputs`], so their Dempster row is the served value.
+//! The atom evidence fold (`atom_items::atom_fold`) and its
 //! legacy-grouping comparison go through [`combine_with_owner_dependence`]
 //! too (backlog c2ef65a0).
 //!
@@ -140,10 +143,11 @@ pub async fn source_keys_for_rows<'e, E: sqlx::PgExecutor<'e>>(
 }
 
 /// The one non-Θ focal element of a simple-support BBA, or `None` when `m` is
-/// not a simple support function the cautious rule can take: non-classical
-/// (complement / open-world mass, which `cautious_combine` does not model), on
-/// a frame larger than [`MAX_CAUTIOUS_HYPOTHESES`], vacuous, or carrying more
-/// than one non-Θ focal element (legacy mixed BBAs, or conflict mass).
+/// not a simple support function this same-source pass takes: non-classical
+/// (complement / open-world mass; widening the pass to it is a separate
+/// change), on a frame larger than [`MAX_CAUTIOUS_HYPOTHESES`], vacuous, or
+/// carrying more than one non-Θ focal element (legacy mixed BBAs, or conflict
+/// mass).
 fn simple_support_focus(m: &MassFunction) -> Option<FocalElement> {
     if !m.is_classical() || m.frame().hypothesis_count() > MAX_CAUTIOUS_HYPOTHESES {
         return None;
@@ -162,16 +166,17 @@ fn simple_support_focus(m: &MassFunction) -> Option<FocalElement> {
 /// `items` pairs each discounted BBA with its [`SourceKey`] (`None` = no
 /// source identity, treated as independent). BBAs that share a key AND point
 /// at the same focal element (the same source saying the same thing again) are
-/// reduced to one by the cautious rule; for simple support functions on one
-/// focal set the min-commonality fold IS Denoeux's cautious rule, i.e. the
-/// strongest of the repeats. Everything else — unkeyed BBAs, a source that
-/// changed its verdict (a different focal element), and BBAs that are not
-/// simple support functions (see [`simple_support_focus`]) — is passed to
-/// [`combination::combine_multiple`] as its own input, exactly as before.
+/// reduced to one by Denoeux's cautious rule; for simple support functions on
+/// one focal set that is the strongest of the repeats. Everything else —
+/// unkeyed BBAs, a source that changed its verdict (a different focal
+/// element), and BBAs that are not simple support functions (see
+/// [`simple_support_focus`]) — is passed to [`combination::combine_multiple`]
+/// as its own input, exactly as before.
 ///
 /// A source that flips (supports, then refutes) is therefore folded as it was
-/// on main: the cautious min-commonality rule would turn the refutation into
-/// empty-set mass and normalise most of it away.
+/// on main: on a support and a refutation the cautious rule equals the
+/// conjunctive rule, which would turn the refutation into empty-set mass that
+/// the fold then normalises mostly away.
 ///
 /// Returns the combined BBA and the conflict the fold saw: the single BBA's
 /// own empty-set mass when one remains, [`combination::fold_conflict`]
@@ -222,11 +227,12 @@ fn same_source_slots(
         match slot {
             Slot::Alone(mf) => for_fold.push(mf),
             Slot::Grouped(gk) => {
-                let mut it = groups.remove(&gk).unwrap_or_default().into_iter();
-                if let Some(first) = it.next() {
-                    let folded =
-                        it.try_fold(first, |acc, m| combination::cautious_combine(&acc, &m))?;
-                    for_fold.push(folded);
+                let members = groups.remove(&gk).unwrap_or_default();
+                match fold_cautiously(&members)? {
+                    Some(folded) => for_fold.push(folded),
+                    // Not reached: `simple_support_focus` admits only frames
+                    // the rule computes. Fold the repeats as independent.
+                    None => for_fold.extend(members),
                 }
             }
         }
@@ -305,6 +311,23 @@ fn cautious_step(a: &MassFunction, b: &MassFunction) -> Result<Option<MassFuncti
     combination::cautious_rule(&regularized(a, open), &regularized(b, open))
 }
 
+/// Denoeux's cautious rule over `members`, unnormalised (conflict stays on
+/// the empty set). `None` for no members, or when a step is not computed (a
+/// frame above [`MAX_CAUTIOUS_HYPOTHESES`]).
+fn fold_cautiously(members: &[MassFunction]) -> Result<Option<MassFunction>, DsError> {
+    let Some((first, rest)) = members.split_first() else {
+        return Ok(None);
+    };
+    let mut acc = first.clone();
+    for m in rest {
+        match cautious_step(&acc, m)? {
+            Some(c) => acc = c,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(acc))
+}
+
 /// Reduce BBAs of NON-DISTINCT sources (sibling agents of one owner) to one,
 /// by Denoeux's cautious rule, normalised like a Dempster step. Returns the
 /// reduced BBA and the conflict the reduction saw (its empty-set mass before
@@ -318,16 +341,9 @@ fn cautious_step(a: &MassFunction, b: &MassFunction) -> Result<Option<MassFuncti
 /// # Errors
 /// Propagates `DsError` from the cautious rule.
 pub fn cautious_reduce(members: &[MassFunction]) -> Result<Option<(MassFunction, f64)>, DsError> {
-    let Some((first, rest)) = members.split_first() else {
+    let Some(acc) = fold_cautiously(members)? else {
         return Ok(None);
     };
-    let mut acc = first.clone();
-    for m in rest {
-        match cautious_step(&acc, m)? {
-            Some(c) => acc = c,
-            None => return Ok(None),
-        }
-    }
     let k = acc.mass_of_conflict();
     if k >= 1.0 {
         return Ok(None);
@@ -571,23 +587,70 @@ pub fn combine_with_owner_dependence(
     items: Vec<(BbaSource, MassFunction)>,
     conflict_threshold: f64,
 ) -> Result<(MassFunction, f64), DsError> {
+    dempster_over_owner_inputs(
+        owner_dependence_inputs(items, conflict_threshold)?,
+        conflict_threshold,
+    )
+}
+
+/// The independent inputs of [`combine_with_owner_dependence`], before its
+/// Dempster fold: what a combination rule other than Dempster's must fold to
+/// compare like with like (MCP `compare_methods`).
+#[derive(Debug, Clone)]
+pub struct OwnerDependenceInputs {
+    /// One BBA per independent input. Everything outside a same-human sibling
+    /// group comes first, reduced by the same-source rule, in the order of
+    /// first appearance in the rows; each sibling group's reduction follows,
+    /// in the order its owner first appears.
+    pub inputs: Vec<MassFunction>,
+    /// The conflict each sibling group's reduction saw, one per group.
+    pub group_conflicts: Vec<f64>,
+}
+
+/// The same-source and same-human reductions of
+/// [`combine_with_owner_dependence`] alone: its independent inputs and the
+/// conflict each sibling group saw.
+///
+/// # Errors
+/// Propagates `DsError` from the per-agent folds or the cautious rule.
+pub fn owner_dependence_inputs(
+    items: Vec<(BbaSource, MassFunction)>,
+    conflict_threshold: f64,
+) -> Result<OwnerDependenceInputs, DsError> {
     let OwnerPartition {
         rest,
         sibling_groups,
     } = owner_partition(items, conflict_threshold)?;
-    let mut independent = same_source_slots(rest)?;
+    let mut inputs = same_source_slots(rest)?;
     let mut group_conflicts: Vec<f64> = Vec::new();
     for (members, own_conflict) in sibling_groups {
-        let (inputs, k) = reduce_sibling_group(members, own_conflict)?;
+        let (reduced, k) = reduce_sibling_group(members, own_conflict)?;
         group_conflicts.push(k);
-        independent.extend(inputs);
+        inputs.extend(reduced);
     }
-    let (combined, k) = dempster_across_items(independent, conflict_threshold)?;
-    if group_conflicts.is_empty() {
+    Ok(OwnerDependenceInputs {
+        inputs,
+        group_conflicts,
+    })
+}
+
+/// The Dempster fold of [`combine_with_owner_dependence`] over its
+/// independent inputs ([`owner_dependence_inputs`]): the combined BBA and the
+/// conflict the fold saw, every sibling group's included.
+///
+/// # Errors
+/// Propagates `DsError` from the Dempster fold, including
+/// `combine_multiple`'s error when there is no input.
+pub fn dempster_over_owner_inputs(
+    inputs: OwnerDependenceInputs,
+    conflict_threshold: f64,
+) -> Result<(MassFunction, f64), DsError> {
+    let (combined, k) = dempster_across_items(inputs.inputs, conflict_threshold)?;
+    if inputs.group_conflicts.is_empty() {
         return Ok((combined, k));
     }
     // The conflict every step saw, as `aggregate_conflict` counts it.
-    let survived: f64 = group_conflicts.iter().map(|g| 1.0 - g).product();
+    let survived: f64 = inputs.group_conflicts.iter().map(|g| 1.0 - g).product();
     Ok((combined, 1.0 - (1.0 - k) * survived))
 }
 
@@ -596,8 +659,10 @@ pub fn combine_with_owner_dependence(
 // The grouping the atom fold, the compound conjunction and the framed reads
 // share once atom-level folding is switched on. It does not replace
 // `SourceKey` / `combine_with_source_dependence`: the legacy fold keeps its
-// (agent, source_url) key unchanged, and nothing on a served path calls the
-// functions below yet.
+// (agent, source_url) key unchanged. Under the default
+// `EPIGRAPH_ATOM_FOLD=legacy` nothing on a served path calls the functions
+// below; under `aef_standalone` / `aef` the framed and lens reads of the
+// atoms the mode covers do, through the atom fold.
 
 /// `combination_method` of an attribution row: an original BBA's evidence
 /// re-cited onto an atom (`perspective_id` = the original evidence id for a
@@ -914,9 +979,9 @@ fn within_group_side(row_id: Uuid, m: &MassFunction) -> (ItemSide, f64) {
 /// - a mixed row (or one this rule cannot read, see `within_group_side`) is
 ///   its own single-atom item with its exact BBA.
 ///
-/// `combination::cautious_combine` is never used here: it models no `~`
-/// mass, and on a support and a refutation of one lineage it turns the
-/// refutation into empty-set mass and normalizes it away.
+/// The cautious rule is not used here: on a support and a refutation of one
+/// lineage it equals the conjunctive rule, which turns the refutation into
+/// empty-set mass that the fold normalizes away.
 ///
 /// An item spans every atom its key has rows on. Items never merge across
 /// keys, so the item a row belongs to depends only on its own key and masses,

@@ -281,7 +281,7 @@ async fn themes_overview_is_cached_per_viewer() {
     assert_eq!(other.status, StatusCode::OK);
     assert_eq!(other.json()["themes"][0]["label"], "Theme seen by B");
 
-    let calls = app.upstream.received_requests().await.unwrap();
+    let calls = app.data_requests().await;
     assert_eq!(
         calls.len(),
         2,
@@ -345,7 +345,7 @@ async fn themes_overview_walks_upstream_pages() {
     assert_eq!(body["total"], 3);
     assert_eq!(body["truncated"], false);
 
-    let calls = app.upstream.received_requests().await.unwrap();
+    let calls = app.data_requests().await;
     assert_eq!(calls.len(), 2, "one upstream call per page");
     assert_eq!(after_param(&calls[0]), None, "page 1 carries no cursor");
     assert_eq!(after_param(&calls[1]).as_deref(), Some(cursor));
@@ -360,7 +360,7 @@ async fn themes_overview_walks_upstream_pages() {
     // Within 60 s the walked body is served from the cache.
     let again = app.get_as("/explorer/bff/themes", &a).await;
     assert_eq!(again.json(), body);
-    assert_eq!(app.upstream.received_requests().await.unwrap().len(), 2);
+    assert_eq!(app.data_requests().await.len(), 2);
     app.upstream.verify().await;
 }
 
@@ -391,7 +391,7 @@ async fn themes_overview_walk_stops_at_three_pages() {
     );
     assert_eq!(body["total"], 9);
     assert_eq!(body["truncated"], true);
-    assert_eq!(app.upstream.received_requests().await.unwrap().len(), 3);
+    assert_eq!(app.data_requests().await.len(), 3);
     app.upstream.verify().await;
 }
 
@@ -420,9 +420,9 @@ async fn themes_overview_walk_fails_whole_on_a_page_error() {
     let res = app.get_as("/explorer/bff/themes", &a).await;
     assert_ne!(res.status, StatusCode::OK, "a failed page fails the walk");
     // Nothing partial was cached: the next request walks again.
-    let before = app.upstream.received_requests().await.unwrap().len();
+    let before = app.data_requests().await.len();
     let _ = app.get_as("/explorer/bff/themes", &a).await;
-    let after = app.upstream.received_requests().await.unwrap().len();
+    let after = app.data_requests().await.len();
     assert_eq!(after, before + 2, "no partial body was cached");
 }
 
@@ -470,6 +470,216 @@ async fn communities_overview_is_cached_and_linked() {
     let again = app.get_as("/explorer/bff/communities", &sid).await;
     assert_eq!(again.json(), body);
     app.upstream.verify().await;
+}
+
+/// A team the test viewer belongs to until it is revoked.
+const TEAM: &str = "9c9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a10";
+
+/// `path` answers `first` once, then `then` for every later call.
+async fn mount_once_then(app: &TestApp, p: &str, first: Value, then: Value) {
+    Mock::given(method("GET"))
+        .and(path(p))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(p))
+        .respond_with(ResponseTemplate::new(200).set_body_json(then))
+        .with_priority(2)
+        .mount(&app.upstream)
+        .await;
+}
+
+fn themes_with(labels: &[&str]) -> Value {
+    json!({"themes": labels.iter().enumerate().map(|(i, l)| json!({
+        "id": format!("2c9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a2{i}"), "label": l, "claim_count": 3
+    })).collect::<Vec<_>>()})
+}
+
+fn communities_with(labels: &[&str]) -> Value {
+    json!({
+        "run_id": "8a9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a10", "degraded": false,
+        "supernodes": labels.iter().enumerate().map(|(i, l)| json!({
+            "cluster_id": format!("4e9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a2{i}"), "label": l, "size": 3
+        })).collect::<Vec<_>>(),
+        "cluster_edges": []
+    })
+}
+
+/// Backlog 757d5cdb: a viewer removed from a team within the 60 s TTL is not
+/// served the team rows cached while they were a member.
+#[tokio::test]
+async fn a_revoked_viewer_gets_no_cached_team_themes() {
+    let app = spawn().await;
+    app.memberships_change(
+        "tok",
+        common::my_groups_json(&[(TEAM, "reader")]),
+        common::my_groups_json(&[]),
+    )
+    .await;
+    mount_once_then(
+        &app,
+        "/api/v1/graph/themes/overview",
+        themes_with(&["Team theme", "Public theme"]),
+        themes_with(&["Public theme"]),
+    )
+    .await;
+    let sid = app.sign_in("tok");
+
+    let member = app.get_as("/explorer/bff/themes", &sid).await;
+    assert_eq!(member.status, StatusCode::OK, "{}", member.body);
+    assert!(member.body.contains("Team theme"));
+
+    let revoked = app.get_as("/explorer/bff/themes", &sid).await;
+    assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.body);
+    assert!(
+        !revoked.body.contains("Team theme"),
+        "served the team's rows cached before the revocation: {}",
+        revoked.body
+    );
+    assert!(revoked.body.contains("Public theme"));
+    assert_eq!(app.data_requests().await.len(), 2, "the revocation missed");
+}
+
+/// Backlog 757d5cdb, the communities overview.
+#[tokio::test]
+async fn a_revoked_viewer_gets_no_cached_team_communities() {
+    let app = spawn().await;
+    app.memberships_change(
+        "tok",
+        common::my_groups_json(&[(TEAM, "reader")]),
+        common::my_groups_json(&[]),
+    )
+    .await;
+    mount_once_then(
+        &app,
+        "/api/v1/graph/communities/overview",
+        communities_with(&["Team cluster", "Public cluster"]),
+        communities_with(&["Public cluster"]),
+    )
+    .await;
+    let sid = app.sign_in("tok");
+
+    let member = app.get_as("/explorer/bff/communities", &sid).await;
+    assert_eq!(member.status, StatusCode::OK, "{}", member.body);
+    assert!(member.body.contains("Team cluster"));
+
+    let revoked = app.get_as("/explorer/bff/communities", &sid).await;
+    assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.body);
+    assert!(
+        !revoked.body.contains("Team cluster"),
+        "served the team's rows cached before the revocation: {}",
+        revoked.body
+    );
+}
+
+/// A new membership (or a changed role) misses the cache too: the viewer
+/// sees what they were just granted without waiting out the TTL.
+#[tokio::test]
+async fn a_new_membership_misses_the_cache() {
+    let app = spawn().await;
+    app.memberships_change(
+        "tok",
+        common::my_groups_json(&[(TEAM, "reader")]),
+        common::my_groups_json(&[(TEAM, "writer")]),
+    )
+    .await;
+    mount_once_then(
+        &app,
+        "/api/v1/graph/themes/overview",
+        themes_with(&["Before"]),
+        themes_with(&["After"]),
+    )
+    .await;
+    let sid = app.sign_in("tok");
+    assert!(app
+        .get_as("/explorer/bff/themes", &sid)
+        .await
+        .body
+        .contains("Before"));
+    assert!(app
+        .get_as("/explorer/bff/themes", &sid)
+        .await
+        .body
+        .contains("After"));
+}
+
+/// Memberships that cannot be read (a token without `groups:read`, an
+/// upstream without the route, a timeout) bypass the cache: nothing is
+/// served from it and nothing is written to it, since an entry filed under
+/// an unknown membership set could outlive a revocation.
+#[tokio::test]
+async fn unreadable_memberships_bypass_the_cache() {
+    let app = spawn().await;
+    Mock::given(method("GET"))
+        .and(path(common::GROUPS_MINE))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": "Forbidden", "message": "missing scope groups:read"
+        })))
+        .mount(&app.upstream)
+        .await;
+    mount_once_then(
+        &app,
+        "/api/v1/graph/themes/overview",
+        themes_with(&["Team theme"]),
+        themes_with(&["Public theme"]),
+    )
+    .await;
+    let sid = app.sign_in("tok");
+
+    let first = app.get_as("/explorer/bff/themes", &sid).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert!(first.body.contains("Team theme"));
+    let second = app.get_as("/explorer/bff/themes", &sid).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    assert!(
+        second.body.contains("Public theme"),
+        "a body was cached without a membership fingerprint: {}",
+        second.body
+    );
+    assert_eq!(app.data_requests().await.len(), 2);
+    assert!(app.state.sessions.get(&sid).is_some(), "a 403 ends nothing");
+}
+
+/// Review of 757d5cdb: a membership read the viewer's data calls would fail
+/// the same way (here a 429 from a per-principal rate limit) fails the
+/// request at once. Going on uncached would spend more of the same budget on
+/// calls that are refused too.
+#[tokio::test]
+async fn a_rate_limited_membership_read_fails_the_request_without_data_calls() {
+    let app = spawn().await;
+    Mock::given(method("GET"))
+        .and(path(common::GROUPS_MINE))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "error": "RateLimited", "message": "slow down"
+        })))
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/themes/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(themes_with(&["Team theme"])))
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/communities/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(communities_with(&["Team"])))
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+
+    for route in ["/explorer/bff/themes", "/explorer/bff/communities"] {
+        let res = app.get_as(route, &sid).await;
+        assert_eq!(res.status, StatusCode::BAD_GATEWAY, "{route}: {}", res.body);
+        assert!(!res.body.contains("Team"), "{route}: {}", res.body);
+    }
+    assert_eq!(
+        app.data_requests().await.len(),
+        0,
+        "no data call after a 429 on the membership read"
+    );
+    assert!(app.state.sessions.get(&sid).is_some(), "a 429 ends nothing");
 }
 
 #[tokio::test]

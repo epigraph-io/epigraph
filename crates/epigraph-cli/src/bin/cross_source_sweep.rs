@@ -16,7 +16,7 @@
 use async_trait::async_trait;
 use clap::Parser;
 use epigraph_cli::cross_source_recent::{
-    parse_window, select_recent_seeds, sweep_seeds, SweepInputs, DEFAULT_WINDOW,
+    parse_window, select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs, DEFAULT_WINDOW,
 };
 use epigraph_cli::matching_client::RerankBridgesClient;
 use epigraph_engine::matching::calibration::MatcherConfig;
@@ -171,20 +171,9 @@ async fn main() -> anyhow::Result<()> {
         // still reaches it.
         select_recent_seeds(&pool, args.window, args.limit, &cfg.eligibility).await?
     } else {
-        // Pick seeds: claims never scanned, or scanned more than 7 days ago.
-        // Bias toward recent claims so newly-ingested material gets attention
-        // first — the older-and-unscanned tail can wait for a backfill pass.
-        sqlx::query_scalar(
-            "SELECT id FROM claims
-         WHERE COALESCE(is_current, true) = true
-           AND (last_match_scan_at IS NULL
-                OR last_match_scan_at < now() - INTERVAL '7 days')
-         ORDER BY created_at DESC
-         LIMIT $1",
-        )
-        .bind(args.limit)
-        .fetch_all(&pool)
-        .await?
+        // Claims never scanned, or scanned more than 7 days ago, newest
+        // first; never a structural claim (backlog 642a3c93).
+        select_due_seeds(&pool, args.limit).await?
     };
 
     let seed_count = seeds.len();

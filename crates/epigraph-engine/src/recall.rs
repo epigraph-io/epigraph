@@ -285,9 +285,11 @@ pub fn rrf_merge(
 pub struct ThemeLeg {
     /// The query's nearest themes by centroid, nearest first, as
     /// `(theme_id, label)`. At most [`THEME_LEG_THEMES`]. Viewer-scoped: only
-    /// themes with at least one current member the viewer can read
-    /// ([`ClaimThemeRepository::find_similar_visible_themes_at_dim`]), so a
-    /// caller may name them.
+    /// themes whose centroid the viewer may be served, i.e. with at least one
+    /// current member the viewer can read and at least half of them readable
+    /// ([`ClaimThemeRepository::find_similar_visible_themes_at_dim`], backlog
+    /// 408e1f7a), so a caller may name them and the leg is never routed by a
+    /// centroid made mostly of claims the viewer cannot read.
     pub themes: Vec<(uuid::Uuid, String)>,
     /// Those themes' current members visible to the viewer, as
     /// `(claim_id, cosine similarity to the query)`, best first: the ranked

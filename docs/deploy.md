@@ -56,7 +56,7 @@ installed name of the template; you may install it under another.
 | MCP server | `epigraph-mcp-full` (`epigraph-mcp`) | `--database-url` / `DATABASE_URL` | its own login, a member of `epigraph_app`, made like the API login (step 4) | stdio by default. HTTP with `--listen`, which needs `--jwt-secret`. Same refusal on `MAINTENANCE_DATABASE_URL`, on every transport. |
 | Migrator | `epigraph-migrate` (`epigraph-api`) | `MIGRATION_DATABASE_URL` (falls back to `DATABASE_URL` with a WARN, shown only when `RUST_LOG` enables `warn`; the default filter shows errors only) | the migration login: the schema owner or a superuser | Applies every embedded migration up to the build's head, then exits. |
 | Cascade replay | `replay_deferred_cascades` (`epigraph-cli`) | `MAINTENANCE_DATABASE_URL` (**required**; no fallback) and `DATABASE_URL` (naming the same database) | the maintenance login | Applies the cascades every request process defers. Suggested unit: `epigraph-cascade-replay.timer`. |
-| Job drain | `drain_jobs` (`epigraph-api`) | `MAINTENANCE_DATABASE_URL` (**required**) and `DATABASE_URL` (the same database) | the maintenance login | Drains the job queue once per run. Suggested unit: `epigraph-jobs-drain.timer`. Exits 0 drained, 1 a job failed, 5 a privatization plan is stranded in `applying` or `reverting` (reported on every run until aborted and reverted; `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs no handler claims, 3 out of time (treat 3 as success, and 4 and 5 as failures). |
+| Job drain | `drain_jobs` (`epigraph-api`) | `MAINTENANCE_DATABASE_URL` (**required**) and `DATABASE_URL` (the same database) | the maintenance login | Drains the job queue once per run. Suggested unit: `epigraph-jobs-drain.timer`. Exits 0 drained, 1 a job failed, 5 a privatization plan is stranded in `applying` or `reverting` (reported on every run until aborted and reverted; `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs no handler claims, 3 out of time (treat 3 as success, and 4 and 5 as failures). On an instance whose embedding provider does not own `claims.embedding` (anything but OpenAI), add `--cancel-pending embedding_generation` to the unit's command line: since migration 375 every new claim enqueues an `embedding_generation` job, which that drain registers no handler for, so without the flag every run exits 4 (see the scheduled-jobs table below). |
 | Operator CLI | `epigraph-operator` (`epigraph-cli`) | `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` **only** | the maintenance login (some verbs need a superuser; each says so) | Audited administrative acts. No fallback to any other variable. |
 | Other CLIs | `bootstrap_clients`, `embed_backfill`, `recompute_claim_belief`, `epigraph-tenancy-backfill`, `unmark_duplicate`, `sweep_semantic_duplicates`, `backfill_evidence_type`, `prune_recall_events` and others (`epigraph-cli`) | `MAINTENANCE_DATABASE_URL`, falling back to `DATABASE_URL` with a WARN | the maintenance login | Some refuse the fallback (see section 5). `decompose_claims --as-agent <id>` runs on the application login. |
 
@@ -508,7 +508,8 @@ neither.
 | Job | Command | Cadence | Notes |
 |---|---|---|---|
 | Cascade replay | `replay_deferred_cascades --max-failures 20` | every 90 s (the binary's own documentation) | Exit 2 while a cascade is stuck: read the report and `--retire <event id> --reason <text>` it. `--report-only` is a read-only staleness check that takes no lock. |
-| Job drain | `drain_jobs` | your choice; one run drains until empty or `--max-runtime` (default 50 min) | Exit 0 drained (or `{"locked": true}`), 1 a job failed or the run could not start, 5 a privatization plan is stranded in `applying` or `reverting` with no job to finish it (the report's `stranded_privatization_plans` names each; reported on every run until it is recovered, see `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs of a type this run has no handler for are waiting (the report's `pending_unregistered` names each type and its count; typically `embedding_generation` on an instance whose embedding provider may not write `claims.embedding`, which wait until a drain that registers the type runs), 3 out of time with work pending. Treat 4 and 5 as failures (do not add either to `SuccessExitStatus=`). On an instance that will never register the type, clear it once by hand with `drain_jobs --cancel-pending <TYPE>` (repeatable): that run sets the type's pending jobs `cancelled`, lists them in `cancelled_unregistered`, and refuses (exit 1, nothing written) a type it has a handler for. Cancelling an `embedding_generation` job leaves its claim's `claims.embedding` NULL; `embed_backfill` refills missing vectors, and needs an OpenAI key. `epigraph-cli reembed` does NOT restore them: it writes `embedding_3072`. |
+| Job drain | `drain_jobs` | your choice; one run drains until empty or `--max-runtime` (default 50 min) | Exit 0 drained (or `{"locked": true}`), 1 a job failed or the run could not start, 5 a privatization plan is stranded in `applying` or `reverting` with no job to finish it (the report's `stranded_privatization_plans` names each; reported on every run until it is recovered, see `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs of a type this run has no handler for are waiting (the report's `pending_unregistered` names each type and its count; typically `embedding_generation` on an instance whose embedding provider may not write `claims.embedding`, which wait until a drain that registers the type runs), 3 out of time with work pending. Treat 4 and 5 as failures (do not add either to `SuccessExitStatus=`). On an instance that will never register the type, run `drain_jobs --cancel-pending <TYPE>` (repeatable): that run sets the type's pending jobs `cancelled`, lists them in `cancelled_unregistered`, and refuses (exit 1, nothing written) a type it has a handler for. For `embedding_generation` this is not a one-off clean-up: since migration 375 (the `claims_enqueue_embedding` outbox trigger) every new claim that commits without a vector enqueues one, so an instance whose provider does not own `claims.embedding` (Jina, or the development mock) must pass `--cancel-pending embedding_generation` on EVERY run, in the unit's `ExecStart=`, or every run exits 4. A run with the flag cancels again just before its end-of-run count and does not count the named type, so a claim that commits while it runs does not turn it into exit 4 (that job is cancelled by the next run). Do not add it on an instance whose provider is OpenAI: there the type has a handler, and every run would exit 1. Cancelling an `embedding_generation` job leaves its claim's `claims.embedding` NULL; `embed_backfill` refills missing vectors, and needs an OpenAI key. `epigraph-cli reembed` does NOT restore them: it writes `embedding_3072`. |
+| Belief recompute queue drain | `recompute_claim_belief --from-queue --limit 20000 --disk-path <db data volume> --disk-check-cmd <backup check> --snapshot-dir <wave dir>` (`epigraph-cli`) | every 5 min | Recomputes the cached belief of every claim migration 386's triggers queued (a BBA of the claim, or a belief-moving edge into it, was written) before the run started, oldest first, each in one transaction that deletes exactly the queue rows it took (a write committed meanwhile stays queued for the next run); stdout reports `dequeued:` (claims), `rows:` (queue rows deleted), `busy:` (another transaction held the claim; left queued, not a failure) and `gone:` (the claim was deleted), and `vacated:` (claims whose last cache-owning BBA was retracted, which take the explicit vacuous cache; see the `recompute_claim_belief` bullets below). Exit 2 a claim's recompute failed (it stays queued, so every later run fails on it too until it is fixed: read the claim id from the run's stderr, repair its input or recompute it by list, or drop it from the queue on the maintenance login with `DELETE FROM belief_recompute_queue WHERE claim_id = '<id>'`), 3 the belief-mode check refused (the environment file needs `EPIGRAPH_API_URL`) or a wave record could not be written, 4 the disk gate stopped it. `--snapshot-dir` writes one wave file per run with work (`restore_belief_cache --from <file>` undoes it); nothing prunes them. The queue starts empty at migrate: queue known-stale caches by hand (`INSERT INTO belief_recompute_queue (claim_id, reason) SELECT id, 'operator' FROM claims WHERE ...`, maintenance login). A bulk re-tenant or backfill of BBAs or edges queues every claim it touches (one row per claim per statement), and the following runs refold them all. `--dry-run` prints how many claims are queued. |
 | Scheduled job enqueue | `enqueue_job --job '{"ClusterGraph":{"resolution":1.0,"retain_runs":3}}' --unique` (`epigraph-cli`) | your choice (e.g. nightly, before a drain) | Validates the job as an `EpiGraphJob` (an unknown or removed kind, a retired kind with no handler (`TruthPropagation`, `ReputationUpdate`, `WebhookNotification`, `DataCleanup`), a stray field and the privatization kinds are refused, nothing written) and enqueues it through `PostgresJobQueue`, the queue `drain_jobs` runs; never `INSERT INTO jobs` by hand. `MAINTENANCE_DATABASE_URL` is required (no fallback). `--unique` writes nothing when a job of the same type is already pending (report `outcome: already_pending`, exit 0); `--dry-run` validates and connects to nothing; the job may come on stdin. Enqueue only a type `drain_jobs` has a handler for (`cluster_graph`), or every drain exits 4. After the drain has run a `ClusterGraph`, name its neighbourhoods with `scripts/label_themes_llm.py --neighborhoods`. |
 | Embedding backfill | `embed_backfill` | as needed | Fills `NULL` claim embeddings and `workflows.goal_embedding`. Needs `OPENAI_API_KEY`. `--allow-mock` (deterministic mock vectors, for a smoke run) is refused, exit 1 with nothing read or written, unless the database's name ends in `_test` or `EPIGRAPH_ENV=test` is set: a mock vector in a real database is served by recall as a real one and never refilled. |
 | Retention | `prune_recall_events` | daily | Prunes `recall_events` and telemetry `events` past `RECALL_EVENTS_RETENTION_DAYS` (default 90). Runs on a NOSUPERUSER maintenance login only from migration 186 on. |
@@ -516,9 +517,10 @@ neither.
 | Theme maintenance | `assign_unthemed_themes --apply` (`epigraph-cli`), then `python3 scripts/maintain_themes.py` | nightly | Keeps the themes `recall(diverse=true)` samples from current between rebuilds: assigns unthemed claims, reassigns misplaced ones, splits at most three high-variance themes, recomputes the affected centroids. `maintain_themes.py` works over the HTTP API, not a DSN: it needs `EPIGRAPH_API_URL` and `EPIGRAPH_TOKEN`, a token with `claims:write` and `claims:admin` minted through the token endpoint (the script's docstring shows how), and refuses to start without the token. On a row-secured deployment its first phase can only assign claims the token may write, so run `assign_unthemed_themes --apply` first (maintenance DSN; a dry run without `--apply`). Small in memory: a split clusters at most 5,000 2-D projections. `--dry-run` reports without writing. |
 | Theme rebuild | `python3 scripts/theme_pipeline.py grow --i-understand-full-rebuild` | on demand, run by an operator (for example monthly, or after a large ingest); not a timer job | The full UMAP rebuild `theme_cluster` used to point at: base clustering, split loop, projection onto `claim_themes`, then labelling. It replaces every theme, so do not put it on a timer. Once `claim_themes` has rows, a run without `--i-understand-full-rebuild` refuses before it clusters anything and exits 1 with nothing written, printing the theme count and the rows it would drop (a first run on an empty `claim_themes` needs no flag). A confirmed run mints new theme ids, and the `ON DELETE CASCADE` foreign keys on `claim_themes` delete every graph neighbourhood, every Atlas layout position and every level of every Atlas map (the public map and each team map) with the old themes; nothing rebuilds them by itself. Run the rebuild steps it prints (stdout `rebuild_next`) straight after, in order: `docs/ops/theme-v2-promotion-runbook.md`, "A projection is a full rebuild". Never store a theme id across a rebuild. Connects on `MAINTENANCE_DATABASE_URL` (an application login under row security clusters only the rows it can see and still exits 0); every statement is bounded at 15 minutes. The label step runs `scripts/label_themes_llm.py --relabel-all`, which calls the `claude` CLI, so the unit's user needs that CLI installed and signed in; when labelling fails the run prints `"status": "label_failed"` and exits 1 with the clustering already committed, and `theme_pipeline.py label` retries just that step. The base assignment alone has taken about 40 minutes; `--from-run-id <run>` resumes the split, projection and label phases on an existing run. Memory: budget about 3 GB. `cluster_claims.py` documents a 620 MB UMAP reducer and a 2.6 GB peak at a 100K batch (this job's default `--batch-size` is 20000), and `refine_clusters.py` fits UMAP on a capped sample; measure the peak on your corpus before you tighten a cgroup limit. Writes the fitted reducer to `data/umap_reducer.pkl` in the checkout. `--dry-run` writes nothing: with `--from-run-id <run>` it lists the clusters the split loop would act on in that run; without it, it only says a fresh run would start with base clustering (base clustering commits a run, so it is not run as a preview). `theme_pipeline.py discover` previews the latest run. |
 
-Template units for the first, second, fourth, fifth and sixth rows ship in
+Template units for the first, second, third, fifth, sixth and seventh rows ship in
 [`deploy/systemd/`](../deploy/systemd/): `epigraph-cascade-replay.timer.example`,
-`epigraph-jobs-drain.timer.example`, `epigraph-embed-backfill.timer.example`,
+`epigraph-jobs-drain.timer.example`, `epigraph-recompute-belief.timer.example`,
+`epigraph-embed-backfill.timer.example`,
 `epigraph-prune-recall-events.timer.example` and
 `epigraph-atom-faithfulness-audit.timer.example` (shipped as a dry run), each with its
 `.service.example`. Each service is a oneshot that runs the binary with the
@@ -531,7 +533,9 @@ rows have no template; schedule them the same way.
 
 `replay_deferred_cascades` and `drain_jobs` each take their own session
 advisory lock, so an overlapping or hand-started run prints
-`{"locked": true}`, exits 0 and does nothing. `embed_backfill`,
+`{"locked": true}`, exits 0 and does nothing. The belief recompute queue drain takes no
+lock: a hand-started run beside the timer's takes different claims (each
+claim's queue rows are taken `FOR UPDATE SKIP LOCKED`). `embed_backfill`,
 `prune_recall_events`, `atom_faithfulness_audit` and the two theme jobs take no lock; do not schedule
 overlapping runs of them, and do not let theme maintenance and a theme rebuild
 overlap each other (both write `claim_themes`).
@@ -606,20 +610,20 @@ For the others, anything else is off.
 | `EPIGRAPH_MIGRATE_ON_BOOT` | off | `1`/`true`/`yes` → the server applies migrations at boot, on a short-lived pool on `MIGRATION_DATABASE_URL` (falling back to `DATABASE_URL` with a WARN, as `epigraph-migrate` does), closed before it serves. A migration DSN it cannot reach → exit 1, naming the variable; a failed migration panics. The DDL credential is then in the server's environment for as long as it runs, so the supported path is `epigraph-migrate`. |
 | `EPIGRAPH_MIGRATE_ALLOW_DB_AHEAD` | off | The deliberate-rollback opt-in, for any entry point that migrates (section 4). |
 | `EPIGRAPH_REQUIRE_SIGNATURES` | off | Enforces Ed25519 payload signatures on `POST /api/v1/submit/packet` only (section 7). |
-| `EPIGRAPH_API_SIGNING_KEY_FILE` | unset | A file holding the API's own 32-byte Ed25519 signing key, as 64 hex characters. The API attests the edges its routes write and the claims `POST /api/v1/claims` and `/api/v1/claims/batch` write with it. Unset → those edges and claims are written unsigned, logged once. Set but unusable → the server refuses to start. The module doc of `crates/epigraph-api/src/edge_signer.rs` covers rotation. |
+| `EPIGRAPH_API_SIGNING_KEY_FILE` | unset | A file holding the API's own 32-byte Ed25519 signing key, as 64 hex characters. The API attests the edges its routes write and the claims `POST /api/v1/claims` writes with it. Unset → those edges and claims are written unsigned, logged once. Set but unusable → the server refuses to start. The module doc of `crates/epigraph-api/src/edge_signer.rs` covers rotation. |
 | `EPIGRAPH_API_ALLOW_BORROWED_SIGNER` | unset | Set to exactly `1` to let the API start when `EPIGRAPH_API_SIGNING_KEY_FILE` holds a BORROWED key: one that is another agent's public key (the MCP server's, an author's), not a dedicated `epigraph-api-signer` agent's or an active `signing` row's. Unset, or any other value, refuses the boot with `is not a dedicated API signer agent`. Under the override the API signs its edges and claims as that agent and logs a WARNING naming the override. Not yet detected: a key that is ANOTHER agent's active `signing` row (for example the MCP server's separate signing key) is used as-is with no refusal and no warning, because the database does not tell the API's own provisioned signer from another server's; keep the API's key distinct from every other key. Backlog d03c7e78. |
 | `EPIGRAPH_API_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the edge verifier still admits its signing key (clamped to 1..=300). A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within the stop lead, logs an ERROR and stops the server; a revocation is seen at the next check, so a shorter interval narrows the window in which edges and claims carry a refused signature. Only read with `EPIGRAPH_API_SIGNING_KEY_FILE` set. |
 | `EPIGRAPH_WEBAUTHN_RP_ID`, `EPIGRAPH_WEBAUTHN_ORIGIN` | unset | The passkey relying party. Both unset → passkeys off, and the ceremonies answer 503. A partial or malformed configuration → exit 1. The RP id is effectively permanent: a passkey registered under one never asserts under another. |
 | `EPIGRAPH_WEBAUTHN_AAGUIDS`, `EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE` | — | The attestation allowlist (authenticator model UUIDs) and the PEM file of the roots they chain to: `packed` and `tpm` attestation by a listed model. Both or neither; required unless `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` is set. |
 | `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` | unset | A PEM file of Android hardware attestation roots. They are trusted for EVERY key they attest, but only in the `android-key` format, for a device-bound (not backup-eligible), user-verified credential whose attestation puts it in a TEE or StrongBox on a device with a locked bootloader and a Verified boot; any other format chaining to them is refused. Usable alone or with the allowlist. Requires `EPIGRAPH_WEBAUTHN_ANDROID_KEY_STATUS_FILE`. An unreadable file, one with no certificate, a certificate that does not parse, or a root also in `EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE` → exit 1. Section 10, "Android hardware keys and a synced second passkey". |
 | `EPIGRAPH_WEBAUTHN_ANDROID_KEY_STATUS_FILE` | unset | A local copy of Google's attestation status list (the JSON at `https://android.googleapis.com/attestation/status`), refreshed by an operator job; the API never fetches it. REQUIRED with `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` (either without the other → exit 1, as is a file that is unreadable or not a status list). Re-read at every Android enrollment, anchor use and assertion (elevation, admin-act confirmation) by an Android passkey; a listed certificate anywhere in the chain refuses, and a file older than 48 hours (by modification time) refuses every Android enrollment, anchor and assertion. Section 10, as above. |
-| `EPIGRAPH_WEBAUTHN_ALLOW_SYNCED_ANCHORED_PASSKEY` | off | On: a person's LATER passkey, enrolled on a confirmed `passkey.register` act, may carry no attestation (a synced passkey, e.g. a password manager's), when the act was confirmed by one of that person's live passkeys that is hardware-attested under the CURRENT configuration, as is every passkey that authorized it. A first passkey is always attested. Served on an armed database. Needs migration 200. Section 10, as above. |
+| `EPIGRAPH_WEBAUTHN_ALLOW_SYNCED_ANCHORED_PASSKEY` | off | On: a person's LATER passkey, enrolled on a confirmed `passkey.register` act, may carry no attestation (a synced passkey, e.g. a password manager's), when the act was confirmed by one of that person's live passkeys that is hardware-attested under the CURRENT configuration, as is every passkey that authorized it. A first passkey is always attested. Such an enrollment takes two ceremonies: the new passkey is held pending until the act's confirming passkey confirms that exact credential. Served on an armed database. Needs migrations 200 and 387. Section 10, as above. |
 | `EPIGRAPH_WEBAUTHN_ALLOW_SOFTWARE_ATTESTATION` | off | Tests and development only. Accepts `none` and self attestation. Refused at boot on a database armed for operator binding, and with either setting above (exit 1). |
 | `EPIGRAPH_OPERATOR_LINK_ENFORCEMENT` | on | `off` is the emergency valve for operator binding: it relieves `OPL01` only (section 9). |
 | `EPIGRAPH_REQUEST_UNIT_RECHECK_SECS` | `30` (1–300) | How often a running request unit re-reads its database posture. |
 | `EPIGRAPH_RUN_TOKENS` | `off` | `on` admits delegated run tokens where their delegation is live. Any other value stays off and is warned about. `POST /oauth/introspect` applies the same check: a delegated run token reads `active: false` while the switch is off, once its delegation has ended (operator link retired, delegator's allowance, client or writer membership revoked), or when it carries a scope outside the delegated ceiling, and the endpoint answers 503 when the check cannot be made. |
 | `EPIGRAPH_RUN_TOKEN_MODELS` | empty | The LLM models a run token may be minted for, matched against the agent's attested registration (migration 161), never its display properties. Empty refuses every mint. |
-| `EPIGRAPH_OAUTH_REDIRECT_ORIGINS` | empty | Extra HTTPS origins on which `/oauth/register` (dynamic client registration) accepts a `redirect_uri`, beside the built-in callbacks: `https://claude.ai/` and `https://claude.com/` (Claude), ChatGPT's exact `https://chatgpt.com/connector_platform_oauth_redirect` and `https://chatgpt.com/connector/oauth/<id>` (one `[A-Za-z0-9_-]` segment, nothing else under `chatgpt.com`), and loopback (`http://127.0.0.1`, `http://[::1]`, e.g. the Codex CLI). ChatGPT needs no entry here; listing `https://chatgpt.com` admits every path on it, and its two callbacks are still named ChatGPT on the consent page. Comma- or space-separated, each exactly `https://host[:port]`: no path, query, fragment, userinfo or `*`; anything else **refuses the boot**, naming the entry. A redirect must be on a listed origin exactly (same scheme, host and port; any path). The consent page names the origin, not the client's self-chosen name. Removing an origin later does not revoke clients already registered with it: `/oauth/authorize` matches the client's registered `redirect_uris`, so suspend or revoke those clients (`epigraph-operator suspend-client` / `revoke-client`). See `crates/epigraph-api/src/oauth/redirect.rs`. |
+| `EPIGRAPH_OAUTH_REDIRECT_ORIGINS` | empty | Extra HTTPS origins on which `/oauth/register` (dynamic client registration) accepts a `redirect_uri`, beside the built-in callbacks: `https://claude.ai/` and `https://claude.com/` (Claude), ChatGPT's exact `https://chatgpt.com/connector_platform_oauth_redirect` and `https://chatgpt.com/connector/oauth/<id>` (one `[A-Za-z0-9_-]` segment, nothing else under `chatgpt.com`), Google Antigravity's exact `https://antigravity.google/oauth-callback` (nothing else under `antigravity.google`), and loopback (`http://127.0.0.1`, `http://[::1]` or `http://localhost`, any port, e.g. the Codex CLI and Claude Code's direct HTTP MCP login). ChatGPT and Antigravity need no entry here; listing `https://chatgpt.com` or `https://antigravity.google` admits every path on that origin, and their built-in callbacks are still named ChatGPT or Google Antigravity on the consent page. An entry added as an interim for either can be removed once a build with its built-in callback is deployed. Comma- or space-separated, each exactly `https://host[:port]`: no path, query, fragment, userinfo or `*`; anything else **refuses the boot**, naming the entry. A redirect must be on a listed origin exactly (same scheme, host and port; any path). The consent page names the origin, not the client's self-chosen name. Removing an origin later does not revoke clients already registered with it: `/oauth/authorize` matches the client's registered `redirect_uris`, so suspend or revoke those clients (`epigraph-operator suspend-client` / `revoke-client`). See `crates/epigraph-api/src/oauth/redirect.rs`. |
 | `EPIGRAPH_ASSERTION_V1` | `accept` | Whether an agent's VERSION-1 `client_assertion` (signed over the bare timestamp and nonce, bound to no server) still authenticates. `accept` logs and counts each one (`security_events` `oauth_agent_assertion_v1_accepted`); `refuse` answers `400 invalid_client`. Any other value **refuses the boot**. Version 2 (signed for this server's issuer) is always accepted. See "Agent `client_assertion`" in section 8. |
 | `EPIGRAPH_TOKEN_EXCHANGE_AUDIENCES` | empty | The federation extensions (by their `EPIGRAPH_MCP_EXTENSIONS` name) the RFC 8693 token-exchange grant at `/oauth/token` may mint for. Empty refuses every exchange, so a gateway with mounted extensions can call none of them. The kernel's own audience is never accepted here. See `crates/epigraph-api/src/oauth/token_exchange.rs`. |
 | `EPIGRAPH_BP_APPLY` | `off` | `on` lets `POST /api/v1/bp/propagate` write results to atom claims. BP apply is retired; compounds are never written. |
@@ -728,6 +732,7 @@ at a time.
 | `ENRICHMENT_WINDOW_SIZE`, `ENRICHMENT_WINDOW_OVERLAP` | `ingest_git --enricher llm` | `20`, `5` | Commits per enrichment window, and how many of them overlap the next window. |
 | `EPIGRAPH_GIT_AUTHOR_KEY_FILE` | `ingest_git` (when `--author-key-file` is not given), the git-ingest reconciler (when its config has no `author_key_file`) | unset | A file holding 64 hex characters (32 bytes, e.g. `openssl rand -hex 32`, mode 0600). Every git-author agent key, and the repository node's system agent key, is derived from this secret, so the key is not computable from the public `git log`. A live `--pr-ingest` or `--agent-key per-author` run without it is refused; a dry run uses a random secret. Changing it changes every author agent. |
 | `EPIGRAPH_DEFAULT_ORCHESTRATOR_ID` | `ingest_git` | unset | The orchestrator agent's UUID when neither `--orchestrator-id` nor an `Epigraph-Orchestrator-Id` trailer (in the PR body, or in a commit message's trailer block) names one. A value that is not a UUID is refused. The git-ingest reconciler sets it from its `default_orchestrator_id`, so that key is a fallback too. |
+| `EPIGRAPH_ORCHESTRATOR_KEY_FILE` | `ingest_git --pr-ingest` (when `--orchestrator-key-file` is not given) | unset | A file holding the orchestrator agent's own Ed25519 seed as 64 hex characters (mode 0600). It is read before any network call and signs the PR node when the PR's orchestrator is that key's agent, as `EPIGRAPH_REQUIRE_SIGNATURES` needs. Unset, or a key whose agent is not the PR's orchestrator, leaves the PR node unsigned with a warning; it is then refused where `EPIGRAPH_REQUIRE_SIGNATURES` is on. |
 | `API_ENDPOINT` | `embed_bridge` | `http://localhost:8080` | The API's base URL for that CLI. |
 | `NLI_SERVICE_URL` | `NliClient::from_env` (`epigraph-cli`, `enrichment::nli_client`) | unset | The URL of an NLI classification service, which is POSTed `{premise, hypothesis}`. Read by `atom_faithfulness_audit`, which refuses to run without it (step 10's maintenance jobs). Point it at `services/nli` running the real model, not `NLI_STUB=1`. The client sets no request timeout, so bound the run with the unit's `TimeoutStartSec=`. |
 
@@ -1200,6 +1205,21 @@ viewer the maintenance session owns.
   * A dropped or panicking claim mid-transaction is rolled back, so the file
     never misses a committed write. At worst it holds a record of a write
     that never committed, which a restore reports as `already_restored`.
+* **`recompute_claim_belief` vacates a claim whose last cache-owning BBA was
+  retracted** (backlog 8b3401d2). Such a claim has no owner frame, which the
+  recompute otherwise leaves as it was; when it still holds a cache, it takes
+  the explicit vacuous value a retraction writes today (Bel 0, Pl 1, BetP
+  .5 on `binary_truth`, `not_enough_info`; never NULL). This repairs a claim
+  retracted before the retract path learned to vacate. The change is
+  recorded in the wave file like any other, so a restore puts the recorded
+  cache columns back (not `open_world_mass`, which no wave record carries;
+  the vacate sets it to 0), and counted on the `vacated:` line. A claim that
+  never had cache-owning input (the residue), a claim whose only retracted
+  row is the ingest template, a compound, a claim with no cache, and a claim
+  whose cache is already the vacuous value are not vacated. The queue drain does the
+  same for every claim it takes. To find candidates, run `cache_owner_audit`
+  and list its `ownerless_cached` claims with `all_retracted` and not
+  `vacuous`.
 * **A writing `recompute_claim_belief` run checks the belief modes first**
   (backlog a7ab715d), as `recompute_betp` and `backfill_factors` do. Before
   it opens the database it reads the API's `/health` → `belief_modes`
@@ -1514,52 +1534,18 @@ given, and it skips two steps that the MCP submission tools (`submit_claim`,
 
 This split is intended: the gate and the seeding are MCP-side steps. A client
 that wants either one calls MCP or applies it before posting.
-`POST /api/v1/claims/batch` has the same contract.
 
-### `POST /api/v1/claims/batch`
+### `POST /api/v1/claims/batch` (removed)
 
-Each item goes through the same code as `POST /api/v1/claims`, on its own
-transaction, and the response ids name real rows.
+The route is no longer mounted (backlog b8f4cb10): a POST to it answers 405,
+because the path now matches `/api/v1/claims/:id`, which takes no POST. Post
+each claim to `POST /api/v1/claims` (with `if_not_exists: true` to make a
+re-run safe), or use the MCP `batch_submit_claims` tool.
 
-- An item may carry any `POST /api/v1/claims` field. An item without
-  `agent_id` is authored by the caller. `truth_value` is accepted as
-  `initial_truth`, but giving both is refused.
-- `if_not_exists: true` makes re-running a batch safe. Matched items return
-  the existing id with `was_created: false` and are counted in `existing`.
-- A matched item writes nothing. Its `AUTHORED`, `HAS_TRACE` (`trace_id`)
-  and `DERIVED_FROM` (`evidence_id`) edges and its "create" provenance row are
-  written only for a claim the call created. The same holds for
-  `POST /api/v1/claims` with `if_not_exists: true`. A client that wants new
-  evidence attached to an existing claim must link it with
-  `POST /api/v1/edges`.
-- Each failed item's result carries `status` (the code the single route
-  would return, for example 400 or 409) next to `error`.
-- The request needs an authenticated agent with `claims:write`, the same as
-  the single route.
-- No `ClaimSubmitted` event is published, the same as `POST /api/v1/claims`.
-  `start_webhook_dispatcher` is the only wired `EventBus` consumer, and
-  `GET /api/v1/events` reads the database, not the in-memory ring.
-- Once operator binding is armed (migration 122), the database checks each
-  item as it checks a single claim. An item that names an author the caller
-  may not write as, and any item from an unbound caller, is refused in its own
-  slot with 403 (`OPL01`/`OPL02`). The other items are unaffected.
-- An item's owner group is chosen as on the single route, from its
-  `visibility` and `group_id` (docs/tenancy/claim-visibility-controls.md).
-  `privacy_tier: "fully_private"` is refused in the item's slot with 400 and
-  writes nothing (backlog 900c2cb0): create the claim, then seal it through
-  the privatization seal flow (`POST /api/v1/admin/privatization/plans` in
-  `seal` mode, apply, `seal-manifest`, `seal-commit`; or
-  `epigraph-privatize seal`). Unlike the retired tier, which took a
-  client-encrypted body, this flow sends the plaintext to the server: until
-  the seal commits it is stored in `claims.content` and its search index and
-  sent to the embedding provider, as for any new claim, so a client that must
-  keep the text from the server should not create it here. Under an armed
-  binding, an allowlisted service
-  client's items owned by its personal group are refused with `OPL02`,
-  because that is not a group its operator writes. Fleet agents cannot call
-  this route over HTTP, because their token mint is refused.
-- A batch embeds its items one after another, so a large public batch can
-  take tens of seconds. The rate limiter counts the request, not its items.
+### `POST /api/v1/edges-staging/promote` (removed)
+
+The route is no longer mounted (404), and migration 394 drops the
+`edges_staging` table it read. Write an edge through `POST /api/v1/edges`.
 
 ### Absent, not blanked
 
@@ -1686,10 +1672,9 @@ crates/` finds no other production site):
 
 **Everything else publishes nothing**, so a subscriber does not hear about it:
 
-* `POST /api/v1/claims` (with or without `if_not_exists`) and
-  `POST /api/v1/claims/batch`;
+* `POST /api/v1/claims` (with or without `if_not_exists`);
 * every other HTTP write, for example edges, evidence, challenge resolution,
-  duplicate marking, staging promotion, ingestion, and `POST /api/v1/events`
+  duplicate marking, ingestion, and `POST /api/v1/events`
   (which writes the durable `events` table, not the bus);
 * **every MCP tool**. `epigraph-mcp` has no event bus (only `epigraph-api`
   depends on `epigraph-events`), so a claim created, challenged or superseded
@@ -1984,7 +1969,9 @@ retires, and whether the human writes them.
   `claims:admin` caller on a claim it does not write acts with the MCP server
   agent's stamp, but only while the token's client record still grants it
   `claims:admin` (`ADM02`, below). No other admission borrows the server
-  agent's stamp. Over HTTP the database still decides a `claims:admin` write,
+  agent's stamp. Once the operator binding is armed, the borrowed act is
+  bound on the CALLER (migration 389): an admin bound to no human, or whose
+  human does not write the claim's group, is refused (`OPL01` / `OPL02`). Over HTTP the database still decides a `claims:admin` write,
   so an admin whose stamp cannot write the row's group is refused (`403`,
   nothing written) on an application-role deployment.
 * The cascade is reported `{"status": "deferred"}` and applied by the replay
@@ -4078,10 +4065,48 @@ manager's synced passkey. It is anchored by a passkey they already hold:
   - The anchored ceremony does not ask the authenticator to enforce the
     credential protection policy as the attested one does. User verification
     is still required at registration and at every assertion.
-- **The response says which act anchored it.** The enrollment finish
-  answers `anchored_by` with that act's id for a passkey recorded `none` on
-  the anchored path. It is `null` on the attested path and for a passkey the
-  anchored path recorded attested.
+- **Two ceremonies on two devices: the anchor confirms the CREDENTIAL**
+  (migration 387). On the anchored path the registration does not record the
+  new passkey. It holds the credential PENDING on the enrollment: the finish
+  answers `202` with `status` `pending_anchor` and a `fingerprint` (five
+  groups of four hex digits over the credential's id and public key), and
+  writes no passkey row, so a pending credential elevates and confirms
+  nothing. From then on the enrollment refuses every other registration
+  (`409 passkey_pending`): the first pending credential is final. The
+  passkey that confirmed the act (the anchor, and only it) then asserts, with
+  user verification, at `/elevate/enroll/<id>/anchor/challenge` and
+  `/anchor/finish`, over a challenge that commits to the enrollment id, the
+  pending credential's id and public key, and a server nonce. The API
+  recomputes that challenge from the database rows, re-runs every anchor
+  check above, and only then hands the assertion to the admission, which
+  requires the anchor's signature counter to advance (under the anchor's row
+  lock) and admits the pending credential (recorded from its stored
+  columns). The admission writes a `platform.passkey_anchor_confirmed` row
+  holding the anchor's assertion and the nonce it was verified against. The same 15-minute enrollment covers both ceremonies.
+  - **The page.** The registering device's page shows the fingerprint and a
+    "Confirm with my existing passkey" button (a security key, or a phone
+    through the browser's cross-device prompt). The same link opened on the
+    anchor's device shows the pending fingerprint and only the confirmation.
+    Confirm only when the two fingerprints match. If the person's own
+    registration was refused `passkey_pending`, someone else registered first:
+    do not confirm; let the enrollment expire and confirm a new
+    `passkey.register` act.
+  - **What it refuses.** An anchor confirmation made for another pending
+    credential or another enrollment does not verify. Another passkey of the
+    same person cannot confirm. An anchor revoked, or no longer trusted,
+    after the registration leaves the credential pending and unadmittable
+    (`409 anchor_refused`). An anchor whose signature counter did not advance
+    (a cloned anchor) is refused `403 counter_regressed` and audited as
+    `platform.passkey_counter_regressed` with the enrollment id; the
+    credential stays pending.
+  - **Deploy order.** Apply 387 before the API binary that calls it. An older
+    binary runs on 387 unchanged: it never holds a credential pending, so its
+    anchored enrollments still complete in one ceremony until the new binary
+    serves.
+- **The response says which act anchored it.** The anchor confirmation's
+  finish answers `anchored_by` with that act's id for a passkey recorded
+  `none` on the anchored path. It is `null` on the attested path and for a
+  passkey the anchored path recorded attested.
 - **No completion on a revoked anchor.** Migration 200's insert guard records
   a passkey enrolled on an act only while the passkey that confirmed the act
   is live. It reads that passkey under a share lock, so a revoke and a
@@ -4144,22 +4169,28 @@ manager's synced passkey. It is anchored by a passkey they already hold:
     sweeps what the lost revoke left.
 
 **What remains, exactly.**
-- **The anchor confirms an act, not a credential.** The anchor's
-  confirmation commits to "register a passkey for this person, with this
-  label and reason". It does not commit to WHICH credential. Whoever first
-  opens the 15-minute `/elevate/enroll/<id>` link registers their own key.
-  That can be the maintenance-DSN holder who opened the enrollment, or anyone
-  the link reaches. On the attested path they would need an allowlisted or
-  Android hardware key. On the anchored path they need no hardware at all.
-  The remaining guarantee:
-  - an anchored passkey is registered only for the act's person;
-  - only on an act that person confirmed with a live hardware-attested
-    passkey;
-  - only within 15 minutes of the enrollment's opening;
-  - only once per act.
+- **On the anchored path the anchor confirms the credential; on the attested
+  path nothing does.** The act's confirmation commits to "register a passkey
+  for this person, with this label and reason", not to a credential.
+  - **Anchored path.** The second ceremony binds the enrollment to one
+    credential: the anchor signs over the pending credential's id and public
+    key, so a link holder's own credential is admitted only if the anchor's
+    holder confirms it. A link holder who registers first still blocks the
+    person's own registration on that link (`passkey_pending`) until the
+    enrollment expires; that costs a new act, not a passkey. The person must
+    compare the fingerprints before confirming: a confirmation of a
+    credential they did not register admits it.
+  - **Attested path** (the setting off, or an act whose anchor does not
+    qualify). Whoever first opens the 15-minute `/elevate/enroll/<id>` link
+    registers their own key, if it is an allowlisted or Android hardware key.
+    That can be the maintenance-DSN holder who opened the enrollment, or
+    anyone the link reaches.
+  - **The request DSN.** A holder of the request DSN and a live enrollment id
+    can call 387's admission definer directly: the database cannot verify a
+    signature (see the planted-row case below).
 
   Hand the link only to the person, on the device that will hold the
-  passkey. Check `list-passkeys` after each anchored enrollment.
+  passkey. Check `list-passkeys` after each act enrollment.
 - **Chains of acts.** A synced passkey can still confirm a `passkey.register`
   act. That act's enrollment runs the ATTESTED ceremony, so only a genuine
   hardware key registers on it. That hardware key never anchors, because

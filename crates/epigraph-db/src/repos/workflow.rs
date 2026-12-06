@@ -3142,6 +3142,10 @@ impl WorkflowRepository {
     /// A blank goal has nothing to embed and is excluded, or it would be
     /// reported (and fail) on every run.
     ///
+    /// A workflow that opted out of embedding (`embed_opt_out`, migration 382)
+    /// is excluded too: its goal is unembedded by request, and listing it
+    /// would send the plan's goal to the provider anyway (backlog ef753ae9).
+    ///
     /// No viewer: its caller is the `embed_backfill` CLI on its maintenance
     /// connection. `workflows` has row security since migration 183, so an
     /// application-role session would list public rows only.
@@ -3154,7 +3158,7 @@ impl WorkflowRepository {
     ) -> Result<Vec<(Uuid, String)>, DbError> {
         sqlx::query_as::<_, (Uuid, String)>(
             "SELECT id, goal FROM workflows \
-             WHERE goal_embedding IS NULL AND btrim(goal) <> '' \
+             WHERE goal_embedding IS NULL AND btrim(goal) <> '' AND NOT embed_opt_out \
              ORDER BY created_at ASC, id ASC \
              LIMIT $1",
         )

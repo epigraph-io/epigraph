@@ -48,7 +48,9 @@ const ADMIN_ONLY: &[&str] = &[
 /// 65 stays 65 with `epigraph-service` scanned (backlog 7299e380): the scope
 /// table's `CLAIMS_ADMIN` became a re-export of `epigraph-core`'s (-1), and
 /// the service crate's one literal, in `ctx.rs`, is now counted (+1).
-const HIGH_WATER: usize = 65;
+/// 65 -> 64: `promote_staged_edges`'s `check_scopes(&auth, &["claims:admin"])`
+/// went with its deleted route (backlog b8f4cb10).
+const HIGH_WATER: usize = 64;
 
 /// The gate module: the chokepoint itself spells the scopes.
 const GATE: &str = "epigraph-auth/src/lib.rs";

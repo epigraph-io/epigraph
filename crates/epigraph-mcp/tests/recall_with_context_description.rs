@@ -20,16 +20,36 @@ fn recall_with_context_description() -> String {
 
 #[test]
 fn recall_with_context_description_no_longer_claims_paragraph_primary_search() {
-    let d = recall_with_context_description();
-    assert!(
-        !d.contains("Paragraph-primary"),
-        "the seed is the whole corpus; the paragraph-primary claim must be gone: {d}"
-    );
+    for (what, text) in [
+        ("description", recall_with_context_description()),
+        (
+            "reference section",
+            reference_section("recall_with_context"),
+        ),
+    ] {
+        assert!(
+            !text.contains("Paragraph-primary"),
+            "the seed is the whole corpus; the paragraph-primary claim must be gone from the \
+             {what}: {text}"
+        );
+    }
 }
 
+/// Since the description trim of backlog 12244c11 the served description
+/// states the population in short and points at its reference section, which
+/// carries the long form.
 #[test]
 fn recall_with_context_description_states_the_whole_corpus_seed_and_optional_paper() {
     let d = recall_with_context_description();
+    for needle in [
+        "Semantic search over every embedded claim",
+        "submit_claim / memorize claims",
+        "A hit with no paper omits `paper` and has `section: null`",
+        "Details: docs/architecture/mcp-tool-reference.md#recall_with_context",
+    ] {
+        assert!(d.contains(needle), "description lacks {needle:?}: {d}");
+    }
+    let s = reference_section("recall_with_context");
     for needle in [
         "Semantic search over every embedded claim in the graph",
         "submit_claim / memorize claims",
@@ -37,7 +57,10 @@ fn recall_with_context_description_states_the_whole_corpus_seed_and_optional_pap
         "`paragraph_id` is the hit's claim id whatever its level",
         "Always searches the 1536-d embedding every write path fills",
     ] {
-        assert!(d.contains(needle), "description lacks {needle:?}: {d}");
+        assert!(
+            s.contains(needle),
+            "the reference section lacks {needle:?}: {s}"
+        );
     }
 }
 
@@ -51,15 +74,42 @@ fn recall_with_context_description_states_the_whole_corpus_seed_and_optional_pap
 #[test]
 fn recall_with_context_description_says_which_lists_a_non_paragraph_hit_gets() {
     let d = recall_with_context_description();
+    let s = reference_section("recall_with_context");
+    for (what, text) in [("description", &d), ("reference section", &s)] {
+        assert!(
+            !text.contains("structural lists come back empty"),
+            "a parentless hit's corroborates / epistemic_edges are NOT empty ({what}): {text}"
+        );
+    }
     assert!(
-        !d.contains("structural lists come back empty"),
-        "a parentless hit's corroborates / epistemic_edges are NOT empty: {d}"
+        d.contains("atoms, siblings and neighbors are filled for level-2 paragraph hits only"),
+        "description lacks which lists only paragraph hits get: {d}"
     );
     for needle in [
         "only level-2 paragraph hits get them filled",
         "an atom or section hit still carries `paper`",
         "corroborates and epistemic_edges come from the hit's own edges at any level",
     ] {
-        assert!(d.contains(needle), "description lacks {needle:?}: {d}");
+        assert!(
+            s.contains(needle),
+            "the reference section lacks {needle:?}: {s}"
+        );
     }
+}
+
+/// The `## {tool}` section of `docs/architecture/mcp-tool-reference.md` (up to
+/// the next `## ` heading), whitespace collapsed so a re-wrap does not move a
+/// needle. Since the description trim of backlog 12244c11 the served
+/// description states the rule in short and points here for the long form.
+fn reference_section(tool: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/architecture/mcp-tool-reference.md");
+    let doc = std::fs::read_to_string(&path).expect("the tool reference doc exists");
+    let heading = format!("\n## {tool}\n");
+    let start = doc
+        .find(&heading)
+        .unwrap_or_else(|| panic!("the doc has a `## {tool}` section"));
+    let rest = &doc[start + 1..];
+    let end = rest[3..].find("\n## ").map_or(rest.len(), |i| i + 3);
+    rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
 }

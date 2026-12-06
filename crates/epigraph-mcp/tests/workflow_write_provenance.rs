@@ -204,6 +204,7 @@ async fn workflow_submitted_by(
             extraction: extraction(canonical, 0, "gen0"),
             tenancy: Some(common::public_tenancy_for(&ingester_viewer)),
             embed: None,
+            force_new: None,
         },
         Some(&ingester_token),
     )

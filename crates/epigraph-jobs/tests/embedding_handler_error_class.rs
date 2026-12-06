@@ -38,6 +38,10 @@ impl EmbeddingJobService for Service {
         }
     }
 
+    async fn embedding_declined(&self, _claim_id: Uuid) -> Result<bool, EmbeddingJobError> {
+        Ok(false)
+    }
+
     async fn generate_and_store(
         &self,
         _claim_id: Uuid,

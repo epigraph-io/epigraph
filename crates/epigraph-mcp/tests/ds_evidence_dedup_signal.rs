@@ -245,7 +245,8 @@ async fn each_write_reports_whether_it_inserted_deduplicated_or_replaced(pool: P
 }
 
 /// The contract an agent reads names the new fields, so a caller knows to
-/// look for them.
+/// look for them: the served description in short, its reference section in
+/// full.
 #[test]
 fn submit_ds_evidence_description_names_the_write_outcome() {
     let d = epigraph_mcp::server::EpiGraphMcpFull::static_tools()
@@ -254,9 +255,36 @@ fn submit_ds_evidence_description_names_the_write_outcome() {
         .and_then(|t| t.description.as_deref().map(str::to_string))
         .expect("submit_ds_evidence is in the manifest and has a description");
     for needle in [
-        "write_outcome says which happened (inserted, unchanged",
-        "deduplicated is true exactly when it is unchanged",
+        "write_outcome is inserted, unchanged (deduplicated=true",
+        "Details: docs/architecture/mcp-tool-reference.md#submit_ds_evidence",
     ] {
         assert!(d.contains(needle), "description lacks {needle:?}: {d}");
     }
+    let s = reference_section("submit_ds_evidence");
+    for needle in [
+        "write_outcome says which happened (inserted, unchanged",
+        "deduplicated is true exactly when it is unchanged",
+    ] {
+        assert!(
+            s.contains(needle),
+            "the reference section lacks {needle:?}: {s}"
+        );
+    }
+}
+
+/// The `## {tool}` section of `docs/architecture/mcp-tool-reference.md` (up to
+/// the next `## ` heading), whitespace collapsed so a re-wrap does not move a
+/// needle. Since the description trim of backlog 12244c11 the served
+/// description states the rule in short and points here for the long form.
+fn reference_section(tool: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/architecture/mcp-tool-reference.md");
+    let doc = std::fs::read_to_string(&path).expect("the tool reference doc exists");
+    let heading = format!("\n## {tool}\n");
+    let start = doc
+        .find(&heading)
+        .unwrap_or_else(|| panic!("the doc has a `## {tool}` section"));
+    let rest = &doc[start + 1..];
+    let end = rest[3..].find("\n## ").map_or(rest.len(), |i| i + 3);
+    rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
 }

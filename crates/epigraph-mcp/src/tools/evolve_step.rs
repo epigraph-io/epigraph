@@ -99,14 +99,10 @@ fn evolve_caller_error(e: epigraph_db::DbError) -> McpError {
         // other tool's 42501 changes meaning.
         epigraph_db::DbError::QueryFailed {
             source: sqlx::Error::Database(d),
-        } if d.code().as_deref() == Some("42501") => McpError {
-            code: rmcp::model::ErrorCode::INVALID_REQUEST,
-            message: std::borrow::Cow::from(
-                "evolve_step: no write authority over the group that owns this step. \
-                 Nothing was written.",
-            ),
-            data: None,
-        },
+        } if d.code().as_deref() == Some("42501") => crate::errors::denied(
+            "evolve_step: no write authority over the group that owns this step. Nothing was \
+             written.",
+        ),
         other => crate::errors::db_caller_error(other),
     }
 }

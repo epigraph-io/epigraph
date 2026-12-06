@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use rmcp::model::*;
 use uuid::Uuid;
 
-use crate::errors::{db_caller_error, internal_error, invalid_params, McpError};
+use crate::errors::{db_caller_error, from_service, internal_error, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::tools::ds_auto::{self, BatchDsEntry};
 use crate::types::*;
@@ -22,11 +22,13 @@ use epigraph_ingest::common::plan::{IngestPlan, PlannedClaim};
 use epigraph_ingest::document::builder::{
     adopt_recorded_ids, build_ingest_plan, build_ingest_plan_scoped,
 };
-use epigraph_ingest::document::schema::ByteSpan;
-use epigraph_ingest::document::schema::{DocumentExtraction, DocumentSource, Paragraph, Section};
-use epigraph_ingest::document::structure::{
-    parse_structure, slice_segmentation, SourceFormat, StructuredDoc,
+use epigraph_ingest::document::schema::{DocumentExtraction, DocumentSource};
+// The ingest twins' cores (backlog 22c9321e): defined in the service crate,
+// re-exported here under their old paths.
+pub use epigraph_service::ingest::{
+    check_already_ingested_on, refuse_placeholder_document_key, structure_source_extraction,
 };
+use epigraph_service::ingest::{paper_already_ingested_on, PIPELINE_VERSION_BASE};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -37,65 +39,6 @@ fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpErro
 // ────────────────────────────────────────────────────────────────────────────
 // structure_source — raw markdown/plaintext → verbatim DocumentExtraction
 // ────────────────────────────────────────────────────────────────────────────
-
-/// Map a verbatim [`StructuredDoc`] into a [`DocumentExtraction`] with atoms
-/// EMPTY. The agent fills `atoms` per paragraph and resubmits via
-/// `ingest_document_inline`. `source_text` + per-node spans are populated so the
-/// writer's verbatim guard re-verifies the round-trip.
-fn structured_doc_to_extraction(doc: StructuredDoc, source: DocumentSource) -> DocumentExtraction {
-    let sections = doc
-        .sections
-        .into_iter()
-        .map(|s| Section {
-            title: s
-                .heading
-                .as_ref()
-                .map(|h| h.text.clone())
-                .unwrap_or_default(),
-            heading_span: s.heading.map(|h| ByteSpan {
-                start: h.start,
-                end: h.end,
-            }),
-            // Deterministic structuring cannot infer a labeled axis from raw
-            // bytes (issue #222). The agent adds `axis` to the paragraphs (or
-            // sections) it wants placed on one before resubmitting via
-            // `ingest_document_inline`.
-            axis: None,
-            paragraphs: s
-                .paragraphs
-                .into_iter()
-                .map(|p| Paragraph {
-                    text: p.span.text,
-                    span: Some(ByteSpan {
-                        start: p.span.start,
-                        end: p.span.end,
-                    }),
-                    atoms: Vec::new(),
-                    generality: Vec::new(),
-                    confidence: 0.8,
-                    methodology: Some("verbatim_structurer".to_string()),
-                    evidence_type: None,
-                    axis: None,
-                    axis_labels: Vec::new(),
-                    page: None,
-                    instruments_used: Vec::new(),
-                    reagents_involved: Vec::new(),
-                    conditions: Vec::new(),
-                })
-                .collect(),
-        })
-        .collect();
-    DocumentExtraction {
-        source,
-        thesis: None,
-        thesis_derivation: Default::default(),
-        sections,
-        relationships: Vec::new(),
-        source_text: Some(doc.source_text),
-        labels: Vec::new(),
-    }
-}
-
 /// Deterministically structure raw markdown/plaintext (or an agent-supplied
 /// messy-input `segmentation`) into a verbatim [`DocumentExtraction`].
 /// Read-only / no DB writes — pure compute, hence `clippy::unused_async`: the
@@ -105,43 +48,12 @@ pub async fn structure_source(
     _server: &EpiGraphMcpFull,
     params: StructureSourceParams,
 ) -> Result<CallToolResult, McpError> {
-    success_json(&structure_source_extraction(params)?)
-}
-
-/// The answer `structure_source` gives, as a value: the ONE implementation the
-/// MCP tool and its HTTP twin (`POST /api/v1/ingest/structure-source`, in
-/// `epigraph-api`'s `routes::mcp_twins`) both run, so the two cannot drift.
-///
-/// # Errors
-/// `invalid_params` for an unknown `format`, or when the segmentation or the
-/// deterministic parse fails.
-pub fn structure_source_extraction(
-    params: StructureSourceParams,
-) -> Result<DocumentExtraction, McpError> {
-    let doc = if let Some(seg) = params.segmentation {
-        slice_segmentation(&params.text, &seg.into())
-            .map_err(|e| invalid_params(format!("segmentation failed: {e}")))?
-    } else {
-        let fmt = match params.format.as_str() {
-            "markdown" => SourceFormat::Markdown,
-            "plaintext" => SourceFormat::PlainText,
-            other => {
-                return Err(invalid_params(format!(
-                    "unknown format {other:?}; use markdown|plaintext"
-                )))
-            }
-        };
-        parse_structure(&params.text, fmt)
-            .map_err(|e| invalid_params(format!("structuring failed: {e}")))?
-    };
-    Ok(structured_doc_to_extraction(doc, params.source))
+    success_json(&structure_source_extraction(params).map_err(from_service)?)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
 // ingest_document — hierarchical DocumentExtraction → graph
 // ────────────────────────────────────────────────────────────────────────────
-
-const PIPELINE_VERSION_BASE: &str = "hierarchical_extraction_v2";
 
 /// Pipeline version stamp written on the paper's `processed_by` edge and read
 /// by `check_already_ingested`.
@@ -195,7 +107,9 @@ pub async fn ingest_document(
     // same set.
     ingest_claim_labels(&extraction, &doi)?;
     refuse_lineage_relationships(&extraction)?;
+    refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
+    refuse_out_of_range_confidences(&extraction)?;
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
     let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
 
@@ -283,14 +197,17 @@ pub async fn ingest_document(
     // Tracked, so a stdio process waits for the walk before it exits
     // (`crate::background`, backlog b928ccc1).
     server.background.spawn(async move {
-        if let Err(e) = ingest_document_walk(
-            &bg,
-            &viewer,
-            &extraction,
-            auth.as_ref(),
-            choice,
-            Some(paper_id),
-            workflow_id,
+        if let Err(e) = crate::errors::with_correlation_id(
+            "ingest_document",
+            ingest_document_walk(
+                &bg,
+                &viewer,
+                &extraction,
+                auth.as_ref(),
+                choice,
+                Some(paper_id),
+                workflow_id,
+            ),
         )
         .await
         {
@@ -411,7 +328,9 @@ pub async fn ingest_document_inline(
     // Before any write, for the reason given in `ingest_document` above.
     ingest_claim_labels(&extraction, &doi)?;
     refuse_lineage_relationships(&extraction)?;
+    refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
+    refuse_out_of_range_confidences(&extraction)?;
 
     // Same detached-task ownership requirement, the same refusals (an elevated
     // request first, before the detach downgrades it) and the same
@@ -464,14 +383,17 @@ pub async fn ingest_document_inline(
     // Tracked, so a stdio process waits for the walk before it exits
     // (`crate::background`, backlog b928ccc1).
     server.background.spawn(async move {
-        if let Err(e) = ingest_document_walk(
-            &bg,
-            &viewer,
-            &extraction,
-            auth.as_ref(),
-            choice,
-            Some(paper_id),
-            workflow_id,
+        if let Err(e) = crate::errors::with_correlation_id(
+            "ingest_document",
+            ingest_document_walk(
+                &bg,
+                &viewer,
+                &extraction,
+                auth.as_ref(),
+                choice,
+                Some(paper_id),
+                workflow_id,
+            ),
         )
         .await
         {
@@ -516,18 +438,21 @@ async fn ingest_in_request(
     choice: epigraph_core::VisibilityChoice,
     workflow_id: Option<Uuid>,
 ) -> Result<CallToolResult, McpError> {
-    ingest_document_walk(server, viewer, extraction, auth, choice, None, workflow_id)
-        .await
-        .map_err(|e| McpError {
-            code: e.code,
-            message: std::borrow::Cow::from(format!(
-                "{}. The ingest walk is one transaction, so no papers row, claims or edges \
+    crate::errors::with_correlation_id(
+        "ingest_document",
+        ingest_document_walk(server, viewer, extraction, auth, choice, None, workflow_id),
+    )
+    .await
+    .map_err(|e| McpError {
+        code: e.code,
+        message: std::borrow::Cow::from(format!(
+            "{}. The ingest walk is one transaction, so no papers row, claims or edges \
                  were written for document_key {doi:?}. Fix the cause and retry: a retry is \
                  safe and converges on existing nodes.",
-                e.message
-            )),
-            data: e.data,
-        })
+            e.message
+        )),
+        data: e.data,
+    })
 }
 
 /// Refuse a document whose `relationships` name `supersedes` in any spelling
@@ -538,6 +463,29 @@ fn refuse_lineage_relationships(extraction: &DocumentExtraction) -> Result<(), M
         .map_err(invalid_params)
 }
 
+/// Refuse a document whose `relationships` name a path that resolves to no
+/// node of it (a section, paragraph or atom index past the last one): the
+/// plan builder would skip that relationship and the caller would never learn
+/// its edge was not written (backlog cb063a98). A caller payload error,
+/// before any write, on every document entry point; the message names every
+/// such path as the caller wrote it.
+///
+/// `levels`: a spine walk writes no atom and no edge touching one, and a
+/// spine payload usually carries no atoms, so an unresolved ATOM path is not
+/// refused there (the full ingest that follows refuses it).
+fn refuse_unresolved_relationship_paths(
+    extraction: &DocumentExtraction,
+    levels: IngestLevels,
+) -> Result<(), McpError> {
+    let unresolved: Vec<_> =
+        epigraph_ingest::document::builder::unresolved_relationship_paths(extraction)
+            .into_iter()
+            .filter(|u| levels.includes(3) || !u.normalized.contains(".atoms["))
+            .collect();
+    epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(&unresolved)
+        .map_err(invalid_params)
+}
+
 /// Refuse a document whose `source.authors[].agent_id` is malformed, on a
 /// placeholder name, or repeated (backlog 94cc12db): a caller payload error,
 /// before any write, on every document entry point. Whether each id names an
@@ -545,6 +493,22 @@ fn refuse_lineage_relationships(extraction: &DocumentExtraction) -> Result<(), M
 /// preflight and again in the walk (`tools::ingest_authors`).
 fn refuse_bad_author_ids(extraction: &DocumentExtraction) -> Result<(), McpError> {
     crate::tools::ingest_authors::parse_explicit_author_ids(&extraction.source.authors).map(|_| ())
+}
+
+/// Refuse a paragraph `confidence` outside `[0.0, 1.0]` (NaN and infinities
+/// included), naming its path: a caller payload error, before any write, on
+/// every document entry point. It used to be clamped in the walk, so a `1.5`
+/// was stored as `1.0` without a word (backlog 41cd11dd).
+fn refuse_out_of_range_confidences(extraction: &DocumentExtraction) -> Result<(), McpError> {
+    for (si, section) in extraction.sections.iter().enumerate() {
+        for (pi, paragraph) in section.paragraphs.iter().enumerate() {
+            crate::errors::unit_interval(
+                &format!("sections[{si}].paragraphs[{pi}].confidence"),
+                paragraph.confidence,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Shared response body for the two queued ingest entry points.
@@ -685,33 +649,11 @@ pub async fn paper_already_ingested(
     pipeline_version: &str,
 ) -> Result<Option<Uuid>, McpError> {
     let mut read = server.read_as(viewer, "check_already_ingested").await?;
-    let hit = paper_already_ingested_on(&mut read, viewer, doi, pipeline_version).await?;
+    let hit = paper_already_ingested_on(&mut read, viewer, doi, pipeline_version)
+        .await
+        .map_err(from_service)?;
     read.commit().await.map_err(internal_error)?;
     Ok(hit)
-}
-
-/// [`paper_already_ingested`] on `conn`, a read the caller already holds,
-/// stamped from `viewer`; the exact-stamp arm of
-/// [`check_already_ingested_on`] (and so of its HTTP twin) runs it too. The
-/// caller commits.
-async fn paper_already_ingested_on(
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    doi: &str,
-    pipeline_version: &str,
-) -> Result<Option<Uuid>, McpError> {
-    let papers = PaperRepository::visible_by_document_key(&mut *conn, viewer, doi)
-        .await
-        .map_err(internal_error)?;
-    for p in papers {
-        if PaperRepository::has_processed_by_edge(&mut *conn, viewer, p.id, pipeline_version)
-            .await
-            .map_err(internal_error)?
-        {
-            return Ok(Some(p.id));
-        }
-    }
-    Ok(None)
 }
 
 /// Pre-flight idempotency check exposing the same `(doi, pipeline)` gate that
@@ -737,100 +679,13 @@ pub async fn check_already_ingested(
     params: CheckAlreadyIngestedParams,
 ) -> Result<CallToolResult, McpError> {
     // Refused before a connection is taken, as it always was.
-    refuse_placeholder_document_key(&params.doi)?;
+    refuse_placeholder_document_key(&params.doi).map_err(from_service)?;
     let mut read = server.read_as(viewer, "check_already_ingested").await?;
-    let answer = check_already_ingested_on(&mut read, viewer, params).await?;
+    let answer = check_already_ingested_on(&mut read, viewer, params)
+        .await
+        .map_err(from_service)?;
     read.commit().await.map_err(internal_error)?;
     success_json(&answer)
-}
-
-/// A placeholder is not an identity. Answering the gate for `doi: "unknown"`
-/// used to report on whatever shared bucket every DOI-less document had
-/// collapsed into (issue #356); fail loudly and point at the real key instead.
-///
-/// # Errors
-/// `invalid_params` when `doi` is a placeholder.
-pub fn refuse_placeholder_document_key(doi: &str) -> Result<(), McpError> {
-    if is_placeholder_document_key(doi) {
-        return Err(invalid_params(format!(
-            "{doi:?} is a placeholder, not a document identity. Documents with no DOI are keyed \
-             on a synthesized `urn:epigraph:doc:*` key — pass the `document_key` the ingest \
-             call returned (set source.external_id to control it)."
-        )));
-    }
-    Ok(())
-}
-
-/// The answer `check_already_ingested` gives, read on `conn`, the caller's
-/// viewer-stamped read: the ONE implementation the MCP tool and its HTTP twin
-/// (`GET /api/v1/ingest/already-ingested`, in `epigraph-api`'s
-/// `routes::mcp_twins`) both run, so the two cannot drift. The caller commits.
-///
-/// # Errors
-/// `invalid_params` for a placeholder key ([`refuse_placeholder_document_key`],
-/// checked again here so no caller can skip it); a redacted internal error
-/// when a read fails.
-pub async fn check_already_ingested_on(
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    params: CheckAlreadyIngestedParams,
-) -> Result<CheckAlreadyIngestedResponse, McpError> {
-    refuse_placeholder_document_key(&params.doi)?;
-    // An explicit `pipeline_version` is matched EXACTLY — that is how a caller
-    // gates one chunk (`...:ch3`). An omitted one used to default to the bare
-    // base stamp, which a chunked ingest never writes (it stamps `base:ch{n}`
-    // via `effective_pipeline_version`), so a textbook ingested chapter by
-    // chapter read as never ingested (backlog 02653c4a, G8). The default now
-    // matches the whole family the ingest tools actually write: the base stamp
-    // and every `base:ch{n}`. The explicit arm stays exact, and it is reliable
-    // for every chunk only because each chunk now writes its own stamp (G8
-    // review: the triple-keyed writer kept only the first chunk's).
-    //
-    // The `papers` rows and their `processed_by` stamps are read as the CALLER
-    // on `conn` (see `paper_already_ingested`): on the plain pool a
-    // group-private ingest read as "not ingested" to the group that ran it,
-    // and, before migration 246, any caller learned the paper id of a
-    // document only a team ingested. Since 246 a caller may read several rows
-    // of one document (its group's and the public one); the first that
-    // carries a matching stamp answers.
-    let (pipeline, paper_id, matched) = match params.pipeline_version {
-        Some(exact) => {
-            let paper_id =
-                paper_already_ingested_on(&mut *conn, viewer, &params.doi, &exact).await?;
-            let matched = paper_id.map(|_| vec![exact.clone()]).unwrap_or_default();
-            (exact, paper_id, matched)
-        }
-        None => {
-            let papers = PaperRepository::visible_by_document_key(&mut *conn, viewer, &params.doi)
-                .await
-                .map_err(internal_error)?;
-            let mut found = (None, Vec::new());
-            for p in papers {
-                let matched = PaperRepository::processed_by_pipelines_in_family(
-                    &mut *conn,
-                    viewer,
-                    p.id,
-                    PIPELINE_VERSION_BASE,
-                )
-                .await
-                .map_err(internal_error)?;
-                if !matched.is_empty() {
-                    found = (Some(p.id), matched);
-                    break;
-                }
-            }
-            let (paper_id, matched) = found;
-            (PIPELINE_VERSION_BASE.to_string(), paper_id, matched)
-        }
-    };
-
-    Ok(CheckAlreadyIngestedResponse {
-        already_ingested: paper_id.is_some(),
-        paper_id: paper_id.map(|id| id.to_string()),
-        doi: params.doi,
-        pipeline_version: pipeline,
-        matched_pipeline_versions: matched,
-    })
 }
 
 /// Phase 1 of the two-phase ingest flow. Writes thesis + sections +
@@ -848,13 +703,16 @@ pub async fn ingest_document_spine(
 ) -> Result<CallToolResult, McpError> {
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
     let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
-    spine_walk(
-        server,
-        viewer,
-        &params.extraction,
-        auth,
-        choice,
-        workflow_id,
+    crate::errors::with_correlation_id(
+        "ingest_document_spine",
+        spine_walk(
+            server,
+            viewer,
+            &params.extraction,
+            auth,
+            choice,
+            workflow_id,
+        ),
     )
     .await
 }
@@ -1692,6 +1550,8 @@ async fn ingest_document_walk_reporting(
         relationships_created: walk.relationships_created,
         claims_ds_wired: walk.claims_ds_wired,
         ds_frame_id: walk.ds_frame_id,
+        claims_missing_bba: walk.claims_missing_bba,
+        atom_bbas_backfilled: walk.atom_bbas_backfilled,
         converged_claims_unlabelled: walk.converged_unlabelled,
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
@@ -1759,6 +1619,11 @@ struct DocumentWalk {
     embeds_queued: usize,
     claims_ds_wired: Option<usize>,
     ds_frame_id: Option<String>,
+    /// Atoms queued for a BBA that have none after the DS half; `None` for a
+    /// spine walk, which has no DS half.
+    claims_missing_bba: Option<usize>,
+    /// Converged atoms that had no BBA and were queued for one.
+    atom_bbas_backfilled: usize,
     /// The paper already recorded another source digest
     /// ([`record_source_digest`]).
     source_digest_mismatch: Option<SourceDigestMismatch>,
@@ -1851,7 +1716,9 @@ async fn walk_document(
     epigraph_ingest::document::axis::validate_axes(extraction)
         .map_err(|e| invalid_params(format!("axis declaration invalid: {e}")))?;
     refuse_lineage_relationships(extraction)?;
+    refuse_unresolved_relationship_paths(extraction, levels)?;
     refuse_bad_author_ids(extraction)?;
+    refuse_out_of_range_confidences(extraction)?;
 
     // Author = the request's principal (batch H-b, D1); signer = this server's
     // key, recorded on evidence as its `signer_id` (see `Evidence::agent_id`).
@@ -1860,9 +1727,10 @@ async fn walk_document(
     let agent_id_typed = AgentId::from_uuid(agent_id);
     let signer_typed = AgentId::from_uuid(server.signer_agent_id().await?);
     let pub_key = server.signer.public_key();
-    // Every edge the walk INSERTS (authored, asserts, the plan's relationships,
-    // processed_by) is attested at INSERT by this server's key (R-49/R-50); a
-    // dedup hit returns the existing edge unchanged.
+    // Every edge the walk INSERTS (authored, asserts, a created claim's
+    // AUTHORED, the plan's relationships, processed_by) is attested at INSERT
+    // by this server's key (R-49/R-50); a dedup hit returns the existing edge
+    // unchanged.
     let edge_key = Some(server.edge_signing_key().await?);
 
     let paper_title = extraction.source.title.clone();
@@ -2128,6 +1996,9 @@ async fn walk_document(
     let mut converged_unlabelled = 0_usize;
     let mut caller_labels_withheld = 0_usize;
     let mut ds_entries: Vec<BatchDsEntry> = Vec::new();
+    // Level-3 atoms the walk converged on whose BBA it may repair
+    // ([`atoms_missing_a_bba`]).
+    let mut converged_atoms: Vec<ConvergedAtom> = Vec::new();
 
     // `decl` was resolved above, before the paper row (see there).
     // Every NEW atom's `(content_hash, agent)` dedup lock, taken here at once
@@ -2160,7 +2031,8 @@ async fn walk_document(
         if !levels.includes(planned.level) {
             continue;
         }
-        let confidence = planned.confidence.clamp(0.0, 1.0);
+        // Range-checked before the walk (`refuse_out_of_range_confidences`).
+        let confidence = planned.confidence;
         let methodology = methodology_from_planned(planned);
         let weight = methodology.weight_modifier();
         let raw_truth = (confidence * weight).clamp(0.01, 0.99);
@@ -2250,6 +2122,26 @@ async fn walk_document(
             dedup_count += 1;
             if planned.level == 2 {
                 para_dedup_count += 1;
+            }
+            // An atom this agent wrote earlier may have lost its BBA with an
+            // earlier walk's DS half; it is checked after the loop
+            // ([`atoms_missing_a_bba`]). An atom found by content hash reports
+            // its author here, and one another agent authored is never given
+            // one. A row found by id (`writes_by_id`: a scope-derived atom, or
+            // one `adopt_recorded_ids` re-used, which may be another agent's
+            // PUBLIC row) reports no author: it is queued as unverified, and
+            // the check after the loop reads its author and scope.
+            if planned.level == 3 && known_author.is_none_or(|a| a == agent_id) {
+                converged_atoms.push(ConvergedAtom {
+                    entry: BatchDsEntry {
+                        claim_id: persisted_id,
+                        confidence,
+                        weight,
+                        evidence_type: planned.evidence_type.clone(),
+                        axis: planned.axis.clone(),
+                    },
+                    author_verified: known_author.is_some(),
+                });
             }
             continue;
         }
@@ -2342,6 +2234,23 @@ async fn walk_document(
         )
         .await
         .map_err(internal_error)?;
+        // AUTHORSHIP (backlog 261a3bba): the ingesting agent AUTHORED the
+        // claim this walk created, as an `agent -AUTHORED-> claim` edge, the
+        // convention the submit paths and the workflow ingests already follow.
+        // Before it the ingester was named only inside the record above
+        // (`ingested_by`), so a reader crediting agents through that edge
+        // missed every ingested claim. On this transaction, so the claim never
+        // lands without it; only here, so a converged claim keeps its
+        // creator's edge and gets none from this walk.
+        epigraph_ingest_executor::record_caller_authorship(
+            &mut tx,
+            edge_key,
+            agent_id,
+            &[persisted_id],
+            tool_name,
+        )
+        .await
+        .map_err(internal_error)?;
 
         embed_queue.push((persisted_id, planned.content.clone()));
 
@@ -2354,14 +2263,16 @@ async fn walk_document(
 
         // Atoms (level 3) are the units we trust to carry CDST evidence.
         if planned.level == 3 {
-            ds_entries.push(BatchDsEntry {
-                claim_id: persisted_id,
+            // The methodology weight applies once, in the mass for a typed
+            // atom and as the fold's discount for an untyped one (331f7e57).
+            ds_entries.push(BatchDsEntry::ingest_atom(
+                persisted_id,
                 confidence,
                 weight,
-                evidence_type: planned.evidence_type.clone(),
+                planned.evidence_type.clone(),
                 // Declared labeled axis, or None for the binary frame (#222).
-                axis: planned.axis.clone(),
-            });
+                planned.axis.clone(),
+            ));
         }
 
         id_map.insert(planned.id, persisted_id);
@@ -2371,6 +2282,21 @@ async fn walk_document(
         // current EvidenceType::Literature already carries the DOI).
         let _ = &source_url;
     }
+
+    // Backlog 411124c3: an atom an earlier walk stored but whose post-commit DS
+    // half was lost has no BBA, and a retry converges on it, so it is wired
+    // here with the walk's new atoms.
+    let backfill = atoms_missing_a_bba(
+        &mut tx,
+        viewer,
+        agent_id,
+        decl,
+        converged_atoms,
+        &ds_entries,
+    )
+    .await?;
+    let atom_bbas_backfilled = backfill.len();
+    ds_entries.extend(backfill);
 
     // ── 5. Plan edges (decomposes_to / section_follows / supports / authored placeholders) ──
     let mut relationships_created = 0_usize;
@@ -2522,8 +2448,12 @@ async fn walk_document(
     //
     // A spine walk has no DS half: it writes no atoms, and opens no second
     // transaction.
-    let (claims_ds_wired, ds_frame_id) = if levels == IngestLevels::Spine {
-        (None, None)
+    // `claims_missing_bba`: of the atoms queued for a BBA (`ds_entries`: the
+    // walk's new atoms and the backfill), how many have none once this half is
+    // done. Every one when the half does not run or does not commit.
+    let queued_bbas = ds_entries.len();
+    let (claims_ds_wired, ds_frame_id, claims_missing_bba) = if levels == IngestLevels::Spine {
+        (None, None, None)
     } else {
         match begin_ingest_tx(server, author, "ingest_document_ds", resolution.grant()).await {
             Ok(mut ds_tx) => {
@@ -2556,24 +2486,29 @@ async fn walk_document(
                     }
                 };
                 match ds_tx.commit().await {
-                    Ok(()) => wired,
+                    Ok(()) => {
+                        let missing = queued_bbas.saturating_sub(wired.0.unwrap_or(0));
+                        (wired.0, wired.1, Some(missing))
+                    }
                     Err(e) => {
                         tracing::warn!(
                             paper_id = %paper_id,
                             "ingest_document ds wiring could not commit: {e}. The document is \
-                             stored; its atoms carry no BBA until a recompute reaches them"
+                             stored; its atoms carry no BBA until a re-ingest or a recompute \
+                             reaches them"
                         );
-                        (None, None)
+                        (None, None, Some(queued_bbas))
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!(
                     paper_id = %paper_id,
-                    "ingest_document ds wiring skipped: {}. The document is stored and intact",
+                    "ingest_document ds wiring skipped: {}. The document is stored and intact; \
+                     its new atoms carry no BBA until a re-ingest or a recompute reaches them",
                     e.message
                 );
-                (None, None)
+                (None, None, Some(queued_bbas))
             }
         }
     };
@@ -2610,6 +2545,8 @@ async fn walk_document(
         embeds_queued: queued,
         claims_ds_wired,
         ds_frame_id,
+        claims_missing_bba,
+        atom_bbas_backfilled,
         source_digest_mismatch,
     })
 }
@@ -3048,6 +2985,97 @@ async fn persist_planned_claim(
     ))
 }
 
+/// A level-3 atom a walk converged on, queued for [`atoms_missing_a_bba`].
+struct ConvergedAtom {
+    entry: BatchDsEntry,
+    /// The walk already knows the row is the ingesting agent's own: found by
+    /// content hash, which reports its author. `false` for a row found by id,
+    /// whose author and scope [`atoms_missing_a_bba`] reads.
+    author_verified: bool,
+}
+
+/// The entries of `converged` (level-3 atoms a walk converged on) that the
+/// walk may give the BBA an earlier walk's lost post-commit DS half left
+/// missing (backlog 411124c3), deduplicated and minus any atom already in
+/// `queued`.
+///
+/// An atom qualifies only when it is the ingesting agent's own and carries no
+/// BBA of its own:
+///
+/// * **Own.** A row found by content hash is admitted by the walk only when
+///   its author is `agent_id` (`author_verified`). A row found by id carries
+///   no author, so it is read here, on the walk's transaction through
+///   `viewer`, and admitted only when its author is `agent_id`, it is NOT
+///   public, and its owner group is the one `decl` writes into. A public row
+///   is never admitted: a BBA attached to a public claim the writer cannot
+///   write is public, and its recompute would move that claim's public
+///   belief, so a private ingest would publish its confidence. An id the read
+///   does not return is not admitted. When `decl` names no owner group, no
+///   by-id row is admitted.
+/// * **No BBA of its own** is no row with no perspective and no slot, from
+///   any agent: an edge factor or an evidence BBA on the atom (slot-keyed)
+///   does not count, so an atom carrying only those still qualifies. A
+///   RETRACTED own row counts, so a deliberate retraction is never undone. A
+///   concurrent walk of the same agent wiring the same atom writes the same
+///   `(claim, frame, agent)` key, which the BBA upsert keeps as one row.
+///
+/// # Errors
+/// An internal error when a read fails (the walk's transaction is then
+/// unusable and nothing commits).
+async fn atoms_missing_a_bba(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    agent_id: Uuid,
+    decl: epigraph_core::TenancyDecl,
+    converged: Vec<ConvergedAtom>,
+    queued: &[BatchDsEntry],
+) -> Result<Vec<BatchDsEntry>, McpError> {
+    if converged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let by_id: Vec<Uuid> = converged
+        .iter()
+        .filter(|c| !c.author_verified)
+        .map(|c| c.entry.claim_id)
+        .collect();
+    let own_by_id: HashSet<Uuid> = match decl.owner_group_bind() {
+        Some(group) if !by_id.is_empty() => {
+            ClaimRepository::tenancy_and_author_of_conn(&mut *conn, viewer, &by_id)
+                .await
+                .map_err(internal_error)?
+                .into_iter()
+                .filter(|(_, visibility, owner_group, author)| {
+                    visibility != "public" && *owner_group == group && *author == agent_id
+                })
+                .map(|(id, ..)| id)
+                .collect()
+        }
+        _ => HashSet::new(),
+    };
+    let own: Vec<BatchDsEntry> = converged
+        .into_iter()
+        .filter(|c| c.author_verified || own_by_id.contains(&c.entry.claim_id))
+        .map(|c| c.entry)
+        .collect();
+    if own.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = own.iter().map(|e| e.claim_id).collect();
+    let wired: HashSet<Uuid> =
+        epigraph_db::MassFunctionRepository::get_for_claims(&mut *conn, viewer, &ids)
+            .await
+            .map_err(internal_error)?
+            .into_iter()
+            .filter(|row| row.perspective_id.is_none() && row.slot_kind.is_none())
+            .map(|row| row.claim_id)
+            .collect();
+    let mut seen: HashSet<Uuid> = queued.iter().map(|e| e.claim_id).collect();
+    Ok(own
+        .into_iter()
+        .filter(|e| !wired.contains(&e.claim_id) && seen.insert(e.claim_id))
+        .collect())
+}
+
 fn methodology_from_planned(planned: &PlannedClaim) -> Methodology {
     match planned.methodology.as_deref() {
         Some("statistical" | "instrumental" | "computational") => Methodology::Instrumental,
@@ -3455,32 +3483,6 @@ mod tests {
             resolve_doi(&extraction_of(s)),
             resolve_doi(&extraction_of(t))
         );
-    }
-
-    /// The `check_already_ingested` gate (and its HTTP twin) refuses a
-    /// prefixed or slashed placeholder as it refuses a bare one, and still
-    /// answers for a real key that merely contains a placeholder word.
-    #[test]
-    fn the_gate_refuses_prefixed_or_slashed_placeholders() {
-        for raw in [
-            "unknown",
-            "doi:unknown",
-            "https://doi.org/unknown",
-            "unknown/",
-            "https://doi.org/",
-        ] {
-            let err = refuse_placeholder_document_key(raw)
-                .expect_err(&format!("{raw:?} must be refused"));
-            assert!(err.message.contains("placeholder"), "{raw:?}: {err:?}");
-        }
-        for key in [
-            "10.5555/unknown",
-            "doi:10.5555/unknown",
-            "https://example.org/unknown",
-            "urn:epigraph:doc:unknown-0123456789abcdef",
-        ] {
-            assert!(refuse_placeholder_document_key(key).is_ok(), "{key:?}");
-        }
     }
 
     #[test]

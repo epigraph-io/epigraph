@@ -42,6 +42,13 @@
 //! `recompute_atom_cache_with` documents for every per-request site, PR-5b1;
 //! this module reaches it only for a claim that had an owner.)
 //!
+//! **Later.** A claim whose last cache-owning BBA was retracted before this
+//! vacate existed still serves the retracted fold. The `recompute_claim_belief`
+//! operator binary applies the same vacate to it afterwards
+//! ([`vacate_if_last_owner_input_retracted`], backlog 8b3401d2), when a
+//! retracted row that would otherwise own the cache shows the claim lost its
+//! input rather than never having any.
+//!
 //! **PR-5b1.** This site is a lifecycle act that removes evidence:
 //! `edge_factor::CacheWriteCause::EvidenceRemoved` (ruling O24) names "a
 //! retraction". When PR-5b1 wires the per-request sites to the single
@@ -142,6 +149,105 @@ pub async fn refresh_cache_after_retract(
         // (migration 114's non-owner rule). Nothing to vacate.
         return Ok(RetractCacheOutcome::default());
     }
+    let vacated = vacate_lost_owner(conn, viewer, claim_id).await?;
+    Ok(RetractCacheOutcome {
+        recomputed: false,
+        vacated,
+    })
+}
+
+/// The retract-time vacate, for a claim that a recompute just left alone
+/// because it has no cache-owner frame, when that is because its last
+/// cache-owning BBA was RETRACTED (backlog 8b3401d2): the retract-time
+/// vacate of [`refresh_cache_after_retract`], applied later. A claim whose
+/// last BBA was retracted before the retract path learned to vacate still
+/// serves the retracted fold, and the owner-frame recompute
+/// ([`edge_factor::recompute_claim_cached_belief`]) skips it, as it skips
+/// every claim with no owner.
+///
+/// Vacated (the explicit vacuous cache, never NULL) only when all of these
+/// hold, each read through `viewer` on `conn`:
+///
+/// * the claim has no cache-owner frame
+///   ([`MassFunctionRepository::cache_owner_frame_for_claim`]): no live
+///   combine input that is not an ingest template row, and not a frozen
+///   compound. Read here, not inferred from the recompute's `false`, which
+///   migration 114's non-owner rule also returns;
+/// * it holds a non-compound cache
+///   ([`epigraph_db::repos::compound_valuation::atom_cache_batch`], as
+///   [`RetractCacheBefore::read`] reads it): no cache is ever created;
+/// * that cache is not already the vacuous value: a claim the retract path
+///   (or an earlier run) vacated is left as it is, not rewritten and not
+///   reported as vacated again (migration 386 queues a claim on every
+///   retraction, so the queue drain meets these routinely);
+/// * it holds a retracted row that would otherwise be a cache-owner candidate
+///   ([`MassFunctionRepository::has_retracted_owner_candidate`]): a claim that
+///   never had cache-owning input is residue (its old cache is served), vacated only
+///   through the operator accept list, and a claim whose only retracted row
+///   is the ingest template lost no evidence;
+/// * [`edge_factor::vacate_atom_cache`]'s refusal ladder lets it through
+///   (not a compound, procedural or rule claim; current; no atom input).
+///
+/// Returns whether the cache took the vacuous value. The caller owns the
+/// transaction, and any record of the change (the `recompute_claim_belief`
+/// wave file reads the cache before and after).
+///
+/// # Errors
+/// A database read or write.
+pub async fn vacate_if_last_owner_input_retracted(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+) -> Result<bool, String> {
+    let owner = MassFunctionRepository::cache_owner_frame_for_claim(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| format!("cache_owner_frame_for_claim: {e}"))?;
+    if owner.is_some() {
+        return Ok(false);
+    }
+    let cache =
+        epigraph_db::repos::compound_valuation::atom_cache_batch(&mut *conn, viewer, &[claim_id])
+            .await
+            .map_err(|e| format!("atom_cache_batch: {e}"))?
+            .remove(&claim_id);
+    let Some(cache) = cache else {
+        return Ok(false);
+    };
+    if is_vacuous_cache(&cache) {
+        return Ok(false);
+    }
+    let lost_input =
+        MassFunctionRepository::has_retracted_owner_candidate(&mut *conn, viewer, claim_id)
+            .await
+            .map_err(|e| format!("has_retracted_owner_candidate: {e}"))?;
+    if !lost_input {
+        return Ok(false);
+    }
+    vacate_lost_owner(conn, viewer, claim_id).await
+}
+
+/// Whether `cache` already holds the explicit vacuous value
+/// [`edge_factor::write_vacuous_cache`] writes (Bel 0, Pl 1, BetP .5, no
+/// missing mass), to within float noise. The frame stamp and classification
+/// are not compared: a cache with these numbers reads the same either way.
+fn is_vacuous_cache(cache: &epigraph_db::repos::compound_valuation::AtomCache) -> bool {
+    const EPS: f64 = 1e-9;
+    let near = |v: f64, want: f64| (v - want).abs() < EPS;
+    near(cache.belief, 0.0)
+        && near(cache.plausibility, 1.0)
+        && cache.pignistic_prob.is_some_and(|p| near(p, 0.5))
+        && cache.mass_on_missing.is_some_and(|m| near(m, 0.0))
+}
+
+/// The vacate write both retraction paths share: the claim's last
+/// cache-owning BBA is retracted and no owner is left, so its cache takes
+/// the explicit vacuous value through [`edge_factor::vacate_atom_cache`]'s
+/// refusal ladder, logged when the cache took it. Returns whether it did.
+async fn vacate_lost_owner(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+) -> Result<bool, String> {
     let outcome = edge_factor::vacate_atom_cache(
         &mut *conn,
         viewer,
@@ -161,10 +267,7 @@ pub async fn refresh_cache_after_retract(
              explicit vacuous cache (ruling R-80)"
         );
     }
-    Ok(RetractCacheOutcome {
-        recomputed: false,
-        vacated,
-    })
+    Ok(vacated)
 }
 
 /// Refresh `claim_id`'s cached belief after one of its BBAs was UN-retracted

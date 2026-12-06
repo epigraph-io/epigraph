@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # E2E harness for the MCP write path, against a THROWAWAY database.
 #
-# Runs the real epigraph-mcp binary over a unix socket (so --allow-unauthenticated-http
-# is accepted and no OAuth is needed), connecting as the real least-privilege role
-# `epigraph_app`, against `epigraph_e2e_test`. Touches NO production service.
+# Runs the real epigraph-mcp binary over a unix socket, connecting as the real
+# least-privilege role `epigraph_app`, against `epigraph_e2e_test`. Touches NO
+# production service. The listener is AUTHENTICATED (--jwt-secret, a random
+# per-run secret) and every call carries a bearer for a writer agent of this
+# run's own (auth-lib.sh): the unauthenticated listener is read-only since
+# backlog 1646c653, so the writes below would be refused there.
 #
 #   ./run-e2e.sh <path-to-epigraph-mcp-binary> [label]
 #
@@ -79,19 +82,23 @@ echo "### $(q "SELECT 'config: ' || CASE WHEN EXISTS(SELECT 1 FROM pg_policy WHE
 # truncate so each run counts only its own rows
 q "TRUNCATE claims, evidence, edges, reasoning_traces, mass_functions, claim_frames, recall_events CASCADE;" >/dev/null
 
+# shellcheck source=auth-lib.sh
+. "$E2E/auth-lib.sh"
+e2e_auth_init "$LABEL"
+
 rm -f "$SOCK"
-DATABASE_URL="$DSN" RUST_LOG=warn "$BIN" \
+DATABASE_URL="$DSN" RUST_LOG=warn e2e_writer_exec "$BIN" \
   --agent-key "$E2E_AGENT_KEY" \
-  --listen "unix:$SOCK" --allow-unauthenticated-http ${E2E_UNAUTH_WRITES-} > "$E2E/mcp.$LABEL.log" 2>&1 &
+  --listen "unix:$SOCK" > "$E2E/mcp.$LABEL.log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null; release_lock' EXIT
 for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 1; done
 [ -S "$SOCK" ] || { echo "FAIL: socket never appeared"; tail -20 "$E2E/mcp.$LABEL.log"; exit 1; }
 
-call() { curl -s --unix-socket "$SOCK" "${H[@]}" -H "mcp-session-id: $SID" \
+call() { curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -H "mcp-session-id: $SID" \
            -X POST http://localhost/mcp -d "$1" | grep '^data: {' | tail -1; }
 
-curl -s --unix-socket "$SOCK" "${H[@]}" -X POST http://localhost/mcp -D "$E2E/h.$LABEL" -o /dev/null \
+curl -s --unix-socket "$SOCK" "${H[@]}" "${E2E_AUTH[@]}" -X POST http://localhost/mcp -D "$E2E/h.$LABEL" -o /dev/null \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}'
 SID=$(grep -i '^mcp-session-id:' "$E2E/h.$LABEL" | tr -d '\r' | cut -d' ' -f2)
 call '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null

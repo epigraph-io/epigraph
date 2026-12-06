@@ -188,6 +188,30 @@
 //! claim to move, the dry run runs no trial and its effects are empty.
 //!
 //! Workflow lineages are not walked (their moves stay an operator act).
+//!
+//! # Narrowing (migration 396, backlog c83619e4)
+//!
+//! [`narrow_claims`] is the inverse act: a PERSON takes their OWN claims
+//! back from public to their group (`to: group`), or from a team to their
+//! home group (`to: private`). The definer (`epigraph_narrow_claims`) admits
+//! it only when the act removes no current reader (`readers_losing = 0`) or
+//! when it falls inside the undo window of the caller's own publicize or
+//! share of those claims, and nobody outside the narrower audience has built
+//! on them since (R8); every other narrowing is refused with `SHR11` and stays
+//! an operator act (`docs/tenancy/share-with-team.md` section 4.5). The
+//! claim-derived rows follow the claim through the propagation trigger; the
+//! definer re-meets the edges on the claims' evidence, never widening one.
+//!
+//! Nothing is refolded after it. For `to: group` (public to the owning group)
+//! a cached belief, scoped fold or Beta track built for the wider audience
+//! admits only what that audience reads, so it leaks nothing to the narrower
+//! one. (It may under-use evidence the narrower audience could now admit; the
+//! claim's next ordinary recompute folds it.) `to: private` (team to home) is
+//! not a pure narrowing of every row: the home group's readers need not be a
+//! subset of the team's, so a team-stamped row the claim carries home that the
+//! person did not write (a teammate's evidence or trace, a fold over them)
+//! becomes readable to a home reader outside the team
+//! (`docs/tenancy/share-with-team.md` section 4.5).
 
 use std::collections::{HashMap, HashSet};
 
@@ -196,6 +220,7 @@ use epigraph_db::{
     ClaimRepository, DbError, EdgeRepository, EvidenceRepository, ScopedBeliefRepository,
     VisibilityActOutcome,
 };
+pub use epigraph_db::{NarrowOutcome, NarrowTo};
 use uuid::Uuid;
 
 use crate::edge_factor;
@@ -267,6 +292,24 @@ pub async fn share_claims_with_team(
     )
     .await?;
     Ok(outcomes)
+}
+
+/// `narrow_claims` (migration 396): the caller's own claims back to their
+/// group (`NarrowTo::Group`) or to its home group (`NarrowTo::Private`), on
+/// the caller's stamped transaction. See the module doc, "Narrowing".
+///
+/// # Errors
+/// [`VisibilityActError::Db`] for every refusal (nothing changed): `SHR11`
+/// when current readers would lose the claim outside the undo window, `SHR13`
+/// when it was built on inside it, and the act's other refusals. The caller
+/// must drop the transaction on any error.
+pub async fn narrow_claims(
+    conn: &mut sqlx::PgConnection,
+    claim_ids: &[Uuid],
+    to: NarrowTo,
+    reason: &str,
+) -> Result<Vec<NarrowOutcome>, VisibilityActError> {
+    Ok(ClaimRepository::narrow_conn(conn, claim_ids, to, reason).await?)
 }
 
 /// The `ds_combined_beliefs` keys of each of `claim_ids` the caller reads,

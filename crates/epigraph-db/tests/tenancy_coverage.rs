@@ -201,8 +201,8 @@ async fn every_columns_tier_registry_row_has_both_not_null_columns(pool: PgPool)
 /// `counterfactual_scenarios`, `experiments`, `learning_events`,
 /// `match_candidates`. All nine are seeded into `tenancy_exempt` by migration
 /// 069. Migration 240 covers `behavioral_executions` (backlog 88cf603b), so
-/// eight remain, and migration 272 registers one more
-/// (`bug_report_intake_marks`). The plan's own three-row seed (claim_themes /
+/// eight remain, migration 272 registers one more
+/// (`bug_report_intake_marks`) and migration 395 another (`claim_withdrawals`). The plan's own three-row seed (claim_themes /
 /// agents / jobs) is found by NEITHER generator and would have left this test red on its first run with
 /// nine violations; 069 seeds twelve rows for that reason.
 #[sqlx::test(migrations = "../../migrations")]
@@ -391,8 +391,8 @@ async fn tenancy_exempt_rows_state_a_residual(pool: PgPool) {
 /// registry to the generated protected set and seeded twelve rows. The
 /// harvester tables were covered by migrations 173 and 347 and carried no row
 /// (354 dropped them), migration 240 covers `behavioral_executions` (backlog 88cf603b) and
-/// drops its row, and migration 272 adds `bug_report_intake_marks` (backlog
-/// e690866c). `the_generated_exemptions_are_exactly_the_measured` sees only
+/// drops its row, migration 272 adds `bug_report_intake_marks` (backlog
+/// e690866c), and migration 395 adds `claim_withdrawals` (backlog 83f392fd). `the_generated_exemptions_are_exactly_the_measured` sees only
 /// generator-found tables, so without this pin a row for any OTHER table would pass
 /// every test. Adding one is a diff to this constant, which a reviewer reads.
 #[sqlx::test(migrations = "../../migrations")]
@@ -401,12 +401,19 @@ async fn the_registry_is_exactly_the_measured_rows(pool: PgPool) {
         "agents",
         "alt_set_decisions",
         "alternative_set",
+        // Migration 386 (backlog d67397eb): the belief recompute queue, a
+        // trigger-written, maintenance-drained work queue with a `claim_id`
+        // and no tenancy columns.
+        "belief_recompute_queue",
         // Migration 272 (backlog e690866c): the bug-report intake marker, a
         // definer-only ledger with a `claim_id` and no tenancy columns.
         "bug_report_intake_marks",
         "claim_encryption",
         "claim_themes",
         "claim_version_encryption",
+        // Migration 395 (backlog 83f392fd): the operator withdrawal record, a
+        // maintenance-only ledger with a `claim_id` and no tenancy columns.
+        "claim_withdrawals",
         "counterfactual_scenarios",
         "experiments",
         "jobs",
@@ -425,7 +432,8 @@ async fn the_registry_is_exactly_the_measured_rows(pool: PgPool) {
 
 /// The relations the generators find but 062 did not widen are exactly the
 /// nine 069 seeds, less `behavioral_executions`, which migration 240 covers,
-/// plus `bug_report_intake_marks`, which migration 272 registers. Pinned so
+/// plus `bug_report_intake_marks`, which migration 272 registers, and
+/// `claim_withdrawals`, which migration 395 registers. Pinned so
 /// that "add a table, add an exemption" cannot become the reflex: a NEW unlisted exemption is a diff to this constant, which a
 /// reviewer reads.
 #[sqlx::test(migrations = "../../migrations")]
@@ -433,10 +441,16 @@ async fn the_generated_exemptions_are_exactly_the_measured(pool: PgPool) {
     const GENERATED_EXEMPT: &[&str] = &[
         "alt_set_decisions",
         "alternative_set",
+        // Migration 386 (backlog d67397eb): the belief recompute queue, a
+        // trigger-written, maintenance-drained work queue with a `claim_id`
+        // and no tenancy columns.
+        "belief_recompute_queue",
         // Migration 272 (backlog e690866c), registered there with its residual.
         "bug_report_intake_marks",
         "claim_encryption",
         "claim_version_encryption",
+        // Migration 395 (backlog 83f392fd), registered there with its residual.
+        "claim_withdrawals",
         "counterfactual_scenarios",
         "experiments",
         "learning_events",
@@ -789,9 +803,10 @@ async fn migration_068_and_069_apply_twice(pool: PgPool) {
         "the 069 seed must not double on replay"
     );
     assert_eq!(
-        exempt, 12,
+        exempt, 14,
         "069 seeds twelve rows, 173 covers the two tables it once registered, 240 \
-         covers behavioral_executions and 272 registers bug_report_intake_marks; a new \
+         covers behavioral_executions, 272 registers bug_report_intake_marks, 386 \
+         belief_recompute_queue and 395 registers claim_withdrawals; a new \
          tenancy_exempt row anywhere is a visible diff to this number and to \
          the_registry_is_exactly_the_measured_rows"
     );

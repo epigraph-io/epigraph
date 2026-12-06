@@ -760,6 +760,39 @@ impl EvidenceRepository {
         .await?)
     }
 
+    /// The id of an evidence row on `claim_id` whose body hashes to
+    /// `content_hash`, as `viewer` may read it: the row a [`Self::create`]
+    /// refused as a same-tenancy duplicate ([`DbError::DuplicateKey`]) stands
+    /// for, for a writer that files the same body again and wants the stored
+    /// row rather than the refusal (backlog 6e68279f: the experiment loop's
+    /// second analysis of one result). The oldest such row; `None` when the
+    /// viewer reads none.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the statement fails.
+    pub async fn id_by_content_on_claim<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        content_hash: &[u8],
+    ) -> Result<Option<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT ev.id FROM evidence ev \
+              WHERE ev.claim_id = $1 AND ev.content_hash = $2 \
+                /* {VISIBILITY:ev} */ \
+              ORDER BY ev.created_at, ev.id \
+              LIMIT 1",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(claim_id)
+            .bind(content_hash);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?)
+    }
+
     /// The answer a same-tenancy duplicate gets: the `DbError` a unique
     /// violation maps to, so callers see what they saw under 001's key.
     fn duplicate() -> DbError {

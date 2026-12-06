@@ -25,11 +25,15 @@
 //!   [`STRUCTURAL_RELATIONSHIPS`] (lowercase canonical strings; `supersedes`
 //!   is intentionally excluded — it has dedicated semantics in
 //!   `supersede_claim`). The structural set (`cites`, `qualifies`,
-//!   `EQUIVALENT_TO`, `shifted_to`) is kept separate because its members map
+//!   `SAME_MEANING_AS`, `shifted_to`) is kept separate because its members map
 //!   to `RestrictionKind::Neutral` by design — belief-wiring already no-ops on
 //!   Neutral, so accepting them here just lets citation/provenance links,
-//!   scope caveats, equivalences and temporal successions be created
+//!   scope caveats, identity links and temporal successions be created
 //!   MCP-natively without a doomed detour through the raw HTTP edges route.
+//!   The legacy `EQUIVALENT_TO` spelling of the identity link (and every other
+//!   spelling of `equivalent_to`) is refused by name with
+//!   `epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN`, which
+//!   names both choices (backlog c64875db).
 //! - idempotent on `(source, target, relationship)` — and for the SYMMETRIC
 //!   relationships (`contradicts`, `corroborates`, see
 //!   [`SYMMETRIC_RELATIONSHIPS`]) on the UNORDERED pair, so filing one in both
@@ -60,7 +64,10 @@ use crate::types::{LinkEpistemicBelief, LinkEpistemicParams, LinkEpistemicRespon
 
 use epigraph_core::ClaimId;
 use epigraph_db::{ClaimRepository, EdgeRepository, EventRepository, MassFunctionRepository};
-use epigraph_engine::edge_factor::{auto_wire_edge_if_epistemic, EdgeFactorOutcome};
+use epigraph_engine::contradiction_guard::{ContradictionDecision, PartialContradictionRisk};
+use epigraph_engine::edge_factor::{
+    auto_wire_edge_if_epistemic_with, EdgeFactorOutcome, TargetRefold,
+};
 
 /// Allowed epistemic relationship strings — the engine's non-neutral relations
 /// **minus `supersedes`**, as lowercase canonical strings (matching the
@@ -116,15 +123,23 @@ fn is_epistemic_relationship(s: &str) -> bool {
 /// `get_neighborhood` returns every relationship unfiltered, so a claim's
 /// qualifiers already travel with it there.
 ///
-/// `EQUIVALENT_TO` (backlog f07e9624) is the belief-neutral EQUIVALENCE link:
-/// the two claims say the same thing and BOTH stay current. It is stored in
-/// that exact upper-case spelling, as the HTTP edges route stores it, and must
-/// stay so: the `edges_auto_factor` trigger maps `same_as` and the lower-case
-/// `equivalent_to` to an `evidential_support` BP factor, and has no row for
-/// `EQUIVALENT_TO`. `canonical_relationship` folds only the four case-folded
-/// relationships, so this spelling reaches the allow-list unchanged. Whether
-/// the two spellings should become one relationship is an operator ruling and
-/// is not decided here.
+/// `SAME_MEANING_AS` (backlog c64875db; first written as `EQUIVALENT_TO`,
+/// backlog f07e9624) is the belief-neutral IDENTITY link: the two claims say
+/// the same thing and BOTH stay current. It is stored in that exact upper-case
+/// spelling, as the HTTP edges route stores it: the `edges_auto_factor` trigger
+/// has no row for it, while it maps `same_as` and the lower-case
+/// `equivalent_to` to an `evidential_support` BP factor. `canonical_relationship`
+/// folds only the four case-folded relationships, so this spelling reaches the
+/// allow-list unchanged. It is directional (absent from
+/// [`SYMMETRIC_RELATIONSHIPS`]).
+///
+/// The legacy `EQUIVALENT_TO` differed from the evidential `equivalent_to`
+/// only by case, so it is no longer written: this tool refuses every spelling
+/// of `equivalent_to` with `EQUIVALENT_TO_NOT_WRITTEN`, which points at
+/// `SAME_MEANING_AS` (here) and at the evidential `equivalent_to` (HTTP
+/// `POST /api/v1/edges` only: in this tool it would report
+/// `structural_relationship` while the trigger mints a factor). Existing
+/// `EQUIVALENT_TO` rows are not modified.
 ///
 /// `shifted_to` (backlog 3e52ecff) is TEMPORAL SUCCESSION: `A shifted_to B`
 /// says B's value replaced A's ("the ceiling shifted from 400/s to 900/s" is
@@ -135,8 +150,12 @@ fn is_epistemic_relationship(s: &str) -> bool {
 /// 358's `edges_shifted_to_pair_uniq` refuses the reversal as well as a
 /// duplicate (the designed `epigraph_db::SHIFTED_TO_PAIR_REFUSAL`, which
 /// `internal_error` passes through as written).
-pub const STRUCTURAL_RELATIONSHIPS: &[&str] =
-    &["cites", "qualifies", "EQUIVALENT_TO", "shifted_to"];
+pub const STRUCTURAL_RELATIONSHIPS: &[&str] = &[
+    "cites",
+    "qualifies",
+    epigraph_core::edge::relationships::SAME_MEANING_AS,
+    "shifted_to",
+];
 
 fn is_structural_relationship(s: &str) -> bool {
     STRUCTURAL_RELATIONSHIPS.contains(&s)
@@ -186,45 +205,61 @@ fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpErro
     )]))
 }
 
-pub async fn link_epistemic(
-    server: &EpiGraphMcpFull,
-    viewer: &epigraph_db::visibility::Viewer,
-    params: LinkEpistemicParams,
-    auth: Option<&epigraph_auth::AuthContext>,
-) -> Result<CallToolResult, McpError> {
-    do_link_epistemic(server, viewer, params, auth).await
+/// One `link_epistemic`-family request that passed [`check_link_request`]:
+/// both ids parsed, the relationship in its stored spelling and on the
+/// allow-list, no self-loop, no reserved property key.
+#[derive(Debug, Clone)]
+pub struct CheckedLink {
+    pub source_id: uuid::Uuid,
+    pub target_id: uuid::Uuid,
+    /// The stored spelling (`canonical_relationship`), already allow-listed.
+    pub relationship: String,
+    pub properties: Option<serde_json::Value>,
 }
 
-/// Core logic factored out so integration tests can call it directly without
-/// round-tripping through the rmcp dispatch layer (mirrors
-/// `do_link_hierarchical`).
-pub async fn do_link_epistemic(
-    server: &EpiGraphMcpFull,
-    viewer: &epigraph_db::visibility::Viewer,
-    mut params: LinkEpistemicParams,
-    auth: Option<&epigraph_auth::AuthContext>,
-) -> Result<CallToolResult, McpError> {
-    let source_id = parse_uuid(&params.source_claim_id)?;
+/// THE static checks of an epistemic link, shared by `link_epistemic` and
+/// `batch_link_epistemic` (backlog 2ab4d695) so the two tools cannot accept
+/// different relationships, spellings or properties. Nothing is read or
+/// written: a refusal here is an `invalid_params` with the same text from
+/// either tool.
+pub fn check_link_request(
+    source_claim_id: &str,
+    target_claim_id: &str,
+    relationship: &str,
+    properties: Option<serde_json::Value>,
+) -> Result<CheckedLink, McpError> {
+    let source_id = parse_uuid(source_claim_id)?;
     // One stored spelling (backlog 3ce5e00c): a case-folded relationship
     // (`supports`, `contradicts`, `corroborates`, `refutes`) is accepted in any
     // ASCII case, as its HTTP twin accepts it, and handled from here on in the
     // lower-case canonical spelling the allow-list below names. Every other
     // relationship is left as sent and still matched exactly.
-    params.relationship =
-        epigraph_core::edge::relationships::canonical_relationship(&params.relationship)
-            .to_string();
-    let target_id = parse_uuid(&params.target_claim_id)?;
+    let relationship =
+        epigraph_core::edge::relationships::canonical_relationship(relationship).to_string();
+    let target_id = parse_uuid(target_claim_id)?;
+
+    // The authorship record is the act's alone (backlog 5fb527c4): refused by
+    // name and code, in any spelling but the lower-case `authored`, before the
+    // allow-list (which does not hold it either) can answer it generically.
+    if let Some(reason) = epigraph_db::authored_act_only_refusal(&relationship) {
+        return Err(invalid_params(reason));
+    }
 
     // Tight allow-list — lowercase canonical epistemic relations, plus the
-    // separate structural set (`cites`, `qualifies`, `EQUIVALENT_TO`,
+    // separate structural set (`cites`, `qualifies`, `SAME_MEANING_AS`,
     // `shifted_to`; see STRUCTURAL_RELATIONSHIPS doc comment for why it isn't
     // folded into EPISTEMIC_RELATIONSHIPS).
-    if !is_epistemic_relationship(&params.relationship)
-        && !is_structural_relationship(&params.relationship)
-    {
+    if !is_epistemic_relationship(&relationship) && !is_structural_relationship(&relationship) {
+        // Every spelling of the equivalence name, by name and with both
+        // choices (backlog c64875db), before anything is read or written.
+        if relationship.eq_ignore_ascii_case(epigraph_core::edge::relationships::EQUIVALENT_TO) {
+            return Err(invalid_params(
+                epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN,
+            ));
+        }
         return Err(invalid_params(format!(
             "invalid relationship '{}'. Valid epistemic types: {}. Valid structural types: {}",
-            params.relationship,
+            relationship,
             EPISTEMIC_RELATIONSHIPS.join(", "),
             STRUCTURAL_RELATIONSHIPS.join(", "),
         )));
@@ -240,13 +275,400 @@ pub async fn do_link_epistemic(
     // The keys only an act or the document ingest writes (backlog 3676c459):
     // refused with the HTTP edges route's text before anything is read or
     // written, as `patch_edge` refuses them.
-    if let Some(reason) = params
-        .properties
+    if let Some(reason) = properties
         .as_ref()
         .and_then(epigraph_db::reserved_edge_property_refusal)
     {
         return Err(invalid_params(reason));
     }
+
+    Ok(CheckedLink {
+        source_id,
+        target_id,
+        relationship,
+        properties,
+    })
+}
+
+/// Whether `relationship` (already through [`check_link_request`]) is one of
+/// the symmetric relationships whose two orderings are one edge.
+pub fn is_symmetric_link(relationship: &str) -> bool {
+    is_symmetric_relationship(relationship)
+}
+
+/// EPIGRAPH_CONTRADICT_COMPOUND_GUARD (backlog b4c2fc2f): a `contradicts` /
+/// `refutes` edge onto a target whose text asserts several things and that
+/// nobody has decomposed would dispute all of them at once. Decided after
+/// the not-found checks (on the text this caller could read, so it answers
+/// nothing about a hidden claim) and before any write. `refuse` refuses with
+/// nothing written; `warn` returns the risk, which the caller reports and,
+/// once the edge commits, logs.
+pub(crate) async fn screen_compound_target(
+    server: &EpiGraphMcpFull,
+    conn: &mut sqlx::PgConnection,
+    link: &CheckedLink,
+    target_content: &str,
+    writer: &'static str,
+    actor_id: uuid::Uuid,
+) -> Result<Option<PartialContradictionRisk>, McpError> {
+    match epigraph_engine::contradiction_guard::decide(
+        conn,
+        &link.relationship,
+        link.target_id,
+        target_content,
+        server.contradict_compound_guard,
+        writer,
+        Some(actor_id),
+    )
+    .await
+    .map_err(internal_error)?
+    {
+        ContradictionDecision::Unaffected => Ok(None),
+        ContradictionDecision::Warn(risk) => Ok(Some(risk)),
+        ContradictionDecision::Refuse(risk) => Err(McpError {
+            code: rmcp::model::ErrorCode::INVALID_PARAMS,
+            message: std::borrow::Cow::from(risk.refusal(link.target_id)),
+            data: Some(risk.refusal_data(link.target_id)),
+        }),
+    }
+}
+
+/// The edge row a link landed on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UpsertedLink {
+    pub edge_id: uuid::Uuid,
+    pub was_created: bool,
+    /// The endpoints AS STORED on the surviving row. They differ from the
+    /// caller's `(source, target)` in exactly one case — a symmetric dedup
+    /// hit against the reverse direction — and the belief wiring must follow
+    /// the row, not the caller: the BBA is keyed on `edge_id`, so
+    /// materializing the caller's direction onto a row recording the opposite
+    /// one would attach a factor the row does not describe.
+    pub wire_source: uuid::Uuid,
+    pub wire_target: uuid::Uuid,
+}
+
+/// Write (or find) the edge of one checked link on the caller's transaction.
+///
+/// Symmetric relationships (`contradicts`, `corroborates`) dedup in BOTH
+/// directions, so the two call orders collapse to ONE row; everything else
+/// keeps the directional `(source, target, relationship)` idempotency.
+/// See `SYMMETRIC_RELATIONSHIPS`.
+///
+/// Either arm attests the edge it INSERTS with this server's key
+/// (R-49/R-50); a dedup hit returns the existing edge unchanged.
+pub(crate) async fn upsert_link_edge(
+    conn: &mut sqlx::PgConnection,
+    edge_key: epigraph_db::repos::EdgeSigningKey<'_>,
+    link: &CheckedLink,
+) -> Result<UpsertedLink, McpError> {
+    let edge_key = Some(edge_key);
+    if is_symmetric_relationship(&link.relationship) {
+        let upsert = EdgeRepository::create_symmetric_if_absent_oriented_signed_conn(
+            conn,
+            edge_key,
+            link.source_id,
+            link.target_id,
+            &link.relationship,
+            link.properties.clone().unwrap_or(serde_json::json!({})),
+        )
+        .await
+        .map_err(internal_error)?;
+        Ok(UpsertedLink {
+            edge_id: upsert.edge_id,
+            was_created: upsert.was_created,
+            wire_source: upsert.source_id,
+            wire_target: upsert.target_id,
+        })
+    } else {
+        let (edge_row, was_created) = EdgeRepository::create_if_not_exists_signed_conn(
+            conn,
+            edge_key,
+            link.source_id,
+            "claim",
+            link.target_id,
+            "claim",
+            &link.relationship,
+            link.properties.clone(),
+            None,
+            None,
+        )
+        .await
+        .map_err(internal_error)?;
+        Ok(UpsertedLink {
+            edge_id: edge_row.id,
+            was_created,
+            wire_source: link.source_id,
+            wire_target: link.target_id,
+        })
+    }
+}
+
+/// What the belief wiring of one link did.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LinkWire {
+    pub belief_wired: bool,
+    /// Why `belief_wired` is false; `None` when it is true.
+    pub reason: Option<&'static str>,
+    /// Under [`TargetRefold::Deferred`]: the wire stored a BBA the target's
+    /// cache must still be refolded over, which the caller owes before COMMIT.
+    pub refold_due: bool,
+}
+
+/// Wire one link's edge into the target's belief, best-effort, inside a
+/// SAVEPOINT of the caller's transaction.
+///
+/// Belief wiring fires whenever no BBA has ever been materialized for this
+/// edge yet — NOT simply on first creation. An edge can be written durably
+/// while its source is "factorless" (no belief interval); if the source
+/// later acquires belief and the SAME edge is re-asserted, `was_created`
+/// is `false` on that call but the wake-up must still fire (backlog claim
+/// 8ef5cf61-7382-43a4-85cb-565d76ba3f06). `auto_wire_edge_if_epistemic`
+/// itself resolves the "already wired?" check (via
+/// `MassFunctionRepository::exists_for_edge`) and is a no-op once a
+/// BBA exists for this edge_id, so it's safe to attempt on every call.
+///
+/// The BBA is attributed to the SOURCE claim's agent_id ("A's author asserts
+/// A SUPPORTS B"), NOT the caller — exactly as the HTTP wrapper
+/// `trigger_edge_ds_recomputation` does. Resolved here via a runtime query
+/// (no `query!` macro → zero .sqlx offline-data churn).
+///
+/// THE BELIEF WIRING STAYS BEST-EFFORT, and it does so inside a SAVEPOINT, not
+/// by swallowing an error in this transaction. `claim_frames` and
+/// `mass_functions` take their tenancy from the TARGET claim, so an epistemic
+/// edge into a claim this agent's group cannot write is refused at the wiring.
+/// Unsavepointed, that refusal would abort the edge's transaction and turn
+/// COMMIT into a silent ROLLBACK. The savepoint is committed only when a BBA
+/// was actually materialized (`Wired`) and rolled back on every other
+/// outcome, so `belief_wired` and the committed state cannot disagree.
+pub(crate) async fn wire_link_belief(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    edge: &UpsertedLink,
+    relationship: &str,
+    refold: TargetRefold,
+) -> Result<LinkWire, McpError> {
+    use sqlx::Acquire as _;
+    let UpsertedLink {
+        edge_id,
+        was_created,
+        wire_source,
+        wire_target,
+    } = *edge;
+    // Overwritten below when the wire is attempted. It stays this when the
+    // source's author cannot be resolved and the wire is skipped. Defensive:
+    // `claims.agent_id` is NOT NULL and both endpoints were viewer-checked
+    // by the caller, so the visibility-spliced author read finds no row only
+    // when the source is removed or hidden concurrently.
+    let mut wire = LinkWire {
+        belief_wired: false,
+        reason: Some("source_author_unresolved"),
+        refold_due: false,
+    };
+    let source_agent_id: Option<uuid::Uuid> = {
+        // PR-09: an authorship oracle over a uuid that derives from caller
+        // input — it names the `agents.id` behind any claim. Filtered rather
+        // than exempted; `fetch_optional` already handles "no row", so an
+        // invisible source simply skips the best-effort belief recompute.
+        //
+        // Bound on `wire_source`, NOT the caller's `source_id`: after a
+        // symmetric dedup hit the surviving row records the reverse
+        // orientation, and the BBA is keyed on that row's `edge_id`. Attributing
+        // it to the caller's direction would name an author the row does not
+        // describe. Both endpoints were viewer-checked by the caller, so
+        // following the row cannot widen what this read can see.
+        let sql = viewer.splice(
+            "SELECT c.agent_id FROM claims c \
+                 WHERE c.id = $1 /* {VISIBILITY:c} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar(&sql).bind(wire_source);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        q.fetch_optional(&mut *conn).await.map_err(internal_error)?
+    };
+
+    let Some(agent_id) = source_agent_id else {
+        return Ok(wire);
+    };
+    // Best-effort: a wiring error must not lose the durable edge.
+    // `belief_wired` is true ONLY when the engine actually materialized
+    // a BBA (`Wired`). The other outcomes (SourceFactorless / Vacuous /
+    // NonEpistemic / already-wired / None-on-error) move no belief, so we
+    // honestly report `belief_wired=false`.
+    //
+    // The wiring writes `claim_frames`, `mass_functions` and an
+    // `UPDATE claims` on the TARGET. Those tables are CLAIM-DERIVED, so
+    // migration 074/070 fill their tenancy from the TARGET claim and the
+    // `WITH CHECK` asks about the target's group, not the caller's and not
+    // the source author's (which is what the BBA is ATTRIBUTED to, a
+    // different question). An epistemic edge into another group's claim
+    // therefore moves no belief. `tools/ds.rs` and `tools/claims.rs`
+    // (`update_with_evidence`) carry the same residual, and
+    // `epigraph-db/tests/tool_write_tables_require_a_stamp.rs` pins the pair.
+    //
+    // Backlog 0a996437: `auto_wire_edge_if_epistemic` answers `None` for
+    // three different reasons (edge out of force, edge already wired, a
+    // refused or failed wiring). Read the first two here, in the engine's
+    // own order and with its `was_created` short-cut, under a savepoint
+    // that is rolled back, so `belief_wired_reason` can name them. A failed
+    // read leaves both unknown, which reports `refused_or_failed`.
+    // `edge_retracted` is defensive: the edge was just looked up or written
+    // in force on this transaction, so it reads false only under a
+    // concurrent retraction. Under READ COMMITTED a concurrent wire of the
+    // same edge between this probe and the engine's read reports
+    // `refused_or_failed` rather than `already_wired` (cosmetic).
+    let (in_force, already_wired) = {
+        let mut probe = (&mut *conn).begin().await.map_err(internal_error)?;
+        let in_force = EdgeRepository::is_in_force(&mut *probe, edge_id).await.ok();
+        let already_wired = if was_created {
+            Some(false)
+        } else {
+            MassFunctionRepository::exists_for_edge(&mut *probe, viewer, edge_id)
+                .await
+                .ok()
+        };
+        probe.rollback().await.map_err(internal_error)?;
+        (in_force, already_wired)
+    };
+    let mut sp = (&mut *conn).begin().await.map_err(internal_error)?;
+    let outcome = auto_wire_edge_if_epistemic_with(
+        &mut sp,
+        viewer,
+        was_created,
+        edge_id,
+        wire_source,
+        "claim",
+        wire_target,
+        "claim",
+        relationship,
+        agent_id,
+        refold,
+    )
+    .await;
+    // Release the savepoint only when a BBA was actually materialized. On
+    // every other outcome it is rolled back, so a partial wiring is never
+    // left behind and the `Wired` verdict and the committed state cannot
+    // disagree.
+    if matches!(outcome, Some(w) if w.outcome == EdgeFactorOutcome::Wired) {
+        sp.commit().await.map_err(internal_error)?;
+        wire.belief_wired = true;
+    } else {
+        sp.rollback().await.map_err(internal_error)?;
+    }
+    wire.refold_due = outcome.is_some_and(|w| w.refold_due);
+    wire.reason = match outcome.map(|w| w.outcome) {
+        Some(EdgeFactorOutcome::Wired) => None,
+        Some(EdgeFactorOutcome::SourceFactorless) => Some("source_has_no_belief"),
+        Some(EdgeFactorOutcome::NonEpistemic) => Some("structural_relationship"),
+        Some(EdgeFactorOutcome::Vacuous) => Some("vacuous_source_mass"),
+        None if in_force == Some(false) => Some("edge_retracted"),
+        None if already_wired == Some(true) => Some("already_wired"),
+        None => Some("refused_or_failed"),
+    };
+    Ok(wire)
+}
+
+/// Emit the durable `edge.added` event of a NEWLY CREATED link edge on the
+/// caller's transaction. It is SAVEPOINT-wrapped inside
+/// `publish_or_log_conn`, so a refused event cannot abort the edge, and it
+/// shares the edge's fate: there is no `edge.added` for an edge that was
+/// rolled back. Actor = the MCP signer agent, the edge's signer (the call's
+/// `tool.invoked` event names the caller instead: `emit_tool_invoked`).
+/// Scoped to genuine creation only — a re-assertion of an existing edge
+/// (including a wake-up wire) must not re-emit `edge.added`.
+pub(crate) async fn announce_link_edge(
+    conn: &mut sqlx::PgConnection,
+    actor_id: uuid::Uuid,
+    edge: &UpsertedLink,
+    relationship: &str,
+) {
+    if !edge.was_created {
+        return;
+    }
+    let _ = EventRepository::publish_or_log_conn(
+        conn,
+        "edge.added",
+        Some(actor_id),
+        &serde_json::json!({
+            "edge_id": edge.edge_id,
+            "source_type": "claim",
+            "source_id": edge.wire_source,
+            "target_type": "claim",
+            "target_id": edge.wire_target,
+            "relationship": relationship,
+        }),
+    )
+    .await;
+}
+
+/// Best-effort readback of a claim's cached DS columns — the ones the
+/// recompute wrote (belief / plausibility / pignistic_prob). NOT the unframed
+/// `belief_query::get_belief`, which reads `truth_value` and so would NOT
+/// reflect the wire.
+///
+/// Inside the transaction, before COMMIT, and under a SAVEPOINT because the
+/// failure is swallowed: this read sees exactly what the wiring wrote, and a
+/// failed read cannot abort the edge.
+pub(crate) async fn read_target_belief(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: uuid::Uuid,
+) -> Result<Option<LinkEpistemicBelief>, McpError> {
+    use sqlx::Acquire as _;
+    let mut sp = (&mut *conn).begin().await.map_err(internal_error)?;
+    let read =
+        ClaimRepository::get_belief_columns(&mut *sp, viewer, ClaimId::from_uuid(claim_id)).await;
+    sp.rollback().await.map_err(internal_error)?;
+    Ok(match read {
+        Ok(Some(cols)) => match (cols.belief, cols.plausibility, cols.pignistic_prob) {
+            (Some(belief), Some(plausibility), Some(pignistic_prob)) => Some(LinkEpistemicBelief {
+                belief,
+                plausibility,
+                pignistic_prob,
+            }),
+            // Claim with no BBA yet → NULL DS columns → belief not reportable.
+            _ => None,
+        },
+        // Missing row: belief not reportable.
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(
+                target = %claim_id,
+                error = ?e,
+                "link_epistemic: target belief readback failed (non-fatal)"
+            );
+            None
+        }
+    })
+}
+
+pub async fn link_epistemic(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: LinkEpistemicParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<CallToolResult, McpError> {
+    do_link_epistemic(server, viewer, params, auth).await
+}
+
+/// Core logic factored out so integration tests can call it directly without
+/// round-tripping through the rmcp dispatch layer (mirrors
+/// `do_link_hierarchical`).
+pub async fn do_link_epistemic(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: LinkEpistemicParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<CallToolResult, McpError> {
+    let link = check_link_request(
+        &params.source_claim_id,
+        &params.target_claim_id,
+        &params.relationship,
+        params.properties,
+    )?;
+    let (source_id, target_id) = (link.source_id, link.target_id);
 
     // ONE TRANSACTION, STAMPED FROM THE WRITE IDENTITY (the caller over HTTP, the server's own agent on stdio; batch H-b D1). The existence
     // reads, the edge, the belief wiring, the `edge.added` event and the belief
@@ -261,17 +683,6 @@ pub async fn do_link_epistemic(
     // the orphan `edges_privacy` policy that R3 drops. The existence reads on the
     // pool could not see a group-private endpoint at all, so that population never
     // reached the INSERT. Both halves move.
-    //
-    // THE BELIEF WIRING STAYS BEST-EFFORT, and it does so inside a SAVEPOINT, not
-    // by swallowing an error in this transaction. `claim_frames` and
-    // `mass_functions` take their tenancy from the TARGET claim, so an epistemic
-    // edge into a claim this agent's group cannot write is refused at the wiring.
-    // Unsavepointed, that refusal would abort the edge's transaction and turn
-    // COMMIT into a silent ROLLBACK. The edge lands on the production schema
-    // today, so that would be a regression there. The savepoint is committed only
-    // when a BBA was actually materialized (`Wired`) and rolled back on every
-    // other outcome. That keeps the old contract: `belief_wired` and the committed
-    // state cannot disagree.
     //
     // THE STAMP IS THE WRITE IDENTITY's (`EpiGraphMcpFull::write_identity`), as for every other MCP write. An
     // endpoint in another agent's private group is refused loudly by the edge's
@@ -305,282 +716,37 @@ pub async fn do_link_epistemic(
         )));
     };
 
-    // EPIGRAPH_CONTRADICT_COMPOUND_GUARD (backlog b4c2fc2f): a `contradicts` /
-    // `refutes` edge onto a target whose text asserts several things and that
-    // nobody has decomposed would dispute all of them at once. Decided after
-    // the not-found checks above (on the text this caller could read, so it
-    // answers nothing about a hidden claim) and before any write. `refuse`
-    // refuses with nothing written; `warn` writes the edge, reports the risk
-    // and, once the edge commits, logs the caller.
-    let partial_contradiction_risk = match epigraph_engine::contradiction_guard::decide(
+    let partial_contradiction_risk = screen_compound_target(
+        server,
         &mut tx,
-        &params.relationship,
-        target_id,
+        &link,
         &target_claim.content,
-        server.contradict_compound_guard,
         "link_epistemic",
-        Some(actor_id),
+        actor_id,
     )
-    .await
-    .map_err(internal_error)?
-    {
-        epigraph_engine::contradiction_guard::ContradictionDecision::Unaffected => None,
-        epigraph_engine::contradiction_guard::ContradictionDecision::Warn(risk) => Some(risk),
-        epigraph_engine::contradiction_guard::ContradictionDecision::Refuse(risk) => {
-            return Err(McpError {
-                code: rmcp::model::ErrorCode::INVALID_PARAMS,
-                message: std::borrow::Cow::from(risk.refusal(target_id)),
-                data: Some(risk.refusal_data(target_id)),
-            });
-        }
-    };
+    .await?;
 
-    // Symmetric relationships (`contradicts`, `corroborates`) dedup in BOTH
-    // directions, so the two call orders collapse to ONE row; everything else
-    // keeps the directional `(source, target, relationship)` idempotency.
-    // See `SYMMETRIC_RELATIONSHIPS`.
-    //
-    // `wire_source` / `wire_target` are the endpoints AS STORED on the
-    // surviving row. They differ from the caller's `(source_id, target_id)`
-    // in exactly one case — a symmetric dedup hit against the reverse
-    // direction — and the belief wiring below must follow the row, not the
-    // caller: the BBA is keyed on `edge_id`, so materializing the caller's
-    // direction onto a row recording the opposite one would attach a factor
-    // the row does not describe.
-    //
-    // Either arm attests the edge it INSERTS with this server's key
-    // (R-49/R-50); a dedup hit returns the existing edge unchanged.
-    let edge_key = Some(server.edge_signing_key().await?);
-    let (edge_id, was_created, wire_source, wire_target) =
-        if is_symmetric_relationship(&params.relationship) {
-            let upsert = EdgeRepository::create_symmetric_if_absent_oriented_signed_conn(
-                &mut tx,
-                edge_key,
-                source_id,
-                target_id,
-                &params.relationship,
-                params.properties.clone().unwrap_or(serde_json::json!({})),
-            )
-            .await
-            .map_err(internal_error)?;
-            (
-                upsert.edge_id,
-                upsert.was_created,
-                upsert.source_id,
-                upsert.target_id,
-            )
-        } else {
-            let (edge_row, was_created) = EdgeRepository::create_if_not_exists_signed_conn(
-                &mut tx,
-                edge_key,
-                source_id,
-                "claim",
-                target_id,
-                "claim",
-                &params.relationship,
-                params.properties.clone(),
-                None,
-                None,
-            )
-            .await
-            .map_err(internal_error)?;
-            (edge_row.id, was_created, source_id, target_id)
-        };
+    let edge_key = server.edge_signing_key().await?;
+    let edge = upsert_link_edge(&mut tx, edge_key, &link).await?;
+    let wire = wire_link_belief(
+        &mut tx,
+        viewer,
+        &edge,
+        &link.relationship,
+        TargetRefold::Immediate,
+    )
+    .await?;
+    announce_link_edge(&mut tx, actor_id, &edge, &link.relationship).await;
 
-    // Belief wiring fires whenever no BBA has ever been materialized for this
-    // edge yet — NOT simply on first creation. An edge can be written durably
-    // while its source is "factorless" (no belief interval); if the source
-    // later acquires belief and the SAME edge is re-asserted, `was_created`
-    // is `false` on that call but the wake-up must still fire (backlog claim
-    // 8ef5cf61-7382-43a4-85cb-565d76ba3f06). `auto_wire_edge_if_epistemic`
-    // itself resolves the "already wired?" check (via
-    // `MassFunctionRepository::exists_for_edge`) and is a no-op once a
-    // BBA exists for this edge_id, so it's safe to attempt on every call.
-    //
-    // The BBA is attributed to the SOURCE claim's agent_id ("A's author asserts
-    // A SUPPORTS B"), NOT the caller — exactly as the HTTP wrapper
-    // `trigger_edge_ds_recomputation` does. Resolved here via a runtime query
-    // (no `query!` macro → zero .sqlx offline-data churn).
-    let mut belief_wired = false;
-    // Overwritten below when the wire is attempted. It stays this when the
-    // source's author cannot be resolved and the wire is skipped. Defensive:
-    // `claims.agent_id` is NOT NULL and both endpoints were viewer-checked
-    // above, so the visibility-spliced author read finds no row only when the
-    // source is removed or hidden concurrently.
-    let mut belief_wired_reason: Option<&'static str> = Some("source_author_unresolved");
-    let source_agent_id: Option<uuid::Uuid> = {
-        // PR-09: an authorship oracle over a uuid that derives from caller
-        // input — it names the `agents.id` behind any claim. Filtered rather
-        // than exempted; `fetch_optional` already handles "no row", so an
-        // invisible source simply skips the best-effort belief recompute.
-        //
-        // Bound on `wire_source`, NOT the caller's `source_id`: after a
-        // symmetric dedup hit the surviving row records the reverse
-        // orientation, and the BBA is keyed on that row's `edge_id`. Attributing
-        // it to the caller's direction would name an author the row does not
-        // describe. Both endpoints were viewer-checked above, so following the
-        // row cannot widen what this read can see.
-        let sql = viewer.splice(
-            "SELECT c.agent_id FROM claims c \
-                 WHERE c.id = $1 /* {VISIBILITY:c} */",
-            2,
-        );
-        let mut q = sqlx::query_scalar(&sql).bind(wire_source);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        q.fetch_optional(&mut *tx).await.map_err(internal_error)?
-    };
-
-    if let Some(agent_id) = source_agent_id {
-        // Best-effort: a wiring error must not lose the durable edge.
-        // `belief_wired` is true ONLY when the engine actually materialized
-        // a BBA and recomputed the target (`Wired`). The other outcomes
-        // (SourceFactorless / Vacuous / NonEpistemic / already-wired / None-on-error)
-        // move no belief, so we honestly report `belief_wired=false`.
-        //
-        // The wiring writes `claim_frames`, `mass_functions` and an
-        // `UPDATE claims` on the TARGET. Those tables are CLAIM-DERIVED, so
-        // migration 074/070 fill their tenancy from the TARGET claim and the
-        // `WITH CHECK` asks about the target's group, not the caller's and not
-        // the source author's (which is what the BBA is ATTRIBUTED to, a
-        // different question). An epistemic edge into another group's claim
-        // therefore moves no belief. `tools/ds.rs` and `tools/claims.rs`
-        // (`update_with_evidence`) carry the same residual, and
-        // `epigraph-db/tests/tool_write_tables_require_a_stamp.rs` pins the pair.
-        use sqlx::Acquire as _;
-        // Backlog 0a996437: `auto_wire_edge_if_epistemic` answers `None` for
-        // three different reasons (edge out of force, edge already wired, a
-        // refused or failed wiring). Read the first two here, in the engine's
-        // own order and with its `was_created` short-cut, under a savepoint
-        // that is rolled back, so `belief_wired_reason` can name them. A failed
-        // read leaves both unknown, which reports `refused_or_failed`.
-        // `edge_retracted` is defensive: the edge was just looked up or written
-        // in force on this transaction, so it reads false only under a
-        // concurrent retraction. Under READ COMMITTED a concurrent wire of the
-        // same edge between this probe and the engine's read reports
-        // `refused_or_failed` rather than `already_wired` (cosmetic).
-        let (in_force, already_wired) = {
-            let mut probe = tx.begin().await.map_err(internal_error)?;
-            let in_force = EdgeRepository::is_in_force(&mut *probe, edge_id).await.ok();
-            let already_wired = if was_created {
-                Some(false)
-            } else {
-                MassFunctionRepository::exists_for_edge(&mut *probe, viewer, edge_id)
-                    .await
-                    .ok()
-            };
-            probe.rollback().await.map_err(internal_error)?;
-            (in_force, already_wired)
-        };
-        let mut sp = tx.begin().await.map_err(internal_error)?;
-        let outcome = auto_wire_edge_if_epistemic(
-            &mut sp,
-            viewer,
-            was_created,
-            edge_id,
-            wire_source,
-            "claim",
-            wire_target,
-            "claim",
-            &params.relationship,
-            agent_id,
-        )
-        .await;
-        // Release the savepoint only when a BBA was actually materialized. On
-        // every other outcome it is rolled back, so a partial wiring is never
-        // left behind and the `Wired` verdict and the committed state cannot
-        // disagree.
-        if matches!(outcome, Some(EdgeFactorOutcome::Wired)) {
-            sp.commit().await.map_err(internal_error)?;
-            belief_wired = true;
-        } else {
-            sp.rollback().await.map_err(internal_error)?;
-        }
-        belief_wired_reason = match outcome {
-            Some(EdgeFactorOutcome::Wired) => None,
-            Some(EdgeFactorOutcome::SourceFactorless) => Some("source_has_no_belief"),
-            Some(EdgeFactorOutcome::NonEpistemic) => Some("structural_relationship"),
-            Some(EdgeFactorOutcome::Vacuous) => Some("vacuous_source_mass"),
-            None if in_force == Some(false) => Some("edge_retracted"),
-            None if already_wired == Some(true) => Some("already_wired"),
-            None => Some("refused_or_failed"),
-        };
-    }
-
-    if was_created {
-        // Emit the durable `edge.added` event on the SAME transaction. It is
-        // SAVEPOINT-wrapped inside `publish_or_log_conn`, so a refused event
-        // cannot abort the edge, and it shares the edge's fate: there is no
-        // `edge.added` for an edge that was rolled back. Actor = the MCP
-        // signer agent, the edge's signer (the call's `tool.invoked` event
-        // names the caller instead: `emit_tool_invoked`).
-        // Scoped to genuine creation only — a re-assertion of an existing edge
-        // (including a wake-up wire) must not re-emit `edge.added`.
-        let _ = EventRepository::publish_or_log_conn(
-            &mut tx,
-            "edge.added",
-            Some(actor_id),
-            &serde_json::json!({
-                "edge_id": edge_id,
-                "source_type": "claim",
-                "source_id": wire_source,
-                "target_type": "claim",
-                "target_id": wire_target,
-                "relationship": params.relationship,
-            }),
-        )
-        .await;
-    }
-
-    // Best-effort readback of the target's cached DS columns — the ones the
-    // recompute wrote (belief / plausibility / pignistic_prob). NOT the unframed
-    // `belief_query::get_belief`, which reads `truth_value` and so would NOT
-    // reflect the wire.
-    //
     // Keyed on `wire_target`, the claim the recompute actually touched, which
     // on a reverse symmetric dedup hit is the caller's SOURCE. The response
     // echoes it as `belief_target_claim_id` so the caller never has to guess
     // which claim the interval belongs to.
-    //
-    // Inside the transaction, before COMMIT, and under a SAVEPOINT because the
-    // failure is swallowed: this read sees exactly what the wiring above wrote,
-    // and a failed read cannot abort the edge.
-    let target_belief = {
-        use sqlx::Acquire as _;
-        let mut sp = tx.begin().await.map_err(internal_error)?;
-        let read =
-            ClaimRepository::get_belief_columns(&mut *sp, viewer, ClaimId::from_uuid(wire_target))
-                .await;
-        sp.rollback().await.map_err(internal_error)?;
-        match read {
-            Ok(Some(cols)) => match (cols.belief, cols.plausibility, cols.pignistic_prob) {
-                (Some(belief), Some(plausibility), Some(pignistic_prob)) => {
-                    Some(LinkEpistemicBelief {
-                        belief,
-                        plausibility,
-                        pignistic_prob,
-                    })
-                }
-                // Claim with no BBA yet → NULL DS columns → belief not reportable.
-                _ => None,
-            },
-            // Missing row: belief not reportable.
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(
-                    target = %wire_target,
-                    error = ?e,
-                    "link_epistemic: target belief readback failed (non-fatal)"
-                );
-                None
-            }
-        }
-    };
+    let target_belief = read_target_belief(&mut tx, viewer, edge.wire_target).await?;
 
     // Migration 120 (D8): a re-assertion of another writer's edge returns THEIR
     // edge, which this session can neither patch, retract nor delete. Say so.
-    let owned_by_caller = EdgeRepository::owned_by_session(&mut *tx, edge_id)
+    let owned_by_caller = EdgeRepository::owned_by_session(&mut *tx, edge.edge_id)
         .await
         .map_err(internal_error)?;
 
@@ -591,13 +757,13 @@ pub async fn do_link_epistemic(
     }
 
     success_json(&LinkEpistemicResponse {
-        edge_id: edge_id.to_string(),
-        was_created,
+        edge_id: edge.edge_id.to_string(),
+        was_created: edge.was_created,
         owned_by_caller,
-        relationship: params.relationship,
-        belief_wired,
-        belief_wired_reason,
-        belief_target_claim_id: wire_target.to_string(),
+        relationship: link.relationship,
+        belief_wired: wire.belief_wired,
+        belief_wired_reason: wire.reason,
+        belief_target_claim_id: edge.wire_target.to_string(),
         target_belief,
         partial_contradiction_risk,
     })
@@ -751,6 +917,41 @@ mod tests {
             "lower-case canonical spelling only"
         );
         assert!(epigraph_db::PAIR_UNIQUE_RELATIONSHIPS.contains(&"shifted_to"));
+    }
+
+    /// `SAME_MEANING_AS` is the belief-neutral IDENTITY link (backlog
+    /// c64875db): accepted through the structural set, never the epistemic
+    /// one, directional, and in its one upper-case spelling. No spelling of
+    /// `equivalent_to` is accepted here: the legacy upper-case one is refused
+    /// by name, and the lower-case evidential one belongs to the HTTP route.
+    #[test]
+    fn same_meaning_as_is_structural_directional_and_maps_to_neutral() {
+        let profile = RestrictionProfile::scientific();
+        assert!(
+            is_structural_relationship("SAME_MEANING_AS"),
+            "'SAME_MEANING_AS' must be accepted via STRUCTURAL_RELATIONSHIPS"
+        );
+        assert!(!is_epistemic_relationship("SAME_MEANING_AS"));
+        assert!(
+            matches!(
+                restriction_kind_with_profile("SAME_MEANING_AS", &profile),
+                RestrictionKind::Neutral
+            ),
+            "'SAME_MEANING_AS' must map to RestrictionKind::Neutral"
+        );
+        assert!(
+            !is_symmetric_relationship("SAME_MEANING_AS"),
+            "'A SAME_MEANING_AS B' is written as its own directional edge"
+        );
+        for other in ["same_meaning_as", "Same_Meaning_As"] {
+            assert!(!is_structural_relationship(other), "one spelling: {other}");
+        }
+        for equivalence in ["EQUIVALENT_TO", "equivalent_to", "Equivalent_To"] {
+            assert!(
+                !is_structural_relationship(equivalence) && !is_epistemic_relationship(equivalence),
+                "'{equivalence}' must not be accepted by link_epistemic"
+            );
+        }
     }
 
     /// Pin the polarity split from the spec §4 table: the five positive

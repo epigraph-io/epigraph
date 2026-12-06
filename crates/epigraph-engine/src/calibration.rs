@@ -597,7 +597,26 @@ impl CalibrationConfig {
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────────
+/// The `mass_functions.evidence_type` a number an AGENT supplies is stored
+/// under (backlog 331f7e57): `submit_claim` / `memorize` confidence,
+/// `update_with_evidence` strength (and the novelty gate's corroboration),
+/// `report_workflow_outcome` quality.
+///
+/// It is a canonical `[evidence_type_weights]` key, not an alias of
+/// `testimonial`: [`canonical_evidence_type`] rewrites an alias to its target,
+/// which would erase the one marker that tells these rows apart from cited
+/// testimony. Its shipped weight equals `testimonial`'s. The type the agent
+/// DECLARED stays on its evidence row as a description of what it cited, and
+/// no longer chooses the weight of the agent's own number.
+pub const AGENT_ASSESSMENT_EVIDENCE_TYPE: &str = "agent_assessment";
+
+/// The served weight of [`AGENT_ASSESSMENT_EVIDENCE_TYPE`]: what a writer
+/// stores as an agent-number BBA's `source_strength` (the fold's fallback; the
+/// fold itself resolves the key).
+#[must_use]
+pub fn agent_assessment_weight() -> f64 {
+    CalibrationConfig::cached().get_evidence_type_weight(AGENT_ASSESSMENT_EVIDENCE_TYPE)
+}
 
 /// [`CalibrationConfig::canonical_evidence_type`] against the process-wide
 /// calibration ([`CalibrationConfig::cached`]), for writers that hold no
@@ -642,6 +661,8 @@ pub fn check_stored_evidence_type_len(stored: Option<&str>) -> Result<(), usize>
     Ok(())
 }
 
+// ── Tests ───────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,6 +690,46 @@ mod tests {
         assert!(
             (cfg.default_journal_reliability - 0.78).abs() < f64::EPSILON,
             "default_journal_reliability should be 0.78"
+        );
+    }
+
+    /// Backlog 331f7e57: agent-supplied numbers are stored under their own
+    /// canonical key, weighted as testimony. It must be a weights key in its
+    /// own right (an alias would be canonicalised away to `testimonial`), and
+    /// the shipped file and the compiled-in copy must agree.
+    #[test]
+    fn agent_assessment_is_a_canonical_key_weighted_as_testimony() {
+        for (what, cfg) in [
+            ("calibration.toml", load_config()),
+            ("embedded", CalibrationConfig::embedded()),
+        ] {
+            let w = cfg
+                .evidence_type_weights
+                .get(AGENT_ASSESSMENT_EVIDENCE_TYPE)
+                .copied()
+                .unwrap_or_else(|| panic!("{what}: no [evidence_type_weights] agent_assessment"));
+            let testimonial = cfg.evidence_type_weights["testimonial"];
+            assert!(
+                (w - testimonial).abs() < f64::EPSILON,
+                "{what}: agent_assessment {w} must equal testimonial {testimonial}"
+            );
+            assert_eq!(
+                cfg.canonical_evidence_type(AGENT_ASSESSMENT_EVIDENCE_TYPE)
+                    .as_deref(),
+                Some(AGENT_ASSESSMENT_EVIDENCE_TYPE),
+                "{what}: the stored key must survive canonicalisation"
+            );
+            assert!(
+                !cfg.evidence_type_aliases
+                    .contains_key(AGENT_ASSESSMENT_EVIDENCE_TYPE),
+                "{what}: agent_assessment must not be an alias"
+            );
+        }
+        assert!(
+            (agent_assessment_weight()
+                - CalibrationConfig::cached().evidence_type_weights["testimonial"])
+                .abs()
+                < f64::EPSILON
         );
     }
 

@@ -46,7 +46,8 @@ const NEI: f64 = 0.1;
 
 /// The intra-source row seeded before the update: m(TRUE).
 const INTRA_MASS: f64 = 0.6;
-/// The writers' own evidence: m(TRUE) = confidence × weight.
+/// The writers' own evidence: m(TRUE) = confidence (the type weight is the
+/// fold's discount, applied once).
 const CONFIDENCE: f64 = 0.5;
 
 /// Parameters in force for one run.

@@ -115,7 +115,6 @@ fn leaf_doc(ids: &mut Ids, spec: &LeafSpec<'_>) -> LeafLevel {
                 label: format!("synthetic claim {i}"),
                 x: 0.0,
                 y: 0.0,
-                truth_value: Some(0.5),
             })
         })
         .collect();
@@ -181,7 +180,6 @@ fn leaf_doc(ids: &mut Ids, spec: &LeafSpec<'_>) -> LeafLevel {
             label: "synthetic claim added".into(),
             x: 0.0,
             y: 0.0,
-            truth_value: Some(0.5),
         }));
         edges.push(edge(agents[0], id, "asserts", FlowBasis::None, 0));
         edges.push(edge(

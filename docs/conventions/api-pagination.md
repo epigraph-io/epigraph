@@ -19,6 +19,17 @@ A new endpoint reads both with `routes/pagination.rs::PageParams`:
 `position()` decodes `after`, answering a 400 `ValidationError` on field
 `after` for a token it cannot decode.
 
+Some existing endpoints keep their own query structs but take their page size
+from `PageParams::limit` with their own bounds: `routes/claims.rs` (20, max
+100; `/claims/needing-embeddings` 100, max 500), `routes/claims_query.rs` (20,
+max 100) and `routes/graph_layout.rs` (`/graph/links` 50, max 200;
+`/graph/themes/layout` 200, max 200).
+`crates/epigraph-api/tests/page_limit_adoption_ratchet.rs` fails if one of
+these files bounds a limit locally again with `.clamp(`, `.min(`, `.max(`,
+`cmp::min(` or `cmp::max(` in an expression that mentions `limit`. It does not
+catch a bound on a variable bound elsewhere, such as
+`if let Some(l) = q.limit { l.clamp(..) }`.
+
 An endpoint may also take filters, for example a time window or a claim id.
 A filter can only narrow the set a page is cut from, never widen it.
 

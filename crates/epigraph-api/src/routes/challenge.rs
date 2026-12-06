@@ -4,6 +4,8 @@
 //! GET  /api/v1/claims/:id/challenges - List challenges for a claim
 //! POST /api/v1/challenges/:id/resolve - Set a challenge's resolution status
 //!      (the challenged claim's owner; protected)
+//! POST /api/v1/challenges/:id/withdraw - Withdraw an unresolved challenge
+//!      (its challenger; protected)
 //!
 //! Challenges allow agents to dispute existing claims with counter-evidence.
 //! This is a core epistemic mechanism: truth must be contestable to be trustworthy.
@@ -685,6 +687,139 @@ pub async fn resolve_challenge(
         .ok_or_else(not_found)?;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the resolution: {e}"),
+    })?;
+    Ok(Json(ChallengeResolutionResponse {
+        challenge_id: row.id,
+        claim_id: row.claim_id,
+        state: row.state,
+        resolved_by: row.resolved_by,
+        resolved_at: row.resolved_at,
+        resolution_details: row.resolution_details,
+    }))
+}
+
+// =============================================================================
+// WITHDRAWAL (migration 170's withdrawal rule)
+// =============================================================================
+
+/// The refusal for a caller that did not file the challenge.
+#[cfg(feature = "db")]
+const WITHDRAW_NOT_CHALLENGER: &str = "only the challenger withdraws its own challenge; \
+     nothing was written";
+
+/// The refusal for a challenge the claim's owner has already settled.
+#[cfg(feature = "db")]
+const WITHDRAW_SETTLED: &str = "this challenge is settled (accepted or rejected) and its \
+     verdict stands; only a pending or under_review challenge is withdrawn; nothing was written";
+
+/// Withdraw a challenge the caller filed
+///
+/// POST /api/v1/challenges/:id/withdraw
+///
+/// The HTTP twin of the MCP `withdraw_challenge` tool. Requires `claims:write`
+/// (the scope that files a challenge); takes no body. One transaction stamped
+/// with the caller's viewer reads the challenge through the viewer, then sets
+/// `state = 'withdrawn'` by plain UPDATE (`ChallengeRepository::
+/// withdraw_as_challenger`), the one change of a challenge's resolution columns
+/// migration 170's guard leaves an application session:
+///
+/// * only the CHALLENGER withdraws (`challenger_id` is the caller); another
+///   writer of the row's group, the claim's owner included, is refused;
+/// * only a `pending` or `under_review` challenge is withdrawn; a settled
+///   (`accepted` / `rejected`) one keeps its verdict;
+/// * `resolved_by`, `resolved_at` and `resolution_details` are unchanged;
+/// * withdrawing a challenge the caller already withdrew changes nothing and
+///   answers 200;
+/// * a challenge the caller cannot read (its claim is hidden from it) answers
+///   exactly as a nonexistent id: the same 404 and body.
+///
+/// The challenger and state checks are made by name before the UPDATE; 170's
+/// guard makes them again against the session principal.
+///
+/// # Errors
+///
+/// - 401: missing or invalid bearer token (middleware)
+/// - 403: no `claims:write`, an elevated (read-only) request, a caller that is
+///   not the challenger, or a challenger that no longer writes the
+///   challenge's owning group
+/// - 404: the challenge does not exist or the caller cannot read it
+/// - 409: the challenge is settled
+#[cfg(feature = "db")]
+pub async fn withdraw_challenge(
+    ViewerExtractor(viewer): ViewerExtractor,
+    crate::middleware::bearer::RequireScopeWrite(_auth): crate::middleware::bearer::RequireScopeWrite,
+    State(state): State<AppState>,
+    Path(challenge_id): Path<Uuid>,
+) -> Result<Json<ChallengeResolutionResponse>, ApiError> {
+    use epigraph_db::repos::challenge::ChallengeWithdrawal;
+
+    // Nothing before the read depends on the challenge, so none of it tells a
+    // hidden challenge from a missing one.
+    let Some(caller) = viewer.principal() else {
+        return Err(ApiError::Forbidden {
+            reason: "withdrawing a challenge needs an authenticated challenger".to_string(),
+        });
+    };
+
+    let not_found = || ApiError::NotFound {
+        entity: "Challenge".to_string(),
+        id: challenge_id.to_string(),
+    };
+    let forbidden = |reason: &str| ApiError::Forbidden {
+        reason: reason.to_string(),
+    };
+    let mut tx = state.write_as(&viewer, "withdraw_challenge").await?;
+    // One read decides "not found" for a missing id and for a challenge whose
+    // claim the caller cannot read alike.
+    let row = epigraph_db::ChallengeRepository::get(&mut *tx, &viewer, challenge_id)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to read the challenge: {e}"),
+        })?
+        .ok_or_else(not_found)?;
+    match ChallengeWithdrawal::decide(row.challenger_id, &row.state, caller) {
+        ChallengeWithdrawal::NotChallenger => return Err(forbidden(WITHDRAW_NOT_CHALLENGER)),
+        ChallengeWithdrawal::Settled => {
+            return Err(ApiError::Conflict {
+                reason: WITHDRAW_SETTLED.to_string(),
+            })
+        }
+        ChallengeWithdrawal::AlreadyWithdrawn => {}
+        ChallengeWithdrawal::Withdraw => {
+            let withdrawn = epigraph_db::ChallengeRepository::withdraw_as_challenger(
+                &mut *tx,
+                &viewer,
+                challenge_id,
+            )
+            .await
+            .map_err(|e| match sqlstate(&e).as_deref() {
+                // 170's guard (CR07): the session principal is not the
+                // challenger, or the row is no longer unresolved.
+                Some("42501") => forbidden(WITHDRAW_NOT_CHALLENGER),
+                _ => ApiError::InternalError {
+                    message: format!("Failed to withdraw the challenge: {e}"),
+                },
+            })?;
+            if !withdrawn {
+                // Readable, the caller's own, unresolved when read, and no row
+                // matched: the challenger no longer writes the row's owning
+                // group, or the claim's owner settled it in between.
+                return Err(forbidden(
+                    "the challenge was not withdrawn: either the challenger no longer writes \
+                     the challenge's owning group, or it was settled meanwhile; nothing was \
+                     written",
+                ));
+            }
+        }
+    }
+    let row = epigraph_db::ChallengeRepository::get(&mut *tx, &viewer, challenge_id)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to read the withdrawn challenge: {e}"),
+        })?
+        .ok_or_else(not_found)?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the withdrawal: {e}"),
     })?;
     Ok(Json(ChallengeResolutionResponse {
         challenge_id: row.id,

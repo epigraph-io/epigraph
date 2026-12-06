@@ -31,7 +31,6 @@
 #[cfg(all(test, not(feature = "db")))]
 mod malformed_input_tests {
     use crate::middleware::bearer::test_auth_with_scopes;
-    use crate::routes::batch::batch_create_claims;
     use crate::routes::challenge::submit_challenge;
     use crate::routes::rag::rag_context;
     use crate::routes::submit::submit_packet;
@@ -60,14 +59,6 @@ mod malformed_input_tests {
         let state = AppState::new(ApiConfig::default());
         Router::new()
             .route("/api/v1/claims/:id/challenge", post(submit_challenge))
-            .with_state(state)
-    }
-
-    /// Create a direct router for the batch endpoint (no auth middleware).
-    fn batch_router() -> Router {
-        let state = AppState::new(ApiConfig::default());
-        Router::new()
-            .route("/api/v1/claims/batch", post(batch_create_claims))
             .with_state(state)
     }
 
@@ -401,60 +392,6 @@ mod malformed_input_tests {
             StatusCode::BAD_REQUEST,
             "String 'NaN' cannot be parsed as a number and should return 400"
         );
-    }
-
-    // ====================================================================
-    // 3.1.12 Oversized batch returns 400
-    // ====================================================================
-
-    #[tokio::test]
-    async fn test_oversized_batch_returns_400() {
-        let router = batch_router();
-
-        // 101 claims exceeds MAX_BATCH_SIZE of 100
-        let claims: Vec<serde_json::Value> = (0..101)
-            .map(|i| {
-                serde_json::json!({
-                    "content": format!("Claim number {}", i),
-                    "truth_value": 0.5
-                })
-            })
-            .collect();
-
-        let body = serde_json::json!({ "claims": claims });
-        let request = post_json("/api/v1/claims/batch", &body);
-        let response = router.oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "Batch with 101 items should exceed MAX_BATCH_SIZE and return 400"
-        );
-    }
-
-    // ====================================================================
-    // 3.1.13 Empty batch returns 200 (not 400)
-    // ====================================================================
-
-    #[tokio::test]
-    async fn test_empty_batch_returns_200() {
-        let router = batch_router();
-
-        let body = serde_json::json!({ "claims": [] });
-        let request = post_json("/api/v1/claims/batch", &body);
-        let response = router.oneshot(request).await.unwrap();
-
-        // Empty batch is valid per the existing handler behavior:
-        // returns 200 with created=0, failed=0
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "Empty batch is accepted with 200 (created=0, failed=0)"
-        );
-
-        let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let resp: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-        assert_eq!(resp["created"], 0);
-        assert_eq!(resp["failed"], 0);
     }
 
     // ====================================================================
@@ -924,16 +861,6 @@ mod auth_failure_tests {
             ),
             (
                 "POST",
-                "/api/v1/claims/batch",
-                Some(
-                    serde_json::to_string(&serde_json::json!({
-                        "claims": [{ "content": "Test", "truth_value": 0.5 }]
-                    }))
-                    .unwrap(),
-                ),
-            ),
-            (
-                "POST",
                 "/api/v1/webhooks",
                 Some(
                     serde_json::to_string(&serde_json::json!({
@@ -980,7 +907,6 @@ mod auth_failure_tests {
 #[cfg(all(test, not(feature = "db")))]
 mod concurrency_tests {
     use crate::routes::admin::SystemStats;
-    use crate::routes::batch::batch_create_claims;
     use crate::routes::challenge::submit_challenge;
     use crate::routes::rag::RagContextResponse;
     use crate::routes::submit::submit_packet;
@@ -1208,53 +1134,6 @@ mod concurrency_tests {
                  route is no longer anonymous"
             );
         }
-    }
-
-    // ====================================================================
-    // 3.3.5 Concurrent submissions then admin stats shows correct count
-    // ====================================================================
-
-    #[tokio::test]
-    async fn test_concurrent_submissions_then_stats_consistent() {
-        let state = AppState::new(ApiConfig::default());
-
-        // First: submit 5 claims concurrently via batch (direct router, no middleware)
-        let batch_tasks: Vec<_> = (0..5)
-            .map(|i| {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let router = Router::new()
-                        .route("/api/v1/claims/batch", post(batch_create_claims))
-                        .with_state(state);
-
-                    let body = serde_json::json!({
-                        "claims": [{ "content": format!("Concurrent batch {}", i), "truth_value": 0.5 }]
-                    });
-
-                    let request = Request::builder()
-                        .method("POST")
-                        .uri("/api/v1/claims/batch")
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_string(&body).unwrap()))
-                        .unwrap();
-
-                    router.oneshot(request).await.unwrap()
-                })
-            })
-            .collect();
-
-        for task in batch_tasks {
-            let response = task.await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-        }
-
-        // Then: check admin stats reflect the 5 stored claims
-        let store = state.claim_store.read().await;
-        assert_eq!(
-            store.len(),
-            5,
-            "All 5 concurrent batch submissions should be reflected in claim store"
-        );
     }
 }
 

@@ -139,6 +139,10 @@ pub struct SkillResponse {
 /// predicate every claim-vector writer needs. (`learn_convention` writes on
 /// the caller's stamped transaction and embeds through
 /// `AppState::embed_claim_as` instead.)
+///
+/// The embedder is `storing_embedding_service`, never the query accessor: a
+/// process whose provider does not own `claims.embedding` (a mock or Jina
+/// fallback) stores nothing and makes no provider call (backlog 211bd623).
 async fn embed_created_claim(
     state: &AppState,
     pool: &epigraph_db::PgPool,
@@ -146,8 +150,8 @@ async fn embed_created_claim(
     content: &str,
     route: &'static str,
 ) {
-    let Some(embedder) = state.embedding_service() else {
-        tracing::debug!(claim_id = %claim_id, route, "no embedding service; not embedded");
+    let Some(embedder) = state.storing_embedding_service() else {
+        tracing::debug!(claim_id = %claim_id, route, "no embedding service that may store claim vectors; not embedded");
         return;
     };
     let embedding = match embedder.generate(content).await {
@@ -213,6 +217,8 @@ pub async fn learn_convention(
             reason: "Convention content cannot be empty".to_string(),
         });
     }
+    // Refused (400), not clamped, with the other 400s before the transaction.
+    let confidence = epigraph_core::validate_unit_interval("confidence", request.confidence)?;
     // `request.tags` is caller-supplied and is added to the label array below.
     // Refused here, with the other 400s, before the transaction opens.
     epigraph_db::reject_unexpanded_labels(&request.tags).map_err(|e| {
@@ -233,7 +239,6 @@ pub async fn learn_convention(
         });
     };
 
-    let confidence = request.confidence.clamp(0.0, 1.0);
     let agent_id = epigraph_core::AgentId::from_uuid(author);
     let truth = epigraph_core::TruthValue::clamped(confidence);
 

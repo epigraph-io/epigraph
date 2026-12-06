@@ -254,6 +254,11 @@ fn mcp_params_embed(
     if let Some(embed) = embed {
         params["embed"] = json!(embed);
     }
+    // This suite's MCP servers embed every text to ONE fixed vector, so every
+    // goal is a 1.0 match of every other: mint each name as asked rather than
+    // land on another lineage (the goal match, backlog 1e56802f, is pinned in
+    // `epigraph-mcp/tests/ingest_workflow_matches_existing.rs`).
+    params["force_new"] = json!(true);
     serde_json::from_value(params).expect("the tool's parameters")
 }
 

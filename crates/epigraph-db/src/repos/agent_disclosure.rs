@@ -191,6 +191,21 @@ impl AgentDisclosureRepository {
         Ok(rows.into_iter().collect())
     }
 
+    /// The session `conn` is stamped as is privileged: a maintenance session
+    /// or a live elevated viewer, the privileged term migration 309's session
+    /// wrapper passes to the core. The one audience shown an author's
+    /// [`AUTHORED_IDENTITY_KEYS`], on an edge or derived from one.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn session_is_privileged(conn: &mut PgConnection) -> Result<bool, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT public.epigraph_bypass() OR public.epigraph_is_elevated()")
+                .fetch_one(&mut *conn)
+                .await?,
+        )
+    }
+
     /// Remove [`AUTHORED_IDENTITY_KEYS`] from every agent `authored` edge in
     /// `edges`, in place, unless the session is privileged (a maintenance
     /// session or a live elevated viewer: the same privileged term migration
@@ -213,11 +228,7 @@ impl AgentDisclosureRepository {
         {
             return Ok(());
         }
-        let privileged: bool =
-            sqlx::query_scalar("SELECT public.epigraph_bypass() OR public.epigraph_is_elevated()")
-                .fetch_one(&mut *conn)
-                .await?;
-        if privileged {
+        if Self::session_is_privileged(&mut *conn).await? {
             return Ok(());
         }
         for e in edges.iter_mut() {

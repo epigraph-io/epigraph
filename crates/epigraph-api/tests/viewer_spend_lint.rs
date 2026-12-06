@@ -437,6 +437,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "resolve_challenge",
         &["ChallengeRepository::resolve_as_claim_owner"],
     ),
+    // no SQL: `ChallengeWithdrawal::decide` classifies the row the handler
+    // read through its viewer (`ChallengeRepository::get`) against the
+    // caller. The read and the `{WRITABLE}`-spliced withdrawal both take the
+    // viewer.
+    (
+        "challenge.rs",
+        "withdraw_challenge",
+        &["ChallengeWithdrawal::decide"],
+    ),
     // write: claim_visibility.rs (docs/tenancy/claim-visibility-controls.md).
     // The publicize and share handlers hand their viewer to
     // `epigraph_engine::visibility_act` (the act plus the moved claims'
@@ -445,7 +454,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // viewer to `set_default_for`, which spends it on `write_as` and calls 209's
     // setter definer on that stamped transaction; the definer decides whether
     // the caller is the agent or its live operator. `writable_teams` reports
-    // the agent's teams back.
+    // the agent's teams back. The narrow handler (migration 396) spends its
+    // viewer on `write_as` and calls 396's definer on that stamped transaction
+    // through `visibility_act::narrow_claims`; the definer decides whose
+    // claims the caller may narrow.
+    (
+        "claim_visibility.rs",
+        "narrow_claims",
+        &["visibility_act::narrow_claims"],
+    ),
     (
         "claim_visibility.rs",
         "set_default_for",
@@ -906,6 +923,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_signed_conn",
+            "EdgeRepository::create_signed_conn",
             "ExperimentRepository::update_status",
             "ExperimentRepository::update_status",
             "ExperimentResultRepository::get",
@@ -913,6 +931,17 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "MassFunctionRepository::store",
             "sqlx::query_as(INSERT).fetch_one",
         ],
+    ),
+    // stamped / write (backlog 6e68279f): `analyze_result`'s helper filing the
+    // analyzed result as an evidence row on the hypothesis, on the handler's
+    // stamped transaction after its hypothesis gate. The INSERT is decided by
+    // `evidence`'s `WITH CHECK` against the caller's writable set (the row
+    // takes the hypothesis's tenancy); the duplicate lookup receives the
+    // viewer.
+    (
+        "experiment_loop.rs",
+        "file_result_evidence",
+        &["EvidenceRepository::create"],
     ),
     // gated (R-51: `require_hypothesis` reads the body's hypothesis through
     // the viewer and requires it writable) then write: the untenanted
@@ -1375,16 +1404,17 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ("rag.rs", "search_evidence", &["generate_query_embedding"]),
     // no SQL (embeddings, including `generate_walk_query_embedding`, the
     // pageable request's variant that answers 503 instead of the mock when the
-    // service fails) and untenanted (claim_themes). The centroid-dimension
-    // probe's `sqlx::query_scalar` left with the 3072 auto-detect (backlog
-    // c54590e7). The diverse arm's content read left this list when it became
+    // service fails). The centroid-dimension probe's `sqlx::query_scalar` left
+    // with the 3072 auto-detect (backlog c54590e7). The diverse arm's content
+    // read left this list when it became
     // `ClaimRepository::semantic_selected_claims(.., &viewer, ..)` (backlog
-    // 67c905a3).
+    // 67c905a3), and its theme shortlist when it became
+    // `ClaimThemeRepository::find_similar_visible_themes_at_dim(.., &viewer,
+    // ..)` (backlog 408e1f7a).
     (
         "search.rs",
         "semantic_search",
         &[
-            "ClaimThemeRepository::find_similar_themes_at_dim",
             "generate_query_embedding",
             "generate_query_embedding",
             "generate_walk_query_embedding",
@@ -1464,6 +1494,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "db_pool.begin",
         ],
     ),
+    // gated (`write_target_of`, both claims) then write: the retraction act
+    // runs on the caller-stamped transaction, whose row security decides
+    // write authority (as `supersede_act_conn` below); the cascade deferral
+    // (migration 398's `retraction` cause) is recorded on the same transaction
+    // by 117's definer, which checks the act itself (CX03).
+    (
+        "versioning.rs",
+        "retract_claim",
+        &[
+            "ClaimRepository::retract_act_conn",
+            "admin_session_or_deferral",
+        ],
+    ),
     // gated (`write_target_of`) then write. The detached factors SELECT that
     // was registered here only logged a count and is deleted (backlog 79e1f75d).
     // The `claim.superseded` event is one `events` insert on the act's
@@ -1536,6 +1579,18 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::find_hierarchical_by_embedding",
             "WorkflowRepository::search_hierarchical_by_text",
         ],
+    ),
+    // authority: `epigraph_ingest_executor::lineage_name_taken_conn`, on a
+    // transaction stamped from the handler's viewer (`begin_caller_workflow_tx`,
+    // viewed) and rolled back: whether the ingest's canonical_name already
+    // names a lineage (a stamped head lookup and the hidden-rows boolean), so
+    // an ingest that cannot match sends no goal text to the embedder (backlog
+    // 1e56802f). One boolean, reported to nobody; the match itself
+    // (`matching_workflow_conn`) is handed the viewer.
+    (
+        "workflows.rs",
+        "ingest_goal_match",
+        &["epigraph_ingest_executor::lineage_name_taken_conn"],
     ),
     // write: the ingest runs AS THE CALLER, on a transaction stamped from the
     // handler's viewer (`begin_caller_workflow_tx`, viewed), as do the
@@ -1612,7 +1667,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // A handler that passes `&viewer` to one of these counts that call as
     // viewed, so each helper's own body is measured and reviewed here.
     //
-    // claims.rs::create_claim_core (POST /claims, /claims/batch). untenanted:
+    // claims.rs::create_claim_core (POST /claims). untenanted:
     // the CALLER's own LIVE role in the group it asks to encrypt into
     // (the authenticated id, never the body; asked on a `read_as` connection
     // stamped from this viewer, backlog f712db53), then that group's current key epoch,

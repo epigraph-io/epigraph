@@ -1,5 +1,5 @@
-//! The atom evidence fold reads the belief profile's lens tiers (addendum
-//! §3.1, SPEC §3.3 "Lens context").
+//! The atom evidence fold reads the belief profile's lens tiers: the lens
+//! context a read runs under discounts each row by its evidence type.
 //!
 //! The atom fold reads rows of several frames at once, so each row folds
 //! under the lens of its context with its OWN frame's tier

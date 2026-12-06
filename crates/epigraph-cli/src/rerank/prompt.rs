@@ -244,6 +244,37 @@ mod tests {
         );
     }
 
+    /// ba25c292: the protocol's §3 decision rule carries the thresholds the
+    /// operator ratified on 2026-11-30, and no placeholder is left. The
+    /// protocol forbids changing them once a sweep's results have been seen,
+    /// so a failure here means "write `prompts_v2.md`", not "edit v1".
+    #[test]
+    fn adjudication_protocol_carries_the_ratified_thresholds() {
+        const PROTOCOL: &str = include_str!("../../../../tests/cross_source/prompts_v1.md");
+        assert!(
+            PROTOCOL.starts_with(
+                "# Cross-source verifier adjudication protocol, v1\n\nStatus: **RATIFIED 2026-11-30**"
+            ),
+            "the protocol's status must read RATIFIED 2026-11-30"
+        );
+        assert!(
+            !PROTOCOL.contains("<operator>"),
+            "a §3 threshold is still an `<operator>` placeholder"
+        );
+        for pinned in [
+            "`T_SUPPORT` = `0.85`",
+            "`T_CONTRA` = `0.80`",
+            "`N_MIN` = `100`",
+            "`T_REFUTE` = `0.65`",
+            "`N_REJECT_AUDIT` = `50`",
+        ] {
+            assert!(
+                PROTOCOL.contains(pinned),
+                "§3 must carry the ratified threshold {pinned}"
+            );
+        }
+    }
+
     #[test]
     fn test_build_prompt_contains_pairs() {
         let pairs = vec![

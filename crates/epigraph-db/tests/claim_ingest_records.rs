@@ -71,6 +71,16 @@ async fn hand_asserts(pool: &PgPool, paper: Uuid, claim: Uuid) {
     .expect("unmarked asserts");
 }
 
+/// Declare the ingest record's writer on `tx` (migration 399), for a fixture
+/// that hand-writes a record.
+async fn declare_record(tx: &mut sqlx::PgConnection) {
+    sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+        .bind(epigraph_db::INGEST_RECORD_SETTING)
+        .execute(&mut *tx)
+        .await
+        .expect("declare the ingest record's writer");
+}
+
 async fn record(pool: &PgPool, paper: Uuid, claim: Uuid, by: Uuid, created: bool) -> bool {
     let mut conn = pool.acquire().await.expect("conn");
     ClaimIngestRepository::record_signed_conn(
@@ -218,6 +228,10 @@ async fn only_an_ingest_written_record_on_an_ingest_written_assertion_is_read(po
     // assertion.
     let p1 = paper(&pool, "10.9999/record-mark-1").await;
     asserts(&pool, p1, claim, filer).await;
+    // A record no ingest wrote stands in for one from before migration 399
+    // (which admits the record's keys only to its writer's declaration).
+    let mut tx = pool.begin().await.expect("begin");
+    declare_record(&mut tx).await;
     sqlx::query(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
                             properties) \
@@ -230,9 +244,10 @@ async fn only_an_ingest_written_record_on_an_ingest_written_assertion_is_read(po
         "created_claim": true,
         "tool": "ingest_document",
     }))
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .expect("a hand-written record");
+    tx.commit().await.expect("commit");
     // The walk's record on a hand-written assertion.
     let p2 = paper(&pool, "10.9999/record-mark-2").await;
     hand_asserts(&pool, p2, claim).await;
@@ -370,6 +385,10 @@ async fn an_unmarked_record_never_stops_the_ingesters_own(pool: PgPool) {
     let p = paper(&pool, "10.9999/record-unmarked").await;
     let public = fixture::public_viewer(&pool).await;
     asserts(&pool, p, claim, filer).await;
+    // A record no ingest wrote stands in for one from before migration 399
+    // (which admits the record's keys only to its writer's declaration).
+    let mut tx = pool.begin().await.expect("begin");
+    declare_record(&mut tx).await;
     sqlx::query(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
                             properties) \
@@ -382,9 +401,10 @@ async fn an_unmarked_record_never_stops_the_ingesters_own(pool: PgPool) {
         "created_claim": true,
         "tool": "ingest_document",
     }))
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .expect("an unmarked record");
+    tx.commit().await.expect("commit");
     assert_eq!(
         read(&pool, &public, claim).await,
         (vec![], None),

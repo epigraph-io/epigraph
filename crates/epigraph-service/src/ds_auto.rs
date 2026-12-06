@@ -120,6 +120,9 @@ pub enum RepointedFrom {
 pub struct BatchDsEntry {
     pub claim_id: Uuid,
     pub confidence: f64,
+    /// Stored as the row's `source_strength`: the fold's discount when
+    /// `evidence_type` is absent or not calibrated. It never scales the stored
+    /// mass (backlog 331f7e57).
     pub weight: f64,
     /// Canonical evidence-type tag from the extraction plan, stored on the BBA
     /// so `effective_source_strength` (global) and the frame function
@@ -129,6 +132,50 @@ pub struct BatchDsEntry {
     /// Declared labeled axis to place this claim on (issue #222). `None` → the
     /// canonical binary `{TRUE, FALSE}` frame, i.e. today's behaviour.
     pub axis: Option<epigraph_ingest::common::plan::PlannedAxis>,
+}
+
+impl BatchDsEntry {
+    /// The entry for an ingest-plan atom (`ingest_document*`, `ingest_workflow`):
+    /// a planned `confidence` under a methodology whose weight modifier is
+    /// `methodology_weight`. The methodology weight is a factor of its own,
+    /// distinct from the evidence-type weight, and this applies it to the atom
+    /// exactly once (backlog 331f7e57):
+    ///
+    /// - typed atom: in the mass, `m = c x w_meth`; the fold then discounts by
+    ///   the calibrated evidence-type weight, so `Bel = c x w_meth x w_type`
+    ///   (two different factors, each applied once).
+    /// - untyped atom: as the fold's discount, `source_strength = w_meth`, with
+    ///   `m = c`, so `Bel = c x w_meth` (never `c x w_meth^2`).
+    ///
+    /// `source_strength` is bounded to `[0, 1]` (a reliability above 1 is not a
+    /// reliability), so the part of a modifier above 1 (deductive, formal
+    /// proof) is in the mass on both arms; the builder caps the mass.
+    #[must_use]
+    pub fn ingest_atom(
+        claim_id: Uuid,
+        confidence: f64,
+        methodology_weight: f64,
+        evidence_type: Option<String>,
+        axis: Option<epigraph_ingest::common::plan::PlannedAxis>,
+    ) -> Self {
+        let confidence = confidence.clamp(0.0, 1.0);
+        let weight = methodology_weight.clamp(0.0, 1.0);
+        // The share of the modifier the fold will NOT apply: all of it for a
+        // typed atom (the fold applies the type weight instead), only the part
+        // above 1 for an untyped one (the fold applies `weight`).
+        let in_mass = if evidence_type.is_some() {
+            methodology_weight
+        } else {
+            methodology_weight.max(1.0)
+        };
+        Self {
+            claim_id,
+            confidence: (confidence * in_mass).clamp(0.0, 1.0),
+            weight,
+            evidence_type,
+            axis,
+        }
+    }
 }
 
 /// Canonical binary frame name.
@@ -252,11 +299,19 @@ pub async fn ensure_axis_frame(
 }
 
 /// Build a simple-support BBA for a binary frame: `m({primary}) =
-/// (confidence*weight).clamp(0.01, 0.99)`, with the remainder on Θ.
+/// confidence.clamp(0.01, 0.99)`, with the remainder on Θ.
+///
+/// The mass is the caller's number as given. The evidence weight is NOT in the
+/// mass: it is applied once, as Shafer's reliability discount, when the fold
+/// resolves the row's `evidence_type` (or, for an untyped row, its stored
+/// `source_strength`) through `effective_source_strength_profiled`. Scaling
+/// the mass by the same weight as well made a single BBA read `Bel = c x w^2`
+/// (backlog 331f7e57: confidence 0.85 as testimony, w = 0.6, read 0.306
+/// instead of 0.51). Rows written before that fix still carry `m = c x w`.
 ///
 /// NOTE (backlog b3d12e2a): an earlier Fix(2) added a fixed `base_against`
 /// opposing-singleton mass to make `Pl(primary) < 1.0`. That was reverted —
-/// it flipped weakly-supported claims (where `confidence*weight < base_against`)
+/// it flipped weakly-supported claims (where the primary mass `< base_against`)
 /// to `contradicted` (regression in `classify_test::high_ignorance_*`), and
 /// nothing consumes the plausibility headroom today. The reported BetP-drop bug
 /// is fixed by the writer discount-authority unification (Fix(1)), not by this
@@ -266,29 +321,28 @@ pub async fn ensure_axis_frame(
 fn build_binary_bba(
     frame: &FrameOfDiscernment,
     confidence: f64,
-    weight: f64,
     supports: bool,
 ) -> Result<MassFunction, String> {
     let idx = usize::from(!supports); // 0=TRUE, 1=FALSE
-    build_bba_on_index(frame, confidence, weight, idx)
+    build_bba_on_index(frame, confidence, idx)
 }
 
-/// Simple-support BBA placing `m({idx}) = confidence*weight`, clamped to the
+/// Simple-support BBA placing `m({idx}) = confidence`, clamped to the
 /// served belief profile's `construction.simple_support_mass_min` /
 /// `simple_support_mass_max` (defaults 0.01 / 0.99), with the remainder on Θ — [`build_binary_bba`] generalized to any hypothesis
 /// index on any frame (issue #222).
 ///
 /// Same mass SHAPE as the binary case, just aimed at the declared label instead
 /// of TRUE/FALSE, so all the discounting and combination behaviour downstream is
-/// unchanged.
+/// unchanged. Takes no weight on purpose: the weight is the fold's discount
+/// (see [`build_binary_bba`]), so a writer cannot put it in the mass too.
 fn build_bba_on_index(
     frame: &FrameOfDiscernment,
     confidence: f64,
-    weight: f64,
     idx: usize,
 ) -> Result<MassFunction, String> {
     let bounds = &epigraph_engine::belief_profile::BeliefProfile::served().construction;
-    let mass = (confidence * weight).clamp(
+    let mass = confidence.clamp(
         bounds.simple_support_mass_min,
         bounds.simple_support_mass_max,
     );
@@ -379,7 +433,9 @@ fn parse_stored_bba(
 pub struct DsAutoInput<'a> {
     /// Belief mass for the supported hypothesis, in `[0, 1]`.
     pub confidence: f64,
-    /// Source-reliability discount applied to the BBA, in `[0, 1]`.
+    /// Source-reliability weight, in `[0, 1]`, stored as the row's
+    /// `source_strength`: the fold's discount when `evidence_type` is absent or
+    /// not calibrated. It never scales the stored mass (backlog 331f7e57).
     pub weight: f64,
     /// Whether the evidence supports (`true`) or opposes (`false`) the claim.
     pub supports: bool,
@@ -586,7 +642,7 @@ pub async fn auto_wire_ds_for_claim(
     let frame = binary_frame()?;
 
     // Build BBA
-    let bba = build_binary_bba(&frame, confidence, weight, supports)?;
+    let bba = build_binary_bba(&frame, confidence, supports)?;
     let masses_json = mass_to_json(&bba)?;
 
     // Assign claim to binary frame (hypothesis_index=0 → TRUE)
@@ -597,11 +653,12 @@ pub async fn auto_wire_ds_for_claim(
     // The canonical key, not the caller's spelling or DB-vocab tag (bc06ec6f).
     let evidence_type = epigraph_engine::calibration::canonical_evidence_type(evidence_type);
 
-    // Store BBA (perspective_id=NULL for auto-wired). source_strength is the
-    // evidence-type reliability weight (used as Shafer's reliability discount
-    // at combination time). Agent confidence is already encoded in the BBA's
-    // mass shape (mass = confidence * weight, clamped); using `confidence`
-    // here would double-discount.
+    // Store BBA (perspective_id=NULL for auto-wired). The mass is the
+    // caller's `confidence`, undiscounted; the evidence weight is applied ONCE,
+    // at the fold, resolved from `evidence_type` (backlog 331f7e57: it used to
+    // be in the mass as well, so one BBA read Bel = c x w^2). source_strength
+    // stores the same weight as the fold's fallback for a type the calibration
+    // does not know.
     let mass_function_id = MassFunctionRepository::store_with_perspective(
         &mut *conn,
         claim_id,
@@ -611,7 +668,7 @@ pub async fn auto_wire_ds_for_claim(
         &masses_json,
         None,
         Some("auto_wire"),
-        Some(weight),             // source_strength = evidence-type reliability
+        Some(weight),             // source_strength = the fold's fallback discount
         evidence_type.as_deref(), // evidence_type (canonical key)
         "unknown", // ds_auto single-evidence path; locality lives on edge_factor (issue #197)
         // The creation's evidence row, when the caller wrote one (issue #197
@@ -811,7 +868,7 @@ pub async fn auto_wire_ds_update_filed_on(
     let store_frame_id = file_on.unwrap_or(frame_id);
 
     // Build BBA for this evidence
-    let bba = build_binary_bba(&frame, confidence, weight, supports)?;
+    let bba = build_binary_bba(&frame, confidence, supports)?;
     let masses_json = mass_to_json(&bba)?;
 
     // Ensure assignment exists
@@ -921,9 +978,11 @@ pub async fn auto_wire_ds_update_filed_on(
     // one row per evidence submission instead of upsert-overwriting on
     // (claim, frame, agent, NULL)). With no evidence row the BBA is the
     // agent's one unscoped row, as before.
-    // source_strength = evidence-type reliability weight (used for Shafer
-    // discount at combination time); agent confidence is already in the
-    // BBA mass shape, storing it here too would double-discount.
+    // The mass is the caller's `confidence`, undiscounted; the evidence
+    // weight is applied ONCE, at the fold below, resolved from
+    // `evidence_type` (backlog 331f7e57: it used to be in the mass as well).
+    // source_strength stores the same weight as the fold's fallback for a
+    // type the calibration does not know.
     // The row id is returned to the caller (backlog b191f198): it is the
     // handle `retract_bba` needs to undo this BBA.
     let mass_function_id = MassFunctionRepository::store_for_evidence(
@@ -935,7 +994,7 @@ pub async fn auto_wire_ds_update_filed_on(
         &masses_json,
         None,
         Some("auto_wire"),
-        Some(weight),                 // source_strength = evidence-type reliability
+        Some(weight),                 // source_strength = the fold's fallback discount
         evidence_type_str.as_deref(), // evidence_type (canonical key)
         "unknown",   // ds_auto evidence path; locality not derived here (issue #197)
         evidence_id, // Phase 3: the FK to the evidence row that produced this BBA (issue #197)
@@ -1258,7 +1317,7 @@ async fn wire_single_batch_entry(
     entry: &BatchDsEntry,
     agent_id: Uuid,
 ) -> Result<(), String> {
-    let bba = build_bba_on_index(frame, entry.confidence, entry.weight, hypothesis_index)?;
+    let bba = build_bba_on_index(frame, entry.confidence, hypothesis_index)?;
     let masses_json = mass_to_json(&bba)?;
 
     let idx_i32 = i32::try_from(hypothesis_index)
@@ -1335,8 +1394,8 @@ mod tests {
     fn binary_builder_is_the_index_builder_at_0_and_1() {
         let frame = binary_frame().expect("binary frame");
         for (supports, idx) in [(true, 0_usize), (false, 1_usize)] {
-            let via_binary = build_binary_bba(&frame, 0.8, 0.9, supports).expect("binary BBA");
-            let via_index = build_bba_on_index(&frame, 0.8, 0.9, idx).expect("indexed BBA");
+            let via_binary = build_binary_bba(&frame, 0.8, supports).expect("binary BBA");
+            let via_index = build_bba_on_index(&frame, 0.8, idx).expect("indexed BBA");
             assert_eq!(
                 mass_to_json(&via_binary).expect("json"),
                 mass_to_json(&via_index).expect("json"),
@@ -1350,8 +1409,8 @@ mod tests {
     #[test]
     fn axis_bba_places_mass_on_the_declared_index() {
         let frame = potency_frame();
-        let bba = build_bba_on_index(&frame, 0.8, 0.9, 2).expect("BBA on 'moderate'");
-        let expected = (0.8_f64 * 0.9).clamp(0.01, 0.99);
+        let bba = build_bba_on_index(&frame, 0.72, 2).expect("BBA on 'moderate'");
+        let expected = 0.72_f64;
 
         let on_moderate = bba.mass_of(&FocalElement::positive(BTreeSet::from([2_usize])));
         assert!(
@@ -1377,7 +1436,7 @@ mod tests {
     #[test]
     fn measures_at_the_declared_index_differ_from_index_zero() {
         let frame = potency_frame();
-        let bba = build_bba_on_index(&frame, 0.9, 1.0, 2).expect("BBA on 'moderate'");
+        let bba = build_bba_on_index(&frame, 0.9, 2).expect("BBA on 'moderate'");
 
         let (bel_at_2, _, betp_at_2, _, _) = compute_measures_on_index(&bba, 2);
         let (bel_at_0, _, betp_at_0, _, _) = compute_measures_on_index(&bba, 0);
@@ -1401,7 +1460,7 @@ mod tests {
     #[test]
     fn compute_measures_is_index_zero() {
         let frame = binary_frame().expect("binary frame");
-        let bba = build_binary_bba(&frame, 0.7, 0.8, true).expect("BBA");
+        let bba = build_binary_bba(&frame, 0.7, true).expect("BBA");
         assert_eq!(compute_measures(&bba), compute_measures_on_index(&bba, 0));
     }
 
@@ -1411,10 +1470,56 @@ mod tests {
     fn every_hypothesis_index_is_addressable() {
         let frame = potency_frame();
         for idx in 0..4_usize {
-            let bba = build_bba_on_index(&frame, 0.6, 1.0, idx).expect("BBA");
+            let bba = build_bba_on_index(&frame, 0.6, idx).expect("BBA");
             let (bel, _, _, _, _) = compute_measures_on_index(&bba, idx);
             assert!((bel - 0.6).abs() < 1e-12, "index {idx} gave Bel {bel}");
         }
+    }
+
+    /// An ingest atom's methodology weight lands in exactly one place: the
+    /// mass for a typed atom (the fold applies the type weight), the stored
+    /// discount for an untyped one (the fold applies it from there).
+    #[test]
+    fn ingest_atom_applies_the_methodology_weight_once() {
+        let id = Uuid::new_v4();
+        let typed = BatchDsEntry::ingest_atom(id, 0.8, 0.75, Some("empirical".into()), None);
+        assert!(
+            (typed.confidence - 0.6).abs() < 1e-12,
+            "typed atom: m = c x w_meth = 0.6, got {}",
+            typed.confidence
+        );
+        assert!((typed.weight - 0.75).abs() < 1e-12);
+
+        let untyped = BatchDsEntry::ingest_atom(id, 0.8, 0.75, None, None);
+        assert!(
+            (untyped.confidence - 0.8).abs() < 1e-12,
+            "untyped atom: m = c (the fold discounts by w_meth), got {}",
+            untyped.confidence
+        );
+        assert!((untyped.weight - 0.75).abs() < 1e-12);
+    }
+
+    /// A modifier above 1 (deductive 1.1) is never stored as a reliability;
+    /// its excess stays in the mass on both arms, so the atom's product is
+    /// `c x w_meth` whether or not it is typed (before the type weight).
+    #[test]
+    fn ingest_atom_bounds_the_stored_reliability() {
+        let id = Uuid::new_v4();
+        for etype in [Some("logical".to_string()), None] {
+            let e = BatchDsEntry::ingest_atom(id, 0.5, 1.1, etype.clone(), None);
+            assert!(
+                (e.weight - 1.0).abs() < 1e-12,
+                "{etype:?}: source_strength {}",
+                e.weight
+            );
+            assert!(
+                (e.confidence - 0.55).abs() < 1e-12,
+                "{etype:?}: mass {}",
+                e.confidence
+            );
+        }
+        let capped = BatchDsEntry::ingest_atom(id, 0.95, 1.2, None, None);
+        assert!(capped.confidence <= 1.0, "mass {}", capped.confidence);
     }
 
     /// An index outside the frame is a construction error, not a silent
@@ -1422,7 +1527,7 @@ mod tests {
     #[test]
     fn out_of_range_index_is_an_error() {
         let frame = potency_frame();
-        assert!(build_bba_on_index(&frame, 0.5, 1.0, 4).is_err());
+        assert!(build_bba_on_index(&frame, 0.5, 4).is_err());
     }
 
     /// Division of responsibility: `FrameOfDiscernment::new` only rejects an
@@ -1473,8 +1578,8 @@ mod tests {
     #[test]
     fn axis_mass_is_clamped_like_the_binary_path() {
         let frame = potency_frame();
-        let lo = build_bba_on_index(&frame, 0.0, 1.0, 1).expect("BBA");
-        let hi = build_bba_on_index(&frame, 1.0, 1.0, 1).expect("BBA");
+        let lo = build_bba_on_index(&frame, 0.0, 1).expect("BBA");
+        let hi = build_bba_on_index(&frame, 1.0, 1).expect("BBA");
         let m = |b: &MassFunction| b.mass_of(&FocalElement::positive(BTreeSet::from([1_usize])));
         assert!((m(&lo) - 0.01).abs() < 1e-12, "got {}", m(&lo));
         assert!((m(&hi) - 0.99).abs() < 1e-12, "got {}", m(&hi));

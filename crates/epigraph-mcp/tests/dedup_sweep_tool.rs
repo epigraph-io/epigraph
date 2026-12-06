@@ -945,3 +945,239 @@ async fn a_failed_deferral_rolls_the_act_back_with_it(pool: PgPool) {
     assert_eq!(cascade_rows, 0);
     assert_eq!(pending(&pool).await, 0);
 }
+
+// ---- An un-mark sticks (backlog 9e9fdef8) ----
+//
+// An operator who un-marks a duplicate has ruled the two claims distinct. The
+// un-mark retracts the dedup's identity edge (`same_as`, `valid_to` set) and
+// makes the duplicate current again; once it is re-embedded, the sweep finds
+// the same exact-restatement pair. These pin that the sweep reads the
+// retracted identity edge and leaves the pair apart.
+
+/// A maintenance session on the `epigraph_maintenance` login shape (the
+/// operator CLIs' and the replay timer's).
+async fn maintenance_session(pool: &PgPool) -> epigraph_db::ScopedPool {
+    let maintenance = fixture::downgraded_pool(pool, "epigraph_maintenance").await;
+    fixture::scoped_pool(pool)
+        .await
+        .with_maintenance_pool(maintenance)
+}
+
+/// One executing sweep page, attributed to `operator`.
+async fn sweep_apply(
+    pool: &PgPool,
+    operator: Uuid,
+) -> epigraph_service::dedup_sweep::SweepResponse {
+    let scoped = maintenance_session(pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::DedupSweep)
+        .await
+        .expect("maintenance session");
+    epigraph_mcp::tools::dedup_sweep::sweep(&mut session, &params(false), operator)
+        .await
+        .expect("sweep")
+}
+
+/// The `unmark_duplicate` CLI's apply path: under the replay's lock,
+/// `admin_cascade::apply_unmark` (act, reversal and an `undedup` audit row),
+/// then the restored claim re-embedded at `v`, as the CLI does when it has an
+/// embedder (or `embed_backfill` does later).
+async fn unmark_and_reembed(pool: &PgPool, operator: Uuid, dup: Uuid, canonical: Uuid, v: &str) {
+    use epigraph_db::repos::maintenance_lock;
+    use epigraph_engine::admin_cascade::{apply_unmark, CascadeCause, CascadeTrigger};
+    let scoped = maintenance_session(pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::DedupSweep)
+        .await
+        .expect("maintenance session");
+    let (conn, viewer) = session.split();
+    assert!(
+        maintenance_lock::try_take(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY)
+            .await
+            .expect("take the replay lock"),
+        "nothing else holds the replay lock in this test"
+    );
+    let trigger = CascadeTrigger::new(
+        CascadeCause::Undedup,
+        Some(operator),
+        None,
+        dup,
+        Some(canonical),
+    );
+    apply_unmark(&mut *conn, viewer, viewer, &trigger, dup, canonical)
+        .await
+        .expect("the un-mark");
+    maintenance_lock::release(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY)
+        .await
+        .expect("release the replay lock");
+    assert!(
+        epigraph_db::ClaimRepository::store_embedding_if_unsealed(&mut *conn, viewer, dup, v)
+            .await
+            .expect("re-embed the restored claim"),
+        "the restored claim was not re-embedded"
+    );
+}
+
+/// `(is_current, supersedes, embedded)` of `id`.
+async fn state_of(pool: &PgPool, id: Uuid) -> (Option<bool>, Option<Uuid>, bool) {
+    sqlx::query_as("SELECT is_current, supersedes, embedding IS NOT NULL FROM claims WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("claim state")
+}
+
+/// In-force `same_as` edges joining `a` and `b`, either direction.
+async fn live_identity_edges(pool: &PgPool, a: Uuid, b: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+          WHERE relationship = 'same_as' AND valid_to IS NULL \
+            AND ((source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1))",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("identity edges")
+}
+
+/// The report's `skipped_unmarked`, read from its serialized form (the shape
+/// the CLI prints).
+fn skipped_unmarked(report: &epigraph_service::dedup_sweep::SweepResponse) -> serde_json::Value {
+    serde_json::to_value(report).expect("serialize the report")["skipped_unmarked"].clone()
+}
+
+/// Mark, un-mark, re-embed, sweep again: the un-marked pair is not marked
+/// again, and the same sweep still collapses an unrelated exact pair (the
+/// skip is the pair's, not the page's).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unmarked_pair_is_not_marked_again_by_the_next_sweep(pool: PgPool) {
+    let operator = acting_agent(&pool).await;
+    let a1 = seed_agent(&pool).await;
+    let a2 = seed_agent(&pool).await;
+    let kept = seed(&pool, a1, "ruled distinct", 0.9, &pgvec(0, 0.0), &[]).await;
+    let restored_v = pgvec(0, 0.001);
+    let restored = seed(&pool, a2, "ruled distinct", 0.4, &restored_v, &[]).await;
+
+    let first = sweep_apply(&pool, operator).await;
+    assert_eq!(first.pairs_marked, 1, "{first:?}");
+    assert_eq!(state_of(&pool, restored).await.1, Some(kept), "marked");
+
+    unmark_and_reembed(&pool, operator, restored, kept, &restored_v).await;
+    assert_eq!(
+        state_of(&pool, restored).await,
+        (Some(true), None, true),
+        "the un-mark restored the claim and it is embedded again, so the sweep sees it"
+    );
+    assert_eq!(live_identity_edges(&pool, kept, restored).await, 0);
+
+    // An unrelated exact pair, far from the first in embedding space.
+    let a3 = seed_agent(&pool).await;
+    let a4 = seed_agent(&pool).await;
+    let c = seed(
+        &pool,
+        a3,
+        "an ordinary restatement",
+        0.9,
+        &pgvec(10, 0.0),
+        &[],
+    )
+    .await;
+    let d = seed(
+        &pool,
+        a4,
+        "an ordinary restatement",
+        0.4,
+        &pgvec(10, 0.001),
+        &[],
+    )
+    .await;
+
+    let second = sweep_apply(&pool, operator).await;
+    assert_eq!(
+        state_of(&pool, restored).await,
+        (Some(true), None, true),
+        "the sweep marked the un-marked claim again: {second:?}"
+    );
+    assert_eq!(
+        live_identity_edges(&pool, kept, restored).await,
+        0,
+        "the sweep wrote a new identity edge for the un-marked pair"
+    );
+    assert_eq!(state_of(&pool, kept).await.0, Some(true));
+    assert_eq!(state_of(&pool, d).await.1, Some(c), "the control pair");
+    assert_eq!(second.pairs_marked, 1, "{second:?}");
+    assert!(second.failures.is_empty(), "{second:?}");
+    assert_eq!(second.clusters.len(), 1, "{second:?}");
+    assert_eq!(second.clusters[0].survivor, c.to_string());
+    assert_eq!(skipped_unmarked(&second), serde_json::json!(1));
+}
+
+/// A third identical claim close to both halves of an un-marked pair joins
+/// them in one cluster through itself. The survivor is then one half of the
+/// pair: the third claim is forwarded at it, but the other half is not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bridging_restatement_does_not_carry_the_unmarked_claim_back_onto_its_canonical(
+    pool: PgPool,
+) {
+    let operator = acting_agent(&pool).await;
+    let a1 = seed_agent(&pool).await;
+    let a2 = seed_agent(&pool).await;
+    let a3 = seed_agent(&pool).await;
+    let kept = seed(&pool, a1, "kept apart", 0.9, &pgvec(0, 0.0), &[]).await;
+    let restored_v = pgvec(0, 0.002);
+    let restored = seed(&pool, a2, "kept apart", 0.4, &restored_v, &[]).await;
+    assert_eq!(sweep_apply(&pool, operator).await.pairs_marked, 1);
+    unmark_and_reembed(&pool, operator, restored, kept, &restored_v).await;
+
+    let bridge = seed(&pool, a3, "kept apart", 0.5, &pgvec(0, 0.001), &[]).await;
+    let report = sweep_apply(&pool, operator).await;
+    assert_eq!(
+        state_of(&pool, restored).await,
+        (Some(true), None, true),
+        "the un-marked claim was forwarded at its old canonical through the bridge: {report:?}"
+    );
+    assert_eq!(live_identity_edges(&pool, kept, restored).await, 0);
+    assert_eq!(
+        state_of(&pool, bridge).await.1,
+        Some(kept),
+        "the bridge is still a restatement of the survivor"
+    );
+    assert_eq!(report.pairs_marked, 1, "{report:?}");
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(skipped_unmarked(&report), serde_json::json!(1));
+}
+
+/// The skipped pair does not join the two clusters: a restatement close to
+/// the un-marked claim only (far from its old canonical) is forwarded at the
+/// un-marked claim, not carried across the skipped pair onto the canonical.
+/// Angles: canonical 0°, restored about 20°, restatement about 40°, so with
+/// the 0.10 cosine threshold canonical~restored and restored~restatement
+/// pair, and canonical~restatement (about 0.23) does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_skipped_pair_does_not_join_its_two_sides_into_one_cluster(pool: PgPool) {
+    let operator = acting_agent(&pool).await;
+    let a1 = seed_agent(&pool).await;
+    let a2 = seed_agent(&pool).await;
+    let a3 = seed_agent(&pool).await;
+    let kept = seed(&pool, a1, "two facts", 0.9, &pgvec(0, 0.0), &[]).await;
+    let restored_v = pgvec(0, 0.364);
+    let restored = seed(&pool, a2, "two facts", 0.5, &restored_v, &[]).await;
+    assert_eq!(sweep_apply(&pool, operator).await.pairs_marked, 1);
+    unmark_and_reembed(&pool, operator, restored, kept, &restored_v).await;
+
+    let restatement = seed(&pool, a3, "two facts", 0.3, &pgvec(0, 0.839), &[]).await;
+    let report = sweep_apply(&pool, operator).await;
+    assert_eq!(
+        state_of(&pool, restored).await,
+        (Some(true), None, true),
+        "{report:?}"
+    );
+    assert_eq!(
+        state_of(&pool, restatement).await.1,
+        Some(restored),
+        "the restatement was carried across the skipped pair: {report:?}"
+    );
+    assert_eq!(report.pairs_marked, 1, "{report:?}");
+    assert_eq!(skipped_unmarked(&report), serde_json::json!(1));
+}

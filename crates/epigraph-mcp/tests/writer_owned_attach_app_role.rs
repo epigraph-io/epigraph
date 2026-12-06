@@ -225,8 +225,10 @@ async fn update_with_evidence_attaches_writer_owned_rows_to_a_world_claim(pool: 
 /// while the session's principal is the server agent, so this pins that
 /// `mass_functions`' policies and `epigraph_attach_writer_owner` admit it (they
 /// key on the owning group, not on `source_agent_id`). The row inherits the
-/// claim's group, and the combine sees it: {T 0.7} ⊕ {T e} leaves
-/// m(Θ) = 0.3(1-e), so BetP = 1 - 0.15(1-e).
+/// claim's group, and the combine sees it. The evidence BBA stores the
+/// caller's strength `e` as `agent_assessment`, which the fold discounts once
+/// by its weight `w` (backlog 331f7e57), so {T 0.7} ⊕ {T ew} leaves
+/// m(Θ) = 0.3(1-ew), and BetP = 1 - 0.15(1-ew).
 #[sqlx::test(migrations = "../../migrations")]
 async fn update_with_evidence_seeds_a_writable_claim_by_another_author(pool: PgPool) {
     let (server, agent, group, viewer) = app_role_server(&pool).await;
@@ -286,10 +288,11 @@ async fn update_with_evidence_seeds_a_writable_claim_by_another_author(pool: PgP
             .await
             .expect("the evidence's BBA");
     let e = masses["0"].as_f64().expect("a supporting evidence BBA");
+    let w = epigraph_engine::calibration::agent_assessment_weight();
     let betp = body["pignistic_prob"].as_f64().expect("pignistic_prob");
     assert!(
-        (betp - (1.0 - 0.15 * (1.0 - e))).abs() < 1e-9,
-        "the seed participates in the combine: BetP {betp}, evidence mass {e}"
+        (betp - (1.0 - 0.15 * (1.0 - e * w))).abs() < 1e-9,
+        "the seed participates in the combine: BetP {betp}, evidence mass {e}, weight {w}"
     );
 }
 

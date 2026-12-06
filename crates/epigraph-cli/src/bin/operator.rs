@@ -23,13 +23,16 @@
 //!   `reown-workflows`, `hide-evidence`, `set-workflow-submitter`,
 //!   `delete-frames`, `privatization`, and `reown-reverse`, which reverses
 //!   their manifests;
+//! * belief configuration: `frame-belief-profile set`;
 //! * repairs with a reverse verb or an audited record:
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
 //!   `split-paper` / `reverse-split-paper`,
+//!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
+//! * report-only screens: `hallucination-screen orphans`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -71,6 +74,8 @@
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
 //! is changed for any listed agent then.
+//! `merge-papers` exits 1 when its dry run reports a REFUSED line (the pair may
+//! not be merged; nothing is written).
 //!
 //! Usage:
 //!     epigraph-operator link-retired --agents-file retired.txt --operator <uuid> \
@@ -159,6 +164,10 @@
 //!     epigraph-operator allow-author-binding-client --client <uuid> --operator <uuid> \
 //!         --reason TEXT [--revoke-foreign-writes] [--apply]
 //!     epigraph-operator revoke-author-binding-client --client <uuid> --reason TEXT [--apply]
+//!     epigraph-operator withdraw-claims --claims-file claims.txt --operator <uuid> \
+//!         [--apply --confirm-count N --manifest-out withdraw-1.json --ruling TEXT --reason TEXT]
+//!     epigraph-operator withdraw-claims-reverse --manifest withdraw-1.json --operator <uuid> \
+//!         [--apply --reason TEXT]
 //!     epigraph-operator delete-frames --ids-file frames.txt [--companion-claims-file claims.txt] \
 //!         --reason TEXT [--apply --confirm-delete N]
 //!     epigraph-operator create-group --kind team --name NAME --admin <uuid> --reason TEXT [--apply]
@@ -218,15 +227,26 @@
 //!     epigraph-operator agent-scopes reverse --manifest ags-1.jsonl --reason TEXT \
 //!         [--apply --manifest-out ags-1-undo.jsonl]
 //!         (exit 3: a line was HELD, changed since the run, or MISSING)
+//!     epigraph-operator hallucination-screen orphans --viewer <agent-uuid> [--run-date YYYY-MM-DD]
+//!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
+//!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
+//!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
+//!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
+//!         --reason TEXT [--apply]
+//!     epigraph-operator frame-belief-profile set --frame <uuid> (--json TEXT | --file F) \
+//!         --reason TEXT [--apply --confirm-count N]
+//!         (exit 1: REFUSED when the write did not queue the recompute of every claim folded
+//!          on the frame, migration 404; nothing is written)
 
 use clap::{Parser, Subcommand};
 use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, factor_audit, group_role, hide, human, legacy, link, passkey, privatization,
-    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
-    retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
+    evidence_edges, factor_audit, frame_belief_profile, group_role, hallucination_screen, hide,
+    human, legacy, link, merge_papers, paper_correct, passkey, privatization, reciprocal_edges,
+    regroup, reown, reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse,
+    role_agent, role_restore, split_paper, system_agent, team_group, withdraw_claims,
     workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
@@ -1471,6 +1491,72 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Retire listed claims as WITHDRAWN: no successor, no `supersedes` link.
+    /// Each current claim is retired, gets a `claim_withdrawals` record, and
+    /// becomes inert (its outgoing edges' live BBAs on current claims are
+    /// removed and the holders re-derived). Dry run by default; audited;
+    /// reversed by `withdraw-claims-reverse --manifest`.
+    WithdrawClaims {
+        /// One claim UUID per line; only these claims are ever touched.
+        #[arg(long)]
+        claims_file: PathBuf,
+        /// The registered human operator the act is attributed to.
+        #[arg(long)]
+        operator: Uuid,
+        /// Perform the withdrawal. Needs `--confirm-count`, `--manifest-out`,
+        /// `--ruling` and `--reason`. Without it the whole act runs in a
+        /// transaction that is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's withdrawal count, repeated back.
+        #[arg(long)]
+        confirm_count: Option<usize>,
+        /// Where the undo manifest goes. Must not exist. Written and synced
+        /// before the COMMIT.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// The decision this act carries out, recorded in every record and the
+        /// audit row. Required under `--apply`.
+        #[arg(long, default_value = "")]
+        ruling: String,
+        /// Why, recorded in every record and the audit row. Required under
+        /// `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// Turn a belief-mode refusal into a warning (tests; a recorded
+        /// operator override).
+        #[arg(long, hide = true)]
+        allow_mode_skew: bool,
+    },
+    /// Reverse one applied `withdraw-claims` manifest: revive each claim it
+    /// withdrew that is still retired, has no successor and still carries the
+    /// run's live record, put back its removed BBAs and the holders' caches.
+    /// Dry run by default. Exit 3: a claim or row was held.
+    WithdrawClaimsReverse {
+        /// The manifest `withdraw-claims --apply` wrote.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The registered human operator the reversal is attributed to.
+        #[arg(long)]
+        operator: Uuid,
+        /// Perform the reversal. Needs `--reason`.
+        #[arg(long)]
+        apply: bool,
+        /// Why, recorded in the audit row. Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval): a
+        /// claim row another session holds longer is HELD, not waited on.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// Turn a belief-mode refusal into a warning (tests; a recorded
+        /// operator override).
+        #[arg(long, hide = true)]
+        allow_mode_skew: bool,
+    },
     /// Remove an explicit list of `frames` rows (test or probe frames), with
     /// the rows that cascade from them, refusing any frame a real claim or
     /// another row still depends on. Audited. Exit 3: at least one listed
@@ -1742,6 +1828,97 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Fold a DUPLICATE paper row into the CANONICAL row of the same
+    /// document and scope (backlog ab6aa8f4): every edge naming the duplicate
+    /// (asserts, ingested_claim, authored, any other; retracted ones too) is
+    /// re-pointed with its ingest marker kept, its ingest records are copied
+    /// onto the canonical row, and the duplicate is re-keyed to
+    /// `urn:epigraph:merged:<id>` through `epigraph_correct_paper_doi`
+    /// (audited), in one transaction with a manifest and a `paper.merge`
+    /// audit row. Refused (REFUSED lines in the dry run) for two scopes, two
+    /// documents, a licensed duplicate or an already retired row. The dry run
+    /// (default) is read-only. Reversed by `reverse-merge-papers --manifest`.
+    /// An in-force edge that repeats a fact the canonical row already holds
+    /// (same principal and tenancy) is re-pointed closed. Run it while no
+    /// ingest of the document is in flight: an ingest that found the
+    /// duplicate before the merge committed writes onto the retired row.
+    MergePapers {
+        /// The duplicate row (retired).
+        #[arg(long)]
+        duplicate: Uuid,
+        /// The canonical row (kept).
+        #[arg(long)]
+        canonical: Uuid,
+        /// Merge. Without it, the plan only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_move`.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest, audit rows). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for the merge's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `merge-papers` run from its manifest: re-point every
+    /// recorded edge back to the duplicate (only while it is where the run
+    /// left it) and restore the duplicate's key (only while it holds the
+    /// retired key), audited. Copied ingest records stay. Dry run rolls back.
+    ReverseMergePapers {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the reversal's one transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Correct a paper's title or journal through migration 376's audited
+    /// definer `epigraph_correct_paper_metadata` (backlog 75b37199).
+    /// MAINTENANCE-ONLY: it connects on EPIGRAPH_OPERATOR_MAINTENANCE_DSN
+    /// alone (never DATABASE_URL or MAINTENANCE_DATABASE_URL), refuses a
+    /// session user that is not a member of `epigraph_maintenance`, and the
+    /// definer is EXECUTE-able by that role only. The dry run (default)
+    /// prints each field's old -> new value and calls the definer, then
+    /// rolls back: it meets every refusal (PMC01..PMC06) and writes nothing.
+    /// `--apply` commits the change and its one `metadata.correct` row in
+    /// `paper_correction_audit`.
+    PaperCorrect {
+        /// The paper's id.
+        #[arg(long)]
+        paper: Uuid,
+        /// The corrected title (omit to leave it).
+        #[arg(long)]
+        title: Option<String>,
+        /// The corrected journal (omit to leave it).
+        #[arg(long)]
+        journal: Option<String>,
+        /// Where the right value was read (recorded on the audit row).
+        #[arg(long)]
+        reason: String,
+        /// Commit. Without it, the definer's call is rolled back.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Write a frame's `belief_profile` override object (backlog 8773a687)
+    /// through the engine's validated writer, refusing the write unless it
+    /// queued the recompute of every claim folded on the frame (migration
+    /// 404's trigger; ruling a2162099). MAINTENANCE-ONLY: it connects on
+    /// EPIGRAPH_OPERATOR_MAINTENANCE_DSN alone. The dry run (default)
+    /// writes, counts the queued claims and rolls back; `--apply` wants that
+    /// count as `--confirm-count` and commits with one
+    /// `operator.frame_belief_profile_set` audit row.
+    FrameBeliefProfile {
+        #[command(subcommand)]
+        act: FrameBeliefProfileAct,
+    },
     /// The declared per-agent write scopes (migration 356): list an agent's
     /// declared rows beside its effective grants, grant, revoke, seed them
     /// from live memberships, and reverse an applied run from its manifest.
@@ -1750,6 +1927,59 @@ enum Command {
     AgentScopes {
         #[command(subcommand)]
         act: AgentScopesAct,
+    },
+    /// Report-only data-quality screens of stored claims for likely
+    /// hallucinations (backlog a784836c). No mode writes anything: each
+    /// check reads in one READ ONLY transaction and prints JSON to stdout.
+    HallucinationScreen {
+        #[command(subcommand)]
+        check: HallucinationCheck,
+    },
+}
+
+/// The checks of `hallucination-screen`.
+#[derive(Subcommand)]
+enum FrameBeliefProfileAct {
+    /// Set (replace) the frame's `belief_profile` object. Refused before any
+    /// connection when the read path would ignore it.
+    Set {
+        /// The frame's id.
+        #[arg(long)]
+        frame: Uuid,
+        /// The override object as JSON text.
+        #[arg(long, conflicts_with = "file")]
+        json: Option<String>,
+        /// A file holding the override object as JSON.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Why (recorded on the audit row).
+        #[arg(long)]
+        reason: String,
+        /// Commit. Without it, the write and its queue rows are rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// The count of claims the dry run said it queues (required with
+        /// `--apply`).
+        #[arg(long)]
+        confirm_count: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HallucinationCheck {
+    /// Check 5, corroboration orphans: the current claims with BetP
+    /// (`pignistic_prob`) above 0.8 and no in-force `corroborates` edge,
+    /// both as the VIEWER may read them. Deterministic JSON keyed by the run
+    /// date (two runs on an unchanged corpus on one date are byte-identical).
+    Orphans {
+        /// The agent whose read scope the screen applies (its live groups).
+        #[arg(long)]
+        viewer: Uuid,
+        /// The run date the report is labelled with (YYYY-MM-DD; default
+        /// today, UTC). A label only: the screen reads the graph as it is
+        /// now, whatever date is given.
+        #[arg(long)]
+        run_date: Option<chrono::NaiveDate>,
     },
 }
 
@@ -2214,6 +2444,204 @@ impl AgentScopesAct {
     }
 }
 
+/// What `withdraw-claims` / `withdraw-claims-reverse` settle before connecting.
+enum WithdrawPrep {
+    Apply {
+        opts: withdraw_claims::Options,
+        /// The manifest file, created new before any database work.
+        manifest: Option<(PathBuf, std::fs::File)>,
+    },
+    Reverse {
+        opts: withdraw_claims::ReverseOptions,
+        manifest: withdraw_claims::Manifest,
+    },
+}
+
+async fn withdraw_validate(command: &Command) -> anyhow::Result<Option<WithdrawPrep>> {
+    use epigraph_cli::belief_mode_check::{enforce_build_fold_or_exit, enforce_or_exit, RunIntent};
+    let (writes, skew) = match command {
+        Command::WithdrawClaims {
+            apply,
+            allow_mode_skew,
+            ..
+        }
+        | Command::WithdrawClaimsReverse {
+            apply,
+            allow_mode_skew,
+            ..
+        } => (*apply, *allow_mode_skew),
+        _ => return Ok(None),
+    };
+    let prep = match command {
+        Command::WithdrawClaims {
+            operator: op,
+            apply,
+            confirm_count,
+            manifest_out,
+            ruling,
+            reason,
+            lock_timeout,
+            ..
+        } => {
+            let opts = withdraw_claims::Options {
+                operator: *op,
+                apply: *apply,
+                confirm_count: *confirm_count,
+                ruling: ruling.clone(),
+                reason: reason.clone(),
+                manifest_out: manifest_out.clone(),
+                lock_timeout: lock_timeout.clone(),
+            };
+            withdraw_claims::validate(&opts)?;
+            WithdrawPrep::Apply {
+                opts,
+                manifest: None,
+            }
+        }
+        Command::WithdrawClaimsReverse {
+            manifest,
+            operator: op,
+            apply,
+            reason,
+            lock_timeout,
+            ..
+        } => {
+            let opts = withdraw_claims::ReverseOptions {
+                operator: *op,
+                reason: reason.clone(),
+                apply: *apply,
+                lock_timeout: lock_timeout.clone(),
+            };
+            withdraw_claims::validate_reverse(&opts)?;
+            let text = std::fs::read_to_string(manifest)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", manifest.display()))?;
+            let manifest = withdraw_claims::read_manifest(&text)
+                .map_err(|e| anyhow::anyhow!("--manifest {}: {e:#}", manifest.display()))?;
+            WithdrawPrep::Reverse { opts, manifest }
+        }
+        _ => unreachable!("matched above"),
+    };
+    let intent = if writes {
+        RunIntent::Writes
+    } else {
+        RunIntent::WritesNothing
+    };
+    enforce_or_exit("epigraph-operator withdraw-claims", intent, skew).await;
+    enforce_build_fold_or_exit("epigraph-operator withdraw-claims", intent);
+    // The manifest file last, so no refusal above leaves an empty one behind.
+    Ok(Some(match prep {
+        WithdrawPrep::Apply { opts, .. } if opts.apply => {
+            let path = opts.manifest_out.clone().expect("validated");
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            // Owner-only whatever the umask: the manifest names claims and
+            // holds BBA rows of every group.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+            let file = open.open(&path).map_err(|e| {
+                anyhow::anyhow!(
+                    "--manifest-out {}: {e} (it must not exist); nothing was done",
+                    path.display()
+                )
+            })?;
+            WithdrawPrep::Apply {
+                opts,
+                manifest: Some((path, file)),
+            }
+        }
+        other => other,
+    }))
+}
+
+async fn run_withdraw(
+    db: &operator::OperatorDb,
+    command: &Command,
+    prep: WithdrawPrep,
+) -> anyhow::Result<i32> {
+    use epigraph_db::repos::maintenance_lock;
+    let mut session = db
+        .session(epigraph_db::visibility::SystemReason::BeliefRecomputation)
+        .await?;
+    session.assert_privileged().await.map_err(|e| {
+        anyhow::anyhow!("the maintenance connection cannot bypass row security: {e}")
+    })?;
+    let (conn, viewer) = session.split();
+    let mut stdout = std::io::stdout();
+    match prep {
+        WithdrawPrep::Apply { opts, manifest } => {
+            let Command::WithdrawClaims { claims_file, .. } = command else {
+                unreachable!("an Apply prep comes from withdraw-claims");
+            };
+            let ids = operator::read_ids_file(claims_file)?;
+            if ids.is_empty() {
+                anyhow::bail!("no claim ids in {}", claims_file.display());
+            }
+            if opts.apply
+                && !maintenance_lock::try_take(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY)
+                    .await?
+            {
+                if let Some((path, _)) = &manifest {
+                    let _ = std::fs::remove_file(path);
+                }
+                anyhow::bail!(
+                    "a cascade replay (replay_deferred_cascades) or another maintenance run holds \
+                     its lock; nothing was written. Run again once it has finished"
+                );
+            }
+            let (path, file) = match manifest {
+                Some((p, f)) => (Some(p), Some(f)),
+                None => (None, None),
+            };
+            let mut persisted = false;
+            let result = withdraw_claims::run(&mut *conn, viewer, &opts, &ids, &mut stdout, |m| {
+                let mut file = file.expect("an apply has its manifest file");
+                serde_json::to_writer_pretty(&mut file, m)?;
+                std::io::Write::write_all(&mut file, b"\n")?;
+                file.sync_all()?;
+                persisted = true;
+                Ok(())
+            })
+            .await;
+            if opts.apply {
+                let _ =
+                    maintenance_lock::release(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY).await;
+            }
+            if !persisted {
+                if let Some(p) = &path {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            result?;
+            Ok(0)
+        }
+        WithdrawPrep::Reverse { opts, manifest } => {
+            if opts.apply
+                && !maintenance_lock::try_take(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY)
+                    .await?
+            {
+                anyhow::bail!(
+                    "a cascade replay (replay_deferred_cascades) or another maintenance run holds \
+                     its lock; nothing was written. Run again once it has finished"
+                );
+            }
+            let result = withdraw_claims::reverse(
+                &mut *conn,
+                viewer,
+                db.pool(),
+                &opts,
+                &manifest,
+                &mut stdout,
+            )
+            .await;
+            if opts.apply {
+                let _ =
+                    maintenance_lock::release(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY).await;
+            }
+            Ok(result?.exit_code())
+        }
+    }
+}
+
 async fn main_inner() -> anyhow::Result<i32> {
     let cli = Cli::parse();
     // Refuse a blank switch reason before any connection is made.
@@ -2606,6 +3034,78 @@ async fn main_inner() -> anyhow::Result<i32> {
     } else {
         None
     };
+    // merge-papers' options, likewise refused before any connection.
+    let merge_opts = if let Command::MergePapers {
+        duplicate,
+        canonical,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = merge_papers::Options {
+            duplicate: *duplicate,
+            canonical: *canonical,
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            lock_timeout: lock_timeout.clone(),
+        };
+        merge_papers::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // paper-correct's options, likewise refused before any connection.
+    let paper_correct_opts = if let Command::PaperCorrect {
+        paper,
+        title,
+        journal,
+        reason,
+        apply,
+    } = &cli.command
+    {
+        let o = paper_correct::Options {
+            paper: *paper,
+            title: title.clone(),
+            journal: journal.clone(),
+            reason: reason.clone(),
+            apply: *apply,
+        };
+        paper_correct::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // frame-belief-profile's options and object, refused before any
+    // connection.
+    let frame_belief_profile_opts = if let Command::FrameBeliefProfile {
+        act:
+            FrameBeliefProfileAct::Set {
+                frame,
+                json,
+                file,
+                reason,
+                apply,
+                confirm_count,
+            },
+    } = &cli.command
+    {
+        let o = frame_belief_profile::Options {
+            frame: *frame,
+            overrides: frame_belief_profile::read_overrides(json.as_deref(), file.as_deref())?,
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+        };
+        frame_belief_profile::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
     // regroup-claims' options, likewise refused before any connection.
     let regroup_opts = if let Command::RegroupClaims {
         claims_file,
@@ -2718,11 +3218,18 @@ async fn main_inner() -> anyhow::Result<i32> {
     if let Command::AgentScopes { act } = &cli.command {
         act.validate()?;
     }
+    // withdraw-claims / withdraw-claims-reverse: refused before any connection,
+    // and a writing run checks its belief modes against the API's first (the
+    // holders' repair folds belief).
+    let withdraw = withdraw_validate(&cli.command).await?;
     let db = operator::connect().await?;
     eprintln!(
         "epigraph-operator: connected as {} (member of epigraph_maintenance)",
         db.session_user
     );
+    if let Some(w) = withdraw {
+        return run_withdraw(&db, &cli.command, w).await;
+    }
     let mut conn = db.pool().acquire().await?;
     let mut stdout = std::io::stdout();
     match cli.command {
@@ -3978,6 +4485,9 @@ async fn main_inner() -> anyhow::Result<i32> {
             hide::run_standalone(&mut conn, &opts, &ids, &mut stdout).await?;
             Ok(0)
         }
+        Command::WithdrawClaims { .. } | Command::WithdrawClaimsReverse { .. } => {
+            unreachable!("dispatched by run_withdraw before the shared connection is taken")
+        }
         Command::DeleteFrames {
             ids_file,
             companion_claims_file,
@@ -4204,6 +4714,44 @@ async fn main_inner() -> anyhow::Result<i32> {
                 &mut stdout,
             )
             .await?;
+            Ok(0)
+        }
+        Command::HallucinationScreen {
+            check: HallucinationCheck::Orphans { viewer, run_date },
+        } => {
+            let date = run_date.unwrap_or_else(|| chrono::Utc::now().date_naive());
+            hallucination_screen::print_orphans(db.pool(), viewer, date, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::MergePapers { .. } => {
+            let opts = merge_opts.expect("built above");
+            let report = merge_papers::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(i32::from(report.refused))
+        }
+        Command::ReverseMergePapers {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            merge_papers::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(0)
+        }
+        Command::PaperCorrect { .. } => {
+            let opts = paper_correct_opts.expect("built above");
+            paper_correct::run(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::FrameBeliefProfile { .. } => {
+            let opts = frame_belief_profile_opts.expect("built above");
+            frame_belief_profile::run(&mut conn, &opts, &mut stdout).await?;
             Ok(0)
         }
         Command::AgentScopes { act } => {

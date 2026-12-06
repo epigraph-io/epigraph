@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n          (SELECT COUNT(*) FROM claims c\n             WHERE ($1::bool OR c.visibility = 'public'\n                    OR c.owner_group_id = ANY($2::uuid[]))) AS claims_total,\n          (SELECT COUNT(*) FROM claims c2\n             WHERE (c2.properties->>'level')::int = 2\n               AND ($1::bool OR c2.visibility = 'public'\n                    OR c2.owner_group_id = ANY($2::uuid[]))) AS paragraph_total,\n          -- `papers` carries owner_group_id since migration 246 (a team's or\n          -- agent's private ingest writes a group row): filtered like the\n          -- claim counts above, on top of the row security that admits the\n          -- same rows to this stamped read.\n          (SELECT COUNT(*) FROM papers p\n             WHERE ($1::bool OR p.visibility = 'public'\n                    OR p.owner_group_id = ANY($2::uuid[]))) AS paper_total,\n          -- `claim_themes` carries no tenancy columns (069 registers it\n          -- tenancy_exempt), so a theme is counted through its members: only\n          -- when the caller can read at least one current member. An\n          -- unscoped count reported the themes made only of claims the\n          -- caller cannot read, which list_themes hides (backlog 408e1f7a).\n          (SELECT COUNT(*) FROM claim_themes t\n             WHERE EXISTS (\n                 SELECT 1 FROM claims c3\n                  WHERE c3.theme_id = t.id AND c3.is_current\n                    AND ($1::bool OR c3.visibility = 'public'\n                         OR c3.owner_group_id = ANY($2::uuid[])))) AS themes_total\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "claims_total",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "paragraph_total",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "paper_total",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "themes_total",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "c44e726433b04da43c626fd14114b5bdad3fa7005f0ac56a51617661b1f7da76"
+}

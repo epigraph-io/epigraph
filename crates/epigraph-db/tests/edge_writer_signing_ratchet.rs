@@ -387,12 +387,6 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
-        "crates/epigraph-api/src/routes/crud.rs",
-        "promote_staged_edges",
-        1,
-        Signed,
-    ),
-    site(
         "crates/epigraph-api/src/routes/edges.rs",
         "create_edge",
         3,
@@ -425,7 +419,7 @@ const REGISTER: &[Site] = &[
     site(
         "crates/epigraph-api/src/routes/experiment_loop.rs",
         "analyze_result",
-        2,
+        3,
         Signed,
     ),
     site(
@@ -565,6 +559,15 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // The retraction act's `retracted_by` edge (migration 398, backlog
+    // 5f0c974a): attested at INSERT by the transport's key (the MCP server's,
+    // the API's), as the dedup act's identity edge.
+    site(
+        "crates/epigraph-db/src/repos/claim_retraction.rs",
+        "retract_act_conn",
+        1,
+        Signed,
+    ),
     site(
         "crates/epigraph-db/src/repos/edge.rs",
         "create",
@@ -692,9 +695,12 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // The directional and the symmetric arm, moved out of `do_link_epistemic`
+    // into the write step it shares with `batch_link_epistemic` (backlog
+    // 2ab4d695); both signed with the server's key at INSERT.
     site(
         "crates/epigraph-mcp/src/tools/link_epistemic.rs",
-        "do_link_epistemic",
+        "upsert_link_edge",
         2,
         Signed,
     ),

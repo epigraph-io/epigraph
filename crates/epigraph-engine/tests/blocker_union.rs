@@ -551,3 +551,114 @@ async fn union_block_reports_recall_stage_drops(pool: PgPool) {
         "each recall-stage filter's drop must be counted separately"
     );
 }
+
+/// Backlog 642a3c93: a structural node (thesis, section or paragraph, i.e.
+/// `properties.level` 0, 1 or 2) is never a cross-source match candidate.
+/// Two papers that share a generic heading ("Introduction", "Methods") or a
+/// boilerplate paragraph would otherwise be tied through it, and promoting
+/// such a pair asserts that the two documents corroborate each other.
+///
+/// Each structural pair shares a content_hash with a peer from another agent,
+/// so the real `ContentHashBlocker` emits it; the drop comes from the level
+/// alone. Controls in the same run: a level-3 atom pair and a pair with no
+/// level survive, so the filter does not drop every pair. The rule holds with
+/// the label gate switched off (`exclude_labels = []`), and for the level
+/// written as a JSON string as well as a number.
+#[sqlx::test(migrations = "../../migrations")]
+async fn structural_level_claims_are_never_candidates(pool: PgPool) {
+    use epigraph_engine::matching::blocker::union_block_with_stats;
+
+    let a1 = insert_agent(&pool).await;
+    let a2 = insert_agent(&pool).await;
+    let blockers: Vec<Box<dyn Blocker>> = vec![Box::new(ContentHashBlocker)];
+
+    let mut seeds = Vec::new();
+    let mut structural = Vec::new();
+    for (i, level) in [
+        serde_json::json!(0),
+        serde_json::json!(1),
+        serde_json::json!(2),
+        serde_json::json!("2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hash = [90u8 + u8::try_from(i).unwrap(); 32];
+        let props = serde_json::json!({ "level": level });
+        let l = insert_claim_with_props_and_hash(&pool, a1, props.clone(), &hash).await;
+        let r = insert_claim_with_props_and_hash(&pool, a2, props, &hash).await;
+        seeds.push(l);
+        structural.push(canonical(l, r).unwrap());
+    }
+    // One structural endpoint is enough: a paragraph against an atom.
+    let mixed_hash = [95u8; 32];
+    let para =
+        insert_claim_with_props_and_hash(&pool, a1, serde_json::json!({"level": 2}), &mixed_hash)
+            .await;
+    let atom_peer =
+        insert_claim_with_props_and_hash(&pool, a2, serde_json::json!({"level": 3}), &mixed_hash)
+            .await;
+    seeds.push(para);
+    structural.push(canonical(para, atom_peer).unwrap());
+
+    // Controls: atoms (level 3) and claims with no level stay candidates.
+    let atom_hash = [96u8; 32];
+    let atom_l =
+        insert_claim_with_props_and_hash(&pool, a1, serde_json::json!({"level": 3}), &atom_hash)
+            .await;
+    let atom_r =
+        insert_claim_with_props_and_hash(&pool, a2, serde_json::json!({"level": 3}), &atom_hash)
+            .await;
+    let plain_hash = [97u8; 32];
+    let plain_l =
+        insert_claim_with_props_and_hash(&pool, a1, serde_json::json!({}), &plain_hash).await;
+    let plain_r =
+        insert_claim_with_props_and_hash(&pool, a2, serde_json::json!({}), &plain_hash).await;
+    seeds.push(atom_l);
+    seeds.push(plain_l);
+    let mut kept = vec![
+        canonical(atom_l, atom_r).unwrap(),
+        canonical(plain_l, plain_r).unwrap(),
+    ];
+    kept.sort_unstable();
+
+    let emitted = ContentHashBlocker
+        .candidates(&pool, &seeds)
+        .await
+        .expect("content-hash candidates");
+    for pair in structural.iter().chain(kept.iter()) {
+        assert!(
+            emitted.contains(pair),
+            "ContentHashBlocker must emit {pair:?}, got {emitted:?}"
+        );
+    }
+
+    for eligibility in [
+        EligibilityConfig::default(),
+        EligibilityConfig {
+            exclude_labels: vec![],
+        },
+    ] {
+        let (pairs, stats) = union_block_with_stats(
+            &pool,
+            &blockers,
+            &seeds,
+            SourceFilterConfig::default(),
+            &eligibility,
+        )
+        .await
+        .expect("union_block_with_stats");
+        assert_eq!(
+            pairs, kept,
+            "structural pairs {structural:?} must be dropped and only the atom and \
+             unlevelled pairs kept (exclude_labels = {:?})",
+            eligibility.exclude_labels
+        );
+        assert_eq!(
+            stats.ineligible_dropped,
+            structural.len(),
+            "each structural pair is counted as ineligible (exclude_labels = {:?})",
+            eligibility.exclude_labels
+        );
+    }
+}

@@ -60,7 +60,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("claim_context", "claims:read"),
     ("compare_methods", "claims:read"),
     ("embedding_neighborhood_density", "claims:read"),
-    ("entity_neighborhood", "claims:read"),
     ("evaluate_workflow_promotion", "claims:read"),
     // PROV-O JSON-LD export (backlog 4ba388eb): SELECTs only, on the caller's
     // viewer-stamped read, so a read-scoped principal can export what it can read.
@@ -97,6 +96,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("list_my_bug_reports", "claims:read"),
     ("list_mcp_tools", "claims:read"),
     ("list_perspectives", "claims:read"),
+    // Write-path telemetry (backlog c9e81bb0): counts the caller-readable
+    // AUTHORED edges of one agent's submissions; SELECTs only.
+    ("memory_health_stats", "claims:read"),
     // Enumerates the workflows the caller reads (backlog 039ef40a): SELECTs
     // only, on the caller's viewer-stamped read.
     ("list_workflows", "claims:read"),
@@ -112,7 +114,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("resolve_claim_id_prefix", "claims:read"),
     ("query_claims_by_methodology", "claims:read"),
     ("query_paper", "claims:read"),
-    ("query_triples", "claims:read"),
     ("query_undecomposed_claims", "claims:read"),
     // The atomicity screen (backlogs 72850d43, c4a8436b): viewer-stamped
     // SELECTs plus a text heuristic; nothing is written.
@@ -124,7 +125,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // nothing (its own description says so); same tier as `sheaf_cohomology`.
     ("reconcile_sheaf", "claims:read"),
     ("scoped_belief", "claims:read"),
-    ("search_triples", "claims:read"),
     ("sheaf_cohomology", "claims:read"),
     ("structure_source", "claims:read"),
     ("suggest_alternative_sets", "claims:read"),
@@ -150,12 +150,16 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("propose_admin_act", "claims:read"),
     // ─── claims:write ──────────────────────────────────────────────────
     ("add_step", "claims:write"),
+    ("batch_link_epistemic", "claims:write"),
     ("batch_submit_claims", "claims:write"),
     ("challenge_claim", "claims:write"),
     // The claim owner's twin of `POST /api/v1/challenges/:id/resolve`
     // (ruling R-3): it writes the four resolution columns of a challenge
     // through migration 168's definer, as the calling principal.
     ("resolve_challenge", "claims:write"),
+    // The challenger's twin of `POST /api/v1/challenges/:id/withdraw`: the
+    // same scope that files a challenge (`challenge_claim`).
+    ("withdraw_challenge", "claims:write"),
     ("create_frame", "claims:write"),
     ("create_perspective", "claims:write"),
     ("decide_match_candidate", "claims:write"),
@@ -200,6 +204,12 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // Its reversal: the same per-claim rule over the duplicate and the
     // canonical it was marked onto; the reversal itself is administrative.
     ("unmark_duplicate", "claims:write"),
+    // The retraction act (migration 398, backlog 5f0c974a): the same per-claim
+    // rule over the retracted claim (the retracting claim must be readable,
+    // current, and public or written by the caller: the act's FA04); its
+    // cascade (cause `retraction`) is administrative and deferred like the
+    // others.
+    ("retract_claim", "claims:write"),
     ("supersede_claim", "claims:write"),
     ("submit_ds_evidence", "claims:write"),
     // Retracts ONE BBA (ruling R-79). The per-row rule (a writer of the BBA's
@@ -217,6 +227,10 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // writes. Every act is audited in its own transaction.
     ("publicize_claims", "claims:write"),
     ("share_claims_with_team", "claims:write"),
+    // Narrowing (migration 396): a person takes their OWN claims back from
+    // public or from a team, decided by the definer (no reader loses them, or
+    // inside the undo window of their own publicize or share).
+    ("narrow_claims", "claims:write"),
     ("set_default_group", "claims:write"),
     // Human-identity visibility (migration 310): a person sets whether their
     // own name is shown to everyone. Self only, decided by the definer; the

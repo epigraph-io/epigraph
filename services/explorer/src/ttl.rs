@@ -130,9 +130,10 @@ type AnyArc = Arc<dyn Any + Send + Sync>;
 
 /// A typed-on-read TTL cache keyed by string.
 ///
-/// Keys must include the viewer's [`crate::auth::RequestAuth::cache_key`]
+/// Keys must include the viewer's [`crate::auth::SignedIn::cache_scope`]
 /// whenever the cached value came from an authenticated upstream call:
-/// upstream visibility differs per viewer.
+/// upstream visibility differs per viewer and changes with the viewer's
+/// group memberships, and the scope carries both.
 #[derive(Clone, Default)]
 pub struct ResponseCache {
     map: TtlMap<String, AnyArc>,
