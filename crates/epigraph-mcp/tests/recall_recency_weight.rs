@@ -277,3 +277,52 @@ async fn out_of_range_inputs_and_offset_are_refused(pool: PgPool) {
     .await;
     assert!(fine.is_ok(), "a zero weight pages as before: {fine:?}");
 }
+
+/// A theme-scoped recall carries `paging`. With a positive weight the page is
+/// one re-ranked window and following `next_offset` is refused, so
+/// `more_available` is false; at weight 0 the same full page reports more.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_weighted_theme_page_does_not_offer_a_next_page(pool: PgPool) {
+    let (server, viewer, agent) = setup(&pool, "recency-paging").await;
+    let theme: Uuid = sqlx::query_scalar(
+        "INSERT INTO claim_themes (label, description) VALUES ('recency paging', 'test') \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert theme");
+    for tail in ["one", "two", "three"] {
+        let id = claim(
+            &pool,
+            agent,
+            &format!("plarnith ledger {tail}"),
+            Some(&vec_angle(0.0)),
+        )
+        .await;
+        sqlx::query("UPDATE claims SET theme_id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(theme)
+            .execute(&pool)
+            .await
+            .expect("assign theme");
+    }
+    let p = |w: f64| {
+        json!({"query": "plarnith ledger", "min_truth": 0.0, "limit": 2,
+               "theme_id": theme.to_string(), "recency_weight": w})
+    };
+    for (path, pgvec) in [("hybrid", Some(vec_angle(0.0))), ("lexical", None)] {
+        let unweighted = ok(&server, &viewer, p(0.0), pgvec.clone()).await;
+        assert_eq!(
+            unweighted["paging"]["more_available"],
+            json!(true),
+            "{path}: precondition, a full theme page offers the next one: {unweighted}"
+        );
+        let weighted = ok(&server, &viewer, p(0.5), pgvec).await;
+        assert_eq!(ids(&weighted).len(), 2, "{path}: {weighted}");
+        assert_eq!(
+            weighted["paging"]["more_available"],
+            json!(false),
+            "{path}: a weighted page cannot be paged on (offset is refused): {weighted}"
+        );
+    }
+}

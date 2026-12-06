@@ -685,8 +685,9 @@ rewrites `updated_at` across the corpus.
   at `limit`, and the `auto` route's sparse test reads only the first `limit`
   rows.
 - *Refusals.* A positive weight is refused beside `offset > 0`: a re-ranked
-  window has no page continuity. Out-of-range values are refused, not
-  clamped.
+  window has no page continuity. For the same reason a theme-scoped weighted
+  recall reports `paging.more_available: false`; walk a theme with
+  `recency_weight` 0. Out-of-range values are refused, not clamped.
 - *Zero weight.* `w = 0` fetches and orders exactly as without the
   parameter.
 - *Echo and audit.* The response carries `recency {recency_weight,

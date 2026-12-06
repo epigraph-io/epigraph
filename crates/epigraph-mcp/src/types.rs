@@ -1127,8 +1127,9 @@ pub struct RecallParams {
                        created_at, AFTER the RRF fusion and BEFORE the cut to limit, over a \
                        candidate window of at least 50, so a newer claim below the page can enter \
                        it. rrf_score is reported undecayed. Rejected with offset > 0 when \
-                       positive. Echoed as recency {recency_weight, half_life_days} when either \
-                       is passed. Out of range is rejected, not clamped."
+                       positive, so paging.more_available is false. Echoed as recency \
+                       {recency_weight, half_life_days} when either is passed. Out of range is \
+                       rejected, not clamped."
     )]
     #[serde(default)]
     pub recency_weight: Option<f64>,

@@ -1630,7 +1630,9 @@ async fn recall_post_embed(
             limit,
             sql_page_len,
             next_offset: offset + sql_page_len,
-            more_available: sql_page_len == limit,
+            // A recency-weighted page is one re-ranked window and `offset` is
+            // refused beside it, so there is no next page to follow.
+            more_available: sql_page_len == limit && !recency_on,
         }),
         n_total_candidates: coverage.map(|c| c.n_total_candidates),
         coverage_rate: coverage.map(|c| c.coverage_rate),
@@ -1910,7 +1912,9 @@ struct ThemeScopeOut {
 /// produced, NOT from `results.len()`. `min_truth` and `exclude_contested` run
 /// in Rust after the SQL page, so a fully-filtered page has `results == []`
 /// while more pages remain. Treating an empty `results` as the end of the walk
-/// would silently truncate it.
+/// would silently truncate it. It is always false on a recency-weighted page:
+/// that page is one re-ranked window, and `offset` is refused beside a
+/// positive `recency_weight`, so a walk cannot continue from it.
 #[derive(serde::Serialize)]
 struct RecallPaging {
     offset: i64,
