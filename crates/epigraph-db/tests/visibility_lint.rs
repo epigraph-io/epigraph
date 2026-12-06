@@ -3692,6 +3692,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          principal's own `principal_id`. The table has no tenancy columns; it returns only \
          whether it wrote.",
     ),
+    (
+        "frame.rs",
+        "set_validated_belief_profile",
+        "WRITE of one key (`belief_profile`) of one `frames.properties` row by primary key, \
+         through `write_property`; it reads and returns no tenant content (only the seen and \
+         changed counts of that one row). Migration 117's owner-scoped UPDATE policy on \
+         `frames` gates which rows the session may change, and migration 401's guard refuses \
+         an invalid object. Its only production caller is the maintenance-only operator verb \
+         `epigraph-operator frame-belief-profile set`, which takes a connection so the write, \
+         401's queued recompute and the read-back that refuses a write which queued nothing \
+         share ONE transaction. No viewer filter to splice.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
@@ -5222,6 +5234,18 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          leaves the definer), and an id comes back only when the stamped session WRITES that \
          parent (115's `epigraph_session_writes_node`) and it has an in-force `decomposes_to` \
          edge: one bit per caller-supplied id, never a count or an owner.",
+    ),
+    (
+        "frame.rs",
+        "write_property",
+        "WRITE of one key of one `frames.properties` row by primary key, the single-key \
+         UPDATE behind `set_property` (pool) and `set_validated_belief_profile` (connection). \
+         It returns only the seen and changed counts of that one row, no tenant content. \
+         Migration 117's owner-scoped UPDATE policy on `frames` gates which rows the session \
+         may change. Generic over the executor so the maintenance-only operator verb \
+         `epigraph-operator frame-belief-profile set` can run it inside the transaction that \
+         checks migration 401 queued the frame's recompute. SCOPE: executor only; the SQL is \
+         unchanged.",
     ),
 ];
 
