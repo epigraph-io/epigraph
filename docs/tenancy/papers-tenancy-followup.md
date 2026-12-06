@@ -184,8 +184,8 @@ rows (`ingest_plan_for_scope`'s public-twin adoption): those rows already carry 
 
 ### Papers: widening, merging and narrowing
 
-Handled separately under the same backlog item (its paper half), with no change to the agents
-table or the node-tenancy functions: `epigraph_publicize_claims` /
+Handled separately under the same backlog item (its paper half, the sibling wave's migration 406),
+with no change to the agents table or the node-tenancy functions: `epigraph_publicize_claims` /
 `epigraph_share_claims_with_team` widen a group paper or merge it into the target scope's row on
 equal document key (re-point the edges, keep every ingest's provenance, a `merged_into`
 redirect, an audited and revertible event), and a maintenance re-tenant privatizes a public
