@@ -294,6 +294,7 @@ pub mod factor_audit;
 pub mod frame_belief_profile;
 pub mod group_role;
 pub mod hallucination_screen;
+pub mod hash_agent_duplicates;
 pub mod hide;
 pub mod human;
 pub mod legacy;
