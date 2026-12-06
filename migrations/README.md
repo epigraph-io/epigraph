@@ -6582,10 +6582,16 @@ the commit that closes it. No block is open.
   another wave's slot and 406 applies in any order with it). (1) **Narrowing guard:**
   `papers_narrowing_guard` (BEFORE UPDATE OF visibility, owner_group_id, invoker) refuses PTN01
   (42501) a privileged re-tenant that narrows a paper (public to a group, or one group's row to
-  another's) while an incident edge reaches a claim, evidence row, workflow or paper not owned by
-  the new owner group (a world-owned public row counts) or is itself owned or co-owned by another
-  group; the count is the maintenance-owned definer `epigraph_paper_foreign_references(paper,
-  owner)` (no application EXECUTE). An application session is still refused by 246's guards. (2)
+  another's) while an incident edge reaches a tenanted row (claim, evidence row, workflow, paper,
+  frame, context, perspective, community) that is public, whoever owns it, or not owned by the new
+  owner group, or is itself owned or co-owned by another group; the count is the maintenance-owned
+  definer `epigraph_paper_foreign_references(paper, owner)` (no application EXECUTE). A share's
+  in-place move passes it only by the declaration `epigraph.paper_widening_act =
+  '<xact id>:<paper id>'`, which the act sets around its one UPDATE. An application session is
+  still refused by 246's guards. `papers_edges_follow_tenancy` (AFTER UPDATE OF owner_group_id,
+  visibility; maintenance-owned definer `epigraph_paper_edges_follow`, 368's rule) re-meets a
+  re-tenanted paper's edges: it narrows or moves them and never makes one public. It is named
+  outside `%_inherit_tenancy` (D1's count), so the boot armed-check does not cover it. (2)
   **Widening:** `epigraph_publicize_claims` and `epigraph_share_claims_with_team` are 370's bodies
   plus one call each of `epigraph_widen_act_papers` (maintenance-owned definer, no application
   EXECUTE; md5 precondition on 370's bodies, 55000). A group paper of the groups the act moved
@@ -6604,7 +6610,9 @@ the commit that closes it. No block is open.
   copies stay). Registered in
   `tenancy_backfill`'s deferred-definer and EXECUTE registers; `paper_merges` is on
   `rls_enforcement.rs::NO_APP_SELECT`. 370's body and undo tests now run on a database migrated
-  through 370. Pinned by `epigraph-db/tests/paper_widening_406.rs` (narrowing refused and admitted;
+  through 370. Pinned by `epigraph-db/tests/paper_widening_406.rs` (narrowing refused for another
+  group's claim, edge or frame and for a public claim; admitted, with its edges re-met; the act's
+  declaration bound to one transaction and paper; the edge-to-target keep;
   a partial publicize keeps the paper private; a full publicize and a share widen it and its edges;
   merges into a public row and a team row, the document counted once by
   `ClaimIngestRepository::for_claim`; a licensed copy kept; the redirect for members only; the
