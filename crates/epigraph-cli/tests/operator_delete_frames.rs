@@ -546,6 +546,19 @@ async fn delete_frames_apply_needs_a_live_custodian_actor(pool: PgPool) {
         "{}",
         r.show()
     );
+    // The CLI's OWN pre-check refused, before any write: its message (only
+    // the CLI prints "list them with"), not the definer's CUS04 from inside
+    // the transaction, which carries the same phrase.
+    assert!(
+        r.stderr.contains("list them with") && !r.stderr.contains("CUS04"),
+        "the CLI refuses before calling the definer\n{}",
+        r.show()
+    );
+    assert!(
+        !r.stdout.contains("CUSTODIAN\t"),
+        "no custodian line is printed\n{}",
+        r.show()
+    );
     assert!(frame_exists(&pool, t1).await && frame_exists(&pool, t2).await);
     assert_eq!(bbas_on(&pool, tc).await, 1, "the companion BBA stays");
     assert!(audit_rows(&pool).await.is_empty(), "no audit row");
