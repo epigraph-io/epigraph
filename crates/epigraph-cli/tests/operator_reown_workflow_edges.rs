@@ -10,9 +10,10 @@
 //! it must hold (a plan whose own group is the world).
 //!
 //! What is pinned: the dry run prints 409's measure and the eligible edges by
-//! relationship and target group kind and writes nothing; `--apply` moves each
-//! eligible edge to its WORKFLOW's group (a workflow source's own group, else
-//! the target workflow's), never its writer's, with a manifest and one audit
+//! relationship and target group kind and writes nothing (and takes no row
+//! lock); `--apply` moves each eligible edge to its SOURCE end's group (a
+//! workflow source's own group, a step claim's group), never its writer's and
+//! never its target's, with a manifest and one audit
 //! row, and nothing else; a wrong `--confirm-count` is refused with nothing
 //! written and no manifest; the reversal restores every row byte for byte
 //! (compared column by column, not by count), holds an edge moved since, and
@@ -113,8 +114,9 @@ async fn workflow(pool: &PgPool, name: &str, owner: Uuid) -> Uuid {
     id
 }
 
-/// An edge written principal-less on the harness pool: a both-public one is
-/// stamped `('public', world)` with no writer recorded, the legacy shape.
+/// An edge written principal-less on the harness pool, with no writer
+/// recorded. [`seed`] restamps the workflow-end ones to `('public', world)`,
+/// the shape they had before migration 409.
 async fn edge(pool: &PgPool, source: (Uuid, &str), target: (Uuid, &str), rel: &str) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
@@ -183,7 +185,8 @@ struct Fx {
     e_exec_team: Uuid,
     /// `w_personal -invokes-> w_team`: the SOURCE workflow's group.
     e_ref_personal: Uuid,
-    /// `step claim -invokes-> w_team`: the TARGET workflow's group.
+    /// `step claim (personal) -invokes-> w_team`: the step claim's group, not
+    /// the target workflow's.
     e_step_invokes_team: Uuid,
     /// A world-owned plan's executes edge: held.
     e_world_plan: Uuid,
@@ -200,7 +203,28 @@ async fn seed(pool: &PgPool) -> Fx {
     let w_world = workflow(pool, "wfedge-world-plan", WORLD).await;
     let c1 = fixture::seed_public_claim(pool, author, "wfedge step one").await;
     let c2 = fixture::seed_public_claim(pool, author, "wfedge step two").await;
-    let c3 = fixture::seed_public_claim(pool, author, "wfedge step that invokes").await;
+    // A public step claim in the author's own (personal) group: its invokes
+    // follows it, not the team that owns the invoked workflow.
+    let c3 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, 'wfedge step that invokes', $2, 0.7, $3, true, 'public', $4)",
+    )
+    .bind(c3)
+    .bind(
+        c3.as_bytes()
+            .iter()
+            .copied()
+            .cycle()
+            .take(32)
+            .collect::<Vec<u8>>(),
+    )
+    .bind(author)
+    .bind(personal)
+    .execute(pool)
+    .await
+    .expect("seed the personal step claim");
     let c4 = fixture::seed_public_claim(pool, author, "wfedge world plan step").await;
     let private = fixture::seed_group_claim(pool, author, personal, "wfedge private step").await;
 
@@ -232,6 +256,16 @@ async fn seed(pool: &PgPool) -> Fx {
     // Outside the population: an agent end, a private meet, a claim-to-claim
     // edge. The apply test compares every column of them before and after.
     edge(pool, (c1, "claim"), (c2, "claim"), "step_follows").await;
+
+    // The legacy shape: before 409 every one of them was ('public', world).
+    sqlx::query(
+        "UPDATE edges SET owner_group_id = $1 \
+          WHERE visibility = 'public' AND 'workflow' IN (source_type, target_type)",
+    )
+    .bind(WORLD)
+    .execute(pool)
+    .await
+    .expect("restamp the workflow-end edges to their pre-409 owner");
 
     // A recorded writer on one legacy edge, so the rule is seen NOT to follow it.
     sqlx::query("UPDATE edges SET writer_group_id = $2 WHERE id = $1")
@@ -300,10 +334,23 @@ fn apply_args<'a>(fx: &'a Fx, count: &'a str, manifest: &'a str) -> Vec<&'a str>
 async fn the_dry_run_counts_by_relationship_and_target_kind_and_writes_nothing(pool: PgPool) {
     let fx = seed(&pool).await;
     let before = image(&pool).await;
-    let r = run_with(
-        &["reown-workflow-edges", "--operator", &fx.operator],
-        &fx.dsn,
-    );
+    // Another transaction holds a row lock on a candidate for the whole run:
+    // a dry run that took FOR UPDATE would block on it.
+    let mut holder = pool.begin().await.expect("begin the lock holder");
+    sqlx::query("SELECT id FROM edges WHERE id = $1 FOR UPDATE")
+        .bind(fx.e_exec_team)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("lock one candidate");
+    let (op, dsn) = (fx.operator.clone(), fx.dsn.clone());
+    let child = tokio::task::spawn_blocking(move || {
+        run_with(&["reown-workflow-edges", "--operator", &op], &dsn)
+    });
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(60), child).await;
+    holder.rollback().await.expect("release the lock");
+    let r = waited
+        .expect("a dry run takes no row lock: it finished while a candidate was locked")
+        .expect("join");
     assert_eq!(r.code, 0, "{}", r.show());
     for line in [
         "MEASURE\trelationship=executes\tno_writer=true\tedges=3",
@@ -312,7 +359,7 @@ async fn the_dry_run_counts_by_relationship_and_target_kind_and_writes_nothing(p
         "ELIGIBLE\trelationship=executes\ttarget_kind=personal\tno_writer=true\tedges=1",
         "ELIGIBLE\trelationship=executes\ttarget_kind=team\tno_writer=true\tedges=1",
         "ELIGIBLE\trelationship=invokes\ttarget_kind=personal\tno_writer=false\tedges=1",
-        "ELIGIBLE\trelationship=invokes\ttarget_kind=team\tno_writer=true\tedges=1",
+        "ELIGIBLE\trelationship=invokes\ttarget_kind=personal\tno_writer=true\tedges=1",
         "HELD\treason=workflow_group_world_or_seed\trelationship=executes\tedges=1",
         "ELIGIBLE-EDGES\t4",
         "HELD-EDGES\t1",
@@ -359,8 +406,8 @@ async fn apply_moves_each_edge_to_its_workflows_group_and_nothing_else(pool: PgP
     );
     assert_eq!(
         owner(&pool, fx.e_step_invokes_team).await,
-        (fx.team, public.clone()),
-        "a step claim's invokes follows the TARGET workflow"
+        (fx.personal, public.clone()),
+        "a step claim's invokes follows its SOURCE claim, not the target workflow"
     );
     assert_eq!(
         owner(&pool, fx.e_world_plan).await,

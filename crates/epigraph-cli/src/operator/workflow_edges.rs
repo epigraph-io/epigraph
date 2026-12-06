@@ -11,33 +11,33 @@
 //! claim's `invokes` of a workflow) was stamped `('public', world)`: an
 //! administrative edge nobody but a maintenance session can patch or retract.
 //! 409 changes who owns a NEW such edge and rewrites no row; this verb moves
-//! the old ones. Edges with a workflow end follow the workflow's owning group
-//! (ownership belongs to the owning team, not the author): the rule is
-//! [`TARGET_GROUP_SQL`], one expression, so a ruling that changes it changes
-//! one line.
+//! the old ones, by 409's rule (operator ruling 2026-12-06, option 1): an
+//! edge with a workflow end is owned by the owning group of its SOURCE end
+//! (ownership belongs to the owning team, not the author). The rule is
+//! [`TARGET_GROUP_SQL`], one expression:
 //!
 //! * a workflow SOURCE (`executes`; `invokes`, `depends_on`, `related_to`,
 //!   `alternative_of`, `variant_of`, `supersedes` between workflows): the
 //!   source workflow's owner group (a plan owns its membership; the referrer
 //!   owns its reference);
-//! * a claim, evidence or synthesis source with a workflow TARGET (a step
-//!   claim's `invokes`): the target workflow's owner group.
+//! * a claim SOURCE with a workflow target (a step claim's `invokes`): the
+//!   step claim's owner group.
 //!
 //! `writer_group_id` is provenance only and is not read for the owner.
 //!
 //! # Population
 //!
 //! [`POPULATION_SQL`]: migration 409's measure query (public, world-owned,
-//! a workflow end, the type pairs 409's scope covers; `AUTHORED` and every
-//! other `agent` end stays out). Each candidate is classified under a row
-//! lock:
+//! the type pairs of 409's `epigraph_edge_source_owned`; `AUTHORED` and every
+//! `agent`, `evidence` or `synthesis` end stays out). Each candidate is
+//! classified (under a row lock in the apply's transaction only):
 //!
 //! * REOWN: both endpoints are public now, both references resolve, and the
 //!   workflow's group is a `personal`, `team` or `community` group;
 //! * HELD (left as it is, counted by reason): an endpoint is no longer public
 //!   (the tenancy propagation owns that edge), an endpoint does not resolve
-//!   (an UPDATE would fail `edges_validate_refs`), or the workflow's group is
-//!   missing, the world or the seed group (nothing to follow).
+//!   (an UPDATE would fail `edges_validate_refs`), or the source end's group
+//!   is missing, the world or the seed group (nothing to follow).
 //!
 //! # The run
 //!
@@ -45,9 +45,11 @@
 //! and `writer_group_id IS NULL`), the eligible edges by relationship and
 //! target group kind (`ELIGIBLE`, with `no_writer`), the held ones by reason
 //! (`HELD`) and the totals (`ELIGIBLE-EDGES`, `HELD-EDGES`), and writes
-//! nothing. `--apply` needs `--confirm-count` (the dry run's
+//! nothing: a plain read in a READ ONLY transaction that locks no row.
+//! `--apply` needs `--confirm-count` (the dry run's
 //! `ELIGIBLE-EDGES`), `--ruling`, `--reason` and `--manifest-out`. The whole
-//! act is ONE transaction: the candidates are locked, the manifest (opened
+//! act is ONE transaction: the candidates are read again `FOR UPDATE`, the
+//! manifest (opened
 //! `create_new`) gets its header and every edge's PRIOR tuple and POST owner,
 //! `fsync`ed, BEFORE the UPDATE; then the UPDATE (compare-and-swapped on the
 //! world owner), one `security_events` row ([`EVENT_APPLY`]) and the commit.
@@ -89,20 +91,18 @@ pub const EVENT_REVERSE: &str = "operator.workflow_edges_reown_reversed";
 
 const WORLD: Uuid = Uuid::nil();
 
-/// Migration 409's measure: the world-owned public edges with a workflow end
-/// in the type pairs its scope covers (alias `e` = `edges`).
+/// Migration 409's measure: the world-owned public edges in the type pairs of
+/// its `epigraph_edge_source_owned` (alias `e` = `edges`). Read through the
+/// migration's own predicate, so the verb and the trigger name one scope.
 pub const POPULATION_SQL: &str = "e.visibility = 'public' \
      AND e.owner_group_id = '00000000-0000-0000-0000-000000000000'::uuid \
-     AND 'workflow' IN (e.source_type, e.target_type) \
-     AND e.source_type IN ('claim', 'evidence', 'synthesis', 'workflow') \
-     AND e.target_type IN ('claim', 'evidence', 'workflow')";
+     AND public.epigraph_edge_source_owned(e.source_type, e.target_type)";
 
-/// THE RULE, in one place: the group an edge with a workflow end follows.
-/// `sw` / `tw` are the source / target `workflows` rows (NULL for another
-/// endpoint type). A workflow source: its own group (a plan owns its
-/// membership, a referrer its reference); otherwise the target workflow's.
+/// THE RULE, in one place: the owning group of the edge's SOURCE end. `sw`
+/// is the source `workflows` row, `sc` the source `claims` row (one of the
+/// two is NULL).
 pub const TARGET_GROUP_SQL: &str =
-    "CASE WHEN e.source_type = 'workflow' THEN sw.owner_group_id ELSE tw.owner_group_id END";
+    "CASE WHEN e.source_type = 'workflow' THEN sw.owner_group_id ELSE sc.owner_group_id END";
 
 /// A forward run's options.
 #[derive(Debug, Clone)]
@@ -183,7 +183,10 @@ type CandidateTuple = (
     bool,
 );
 
-async fn lock_candidates(conn: &mut PgConnection) -> anyhow::Result<Vec<Candidate>> {
+/// The population, classified. `lock` takes each candidate `FOR UPDATE`: only
+/// the apply's transaction asks for it; the dry run reads without a lock.
+async fn read_candidates(conn: &mut PgConnection, lock: bool) -> anyhow::Result<Vec<Candidate>> {
+    let lock_sql = if lock { " FOR UPDATE OF e" } else { "" };
     let sql = format!(
         "-- VISIBILITY-EXEMPT: maintenance connection (operator verb).\n\
          SELECT e.id, e.relationship, e.writer_group_id IS NULL, e.owner_group_id, \
@@ -194,18 +197,17 @@ async fn lock_candidates(conn: &mut PgConnection) -> anyhow::Result<Vec<Candidat
                  AND public.validate_edge_reference(e.target_id, e.target_type)) \
            FROM public.edges e \
            LEFT JOIN public.workflows sw ON e.source_type = 'workflow' AND sw.id = e.source_id \
-           LEFT JOIN public.workflows tw ON e.target_type = 'workflow' AND tw.id = e.target_id \
+           LEFT JOIN public.claims sc ON e.source_type = 'claim' AND sc.id = e.source_id \
            LEFT JOIN public.groups g ON g.id = ({TARGET_GROUP_SQL}) \
            CROSS JOIN LATERAL public.epigraph_node_tenancy(e.source_id, e.source_type) s \
            CROSS JOIN LATERAL public.epigraph_node_tenancy(e.target_id, e.target_type) t \
           WHERE {POPULATION_SQL} \
-          ORDER BY e.id \
-          FOR UPDATE OF e"
+          ORDER BY e.id{lock_sql}"
     );
     let rows: Vec<CandidateTuple> = sqlx::query_as(&sql)
         .fetch_all(&mut *conn)
         .await
-        .context("locking the world-owned edges with a workflow end")?;
+        .context("reading the world-owned edges with a workflow end")?;
     Ok(rows
         .into_iter()
         .map(
@@ -327,7 +329,13 @@ pub async fn run(
     require_live_operator(conn, opts.operator).await?;
 
     let mut tx = conn.begin().await.context("beginning the transaction")?;
-    let candidates = lock_candidates(&mut tx).await?;
+    if !opts.apply {
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .context("making the dry run read-only")?;
+    }
+    let candidates = read_candidates(&mut tx, opts.apply).await?;
 
     // 409's measure, as its header prints it.
     let mut measure: BTreeMap<(String, bool), usize> = BTreeMap::new();
