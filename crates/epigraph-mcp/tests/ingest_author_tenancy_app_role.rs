@@ -231,13 +231,12 @@ async fn a_private_ingests_author_is_invisible_to_a_stranger(pool: PgPool) {
         unknown.unwrap_err().replace(&ghost.to_string(), "<id>"),
         "a private author answers exactly as an unknown id"
     );
-    let announced: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM events WHERE payload::text LIKE '%' || $1 || '%'",
-    )
-    .bind(name)
-    .fetch_one(&pool)
-    .await
-    .expect("events");
+    let announced: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE payload::text LIKE '%' || $1 || '%'")
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .expect("events");
     assert_eq!(
         announced, 0,
         "the event log (listed to every reader) must not carry a private author's name"

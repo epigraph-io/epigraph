@@ -469,7 +469,8 @@ pub(crate) async fn preflight_document_authors(
         let edges = PaperRepository::author_edges_conn(conn, viewer, paper_id)
             .await
             .map_err(internal_error)?;
-        retract_replaced_name_nodes(conn, viewer, scope, paper_id, authors, &explicit, &edges).await?;
+        retract_replaced_name_nodes(conn, viewer, scope, paper_id, authors, &explicit, &edges)
+            .await?;
     }
     Ok(())
 }
@@ -479,6 +480,8 @@ pub(crate) async fn preflight_document_authors(
 /// resolve to a system identity are skipped, as before (and logged); every
 /// other author gets one [`ResolvedAuthor`]. `writer` is the ingester's write
 /// identity; `paper_id` the document's `papers` row.
+// `scope` is the eighth: the walk's tenancy decides which node a name is.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_document_authors(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
@@ -499,7 +502,8 @@ pub(crate) async fn resolve_document_authors(
             .map_err(internal_error)?
     };
     let mut replaced =
-        retract_replaced_name_nodes(conn, viewer, scope, paper_id, authors, &explicit, &edges).await?;
+        retract_replaced_name_nodes(conn, viewer, scope, paper_id, authors, &explicit, &edges)
+            .await?;
     let retracted: HashSet<Uuid> = replaced
         .values()
         .filter_map(|r| r.agent_id.parse().ok())

@@ -109,10 +109,7 @@ async fn the_agents_routes_show_a_group_author_node_to_its_group_only(pool: PgPo
     assert_eq!(body["total"], 1, "{body}");
     let (status, body) = get(&state, stranger, &uri).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(
-        ids(&body).is_empty(),
-        "a stranger must not list it: {body}"
-    );
+    assert!(ids(&body).is_empty(), "a stranger must not list it: {body}");
     assert_eq!(body["total"], 0, "nor count it: {body}");
 
     // The unfiltered arm (few agents, so one page holds them all).
