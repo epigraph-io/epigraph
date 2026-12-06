@@ -52,10 +52,6 @@ pub const MAX_BATCH_LINKS: usize = 1000;
 
 const TOOL: &str = "batch_link_epistemic";
 
-/// The relationship whose pair carries at most one edge in EITHER direction
-/// (migration 358's `edges_shifted_to_pair_uniq`).
-const PAIR_UNIQUE: &str = "shifted_to";
-
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(value).map_err(internal_error)?,
@@ -259,14 +255,17 @@ pub async fn batch_link_epistemic(
             ));
             continue;
         }
-        if link.relationship == PAIR_UNIQUE {
+        // A pair carries at most one edge of these in EITHER direction (the
+        // database's own list, e.g. migration 358's `shifted_to` index).
+        if epigraph_db::PAIR_UNIQUE_RELATIONSHIPS.contains(&link.relationship.as_str()) {
             let reverse = (link.target_id, link.source_id, link.relationship.clone());
             if let Some(&first) = seen.get(&reverse) {
                 results[i] = Some(refused(
                     i,
                     "rejected",
                     invalid_params(format!(
-                        "reverses row {first}: a pair carries at most one shifted_to edge"
+                        "reverses row {first}: a pair carries at most one {} edge",
+                        link.relationship
                     )),
                 ));
                 continue;
