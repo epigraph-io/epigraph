@@ -16,6 +16,15 @@ downstream product's federated tool.
   `crates/epigraph-service/src/catalog.rs` (a coverage test fails until you
   do). `epigraph-mcp/src/scope_map.rs` only re-exports that table and holds
   the coverage tests; do not add a table there.
+- **Where a kernel tool's logic goes** → the `#[tool_router]` method stays a
+  thin wrapper. Logic another front end also needs goes into
+  `epigraph-service` ("Crate layering" below), never into `epigraph-mcp` for
+  the others to import. A workflow plan's persistence belongs to
+  `epigraph-ingest-executor`; document ingest orchestration belongs to
+  `epigraph-service` (`ds_auto` is there; the document walk still lives in
+  `epigraph-mcp/src/tools/ingestion.rs` until backlog 15f37caf moves it), so
+  a new ingest tool reuses that walk rather than adding another. Each
+  crate's doc, "Plan ownership", states its half.
 - **Downstream product** → run a separate `rmcp` server on loopback
   streamable-HTTP and mount it via `EPIGRAPH_MCP_EXTENSIONS`. See
   `epigraph-mcp/src/federation/` and
@@ -159,6 +168,16 @@ retires a row, and the filter each reader applies:
   literal. Otherwise decode a runtime query through `query_as` into a
   `FromRow` struct, never `Row::get`, which panics on a missing column or a
   type mismatch.
+- A migration that changes an authority object (any function; a view's
+  options or definition; a table's row security or a policy; a grant or a
+  default privilege; a role's attributes, settings or memberships; a
+  database setting; a trigger on claims, edges, papers or mass_functions;
+  the list is the header of `scripts/authority_snapshot.sql`) regenerates
+  `docs/tenancy/authority-snapshot.txt` in the same pull request
+  (`scripts/authority_snapshot.sh` on a fresh database migrated from empty;
+  `crates/epigraph-db/tests/authority_snapshot.rs` fails until you do), and
+  updates `docs/tenancy/AUTHORITY.md`, the current-state description of the
+  authority model, if a rule it states changes.
 - Every `ClaimRepository` statement that returns a `Claim` projects
   `claim_row_columns!(<alias>)` and decodes through `ClaimRow::into_claim`
   (`crates/epigraph-db/src/repos/claim.rs`), so the `Claim` carries the row's

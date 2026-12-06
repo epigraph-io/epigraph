@@ -3,8 +3,29 @@
 //! This crate consolidates the workflow-ingest execution logic that was
 //! previously duplicated between `epigraph-mcp::tools::workflow_ingest` and
 //! `epigraph-api::routes::workflows`. Both call sites now reduce to a thin
-//! wrapper that builds an [`epigraph_ingest::workflow::IngestPlan`] and calls
+//! wrapper that builds an [`epigraph_ingest::common::plan::IngestPlan`] and calls
 //! [`execute_workflow_ingest_plan`].
+//!
+//! # Plan ownership (backlog 854d6d78)
+//!
+//! `epigraph-ingest` builds an `IngestPlan` for documents and for workflows.
+//! Which crate EXECUTES a plan depends on its kind:
+//!
+//! * **Workflow plans: this crate.** It owns their persistence: the workflow's
+//!   claims, edges and steps ([`execute_workflow_ingest_plan`],
+//!   [`execute_workflow_ingest_plan_in_group`], [`add_step`], [`delete_step`]).
+//!   A front end that ingests a workflow builds the plan and calls this crate;
+//!   it does not write a workflow's rows itself.
+//! * **Document plans: not this crate.** The document walk (full and spine
+//!   levels) is still in `epigraph-mcp` (`tools::ingestion`), and the operator
+//!   CLI reaches it through that crate. Its target home is `epigraph-service`
+//!   (backlog 15f37caf), next to the DS auto-wiring
+//!   (`epigraph_service::ds_auto`) every document ingest runs, so do not move
+//!   it here.
+//! * **Other shared logic: `epigraph-service`.** An operation more than one
+//!   front end needs, that is not workflow-plan persistence, goes into the
+//!   service crate, never into a front end and not into this crate
+//!   (`docs/architecture/crate-layering.md`; ruling d50fa04d).
 
 pub mod authorship;
 pub mod error;
