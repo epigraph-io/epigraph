@@ -130,7 +130,10 @@
 -- `epigraph_operator_team_claim_guard()` (SECURITY INVOKER: it must see the
 -- role the statement runs as, 370's row-door shape), checks a statement issued
 -- as the APPLICATION role on a claim whose group is NOT in the session's
--- stamped write set (so only this arm admitted it): any changed column other
+-- stamped write set but IS one of the operator's teams this arm reaches (so
+-- this arm admitted it; a claim outside those teams was admitted by another
+-- policy, such as a deployed legacy `*_privacy` one, and is left to it): any
+-- changed column other
 -- than `labels`, `updated_at`, `truth_value` and the belief columns the DS
 -- path writes (`belief`, `plausibility`, `mass_on_empty`, `mass_on_missing`,
 -- `open_world_mass`, `pignistic_prob`, `beta_alpha`, `beta_beta`,
@@ -243,6 +246,13 @@ BEGIN
     END IF;
     -- The stamp's own write set admitted it: a writer's update, unchanged.
     IF NEW.owner_group_id = ANY (public.epigraph_writable_groups()) THEN
+        RETURN NULL;
+    END IF;
+    -- A claim outside every team the arm reaches was not admitted by it (a
+    -- policy this file does not own did, e.g. a deployed legacy `*_privacy`
+    -- policy): not this guard's. The NULL-classes call ignores 370's scopes,
+    -- so it covers every group any arm of this file can admit.
+    IF NOT (NEW.owner_group_id = ANY (public.epigraph_session_operator_teams(NULL::text[]))) THEN
         RETURN NULL;
     END IF;
     -- 370's scopes, while armed: a truth or belief change of a claim this arm
