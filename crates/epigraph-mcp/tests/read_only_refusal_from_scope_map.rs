@@ -4,11 +4,13 @@
 //! Read-only mode used to be a hand-placed `self.reject_if_read_only()?` line
 //! in each write tool's wrapper. A write tool that forgot the line was served
 //! on a read-only server, and the line sat wherever its author put it:
-//! `submit_claim` resolved the caller's viewer (a database round trip) before
-//! it refused. The refusal is now derived from `SCOPE_MAP` in `call_tool`, so
-//! the map that gates a bearer's scope also decides what read-only mode
-//! refuses, for every tool, before argument parsing, viewer resolution or
-//! dispatch.
+//! 31 wrappers, `submit_claim` among them, resolved the caller's viewer (a
+//! database round trip that may provision rows) before they refused. The
+//! refusal is now derived from `SCOPE_MAP` in `call_tool`, so the map that
+//! gates a bearer's scope also decides what read-only mode refuses, for every
+//! tool, before argument parsing, the wrapper's viewer resolution or
+//! dispatch. (The delegated-token, elevation and HTTP-signer gates earlier
+//! in `call_tool` still run first.)
 //!
 //! No database: the stdio dispatch runs on a lazy pool that points at a port
 //! nothing listens on. A tool that reached its body would answer with an

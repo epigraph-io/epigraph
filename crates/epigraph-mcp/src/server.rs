@@ -3328,7 +3328,12 @@ impl ServerHandler for EpiGraphMcpFull {
         // `tool.invoked` event, the lineage write and dispatch below. After
         // the HTTP scope gate, so an unauthenticated caller learns nothing
         // about which tools write. Federated calls returned above: proxied
-        // under the caller's own token, as before.
+        // under the caller's own token, as before. Not before EVERY database
+        // touch: the gates above still read (and may resolve a viewer) first
+        // -- `admit_delegated_call` for a delegated token,
+        // `elevation_at_dispatch` for a token that may be elevated, and
+        // `refuse_linked_http_signer` on HTTP. Moving those after this gate
+        // belongs to the viewer-resolution half of 9ab1ffcb (and 8c4908d6).
         if let Err(err) = self.refuse_if_read_only(&request.name) {
             self.emit_tool_invoked(
                 &format!("denied:{}", request.name),
