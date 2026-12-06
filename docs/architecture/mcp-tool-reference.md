@@ -1557,6 +1557,74 @@ When one existing claim already says it all, use mode=identity
 
 ## recall
 
+The served description and each parameter's own schema text carry the
+contract. This section covers the two opt-in ranking and reporting parameters
+(backlogs 86516894 and bd1ab376).
+
+**recency_weight and half_life_days.** `recency_weight` (w, in [0, 1],
+default 0) and `half_life_days` (h, above 0, default 365) multiply each
+candidate's fused score by `(1 - w) + w * 0.5^(age_days / h)`. The age is
+measured from `created_at`, never `updated_at`, because a belief recompute
+rewrites `updated_at` across the corpus.
+
+- *When it runs.* The decay is applied after the RRF fusion (and after the
+  workflows merge when `include_workflows` is set), then the list is stably
+  re-sorted. The `shifted_to` succession derank and the cut to `limit` run
+  after it, so succession still wins over recency.
+- *The candidate window.* The SQL page is normally cut to `limit` in SQL. A
+  positive weight therefore fetches a window of at least 50 candidates (the
+  hybrid candidate pool) on both the hybrid and the embedder-down lexical
+  branch, and the theme leg and its fusion take the same window. That is
+  what lets a newer claim ranked below the page enter it; a re-sort of the
+  page alone could not.
+- *What does not change.* `rrf_score` is reported undecayed, so on a weighted
+  page the order is not the `rrf_score` order. `paging.sql_page_len` is capped
+  at `limit`, and the `auto` route's sparse test reads only the first `limit`
+  rows.
+- *Refusals.* A positive weight is refused beside `offset > 0`: a re-ranked
+  window has no page continuity. For the same reason a theme-scoped weighted
+  recall reports `paging.more_available: false`; walk a theme with
+  `recency_weight` 0. Out-of-range values are refused, not clamped.
+- *Zero weight.* `w = 0` fetches and orders exactly as without the
+  parameter.
+- *Echo and audit.* The response carries `recency {recency_weight,
+  half_life_days}` only when either parameter was passed. The audit row
+  always records both values.
+
+**retention_diagnostics.** With `true`, the response carries
+`retention_diagnostics {n_evicted_relevant, estimated_retention_ceiling,
+top_evicted_ids, saturated}`, outside `results`.
+
+- *What counts as relevant.* A retired claim has no embedding
+  (`chk_deprecated_no_embedding`, migrations 052 and 144), so relevance comes
+  from the two legs `include_superseded` reads:
+  - lineage: the retired predecessors of the page's claims, up to five hops,
+    so the successor's embedding stands in for the retired row's;
+  - lexical: retired claims whose own text matches the query within the
+    page's `tags` / `agent_id` / `since` / theme scope.
+- *Visibility.* Both legs apply the caller's visibility predicate to every
+  returned row, so a claim the caller cannot read is neither counted nor
+  named.
+- *The fields.*
+  - `n_evicted_relevant` is the distinct claims the two legs reach.
+  - `top_evicted_ids` is the first five of them, in `historical` order.
+  - `estimated_retention_ceiling` is `current / (current + evicted)`, where
+    `current` is `n_total_candidates` (the page's claims on a path with no
+    candidate pool), and 1.0 when both are zero.
+- *A lower bound.* The lexical leg reads at most 200 rows and the lineage
+  leg is seeded from the page only, so `n_evicted_relevant` is a lower bound.
+- *saturated.* True when either side of the ceiling hit a cap, so neither
+  number is exact:
+  - a historical leg returned as many rows as it fetches;
+  - the hybrid pool was saturated (`candidate_pool_saturated`), so `current`
+    undercounts;
+  - on a path with no candidate pool, the page was full (`sql_page_len` equals
+    `limit`) or `offset` was positive, so the page's claims undercount
+    `current`.
+- *Effect on the rest of the response.* `results` and `historical` are
+  unchanged by the flag. The audit row records the flag and the ids it
+  disclosed.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
