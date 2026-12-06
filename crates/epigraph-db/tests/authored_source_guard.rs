@@ -408,6 +408,14 @@ async fn act_onto_a_fresh_successor(
     .fetch_one(&mut *tx)
     .await
     .expect("PREMISE: the claims triggers admit the successor");
+    // The supersede act declares itself before it writes its act edge, and
+    // migration 399 refuses the `supersede_act` key otherwise: declared here
+    // as the act does, so every case is judged by 391's guard alone.
+    sqlx::query("SELECT pg_catalog.set_config($1, 'on', true)")
+        .bind(epigraph_db::SUPERSEDE_ACT_SETTING)
+        .execute(&mut *tx)
+        .await
+        .expect("declare the supersede act");
     let r = insert(
         &mut tx,
         (source, "agent"),
