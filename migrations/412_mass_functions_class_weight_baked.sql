@@ -1,6 +1,7 @@
 -- Migration 412: mark the BBAs whose stored masses already carry an
 -- evidence-class weight, so the fold never applies a class weight to them a
--- second time (backlog 71d09b8d, the AD-2 evidence-class slice, shadow-first).
+-- second time (backlog 71d09b8d, evidence-class weights at the fold,
+-- shadow-first).
 --
 -- ===================================================================
 -- 1. WHY
@@ -25,8 +26,9 @@
 -- weight) whatever its `evidence_type`: it never re-weights it.
 --
 -- Shadow-first (no cohort rewrite): every row this flags is read exactly as
--- before, because each one is untyped today and the flagged arm IS the
--- untyped chain. The flag's effect is that a later typing of such a row (a
+-- before, because every clause below requires `evidence_type IS NULL` and the
+-- flagged arm IS the untyped chain. No served value moves at deploy by
+-- construction. The flag's effect is that a later typing of such a row (a
 -- backfill, an operator) cannot make the fold weight it twice.
 --
 -- ===================================================================
@@ -40,8 +42,9 @@
 --     rewrites a flagged row's masses.
 -- (b) Flags the rows the assess route wrote, and the rows of the same stored
 --     shape:
---       * every row on an `assessment` slot (migration 267): only the assess
---         route writes that slot;
+--       * an UNTYPED row on an `assessment` slot (migration 267): only the
+--         assess route writes that slot, and before this release it never
+--         typed its row;
 --       * an UNTYPED agent-less, slot-less, perspective-less `discount` row:
 --         assess's input row before it had a slot. An anonymous
 --         `/frames/:id/evidence` input has the same shape and cannot be told
@@ -49,13 +52,23 @@
 --       * an UNTYPED agent-less, slot-less, perspective-less UNLABELLED row
 --         on an assess auto-frame (`research_validity`, `paper_validity_*`):
 --         the lone-input fold that replaced assess's input in the shared slot.
---     These are the cohorts `epigraph-cli`'s evidence-type backfill already
---     refuses to type as "masses already weighted".
+--     These are the cohorts `epigraph-cli`'s evidence-type backfill refuses
+--     to type as "masses already weighted" (from this release it also
+--     refuses every untyped `assessment`-slot row and every flagged row).
 --
 -- The UPDATE fires 386's statement trigger, which queues each flagged row's
 -- claim for a belief recompute; the recompute rewrites the same values.
 --
 -- NOT FLAGGED, on purpose:
+--   * a TYPED `assessment`-slot row. The old route never typed its row, but
+--     a run of the evidence-type backfill could: before this release its
+--     `decide` refused only agent-less, perspective-less, slot-less rows, so
+--     an assess row written agent-owned (before migration 267 moved it onto
+--     the slot) on a claim that declares its type was typed from that
+--     declaration, `source_strength` left NULL. Such a row reads w x m' today
+--     (m' already carries w). Flagging it would move it to the unknown-type
+--     weight x m' at deploy, so it is left exactly as it is (weighted twice,
+--     moved by lenses) until the later ruling below decides it.
 --   * `ds_auto` rows (submit_claim, update_with_evidence, workflow outcomes,
 --     backfill_factors) written by a release before the single-discount fix
 --     hold m = c x w, typed, `source_strength = w`, and the fold reads
@@ -81,29 +94,50 @@
 -- (3) The `ds_auto` cohort written before the single-discount fix (section 2)
 --     needs the deployed cutoff (the deploy time of that fix) to be told
 --     apart; measure it before ruling on it.
+-- (4) The typed `assessment`-slot cohort (section 2, NOT FLAGGED) is in the
+--     same position as (2) with a type already recorded: a ruling may divide
+--     the weight out and keep the type (no flag), or flag it (its value then
+--     drops to the unknown-type weight x m'). Count it first:
+--       SELECT evidence_type, count(*) FROM public.mass_functions
+--        WHERE slot_kind = 'assessment' AND evidence_type IS NOT NULL
+--          AND source_strength IS NULL
+--        GROUP BY 1;
+--     (The old route stored `source_strength` NULL and the backfill leaves
+--     it NULL; the new route stores the class's served weight there, so the
+--     filter isolates the old rows before and after the binary switch.)
 --
--- Measure first (the deployed count the ruling asks for, by cohort and type):
+-- Measure first (the deployed count of the rows this flags, by cohort; the
+-- count also sizes the lock below):
 --   SELECT CASE WHEN slot_kind = 'assessment' THEN 'assessment_slot'
 --               WHEN combination_method = 'discount' THEN 'legacy_discount'
 --               ELSE 'assess_frame_lone' END AS cohort,
---          evidence_type IS NOT NULL AS typed, count(*)
+--          count(*)
 --     FROM public.mass_functions mf
 --    WHERE <the predicate below>
---    GROUP BY 1, 2;
--- A typed row in the `assessment_slot` cohort is the only row whose value
--- this changes (from the class weight, applied a second time, to the
--- untyped chain); expect none.
+--    GROUP BY 1;
+-- Informational: every counted row is untyped, so none changes value.
+--
+-- Lock: ADD COLUMN takes ACCESS EXCLUSIVE on `mass_functions` and holds it
+-- to commit, so the UPDATE below and the recompute queueing 386's trigger
+-- does for each flagged claim run under it: every BBA read and write waits
+-- until 412 commits. `lock_timeout` only bounds acquiring the lock. The
+-- count above sizes the window.
 --
 -- Deploy window: between this migration and the binary switch, the old
--- binary's assess route still writes baked masses, untyped, unflagged. Such
--- a row reads as before (it is untyped), but it lacks the flag. After the
--- switch, flag it with:
+-- binary's assess route still writes baked masses, untyped, unflagged,
+-- `source_strength` NULL. Such a row reads as before (it is untyped), but it
+-- lacks the flag. After the switch, flag it with:
 --   UPDATE public.mass_functions SET class_weight_baked = true
 --    WHERE slot_kind = 'assessment' AND evidence_type IS NULL
---      AND NOT class_weight_baked;
--- Never re-run this file's full predicate after the switch: its
--- assessment-slot clause has no type filter, so it would flag the raw typed
--- rows the new binary writes.
+--      AND source_strength IS NULL AND NOT class_weight_baked;
+-- Do not run the evidence-type backfill from an older CLI in that window
+-- (it would type such a row from its claim's declaration); this release's
+-- backfill leaves every untyped `assessment`-slot row untyped. Never re-run
+-- this file's full predicate after the switch: the new route writes an
+-- UNTYPED assessment row with raw masses when the caller sends a blank
+-- evidence type (`source_strength` set), and the flag would mark it as
+-- baked, so a later re-derivation (plan step 2) would divide a weight out
+-- of masses that never carried it.
 --
 -- Undo: `docs/runbooks/412-undo.sql`.
 
@@ -123,7 +157,8 @@ UPDATE public.mass_functions mf
    SET class_weight_baked = true
  WHERE NOT mf.class_weight_baked
    AND (
-        mf.slot_kind = 'assessment'
+        (mf.evidence_type IS NULL
+         AND mf.slot_kind = 'assessment')
      OR (mf.evidence_type IS NULL
          AND mf.source_agent_id IS NULL
          AND mf.perspective_id IS NULL

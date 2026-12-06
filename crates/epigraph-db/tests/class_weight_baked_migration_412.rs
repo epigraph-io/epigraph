@@ -185,6 +185,22 @@ async fn migration_412_flags_exactly_the_rows_whose_masses_carry_a_class_weight(
         None,
     )
     .await;
+    // A TYPED assess row on its assessment slot: the old route never typed
+    // its row, but an earlier evidence-type backfill could type it from its
+    // claim's declaration (`source_strength` left NULL). It reads w x m'
+    // today; flagging it would move it to the unknown-type weight at deploy,
+    // so 412 leaves it for a later ruling.
+    let typed_assess_slot = bba(
+        &pool,
+        agent,
+        validity,
+        Some(agent),
+        Some(("assessment", Uuid::new_v4())),
+        Some("discount"),
+        Some("empirical"),
+        None,
+    )
+    .await;
     // A lone unlabelled agent-less row on a frame assess never used.
     let other_frame_lone = bba(&pool, agent, other, None, None, None, None, None).await;
     // A cached combination row.
@@ -209,6 +225,7 @@ async fn migration_412_flags_exactly_the_rows_whose_masses_carry_a_class_weight(
         ("ds_auto", ds_auto),
         ("edge", edge),
         ("typed discount", typed_discount),
+        ("typed assessment-slot row", typed_assess_slot),
         ("lone row on another frame", other_frame_lone),
         ("cached combination", cached),
     ] {

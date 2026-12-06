@@ -6578,37 +6578,46 @@ the commit that closes it. No block is open.
   `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
   **Applied to throwaway databases only, NOT to any deployed database.**
-- **412**: `mass_functions_class_weight_baked` (backlog 71d09b8d, the AD-2 evidence-class slice,
-  shadow-first). Adds `mass_functions.class_weight_baked boolean NOT NULL DEFAULT false`
-  (catalog-only) and flags the rows whose stored masses already carry an evidence-class weight: every
+- **412**: `mass_functions_class_weight_baked` (backlog 71d09b8d, evidence-class weights at the
+  fold, shadow-first). Adds `mass_functions.class_weight_baked boolean NOT NULL DEFAULT false`
+  (catalog-only) and flags the rows whose stored masses already carry an evidence-class weight: an untyped
   `assessment`-slot row (only `/claims/:id/assess` writes that slot), an untyped agent-less,
   slot-less, perspective-less `discount` row (assess's input before slots; an anonymous
   `/frames/:id/evidence` input has the same shape), and an untyped agent-less, slot-less,
   perspective-less unlabelled row on an assess auto-frame (`research_validity`, `paper_validity_*`).
   The fold (`edge_factor::effective_source_strength_profiled`) reads a flagged row through its untyped
   chain (stored `source_strength`, else the unknown-type weight) whatever its `evidence_type`, so no
-  class weight of any lens tier reaches it; each row 412 flags is untyped, so its value does not
-  change. The same release stops `build_bba_directed` multiplying the class weight into the masses
+  class weight of any lens tier reaches it; every clause of 412's predicate requires
+  `evidence_type IS NULL`, so no flagged row's value changes at deploy. The same release stops `build_bba_directed` multiplying the class weight into the masses
   and has assess record the canonical `evidence_type` (with the class's served weight as
   `source_strength`), so the fold applies the class weight once and a lens can move it; the repo's
   upsert clears the flag when it rewrites a flagged row. The UPDATE fires 386's statement trigger,
   which queues each flagged row's claim for a recompute that rewrites the same values. NOT flagged:
   `ds_auto` rows written before the single-discount fix (m = c x w, typed, `source_strength` = w,
   read c x w^2 today): the schema cannot tell them from the raw rows written since, so flagging them
-  is a separate, ruled step (the flagged arm would read them as c x w). Pinned by
+  is a separate, ruled step (the flagged arm would read them as c x w). Also NOT flagged: a TYPED
+  `assessment`-slot row (the old route never typed its row, but an earlier evidence-type backfill
+  could type an agent-owned assess row from its claim's declaration, `source_strength` left NULL);
+  it reads w x m' with m' already carrying w, and flagging it would drop it to the unknown-type
+  weight at deploy, so it stays as it is until a later ruling (count query in the migration header,
+  plan step 4). This release's evidence-type backfill leaves every untyped `assessment`-slot row and
+  every flagged row untyped. Pinned by
   `epigraph-db/tests/class_weight_baked_migration_412.rs` (the cohorts flagged and the shapes left
   alone; a written row unflagged; the upsert clears the flag),
   `epigraph-engine/tests/class_weight_baked_fold.rs` (a lens change of a class weight moves an
   unflagged row and not a flagged one; a flagged row reads bit for bit as untyped) and
   `epigraph-api/tests/assess_class_weight_at_fold.rs` (over assess and the cache). Undo:
   `docs/runbooks/412-undo.sql` (roll the binary back first: it selects the column). **Measure first**:
-  the per-cohort count of the rows 412 flags, split typed and untyped (the query is in the migration
-  header); a typed row in the cohort is the only one whose value 412 changes. **Deploy order:**
-  migrate first (the binary selects the column). An assessment the old binary writes between the
-  migration and the switch is untyped and unflagged (it reads as before); after the switch flag it
-  with `UPDATE mass_functions SET class_weight_baked = true WHERE slot_kind = 'assessment' AND
-  evidence_type IS NULL AND NOT class_weight_baked`, and never re-run 412's full predicate then (its
-  assessment-slot clause would flag the new binary's raw typed rows). New assessments then read `Bel = w x m` where the
+  the per-cohort count of the rows 412 flags (query in the migration header): it sizes the lock
+  window, since ADD COLUMN holds ACCESS EXCLUSIVE on `mass_functions` through the UPDATE and the
+  386 recompute queueing it fires (`lock_timeout` only bounds acquiring it); and the count of the
+  typed `assessment`-slot cohort for the later ruling. **Deploy order:** migrate first (the binary
+  selects the column). An assessment the old binary writes between the migration and the switch is
+  untyped and unflagged (it reads as before); after the switch flag it with `UPDATE mass_functions
+  SET class_weight_baked = true WHERE slot_kind = 'assessment' AND evidence_type IS NULL AND
+  source_strength IS NULL AND NOT class_weight_baked`; do not run the evidence-type backfill from an
+  older CLI before that; and never re-run 412's full predicate after the switch (it would flag the
+  new route's untyped raw row, written when a caller sends a blank evidence type). New assessments then read `Bel = w x m` where the
   old route read `0.5 x m'` with `m'` already carrying w, so a new assessment's belief roughly
   doubles against an old one's on the same inputs. **Applied to throwaway databases only, NOT to any
   deployed database.**
