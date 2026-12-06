@@ -133,6 +133,9 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def require_loopback(base_url: str) -> None:
+    """Refuse a non-loopback API. A deployment behind a reverse proxy on the
+    same host IS on loopback; what keeps the bench off it is that bench.env's
+    client credentials exist only in the scratch database (see the README)."""
     host = urllib.parse.urlparse(base_url).hostname or ""
     try:
         loop = host == "localhost" or ipaddress.ip_address(host).is_loopback

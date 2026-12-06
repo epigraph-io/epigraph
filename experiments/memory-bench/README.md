@@ -169,6 +169,12 @@ bench group's claims: the per-event counts would then read 0 and 0. If it is
 false, `run` exits 1.
 
 Limits:
+- **Loopback is not proof of a scratch API.** `init` refuses a non-loopback
+  `EPIGRAPH_BENCH_BASE_URL`, but a deployment reached through a reverse
+  proxy on the same host is also on loopback. What keeps the bench off a
+  deployment is that `bench.env`'s client credentials exist only in the
+  scratch database `scratch-db.sh` created: never point `--bench-env` at
+  credentials from anywhere else.
 - **Recall ranking.** It needs an embedder. Without `OPENAI_API_KEY`, the
   server ranks semantic search with a deterministic mock vector, so the hits
   come back in an arbitrary order and the score measures nothing.
