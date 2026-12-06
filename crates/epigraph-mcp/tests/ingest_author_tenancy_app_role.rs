@@ -266,6 +266,35 @@ async fn a_private_ingests_author_is_invisible_to_a_stranger(pool: PgPool) {
         announced, 0,
         "the event log (listed to every reader) must not carry a private author's name"
     );
+
+    // The ingest report's same-name `candidates` (a read keyed by the name):
+    // the stranger's own ingest naming the author must not list the member's
+    // node there either.
+    let viewer = Viewer::resolve(&pool, stranger).await.expect("viewer");
+    let token = caller_token(stranger);
+    let report = json_of(
+        &do_ingest_document(
+            &server,
+            &viewer,
+            &extraction(
+                "10.9999/author-tenancy-stranger",
+                "Stranger Authored Paper",
+                &[name],
+                "Author tenancy stranger atom",
+            ),
+            Some(&token),
+            VisibilityChoice::Public,
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+        .expect("the stranger's ingest"),
+    );
+    let author = &report["authors"][0];
+    assert_ne!(author["agent_id"], node.to_string(), "{author}");
+    assert!(
+        !author.to_string().contains(&node.to_string()),
+        "the stranger's ingest report must not name the member's private node: {author}"
+    );
 }
 
 /// One name, four scopes: each group's private ingests share the group's own
