@@ -1,12 +1,12 @@
 -- ===================================================================
--- 401-undo.sql: take migration 401 (the database check on belief-profile
+-- 404-undo.sql: take migration 404 (the database check on belief-profile
 -- overrides and the frame-tier enqueue) back out, in ONE transaction, on the
 -- migration (superuser) DSN.
 --
 -- WHAT IT DOES:
 --   1. Drops the guard triggers on `frames` and `perspectives` and the
 --      enqueue trigger on `frames`.
---   2. Drops the five functions 401 created.
+--   2. Drops the five functions 404 created.
 --   3. Deletes the queue rows of reason `frame_profile` and narrows 386's
 --      reason check back to its three reasons.
 --
@@ -24,9 +24,9 @@
 --
 -- WHAT IT LEAVES:
 --   * Every stored `belief_profile` object, valid or not.
---   * 401's `_sqlx_migrations` row; delete it as well if 401 is to be
+--   * 404's `_sqlx_migrations` row; delete it as well if 404 is to be
 --     re-applied by `epigraph-migrate`:
---       DELETE FROM _sqlx_migrations WHERE version = 401;
+--       DELETE FROM _sqlx_migrations WHERE version = 404;
 --
 -- Idempotent.
 -- ===================================================================

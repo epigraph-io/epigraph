@@ -1,11 +1,11 @@
 //! Belief profile overrides: the DATABASE refuses an object the read path
-//! would ignore (migration 401, backlog 8773a687).
+//! would ignore (migration 404, backlog 8773a687).
 //!
-//! Before 401 only `set_frame_overrides` checked an override; a raw SQL write
+//! Before 404 only `set_frame_overrides` checked an override; a raw SQL write
 //! to `frames.properties` or `perspectives.properties` stored anything, and
 //! an invalid object stayed silently inert at every read. Asserted here:
 //!
-//! - the shape 401 checks against is the served profile's, field by field
+//! - the shape 404 checks against is the served profile's, field by field
 //!   (a field added to or removed from `BeliefProfile` fails this test until
 //!   the SQL shape follows);
 //! - over a corpus built from every parameter (good and bad values of each
@@ -15,7 +15,7 @@
 //! - raw SQL inserts and updates of `frames` and `perspectives` carrying a
 //!   refused object fail `23514` and change nothing; a valid object, its
 //!   removal and an unrelated key still write; a row holding a refused
-//!   object from before 401 can still have its other keys written.
+//!   object from before 404 can still have its other keys written.
 
 use epigraph_db::{FrameRepository, PerspectiveRepository};
 use epigraph_engine::belief_profile::{validate_overrides, BeliefProfile, PROFILE_PROPERTY_KEY};
@@ -28,14 +28,14 @@ async fn sql_problem(pool: &PgPool, overrides: &Value) -> Option<String> {
         .bind(overrides)
         .fetch_one(pool)
         .await
-        .expect("call the 401 check")
+        .expect("call the 404 check")
 }
 
 async fn sql_shape(pool: &PgPool) -> Value {
     sqlx::query_scalar("SELECT public.epigraph_belief_profile_shape()")
         .fetch_one(pool)
         .await
-        .expect("read the 401 shape")
+        .expect("read the 404 shape")
 }
 
 fn kind(shape: &Value) -> &str {
@@ -63,7 +63,7 @@ fn assert_shape_matches(shape: &Value, value: &Value, path: &str) {
             rust_sorted.sort();
             assert_eq!(
                 sql_sorted, rust_sorted,
-                "`{path}`: migration 401's shape and BeliefProfile name different fields; \
+                "`{path}`: migration 404's shape and BeliefProfile name different fields; \
                  update epigraph_belief_profile_shape() in a new migration"
             );
             for (k, s) in fields {
@@ -233,7 +233,7 @@ fn probes(shape: &Value, path: &[String], out: &mut Vec<(String, Value)>) {
     }
 }
 
-/// The one corner where SQL is stricter than Rust (migration 401, section
+/// The one corner where SQL is stricter than Rust (migration 404, section
 /// 2 (b)): `testimonial_when_evidenced` as an object without its own
 /// `weight`, which Rust accepts only over a served `{"weight": w}`.
 fn strict_corner(path: &str, override_value: &Value) -> bool {
@@ -285,7 +285,7 @@ async fn the_sql_check_refuses_everything_the_read_path_would_ignore(pool: PgPoo
 async fn frame(pool: &PgPool) -> Uuid {
     FrameRepository::create(
         pool,
-        &format!("401 frame {}", Uuid::new_v4()),
+        &format!("404 frame {}", Uuid::new_v4()),
         None,
         &["H0".to_string(), "H1".to_string()],
     )
@@ -297,7 +297,7 @@ async fn frame(pool: &PgPool) -> Uuid {
 async fn perspective(pool: &PgPool) -> Uuid {
     PerspectiveRepository::create(
         pool,
-        &format!("401 lens {}", Uuid::new_v4()),
+        &format!("404 lens {}", Uuid::new_v4()),
         None,
         None,
         Some("analytical"),
@@ -341,7 +341,7 @@ async fn raw_sql_cannot_store_a_refused_object_on_frames_or_perspectives(pool: P
         "INSERT INTO frames (name, hypotheses, properties) \
          VALUES ($1, ARRAY['h0','h1'], jsonb_build_object('belief_profile', $2::jsonb))",
     )
-    .bind(format!("401 bad {}", Uuid::new_v4()))
+    .bind(format!("404 bad {}", Uuid::new_v4()))
     .bind(&bad)
     .execute(&pool)
     .await;
@@ -400,7 +400,7 @@ async fn raw_sql_cannot_store_a_refused_object_on_frames_or_perspectives(pool: P
         "INSERT INTO perspectives (name, properties) \
          VALUES ($1, jsonb_build_object('belief_profile', $2::jsonb))",
     )
-    .bind(format!("401 bad lens {}", Uuid::new_v4()))
+    .bind(format!("404 bad lens {}", Uuid::new_v4()))
     .bind(json!(0.5))
     .execute(&pool)
     .await;
@@ -408,11 +408,11 @@ async fn raw_sql_cannot_store_a_refused_object_on_frames_or_perspectives(pool: P
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_row_holding_a_refused_object_from_before_401_keeps_its_other_keys_writable(
+async fn a_row_holding_a_refused_object_from_before_404_keeps_its_other_keys_writable(
     pool: PgPool,
 ) {
     let f = frame(&pool).await;
-    // A row written before 401 existed: the guard is off for the seed.
+    // A row written before 404 existed: the guard is off for the seed.
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("ALTER TABLE frames DISABLE TRIGGER frames_belief_profile_override_guard")
         .execute(&mut *tx)

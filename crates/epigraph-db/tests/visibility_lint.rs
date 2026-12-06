@@ -3769,10 +3769,10 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE of one key (`belief_profile`) of one `frames.properties` row by primary key, \
          through `write_property`; it reads and returns no tenant content (only the seen and \
          changed counts of that one row). Migration 117's owner-scoped UPDATE policy on \
-         `frames` gates which rows the session may change, and migration 401's guard refuses \
+         `frames` gates which rows the session may change, and migration 404's guard refuses \
          an invalid object. Its only production caller is the maintenance-only operator verb \
          `epigraph-operator frame-belief-profile set`, which takes a connection so the write, \
-         401's queued recompute and the read-back that refuses a write which queued nothing \
+         404's queued recompute and the read-back that refuses a write which queued nothing \
          share ONE transaction. No viewer filter to splice.",
     ),
 ];
@@ -5315,7 +5315,7 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          Migration 117's owner-scoped UPDATE policy on `frames` gates which rows the session \
          may change. Generic over the executor so the maintenance-only operator verb \
          `epigraph-operator frame-belief-profile set` can run it inside the transaction that \
-         checks migration 401 queued the frame's recompute. SCOPE: executor only; the SQL is \
+         checks migration 404 queued the frame's recompute. SCOPE: executor only; the SQL is \
          unchanged.",
     ),
 ];

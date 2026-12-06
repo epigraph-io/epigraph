@@ -131,7 +131,7 @@
 //!
 //! * `frame-belief-profile set` — write a frame's `belief_profile` override
 //!   object through the engine's validated writer, refusing the write unless
-//!   migration 401's trigger queued the recompute of every claim folded on
+//!   migration 404's trigger queued the recompute of every claim folded on
 //!   the frame (ruling a2162099). Audited
 //!   (`operator.frame_belief_profile_set`).
 //!

@@ -1,4 +1,4 @@
--- Migration 401: the database refuses an invalid belief-profile override, and
+-- Migration 404: the database refuses an invalid belief-profile override, and
 -- a change to a frame's belief tier queues the frame's cached beliefs for a
 -- recompute (backlog 8773a687; ruling a2162099 on backlog 4d14e902).
 --
@@ -65,7 +65,7 @@
 --     UPDATE OF properties on `frames` and on `perspectives`, invoker. It
 --     raises `23514` (check_violation) when the row's `belief_profile`
 --     object is refused by (b). An UPDATE that leaves the object as it was
---     is not checked, so a row that holds an invalid object from before 401
+--     is not checked, so a row that holds an invalid object from before 404
 --     can still have its other keys written; the object itself can only be
 --     replaced by a valid one or removed.
 -- (d) `public.epigraph_enqueue_belief_recompute_frame()`: AFTER UPDATE OF
@@ -95,7 +95,7 @@
 -- 3. DEPLOY AND UNDO
 -- ===================================================================
 --
--- No binary depends on 401. Rows holding an invalid object before 401 are
+-- No binary depends on 404. Rows holding an invalid object before 404 are
 -- not touched (the guard checks writes, not rows); list them after the
 -- migration with
 --   SELECT 'frames', id FROM public.frames
@@ -113,7 +113,7 @@
 -- re-checks its rows. `lock_timeout` makes a busy table fail this migration
 -- fast (re-run it).
 --
--- Undo: docs/runbooks/401-undo.sql.
+-- Undo: docs/runbooks/404-undo.sql.
 
 SET LOCAL lock_timeout = '3s';
 
@@ -189,7 +189,7 @@ SET search_path = pg_catalog, pg_temp AS $$
     }}'::jsonb
 $$;
 COMMENT ON FUNCTION public.epigraph_belief_profile_shape() IS
-    'Migration 401: the belief profile''s parameter tree (KEEP IN STEP with '
+    'Migration 404: the belief profile''s parameter tree (KEEP IN STEP with '
     'epigraph_engine::belief_profile::BeliefProfile), read by '
     'epigraph_belief_profile_override_problem. `lens` is listed for the drift test; an '
     'override naming it is refused.';
@@ -370,7 +370,7 @@ BEGIN
     RAISE EXCEPTION 'epigraph_belief_profile_shape: unknown node %', p_shape;
 END $$;
 COMMENT ON FUNCTION public.epigraph_belief_profile_node_problem(jsonb, jsonb, text) IS
-    'Migration 401: one node of a belief-profile override against one node of '
+    'Migration 404: one node of a belief-profile override against one node of '
     'epigraph_belief_profile_shape(); NULL when the merge patch accepts it there.';
 
 CREATE FUNCTION public.epigraph_belief_profile_override_problem(p_override jsonb)
@@ -388,7 +388,7 @@ BEGIN
         p_override, public.epigraph_belief_profile_shape(), '');
 END $$;
 COMMENT ON FUNCTION public.epigraph_belief_profile_override_problem(jsonb) IS
-    'Migration 401: NULL when a belief_profile override object is one '
+    'Migration 404: NULL when a belief_profile override object is one '
     'epigraph_engine::belief_profile::validate_overrides accepts, else the reason it is '
     'refused (never looser than the Rust check; see the migration header for the two '
     'stricter corners).';
@@ -418,12 +418,12 @@ BEGIN
             MESSAGE = pg_catalog.format('%s.properties.belief_profile refused: %s',
                                         TG_TABLE_NAME, v_why),
             HINT = 'write a frame''s object with epigraph-operator frame-belief-profile '
-                   '(epigraph_engine::belief_profile::set_frame_overrides); see migration 401';
+                   '(epigraph_engine::belief_profile::set_frame_overrides); see migration 404';
     END IF;
     RETURN NEW;
 END $$;
 COMMENT ON FUNCTION public.epigraph_belief_profile_override_guard() IS
-    'Migration 401: BEFORE INSERT OR UPDATE OF properties on frames and perspectives; '
+    'Migration 404: BEFORE INSERT OR UPDATE OF properties on frames and perspectives; '
     'refuses (23514) a belief_profile object epigraph_belief_profile_override_problem '
     'refuses. An UPDATE that keeps the object unchanged is not checked.';
 
@@ -458,7 +458,7 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_enqueue_belief_recompute_frame() FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_enqueue_belief_recompute_frame() IS
-    'Migration 401: AFTER UPDATE OF properties on frames when the frame''s belief tier '
+    'Migration 404: AFTER UPDATE OF properties on frames when the frame''s belief tier '
     '(belief_profile, intra_evidence_locality_factor, evidence_type_weights) changed; '
     'queues every claim with a BBA on the frame or whose cache records it, reason '
     'frame_profile.';
@@ -479,7 +479,7 @@ DO $$ BEGIN
         EXECUTE 'ALTER FUNCTION public.epigraph_enqueue_belief_recompute_frame() '
                 'OWNER TO epigraph_maintenance';
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 401 frame '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 404 frame '
                      'enqueue runs as its creator.';
     END IF;
 END $$;
@@ -501,7 +501,7 @@ BEGIN
        AND public.epigraph_belief_profile_override_problem(properties -> 'belief_profile')
            IS NOT NULL;
     IF v_frames > 0 OR v_perspectives > 0 THEN
-        RAISE NOTICE 'migration 401: % frame(s) and % perspective(s) already hold a '
+        RAISE NOTICE 'migration 404: % frame(s) and % perspective(s) already hold a '
                      'belief_profile object the read path ignores; they are left as they are '
                      '(see the migration header for the query that lists them).',
                      v_frames, v_perspectives;

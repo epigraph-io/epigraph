@@ -6506,12 +6506,12 @@ the commit that closes it. No block is open.
   UPDATE EXCLUSIVE, so its scan of `claims` blocks no read or write (only DDL and VACUUM), which
   keeps 398's reason for `NOT VALID` (no scan under its ACCESS EXCLUSIVE). The scan cannot fail on a
   database 398 migrated: every row 398 found has the columns NULL and the CHECKs are enforced on
-  every write since. Catalog-guarded and idempotent; sets `lock_timeout = '3s'`. 400 and 401 are
-  claimed by open PRs (#1298, #1304); 402 does not depend on either and applies in any order with
-  them. No undo: a validated CHECK admits exactly what the `NOT VALID` one did; 398's undo drops
+  every write since. Catalog-guarded and idempotent; sets `lock_timeout = '3s'`. 400 and 401 were
+  claimed by #1298 and #1304, which the staging consolidation renumbered to 403 and 404 (400 and
+  401 stay unused); 402 does not depend on either and applies in any order with them. No undo: a validated CHECK admits exactly what the `NOT VALID` one did; 398's undo drops
   both. **Deploy order:** after 398, any time; no binary reads `convalidated`. **Applied to
   throwaway databases only, NOT to any deployed database.**
-- **400**: `drop_praxis_tables` (backlog 79c0fb86). Drops the ten parked Praxis tables
+- **403**: `drop_praxis_tables` (backlog 79c0fb86). Drops the ten parked Praxis tables
   (`praxis_access_log`, `praxis_agent_affiliations`, `praxis_claims`,
   `praxis_compliance_requirements`, `praxis_conflict_scans`, `praxis_corroboration_targets`,
   `praxis_counterfactuals`, `praxis_departments`, `praxis_interviews`,
@@ -6523,36 +6523,36 @@ the commit that closes it. No block is open.
   (b) `LOCK` ACCESS EXCLUSIVE first the tables outside the ten that the present ones reference by
   foreign key (read from `pg_constraint`, in name order; `agents` and `claims` in the known shape,
   which the drop would lock anyway when it removes the keys' triggers from them), then every present
-  table, so 400 never holds a Praxis table while it waits on a kernel table; then (c) each holds
+  table, so 403 never holds a Praxis table while it waits on a kernel table; then (c) each holds
   exactly its archived count
   (`praxis_claims` 98, `praxis_conflict_scans` 30, `praxis_corroboration_targets` 1,
   `praxis_departments` 8, `praxis_interviews` 28, the other five 0; 55000 naming every mismatch as
   `<table> (found N, expected M)`); (d) `DROP TABLE IF EXISTS ... RESTRICT` children before parents
   (conflict scans, counterfactuals, corroboration targets, agent affiliations, access log,
   compliance requirements, claims, interviews, surfaced topics, departments). An absent table is
-  skipped, so on a database built from this ledger alone 400 is a no-op. Leaves 001's
+  skipped, so on a database built from this ledger alone 403 is a no-op. Leaves 001's
   `update_updated_at_column()` and 166's `epigraph_role_agent_write_check()`, which other tables
   use. Sets `lock_timeout = '3s'`. Pinned by `epigraph-db/tests/praxis_tables_dropped.rs` (applies
   on a fresh database; drops the ten, and any present subset, over stand-ins carrying their
   inter-table foreign keys; refuses one row more in each of the ten and one fewer in a non-empty
-  one, and through the migrator leaves 400 unrecorded; refuses a session row security blinds; counts
+  one, and through the migrator leaves 403 unrecorded; refuses a session row security blinds; counts
   a row committed while it runs; waits on a held `claims` holding no Praxis table, then applies;
-  gives up with 55P03, nothing changed, on a `claims` lock held past 3s; the undo's check). Undo: `docs/runbooks/400-undo.sql`. The deployed shape of the tables (columns,
+  gives up with 55P03, nothing changed, on a `claims` lock held past 3s; the undo's check). Undo: `docs/runbooks/403-undo.sql`. The deployed shape of the tables (columns,
   owners, grants, 166's triggers) is not reproducible from any file here, so the undo restores a
-  schema-only `pg_dump` of the ten taken BEFORE 400 runs, reloads the archived rows parents first,
+  schema-only `pg_dump` of the ten taken BEFORE 403 runs, reloads the archived rows parents first,
   then runs the file, which refuses (55000) unless all ten are back at the archived counts.
   **Measure first**, right before the deploy: `SELECT count(*)` of each of the ten as a superuser
-  against the counts above (a difference makes 400 refuse, which stops the migration run there),
+  against the counts above (a difference makes 403 refuse, which stops the migration run there),
   and the tables' owner (`DROP TABLE` needs it), and the tables the ten reference by foreign key
   (`LOCK` on them needs their owner, a superuser, or UPDATE, DELETE or TRUNCATE); then take the
-  schema dump. **Quiet window:** 400 holds ACCESS EXCLUSIVE on `claims` and `agents` (not only on
+  schema dump. **Quiet window:** 403 holds ACCESS EXCLUSIVE on `claims` and `agents` (not only on
   the ten) until it commits; while it waits for them (at most 3s) new queries on them queue behind
   it, and any transaction kept open on them past 3s (a long read, a dump, another service) makes
-  400 fail with 55P03, nothing changed, which stops the migration run and the API restart. Deploy
+  403 fail with 55P03, nothing changed, which stops the migration run and the API restart. Deploy
   with no long transaction on `claims`, `agents` or the ten and no Praxis process connected.
   **Deploy order:** either order (no binary names the tables). **Applied to throwaway databases only, NOT to any
   deployed database.**
-- **401**: `belief_profile_override_check` (backlog 8773a687; ruling a2162099 on 4d14e902). (1) The
+- **404**: `belief_profile_override_check` (backlog 8773a687; ruling a2162099 on 4d14e902). (1) The
   database refuses a `belief_profile` override object the read path would ignore:
   `epigraph_belief_profile_shape()` (the profile's parameter tree as jsonb; KEEP IN STEP with
   `epigraph_engine::belief_profile::BeliefProfile`), `epigraph_belief_profile_override_problem(jsonb)`
@@ -6560,7 +6560,7 @@ the commit that closes it. No block is open.
   than Rust in two documented corners only, never looser) and the invoker guard
   `epigraph_belief_profile_override_guard()`, BEFORE INSERT OR UPDATE OF properties on `frames` and
   `perspectives`, raising `23514` when the row's object changed and is refused. A row holding a
-  refused object from before 401 is left as it is (its other keys stay writable); the migration
+  refused object from before 404 is left as it is (its other keys stay writable); the migration
   prints their count as a NOTICE and its header gives the query that lists them. (2) A change of a
   frame's belief tier (`belief_profile`, `intra_evidence_locality_factor`, `evidence_type_weights`)
   queues, in the writer's transaction, every claim with a BBA on the frame and every claim whose cache
@@ -6575,7 +6575,7 @@ the commit that closes it. No block is open.
   field by field, a differential corpus over every parameter, raw SQL on both tables, the legacy row),
   `epigraph-db/tests/frame_profile_recompute_queue.rs` (each tier key, no-op writes, the application
   role) and `epigraph-cli/tests/operator_frame_belief_profile.rs` (the verb). Undo:
-  `docs/runbooks/401-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
+  `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
   **Applied to throwaway databases only, NOT to any deployed database.**
 

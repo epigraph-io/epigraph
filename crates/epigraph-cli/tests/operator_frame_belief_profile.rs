@@ -9,13 +9,13 @@
 //!   `frame_profile` queue row per claim folded on the frame (a BBA on it, or
 //!   a cache recording it) and one `operator.frame_belief_profile_set` audit
 //!   row; a wrong count is refused with nothing written;
-//! - the ruling's refusal (a2162099 on 4d14e902): with migration 401's
+//! - the ruling's refusal (a2162099 on 4d14e902): with migration 404's
 //!   enqueue trigger disabled, the write schedules no recompute and the verb
 //!   REFUSES it, exit 1, nothing written;
 //! - an object the read path would ignore is refused before any connection;
 //! - the same object again is UNCHANGED, nothing written, including the same
 //!   object with a number spelt differently (`1` for a stored `1.0`: one
-//!   jsonb value, which 401's trigger treats as no change);
+//!   jsonb value, which 404's trigger treats as no change);
 //! - a claim whose cache records the frame (`claims.belief_frame_id`) with no
 //!   BBA on it is counted and queued like a claim with a BBA;
 //! - a `frame_profile` row another session commits for the same claim while
@@ -290,7 +290,7 @@ fn set_args<'a>(fid: &'a str, object: &'a str, extra: &[&'a str]) -> Vec<&'a str
 }
 
 /// The stored `{"testimonial_ceiling": 1.0}` and a new `{"testimonial_ceiling":
-/// 1}` are one jsonb value: 401's trigger sees no tier change and queues
+/// 1}` are one jsonb value: 404's trigger sees no tier change and queues
 /// nothing. The verb must call that UNCHANGED (compared in the database), not
 /// write it and then refuse for a missing trigger.
 #[sqlx::test(migrations = "../../migrations")]
@@ -325,7 +325,7 @@ async fn the_same_object_with_a_number_spelt_differently_is_unchanged(pool: PgPo
     assert!(audit_rows(&pool, f).await.is_empty(), "no audit row");
 }
 
-/// The second arm of 401's set: a claim whose cache records the frame
+/// The second arm of 404's set: a claim whose cache records the frame
 /// (`claims.belief_frame_id`) but has no BBA on it is counted and queued.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_claim_whose_cache_records_the_frame_is_counted_and_queued(pool: PgPool) {

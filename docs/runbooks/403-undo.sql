@@ -1,15 +1,15 @@
 -- ===================================================================
--- 400-undo.sql: take migration 400 (the ten parked Praxis tables dropped;
+-- 403-undo.sql: take migration 403 (the ten parked Praxis tables dropped;
 -- backlog 79c0fb86) back out, as a superuser on the migration DSN.
 --
--- READ FIRST. 400 did not create these tables and neither does any file in
+-- READ FIRST. 403 did not create these tables and neither does any file in
 -- this repository: the separate Praxis service's own migrations created them,
 -- and their deployed shape also carries what this database added on top
 -- (166's `role_agent_write_check` trigger, owners, grants). So this undo
 -- cannot re-create them from a file here. It restores two things the
--- operator kept BEFORE 400 ran, then this file VERIFIES the result:
+-- operator kept BEFORE 403 ran, then this file VERIFIES the result:
 --
---   * a schema-only dump of the ten tables, taken right before applying 400:
+--   * a schema-only dump of the ten tables, taken right before applying 403:
 --       pg_dump --schema-only --table=public.praxis_access_log \
 --         --table=public.praxis_agent_affiliations --table=public.praxis_claims \
 --         --table=public.praxis_compliance_requirements \
@@ -20,7 +20,7 @@
 --         <dsn> > praxis-schema.sql
 --   * the offline row archive: one JSON-lines file per table, one
 --     `row_to_json` object per line, with a row count per table (the counts
---     400 checked).
+--     403 checked).
 --
 -- No binary rollback is needed: no code in this repository names the tables.
 --
@@ -52,8 +52,8 @@
 --   4. Run THIS FILE. It refuses (55000) unless all ten tables exist and
 --      each holds the archived count, so a partial restore is reported.
 --
--- WHAT IT LEAVES: 400's `_sqlx_migrations` row. Dropping the tables again is a
--- NEW migration, never a re-run of 400. This file changes nothing and may be
+-- WHAT IT LEAVES: 403's `_sqlx_migrations` row. Dropping the tables again is a
+-- NEW migration, never a re-run of 403. This file changes nothing and may be
 -- run any number of times.
 -- ===================================================================
 DO $$
@@ -87,9 +87,9 @@ BEGIN
         END IF;
     END LOOP;
     IF cardinality(wrong) > 0 THEN
-        RAISE EXCEPTION '400-undo: the Praxis restore is incomplete: %',
+        RAISE EXCEPTION '403-undo: the Praxis restore is incomplete: %',
                         array_to_string(wrong, ', ')
             USING ERRCODE = '55000';
     END IF;
-    RAISE NOTICE '400-undo: all ten Praxis tables are present at the archived counts';
+    RAISE NOTICE '403-undo: all ten Praxis tables are present at the archived counts';
 END $$;

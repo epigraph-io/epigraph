@@ -537,7 +537,7 @@ impl FrameRepository {
     ///
     /// Takes a connection, not a pool, so a caller can write the object in
     /// the same transaction as its other statements (the operator verb checks
-    /// in that transaction that migration 401's trigger queued the frame's
+    /// in that transaction that migration 404's trigger queued the frame's
     /// recompute).
     #[doc(hidden)]
     #[instrument(skip(conn, overrides))]

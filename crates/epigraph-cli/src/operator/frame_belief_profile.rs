@@ -11,13 +11,13 @@
 //!    current object read; an object equal to the stored one is reported
 //!    UNCHANGED and nothing is written (it would queue nothing and move no
 //!    cache). Equal is jsonb equality, compared in the database, the same
-//!    test 401's trigger uses to decide whether the tier changed (`1` and
+//!    test 404's trigger uses to decide whether the tier changed (`1` and
 //!    `1.0` are one value there; they are not as `serde_json::Value`s);
 //! 2. the object is written with `set_frame_overrides` (the Rust check, then
-//!    401's guard in the database);
+//!    404's guard in the database);
 //! 3. the claims the frame's tier folds into are counted: every claim with a
 //!    BBA on the frame and every claim whose cache records it
-//!    (`claims.belief_frame_id`), the set migration 401's enqueue trigger
+//!    (`claims.belief_frame_id`), the set migration 404's enqueue trigger
 //!    queues. Each must have a `frame_profile` queue row inserted by THIS
 //!    transaction (its `xmin` is this transaction's id, so a row another
 //!    session committed meanwhile for the same claim does not count), else
@@ -25,7 +25,7 @@
 //!    That is the
 //!    ruling's "refuse an override write unless it schedules the affected
 //!    frame's recompute", checked rather than assumed: a database without
-//!    401's trigger (or with it disabled) refuses here;
+//!    404's trigger (or with it disabled) refuses here;
 //! 4. a dry run (the default) rolls back and prints what it would have done,
 //!    including the count queued; `--apply` wants that count back as
 //!    `--confirm-count` (a world frame queues nearly the corpus), writes one
@@ -52,7 +52,7 @@ use uuid::Uuid;
 /// The audit row's event type.
 pub const EVENT: &str = "operator.frame_belief_profile_set";
 
-/// The queue reason migration 401's trigger writes.
+/// The queue reason migration 404's trigger writes.
 pub const QUEUE_REASON: &str = "frame_profile";
 
 /// The run's options.
@@ -117,7 +117,7 @@ pub fn read_overrides(
 /// The dry run or the applied write. See the module docs.
 ///
 /// # Errors
-/// No such frame; the object refused (by the Rust check or 401's guard);
+/// No such frame; the object refused (by the Rust check or 404's guard);
 /// the write not scheduling the recompute of every claim it moves (REFUSED,
 /// rolled back); `--confirm-count` differing from the count; a statement
 /// failing. Nothing is committed on any error.
@@ -127,7 +127,7 @@ pub async fn run(
     out: &mut impl Write,
 ) -> anyhow::Result<Report> {
     let mut tx = conn.begin().await?;
-    // `unchanged` is jsonb equality in the database, as 401's trigger WHEN
+    // `unchanged` is jsonb equality in the database, as 404's trigger WHEN
     // clause tests it: comparing `serde_json::Value`s instead would call
     // `{"x": 1}` and `{"x": 1.0}` different, write, queue nothing (the
     // trigger sees no change) and refuse with a message about a missing
@@ -179,7 +179,7 @@ pub async fn run(
             }
         })?;
 
-    // The claims the frame's tier folds into (migration 401's trigger set),
+    // The claims the frame's tier folds into (migration 404's trigger set),
     // and how many of them have no `frame_profile` row this write added.
     // Counted in the database: a world frame's set is nearly the corpus. A
     // BBA committed on the frame since the write is counted unscheduled
@@ -189,7 +189,7 @@ pub async fn run(
     // session commits for the same claim after `mark` (a tier write on
     // another frame sharing the claim) would otherwise satisfy the check
     // even with this frame's trigger disabled. `run` opens a top-level
-    // transaction and 401's trigger has no exception block, so the rows it
+    // transaction and 404's trigger has no exception block, so the rows it
     // inserts carry the top-level id; were they ever in a subtransaction
     // the check would refuse, not pass.
     let (affected, unscheduled): (i64, i64) = sqlx::query_as(
@@ -214,7 +214,7 @@ pub async fn run(
         tx.rollback().await?;
         bail!(
             "REFUSED: the write did not schedule the recompute of {unscheduled} of the frame's \
-             {affected} claim(s) (no `{QUEUE_REASON}` row in belief_recompute_queue): is migration 401's \
+             {affected} claim(s) (no `{QUEUE_REASON}` row in belief_recompute_queue): is migration 404's \
              trigger frames_enqueue_belief_recompute_profile installed and enabled? Rolled back; \
              nothing was written"
         );

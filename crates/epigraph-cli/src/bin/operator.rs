@@ -236,7 +236,7 @@
 //!     epigraph-operator frame-belief-profile set --frame <uuid> (--json TEXT | --file F) \
 //!         --reason TEXT [--apply --confirm-count N]
 //!         (exit 1: REFUSED when the write did not queue the recompute of every claim folded
-//!          on the frame, migration 401; nothing is written)
+//!          on the frame, migration 404; nothing is written)
 
 use clap::{Parser, Subcommand};
 use epigraph_cli::operator::agent_scopes;
@@ -1911,7 +1911,7 @@ enum Command {
     /// Write a frame's `belief_profile` override object (backlog 8773a687)
     /// through the engine's validated writer, refusing the write unless it
     /// queued the recompute of every claim folded on the frame (migration
-    /// 401's trigger; ruling a2162099). MAINTENANCE-ONLY: it connects on
+    /// 404's trigger; ruling a2162099). MAINTENANCE-ONLY: it connects on
     /// EPIGRAPH_OPERATOR_MAINTENANCE_DSN alone. The dry run (default)
     /// writes, counts the queued claims and rolls back; `--apply` wants that
     /// count as `--confirm-count` and commits with one

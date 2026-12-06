@@ -1,4 +1,4 @@
-//! Migration 401: a change of a frame's belief tier queues the frame's cached
+//! Migration 404: a change of a frame's belief tier queues the frame's cached
 //! beliefs for a recompute, in the writer's transaction (ruling a2162099 on
 //! backlog 4d14e902: an override write must schedule the affected frame's
 //! recompute), and the database refuses an invalid override on the

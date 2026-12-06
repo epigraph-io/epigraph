@@ -1,4 +1,4 @@
--- Migration 400: drop the ten parked Praxis tables (backlog 79c0fb86).
+-- Migration 403: drop the ten parked Praxis tables (backlog 79c0fb86).
 --
 -- ===================================================================
 -- 1. WHY
@@ -36,7 +36,7 @@
 --      present table, in the drop order. Dropping a table with a foreign key
 --      removes the key's triggers from the referenced table, so (d) takes
 --      ACCESS EXCLUSIVE on `claims` and `agents` anyway; taking it here,
---      BEFORE any Praxis table, makes 400 wait for the kernel tables while
+--      BEFORE any Praxis table, makes 403 wait for the kernel tables while
 --      holding nothing a kernel writer could need (a `DELETE FROM claims`
 --      checks `praxis_claims` through its RESTRICT key: the reverse order
 --      could deadlock). Locking the Praxis tables means no row can land
@@ -47,9 +47,9 @@
 --   c. COUNT (55000). Each present table must hold exactly its archived
 --      count. Every mismatch is named in one error, `<table> (found N,
 --      expected M)`. A difference means rows changed after the archive:
---      re-archive and decide before 400 can run. An ABSENT table is skipped,
+--      re-archive and decide before 403 can run. An ABSENT table is skipped,
 --      so a database built from this ledger alone (none of the ten exists)
---      applies 400 as a no-op.
+--      applies 403 as a no-op.
 --   d. DROP TABLE IF EXISTS ... RESTRICT, children before parents (the order
 --      of the manifest below). That removes each table's columns,
 --      constraints, indexes, triggers (their `*_updated_at` triggers and
@@ -71,7 +71,7 @@
 -- ten as a superuser, compared with the counts above; and
 -- `SELECT relname, pg_get_userbyid(relowner) FROM pg_class
 --   WHERE relname LIKE 'praxis\_%'` (DROP TABLE needs the owner: apply as a
--- superuser or that owner). A count that differs makes 400 refuse, which
+-- superuser or that owner). A count that differs makes 403 refuse, which
 -- stops the migration run and every later file. Also list the tables the
 -- ten reference:
 -- `SELECT DISTINCT confrelid::regclass FROM pg_constraint
@@ -79,11 +79,11 @@
 -- (`claims` and `agents` in the known shape). Locking them ACCESS EXCLUSIVE
 -- needs their owner, a superuser, or UPDATE, DELETE or TRUNCATE on them.
 --
--- QUIET WINDOW: 400 holds ACCESS EXCLUSIVE on those kernel tables (not only
+-- QUIET WINDOW: 403 holds ACCESS EXCLUSIVE on those kernel tables (not only
 -- on the ten) until it commits. While it waits for them (at most 3s), every
 -- new query on `claims` and `agents` queues behind it; any session that
 -- keeps a transaction open on them past 3s (a long read, a dump, a vacuum
--- that will not yield, another service) makes 400 fail with 55P03, nothing
+-- that will not yield, another service) makes 403 fail with 55P03, nothing
 -- changed, and the migration run (and so the API restart) stops. Deploy
 -- when no long transaction touches `claims`, `agents` or the ten, and no
 -- Praxis process is connected.
@@ -92,7 +92,7 @@
 -- (`pg_dump --schema-only` with one `--table=public.<name>` per table):
 -- their deployed shape (columns, owners, grants, triggers) is not
 -- reproducible from any file in this repository. Undo:
--- `docs/runbooks/400-undo.sql` (restore that dump, reload the archived rows,
+-- `docs/runbooks/403-undo.sql` (restore that dump, reload the archived rows,
 -- then run the file to verify the ten tables and their counts).
 --
 -- Binary: either order (no code in this repository names the tables), but
@@ -147,7 +147,7 @@ BEGIN
         END IF;
     END LOOP;
     IF cardinality(blind) > 0 THEN
-        RAISE EXCEPTION '400: role % cannot read every row of %: row security is on and '
+        RAISE EXCEPTION '403: role % cannot read every row of %: row security is on and '
                         'the role is not a superuser, has no BYPASSRLS, and is not the '
                         'owner of a table that does not FORCE it, so the count check could '
                         'pass over rows it cannot see. Nothing was changed. Run as a superuser.',
@@ -185,7 +185,7 @@ BEGIN
         END IF;
     END LOOP;
     IF cardinality(mismatched) > 0 THEN
-        RAISE EXCEPTION '400: Praxis table(s) do not hold the archived row counts: %. Rows '
+        RAISE EXCEPTION '403: Praxis table(s) do not hold the archived row counts: %. Rows '
                         'changed after the archive was taken; re-archive them and decide '
                         'before dropping. Nothing was changed.',
                         array_to_string(mismatched, ', ')
