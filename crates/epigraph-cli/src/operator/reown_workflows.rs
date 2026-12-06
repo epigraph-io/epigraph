@@ -267,11 +267,17 @@
 //!     cross-reference between two steps). Since migration 120 the
 //!     claim-to-claim plan edges an ingest writes are owned by the WRITER's
 //!     group (for the ingest system agent live-linked to the operator, the
-//!     operator's personal group): these move. Every edge with a workflow,
-//!     agent or paper endpoint (`executes`, `variant_of`, `asserts`,
-//!     `AUTHORED`) is STRUCTURAL, `('public', world)`, owned by no group, and
-//!     stays, as does a claim-to-claim edge written before migration 120
-//!     (legacy, world-owned). The trigger does not rewrite any of these on its
+//!     operator's personal group): these move. Since migration 409 an edge
+//!     with a workflow end (`workflow` -> claim | workflow, `claim` ->
+//!     `workflow`) is owned by its SOURCE end's group, so a source-owned one
+//!     moves exactly when its SOURCE moves (a plan's `executes`, its outgoing
+//!     references to workflows outside the list, a moving step claim's
+//!     `invokes`), and one whose moving row is only its TARGET stays with its
+//!     source. A world-owned edge with an agent, paper or (pre-409) workflow
+//!     endpoint (`asserts`, `AUTHORED`, a legacy `executes`) is STRUCTURAL,
+//!     owned by no group, and stays (`reown-workflow-edges` moves the legacy
+//!     workflow-end ones), as does a claim-to-claim edge written before
+//!     migration 120 (legacy, world-owned). The trigger does not rewrite any of these on its
 //!     own: since migration 120 a public-to-public owner change of an endpoint
 //!     leaves every public edge alone, so this tool updates the moving edges'
 //!     `owner_group_id` itself.
@@ -394,6 +400,17 @@ pub const EVENT_REVERSE: &str = "operator.workflows_reown_reversed";
 /// `evolve_step`, authorship). Under `keep`, a source-owned public edge with
 /// one of these and at least one endpoint in the plans moves; any other
 /// relationship moves only when BOTH endpoints are in the plans.
+/// Migration 409's `epigraph_edge_source_owned`: the endpoint-type pairs
+/// whose both-public edge is owned by its SOURCE end's group (`workflow` ->
+/// `claim` | `workflow`, `claim` -> `workflow`).
+#[must_use]
+pub fn source_owned_pair(source_type: &str, target_type: &str) -> bool {
+    matches!(
+        (source_type, target_type),
+        ("workflow", "claim" | "workflow") | ("claim", "workflow")
+    )
+}
+
 pub const PLAN_RELATIONSHIPS: &[&str] = &[
     "executes",
     "variant_of",
@@ -2315,6 +2332,12 @@ pub async fn plan(
                 continue;
             }
             let plan_rel = PLAN_RELATIONSHIPS.contains(&e.relationship.as_str());
+            // Migration 409: an edge with a workflow end is its SOURCE end's
+            // group's, so it moves exactly when its source does (a plan's
+            // `executes`, its outgoing references, a moving step claim's
+            // `invokes`), and stays with its source when a moving row is only
+            // its target.
+            let wf_end = source_owned_pair(&e.source.1, &e.target.1);
             let why: Option<&'static str> = if e.tenancy.owner == target {
                 Some("already the target's")
             } else if e.tenancy.owner == WORLD
@@ -2333,7 +2356,12 @@ pub async fn plan(
                 Some("source-owned but not public, or co-owned")
             } else if !e.endpoints_public() {
                 Some("an endpoint is not public")
-            } else if !(plan_rel || (s_in && t_in)) {
+            } else if wf_end && !s_in {
+                Some(
+                    "a workflow-end edge whose source stays: it is its source end's group's \
+                     (migration 409)",
+                )
+            } else if !(plan_rel || (s_in && t_in) || wf_end) {
                 Some("source-owned, not a plan edge, one endpoint outside the plans")
             } else {
                 None

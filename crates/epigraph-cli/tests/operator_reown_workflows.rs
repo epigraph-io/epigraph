@@ -500,8 +500,8 @@ async fn seed_with(pool: &PgPool, neighbour: Neighbour) -> Fx {
     // The workflow-end edges as an ingest stamp wrote them before migration
     // 409: ('public', world), the author record kept. That legacy population
     // is what this fixture models. Since 409 the same stamp makes a
-    // both-public `executes` / `variant_of` its writer's (backlog 0239f852),
-    // which this tool then moves as a plan edge; that shape is not pinned here.
+    // both-public workflow-end edge its SOURCE end's group's; that shape is
+    // pinned by `a_keep_move_carries_its_source_owned_workflow_references`.
     sqlx::query(
         "UPDATE edges SET owner_group_id = $2 \
           WHERE id = ANY($1) AND visibility = 'public' \
@@ -1157,6 +1157,77 @@ async fn reverse(pool: &PgPool, manifest: &Path, apply: bool) -> Run {
         args.push("--apply");
     }
     run_op(pool, &args).await
+}
+
+/// Migration 409: an edge with a workflow end is owned by its SOURCE end's
+/// group. A `--visibility keep` move carries the moving plan's OUTGOING
+/// reference (alpha's head -> an unlisted public workflow of SRC) to the
+/// target, and leaves the reference INTO the plan from that unlisted workflow
+/// on SRC, its source's group; the reversal restores both exactly.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_keep_move_carries_its_source_owned_workflow_references(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let w_out = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, owner_group_id, visibility) \
+         VALUES ($1, 'unlisted-outside', 0, 'an unlisted public workflow of SRC', $2, 'public')",
+    )
+    .bind(w_out)
+    .bind(fx.src)
+    .execute(&pool)
+    .await
+    .expect("seed the unlisted workflow");
+    let mut c = pool.acquire().await.expect("acquire");
+    let out_ref = edge(
+        &mut c,
+        (fx.w_a1, "workflow"),
+        (w_out, "workflow"),
+        "invokes",
+    )
+    .await;
+    let in_ref = edge(
+        &mut c,
+        (w_out, "workflow"),
+        (fx.w_a1, "workflow"),
+        "depends_on",
+    )
+    .await;
+    drop(c);
+    for e in [out_ref, in_ref] {
+        assert_eq!(
+            tenancy(&pool, "edges", e).await,
+            (fx.src, "public".into()),
+            "PREMISE: 409 stamps the source end's group, SRC"
+        );
+    }
+    let dir = scratch_dir();
+    let manifest = dir.join("m.jsonl");
+    let before = snapshot(&pool).await;
+    let r = apply(&pool, &fx, &dir, &manifest).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(
+        tenancy(&pool, "workflows", fx.w_a1).await,
+        (fx.target, "public".into()),
+        "CALIBRATION: alpha moved"
+    );
+    assert_eq!(
+        tenancy(&pool, "edges", out_ref).await,
+        (fx.target, "public".into()),
+        "the moving plan's outgoing reference follows its source"
+    );
+    assert_eq!(
+        tenancy(&pool, "edges", in_ref).await,
+        (fx.src, "public".into()),
+        "a reference INTO the plan stays with its source's group"
+    );
+    let rev = reverse(&pool, &manifest, true).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(
+        snapshot(&pool).await,
+        before,
+        "the reversal restores every row"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[sqlx::test(migrations = "../../migrations")]
