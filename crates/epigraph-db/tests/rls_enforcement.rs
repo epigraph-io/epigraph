@@ -1860,6 +1860,17 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              reason as `edge_encryption_owner_scope_insert`: AND-ed with 077's permissive \
              `edge_encryption_tenancy`, it narrows and grants nothing.",
         ),
+        (
+            "security_events_visibility_act_privileged",
+            "claim.narrowed",
+            "396's RESTRICTIVE insert policy: its row-only arm (the event type is none of \
+             `claim.publicized`, `claim.shared_with_team`, `claim.narrowed`) says WHICH rows the \
+             restriction applies to, and grants nothing. A restrictive policy is AND-ed with the \
+             permissive `security_events_append`, so every other row still needs 077's \
+             attribution arms; a visibility-act audit row needs one of the two session arms \
+             beside it (`epigraph_bypass()` / `epigraph_definer_bypass()`, each with \
+             `created_at = now()`), i.e. the maintenance session or one of the acts' definers.",
+        ),
     ];
 
     let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
