@@ -52,10 +52,9 @@
 //!
 //! # The gate is MCP policy (backlog 9cd904df)
 //!
-//! `POST /api/v1/claims` (and `POST /api/v1/claims/batch`, which runs it once
-//! per item) is a deliberate raw write surface, by the decision recorded under
-//! backlog 9cd904df (the "Transport contract" on
-//! `epigraph_api::routes::claims::create_claim`): it runs no novelty gate and
+//! `POST /api/v1/claims` is a deliberate raw write surface, by the decision
+//! recorded under backlog 9cd904df (the "Transport contract" on the API
+//! crate's `routes::claims::create_claim`): it runs no novelty gate and
 //! no calibrated truth seeding, and deduplicates only on the exact
 //! `(content_hash, agent_id)`. The gate is MCP policy; a client that wants it
 //! over HTTP applies it itself. So there is nothing to bypass on that

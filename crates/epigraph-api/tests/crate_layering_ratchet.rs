@@ -117,7 +117,8 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     ("crates/epigraph-cli/src/cache_owner_audit.rs", 1),
     ("crates/epigraph-cli/src/lib.rs", 1),
     ("crates/epigraph-cli/src/operator/privatization.rs", 1),
-    ("crates/epigraph-mcp/src/server.rs", 2),
+    // (server.rs: 2 -> 0, entry deleted: its references named the API crate's
+    // policy-gate seam, which was deleted.)
     ("crates/epigraph-mcp/src/tools/claims.rs", 1),
     ("crates/epigraph-mcp/src/tools/link_hierarchical.rs", 1),
     ("crates/epigraph-mcp/src/tools/supersede.rs", 1),
