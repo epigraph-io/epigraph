@@ -16,6 +16,9 @@
 //!   (they share ONE check, `check_link_request`).
 //! * A refold the database refuses drops no row: `per_edge` keeps the edge
 //!   and names the target `refold_failed`; `all_or_nothing` rolls back.
+//! * An HTTP caller writes with its own identity and reads through its own
+//!   viewer; an `existing` re-hit and a `warn`-mode compound row report what
+//!   `link_epistemic` reports.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -25,7 +28,7 @@ mod common;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use common::{
-    build_scoped_test_server, first_text, personal_group_of, seed_agent, seed_claim,
+    build_scoped_test_server, first_text, personal_group_of, seed_agent, seed_caller, seed_claim,
     seed_claim_with_belief, stamp_group_private,
 };
 use epigraph_engine::belief_modes::ContradictCompoundGuard;
@@ -846,4 +849,133 @@ async fn a_failed_refold_drops_no_row_and_is_reported_on_its_target(pool: PgPool
         1,
         "row 0's mass function is stored"
     );
+}
+
+// ── identity, viewer, re-hits, warn ─────────────────────────────────────────
+
+/// An HTTP caller links two claims private to its own group: the edge is
+/// written under the caller's identity (`owned_by_caller`). An outsider
+/// sending the same row cannot read the source, which is reported exactly as
+/// a missing claim, and nothing is written for it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_http_caller_links_its_private_claims_and_an_outsider_cannot(pool: PgPool) {
+    let server = server(&pool).await;
+    let (caller, token, caller_viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let (_outsider, out_token, out_viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let group = personal_group_of(&pool, caller).await;
+    let s = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let t = seed_claim(&pool, "the caller's private target", 0.5).await;
+    stamp_group_private(&pool, s, group).await;
+    stamp_group_private(&pool, t, group).await;
+    let rows = || batch(vec![edge(s, t, "supports")], BatchLinkMode::PerEdge, false);
+
+    let out = first_text(
+        &batch_link_epistemic(&server, &out_viewer, rows(), Some(&out_token))
+            .await
+            .expect("the outsider's batch answers per row"),
+    );
+    assert_eq!(statuses(&out), ["rejected"], "{out}");
+    assert_eq!(
+        out["results"][0]["error"],
+        format!("source_claim_id {s} not found"),
+        "{out}"
+    );
+    assert_eq!(edges_among(&pool, &[s, t]).await, 0);
+
+    let resp = first_text(
+        &batch_link_epistemic(&server, &caller_viewer, rows(), Some(&token))
+            .await
+            .expect("the caller's batch"),
+    );
+    assert_eq!(statuses(&resp), ["created"], "{resp}");
+    assert_eq!(resp["results"][0]["owned_by_caller"], true, "{resp}");
+    assert_eq!(resp["results"][0]["belief_wired"], true, "{resp}");
+    assert_eq!(edges_among(&pool, &[s, t]).await, 1);
+}
+
+/// A row naming an edge that already exists is `existing`, with the
+/// `belief_wired` / `belief_wired_reason` a repeated `link_epistemic` call
+/// reports, and it costs no recompute.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_that_re_hits_an_existing_edge_reports_what_link_epistemic_does(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+    let (s1, t1) = (
+        seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await,
+        seed_claim(&pool, "re-hit single target", 0.5).await,
+    );
+    let (s2, t2) = (
+        seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await,
+        seed_claim(&pool, "re-hit batch target", 0.5).await,
+    );
+    do_link_epistemic(&server, &viewer, link(s1, t1, "supports"), None)
+        .await
+        .expect("first single call");
+    let again = first_text(
+        &do_link_epistemic(&server, &viewer, link(s1, t1, "supports"), None)
+            .await
+            .expect("repeated single call"),
+    );
+    let rows = || {
+        batch(
+            vec![edge(s2, t2, "supports")],
+            BatchLinkMode::PerEdge,
+            false,
+        )
+    };
+    let first = run(&server, &viewer, rows()).await;
+    let resp = run(&server, &viewer, rows()).await;
+
+    assert_eq!(statuses(&resp), ["existing"], "{resp}");
+    let r = &resp["results"][0];
+    assert_eq!(r["edge_id"], first["results"][0]["edge_id"], "{resp}");
+    assert_eq!(
+        r["belief_wired"], again["belief_wired"],
+        "{resp} vs {again}"
+    );
+    assert_eq!(
+        r["belief_wired_reason"], again["belief_wired_reason"],
+        "{resp} vs {again}"
+    );
+    assert_eq!(resp["totals"]["existing"], 1);
+    assert_eq!(resp["totals"]["refolds"], 0, "a re-hit refolds nothing");
+    assert_eq!(
+        edge_bbas_on(&pool, &[t2]).await,
+        1,
+        "no second mass function"
+    );
+}
+
+/// Under the `warn` guard a contradiction onto a compound target is written
+/// and the row carries `partial_contradiction_risk`, as `link_epistemic`'s
+/// response does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn warn_mode_writes_a_compound_contradiction_and_flags_the_row(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool)
+        .await
+        .with_contradict_compound_guard(ContradictCompoundGuard::Warn);
+    let s = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let compound = seed_claim(
+        &pool,
+        "warn row: the catalyst raised the yield, but it shortened the column life.",
+        0.5,
+    )
+    .await;
+    let resp = run(
+        &server,
+        &viewer,
+        batch(
+            vec![edge(s, compound, "contradicts")],
+            BatchLinkMode::PerEdge,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(statuses(&resp), ["created"], "{resp}");
+    assert_eq!(
+        resp["results"][0]["partial_contradiction_risk"]["conjuncts"], 2,
+        "{resp}"
+    );
+    assert_eq!(edges_among(&pool, &[s, compound]).await, 1);
 }

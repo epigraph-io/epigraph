@@ -1415,8 +1415,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "workflow_authority::record_workflow_write",
         ],
     ),
-    // The per-edge steps moved into helpers shared with `batch_link_epistemic`
-    // (backlog 2ab4d695); none of the three is handed the viewer:
     // The batch twin of `do_link_epistemic` (backlog 2ab4d695): opener:
     // `claim_helper::begin_author_stamped_tx`; stamped: `screen_compound_target`
     // (the compound-target decomposition test, on the author-stamped transaction,

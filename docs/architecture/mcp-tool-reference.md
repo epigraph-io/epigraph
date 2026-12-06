@@ -686,8 +686,8 @@ refusal, `error_data`.
 **Modes.**
 - `per_edge` (the default) writes every valid row, each in its own savepoint.
   A write the database refuses, such as a `shifted_to` reversal of an
-  existing edge or an endpoint in a group the caller cannot write, rolls back
-  that row only and is reported as `status: "failed"`.
+  existing edge, rolls back that row only and is reported as
+  `status: "failed"`.
 - `all_or_nothing` refuses the call with nothing written if any row is
   invalid. The refusal's `data.rejected` lists the invalid rows. It also
   rolls back every row if any write or refold fails; `data.failed_index`
