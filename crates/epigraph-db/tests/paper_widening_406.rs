@@ -2,8 +2,10 @@
 //!
 //! * THE NARROWING GUARD: a privileged re-tenant narrows a paper (public to a
 //!   group, or one group's row to another's) only while no edge incident to
-//!   it reaches a claim, evidence row, workflow or paper outside the new
+//!   it reaches a tenanted row (claim, evidence, workflow, paper, frame,
+//!   context, perspective, community) that is public or outside the new
 //!   owner group, and no incident edge is owned or co-owned by another group.
+//!   An admitted narrowing re-meets the paper's edges, so none stays public.
 //!
 //! All names and keys are invented.
 
@@ -111,12 +113,91 @@ async fn a_re_tenant_cannot_privatize_a_paper_another_groups_claim_cites(pool: P
     // Control: cited only by A's own claim, authored by a (public) agent.
     let own = paper(&pool, "10.5555/narrow-own", "public", ga).await;
     let a_claim = fixture::seed_group_claim(&pool, a, ga, "A's own claim").await;
-    edge(&pool, (own, "paper"), (a_claim, "claim"), "asserts").await;
-    edge(&pool, (a, "agent"), (own, "paper"), "authored").await;
+    let asserts = edge(&pool, (own, "paper"), (a_claim, "claim"), "asserts").await;
+    let authored = edge(&pool, (a, "agent"), (own, "paper"), "authored").await;
+    assert_eq!(
+        edge_tuple(&pool, authored).await.0,
+        "public",
+        "CALIBRATION: the authorship of a public paper is public"
+    );
     re_tenant(&pool, own, "group", ga)
         .await
         .expect("a paper only its new owner's claims cite may be narrowed");
     assert_eq!(tenancy(&pool, own).await, ("group".to_string(), ga));
+    // The admitted narrowing re-met the paper's edges: no public edge names
+    // the now-private paper.
+    assert_eq!(
+        edge_tuple(&pool, authored).await,
+        ("group".to_string(), ga),
+        "the authorship edge follows the paper into A's group"
+    );
+    assert_eq!(edge_tuple(&pool, asserts).await, ("group".to_string(), ga));
+}
+
+/// A `visibility = 'public'` claim owned by `group` (what an in-place
+/// publicize leaves: the claim keeps its owner).
+async fn public_claim_of(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, \
+                             is_current, visibility, owner_group_id) \
+         VALUES (gen_random_uuid(), $1, sha256(convert_to($1, 'UTF8')), 0.8, $2, true, \
+                 'public', $3) RETURNING id",
+    )
+    .bind(content)
+    .bind(agent)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("public claim")
+}
+
+/// A paper publicized in place (public, owner A) whose claims A publicized
+/// (public, owner A) is not narrowed back into A's group: the public readers
+/// of A's public claim would lose the document it names, and the public
+/// `asserts` edge would name a private paper. Before the fix the guard
+/// counted only rows owned outside the new owner, so this was admitted and
+/// the edge stayed public onto a group paper.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_paper_its_own_groups_public_claim_cites_is_not_privatized(pool: PgPool) {
+    let (a, ga) = fixture::seed_agent_with_group(&pool, "narrow-own-public").await;
+    let p = paper(&pool, "10.5555/narrow-own-public", "public", ga).await;
+    let c = public_claim_of(&pool, a, ga, "A's public claim").await;
+    let e = edge(&pool, (p, "paper"), (c, "claim"), "asserts").await;
+    assert_eq!(
+        edge_tuple(&pool, e).await.0,
+        "public",
+        "CALIBRATION: the edge between two public rows is public"
+    );
+    let err = re_tenant(&pool, p, "group", ga)
+        .await
+        .expect_err("a paper a public claim cites must not become private");
+    assert!(err.contains("PTN01"), "{err}");
+    assert_eq!(tenancy(&pool, p).await, ("public".to_string(), ga));
+    assert_eq!(edge_tuple(&pool, e).await.0, "public");
+}
+
+/// A frame is tenanted (258), so another group's public frame linked to the
+/// paper by a world-owned edge blocks the narrowing too. Before the fix the
+/// guard's join read claims, evidence, workflows and papers only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_groups_frame_on_the_paper_blocks_the_narrowing(pool: PgPool) {
+    let (_a, ga) = fixture::seed_agent_with_group(&pool, "narrow-frame-a").await;
+    let (_b, gb) = fixture::seed_agent_with_group(&pool, "narrow-frame-b").await;
+    let p = paper(&pool, "10.5555/narrow-frame", "public", ga).await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
+         VALUES ('narrow-frame-b', ARRAY['h0','h1']::text[], 'public', $1) RETURNING id",
+    )
+    .bind(gb)
+    .fetch_one(&pool)
+    .await
+    .expect("B's public frame");
+    edge(&pool, (frame, "frame"), (p, "paper"), "about").await;
+    let err = re_tenant(&pool, p, "group", ga)
+        .await
+        .expect_err("B's frame on the paper blocks the narrowing");
+    assert!(err.contains("PTN01"), "{err}");
+    assert_eq!(tenancy(&pool, p).await, ("public".to_string(), ga));
 }
 
 /// An edge on the paper that is itself another group's (here a declared

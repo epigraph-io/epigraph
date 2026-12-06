@@ -3012,6 +3012,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // ADMIT a narrowing (fail OPEN on a privileged re-tenant only; an
     // application session is refused by 246's guards before it is reached).
     ("epigraph_paper_foreign_references", 406),
+    // 406: a paper's edges re-met on its re-tenant (368's rule). Under a
+    // non-member owner its UPDATE of `edges` would see only the rows the
+    // re-tenanting session reads, so it refuses (42501, loud) unless its
+    // owner reads every row.
+    ("epigraph_paper_edges_follow", 406),
     // 406: the widening acts' paper step. Under a non-member owner its reads
     // and writes of `papers` and `edges` are RLS-filtered: it misses a
     // candidate paper (fail CLOSED: the paper stays private) or refuses the
@@ -6432,6 +6437,8 @@ mod definer_register_tests {
         // 387: an anchored enrollment's two pending-credential guards.
         "epigraph_passkey_enrollments_guard_insert_pending",
         "epigraph_person_authenticators_guard_insert_pending",
+        // 406: a paper row's edges re-met on its re-tenant.
+        "epigraph_paper_edges_follow",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

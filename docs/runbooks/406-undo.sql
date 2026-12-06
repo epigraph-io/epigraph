@@ -9,8 +9,10 @@
 --   * re-states 370's `epigraph_publicize_claims` and
 --     `epigraph_share_claims_with_team` byte for byte (`CREATE OR REPLACE`
 --     keeps their owner and ACL; never DROP them);
---   * drops the trigger `papers_narrowing_guard`, the functions
---     `epigraph_papers_narrowing_guard`, `epigraph_paper_foreign_references`,
+--   * drops the triggers `papers_narrowing_guard` and
+--     `papers_edges_follow_tenancy`, the functions
+--     `epigraph_papers_narrowing_guard`, `epigraph_paper_edges_follow`,
+--     `epigraph_paper_foreign_references`,
 --     `epigraph_widen_act_papers`, `epigraph_paper_merged_into` and
 --     `epigraph_revert_paper_merge`, and the table `paper_merges`;
 --   * REFUSES, changing nothing:
@@ -26,6 +28,8 @@
 -- WHAT IT LEAVES:
 --   * every paper an act widened in place, as it stands: its claims are
 --     public (or the team's) too;
+--   * every edge the follow trigger re-met on a paper's re-tenant, as it
+--     stands (fail-closed, as 368's undo);
 --   * the merged rows a revert restored, the 376 audit rows of the
 --     retirements and restorations, the ingest records copied onto
 --     survivors, and the `paper.widened` / `paper.merge_reverted` events;
@@ -532,6 +536,8 @@ REVOKE EXECUTE ON FUNCTION public.epigraph_share_claims_with_team(uuid[], uuid, 
 
 DROP TRIGGER IF EXISTS papers_narrowing_guard ON public.papers;
 DROP FUNCTION IF EXISTS public.epigraph_papers_narrowing_guard();
+DROP TRIGGER IF EXISTS papers_edges_follow_tenancy ON public.papers;
+DROP FUNCTION IF EXISTS public.epigraph_paper_edges_follow();
 DROP FUNCTION IF EXISTS public.epigraph_paper_foreign_references(uuid, uuid);
 DROP FUNCTION IF EXISTS public.epigraph_widen_act_papers(uuid[], uuid[], uuid, text, text);
 DROP FUNCTION IF EXISTS public.epigraph_paper_merged_into(uuid);

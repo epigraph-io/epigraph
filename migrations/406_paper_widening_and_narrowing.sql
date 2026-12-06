@@ -28,20 +28,29 @@
 --   1. THE NARROWING GUARD (item 7). `papers_narrowing_guard`, BEFORE UPDATE
 --      OF visibility, owner_group_id, refuses (42501, PTN01) a privileged
 --      re-tenant that NARROWS a paper (public to a group, or one group's row
---      to another group) while anything outside the new owner group
---      references it: an edge incident to the paper whose other endpoint is a
---      claim, evidence row, workflow or paper NOT owned by the new owner group
---      (a world-owned public row is everyone's, so it counts), or an edge
---      incident to the paper that is itself owned or co-owned by a real group
---      other than the new owner. The count is
---      `epigraph_paper_foreign_references(paper, new_owner)`, a maintenance-
---      owned definer (so it counts every row whatever the session may read;
---      an invoker count under row security could under-count and admit), with
---      no application EXECUTE. An ordinary session is still refused by 246's
---      two guards, which this one leaves to them (it returns at once for a
---      session that is not a privileged writer, so 246's refusal text is the
---      one an application session sees). Agents, frames and the other
---      untenanted endpoints never count: they carry no group.
+--      to another group) while anything outside the new owner group relies
+--      on it: an edge incident to the paper whose other endpoint is a
+--      tenanted row (claim, evidence row, workflow, other paper, frame,
+--      context, perspective or community) that is PUBLIC, whoever owns it
+--      (its public readers would lose the document it names), or is owned
+--      by a group other than the new owner; or an edge incident to the paper
+--      that is itself owned or co-owned by a real group other than the new
+--      owner. The count is `epigraph_paper_foreign_references(paper,
+--      new_owner)`, a maintenance-owned definer (so it counts every row
+--      whatever the session may read; an invoker count under row security
+--      could under-count and admit), with no application EXECUTE. An
+--      ordinary session is still refused by 246's two guards, which this one
+--      leaves to them (it returns at once for a session that is not a
+--      privileged writer, so 246's refusal text is the one an application
+--      session sees). Agents and the other untenanted endpoints never count:
+--      they carry no group. A world-owned edge does not count by itself: it
+--      is re-met with the paper (item 1b), and what its other end is counts.
+--   1b. THE EDGES FOLLOW (item 7). `papers_edges_follow_tenancy`, AFTER
+--      UPDATE OF visibility, owner_group_id, re-meets every edge incident to
+--      the re-tenanted paper by 368's rule (`epigraph_paper_edges_follow`):
+--      it narrows or moves an edge to its endpoints' group meet (a declared
+--      edge to `epigraph_edge_declared_meet`) and never makes one public. So
+--      an admitted narrowing leaves no public edge naming a private paper.
 --   2. THE WIDENING (item 6). `epigraph_widen_act_papers` (section 4), called
 --      once by each act after its claims moved: a GROUP paper of the groups
 --      the act moved claims out of, which names one of the act's claims,
@@ -130,12 +139,14 @@ END $$;
 -- 3. THE NARROWING GUARD (item 7)
 -- ===================================================================
 
--- What still references `p_paper` from outside `p_owner`: the edges incident
+-- What still relies on `p_paper` from outside `p_owner`: the edges incident
 -- to the paper (any relationship, in force or retracted, as either end) whose
--- other endpoint is a tenanted row (claim, evidence, workflow, another paper)
--- not owned by `p_owner`, or which are themselves owned or co-owned by a real
--- group other than `p_owner`. A definer, so row security never hides a
--- reference from the count (an invoker count would under-count and ADMIT).
+-- other endpoint is a tenanted row (claim, evidence, workflow, another paper,
+-- frame, context, perspective, community) that is PUBLIC (its public readers
+-- would lose the document it names, whoever owns it) or not owned by
+-- `p_owner`, or which are themselves owned or co-owned by a real group other
+-- than `p_owner`. A definer, so row security never hides a reference from
+-- the count (an invoker count would under-count and ADMIT).
 CREATE OR REPLACE FUNCTION public.epigraph_paper_foreign_references(p_paper uuid, p_owner uuid)
 RETURNS bigint
 LANGUAGE sql STABLE SECURITY DEFINER
@@ -152,18 +163,28 @@ SET search_path = pg_catalog, pg_temp AS $$
     )
     SELECT count(*)
       FROM inc i
-      LEFT JOIN public.claims c    ON i.other_type = 'claim'    AND c.id = i.other_id
-      LEFT JOIN public.evidence v  ON i.other_type = 'evidence' AND v.id = i.other_id
-      LEFT JOIN public.workflows w ON i.other_type = 'workflow' AND w.id = i.other_id
-      LEFT JOIN public.papers o    ON i.other_type = 'paper'    AND o.id = i.other_id
-                                  AND o.id <> p_paper
+      LEFT JOIN public.claims c       ON i.other_type = 'claim'       AND c.id = i.other_id
+      LEFT JOIN public.evidence v     ON i.other_type = 'evidence'    AND v.id = i.other_id
+      LEFT JOIN public.workflows w    ON i.other_type = 'workflow'    AND w.id = i.other_id
+      LEFT JOIN public.papers o       ON i.other_type = 'paper'       AND o.id = i.other_id
+                                     AND o.id <> p_paper
+      LEFT JOIN public.frames f       ON i.other_type = 'frame'       AND f.id = i.other_id
+      LEFT JOIN public.contexts x     ON i.other_type = 'context'     AND x.id = i.other_id
+      LEFT JOIN public.perspectives p ON i.other_type = 'perspective' AND p.id = i.other_id
+      LEFT JOIN public.communities m  ON i.other_type = 'community'   AND m.id = i.other_id
+      CROSS JOIN LATERAL (
+          SELECT COALESCE(c.visibility, v.visibility, w.visibility, o.visibility,
+                          f.visibility, x.visibility, p.visibility, m.visibility)::text AS ov,
+                 COALESCE(c.owner_group_id, v.owner_group_id, w.owner_group_id,
+                          o.owner_group_id, f.owner_group_id, x.owner_group_id,
+                          p.owner_group_id, m.owner_group_id) AS og) t
      WHERE (i.eg IS NOT NULL
             AND i.eg <> p_owner
             AND i.eg NOT IN ('00000000-0000-0000-0000-000000000000'::uuid,
                              '00000000-0000-0000-0000-00000000dead'::uuid))
         OR (i.eco IS NOT NULL AND i.eco <> p_owner)
-        OR COALESCE(c.owner_group_id, v.owner_group_id, w.owner_group_id, o.owner_group_id,
-                    p_owner) <> p_owner
+        OR t.ov = 'public'
+        OR (t.ov IS NOT NULL AND t.og IS DISTINCT FROM p_owner)
 $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_paper_foreign_references(uuid, uuid) FROM PUBLIC;
 
@@ -190,11 +211,12 @@ BEGIN
     END IF;
     v_refs := public.epigraph_paper_foreign_references(NEW.id, NEW.owner_group_id);
     IF v_refs > 0 THEN
-        RAISE EXCEPTION 'PTN01: paper % is referenced by % edge(s) outside group %; a paper is '
-                        'narrowed only while no other group''s claim or edge references it',
+        RAISE EXCEPTION 'PTN01: paper % is referenced by % edge(s) outside group % or by a '
+                        'public row; a paper is narrowed only while nothing outside its new '
+                        'owner group relies on it',
                         NEW.id, v_refs, NEW.owner_group_id
             USING ERRCODE = '42501',
-                  HINT = 'Re-tenant or retract the referencing claims and edges first, or '
+                  HINT = 'Re-tenant or retract the referencing rows and edges first, or '
                          'leave the paper as it is.';
     END IF;
     RETURN NEW;
@@ -208,6 +230,114 @@ CREATE TRIGGER papers_narrowing_guard
     WHEN (OLD.visibility IS DISTINCT FROM NEW.visibility
           OR OLD.owner_group_id IS DISTINCT FROM NEW.owner_group_id)
     EXECUTE FUNCTION public.epigraph_papers_narrowing_guard();
+
+-- ===================================================================
+-- 3b. THE EDGES FOLLOW A RE-TENANTED PAPER (item 7)
+-- ===================================================================
+-- 368's `epigraph_workflow_edges_follow`, keyed on a `paper` endpoint: every
+-- edge with the changed row as its source or target is re-met, each endpoint
+-- read from its own row (claims, evidence, workflows, papers and the four
+-- registries; any other type is ('public', world)), the meet 072's three
+-- CASEs, a DECLARED edge (260) through `epigraph_edge_declared_meet` (284),
+-- and an edge written only when the meet is `group` and its triple differs.
+-- So it narrows and moves, and never makes an edge public: the widening acts
+-- widen a paper's edges themselves (section 4, step (e)). Without it an
+-- admitted narrowing left a public edge naming a now-private paper (its id
+-- and the relationship readable by everyone), wider than the meet of its
+-- ends. Refuses to run RLS-filtered (42501), as 368's.
+--
+-- Named outside the `%_inherit_tenancy` pattern: that pattern's count is a
+-- locked decision (D1), so the boot armed-check does not cover this trigger.
+-- No opt-out: no tool re-meets a paper's edges itself.
+CREATE OR REPLACE FUNCTION public.epigraph_paper_edges_follow()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF NOT public.epigraph_definer_bypass() THEN
+        RAISE EXCEPTION 'epigraph tenancy: a paper''s edge re-meet requires a '
+                        'maintenance-role owner; refusing to run RLS-filtered'
+              USING ERRCODE = '42501';
+    END IF;
+    UPDATE public.edges e
+       SET owner_group_id    = m.g,
+           visibility        = m.v,
+           co_owner_group_id = m.co
+      FROM (
+        SELECT mm.id, d.g, mm.v, d.co
+          FROM (
+        SELECT DISTINCT e2.id, e2.dg, e2.dco,
+               CASE WHEN s.v = 'public' AND t.v = 'public'
+                         THEN '00000000-0000-0000-0000-000000000000'::uuid
+                    WHEN s.v = 'public' THEN t.g
+                    WHEN t.v = 'public' THEN s.g
+                    ELSE s.g END AS g,
+               CASE WHEN s.v = 'public' AND t.v = 'public'
+                         THEN 'public'::character varying(16)
+                    ELSE 'group'::character varying(16) END AS v,
+               CASE WHEN s.v = 'group' AND t.v = 'group' AND s.g <> t.g
+                         THEN t.g
+                    ELSE NULL END AS co
+          FROM (SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
+                  FROM public.edges x
+                 WHERE x.source_id = NEW.id AND x.source_type = 'paper'
+                UNION
+                SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
+                  FROM public.edges x
+                 WHERE x.target_id = NEW.id AND x.target_type = 'paper') e2
+          LEFT JOIN public.claims   sc ON e2.source_type = 'claim'    AND sc.id = e2.source_id
+          LEFT JOIN public.evidence se ON e2.source_type = 'evidence' AND se.id = e2.source_id
+          LEFT JOIN public.workflows sw ON e2.source_type = 'workflow' AND sw.id = e2.source_id
+          LEFT JOIN public.papers    sa ON e2.source_type = 'paper'    AND sa.id = e2.source_id
+          LEFT JOIN public.frames       sf ON e2.source_type = 'frame'       AND sf.id = e2.source_id
+          LEFT JOIN public.contexts     sx ON e2.source_type = 'context'     AND sx.id = e2.source_id
+          LEFT JOIN public.perspectives sp ON e2.source_type = 'perspective' AND sp.id = e2.source_id
+          LEFT JOIN public.communities  sm ON e2.source_type = 'community'   AND sm.id = e2.source_id
+          LEFT JOIN public.claims   tc ON e2.target_type = 'claim'    AND tc.id = e2.target_id
+          LEFT JOIN public.evidence te ON e2.target_type = 'evidence' AND te.id = e2.target_id
+          LEFT JOIN public.workflows tw ON e2.target_type = 'workflow' AND tw.id = e2.target_id
+          LEFT JOIN public.papers    ta ON e2.target_type = 'paper'    AND ta.id = e2.target_id
+          LEFT JOIN public.frames       tf ON e2.target_type = 'frame'       AND tf.id = e2.target_id
+          LEFT JOIN public.contexts     tx ON e2.target_type = 'context'     AND tx.id = e2.target_id
+          LEFT JOIN public.perspectives tp ON e2.target_type = 'perspective' AND tp.id = e2.target_id
+          LEFT JOIN public.communities  tm ON e2.target_type = 'community'   AND tm.id = e2.target_id
+          CROSS JOIN LATERAL (
+            SELECT COALESCE(sc.owner_group_id, se.owner_group_id, sw.owner_group_id,
+                            sa.owner_group_id, sf.owner_group_id, sx.owner_group_id, sp.owner_group_id,
+                            sm.owner_group_id,
+                            '00000000-0000-0000-0000-000000000000'::uuid) AS g,
+                   COALESCE(sc.visibility, se.visibility, sw.visibility,
+                            sa.visibility, sf.visibility, sx.visibility, sp.visibility, sm.visibility,
+                            'public'::character varying(16)) AS v) s
+          CROSS JOIN LATERAL (
+            SELECT COALESCE(tc.owner_group_id, te.owner_group_id, tw.owner_group_id,
+                            ta.owner_group_id, tf.owner_group_id, tx.owner_group_id, tp.owner_group_id,
+                            tm.owner_group_id,
+                            '00000000-0000-0000-0000-000000000000'::uuid) AS g,
+                   COALESCE(tc.visibility, te.visibility, tw.visibility,
+                            ta.visibility, tf.visibility, tx.visibility, tp.visibility, tm.visibility,
+                            'public'::character varying(16)) AS v) t
+          ) mm
+          CROSS JOIN LATERAL public.epigraph_edge_declared_meet(mm.dg, mm.dco, mm.v, mm.g, mm.co) d
+      ) m
+     WHERE e.id = m.id
+       AND m.g IS NOT NULL
+       AND m.v = 'group'
+       AND (e.owner_group_id, e.visibility, e.co_owner_group_id)
+           IS DISTINCT FROM (m.g, m.v, m.co);
+    RETURN NULL;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_paper_edges_follow() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS papers_edges_follow_tenancy ON public.papers;
+CREATE TRIGGER papers_edges_follow_tenancy
+    AFTER UPDATE OF owner_group_id, visibility ON public.papers
+    FOR EACH ROW
+    WHEN ((OLD.owner_group_id, OLD.visibility)
+          IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility))
+    EXECUTE FUNCTION public.epigraph_paper_edges_follow();
 
 -- ===================================================================
 -- 4a. THE MERGE RECORD: audit, revert record and redirect
@@ -1335,6 +1465,8 @@ DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         EXECUTE 'ALTER FUNCTION public.epigraph_paper_foreign_references(uuid, uuid) '
                 'OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_paper_edges_follow() '
+                'OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_widen_act_papers(uuid[], uuid[], uuid, text, '
                 'text) OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_paper_merged_into(uuid) '
@@ -1352,6 +1484,8 @@ DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN
         EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_paper_foreign_references(uuid, '
                 'uuid) FROM epigraph_app';
+        EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_paper_edges_follow() '
+                'FROM epigraph_app';
         EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_widen_act_papers(uuid[], uuid[], '
                 'uuid, text, text) FROM epigraph_app';
         EXECUTE 'REVOKE EXECUTE ON FUNCTION public.epigraph_revert_paper_merge(uuid, text) '
