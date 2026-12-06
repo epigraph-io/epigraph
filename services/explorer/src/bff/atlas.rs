@@ -631,7 +631,9 @@ async fn fetch_layout(
     f: &LayoutFetch,
 ) -> Result<Arc<ThemesLayout>, UpstreamError> {
     let key = if f.is_default_shape() {
-        user.cache_scope(api).await.map(|scope| f.cache_key(&scope))
+        user.cache_scope(api)
+            .await?
+            .map(|scope| f.cache_key(&scope))
     } else {
         None
     };

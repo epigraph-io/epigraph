@@ -1321,6 +1321,47 @@ async fn a_revoked_viewer_gets_no_cached_team_rows_on_the_landing_page() {
     app.upstream.verify().await;
 }
 
+/// Review of 757d5cdb: a 429 on the membership read that scopes the landing
+/// page's cache degrades every section with it and makes none of their data
+/// calls, which a per-principal rate limit would refuse too.
+#[tokio::test]
+async fn a_rate_limited_membership_read_degrades_the_landing_page_without_data_calls() {
+    let app = spawn().await;
+    Mock::given(method("GET"))
+        .and(path(common::GROUPS_MINE))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "error": "RateLimited", "message": "slow down"
+        })))
+        .mount(&app.upstream)
+        .await;
+    mount_get(&app, "/api/v1/stats", 200, stats_json(), 0).await;
+    mount_get(&app, "/api/v1/graph/themes/overview", 200, themes_json(), 0).await;
+    mount_get(
+        &app,
+        "/api/v1/graph/communities/overview",
+        200,
+        communities_json(),
+        0,
+    )
+    .await;
+    let sid = app.sign_in("tok");
+
+    let res = app.get_as("/explorer/", &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(
+        res.body
+            .matches("<p class=\"section-unavailable\">The EpiGraph API rejected this request.</p>")
+            .count(),
+        3,
+        "{}",
+        res.body
+    );
+    assert!(!res.body.contains("Thermodynamics"));
+    assert_eq!(app.data_requests().await.len(), 0);
+    app.upstream.verify().await;
+    assert!(app.state.sessions.get(&sid).is_some(), "a 429 ends nothing");
+}
+
 #[tokio::test]
 async fn landing_degrades_each_overview_independently() {
     // Dev bearer (localhost): a 401 on the protected overview is a plain

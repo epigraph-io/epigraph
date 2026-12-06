@@ -93,11 +93,13 @@ struct LandingPage {
 async fn landing(State(state): State<AppState>, user: SignedIn) -> Result<Html<String>, AppError> {
     let api = user.api(&state);
     // Read before the data it keys (see `SignedIn::cache_scope`).
+    // A failure each section's data call would share degrades every section
+    // with it, without making those calls (`cached`).
     let scope = user.cache_scope(&api).await;
     let key = |what: &str| {
         scope
-            .as_ref()
-            .map(|who| format!("core:landing:{what}:{who}"))
+            .clone()
+            .map(|s| s.map(|who| format!("core:landing:{what}:{who}")))
     };
     let (stats, themes, communities) = tokio::join!(
         cached(&state, key("stats"), api.stats()),
@@ -117,17 +119,19 @@ async fn landing(State(state): State<AppState>, user: SignedIn) -> Result<Html<S
 /// Per-viewer TTL cache in front of an upstream call. Only successes are
 /// cached; the key must carry `SignedIn::cache_scope` (upstream visibility
 /// differs per viewer, so two viewers get different result sets from the
-/// same URL, and changes with the viewer's group memberships). A `None` key
-/// bypasses the cache. `call` is not polled on a hit.
+/// same URL, and changes with the viewer's group memberships). An `Ok(None)`
+/// key bypasses the cache; an `Err` key is returned as is. `call` is not
+/// polled on a hit or an `Err` key.
 async fn cached<T, F>(
     state: &AppState,
-    key: Option<String>,
+    key: Result<Option<String>, UpstreamError>,
     call: F,
 ) -> Result<Arc<T>, UpstreamError>
 where
     T: Send + Sync + 'static,
     F: Future<Output = Result<T, UpstreamError>>,
 {
+    let key = key?;
     if let Some(hit) = key.as_ref().and_then(|k| state.cache.get::<T>(k)) {
         return Ok(hit);
     }

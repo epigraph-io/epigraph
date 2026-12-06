@@ -584,7 +584,7 @@ pub(crate) async fn themes_body_cached(
     let api = user.api(state);
     let key = user
         .cache_scope(&api)
-        .await
+        .await?
         .map(|scope| overview_key("themes", &scope));
     if let Some(hit) = key.as_ref().and_then(|k| state.cache.get::<ThemesBody>(k)) {
         return Ok(hit);
@@ -606,7 +606,7 @@ async fn communities(State(state): State<AppState>, user: SignedIn) -> Result<Re
     let api = user.api(&state);
     let key = user
         .cache_scope(&api)
-        .await
+        .await?
         .map(|scope| overview_key("communities", &scope));
     if let Some(hit) = key
         .as_ref()

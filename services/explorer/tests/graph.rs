@@ -643,6 +643,45 @@ async fn unreadable_memberships_bypass_the_cache() {
     assert!(app.state.sessions.get(&sid).is_some(), "a 403 ends nothing");
 }
 
+/// Review of 757d5cdb: a membership read the viewer's data calls would fail
+/// the same way (here a 429 from a per-principal rate limit) fails the
+/// request at once. Going on uncached would spend more of the same budget on
+/// calls that are refused too.
+#[tokio::test]
+async fn a_rate_limited_membership_read_fails_the_request_without_data_calls() {
+    let app = spawn().await;
+    Mock::given(method("GET"))
+        .and(path(common::GROUPS_MINE))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "error": "RateLimited", "message": "slow down"
+        })))
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/themes/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(themes_with(&["Team theme"])))
+        .mount(&app.upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/graph/communities/overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(communities_with(&["Team"])))
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+
+    for route in ["/explorer/bff/themes", "/explorer/bff/communities"] {
+        let res = app.get_as(route, &sid).await;
+        assert_eq!(res.status, StatusCode::BAD_GATEWAY, "{route}: {}", res.body);
+        assert!(!res.body.contains("Team"), "{route}: {}", res.body);
+    }
+    assert_eq!(
+        app.data_requests().await.len(),
+        0,
+        "no data call after a 429 on the membership read"
+    );
+    assert!(app.state.sessions.get(&sid).is_some(), "a 429 ends nothing");
+}
+
 #[tokio::test]
 async fn overview_failures_are_json_and_not_cached() {
     let app = spawn().await;

@@ -22,7 +22,7 @@ use super::session::{read_session_cookie, SessionId};
 use crate::error::AppError;
 use crate::links::Links;
 use crate::state::AppState;
-use crate::upstream::Api;
+use crate::upstream::{Api, UpstreamError};
 
 /// The product name shown in the header and OG `site_name`.
 pub const PRODUCT_NAME: &str = "EpiGraph Explorer";
@@ -332,7 +332,7 @@ pub struct SignedIn {
     pub auth: RequestAuth,
     pub ctx: PageCtx,
     /// [`SignedIn::cache_scope`], read at most once per request.
-    cache_scope: tokio::sync::OnceCell<Option<String>>,
+    cache_scope: tokio::sync::OnceCell<Result<Option<String>, UpstreamError>>,
 }
 
 impl SignedIn {
@@ -341,13 +341,14 @@ impl SignedIn {
         Api::new(state, &self.auth)
     }
 
-    /// This viewer's part of every [`AppState::cache`] key, or `None` when
-    /// the cache must be bypassed ([`crate::upstream::groups::cache_scope`]:
-    /// the viewer plus a fingerprint of their live group memberships). Read
-    /// once per request, on first use, so concurrent cached lookups in one
-    /// handler share a single upstream call; `api` should be the handler's
-    /// own client, so a token refresh it triggers is shared too.
-    pub async fn cache_scope(&self, api: &Api<'_>) -> Option<String> {
+    /// This viewer's part of every [`AppState::cache`] key, `Ok(None)` when
+    /// the cache must be bypassed, or the error the request must fail with
+    /// ([`crate::upstream::groups::cache_scope`]: the viewer plus a
+    /// fingerprint of their live group memberships). Read once per request,
+    /// on first use, so concurrent cached lookups in one handler share a
+    /// single upstream call and a single failure; `api` should be the
+    /// handler's own client, so a token refresh it triggers is shared too.
+    pub async fn cache_scope(&self, api: &Api<'_>) -> Result<Option<String>, UpstreamError> {
         self.cache_scope
             .get_or_init(|| crate::upstream::groups::cache_scope(api))
             .await
