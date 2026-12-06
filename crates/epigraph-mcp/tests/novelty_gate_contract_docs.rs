@@ -53,8 +53,13 @@ fn submit_claim_and_memorize_state_the_corroboration_contract() {
     for tool in ["submit_claim", "memorize"] {
         let d = description(tool);
         assert!(
-            !d.contains(concat!("novelty_gate: nothing from this call", " is written"))
-                && !d.contains(concat!("possibly another agent's): nothing from", " this call")),
+            !d.contains(concat!(
+                "novelty_gate: nothing from this call",
+                " is written"
+            )) && !d.contains(concat!(
+                "possibly another agent's): nothing from",
+                " this call"
+            )),
             "{tool}'s description still says a novelty-gate hit writes nothing: {d}"
         );
         for needle in [
@@ -63,7 +68,10 @@ fn submit_claim_and_memorize_state_the_corroboration_contract() {
             "gate_skipped",
             "HTTP POST /api/v1/claims runs no novelty gate",
         ] {
-            assert!(d.contains(needle), "{tool}'s description must say {needle:?}; got: {d}");
+            assert!(
+                d.contains(needle),
+                "{tool}'s description must say {needle:?}; got: {d}"
+            );
         }
     }
 }

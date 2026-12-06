@@ -32,7 +32,10 @@ fn the_recall_description_names_the_historical_path() {
         "retired claims carry no embedding",
         "by lineage or lexical match",
     ] {
-        assert!(d.contains(needle), "recall's description must say {needle:?}; got: {d}");
+        assert!(
+            d.contains(needle),
+            "recall's description must say {needle:?}; got: {d}"
+        );
     }
 }
 

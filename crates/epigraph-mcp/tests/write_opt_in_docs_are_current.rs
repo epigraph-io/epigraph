@@ -90,14 +90,27 @@ fn every_mention_of_the_write_opt_in_is_history() {
     let flag = concat!("allow-unauthenticated", "-writes");
     let opt_in = concat!("write", " opt-in");
     let history = [
-        "remov", "REMOVED", "is gone", "There is no", "before", "used to", " had ",
+        "remov",
+        "REMOVED",
+        "is gone",
+        "There is no",
+        "before",
+        "used to",
+        " had ",
     ];
     // The removal test passes the flag on purpose, to prove `main` refuses it.
-    let exempt = ["jwt_secret_gate_test.rs", "write_opt_in_docs_are_current.rs"];
+    let exempt = [
+        "jwt_secret_gate_test.rs",
+        "write_opt_in_docs_are_current.rs",
+    ];
 
     let mut files = Vec::new();
     rust_files(&repo_root().join("crates"), &mut files);
-    assert!(files.len() > 100, "CALIBRATION: walked {} files", files.len());
+    assert!(
+        files.len() > 100,
+        "CALIBRATION: walked {} files",
+        files.len()
+    );
 
     let mut seen = 0;
     let mut stale = Vec::new();
@@ -121,7 +134,10 @@ fn every_mention_of_the_write_opt_in_is_history() {
             }
         }
     }
-    assert!(seen > 5, "CALIBRATION: expected the removal's own comments, saw {seen}");
+    assert!(
+        seen > 5,
+        "CALIBRATION: expected the removal's own comments, saw {seen}"
+    );
     assert!(
         stale.is_empty(),
         "these comments describe the removed write opt-in as current (say it was \

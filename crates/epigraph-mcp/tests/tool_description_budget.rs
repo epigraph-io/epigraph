@@ -257,7 +257,10 @@ fn marker_violations(name: &str, description: &str) -> Vec<String> {
         }
     }
     for (at, _) in description.match_indices("backlog ") {
-        let id: String = description[at + "backlog ".len()..].chars().take(8).collect();
+        let id: String = description[at + "backlog ".len()..]
+            .chars()
+            .take(8)
+            .collect();
         if id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()) {
             out.push(format!(
                 "tool `{name}`: description cites a backlog id (`backlog {id}`); the \
@@ -282,7 +285,10 @@ fn descriptions() -> Vec<(String, String)> {
         .iter()
         .map(|t| {
             (
-                t["name"].as_str().expect("every tool has a name").to_string(),
+                t["name"]
+                    .as_str()
+                    .expect("every tool has a name")
+                    .to_string(),
                 t["description"].as_str().unwrap_or_default().to_string(),
             )
         })
@@ -311,7 +317,11 @@ fn no_description_narrates_history() {
 fn the_marker_check_refuses_each_marker() {
     for marker in FORBIDDEN_MARKERS {
         let d = format!("Does a thing; {marker} it did another.");
-        assert_eq!(marker_violations("recall", &d).len(), 1, "{marker:?} passed");
+        assert_eq!(
+            marker_violations("recall", &d).len(),
+            1,
+            "{marker:?} passed"
+        );
     }
     assert!(!marker_violations("resolve_backlog_item", "see backlog 52ede4f1.").is_empty());
     assert!(!marker_violations("recall", "drains the backlog quickly").is_empty());
@@ -325,10 +335,9 @@ fn the_marker_check_refuses_each_marker() {
 fn every_backlog_word_allowlist_entry_is_live() {
     let all = descriptions();
     for (tool, why) in BACKLOG_WORD_ALLOWLIST {
-        let (_, d) = all
-            .iter()
-            .find(|(n, _)| n == tool)
-            .unwrap_or_else(|| panic!("BACKLOG_WORD_ALLOWLIST names `{tool}`, which is not registered"));
+        let (_, d) = all.iter().find(|(n, _)| n == tool).unwrap_or_else(|| {
+            panic!("BACKLOG_WORD_ALLOWLIST names `{tool}`, which is not registered")
+        });
         assert!(
             d.contains("backlog "),
             "`{tool}` ({why}) no longer says \"backlog \": drop its BACKLOG_WORD_ALLOWLIST entry"
