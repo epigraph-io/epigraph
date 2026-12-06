@@ -40,8 +40,10 @@
 //!   reads). An edge a stamped session newly writes between two PUBLIC ends
 //!   is the writer's (migration 409: `epigraph_edge_writer_scope` admits a
 //!   workflow end), so `owned_by_caller` is true and its writer may patch or
-//!   retract it; the field is read from the row, so a re-run that returns an
-//!   edge written before 409 (still world-owned) reports false,
+//!   retract it, except a PUBLIC plan's `executes` edge, which the generic
+//!   edge tools refuse to everyone (`WEX01`; `delete_step` changes a public
+//!   plan's membership); the field is read from the row, so a re-run that
+//!   returns an edge written before 409 (still world-owned) reports false,
 //! - `asserts` credits its source agent with the claim, so only that agent or
 //!   the human operating it through a live binding may write it
 //!   (`AgentRepository::speaks_for`, the HTTP route's rule, no admin arm); an

@@ -6608,8 +6608,19 @@ the commit that closes it. No block is open.
   and `store_workflow`'s `executes` edges are the writer's, patched and retracted by it, refused
   `not_owner` to a bystander; a private-to-private reference admitted and invisible to a
   non-member; a reference into a group the caller only reads refused with nothing written, then
-  admitted once it writes; the generic `patch_edge` / `delete_edge` stay relationship-blind, so a
-  public plan's writer rewrites and retracts its own `executes` edges). Undo: `docs/runbooks/409-undo.sql` (roll the binary back first;
+  admitted once it writes; a public plan's `executes` edges are refused `WEX01` to the generic
+  `patch_edge` / `delete_edge`, their owner included, and leave the plan through `delete_step`).
+  **Guard (backlog 526f35fd, ships with this file):** since the scope makes a public plan's
+  `executes` edge owned rather than administrative, `EdgeRepository::update_valid_to_and_properties`
+  and `retract_by_id` (the path the HTTP `PATCH`/`DELETE /api/v1/edges/:id` routes and the MCP
+  `patch_edge` / `delete_edge` tools share) refuse a public `executes` edge whose source is a PUBLIC
+  workflow, whoever owns it (a group-private edge stays its group's), with `WEX01` (`refusal_codes::PUBLIC_PLAN_EXECUTES_REFUSED`; HTTP 403,
+  MCP a coded `INVALID_REQUEST`), nothing written; a public plan's membership changes only through
+  `delete_step` / `add_step` under live workflow authority. Pinned by
+  `epigraph-api/tests/workflow_delegate_authority.rs::a_lapsed_delegate_cannot_rewrite_a_public_plans_executes_edge`
+  (a delegate whose link ended still writes the edge's group; refused on MCP and, for the
+  submitter, 403 over HTTP; the submitter's `delete_step` retires it). Group-private plans are
+  unchanged. Undo: `docs/runbooks/409-undo.sql` (roll the binary back first;
   re-states 120's body; writer-owned edges written in between stay their writers'). **Deploy
   order:** either. **Applied to throwaway databases only, NOT to any deployed database.**
 

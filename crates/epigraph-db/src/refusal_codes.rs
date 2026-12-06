@@ -150,6 +150,19 @@ pub const AUTHORED_SOURCE_REFUSED: &str = "AUT02";
 /// verbs answer it themselves ([`Answer::Route`]).
 pub const AGENT_SCOPE_GUARD_REFUSED: &str = "AGS02";
 
+/// `WEX01: ` (no SQLSTATE; raised by the repo layer, not by a migration):
+/// `patch_edge` / `delete_edge` (HTTP and MCP) on a public `executes` edge
+/// whose source is a PUBLIC workflow. Since migration 409 such an edge is no
+/// longer world-owned, so row security alone would let whoever owns it
+/// rewrite or retract a public plan's membership after that writer's
+/// authority over the workflow has lapsed. A public plan's membership
+/// changes only through `delete_step` / `add_step`, which check live
+/// workflow authority. `EdgeRepository::update_valid_to_and_properties` and
+/// `EdgeRepository::retract_by_id` (the one mutation path both transports
+/// call) build it as `DbError::Refused` of kind authority: HTTP 403, MCP a
+/// coded `INVALID_REQUEST` (`data.code` = `WEX01`). Nothing is written.
+pub const PUBLIC_PLAN_EXECUTES_REFUSED: &str = "WEX01";
+
 /// How a refusal carries its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
@@ -350,6 +363,10 @@ pub const REGISTRY: &[RefusalCode] = &[
     prefix("AIL01", AUTHORITY), prefix("AIL02", INPUT), prefix("AIL03", INPUT),
     prefix("AIL04", INPUT), prefix("AIL05", INPUT), prefix("AIL06", STATE),
     prefix("AIL07", INPUT), prefix("AIL08", STATE), prefix("AIL09", STATE),
+    // Migration 409's guard, raised by the repo layer (no database body
+    // raises it): the generic edge patch / retraction of a PUBLIC plan's
+    // `executes` edge. An authority refusal on both transports.
+    prefix(PUBLIC_PLAN_EXECUTES_REFUSED, AUTHORITY),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and

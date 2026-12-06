@@ -1039,6 +1039,174 @@ async fn a_delegate_write_is_recorded_as_delegate_not_as_an_owner_group_write(po
     );
 }
 
+/// A REST request with any method and an optional JSON body.
+async fn call(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let body = match body {
+        Some(b) => {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(b.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = router
+        .clone()
+        .oneshot(req.body(body).expect("request"))
+        .await
+        .expect("router");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, value)
+}
+
+/// `(plan_index, valid_to IS NULL)` of an edge (harness read).
+async fn edge_index_and_live(pool: &PgPool, edge: Uuid) -> (Option<String>, bool) {
+    sqlx::query_as("SELECT properties->>'plan_index', valid_to IS NULL FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(pool)
+        .await
+        .expect("edge state")
+}
+
+/// Backlog 526f35fd (MAJOR 1 of the 0239f852 review): a LAPSED delegate
+/// keeps the `executes` edge it wrote. While its link was live, `d` added a
+/// step to the submitter's PUBLIC plan; since migration 409 that edge is
+/// owned by d's writer group, not the world. Its link is then retired, which
+/// takes its workflow authority away (the gate refuses its `delete_step`),
+/// while its writer membership of that group stays live, so row security
+/// alone would still admit a generic patch or retraction of the plan's
+/// membership. The guard refuses both (`WEX01`, a coded `INVALID_REQUEST`),
+/// and over HTTP the submitter, who also writes that group, gets 403 `WEX01`
+/// for the same calls. The submitter takes the step out with `delete_step`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lapsed_delegate_cannot_rewrite_a_public_plans_executes_edge(pool: PgPool) {
+    let w = world(&pool).await;
+    let stdio = Via::McpStdio(&w.d_server);
+    let added = stdio
+        .add_step(PUB, "acme step a delegate wrote before its link ended")
+        .await
+        .expect("the live delegate adds a step to the public plan");
+    let (edge, owner, visibility): (Uuid, Uuid, String) = sqlx::query_as(
+        "SELECT id, owner_group_id, visibility::text FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'executes' \
+            AND valid_to IS NULL",
+    )
+    .bind(w.pub_wf)
+    .bind(added)
+    .fetch_one(&pool)
+    .await
+    .expect("the delegate's executes edge");
+    assert_eq!(visibility, "public", "PREMISE: a public plan's edge");
+    let lineage = step_lineage(&pool, added).await;
+
+    delegation::retire_link(&pool, w.d).await;
+    assert_eq!(
+        acting_operator(&pool, w.d).await,
+        None,
+        "PREMISE: d's delegation has lapsed"
+    );
+    assert!(
+        writes(&pool, w.d, owner).await,
+        "PREMISE: d still writes the edge's owner group, so row security alone admits it"
+    );
+    let before = edge_index_and_live(&pool, edge).await;
+    assert!(before.1, "PREMISE: in force");
+
+    // The lapsed delegate over stdio: both generic tools refused WEX01.
+    let viewer = Via::mcp_viewer(&w.d_server, None)
+        .await
+        .expect("d's stdio viewer");
+    let e = epigraph_mcp::tools::edge_mutation::do_patch_edge(
+        &w.d_server,
+        &viewer,
+        epigraph_mcp::types::PatchEdgeParams {
+            edge_id: edge.to_string(),
+            valid_to: None,
+            properties: Some(json!({"plan_index": 0})),
+        },
+        None,
+    )
+    .await
+    .expect_err("a lapsed delegate does not reorder the public plan");
+    let data = e.data.clone().expect("coded data");
+    assert_eq!(data["code"], "WEX01", "{e:?}");
+    assert_eq!(data["kind"], "forbidden", "{e:?}");
+    let e = epigraph_mcp::tools::edge_mutation::do_delete_edge(
+        &w.d_server,
+        &viewer,
+        epigraph_mcp::types::DeleteEdgeParams {
+            edge_id: edge.to_string(),
+        },
+        None,
+    )
+    .await
+    .expect_err("a lapsed delegate does not retract the public plan's membership");
+    assert_eq!(
+        e.data.clone().expect("coded data")["code"],
+        "WEX01",
+        "{e:?}"
+    );
+    // Its workflow authority is gone: the gate refuses its delete_step.
+    let refused = stdio
+        .delete_step(PUB, lineage)
+        .await
+        .expect_err("the lapsed delegate's delete_step is refused at the gate");
+    assert!(refused.contains(GATE_REFUSAL), "{refused}");
+    assert_eq!(
+        edge_index_and_live(&pool, edge).await,
+        before,
+        "nothing was written"
+    );
+
+    // Over HTTP: the submitter, who writes the owner group too, is refused
+    // 403 WEX01 by the same guard on PATCH and DELETE.
+    assert!(
+        writes(&pool, w.p, owner).await,
+        "PREMISE: p writes the owner group"
+    );
+    let p_token = rest_token(&w.state, Uuid::new_v4(), w.p, None, WRITE_SCOPES);
+    let uri = format!("/api/v1/edges/{edge}");
+    let (status, body) = call(
+        &w.router,
+        Method::PATCH,
+        &uri,
+        &p_token,
+        Some(&json!({"properties": {"plan_index": 0}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("WEX01"), "{body}");
+    let (status, body) = call(&w.router, Method::DELETE, &uri, &p_token, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("WEX01"), "{body}");
+    assert_eq!(
+        edge_index_and_live(&pool, edge).await,
+        before,
+        "nothing was written"
+    );
+
+    // The submitter, under live workflow authority, takes the step out.
+    Via::Rest(&w.router, p_token)
+        .delete_step(PUB, lineage)
+        .await
+        .unwrap_or_else(|e| panic!("the submitter's delete_step: {e}"));
+    assert!(
+        !edge_index_and_live(&pool, edge).await.1,
+        "delete_step retired the executes edge"
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // GUARDS: what the delegate arm must NOT admit, and what it must not change
 // ─────────────────────────────────────────────────────────────────────────────

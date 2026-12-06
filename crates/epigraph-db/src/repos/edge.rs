@@ -3207,22 +3207,29 @@ impl EdgeRepository {
     /// - `DbError::NotFound` if the edge doesn't exist
     /// - `DbError::QueryFailed` if the database query fails
     ///
-    /// # Why this takes an executor rather than a `&PgPool`
+    /// # Why this takes a connection rather than a `&PgPool`
     ///
     /// `edges` is tier-A under migration 077. An UPDATE on an unstamped session
     /// can only reach a row whose `edges_tenancy` USING admits it (a public
-    /// edge), and it can only keep that row if the WITH CHECK admits it too. A
-    /// generic executor lets the MCP `patch_edge` tool run this on an
-    /// author-stamped transaction and emit its events on the same one. The
-    /// `&state.db_pool` HTTP caller compiles unchanged. One statement, so no
-    /// atomicity moves with it. The SQL is byte-identical.
-    #[instrument(skip(executor, properties_merge))]
-    pub async fn update_valid_to_and_properties<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    /// edge), and it can only keep that row if the WITH CHECK admits it too.
+    /// Both transports (the MCP `patch_edge` tool and the HTTP route) run this
+    /// on the caller's stamped transaction and emit their events on the same
+    /// one. It takes the connection, not a generic executor, because it runs
+    /// two statements: the public-plan guard below, then the UPDATE.
+    ///
+    /// # A public plan's `executes` edge is refused (`WEX01`)
+    ///
+    /// Before anything is written, [`Self::refuse_public_plan_executes`]
+    /// refuses an `executes` edge whose source is a PUBLIC workflow, whoever
+    /// owns the edge ([`crate::refusal_codes::PUBLIC_PLAN_EXECUTES_REFUSED`]).
+    #[instrument(skip(conn, properties_merge))]
+    pub async fn update_valid_to_and_properties(
+        conn: &mut sqlx::PgConnection,
         id: Uuid,
         valid_to: Option<chrono::DateTime<chrono::Utc>>,
         properties_merge: Option<serde_json::Value>,
     ) -> Result<EdgeRow, DbError> {
+        Self::refuse_public_plan_executes(&mut *conn, id).await?;
         // Migration 117 made UPDATE on `edges` owner-scoped with a RESTRICTIVE
         // USING clause, so an edge this session can READ but not update (a
         // world-owned edge between two public claims, another group's edge)
@@ -3255,7 +3262,7 @@ impl EdgeRepository {
             valid_to,
             properties_merge,
         )
-        .fetch_one(executor)
+        .fetch_one(&mut *conn)
         .await?;
 
         match (
@@ -3305,7 +3312,7 @@ impl EdgeRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor))]
+    #[instrument(skip(conn))]
     /// Take a single edge out of force.
     ///
     /// Named `retract_by_id` rather than `delete` because it no longer deletes:
@@ -3318,19 +3325,20 @@ impl EdgeRepository {
     /// therefore also 404 a double-retract, which matches the previous
     /// delete-twice behaviour.
     ///
-    /// Generic over the executor for the same reason as
-    /// [`Self::update_valid_to_and_properties`]: the MCP `delete_edge` tool runs
-    /// it on an author-stamped transaction. The SQL is byte-identical.
+    /// Takes the connection for the same reason as
+    /// [`Self::update_valid_to_and_properties`]: both transports run it on the
+    /// caller's stamped transaction, and it runs the public-plan guard first.
     ///
     /// # Errors
+    /// `DbError::Refused` (authority, `WEX01`) and nothing retracted when the
+    /// edge is an `executes` edge of a PUBLIC workflow
+    /// ([`Self::refuse_public_plan_executes`]).
     /// `DbError::WriteRefused` when the edge is in force and readable by this
     /// session but row security refused the retraction (migration 117's
     /// owner-scoped UPDATE matches zero rows without an error; `open` reads the
     /// row under the statement's snapshot to tell the two apart).
-    pub async fn retract_by_id<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        id: Uuid,
-    ) -> Result<bool, DbError> {
+    pub async fn retract_by_id(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool, DbError> {
+        Self::refuse_public_plan_executes(&mut *conn, id).await?;
         let r = sqlx::query!(
             r#"
             WITH open AS (SELECT 1 FROM edges WHERE id = $1 AND valid_to IS NULL),
@@ -3344,7 +3352,7 @@ impl EdgeRepository {
             "#,
             id
         )
-        .fetch_one(executor)
+        .fetch_one(&mut *conn)
         .await?;
         let (open, closed) = (r.open, r.closed);
 
@@ -3356,6 +3364,59 @@ impl EdgeRepository {
             });
         }
         Ok(closed > 0)
+    }
+
+    /// Refuse the generic patch or retraction of an `executes` edge whose
+    /// source is a PUBLIC workflow (migration 409's guard, backlog 526f35fd):
+    /// `DbError::Refused` of kind authority opening with
+    /// [`crate::refusal_codes::PUBLIC_PLAN_EXECUTES_REFUSED`].
+    ///
+    /// Since 409 a both-public `executes` edge is not world-owned, so row
+    /// security alone would let its owner rewrite or retract a public plan's
+    /// membership with no workflow authority at all, for instance a delegate
+    /// whose link to the submitter has ended. A public plan's membership
+    /// changes only through `delete_step` (migration 364's definer, behind the
+    /// workflow authority gate) and `add_step`. Only a PUBLIC edge is refused,
+    /// the shape 409 re-owned: an edge that is group-private (a group plan, or
+    /// a public plan whose steps were restricted into a group) is the group's,
+    /// and its group's row security decides, as before.
+    ///
+    /// Runs on the caller's connection, so it reads only an edge the caller
+    /// can see: an edge it cannot see answers nothing here and "not found"
+    /// from the statement that follows. Retracted edges are refused too (a
+    /// `valid_to` rewrite would put one back in force). The relationship is
+    /// compared case-folded, as the plan readers' legacy rows require.
+    async fn refuse_public_plan_executes(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+    ) -> Result<(), DbError> {
+        // Runtime-checked, not `query!`: no new statement enters the offline
+        // cache. Read through the caller's own row security (see above).
+        let public_plan: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM edges e \
+                              JOIN workflows w ON w.id = e.source_id \
+                             WHERE e.id = $1 \
+                               AND e.source_type = 'workflow' \
+                               AND lower(e.relationship) = 'executes' \
+                               AND e.visibility = 'public' \
+                               AND w.visibility = 'public')",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if public_plan {
+            return Err(DbError::Refused {
+                kind: crate::errors::RefusalKind::Authority,
+                message: format!(
+                    "{}: edge {id} is an `executes` edge of a public workflow; patch_edge and \
+                     delete_edge do not change a public plan's membership. Take the step out \
+                     with delete_step, which needs live authority over the workflow; nothing \
+                     was changed",
+                    crate::refusal_codes::PUBLIC_PLAN_EXECUTES_REFUSED
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Put back in force ONE edge a recorded retraction took out of force: the

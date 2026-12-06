@@ -55,6 +55,14 @@
 //! answers the explicit `not_owner` refusal naming the rule
 //! (`errors::edge_not_owner`), never "not found".
 //!
+//! One relationship is refused whoever owns the edge: a public `executes` edge
+//! whose source is a PUBLIC workflow (`WEX01`, migration 409's guard, backlog
+//! 526f35fd). Since 409 such an edge is no longer world-owned, and a public
+//! plan's membership changes only through `delete_step` / `add_step` under live
+//! workflow authority. The check is in the repo calls both transports make
+//! (`EdgeRepository::update_valid_to_and_properties` and `retract_by_id`), and
+//! the refusal is a coded `INVALID_REQUEST` here, a 403 over HTTP.
+//!
 //! # `valid_to: "now"`
 //!
 //! The one deliberate divergence from the HTTP contract. The route takes an
@@ -123,6 +131,10 @@ fn map_edge_err(e: DbError) -> McpError {
     match e {
         DbError::NotFound { id, .. } => invalid_params(format!("edge {id} not found")),
         e @ DbError::WriteRefused { .. } => crate::errors::db_caller_error(e),
+        // The repo's own refusal, e.g. `WEX01` (a public plan's `executes`
+        // edge): a coded `INVALID_REQUEST` whose `data` carries the kind and
+        // the code, the caller's authority refusal as over HTTP (403).
+        DbError::Refused { kind, message } => crate::errors::refused(kind, message),
         other => internal_error(other),
     }
 }
@@ -230,7 +242,7 @@ pub async fn do_patch_edge(
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, actor, "patch_edge").await?;
     require_visible_edge(&mut tx, viewer, edge_id).await?;
     let updated = match EdgeRepository::update_valid_to_and_properties(
-        &mut *tx,
+        &mut tx,
         edge_id,
         valid_to,
         params.properties,
@@ -337,7 +349,7 @@ pub async fn do_delete_edge(
     // `EdgeRepository::delete` reports absence as `Ok(false)`, not
     // `DbError::NotFound`, so the 404-equivalent is raised here. Returning
     // before COMMIT drops `tx`, which rolls back; nothing was written anyway.
-    let deleted = match EdgeRepository::retract_by_id(&mut *tx, edge_id).await {
+    let deleted = match EdgeRepository::retract_by_id(&mut tx, edge_id).await {
         Ok(deleted) => deleted,
         Err(e) => return Err(refuse_or_map(&mut tx, viewer, edge_id, "delete", e).await),
     };

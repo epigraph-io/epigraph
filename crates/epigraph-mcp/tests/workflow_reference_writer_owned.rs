@@ -20,8 +20,9 @@
 //! 3. A reference to a workflow private to a group A only READS is refused by
 //!    name with nothing written, the co-owned meet row security would admit
 //!    included; promoted to writer, A's same call is admitted.
-//! 4. The generic edge tools stay relationship-blind: A rewrites and retracts
-//!    its PUBLIC plan's `executes` edges, Z is refused `not_owner`.
+//! 4. The generic edge tools refuse a PUBLIC plan's `executes` edges to
+//!    everyone, their owner A included (`WEX01`, backlog 526f35fd); A takes a
+//!    step out of the plan with `delete_step`, under its workflow authority.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -530,33 +531,62 @@ async fn an_executes_onto_a_step_of_a_group_the_writer_only_reads_is_refused(poo
     );
 }
 
-/// CHARACTERIZATION (review of 0239f852): the generic edge tools look at no
-/// relationship and no generation, so after 409 a PUBLIC plan's `executes`
-/// edges are as mutable by their writer as a group plan's are by the group's
-/// writers (`workflow_pin_read_contract`'s
-/// `a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge`). What
-/// differs is WHO: a public plan's edge is its writer's group's, so Z, which
-/// reads the plan, is refused `not_owner` on both tools and writes nothing,
-/// while A rewrites one edge's `plan_index` and retracts another, which the
-/// plan readers then report as reordered / retracted (they never repair).
-/// Before 409 both of A's calls were refused as administrative.
+/// (4) Backlog 526f35fd (MAJOR 1 of the 0239f852 review): since 409 a PUBLIC
+/// plan's `executes` edges are not world-owned, so row security alone would
+/// let their owner rewrite a `plan_index` or retract a membership through the
+/// generic edge tools, which look at no relationship and no workflow
+/// authority. The guard in the shared repo path refuses both tools on such an
+/// edge with `WEX01`, to Z (who reads the plan) and to A (who OWNS the edge,
+/// so row security admits it: this is the call that tells the guard from row
+/// security), and writes nothing. A takes the step out with `delete_step`,
+/// which checks its authority over the workflow and retires the edge.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_public_plans_writer_rewrites_and_retracts_its_executes_edges(pool: PgPool) {
+async fn a_public_plans_executes_edges_are_refused_to_the_generic_edge_tools(pool: PgPool) {
     let (a, z) = sides(&pool).await;
-    let w = store(&a, "public", &["first mutable step", "second mutable step"]).await;
-    let edges: Vec<Uuid> = sqlx::query_scalar(
+    let w = store(&a, "public", &["first guarded step"]).await;
+    let name: String = sqlx::query_scalar("SELECT canonical_name FROM workflows WHERE id = $1")
+        .bind(w)
+        .fetch_one(&pool)
+        .await
+        .expect("the plan's canonical name");
+    let first: Uuid = sqlx::query_scalar(
         "SELECT id FROM edges WHERE source_id = $1 AND relationship = 'executes' \
-            AND valid_to IS NULL ORDER BY (properties->>'plan_index')::int NULLS LAST, id",
+            AND valid_to IS NULL ORDER BY id LIMIT 1",
     )
     .bind(w)
-    .fetch_all(&pool)
+    .fetch_one(&pool)
     .await
-    .expect("the plan's executes edges");
-    assert!(
-        edges.len() >= 2,
-        "CALIBRATION: two executes edges: {edges:?}"
+    .expect("the stored plan's executes edge");
+    // A second step through add_step, which gives it a step lineage that
+    // delete_step can name.
+    let a_viewer = a.viewer().await;
+    let added = epigraph_mcp::tools::step_ops::add_step(
+        &a.server,
+        &a_viewer,
+        epigraph_mcp::tools::step_ops::AddStepParams {
+            canonical_name: name.clone(),
+            step_text: "second guarded step".to_string(),
+            position: None,
+        },
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("A adds a step to its public plan: {}", e.message));
+    let second_step = parse_uuid_field(&first_text(&added), "step_claim_id");
+    let second: Uuid = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'executes' AND valid_to IS NULL",
+    )
+    .bind(w)
+    .bind(second_step)
+    .fetch_one(&pool)
+    .await
+    .expect("the added step's executes edge");
+    assert_eq!(
+        state(&pool, first).await,
+        (a.group, "public".to_string(), None, true),
+        "PREMISE: the edge is A's own, so row security alone would admit A's patch"
     );
-    let (first, second) = (edges[0], edges[1]);
     let index_of = |edge: Uuid| {
         let pool = pool.clone();
         async move {
@@ -575,41 +605,61 @@ async fn a_public_plans_writer_rewrites_and_retracts_its_executes_edges(pool: Pg
         valid_to: None,
         properties: Some(serde_json::json!({"plan_index": 7})),
     };
+    let assert_wex01 = |who: &str, e: epigraph_mcp::errors::McpError| {
+        assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{who}: {e:?}");
+        let data = e.data.clone().expect("coded data");
+        assert_eq!(data["code"], "WEX01", "{who}: {e:?}");
+        assert_eq!(data["kind"], "forbidden", "{who}: {e:?}");
+        assert!(
+            e.message.contains("delete_step"),
+            "{who}: names the remedy: {e:?}"
+        );
+    };
 
-    // Z reads the public plan, but the edges are A's: refused by name.
-    let z_viewer = z.viewer().await;
-    let e = do_patch_edge(&z.server, &z_viewer, reindex(first), None)
-        .await
-        .expect_err("not Z's to reorder");
-    assert_eq!(
-        e.data.clone().expect("not_owner data")["rule"],
-        "owned_by_another_writer",
-        "{e:?}"
-    );
-    let e = do_delete_edge(&z.server, &z_viewer, delete(second), None)
-        .await
-        .expect_err("not Z's to retract");
-    assert_eq!(
-        e.data.clone().expect("not_owner data")["rule"],
-        "owned_by_another_writer",
-        "{e:?}"
-    );
-    assert_eq!(index_of(first).await, before, "Z wrote nothing");
-    assert!(state(&pool, second).await.3, "Z retracted nothing");
+    for side in [&z, &a] {
+        let who = if side.agent == a.agent {
+            "A (owner)"
+        } else {
+            "Z"
+        };
+        let viewer = side.viewer().await;
+        let e = do_patch_edge(&side.server, &viewer, reindex(first), None)
+            .await
+            .expect_err("a public plan's executes edge is not patched by patch_edge");
+        assert_wex01(who, e);
+        let e = do_delete_edge(&side.server, &viewer, delete(second), None)
+            .await
+            .expect_err("a public plan's executes edge is not retracted by delete_edge");
+        assert_wex01(who, e);
+    }
+    assert_eq!(index_of(first).await, before, "nothing was rewritten");
+    assert!(state(&pool, second).await.3, "nothing was retracted");
 
-    // A, the plan's writer, may do both.
-    let a_viewer = a.viewer().await;
-    do_patch_edge(&a.server, &a_viewer, reindex(first), None)
-        .await
-        .unwrap_or_else(|e| panic!("A reorders its plan edge: {}", e.message));
-    assert_eq!(index_of(first).await.as_deref(), Some("7"));
-    do_delete_edge(&a.server, &a_viewer, delete(second), None)
-        .await
-        .unwrap_or_else(|e| panic!("A retracts its plan edge: {}", e.message));
-    assert!(!state(&pool, second).await.3, "retracted");
-    assert_eq!(
-        state(&pool, first).await,
-        (a.group, "public".to_string(), None, true),
-        "still A's, still public"
+    // A, the plan's submitter, takes the step out through delete_step.
+    let lineage: Option<Uuid> =
+        sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE id = $1")
+            .bind(second_step)
+            .fetch_one(&pool)
+            .await
+            .expect("the step's lineage");
+    let lineage = lineage.expect("PREMISE: add_step gives the step a lineage");
+    epigraph_mcp::tools::step_ops::delete_step(
+        &a.server,
+        &a_viewer,
+        epigraph_mcp::tools::step_ops::DeleteStepParams {
+            canonical_name: name,
+            step_lineage_id: lineage.to_string(),
+        },
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("A takes its step out with delete_step: {}", e.message));
+    assert!(
+        !state(&pool, second).await.3,
+        "delete_step retired the executes edge"
+    );
+    assert!(
+        state(&pool, first).await.3,
+        "the other step stays in the plan"
     );
 }
