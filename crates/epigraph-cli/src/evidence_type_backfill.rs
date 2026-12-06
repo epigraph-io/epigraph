@@ -42,6 +42,8 @@
 //!   anonymous REST input has the same stored shape), and a lone unlabelled
 //!   agent-less row on an assess auto-frame (`research_validity`,
 //!   `paper_validity_*`), the single-input fold that replaced that input;
+//!   likewise any row migration 412 flagged `class_weight_baked`, and any
+//!   untyped row on an `assessment` slot (only the assess route writes it);
 //! * any other row labelled with a combination-rule name, in any case: an
 //!   input `submit_ds_evidence` stored without a type, whose masses it
 //!   pre-discounted by the caller's reliability (#573 stores RAW masses only
