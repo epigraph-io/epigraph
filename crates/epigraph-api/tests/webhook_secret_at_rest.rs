@@ -1,6 +1,6 @@
 #![cfg(feature = "db")]
 
-//! Webhook signing secrets at rest (migration 378, backlog ec302794).
+//! Webhook signing secrets at rest (migration 408, backlog ec302794).
 //!
 //! * `a_registered_secret_is_stored_only_as_ciphertext_and_its_delivery_verifies`:
 //!   a subscription registered over HTTP lands in `webhook_subscriptions` as

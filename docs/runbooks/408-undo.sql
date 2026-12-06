@@ -1,30 +1,30 @@
 -- ===================================================================
--- 378-undo.sql: take migration 378 (webhook signing secrets as AES-GCM
+-- 408-undo.sql: take migration 408 (webhook signing secrets as AES-GCM
 -- ciphertext) back out, in ONE transaction, on the migration (superuser)
 -- DSN.
 --
 -- VALID ONLY WHILE `webhook_subscriptions` IS EMPTY. It refuses otherwise.
--- A 378 row holds only ciphertext; SQL has no access to the key, so this
--- script cannot turn it back into the plaintext `secret` a pre-378 binary
+-- A 408 row holds only ciphertext; SQL has no access to the key, so this
+-- script cannot turn it back into the plaintext `secret` a pre-408 binary
 -- reads, and re-adding `secret text NOT NULL` over existing rows has no
 -- value to fill in. To roll back with subscriptions present, delete them
 -- (their owners re-register on the old binary) or decrypt them out of band
 -- with the key first. That is an operator decision, not part of this undo.
 --
--- READ FIRST: roll the binaries back to a build before 378 FIRST. A 378
+-- READ FIRST: roll the binaries back to a build before 408 FIRST. A 408
 -- binary writes and reads the three ciphertext columns; once they are dropped
 -- its webhook registration and boot hydration fail.
 --
 -- WHAT IT DOES:
 --   1. Refuses while the table has any row.
---   2. Drops 378's three columns (their CHECK constraints go with them).
+--   2. Drops 408's three columns (their CHECK constraints go with them).
 --   3. Re-adds 085's `secret text NOT NULL`, its
 --      `webhook_subscriptions_secret_min_len` CHECK and its column comment.
 --
 -- WHAT IT LEAVES:
---   * 378's `_sqlx_migrations` row; delete it as well if 378 is to be
+--   * 408's `_sqlx_migrations` row; delete it as well if 408 is to be
 --     re-applied by `epigraph-migrate`:
---       DELETE FROM _sqlx_migrations WHERE version = 378;
+--       DELETE FROM _sqlx_migrations WHERE version = 408;
 --   * `secret` comes back as the LAST column (085 had it in the middle).
 --     Every reader names its columns, so the position changes nothing.
 -- Idempotent.
@@ -35,7 +35,7 @@ SET LOCAL lock_timeout = '3s';
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM public.webhook_subscriptions) THEN
-        RAISE EXCEPTION 'webhook_subscriptions has rows: 378-undo is valid only on an empty table '
+        RAISE EXCEPTION 'webhook_subscriptions has rows: 408-undo is valid only on an empty table '
                         '(their secrets exist only as ciphertext); nothing was changed'
             USING ERRCODE = '55000';
     END IF;

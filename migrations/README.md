@@ -6055,27 +6055,6 @@ the commit that closes it. No block is open.
   column and `query_paper` reads it, so on a database without it every Tier-1 ingest rolls back.
   **Applied to throwaway databases only, NOT to any deployed database.**
 
-- **378**: `webhook_secret_ciphertext` (backlog ec302794). `webhook_subscriptions` stops storing the
-  HMAC signing secret in plaintext. A guard first RAISEs (`55000`, `webhook_subscriptions has rows:
-  re-encrypt them before dropping plaintext (ec302794)`) while the table has any row, since SQL
-  cannot encrypt without the key; then `secret` is dropped (with 085's
-  `webhook_subscriptions_secret_min_len` CHECK) and `secret_ciphertext bytea`, `secret_nonce bytea`
-  and `secret_key_id text` are added, all NOT NULL, with CHECKs restating the floors
-  (ciphertext >= 48 bytes, a 32-byte secret plus the GCM tag; nonce exactly 12 bytes; key id not
-  blank). Grants, the 166 statement trigger and row security are table properties and carry over.
-  The API seals each secret with AES-256-GCM (`epigraph_crypto::encryption`) under
-  `EPIGRAPH_WEBHOOK_SECRET_KEY` / `EPIGRAPH_WEBHOOK_SECRET_KEY_ID`, the AAD binding the subscription
-  id and key id; registration answers 503 without a key, and delivery opens the secret per send and
-  delivers nothing on a missing key, another key id or other key bytes (`docs/deploy.md`, "Webhook
-  signing secrets at rest"). Pinned by `epigraph-db/tests/webhook_secret_ciphertext_378.rs` (the
-  guard against a pre-378 row, then applying once empty; the shape and floors; the undo's refusal,
-  shape and idempotence) and `epigraph-api/tests/webhook_secret_at_rest.rs` (only ciphertext at
-  rest, a delivery signature that verifies against the registered secret, nothing delivered under a
-  wrong key, key id or no key, 503 without a key). Undo: `docs/runbooks/378-undo.sql`, valid only
-  while the table is empty (it refuses otherwise; ciphertext cannot be turned back into plaintext
-  in SQL). **Deploy order:** measure `SELECT count(*) FROM webhook_subscriptions` (must be 0, or
-  re-encrypt first), set both variables, migrate, then deploy the binary. **Applied to throwaway
-  databases only, NOT to any deployed database.**
 - **379**: `decomposition_exists_definer` (backlog 7200fafd, split 1/2 of d3c48874). One
   SECURITY DEFINER, `public.epigraph_decomposition_exists(p_parent uuid, p_child uuid DEFAULT
   NULL) RETURNS boolean` (STABLE, `pg_catalog, pg_temp`, owned by `epigraph_maintenance`, EXECUTE
@@ -6599,6 +6578,27 @@ the commit that closes it. No block is open.
   `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **408**: `webhook_secret_ciphertext` (backlog ec302794). `webhook_subscriptions` stops storing the
+  HMAC signing secret in plaintext. A guard first RAISEs (`55000`, `webhook_subscriptions has rows:
+  re-encrypt them before dropping plaintext (ec302794)`) while the table has any row, since SQL
+  cannot encrypt without the key; then `secret` is dropped (with 085's
+  `webhook_subscriptions_secret_min_len` CHECK) and `secret_ciphertext bytea`, `secret_nonce bytea`
+  and `secret_key_id text` are added, all NOT NULL, with CHECKs restating the floors
+  (ciphertext >= 48 bytes, a 32-byte secret plus the GCM tag; nonce exactly 12 bytes; key id not
+  blank). Grants, the 166 statement trigger and row security are table properties and carry over.
+  The API seals each secret with AES-256-GCM (`epigraph_crypto::encryption`) under
+  `EPIGRAPH_WEBHOOK_SECRET_KEY` / `EPIGRAPH_WEBHOOK_SECRET_KEY_ID`, the AAD binding the subscription
+  id and key id; registration answers 503 without a key, and delivery opens the secret per send and
+  delivers nothing on a missing key, another key id or other key bytes (`docs/deploy.md`, "Webhook
+  signing secrets at rest"). Pinned by `epigraph-db/tests/webhook_secret_ciphertext_408.rs` (the
+  guard against a pre-408 row, then applying once empty; the shape and floors; the undo's refusal,
+  shape and idempotence) and `epigraph-api/tests/webhook_secret_at_rest.rs` (only ciphertext at
+  rest, a delivery signature that verifies against the registered secret, nothing delivered under a
+  wrong key, key id or no key, 503 without a key). Undo: `docs/runbooks/408-undo.sql`, valid only
+  while the table is empty (it refuses otherwise; ciphertext cannot be turned back into plaintext
+  in SQL). **Deploy order:** measure `SELECT count(*) FROM webhook_subscriptions` (must be 0, or
+  re-encrypt first), set both variables, migrate, then deploy the binary. **Applied to throwaway
+  databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -197,7 +197,7 @@ async fn main() {
         }
     };
 
-    // The key that seals webhook signing secrets at rest (migration 378). Read
+    // The key that seals webhook signing secrets at rest (migration 408). Read
     // ONCE here and handed to registration (a router `Extension`) and to the
     // dispatcher; nothing reads the environment per request. Both unset is
     // not fatal (the server is useful without webhooks) but it is loud:

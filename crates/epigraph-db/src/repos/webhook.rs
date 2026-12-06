@@ -3,7 +3,7 @@
 //! # Why there is no `&Viewer` on any function here
 //!
 //! `webhook_subscriptions` holds no claim content. It holds a delivery URL, an
-//! event-type filter, an HMAC secret sealed with AES-256-GCM (migration 378:
+//! event-type filter, an HMAC secret sealed with AES-256-GCM (migration 408:
 //! ciphertext, nonce and key id, never the plaintext) and the `agents.id` that
 //! registered it —
 //! and it is outside the §2.4 protected set by construction, because
@@ -55,7 +55,7 @@ use uuid::Uuid;
 ///
 /// # The secret is sealed before it gets here
 ///
-/// Since migration 378 the table has no plaintext column. The three
+/// Since migration 408 the table has no plaintext column. The three
 /// `secret_*` fields are what `epigraph-api` (`routes/webhooks.rs`,
 /// `WebhookSecretKey::seal`) produced with the server's
 /// `EPIGRAPH_WEBHOOK_SECRET_KEY`; this crate never sees the key and cannot

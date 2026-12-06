@@ -161,7 +161,7 @@ pub const TEST_WEBHOOK_SECRET_KEY_ID: &str = "test-webhook-key";
 
 /// The webhook secret key every `build_app_for_tests*` router carries, as a
 /// server started with `EPIGRAPH_WEBHOOK_SECRET_KEY` and
-/// `EPIGRAPH_WEBHOOK_SECRET_KEY_ID` does (migration 378). A fixed, public test
+/// `EPIGRAPH_WEBHOOK_SECRET_KEY_ID` does (migration 408). A fixed, public test
 /// key: it seals only test data. A router built without it refuses
 /// `POST /api/v1/webhooks` with 503, which is what the server does with no key.
 #[must_use]

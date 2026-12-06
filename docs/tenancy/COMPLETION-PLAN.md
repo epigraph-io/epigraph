@@ -209,7 +209,7 @@ remaining conversions would be the wrong order.
 **3.1 `D-PR19-webhook-secret-at-rest`** — `webhook_subscriptions.secret` stores the
 HMAC-SHA256 signing secret **in plaintext**. Anyone who can read that table can forge
 webhook payloads. Highest-severity item in this plan. *Closed in tree by
-migration 378 (backlog ec302794): the column is replaced by AES-256-GCM
+migration 408 (backlog ec302794): the column is replaced by AES-256-GCM
 ciphertext under a server key; pending deploy, see `progress.json` and
 `docs/deploy.md`, "Webhook signing secrets at rest".*
 

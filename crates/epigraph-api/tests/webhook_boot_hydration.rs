@@ -147,7 +147,7 @@ async fn boot_hydration_loads_active_subscriptions_with_their_principal() {
         loaded.event_types, active.event_types,
         "hydrated subscription changed its event-type filter"
     );
-    // The secret hydrates SEALED (migration 378): the same ciphertext, nonce
+    // The secret hydrates SEALED (migration 408): the same ciphertext, nonce
     // and key id as the row, and it opens to the registered secret under the
     // key that sealed it.
     assert_eq!(

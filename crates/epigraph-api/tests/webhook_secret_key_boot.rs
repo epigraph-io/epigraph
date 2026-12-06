@@ -1,4 +1,4 @@
-//! Boot gate for the webhook secret key (migration 378): a MISCONFIGURED key
+//! Boot gate for the webhook secret key (migration 408): a MISCONFIGURED key
 //! refuses the boot, both variables unset does not, and the refusal never
 //! echoes the key.
 //!

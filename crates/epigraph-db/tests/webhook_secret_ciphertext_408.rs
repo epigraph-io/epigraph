@@ -1,18 +1,18 @@
-//! Migration 378 (backlog ec302794): `webhook_subscriptions` stores the
+//! Migration 408 (backlog ec302794): `webhook_subscriptions` stores the
 //! signing secret only as AES-256-GCM ciphertext, nonce and key id.
 //!
-//! * `the_378_guard_refuses_while_a_plaintext_row_exists`: on a database at the
-//!   head below 378 with one pre-378 row, 378 raises (naming ec302794) and
+//! * `the_408_guard_refuses_while_a_plaintext_row_exists`: on a database at the
+//!   head below 408 with one pre-408 row, 408 raises (naming ec302794) and
 //!   changes nothing; with the row gone it applies;
-//! * `at_378_the_table_holds_no_plaintext_column_and_states_the_floors`: no
+//! * `at_408_the_table_holds_no_plaintext_column_and_states_the_floors`: no
 //!   `secret` column, the three new NOT NULL columns, and the nonce, ciphertext
 //!   and key-id floors that replace 085's dropped CHECK; the application role
 //!   still reaches the table;
-//! * `the_378_undo_restores_085s_shape_and_refuses_a_row`: the runbook puts
+//! * `the_408_undo_restores_085s_shape_and_refuses_a_row`: the runbook puts
 //!   085's `secret` column and CHECK back, is idempotent, and refuses while the
 //!   table has a row.
 //!
-//! On the code before 378 the first fails (nothing raises: there is no 378),
+//! On the code before 408 the first fails (nothing raises: there is no 408),
 //! the second fails on the `secret` column, and the third fails on the
 //! missing runbook.
 
@@ -21,16 +21,16 @@ use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
-/// The last migration below 378 in this tree (computed, so a migration merged
-/// below 378 later is part of "below").
+/// The last migration below 408 in this tree (computed, so a migration merged
+/// below 408 later is part of "below").
 fn below() -> i64 {
     MIGRATOR
         .migrations
         .iter()
         .map(|m| m.version)
-        .filter(|v| *v < 378)
+        .filter(|v| *v < 408)
         .max()
-        .expect("migrations below 378")
+        .expect("migrations below 408")
 }
 
 fn up_to(max: i64) -> sqlx::migrate::Migrator {
@@ -112,7 +112,7 @@ async fn constraint_names(pool: &PgPool) -> Vec<String> {
     .expect("read constraints")
 }
 
-/// A sealed-secret row as a 378 writer stores it, with the given byte lengths.
+/// A sealed-secret row as a 408 writer stores it, with the given byte lengths.
 async fn insert_sealed(
     pool: &PgPool,
     agent: Uuid,
@@ -136,10 +136,10 @@ async fn insert_sealed(
 }
 
 #[sqlx::test(migrations = false)]
-async fn the_378_guard_refuses_while_a_plaintext_row_exists(pool: PgPool) {
+async fn the_408_guard_refuses_while_a_plaintext_row_exists(pool: PgPool) {
     migrate(&pool, &up_to(below()))
         .await
-        .expect("migrate to the head below 378");
+        .expect("migrate to the head below 408");
     let agent = seed_agent(&pool).await;
     let id = Uuid::new_v4();
     sqlx::query(
@@ -150,11 +150,11 @@ async fn the_378_guard_refuses_while_a_plaintext_row_exists(pool: PgPool) {
     .bind(agent)
     .execute(&pool)
     .await
-    .expect("a pre-378 row with a plaintext secret");
+    .expect("a pre-408 row with a plaintext secret");
 
-    let err = migrate(&pool, &up_to(378))
+    let err = migrate(&pool, &up_to(408))
         .await
-        .expect_err("378 must refuse while a plaintext row exists");
+        .expect_err("408 must refuse while a plaintext row exists");
     assert!(
         err.contains("webhook_subscriptions has rows") && err.contains("ec302794"),
         "the refusal names the table and the backlog item: {err}"
@@ -162,7 +162,7 @@ async fn the_378_guard_refuses_while_a_plaintext_row_exists(pool: PgPool) {
     let cols = columns(&pool).await;
     assert!(
         has(&cols, "secret").is_some() && has(&cols, "secret_ciphertext").is_none(),
-        "a refused 378 changes nothing: {cols:?}"
+        "a refused 408 changes nothing: {cols:?}"
     );
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_subscriptions WHERE id = $1")
         .bind(id)
@@ -175,22 +175,22 @@ async fn the_378_guard_refuses_while_a_plaintext_row_exists(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("empty the table");
-    migrate(&pool, &up_to(378))
+    migrate(&pool, &up_to(408))
         .await
-        .expect("378 applies once the table is empty");
+        .expect("408 applies once the table is empty");
     let cols = columns(&pool).await;
     assert!(
         has(&cols, "secret").is_none(),
-        "378 drops the plaintext column"
+        "408 drops the plaintext column"
     );
     assert!(
         has(&cols, "secret_ciphertext").is_some(),
-        "378 adds the ciphertext"
+        "408 adds the ciphertext"
     );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn at_378_the_table_holds_no_plaintext_column_and_states_the_floors(pool: PgPool) {
+async fn at_408_the_table_holds_no_plaintext_column_and_states_the_floors(pool: PgPool) {
     let cols = columns(&pool).await;
     assert_eq!(has(&cols, "secret"), None, "no plaintext column: {cols:?}");
     for (name, ty) in [
@@ -249,8 +249,8 @@ async fn at_378_the_table_holds_no_plaintext_column_and_states_the_floors(pool: 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_378_undo_restores_085s_shape_and_refuses_a_row(pool: PgPool) {
-    let undo = repo_file("docs/runbooks/378-undo.sql");
+async fn the_408_undo_restores_085s_shape_and_refuses_a_row(pool: PgPool) {
+    let undo = repo_file("docs/runbooks/408-undo.sql");
 
     let agent = seed_agent(&pool).await;
     insert_sealed(&pool, agent, 48, 12, "k1")

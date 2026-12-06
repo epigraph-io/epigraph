@@ -54,7 +54,7 @@ pub type SharedEventBus = Arc<EventBus>;
 
 /// A webhook signing secret as it is held at rest AND in [`WebhookStore`]:
 /// sealed with AES-256-GCM under the server's `EPIGRAPH_WEBHOOK_SECRET_KEY`
-/// (migration 378, backlog ec302794).
+/// (migration 408, backlog ec302794).
 ///
 /// The plaintext exists only twice: in the registration request, which seals
 /// it before anything is stored, and for the duration of one delivery's
@@ -87,7 +87,7 @@ impl std::fmt::Debug for SealedWebhookSecret {
 ///
 /// Held in [`WebhookStore`], a per-process cache of `webhook_subscriptions`
 /// (migration 085). The signing secret is held SEALED
-/// ([`SealedWebhookSecret`], migration 378) and is excluded from JSON in both
+/// ([`SealedWebhookSecret`], migration 408) and is excluded from JSON in both
 /// directions, so it can never appear in an API response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookSubscription {

@@ -212,7 +212,7 @@ pub fn sign_webhook_payload(secret: &str, payload: &[u8]) -> String {
 }
 
 // =============================================================================
-// SIGNING SECRETS AT REST (migration 378, backlog ec302794)
+// SIGNING SECRETS AT REST (migration 408, backlog ec302794)
 // =============================================================================
 
 /// Environment variable holding the AES-256 key that seals webhook signing
@@ -530,7 +530,7 @@ impl WebhookSecretKey {
 ///   cannot store a signing secret without storing it in plaintext
 /// - 201 Created: Webhook subscription registered successfully
 ///
-/// # The secret is sealed before anything is stored (migration 378)
+/// # The secret is sealed before anything is stored (migration 408)
 ///
 /// The registered secret is sealed with [`WebhookSecretKey::seal`] under the
 /// server's key, bound to the new subscription's id, and only the sealed form
@@ -594,7 +594,7 @@ pub async fn register_webhook(
     };
 
     // 3a. No key, no registration. Storing the secret needs the key that
-    //     seals it (migration 378 has no plaintext column, and the in-process
+    //     seals it (migration 408 has no plaintext column, and the in-process
     //     store holds only the sealed form), so without one this server cannot
     //     accept any subscription. 503 and not 500: it is a configuration the
     //     operator supplies, named in the body (the variable NAMES only).
@@ -739,7 +739,7 @@ pub async fn register_webhook(
 /// active subscription in the process to any authenticated caller. That is a
 /// cross-tenant disclosure of the instance's delivery topology — every
 /// subscriber's endpoint URL and event-type filter. (The signing secret, sealed
-/// since migration 378, and `agent_id` are skipped by serde, so neither ever
+/// since migration 408, and `agent_id` are skipped by serde, so neither ever
 /// left the process.)
 ///
 /// It now requires a principal and returns only that principal's rows.
@@ -1016,7 +1016,7 @@ pub struct WebhookDeliveryConfig {
     /// Maximum number of retry attempts for failed deliveries
     pub max_retries: u32,
     /// The key that opens each subscription's sealed signing secret
-    /// (migration 378). `None` (the default) delivers NOTHING: a secret that
+    /// (migration 408). `None` (the default) delivers NOTHING: a secret that
     /// cannot be opened cannot sign, and an unsigned or wrongly signed POST is
     /// not a delivery. `bin/server.rs` sets it from the environment.
     pub secret_key: Option<std::sync::Arc<WebhookSecretKey>>,
@@ -1966,7 +1966,7 @@ mod tests {
         );
     }
 
-    // ---- Signing secrets at rest (migration 378, backlog ec302794) ----
+    // ---- Signing secrets at rest (migration 408, backlog ec302794) ----
 
     /// The standard-base64 spelling of the bytes 0..32: a fixed test vector,
     /// built at run time so no key-shaped literal sits in the source.

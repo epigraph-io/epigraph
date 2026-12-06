@@ -1,4 +1,4 @@
--- 378_webhook_secret_ciphertext.sql
+-- 408_webhook_secret_ciphertext.sql
 -- Webhook signing secrets are stored as AES-256-GCM ciphertext, never as
 -- plaintext (backlog ec302794).
 --
@@ -78,12 +78,12 @@ COMMENT ON COLUMN public.webhook_subscriptions.secret_ciphertext IS
   'EPIGRAPH_WEBHOOK_SECRET_KEY (ciphertext with the 16-byte tag appended). '
   'The AAD binds the subscription id and secret_key_id. The plaintext is '
   'opened only at delivery, never stored and never serialised into an API '
-  'response (migration 378).';
+  'response (migration 408).';
 
 COMMENT ON COLUMN public.webhook_subscriptions.secret_nonce IS
-  'The 12-byte AES-GCM nonce secret_ciphertext was sealed with (migration 378).';
+  'The 12-byte AES-GCM nonce secret_ciphertext was sealed with (migration 408).';
 
 COMMENT ON COLUMN public.webhook_subscriptions.secret_key_id IS
   'EPIGRAPH_WEBHOOK_SECRET_KEY_ID of the key that sealed secret_ciphertext. '
   'Delivery refuses (delivers nothing) when it differs from the configured '
-  'key id (migration 378).';
+  'key id (migration 408).';
