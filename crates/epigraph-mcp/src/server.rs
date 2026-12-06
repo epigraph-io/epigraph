@@ -786,9 +786,7 @@ impl EpiGraphMcpFull {
         let Some(auth) = auth else {
             return Ok(());
         };
-        let writes = crate::scope_map::required_scope(tool_name)
-            .is_none_or(|scope| !scope.ends_with(":read"));
-        if !writes {
+        if !crate::scope_map::tool_writes(tool_name) {
             return Ok(());
         }
         let admin = crate::scope_map::required_scope(tool_name)
@@ -1003,11 +1001,35 @@ impl EpiGraphMcpFull {
     }
 
     /// Return an error if the server is in read-only mode.
+    ///
+    /// Not the dispatch gate: [`Self::refuse_if_read_only`] refuses every
+    /// write tool in `call_tool`. This guards a tool function a test or
+    /// another module calls directly, past dispatch (`tools::matching`,
+    /// `tools::label_dedup`).
     pub(crate) fn reject_if_read_only(&self) -> Result<(), McpError> {
         if self.read_only {
             Err(crate::errors::denied(
                 "Server is in read-only mode. Write operations are disabled.",
             ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The read-only dispatch gate (backlog 9ab1ffcb): on a `--read-only`
+    /// server, refuse `tool_name` when its `SCOPE_MAP` scope is not a `:read`
+    /// scope ([`crate::scope_map::tool_writes`]; an unmapped tool is refused).
+    ///
+    /// Derived from the map, so a new write tool is refused without a line of
+    /// its own, before rmcp parses its arguments and before its wrapper
+    /// resolves a viewer. Federated tools never reach it: they are proxied
+    /// under the caller's own token before this gate.
+    ///
+    /// # Errors
+    /// The read-only refusal (kind `forbidden`).
+    pub fn refuse_if_read_only(&self, tool_name: &str) -> Result<(), McpError> {
+        if crate::scope_map::tool_writes(tool_name) {
+            self.reject_if_read_only()
         } else {
             Ok(())
         }
@@ -3299,6 +3321,23 @@ impl ServerHandler for EpiGraphMcpFull {
             // locks. Answering "unknown tool" ahead of that branch would turn
             // this into a PRE-AUTH tool-name oracle on exactly that arm. For a
             // caller who IS authenticated nothing new is disclosed: the old
+        // READ-ONLY MODE, derived from `SCOPE_MAP` (backlog 9ab1ffcb): on a
+        // `--read-only` server every tool whose scope is not a `:read` scope
+        // is refused here, on both transports, before rmcp parses its
+        // arguments, its wrapper resolves a viewer, and before the
+        // `tool.invoked` event, the lineage write and dispatch below. After
+        // the HTTP scope gate, so an unauthenticated caller learns nothing
+        // about which tools write. Federated calls returned above: proxied
+        // under the caller's own token, as before.
+        if let Err(err) = self.refuse_if_read_only(&request.name) {
+            self.emit_tool_invoked(
+                &format!("denied:{}", request.name),
+                ToolCaller::of(is_http_call, auth_owned.as_ref()),
+            )
+            .await;
+            return Err(crate::errors::with_kind(err));
+        }
+
             // "no scope mapping" answer already meant "absent from SCOPE_MAP",
             // and `scope_map_coverage` makes SCOPE_MAP total over kernel tools,
             // so the same name/no-name bit was already readable.
