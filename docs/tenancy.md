@@ -10,6 +10,12 @@ WARNING:  epigraph tenancy: undeclared INSERT INTO claims (id=…). This will
 
 Before PR-12 that path pointed at a file that did not exist.
 
+This file is the history: each layer of tenancy and authority as it was added,
+with its reasoning. For the authority model as it stands now (database roles,
+the privileged policy arms, write authority on claims, the custodian role,
+elevation and admin acts) in under 200 lines, read
+[`tenancy/AUTHORITY.md`](tenancy/AUTHORITY.md).
+
 ## The one-sentence version
 
 Every row in a tenancy-partitioned ("tier-A") table carries an explicit

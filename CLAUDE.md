@@ -159,6 +159,13 @@ retires a row, and the filter each reader applies:
   literal. Otherwise decode a runtime query through `query_as` into a
   `FromRow` struct, never `Row::get`, which panics on a missing column or a
   type mismatch.
+- A migration that changes an authority object (a function, policy,
+  trigger, grant, role, or a table's row security) regenerates
+  `docs/tenancy/authority-snapshot.txt` in the same pull request
+  (`scripts/authority_snapshot.sh` on a fresh database migrated from empty;
+  `crates/epigraph-db/tests/authority_snapshot.rs` fails until you do), and
+  updates `docs/tenancy/AUTHORITY.md`, the current-state description of the
+  authority model, if a rule it states changes.
 - Every `ClaimRepository` statement that returns a `Claim` projects
   `claim_row_columns!(<alias>)` and decodes through `ClaimRow::into_claim`
   (`crates/epigraph-db/src/repos/claim.rs`), so the `Claim` carries the row's
