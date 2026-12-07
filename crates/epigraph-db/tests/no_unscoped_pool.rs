@@ -933,7 +933,11 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// (`routes/claims.rs` 7 -> 6). No file reached zero.
 /// 112 -> 111 (backlog b8f4cb10): `promote_staged_edges` was deleted with its
 /// route (`routes/crud.rs` 23 -> 22). A removal, not a conversion.
-const HIGH_WATER: usize = 111;
+/// 111 -> 107 (backlog 34864fb5, migration 405): `list_agents`' label and
+/// unfiltered arms read on the caller's stamped connection, since a group
+/// author node is shown only to its group (`routes/agents.rs` 9 -> 5). No file
+/// reached zero.
+const HIGH_WATER: usize = 107;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1022,7 +1026,9 @@ const UNCONVERTED: &[(&str, usize)] = &[
     ("routes/activities.rs", 3),
     ("routes/admin.rs", 4),
     ("routes/agent_keys.rs", 1),
-    ("routes/agents.rs", 9),
+    // 9 -> 5 (backlog 34864fb5, migration 405): `list_agents`' label and
+    // unfiltered arms (rows and counts) read on the caller's stamped connection.
+    ("routes/agents.rs", 5),
     // `routes/assess.rs` was 1 and is GONE (backlog 74feb76b): `assess_claim`
     // reads and writes on one `AppState::write_as` transaction.
     // `routes/audit.rs` was 1 and is GONE, not zeroed (backlog 8a168dd6):

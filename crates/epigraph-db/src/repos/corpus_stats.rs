@@ -209,8 +209,11 @@ impl CorpusStatsRepository {
              -- has no owner_group_id to filter on — 062 gives it profile_visibility
              -- and default_group_id instead. One scalar leaves this function and no
              -- row content does; it is the principal-directory cardinality, the same
-             -- category as triple.rs::index_counts. Revisit if agents ever gain
-             -- owner_group_id, or if this count is ever exposed per-agent.
+             -- category as triple.rs::index_counts. Since migration 405 a group's
+             -- author node (scope_group_id) is hidden by agents_identity from
+             -- non-members, and the callers pass their stamped connection, so
+             -- this counts the agents the caller may read. Revisit if this count
+             -- is ever exposed per-agent.
              SELECT COUNT(*) FROM agents",
         )
         .fetch_one(executor)

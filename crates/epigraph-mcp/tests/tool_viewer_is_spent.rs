@@ -825,7 +825,9 @@ fn call_spends_viewer(region: &str) -> bool {
 ///   caller's own rows (its bug reports, its elevation, its memberships), or a
 ///   boolean about an edge the fn just read or wrote. Stamping is not a spend
 ///   (row security only), so each is listed.
-/// * **untenanted** — the table has no tenancy columns: `agents`,
+/// * **untenanted** — the table has no tenancy columns: `agents` (whose
+///   group author nodes, migration 405, are hidden by row security, so a read
+///   of `agents` on a stamped connection is listed as stamped),
 ///   `entities` and `entity_types`, `claim_themes`, `match_candidates`.
 ///   (`papers` carries tenancy since migration 246 and `behavioral_executions`
 ///   since migration 240: a read of either is stamped or viewed.)
@@ -1254,12 +1256,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "preflight_document_authors",
         &["check_explicit_author_ids"],
     ),
-    // write: `AgentRepository::create_seed_derived_conn`; authority: `attributions`,
-    // `check_explicit_author_ids`; untenanted: `AgentLookupRepository::author_nodes`,
-    // `AgentLookupRepository::exact_name_candidates`, `AgentRepository::get_by_public_key`,
-    // `SystemAgentRepository::registered_agent_ids`; stamped:
+    // write: `AgentRepository::create_seed_derived_conn`,
+    // `AgentRepository::create_group_author_conn` (migration 405: a group row the walk's
+    // stamped transaction must write); authority: `attributions`,
+    // `check_explicit_author_ids`; untenanted: `SystemAgentRepository::registered_agent_ids`;
+    // stamped: `AgentLookupRepository::author_nodes`,
+    // `AgentLookupRepository::exact_name_candidates` (`agents` under 405's
+    // `agents_identity` on the walk's stamped transaction),
     // `AgentDisclosureRepository::disclosure` (migration 309's rule on the walk's
-    // stamped transaction, a definer that applies its own audience).
+    // stamped transaction, a definer that applies its own audience), `paper_name_node`
+    // (the name path's node in the ingest's scope, read under `agents_identity` on the
+    // walk's stamped transaction since 405; the public node by key, a group's by its
+    // scoped key, or the public node a pre-405 non-public ingest of this paper credits).
     (
         "ingest_authors.rs",
         "resolve_document_authors",
@@ -1267,18 +1275,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AgentDisclosureRepository::disclosure",
             "AgentLookupRepository::author_nodes",
             "AgentLookupRepository::exact_name_candidates",
+            "AgentRepository::create_group_author_conn",
             "AgentRepository::create_seed_derived_conn",
-            "AgentRepository::get_by_public_key",
             "SystemAgentRepository::registered_agent_ids",
             "attributions",
             "check_explicit_author_ids",
+            "paper_name_node",
         ],
     ),
-    // untenanted: `AgentRepository::get_by_public_key`.
+    // stamped: `paper_name_node` (as in `resolve_document_authors`).
     (
         "ingest_authors.rs",
         "retract_replaced_name_nodes",
-        &["AgentRepository::get_by_public_key"],
+        &["paper_name_node"],
     ),
     // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
     // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk

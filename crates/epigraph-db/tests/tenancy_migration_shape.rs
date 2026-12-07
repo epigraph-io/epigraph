@@ -909,6 +909,16 @@ async fn no_public_hnsw_index_exists(pool: PgPool) {
 /// after `docs/runbooks/370-undo.sql` (370 re-states two of 354's bodies).
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_062_is_idempotent(pool: PgPool) {
+    // 405 re-states 354's propagation (the agent arm), so its undo runs
+    // before 354's.
+    let undo_405 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/405-undo.sql"),
+    )
+    .expect("405-undo.sql");
+    sqlx::raw_sql(&undo_405)
+        .execute(&pool)
+        .await
+        .expect("the 405 undo applies at head");
     let undo_370 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/370-undo.sql"),
     )

@@ -1623,12 +1623,23 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              whose id the BBA may carry and grants nothing alone; it is AND-ed with the team \
              arm keyed on `epigraph_session_operator_teams`.",
         ),
+        // `agents_identity`'s `USING (true)` was listed here until migration
+        // 405 (backlog 34864fb5) keyed a group author node on the session
+        // (`epigraph_session_groups()`); the arm below is what is left of it.
         (
             "agents_identity",
-            "true",
-            "USING (true): an agent row must render authorship on a public claim, and \
-             PostgreSQL has no column-level RLS. The projection is the control; the \
-             VISIBILITY-EXEMPT comment in 077 names the call sites that do and do not apply it.",
+            "scope_group_id IS NULL",
+            "405: an UNSCOPED agent (every principal, every public author node) is an \
+             instance-wide identity that must render authorship on a public claim; row-only on \
+             purpose, as `visibility = 'public'` is for a tier-A row. A scoped author node is \
+             read through the session's groups in the sibling arm.",
+        ),
+        (
+            "agents_scoped_row_writable",
+            "scope_group_id IS NULL",
+            "405: the RESTRICTIVE insert policy grants nothing; its unscoped arm leaves an \
+             unscoped insert to 077's `agents_provision` exactly as before, and a scoped row \
+             needs a group the session writes (the sibling arm).",
         ),
         (
             "agents_provision",
