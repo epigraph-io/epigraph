@@ -717,7 +717,24 @@ fn read_token(token_file: Option<&Path>) -> Result<HeaderValue, String> {
                 .to_string()
         })?,
     };
-    let token = raw.trim();
+    bearer(&raw)
+}
+
+/// The `Authorization` value for a token as read from a file or the
+/// environment: trimmed, and without a leading `Bearer ` the file may already
+/// carry (else it would be sent as `Bearer Bearer ...`). No message carries the
+/// token.
+fn bearer(raw: &str) -> Result<HeaderValue, String> {
+    let mut token = raw.trim();
+    if token
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bearer"))
+    {
+        let rest = &token[6..];
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            token = rest.trim_start();
+        }
+    }
     if token.is_empty() {
         return Err("the token is empty".to_string());
     }
@@ -1029,6 +1046,28 @@ mod tests {
                 .iter()
                 .any(|p| p.starts_with("dossiers[0]") || p.starts_with("rulings[0]")),
             "a valid row was flagged"
+        );
+    }
+
+    #[test]
+    fn a_token_already_prefixed_with_bearer_is_sent_once_prefixed() {
+        for raw in [
+            "tok-1\n",
+            "Bearer tok-1\n",
+            "  bearer   tok-1 ",
+            "BEARER tok-1",
+        ] {
+            let v = bearer(raw).expect("a usable token");
+            assert_eq!(v.to_str().expect("ascii"), "Bearer tok-1", "from {raw:?}");
+            assert!(v.is_sensitive());
+        }
+        for raw in ["", " \n", "Bearer ", "bearer   "] {
+            assert_eq!(bearer(raw).expect_err("empty"), "the token is empty");
+        }
+        // A token that merely starts with the letters is not stripped.
+        assert_eq!(
+            bearer("bearertok").expect("token").to_str().expect("ascii"),
+            "Bearer bearertok"
         );
     }
 
