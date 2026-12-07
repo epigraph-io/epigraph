@@ -3282,12 +3282,12 @@ impl PrivatizationRepository {
     /// `paper` or `task` has no tenancy, contributes `public` to the meet, and
     /// must never BLOCK a privatization.
     ///
-    /// # Two public endpoints: the SOURCE end's group for a workflow end (migration 409)
+    /// # Two public endpoints: the SOURCE end's group for a workflow end (migration 413)
     ///
     /// An edge with a workflow end in `epigraph_edge_source_owned`'s scope
     /// (`workflow` -> claim | workflow, `claim` -> `workflow`) is owned by the
     /// owning group of its SOURCE end when both ends are public (migration
-    /// 409, operator ruling 2026-12-06, option 1), as the INSERT stamps it; the
+    /// 413, operator ruling 2026-12-06, option 1), as the INSERT stamps it; the
     /// world when that group is the world or the seed group. Every other
     /// both-public edge follows the rule below.
     ///

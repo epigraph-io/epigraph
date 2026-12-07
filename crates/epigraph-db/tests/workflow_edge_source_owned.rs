@@ -1,4 +1,4 @@
-//! Migration 409 (backlog 0239f852; operator ruling 2026-12-06, option 1): a
+//! Migration 413 (backlog 0239f852; operator ruling 2026-12-06, option 1): a
 //! both-public edge with a WORKFLOW end is owned by the owning group of its
 //! SOURCE end (`epigraph_edge_source_owned`): a plan's `executes` edge by the
 //! plan's group, a reference between workflows by the source workflow's, a
@@ -11,10 +11,10 @@
 //!   the writer recorded as provenance only; a claim -> workflow edge from a
 //!   claim the writer cannot write is refused with nothing written; an agent
 //!   end (`AUTHORED`) stays world-owned;
-//! * 409 refuses (55000, nothing changed, not recorded) over a trigger body
+//! * 413 refuses (55000, nothing changed, not recorded) over a trigger body
 //!   that is not 284's, so it never silently reverts a re-statement made
 //!   before it;
-//! * `docs/runbooks/409-undo.sql`, applied twice, restores 284's trigger and
+//! * `docs/runbooks/413-undo.sql`, applied twice, restores 284's trigger and
 //!   370's publicize bodies and drops the predicate, and refuses over a
 //!   foreign body.
 //!
@@ -32,11 +32,11 @@ use uuid::Uuid;
 
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
-const MIGRATION_409: i64 = 409;
+const MIGRATION_413: i64 = 413;
 const WORLD: Uuid = Uuid::nil();
 
 /// `md5(prosrc)` of 284's `epigraph_edges_tenancy` and 370's
-/// `epigraph_publicize_claims`, the bodies 409 re-states.
+/// `epigraph_publicize_claims`, the bodies 413 re-states.
 const BODY_284_MD5: &str = "83dbb7a19239ba6ec80d7b9094612e29";
 const BODY_370_MD5: &str = "deba7e2e4683b737c5a6f21ce3a4bb72";
 
@@ -67,7 +67,7 @@ async fn migrate(pool: &PgPool, migrator: &Migrator) {
         .expect("RESET ALL");
 }
 
-/// `(md5 of the trigger body, md5 of the publicize body, whether 409's
+/// `(md5 of the trigger body, md5 of the publicize body, whether 413's
 /// predicate exists)`.
 async fn facts(pool: &PgPool) -> (String, String, bool) {
     sqlx::query_as(
@@ -84,9 +84,9 @@ async fn facts(pool: &PgPool) -> (String, String, bool) {
 
 fn undo_sql() -> String {
     std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/409-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/413-undo.sql"),
     )
-    .expect("the 409 undo runbook")
+    .expect("the 413 undo runbook")
 }
 
 fn sqlstate(e: &sqlx::Error) -> Option<String> {
@@ -218,23 +218,23 @@ async fn public_claim_in(pool: &PgPool, author: Uuid, group: Uuid, content: &str
 /// the same rule (no writer is read).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_public_workflow_edge_is_owned_by_its_source_ends_group(pool: PgPool) {
-    let (author, author_g) = fixture::seed_agent_with_group(&pool, "409-author").await;
+    let (author, author_g) = fixture::seed_agent_with_group(&pool, "413-author").await;
     // A registered human: a team member must be bound to a live human (164).
-    let (w, w_g) = fixture::seed_human_operator(&pool, "409-writer").await;
-    let (_, other_g) = fixture::seed_agent_with_group(&pool, "409-other").await;
-    let (human, _) = fixture::seed_human_operator(&pool, "409-team-admin").await;
-    let plan_team = team(&pool, "409 plan team", human, w).await;
-    let ref_team = team(&pool, "409 reference team", human, w).await;
+    let (w, w_g) = fixture::seed_human_operator(&pool, "413-writer").await;
+    let (_, other_g) = fixture::seed_agent_with_group(&pool, "413-other").await;
+    let (human, _) = fixture::seed_human_operator(&pool, "413-team-admin").await;
+    let plan_team = team(&pool, "413 plan team", human, w).await;
+    let ref_team = team(&pool, "413 reference team", human, w).await;
     let v = Viewer::resolve(&pool, w).await.expect("resolve the writer");
     assert!(
         v.writable_groups().contains(&plan_team) && v.writable_groups().contains(&ref_team),
         "PREMISE: the writer writes both teams"
     );
-    let w1 = public_workflow(&pool, plan_team, "409-w1").await;
-    let w2 = public_workflow(&pool, other_g, "409-w2").await;
-    let w3 = public_workflow(&pool, ref_team, "409-w3").await;
-    let step = public_claim_in(&pool, author, author_g, "409 public step").await;
-    let team_step = public_claim_in(&pool, author, ref_team, "409 team step").await;
+    let w1 = public_workflow(&pool, plan_team, "413-w1").await;
+    let w2 = public_workflow(&pool, other_g, "413-w2").await;
+    let w3 = public_workflow(&pool, ref_team, "413-w3").await;
+    let step = public_claim_in(&pool, author, author_g, "413 public step").await;
+    let team_step = public_claim_in(&pool, author, ref_team, "413 team step").await;
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(&pool)
@@ -323,20 +323,20 @@ async fn a_public_workflow_edge_is_owned_by_its_source_ends_group(pool: PgPool) 
 /// and drops the predicate; a both-public workflow edge is then world-owned
 /// again.
 #[sqlx::test(migrations = false)]
-async fn the_409_undo_restores_284s_and_370s_bodies(pool: PgPool) {
-    migrate(&pool, &up_to(MIGRATION_409 - 1)).await;
+async fn the_413_undo_restores_284s_and_370s_bodies(pool: PgPool) {
+    migrate(&pool, &up_to(MIGRATION_413 - 1)).await;
     let before = facts(&pool).await;
     assert_eq!(
         before,
         (BODY_284_MD5.to_string(), BODY_370_MD5.to_string(), false),
-        "CALIBRATION: 284's and 370's bodies, no predicate, below 409"
+        "CALIBRATION: 284's and 370's bodies, no predicate, below 413"
     );
 
-    migrate(&pool, &up_to(MIGRATION_409)).await;
+    migrate(&pool, &up_to(MIGRATION_413)).await;
     let at = facts(&pool).await;
-    assert_ne!(at.0, BODY_284_MD5, "409 re-stated the trigger");
-    assert_ne!(at.1, BODY_370_MD5, "409 re-stated publicize");
-    assert!(at.2, "409 created the predicate");
+    assert_ne!(at.0, BODY_284_MD5, "413 re-stated the trigger");
+    assert_ne!(at.1, BODY_370_MD5, "413 re-stated publicize");
+    assert!(at.2, "413 created the predicate");
 
     let undo = undo_sql();
     for run in 1..=2 {
@@ -351,26 +351,26 @@ async fn the_409_undo_restores_284s_and_370s_bodies(pool: PgPool) {
         "284's and 370's bodies, no predicate"
     );
 
-    let (agent, group) = fixture::seed_agent_with_group(&pool, "409-undo-writer").await;
-    let w1 = public_workflow(&pool, group, "409-undo-w1").await;
-    let w2 = public_workflow(&pool, group, "409-undo-w2").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "413-undo-writer").await;
+    let w1 = public_workflow(&pool, group, "413-undo-w1").await;
+    let w2 = public_workflow(&pool, group, "413-undo-w2").await;
     let (owner, _, writer) = stamped_invokes(&pool, agent, w1, w2).await;
     assert_eq!(writer, Some(group), "CALIBRATION: the author record");
-    assert_eq!(owner, WORLD, "below 409 the edge is world-owned again");
+    assert_eq!(owner, WORLD, "below 413 the edge is world-owned again");
 }
 
 const FOREIGN_TRIGGER: &str = "CREATE OR REPLACE FUNCTION public.epigraph_edges_tenancy() \
      RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp \
      AS $$ BEGIN RETURN NEW; END $$";
 
-/// The undo refuses over a body that is neither 409's nor 284's / 370's, and
+/// The undo refuses over a body that is neither 413's nor 284's / 370's, and
 /// changes nothing.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_409_undo_refuses_a_foreign_body(pool: PgPool) {
+async fn the_413_undo_refuses_a_foreign_body(pool: PgPool) {
     sqlx::raw_sql(FOREIGN_TRIGGER)
         .execute(&pool)
         .await
-        .expect("a re-statement made after 409");
+        .expect("a re-statement made after 413");
     let at = facts(&pool).await;
     let e = sqlx::raw_sql(&undo_sql())
         .execute(&pool)
@@ -380,21 +380,21 @@ async fn the_409_undo_refuses_a_foreign_body(pool: PgPool) {
     assert_eq!(facts(&pool).await, at, "nothing changed");
 }
 
-/// 409 refuses (55000) over a trigger body that is not 284's: nothing is
-/// changed and 409 is not recorded as applied.
+/// 413 refuses (55000) over a trigger body that is not 284's: nothing is
+/// changed and 413 is not recorded as applied.
 #[sqlx::test(migrations = false)]
-async fn migration_409_refuses_over_a_body_that_is_not_284s(pool: PgPool) {
-    migrate(&pool, &up_to(MIGRATION_409 - 1)).await;
+async fn migration_413_refuses_over_a_body_that_is_not_284s(pool: PgPool) {
+    migrate(&pool, &up_to(MIGRATION_413 - 1)).await;
     sqlx::raw_sql(FOREIGN_TRIGGER)
         .execute(&pool)
         .await
         .expect("a re-statement made outside 284");
     let at = facts(&pool).await;
     let mut conn = pool.acquire().await.expect("acquire");
-    let e = up_to(MIGRATION_409)
+    let e = up_to(MIGRATION_413)
         .run(&mut *conn)
         .await
-        .expect_err("409 refuses over a body that is not 284's");
+        .expect_err("413 refuses over a body that is not 284's");
     drop(conn.detach());
     let code = match &e {
         sqlx::migrate::MigrateError::Execute(err)
@@ -405,9 +405,9 @@ async fn migration_409_refuses_over_a_body_that_is_not_284s(pool: PgPool) {
     assert_eq!(facts(&pool).await, at, "nothing was changed");
     let applied: Option<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = $1")
-            .bind(MIGRATION_409)
+            .bind(MIGRATION_413)
             .fetch_optional(&pool)
             .await
             .expect("read _sqlx_migrations");
-    assert_eq!(applied, None, "409 is not recorded as applied");
+    assert_eq!(applied, None, "413 is not recorded as applied");
 }

@@ -192,7 +192,7 @@ pub async fn add_step(
         "add_step",
     )
     .await?;
-    // The audited admin arm's act, which migration 413's plan membership
+    // The audited admin arm's act, which migration 414's plan membership
     // definer re-checks when the step's `executes` edge goes through it (a
     // public plan in a group the caller does not write).
     let admin_act = match (&authority, auth) {

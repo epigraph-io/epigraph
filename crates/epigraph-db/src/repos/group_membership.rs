@@ -1110,7 +1110,7 @@ impl GroupMembershipRepository {
     /// owned by `group_id`: a privileged session (`epigraph_bypass()`, the
     /// maintenance or harness login), or [`Self::session_can_write_group_conn`].
     /// `add_step` asks it to decide whether a public plan's `executes` edge
-    /// (owned by the plan's group since migration 409) needs migration 413's
+    /// (owned by the plan's group since migration 413) needs migration 414's
     /// definer: only a session this answers `false` for does. Migration 392's
     /// operator-team INSERT arm is NOT asked, so an operated agent that does
     /// not write the group itself goes through the definer, which re-checks

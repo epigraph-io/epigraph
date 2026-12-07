@@ -780,9 +780,9 @@ impl EdgeRepository {
     }
 
     /// A public plan's `executes` edges `workflow_id -executes-> member` written
-    /// through migration 413's SECURITY DEFINER `epigraph_add_plan_member`, in
+    /// through migration 414's SECURITY DEFINER `epigraph_add_plan_member`, in
     /// one call, for a session whose row security would refuse an edge in the
-    /// plan's group (operator ruling 2026-12-06, option 1: since migration 409
+    /// plan's group (operator ruling 2026-12-06, option 1: since migration 413
     /// the edge is the plan's group's, and a caller the workflow gate admits by
     /// identity need not write it). Its callers: `add_step` (one member) and
     /// the workflow ingest's walk over an existing row. The definer re-checks
@@ -3531,17 +3531,17 @@ impl EdgeRepository {
     }
 
     /// Refuse the generic patch or retraction of an `executes` edge whose
-    /// source is a PUBLIC workflow (migration 409's guard, backlog 526f35fd):
+    /// source is a PUBLIC workflow (migration 413's guard, backlog 526f35fd):
     /// `DbError::Refused` of kind authority opening with
     /// [`crate::refusal_codes::PUBLIC_PLAN_EXECUTES_REFUSED`].
     ///
-    /// Since 409 a both-public `executes` edge is not world-owned, so row
+    /// Since 413 a both-public `executes` edge is not world-owned, so row
     /// security alone would let its owner rewrite or retract a public plan's
     /// membership with no workflow authority at all, for instance a delegate
     /// whose link to the submitter has ended. A public plan's membership
     /// changes only through `delete_step` (migration 364's definer, behind the
     /// workflow authority gate) and `add_step`. Only a PUBLIC edge is refused,
-    /// the shape 409 re-owned: an edge that is group-private (a group plan, or
+    /// the shape 413 re-owned: an edge that is group-private (a group plan, or
     /// a public plan whose steps were restricted into a group) is the group's,
     /// and its group's row security decides, as before.
     ///

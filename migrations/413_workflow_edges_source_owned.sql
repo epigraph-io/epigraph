@@ -1,42 +1,124 @@
+-- 413: a both-public edge with a WORKFLOW end is owned by the owning group of
+-- its SOURCE end (backlog 0239f852; operator ruling 2026-12-06, option 1).
+--
 -- ===================================================================
--- 409-undo.sql: take migration 409 (an edge with a workflow end owned by
--- its source end's group) back out, in ONE transaction, on the migration
--- (superuser) DSN.
---
--- READ FIRST: roll the binaries back to a build before 409 FIRST. A 409
--- binary no longer refuses a reference touching a non-public workflow; that
--- stays correct below 409 (219's meet gives such an edge the workflow's
--- group), but its tool text reports public workflow references as owned,
--- which below 409 they are not.
---
--- WHAT IT DOES: re-states 284's `epigraph_edges_tenancy` body and 370's
--- `epigraph_publicize_claims` body (CREATE OR REPLACE keeps owner and ACL),
--- then drops `epigraph_edge_source_owned(text, text)`, which nothing else
--- names once those two bodies are back.
---
--- GUARD: it refuses (55000, nothing changed) unless both bodies are 409's,
--- or both already 284's / 370's (then the re-statements are no-ops), so it
--- never reverts a later re-statement.
---
--- WHAT IT LEAVES:
---   * Edges written source-owned while 409 was applied (a both-public edge
---     with a workflow end), and those `reown-workflow-edges` moved, stay
---     their groups' and public. Nothing widens. Reverse the backfill with
---     `epigraph-operator reverse-workflow-edges --manifest <file>` first if
---     they must go back to world; measure the rest with
---       SELECT relationship, count(*) FROM edges
---        WHERE visibility = 'public'
---          AND owner_group_id <> '00000000-0000-0000-0000-000000000000'::uuid
---          AND 'workflow' IN (source_type, target_type)
---        GROUP BY 1;
---     and restamp them to world as a maintenance login (an operator
---     decision, not part of this undo).
---   * 409's `_sqlx_migrations` row; delete it as well if 409 is to be
---     re-applied by `epigraph-migrate`:
---       DELETE FROM _sqlx_migrations WHERE version = 409;
--- Idempotent.
+-- 0. WHY
 -- ===================================================================
-BEGIN;
+--
+-- 120 made a public-public edge its writer's only inside
+-- `epigraph_edge_writer_scope(src_type, tgt_type)`: both ends `claim` or
+-- `evidence` (a `synthesis` source too). Every other public-meet edge stayed
+-- ('public', world), administrative: patch, retract and delete of one is
+-- refused to every application session. 219 gave `epigraph_node_tenancy` a
+-- `workflow` arm and left the scope unchanged, so a public plan's `executes`
+-- edge onto a public step, a reference between two public workflows and a
+-- step claim's `invokes` of a public workflow (what `store_workflow`,
+-- `add_step` and `link_hierarchical` write) were world-owned: their writers
+-- could not patch or retract them, and the MCP tools refused every reference
+-- touching a non-public workflow (a refusal that guards nothing since 219:
+-- such an edge takes the workflow's group, the meet). The tool change that
+-- lifts it ships with this file.
+--
+-- The rule (operator ruling 2026-12-06, option 1): ownership belongs to the
+-- owning team, not the author. An edge with a workflow end is owned by the
+-- owning group of its SOURCE end:
+--   * a plan's `executes` edge (workflow -> claim): the plan's group;
+--   * a reference between workflows (`invokes`, `depends_on`, `related_to`,
+--     `alternative_of`, `variant_of`, `supersedes`): the SOURCE workflow's
+--     group (the referrer owns its reference);
+--   * a step claim's `invokes` of a workflow (claim -> workflow): the step
+--     claim's group.
+-- `writer_group_id` stays the author record (provenance) and is not read for
+-- these edges. The world owns the edge when the source end's group is the
+-- world or the seed group. `agent`, `evidence` and `synthesis` ends are not
+-- in the rule (`AUTHORED` stays world-owned; 120's claim/evidence scope is
+-- unchanged).
+--
+-- ===================================================================
+-- 1. WHAT THIS FILE CHANGES
+-- ===================================================================
+--
+--   1. `epigraph_edge_source_owned(src_type, tgt_type)`, a new IMMUTABLE SQL
+--      predicate (SECURITY INVOKER, search path `pg_catalog, pg_temp`, owned
+--      by `epigraph_maintenance`, EXECUTE revoked from PUBLIC and granted to
+--      the maintenance role, as 120's scope): `workflow` -> `claim` |
+--      `workflow`, or `claim` -> `workflow`. The ONE place the type pairs of
+--      the rule are named.
+--   2. 284's `epigraph_edges_tenancy`, re-stated with one new arm (w) ahead
+--      of 120's arm (i): a both-public INSERT in the predicate's scope takes
+--      the source end's group (`sg`, `epigraph_node_tenancy`'s answer). A
+--      re-point of a public edge still keeps its owner (arm (u)). The edges
+--      policy's WITH CHECK is unchanged, so a session that does not write the
+--      source end's group cannot write such an edge (nothing is written).
+--   3. 370's `epigraph_publicize_claims`, re-stated with its two `wg` reads
+--      taking the source end's group in the predicate's scope, so a publicize
+--      that re-meets such an edge to both-public gives it to the same group.
+--      The application's privatization revert
+--      (`PrivatizationRepository::recompute_boundary_meet_conn`) reads it the
+--      same way, in the same change.
+--
+-- 253's operator-run `epigraph_reown_legacy_edges_to_signer` reads 120's
+-- scope, which this file does not widen, so it never hands a workflow-end edge
+-- to a signer; the existing world-owned workflow-end edges are moved by the
+-- deploy-time step below, by this same rule.
+--
+-- Visibility never widens: the rule decides only WHO owns a both-public edge.
+-- A group or co-owned meet is 072's meet, byte for byte. No row is rewritten
+-- here, and no index or constraint names the new predicate.
+--
+-- ===================================================================
+-- 2. WHAT IT DOES NOT CHANGE (stated)
+-- ===================================================================
+--
+--   * Existing world-owned workflow-endpoint edges stay world-owned here.
+--     Moving them is the deploy-time step `epigraph-operator
+--     reown-workflow-edges` (section 3), by this file's rule, with a
+--     before-image manifest. Measure the population before deploy:
+--       SELECT e.relationship, (e.writer_group_id IS NULL) AS no_writer, count(*)
+--         FROM edges e
+--        WHERE e.visibility = 'public'
+--          AND e.owner_group_id = '00000000-0000-0000-0000-000000000000'::uuid
+--          AND ((e.source_type = 'workflow' AND e.target_type IN ('claim', 'workflow'))
+--               OR (e.source_type = 'claim' AND e.target_type = 'workflow'))
+--        GROUP BY 1, 2 ORDER BY 1, 2;
+--   * `epigraph_node_tenancy`, the propagation, 368's workflow re-meet and
+--     every policy. A caller who cannot write a SINGLE-group meet's group is
+--     still refused by `edges_tenancy`'s WITH CHECK, with nothing written.
+--     Row security does NOT refuse every co-owned meet: a writer of the owner
+--     group who only READS the co-owner group passes both the WITH CHECK and
+--     RETURNING's intersection read, so such an edge is admitted (owner,
+--     co-owner). The MCP reference tools (`link_hierarchical`,
+--     `link_alternative`) refuse that case themselves, by requiring every
+--     group-private workflow or step-claim end to be a group the caller
+--     writes; the HTTP edges route does not (a gap since 219, not widened
+--     here).
+--
+-- ===================================================================
+-- 3. DEPLOY AND UNDO
+-- ===================================================================
+--
+-- Deploy-time step, after this file is applied (the operator binary built
+-- with it, on the maintenance DSN): `epigraph-operator reown-workflow-edges
+-- --operator <uuid>` (a dry run, read-only and lock-free: the measure query
+-- above by relationship and `writer_group_id IS NULL`, and the eligible edges
+-- by relationship and target group kind), then the same with `--apply
+-- --confirm-count <ELIGIBLE-EDGES> --manifest-out <file> --ruling <text>
+-- --reason <text>`. Its undo is `epigraph-operator reverse-workflow-edges
+-- --manifest <file> --operator <uuid> --apply --reason <text>`,
+-- compare-and-swapped per edge.
+--
+-- Order: migrate, then the binary. A pre-413 binary on a 413 database
+-- refuses non-public workflow references itself; a 413 binary on a pre-413
+-- database writes a public workflow reference world-owned. Undo (roll the
+-- binary back first): `docs/runbooks/413-undo.sql` re-states 284's trigger
+-- and 370's publicize bodies and drops the predicate; edges written
+-- source-owned in between stay their source groups' (still public).
+--
+-- GUARD: re-state only over 284's trigger body and 370's publicize body (by
+-- md5 of `prosrc`); a re-statement applied before this file fails it loudly
+-- (55000) instead of being silently reverted. A later file that re-states
+-- either must start from this file's body.
+
 SET LOCAL lock_timeout = '3s';
 
 DO $$
@@ -46,17 +128,31 @@ BEGIN
      WHERE p.oid = 'public.epigraph_edges_tenancy()'::regprocedure;
     SELECT md5(p.prosrc) INTO v_pub FROM pg_catalog.pg_proc p
      WHERE p.oid = 'public.epigraph_publicize_claims(uuid[], text)'::regprocedure;
-    IF NOT ((v_edges = '3b322c30fad11298afee0c3cd3093661' AND v_pub = 'e7f8899658a186e85644a5313be6f40a')
-            OR (v_edges = '83dbb7a19239ba6ec80d7b9094612e29'
-                AND v_pub = 'deba7e2e4683b737c5a6f21ce3a4bb72')) THEN
-        RAISE EXCEPTION '409-undo: epigraph_edges_tenancy (prosrc md5 %) and '
-                        'epigraph_publicize_claims (prosrc md5 %) are neither 409''s nor '
-                        '284''s / 370''s bodies; a later migration re-stated them, undo that first',
+    IF v_edges IS DISTINCT FROM '83dbb7a19239ba6ec80d7b9094612e29'
+       OR v_pub IS DISTINCT FROM 'deba7e2e4683b737c5a6f21ce3a4bb72' THEN
+        RAISE EXCEPTION '413: epigraph_edges_tenancy (prosrc md5 %) or epigraph_publicize_claims '
+                        '(prosrc md5 %) is not the body this file was written from (284''s, '
+                        '370''s); re-state the merged bodies in a later migration instead',
                         v_edges, v_pub
             USING ERRCODE = '55000';
     END IF;
 END $$;
 
+-- ===================================================================
+-- 1. THE RULE'S SCOPE: epigraph_edge_source_owned
+-- ===================================================================
+CREATE OR REPLACE FUNCTION public.epigraph_edge_source_owned(src_type text, tgt_type text)
+RETURNS boolean
+LANGUAGE sql IMMUTABLE
+SET search_path = pg_catalog, pg_temp AS $$
+    SELECT COALESCE((src_type = 'workflow' AND tgt_type IN ('claim', 'workflow'))
+                    OR (src_type = 'claim' AND tgt_type = 'workflow'), false)
+$$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_edge_source_owned(text, text) FROM PUBLIC;
+
+-- ===================================================================
+-- 2. THE WRITE-TIME STAMP: 284's epigraph_edges_tenancy plus arm (w)
+-- ===================================================================
 CREATE OR REPLACE FUNCTION public.epigraph_edges_tenancy() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE sg uuid; sv varchar(16); tg uuid; tv varchar(16);
@@ -85,6 +181,14 @@ BEGIN
         IF TG_OP = 'UPDATE' AND OLD.visibility = 'public' THEN
             -- (u) a re-point keeps the owner it had.
             NEW.owner_group_id := OLD.owner_group_id;
+        ELSIF public.epigraph_edge_source_owned(NEW.source_type, NEW.target_type) THEN
+            -- (w) 413: an edge with a workflow end is owned by the owning group
+            -- of its SOURCE end (operator ruling 2026-12-06, option 1); the
+            -- world when that end has no real group (world or seed).
+            NEW.owner_group_id := COALESCE(
+                NULLIF(NULLIF(sg, '00000000-0000-0000-0000-000000000000'::uuid),
+                       '00000000-0000-0000-0000-00000000dead'::uuid),
+                '00000000-0000-0000-0000-000000000000'::uuid);
         ELSIF public.epigraph_edge_writer_scope(NEW.source_type, NEW.target_type) THEN
             -- (i) D8: the writer owns it; world when there is no writer.
             NEW.owner_group_id := COALESCE(NEW.writer_group_id,
@@ -129,6 +233,9 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_edges_tenancy() FROM PUBLIC;
 
+-- ===================================================================
+-- 3. PUBLICIZE: 370's epigraph_publicize_claims, its `wg` reads by the rule
+-- ===================================================================
 CREATE OR REPLACE FUNCTION public.epigraph_publicize_claims(p_claim_ids uuid[], p_reason text)
 RETURNS TABLE (claim_id uuid, outcome text)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -233,7 +340,10 @@ BEGIN
                COALESCE(s.g, '00000000-0000-0000-0000-000000000000'::uuid) AS sg,
                COALESCE(t.v, 'public')::text AS tv,
                COALESCE(t.g, '00000000-0000-0000-0000-000000000000'::uuid) AS tg,
-               CASE WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
+               CASE WHEN public.epigraph_edge_source_owned(e.source_type, e.target_type)
+                    THEN NULLIF(NULLIF(s.g, '00000000-0000-0000-0000-000000000000'::uuid),
+                                '00000000-0000-0000-0000-00000000dead'::uuid)
+                    WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
                          AND EXISTS (SELECT 1 FROM public.groups wg WHERE wg.id = e.writer_group_id)
                     THEN e.writer_group_id END AS wg
           FROM public.edges e
@@ -282,7 +392,10 @@ BEGIN
                  COALESCE(s.g, '00000000-0000-0000-0000-000000000000'::uuid) AS sg,
                  COALESCE(t.v, 'public')::text AS tv,
                  COALESCE(t.g, '00000000-0000-0000-0000-000000000000'::uuid) AS tg,
-                 CASE WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
+                 CASE WHEN public.epigraph_edge_source_owned(e.source_type, e.target_type)
+                      THEN NULLIF(NULLIF(s.g, '00000000-0000-0000-0000-000000000000'::uuid),
+                                  '00000000-0000-0000-0000-00000000dead'::uuid)
+                      WHEN public.epigraph_edge_writer_scope(e.source_type, e.target_type)
                            AND EXISTS (SELECT 1 FROM public.groups wg
                                         WHERE wg.id = e.writer_group_id)
                       THEN e.writer_group_id END AS wg
@@ -367,6 +480,25 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_publicize_claims(uuid[], text) FROM PUBLIC;
 
-DROP FUNCTION IF EXISTS public.epigraph_edge_source_owned(text, text);
-
-COMMIT;
+-- ===================================================================
+-- 4. OWNERSHIP AND GRANTS (CREATE OR REPLACE keeps them; re-asserted)
+-- ===================================================================
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_maintenance') THEN
+        EXECUTE 'ALTER FUNCTION public.epigraph_edge_source_owned(text, text) '
+                'OWNER TO epigraph_maintenance';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_edge_source_owned(text, text) '
+                'TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_edges_tenancy() OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_publicize_claims(uuid[], text) '
+                'OWNER TO epigraph_maintenance';
+    ELSE
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 413 bodies stay '
+                     'owned by the migration runner. Run `epigraph-tenancy-backfill verify` '
+                     'before deploying.';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_publicize_claims(uuid[], text) '
+                'TO epigraph_app';
+    END IF;
+END $$;

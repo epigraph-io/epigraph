@@ -410,10 +410,10 @@ async fn owned_workflow(pool: &PgPool, canonical: &str, group: Uuid) -> Uuid {
 
 /// An `executes` edge as the shared system agent's legacy plans left them:
 /// owned by a group no application caller writes (the world group). Since
-/// migration 409 a both-public edge with a workflow end takes its source
+/// migration 413 a both-public edge with a workflow end takes its source
 /// end's group at INSERT, so the legacy owner is put back with the triggers
 /// off (`session_replication_role = replica`, the harness superuser only), the
-/// state 409's deploy-time re-own has not yet moved. Returns `(edge,
+/// state 413's deploy-time re-own has not yet moved. Returns `(edge,
 /// owner_group_id)`.
 async fn legacy_executes(pool: &PgPool, workflow: Uuid, claim: Uuid) -> (Uuid, Option<Uuid>) {
     let mut tx = pool.begin().await.expect("begin");

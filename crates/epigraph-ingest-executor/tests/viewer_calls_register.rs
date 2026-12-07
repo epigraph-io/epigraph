@@ -113,7 +113,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     //   `inherited_generation_tenancy` (ids and tenancy pairs of the lineage);
     // * untenanted: `get_by_public_key`, `registered_agent_ids`,
     //   `get_or_create_system_agent`;
-    // * the refill of an existing public row (migration 413): stamped
+    // * the refill of an existing public row (migration 414): stamped
     //   `WorkflowRepository::tenancy_of` (the row's own tenancy, on the stamp
     //   that just wrote or found it), authority
     //   `session_admits_group_write_conn` (the stamp's write set, one

@@ -430,7 +430,7 @@ async fn the_unbound_twin_is_maintenance_only_and_every_caller_is_listed(pool: P
     assert_eq!(
         callers("%epigraph\\_live\\_memberships(%").await,
         vec![
-            // 413: the plan membership definer's owner-group-writer arm,
+            // 414: the plan membership definer's owner-group-writer arm,
             // read for epigraph_principal_id().
             "epigraph_add_plan_member(uuid,uuid[],jsonb[],uuid[],timestamp with time zone[],bytea[],bytea[],uuid,uuid,uuid,boolean)".to_string(),
             // 346: the principal's live admin rows.

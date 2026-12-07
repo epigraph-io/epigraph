@@ -322,7 +322,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
     // checked here, on the same transaction, and only if the caller is
     // admitted does the walk run again with that row admitted.
     let mut admitted: Option<uuid::Uuid> = None;
-    // The audited admin act migration 413's plan membership definer re-checks
+    // The audited admin act migration 414's plan membership definer re-checks
     // when the caller was admitted over the existing row through the admin arm.
     let mut admin_act: Option<epigraph_db::repos::PlanMemberAdminAct> = None;
     let result = loop {

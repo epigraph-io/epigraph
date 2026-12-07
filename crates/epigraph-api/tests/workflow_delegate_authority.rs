@@ -588,7 +588,7 @@ async fn caller_writes(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<CallerWrite
     .expect("provenance rows")
 }
 
-/// The arms of migration 413's `workflows.plan_member_write` rows about
+/// The arms of migration 414's `workflows.plan_member_write` rows about
 /// `wf` written by `acting`: one per `executes` edge the plan membership
 /// definer wrote for a caller that does not write the plan's group.
 async fn definer_arms(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<String> {
@@ -991,7 +991,7 @@ async fn a_live_delegate_of_the_submitter_writes_its_public_workflow(pool: PgPoo
     );
     assert_eq!(admin_writes(&pool, w.pub_wf).await, 0, "no admin arm ran");
     // The delegate does not write `t`, which owns the plan's `executes`
-    // edges (409): each went through migration 413's definer, which
+    // edges (413): each went through migration 414's definer, which
     // re-checked the live delegation itself.
     assert_eq!(
         definer_arms(&pool, w.pub_wf, w.d).await,
@@ -1107,7 +1107,7 @@ async fn edge_index_and_live(pool: &PgPool, edge: Uuid) -> (Option<String>, bool
 /// Backlog 526f35fd (MAJOR 1 of the 0239f852 review): a LAPSED delegate
 /// cannot change a public plan's membership through the generic edge tools.
 /// While its link was live, `d` added a step to the submitter's PUBLIC plan
-/// in the submitter's own group; since migration 409 the `executes` edge is
+/// in the submitter's own group; since migration 413 the `executes` edge is
 /// that plan group's. The link is then retired, which takes `d`'s workflow
 /// authority away (the gate refuses its `delete_step`). The guard refuses its
 /// generic patch and retraction (`WEX01`, a coded `INVALID_REQUEST`), and over
@@ -1144,7 +1144,7 @@ async fn a_lapsed_delegate_cannot_rewrite_a_public_plans_executes_edge(pool: PgP
     assert_eq!(
         (visibility.as_str(), owner),
         ("public", w.p_g),
-        "PREMISE: a public plan's edge, owned by the plan's group (409), not the delegate's"
+        "PREMISE: a public plan's edge, owned by the plan's group (413), not the delegate's"
     );
     let lineage = step_lineage(&pool, added).await;
 
@@ -1523,7 +1523,7 @@ async fn the_owner_group_writer_arm_is_unchanged(pool: PgPool) {
     assert!(
         definer_arms(&pool, w.pub_wf, m).await.is_empty(),
         "a writer of the plan's group writes its executes edge on its own stamp, not through \
-         migration 413's definer"
+         migration 414's definer"
     );
 }
 
@@ -1568,7 +1568,7 @@ async fn the_admin_arm_is_unchanged(pool: PgPool) {
         "an admin write records no caller-write row"
     );
     // `z` writes no group of the plan: each executes edge went through
-    // migration 413's definer, which re-checked the client record's live
+    // migration 414's definer, which re-checked the client record's live
     // claims:admin grant (237's predicate).
     assert_eq!(
         definer_arms(&pool, w.pub_wf, z).await,
@@ -3047,7 +3047,7 @@ async fn declare_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &'static 
 
 /// With migration 370's agent scopes ARMED, the live delegate holds every
 /// declared scope in its own group but no `edge_write` scope in `t`, which
-/// owns `PUB`'s `executes` edges. Its add_step reaches migration 413's
+/// owns `PUB`'s `executes` edges. Its add_step reaches migration 414's
 /// definer (the gate admits it as a delegate; it does not write `t`), whose
 /// scope door refuses it: the caller reads the scope refusal's own code and
 /// text (`AGS01`, the class and the group), not the definer's "no live

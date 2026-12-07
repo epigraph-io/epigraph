@@ -6781,7 +6781,7 @@ the commit that closes it. No block is open.
   old route read `0.5 x m'` with `m'` already carrying w, so a new assessment's belief roughly
   doubles against an old one's on the same inputs. **Applied to throwaway databases only, NOT to any
   deployed database.**
-- **409**: `workflow_edges_source_owned` (backlog 0239f852; operator ruling 2026-12-06, option 1).
+- **413**: `workflow_edges_source_owned` (backlog 0239f852; operator ruling 2026-12-06, option 1).
   A both-public edge with a WORKFLOW end is owned by the owning group of its SOURCE end: a plan's
   group owns its `executes`, the source workflow owns a reference between workflows (`invokes`,
   `depends_on`, `related_to`, `alternative_of`, `variant_of`, `supersedes`), a step claim's group
@@ -6832,18 +6832,18 @@ the commit that closes it. No block is open.
   `epigraph-cli/tests/operator_reown_workflow_edges.rs` (dry count with a candidate locked
   elsewhere, apply, a refused count, the reversal compared row by row) and
   `operator_reown_workflows.rs::a_keep_move_carries_its_source_owned_workflow_references`.
-  Undo: `docs/runbooks/409-undo.sql` (roll the binary back first; re-states 284's and 370's bodies
+  Undo: `docs/runbooks/413-undo.sql` (roll the binary back first; re-states 284's and 370's bodies
   and drops the predicate; source-owned edges written in between stay their groups'). **Deploy
   order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
   database.**
-- **413**: `add_plan_member_definer` (backlog 0239f852; operator ruling 2026-12-06, option 1:
+- **414**: `add_plan_member_definer` (backlog 0239f852; operator ruling 2026-12-06, option 1:
   "delegates write executes edges only through the workflow tools, via a SECURITY DEFINER function
   that checks live workflow authority and stamps the plan's group"). `epigraph_add_plan_member(
   p_workflow, p_steps, p_properties, p_ids, p_created_at, p_digests, p_signatures, p_signer,
   p_admin_client, p_admin_jti, p_any_state)`, SECURITY DEFINER on `pg_catalog, pg_temp`, owned by
   `epigraph_maintenance`, EXECUTE revoked from PUBLIC and granted to `epigraph_app`; it writes a
   plan's `executes` members in ONE call. Two callers, each ONLY for an edge from a PUBLIC plan in a
-  real group the session's row security would refuse (since 409 the edge is that group's) into a
+  real group the session's row security would refuse (since 413 the edge is that group's) into a
   public claim: `add_step` (MCP and HTTP, one member) and the workflow ingest's walk over an
   existing row (the refill of a planless row; every such member in one call, any-state dedup).
   Every other edge, a `variant_of` included, keeps the ordinary INSERT. In order: an elevated
@@ -6865,12 +6865,12 @@ the commit that closes it. No block is open.
   passed; `edge_writer_signing_ratchet` registers the function `CallerAttested`. A definer refusal
   is the caller's coded authority refusal (`PlanMemberRefused`: HTTP 403, MCP a denial), never a
   500. The generic edge tools never call it. Pinned by
-  `epigraph-db/tests/workflow_add_plan_member_413.rs` (application role, each arm admitted and
+  `epigraph-db/tests/workflow_add_plan_member_414.rs` (application role, each arm admitted and
   stamped with a verifying attestation; every caller without live authority refused `WFO07` with
   nothing written; the shape refusals; one write per membership; a planless older generation
   refilled once, then frozen) and, through the tools, `epigraph-api/tests/workflow_delegate_authority.rs`
   (including `AGS01` with scopes armed) and `workflow_pin_read_contract.rs` (the operator's and
-  its delegate's refill of a planless public row). Undo: `docs/runbooks/413-undo.sql` (roll the
+  its delegate's refill of a planless public row). Undo: `docs/runbooks/414-undo.sql` (roll the
   binary back first; drops the function; edges it wrote stay their plan groups'). **Deploy
   order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
   database.**

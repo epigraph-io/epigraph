@@ -1618,7 +1618,7 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// 284's propagation (and drops the harvester tables, which its undo
 /// recreates empty); 370 re-states 354's publicize and share; 405 re-states
 /// 258's oracle and 354's propagation (the agent arm); 406 re-states 370's
-/// publicize and share (the paper step); 409 re-states publicize again (the
+/// publicize and share (the paper step); 413 re-states publicize again (the
 /// source-owned edge rule).
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
@@ -1626,7 +1626,7 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
-        "../../docs/runbooks/409-undo.sql",
+        "../../docs/runbooks/413-undo.sql",
         "../../docs/runbooks/406-undo.sql",
         "../../docs/runbooks/405-undo.sql",
         "../../docs/runbooks/370-undo.sql",

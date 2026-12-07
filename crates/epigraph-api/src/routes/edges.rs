@@ -795,7 +795,7 @@ pub async fn create_edge(
     crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
     // An edge whose SOURCE is a workflow, by name and before anything is
     // read or written (operator ruling 2026-12-07, option a): it is the
-    // workflow group's (migration 409) and only the workflow tools, which
+    // workflow group's (migration 413) and only the workflow tools, which
     // check the caller's authority over the workflow, write one (`WSE01`, 403).
     if let Some(refusal) = epigraph_db::workflow_source_edge_refusal(&request.source_type) {
         return Err(ApiError::from(refusal));
@@ -1295,7 +1295,7 @@ pub async fn create_edge(
 /// already retracted), and 403 `not_owner` when the caller can see it but it is
 /// another writer's or an administrative edge (migration 120, D8). A public
 /// `executes` edge of a PUBLIC workflow is refused 403 `WEX01` whoever owns it
-/// (migration 409's guard, in `EdgeRepository::retract_by_id`): a public
+/// (migration 413's guard, in `EdgeRepository::retract_by_id`): a public
 /// plan's membership changes only through `delete_step`.
 #[cfg(feature = "db")]
 pub async fn delete_edge(
@@ -1606,7 +1606,7 @@ pub async fn create_hierarchical_edge(
 /// overwritten by the patch, new keys are added.
 ///
 /// A public `executes` edge of a PUBLIC workflow is refused 403 `WEX01` whoever owns
-/// it (migration 409's guard, in
+/// it (migration 413's guard, in
 /// `EdgeRepository::update_valid_to_and_properties`), with nothing written.
 ///
 /// Edges previously had no in-place lifecycle update path — retiring an

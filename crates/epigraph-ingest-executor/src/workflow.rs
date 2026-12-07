@@ -554,9 +554,9 @@ pub async fn execute_workflow_ingest_plan(
 /// # A public plan in a group the caller does not write
 ///
 /// The plan's `executes` edges from an existing PUBLIC row (a planless row
-/// the walk refills) into public claims are the plan group's (migration 409),
+/// the walk refills) into public claims are the plan group's (migration 413),
 /// so when the caller's row security would refuse an edge in that group they
-/// go through migration 413's definer, in one call, with the any-state dedup,
+/// go through migration 414's definer, in one call, with the any-state dedup,
 /// which re-checks the caller's live workflow authority and stamps the plan's
 /// group (operator ruling 2026-12-06, option 1). `admin` is the audited
 /// `claims:admin` act when the entry point admitted the caller over the row
@@ -1305,7 +1305,7 @@ async fn execute_plan(
     // A PUBLIC row in a real group the caller's row security would refuse an
     // edge in (an existing row the walk refills: a new row is always in a
     // group the caller writes): its `executes` edges into PUBLIC claims are
-    // the plan group's (migration 409), so they go through migration 413's
+    // the plan group's (migration 413), so they go through migration 414's
     // definer, first and in one call (it admits a non-head row only while the
     // row has no plan in force), with the any-state dedup this loop has
     // always used. Every other `executes` edge is the ordinary INSERT below.

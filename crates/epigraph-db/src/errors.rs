@@ -548,7 +548,7 @@ impl DbError {
 
     /// Whether this is migration 370's `AGS01` (an armed agent outside its
     /// declared write scopes), raised as written by
-    /// `epigraph_require_agent_scope` from a trigger or a definer, e.g. 413's
+    /// `epigraph_require_agent_scope` from a trigger or a definer, e.g. 414's
     /// plan membership definer. Both transports answer it with its own coded
     /// text (403 / a denial), so a caller that maps a definer's 42501 to its
     /// own refusal must leave this one as it is.

@@ -1,4 +1,4 @@
--- 413: a public plan's `executes` edges, for a caller that does not write the
+-- 414: a public plan's `executes` edges, for a caller that does not write the
 -- plan's group, are written through a SECURITY DEFINER that re-checks live
 -- workflow authority and stamps the plan's group (backlog 0239f852; operator
 -- ruling 2026-12-06, option 1).
@@ -7,7 +7,7 @@
 -- 0. WHY
 -- ===================================================================
 --
--- Since 409 a both-public edge with a workflow end is owned by its SOURCE
+-- Since 413 a both-public edge with a workflow end is owned by its SOURCE
 -- end's group, so a public plan's `executes` edge is the plan's group's, and
 -- `edges_tenancy`'s WITH CHECK admits its INSERT only from a session that
 -- writes that group. The workflow authority gate (`require_workflow_authority`
@@ -100,7 +100,7 @@
 --     plan's group (never taken from the caller), each then CHECKED as
 --     stored: public and owned by the plan's group, else WFO09 (42501, loud,
 --     the "is this function owned by epigraph_maintenance?" class of 364's
---     WFO04/WFO05: 409's trigger arm and this bind agree by construction);
+--     WFO04/WFO05: 413's trigger arm and this bind agree by construction);
 --   * one `security_events` row per edge written,
 --     `workflows.plan_member_write`, attributed to the principal, naming the
 --     arm, the workflow, its submitter, the principal the arm acted for
@@ -119,7 +119,7 @@
 -- 2. WHAT IT DOES NOT CHANGE
 -- ===================================================================
 --
---   * 409's trigger, 120's scope, every policy (392's operator-team INSERT
+--   * 413's trigger, 120's scope, every policy (392's operator-team INSERT
 --     arm included). The generic edge tools (`POST /api/v1/edges`,
 --     `link_hierarchical`, `link_alternative`) stay tenancy-bound: they never
 --     call this function.
@@ -129,10 +129,10 @@
 -- 3. DEPLOY AND UNDO
 -- ===================================================================
 --
--- Order: migrate, then the binary (a 413 binary on a pre-413 database fails
+-- Order: migrate, then the binary (a 414 binary on a pre-414 database fails
 -- the identity-arm `add_step` and planless refill with 42883, as they failed
 -- before with the row-security refusal). Undo (roll the binary back first):
--- `docs/runbooks/413-undo.sql` drops the function; edges it wrote stay the
+-- `docs/runbooks/414-undo.sql` drops the function; edges it wrote stay the
 -- plan group's.
 -- **Applied to throwaway databases only, NOT to any deployed database.**
 
@@ -319,7 +319,7 @@ BEGIN
         IF v_edge_vis IS DISTINCT FROM 'public' OR v_edge_owner IS DISTINCT FROM v_owner THEN
             RAISE EXCEPTION 'WFO09: the executes edge of workflow % was stored % in group %, '
                             'not public in the plan''s group; nothing was written. Is this '
-                            'function owned by epigraph_maintenance, and is 409''s edges '
+                            'function owned by epigraph_maintenance, and is 413''s edges '
                             'trigger in force?', p_workflow, v_edge_vis, v_edge_owner
                 USING ERRCODE = '42501';
         END IF;
@@ -358,7 +358,7 @@ DO $$ BEGIN
                 'timestamptz[], bytea[], bytea[], uuid, uuid, uuid, boolean) '
                 'OWNER TO epigraph_maintenance';
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 413 plan '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 414 plan '
                      'membership definer stays owned by the migration runner.';
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN

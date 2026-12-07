@@ -322,7 +322,7 @@ pub(crate) async fn insert_attested_conn(
 }
 
 /// The audited admin act a caller admitted through the workflow gate's
-/// `claims:admin` arm passes to migration 413's plan membership definer: the
+/// `claims:admin` arm passes to migration 414's plan membership definer: the
 /// token's client record and the token's id. The definer re-checks the client
 /// record's live grant (migration 111's predicate, as 237's admin definer
 /// does); the token's scope is checked by the request path, which the
@@ -334,7 +334,7 @@ pub struct PlanMemberAdminAct {
 }
 
 /// INSERT a plan's `executes` edges (`members`: `workflow -executes-> claim`
-/// attestations from [`new_attestation`], one source) through migration 413's
+/// attestations from [`new_attestation`], one source) through migration 414's
 /// SECURITY DEFINER `epigraph_add_plan_member`, in ONE call, ATTESTED AT
 /// INSERT (ruling R-50) as [`insert_attested_conn`] attests: each member's
 /// digest and the v1 edge signature over it by `key` are computed here and

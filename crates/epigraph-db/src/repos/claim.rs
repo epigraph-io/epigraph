@@ -1739,7 +1739,7 @@ pub const RESERVED_EDGE_PROPERTIES: &[&str] = &[
 /// (`source_type` `workflow`, in any case), as `DbError::Refused` of kind
 /// authority with [`crate::refusal_codes::WORKFLOW_SOURCE_EDGE_REFUSED`]
 /// (operator ruling 2026-12-07, option a): such an edge is owned by the
-/// workflow's group (migration 409) and is written only through the workflow
+/// workflow's group (migration 413) and is written only through the workflow
 /// tools, which check the caller's authority over the workflow. `None` for any
 /// other source.
 #[must_use]

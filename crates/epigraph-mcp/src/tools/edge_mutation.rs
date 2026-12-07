@@ -56,8 +56,8 @@
 //! (`errors::edge_not_owner`), never "not found".
 //!
 //! One relationship is refused whoever owns the edge: a public `executes` edge
-//! whose source is a PUBLIC workflow (`WEX01`, migration 409's guard, backlog
-//! 526f35fd). Since 409 such an edge is no longer world-owned, and a public
+//! whose source is a PUBLIC workflow (`WEX01`, migration 413's guard, backlog
+//! 526f35fd). Since 413 such an edge is no longer world-owned, and a public
 //! plan's membership changes only through `delete_step` / `add_step` under live
 //! workflow authority. The check is in the repo calls both transports make
 //! (`EdgeRepository::update_valid_to_and_properties` and `retract_by_id`), and

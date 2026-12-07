@@ -207,8 +207,8 @@ pub enum IngestExecutorError {
 
     /// A walk over an EXISTING public plan in a group the caller does not
     /// write (a planless row the walk refills): the plan's `executes` edges
-    /// are the plan group's (migration 409), so they go through migration
-    /// 413's definer, which re-checks the caller's live workflow authority in
+    /// are the plan group's (migration 413), so they go through migration
+    /// 414's definer, which re-checks the caller's live workflow authority in
     /// the database and refused it (`WFO07`, or `WFO01` / `WFO09`, all 42501).
     /// The entry point's gate admitted the caller over the row, so this is the
     /// gate and the database disagreeing (a link or grant that ended between

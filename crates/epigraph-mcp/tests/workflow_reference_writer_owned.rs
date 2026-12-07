@@ -1,4 +1,4 @@
-//! Workflow references and `executes` edges after migration 409 (backlog
+//! Workflow references and `executes` edges after migration 413 (backlog
 //! 0239f852; operator ruling 2026-12-06, option 1), driven through the MCP
 //! tools on the APPLICATION ROLE, where row security is in force (a
 //! superuser pool bypasses every policy). A both-public edge with a workflow
@@ -549,7 +549,7 @@ async fn an_executes_onto_a_step_of_a_group_the_writer_only_reads_is_refused(poo
     );
 }
 
-/// (4) Backlog 526f35fd (MAJOR 1 of the 0239f852 review): since 409 a PUBLIC
+/// (4) Backlog 526f35fd (MAJOR 1 of the 0239f852 review): since 413 a PUBLIC
 /// plan's `executes` edges are not world-owned, so row security alone would
 /// let their owner rewrite a `plan_index` or retract a membership through the
 /// generic edge tools, which look at no relationship and no workflow

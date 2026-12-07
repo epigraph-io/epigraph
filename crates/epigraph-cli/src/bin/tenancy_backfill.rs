@@ -2160,13 +2160,13 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // edge another writer's group owns (a plan the shared system agent
     // ingested). The owner is load-bearing.
     ("epigraph_retire_plan_members", 364),
-    // 413, `add_step`'s write of a public plan's `executes` edge when the
+    // 414, `add_step`'s write of a public plan's `executes` edge when the
     // caller does not write the plan's group (operator ruling 2026-12-06,
     // option 1). Fails CLOSED under a non-member owner: its INSERT of an edge
     // owned by the plan's group is refused by `edges_tenancy`'s WITH CHECK
     // for exactly the callers it exists for, and its audit row is attributed
     // to the principal (admitted either way). The owner is load-bearing.
-    ("epigraph_add_plan_member", 413),
+    ("epigraph_add_plan_member", 414),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history
     // listing. It reads the FORCEd `agent_prompt_snapshots` and
@@ -2255,11 +2255,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // error, which a green pre-flight must not hide.
     ("epigraph_edge_writer_scope", 120),
     ("epigraph_reown_legacy_edges_to_signer", 120),
-    // 409, an edge with a workflow end owned by its source end's group. The
+    // 413, an edge with a workflow end owned by its source end's group. The
     // predicate is IMMUTABLE SQL and reads no table, registered for the same
     // EXECUTE-grant reason as 120's scope: the tenancy trigger and the
     // publicize definer (maintenance-owned) call it.
-    ("epigraph_edge_source_owned", 409),
+    ("epigraph_edge_source_owned", 413),
     // 122, operator binding. The four reads fail OPEN in the dangerous
     // direction under a non-member owner, which is why they are registered:
     // `operator_links` is FORCEd and admits only a definer frame, so an
@@ -3617,7 +3617,7 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
-    // 409: the source-end ownership predicate. Read by the tenancy trigger and
+    // 413: the source-end ownership predicate. Read by the tenancy trigger and
     // the publicize definer as their (maintenance) owner; the application
     // role never calls it.
     (
@@ -4429,7 +4429,7 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_retire_plan_members(uuid, uuid[])",
         true,
     ),
-    // 413: MCP and REST `add_step`, and the workflow ingest's refill of an
+    // 414: MCP and REST `add_step`, and the workflow ingest's refill of an
     // existing public row, call it on the request DSN for a public plan in a
     // group the caller does not write; without the grant every such write
     // (the submitter's operator, a delegate, the admin arm) is 42501.
@@ -5589,7 +5589,7 @@ mod definer_register_tests {
     /// function must then be registered with its stake.
     ///
     /// (`epigraph_edge_writer_scope`, 120, and `epigraph_edge_source_owned`,
-    /// 409, are also invoker bodies but ARE registered, for the EXECUTE-grant
+    /// 413, are also invoker bodies but ARE registered, for the EXECUTE-grant
     /// reason their register entries give.)
     const INVOKER_EXEMPT: &[&str] = &[
         // 114: the privileged-session predicate, read as the caller (or the

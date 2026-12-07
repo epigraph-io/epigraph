@@ -910,16 +910,16 @@ async fn no_public_hnsw_index_exists(pool: PgPool) {
 /// that after the undos of the later re-statements, newest first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_062_is_idempotent(pool: PgPool) {
-    // 409 re-states publicize again (the source-owned edge rule) and is the
+    // 413 re-states publicize again (the source-owned edge rule) and is the
     // newest, so its undo runs before 406's.
-    let undo_409 = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/409-undo.sql"),
+    let undo_413 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/413-undo.sql"),
     )
-    .expect("409-undo.sql");
-    sqlx::raw_sql(&undo_409)
+    .expect("413-undo.sql");
+    sqlx::raw_sql(&undo_413)
         .execute(&pool)
         .await
-        .expect("the 409 undo applies at head");
+        .expect("the 413 undo applies at head");
     // 406 re-states 370's publicize and share (the paper step), whose bodies
     // 370's undo checks, so its undo runs before 370's.
     let undo_406 = std::fs::read_to_string(

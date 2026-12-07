@@ -134,8 +134,8 @@ pub enum StepOpError {
         caller: Uuid,
     },
     /// `add_step` on a PUBLIC plan whose group the caller does not write: the
-    /// plan's `executes` edge is the plan's group's (migration 409), so it is
-    /// written through migration 413's definer, which re-checks the caller's
+    /// plan's `executes` edge is the plan's group's (migration 413), so it is
+    /// written through migration 414's definer, which re-checks the caller's
     /// live workflow authority in the database and refused it (`WFO07`, or
     /// `WFO01` / `WFO09`, all 42501; an armed agent scope's `AGS01` is not
     /// this: it stays [`StepOpError::Repo`] with its own coded text). The
@@ -430,13 +430,13 @@ async fn plan_edges(
 ///
 /// * The new edge is public: `add_step` writes a public step claim, and the
 ///   edge between it and the workflow is public (owned by the plan's group
-///   since migration 409; world-owned before). An index derived from a group-private edge would tell every
+///   since migration 413; world-owned before). An index derived from a group-private edge would tell every
 ///   reader of that edge something about the private plan (its size, or a
 ///   private step's position), so a plan with any non-public `executes` edge
 ///   gets none.
 /// * An insert would have to move every `executes` edge at or past its index
 ///   up by one. On an all-public plan those edges are world-owned (written
-///   before migration 409) or the plan group's, and the generic edge path
+///   before migration 413) or the plan group's, and the generic edge path
 ///   refuses to rewrite a public plan's `executes` edge (`WEX01`); taking the
 ///   index without moving them would give two items one index. So an insert
 ///   is never indexed.
@@ -574,7 +574,7 @@ async fn remove_follows_pair(
 ///
 /// # The membership edge
 ///
-/// Since migration 409 a PUBLIC plan's `executes` edge is owned by the plan's
+/// Since migration 413 a PUBLIC plan's `executes` edge is owned by the plan's
 /// group, so row security admits its INSERT only from a session that writes
 /// that group. A caller the workflow gate admits by identity (the plan's
 /// submitter, the submitter's operator, a delegate live-linked to either, the
@@ -583,7 +583,7 @@ async fn remove_follows_pair(
 /// row security would refuse an edge in that group
 /// (`GroupMembershipRepository::session_admits_group_write_conn`: not a
 /// privileged session, and the stamp does not write it), the edge goes
-/// through migration 413's SECURITY
+/// through migration 414's SECURITY
 /// DEFINER (`EdgeRepository::create_plan_member_by_definer_signed_conn`),
 /// which re-checks the caller's live workflow authority in the database and
 /// stamps the plan's group; a refusal there is
@@ -610,7 +610,7 @@ pub async fn add_step(
 
 /// [`add_step`] for a caller the workflow gate admitted through its audited
 /// `claims:admin` arm: `admin` is that act (the token's client record and
-/// id), which migration 413's definer re-checks when the plan's `executes`
+/// id), which migration 414's definer re-checks when the plan's `executes`
 /// edge goes through it (see [`add_step`], "The membership edge"). `None`
 /// for every other arm.
 pub async fn add_step_as(
@@ -806,7 +806,7 @@ pub async fn add_step_as(
         None => serde_json::json!({"level": 2}),
     };
     // The membership edge of a public plan in a group the caller does not
-    // write goes through migration 413's definer ("The membership edge").
+    // write goes through migration 414's definer ("The membership edge").
     let definer_owner = match plan_public_owner {
         Some(owner) if !owner.is_nil() && owner != Uuid::from_u128(0xdead) => {
             if epigraph_db::GroupMembershipRepository::session_admits_group_write_conn(

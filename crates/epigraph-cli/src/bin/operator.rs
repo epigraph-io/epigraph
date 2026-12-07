@@ -1513,10 +1513,10 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
-    /// Move the world-owned public edges with a WORKFLOW end (migration 409's
+    /// Move the world-owned public edges with a WORKFLOW end (migration 413's
     /// measure) to the owner group of the workflow they belong to: a workflow
     /// source's own group, else the target workflow's (backlog 367c0615; the
-    /// deploy-time step of 409). Visibility never changes. A dry run unless
+    /// deploy-time step of 413). Visibility never changes. A dry run unless
     /// --apply, which needs --confirm-count (the dry run's ELIGIBLE-EDGES),
     /// --ruling, --reason and --manifest-out; one transaction and one
     /// security_events row. Reversed by `reverse-workflow-edges --manifest`.

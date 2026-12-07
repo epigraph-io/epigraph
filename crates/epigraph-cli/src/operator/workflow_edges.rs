@@ -2,16 +2,16 @@
 //! workflow end to the group of the workflow they belong to, as an audited
 //! maintenance act; and `reverse-workflow-edges`, the exact reversal of such a
 //! run from its manifest. Backlog 367c0615; the deploy-time step of migration
-//! 409 (migrations/README.md, 409).
+//! 413 (migrations/README.md, 413).
 //!
 //! # Why
 //!
-//! Before 409 an edge between two public endpoints with a WORKFLOW end (a
+//! Before 413 an edge between two public endpoints with a WORKFLOW end (a
 //! plan's `executes` edge onto a public step, a workflow reference, a step
 //! claim's `invokes` of a workflow) was stamped `('public', world)`: an
 //! administrative edge nobody but a maintenance session can patch or retract.
-//! 409 changes who owns a NEW such edge and rewrites no row; this verb moves
-//! the old ones, by 409's rule (operator ruling 2026-12-06, option 1): an
+//! 413 changes who owns a NEW such edge and rewrites no row; this verb moves
+//! the old ones, by 413's rule (operator ruling 2026-12-06, option 1): an
 //! edge with a workflow end is owned by the owning group of its SOURCE end
 //! (ownership belongs to the owning team, not the author). The rule is
 //! [`TARGET_GROUP_SQL`], one expression:
@@ -27,8 +27,8 @@
 //!
 //! # Population
 //!
-//! [`POPULATION_SQL`]: migration 409's measure query (public, world-owned,
-//! the type pairs of 409's `epigraph_edge_source_owned`; `AUTHORED` and every
+//! [`POPULATION_SQL`]: migration 413's measure query (public, world-owned,
+//! the type pairs of 413's `epigraph_edge_source_owned`; `AUTHORED` and every
 //! `agent`, `evidence` or `synthesis` end stays out). Each candidate is
 //! classified (under a row lock in the apply's transaction only):
 //!
@@ -41,7 +41,7 @@
 //!
 //! # The run
 //!
-//! A dry run by default: it prints 409's measure (`MEASURE`, by relationship
+//! A dry run by default: it prints 413's measure (`MEASURE`, by relationship
 //! and `writer_group_id IS NULL`), the eligible edges by relationship and
 //! target group kind (`ELIGIBLE`, with `no_writer`), the held ones by reason
 //! (`HELD`) and the totals (`ELIGIBLE-EDGES`, `HELD-EDGES`), and writes
@@ -91,7 +91,7 @@ pub const EVENT_REVERSE: &str = "operator.workflow_edges_reown_reversed";
 
 const WORLD: Uuid = Uuid::nil();
 
-/// Migration 409's measure: the world-owned public edges in the type pairs of
+/// Migration 413's measure: the world-owned public edges in the type pairs of
 /// its `epigraph_edge_source_owned` (alias `e` = `edges`). Read through the
 /// migration's own predicate, so the verb and the trigger name one scope.
 pub const POPULATION_SQL: &str = "e.visibility = 'public' \
@@ -337,7 +337,7 @@ pub async fn run(
     }
     let candidates = read_candidates(&mut tx, opts.apply).await?;
 
-    // 409's measure, as its header prints it.
+    // 413's measure, as its header prints it.
     let mut measure: BTreeMap<(String, bool), usize> = BTreeMap::new();
     let mut eligible: BTreeMap<(String, String, bool), usize> = BTreeMap::new();
     let mut held: BTreeMap<(&'static str, String), usize> = BTreeMap::new();

@@ -498,8 +498,8 @@ async fn seed_with(pool: &PgPool, neighbour: Neighbour) -> Fx {
     unstamp(&mut c).await;
     drop(c);
     // The workflow-end edges as an ingest stamp wrote them before migration
-    // 409: ('public', world), the author record kept. That legacy population
-    // is what this fixture models. Since 409 the same stamp makes a
+    // 413: ('public', world), the author record kept. That legacy population
+    // is what this fixture models. Since 413 the same stamp makes a
     // both-public workflow-end edge its SOURCE end's group's; that shape is
     // pinned by `a_keep_move_carries_its_source_owned_workflow_references`.
     sqlx::query(
@@ -511,7 +511,7 @@ async fn seed_with(pool: &PgPool, neighbour: Neighbour) -> Fx {
     .bind(WORLD)
     .execute(pool)
     .await
-    .expect("restamp the workflow-end edges to their pre-409 owner");
+    .expect("restamp the workflow-end edges to their pre-413 owner");
 
     // S6 -> the private note PN: an edge with a non-public endpoint. Written
     // on the maintenance pool, so the edges trigger gives it the meet:
@@ -1159,7 +1159,7 @@ async fn reverse(pool: &PgPool, manifest: &Path, apply: bool) -> Run {
     run_op(pool, &args).await
 }
 
-/// Migration 409: an edge with a workflow end is owned by its SOURCE end's
+/// Migration 413: an edge with a workflow end is owned by its SOURCE end's
 /// group. A `--visibility keep` move carries the moving plan's OUTGOING
 /// reference (alpha's head -> an unlisted public workflow of SRC) to the
 /// target, and leaves the reference INTO the plan from that unlisted workflow
@@ -1197,7 +1197,7 @@ async fn a_keep_move_carries_its_source_owned_workflow_references(pool: PgPool) 
         assert_eq!(
             tenancy(&pool, "edges", e).await,
             (fx.src, "public".into()),
-            "PREMISE: 409 stamps the source end's group, SRC"
+            "PREMISE: 413 stamps the source end's group, SRC"
         );
     }
     let dir = scratch_dir();

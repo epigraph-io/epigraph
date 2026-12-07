@@ -1,15 +1,15 @@
-//! Migration 413's plan membership definer, `epigraph_add_plan_member`
+//! Migration 414's plan membership definer, `epigraph_add_plan_member`
 //! (operator ruling 2026-12-06, option 1; backlog 0239f852), called the way
 //! `add_step` calls it (`EdgeRepository::create_plan_member_by_definer_signed_conn`)
 //! on an APPLICATION-ROLE transaction stamped from each principal, so the
 //! database's own authority check is what is measured, not the Rust gate in
 //! front of it:
 //!
-//! * `the_413_definer_admits_each_live_workflow_authority_arm_and_stamps_the_plan_group`
-//! * `the_413_definer_refuses_every_caller_without_live_workflow_authority`
-//! * `the_413_definer_refuses_what_is_not_a_public_plan_heads_membership`
-//! * `the_413_definer_writes_a_membership_once`
-//! * `the_413_definer_refills_a_planless_older_generation_once`
+//! * `the_414_definer_admits_each_live_workflow_authority_arm_and_stamps_the_plan_group`
+//! * `the_414_definer_refuses_every_caller_without_live_workflow_authority`
+//! * `the_414_definer_refuses_what_is_not_a_public_plan_heads_membership`
+//! * `the_414_definer_writes_a_membership_once`
+//! * `the_414_definer_refills_a_planless_older_generation_once`
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -136,7 +136,7 @@ async fn audit(pool: &PgPool, edge: Uuid) -> Vec<(String, String, Option<String>
 
 /// A signer agent whose registered key verifies the edges it attests.
 async fn signer_agent(pool: &PgPool, signer: &AgentSigner) -> Uuid {
-    let (agent, _) = fixture::seed_agent_with_group(pool, "m413-signer").await;
+    let (agent, _) = fixture::seed_agent_with_group(pool, "m414-signer").await;
     sqlx::query("UPDATE agents SET public_key = $2 WHERE id = $1")
         .bind(agent)
         .bind(signer.public_key().as_slice())
@@ -153,10 +153,10 @@ async fn client(pool: &PgPool, agent: Uuid, scopes: &[&str]) -> Uuid {
     sqlx::query(
         "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
                                     granted_scopes, status, agent_id) \
-         VALUES ($1, $2, 'm413 client', 'human', $3, $3, 'active', $4)",
+         VALUES ($1, $2, 'm414 client', 'human', $3, $3, 'active', $4)",
     )
     .bind(id)
-    .bind(format!("m413-{id}"))
+    .bind(format!("m414-{id}"))
     .bind(&scopes)
     .bind(agent)
     .execute(pool)
@@ -202,26 +202,26 @@ struct World {
 
 async fn world(pool: &PgPool) -> World {
     fixture::grant_app_privileges(pool, "epigraph_app").await;
-    let (m, _) = fixture::seed_human_operator(pool, "m413-team-admin").await;
-    let g = fixture::verb_team_group(pool, "m413-team", m).await;
-    let (w, _) = fixture::seed_human_operator(pool, "m413-team-writer").await;
+    let (m, _) = fixture::seed_human_operator(pool, "m414-team-admin").await;
+    let g = fixture::verb_team_group(pool, "m414-team", m).await;
+    let (w, _) = fixture::seed_human_operator(pool, "m414-team-writer").await;
     fixture::verb_team_group_add(pool, g, w, "writer").await;
-    let (o, o_g) = delegation::human_operator(pool, "m413-operator").await;
-    let s = delegation::linked_principal(pool, o, "m413-submitter").await;
-    let d = delegation::linked_principal(pool, o, "m413-delegate").await;
-    let (h, _) = delegation::human_operator(pool, "m413-human-submitter").await;
-    let dh = delegation::linked_principal(pool, h, "m413-human-delegate").await;
-    let (n, _) = fixture::seed_agent_with_group(pool, "m413-outsider").await;
-    let (q, _) = delegation::human_operator(pool, "m413-other-human").await;
-    let e = delegation::linked_principal(pool, q, "m413-other-delegate").await;
-    let r = delegation::linked_principal(pool, o, "m413-retired").await;
+    let (o, o_g) = delegation::human_operator(pool, "m414-operator").await;
+    let s = delegation::linked_principal(pool, o, "m414-submitter").await;
+    let d = delegation::linked_principal(pool, o, "m414-delegate").await;
+    let (h, _) = delegation::human_operator(pool, "m414-human-submitter").await;
+    let dh = delegation::linked_principal(pool, h, "m414-human-delegate").await;
+    let (n, _) = fixture::seed_agent_with_group(pool, "m414-outsider").await;
+    let (q, _) = delegation::human_operator(pool, "m414-other-human").await;
+    let e = delegation::linked_principal(pool, q, "m414-other-delegate").await;
+    let r = delegation::linked_principal(pool, o, "m414-retired").await;
     delegation::retire_link(pool, r).await;
-    let (z, _) = fixture::seed_human_operator(pool, "m413-admin").await;
+    let (z, _) = fixture::seed_human_operator(pool, "m414-admin").await;
     let z_client = client(pool, z, &["claims:admin"]).await;
     let z_bare = client(pool, z, &["claims:write"]).await;
-    let wf = plan(pool, "m413-plan", 0, "public", g, Some(s)).await;
-    let hwf = plan(pool, "m413-human-plan", 0, "public", g, Some(h)).await;
-    let (author, _) = fixture::seed_agent_with_group(pool, "m413-step-author").await;
+    let wf = plan(pool, "m414-plan", 0, "public", g, Some(s)).await;
+    let hwf = plan(pool, "m414-human-plan", 0, "public", g, Some(h)).await;
+    let (author, _) = fixture::seed_agent_with_group(pool, "m414-step-author").await;
     World {
         g,
         s,
@@ -265,7 +265,7 @@ fn admin_act(client_id: Uuid) -> Option<PlanMemberAdminAct> {
 /// the key passed (a verifying v1 signature over a row that recomputes), and
 /// one audit row names the arm and the principal it acted for.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_413_definer_admits_each_live_workflow_authority_arm_and_stamps_the_plan_group(
+async fn the_414_definer_admits_each_live_workflow_authority_arm_and_stamps_the_plan_group(
     pool: PgPool,
 ) {
     let w = world(&pool).await;
@@ -287,7 +287,7 @@ async fn the_413_definer_admits_each_live_workflow_authority_arm_and_stamps_the_
     let public_viewer = fixture::public_viewer(&pool).await;
     for (i, (arm, principal, wf, admin, acted_for)) in cases.into_iter().enumerate() {
         let step =
-            fixture::seed_public_claim(&pool, w.author, &format!("m413 step {i} by {arm}")).await;
+            fixture::seed_public_claim(&pool, w.author, &format!("m414 step {i} by {arm}")).await;
         let (edge, created) = add_member_as(
             &pool,
             &scoped,
@@ -341,7 +341,7 @@ async fn the_413_definer_admits_each_live_workflow_authority_arm_and_stamps_the_
 /// `claims:admin`, and an admin with a granted client that does not pass it
 /// (the arm is the audited act, never the principal alone).
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_413_definer_refuses_every_caller_without_live_workflow_authority(pool: PgPool) {
+async fn the_414_definer_refuses_every_caller_without_live_workflow_authority(pool: PgPool) {
     let w = world(&pool).await;
     let scoped = app_scoped(&pool).await;
     let signer = AgentSigner::from_bytes(&[0x42; 32]).expect("signer");
@@ -350,7 +350,7 @@ async fn the_413_definer_refuses_every_caller_without_live_workflow_authority(po
         signer: &signer,
         signer_id,
     };
-    let step = fixture::seed_public_claim(&pool, w.author, "m413 refused step").await;
+    let step = fixture::seed_public_claim(&pool, w.author, "m414 refused step").await;
     let audit_before: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM security_events WHERE event_type = 'workflows.plan_member_write'",
     )
@@ -418,7 +418,7 @@ async fn the_413_definer_refuses_every_caller_without_live_workflow_authority(po
 /// world-owned plan, a private step, and a property key other than `level` /
 /// `plan_index`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_413_definer_refuses_what_is_not_a_public_plan_heads_membership(pool: PgPool) {
+async fn the_414_definer_refuses_what_is_not_a_public_plan_heads_membership(pool: PgPool) {
     let w = world(&pool).await;
     let scoped = app_scoped(&pool).await;
     let signer = AgentSigner::from_bytes(&[0x43; 32]).expect("signer");
@@ -428,18 +428,18 @@ async fn the_413_definer_refuses_what_is_not_a_public_plan_heads_membership(pool
         signer_id,
     };
     let world_group = fixture::world_group(&pool).await;
-    let private_plan = plan(&pool, "m413-private", 0, "group", w.g, Some(w.s)).await;
-    let old_plan = plan(&pool, "m413-lineage", 0, "public", w.g, Some(w.s)).await;
-    plan(&pool, "m413-lineage", 1, "public", w.g, Some(w.s)).await;
+    let private_plan = plan(&pool, "m414-private", 0, "group", w.g, Some(w.s)).await;
+    let old_plan = plan(&pool, "m414-lineage", 0, "public", w.g, Some(w.s)).await;
+    plan(&pool, "m414-lineage", 1, "public", w.g, Some(w.s)).await;
     // The older generation HAS a plan (a non-head row is admitted only while
-    // it has none: `the_413_definer_refills_a_planless_older_generation_once`).
-    let old_step = fixture::seed_public_claim(&pool, w.author, "m413 old plan step").await;
+    // it has none: `the_414_definer_refills_a_planless_older_generation_once`).
+    let old_step = fixture::seed_public_claim(&pool, w.author, "m414 old plan step").await;
     harness_executes(&pool, old_plan, old_step).await;
-    let world_plan = plan(&pool, "m413-world", 0, "public", world_group, Some(w.s)).await;
-    let step = fixture::seed_public_claim(&pool, w.author, "m413 shape step").await;
+    let world_plan = plan(&pool, "m414-world", 0, "public", world_group, Some(w.s)).await;
+    let step = fixture::seed_public_claim(&pool, w.author, "m414 shape step").await;
     // Private to a group the submitter reads (its operator's), so the
     // refusal is the definer's, not a hidden row's.
-    let private_step = fixture::seed_group_claim(&pool, w.author, w.o_g, "m413 private step").await;
+    let private_step = fixture::seed_group_claim(&pool, w.author, w.o_g, "m414 private step").await;
     for (label, wf, target, props) in [
         (
             "a group-private plan",
@@ -501,7 +501,7 @@ async fn harness_executes(pool: &PgPool, workflow: Uuid, claim: Uuid) {
 /// group; once it has a plan, a further member is refused WFO08 (a non-head
 /// plan is frozen), nothing written.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_413_definer_refills_a_planless_older_generation_once(pool: PgPool) {
+async fn the_414_definer_refills_a_planless_older_generation_once(pool: PgPool) {
     let w = world(&pool).await;
     let scoped = app_scoped(&pool).await;
     let signer = AgentSigner::from_bytes(&[0x45; 32]).expect("signer");
@@ -510,11 +510,11 @@ async fn the_413_definer_refills_a_planless_older_generation_once(pool: PgPool) 
         signer: &signer,
         signer_id,
     };
-    let old = plan(&pool, "m413-refill", 0, "public", w.g, Some(w.s)).await;
-    plan(&pool, "m413-refill", 1, "public", w.g, Some(w.s)).await;
-    let a = fixture::seed_public_claim(&pool, w.author, "m413 refill a").await;
-    let b = fixture::seed_public_claim(&pool, w.author, "m413 refill b").await;
-    let late = fixture::seed_public_claim(&pool, w.author, "m413 refill late").await;
+    let old = plan(&pool, "m414-refill", 0, "public", w.g, Some(w.s)).await;
+    plan(&pool, "m414-refill", 1, "public", w.g, Some(w.s)).await;
+    let a = fixture::seed_public_claim(&pool, w.author, "m414 refill a").await;
+    let b = fixture::seed_public_claim(&pool, w.author, "m414 refill b").await;
+    let late = fixture::seed_public_claim(&pool, w.author, "m414 refill late").await;
     let viewer = Viewer::resolve(&pool, w.o).await.expect("resolve");
     let mut tx = scoped.begin_as(&viewer).await.expect("begin_as");
     let out = EdgeRepository::create_plan_members_by_definer_signed_conn(
@@ -564,7 +564,7 @@ async fn the_413_definer_refills_a_planless_older_generation_once(pool: PgPool) 
 /// A membership already in force is not written twice: the second call
 /// returns the first edge, `created = false`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_413_definer_writes_a_membership_once(pool: PgPool) {
+async fn the_414_definer_writes_a_membership_once(pool: PgPool) {
     let w = world(&pool).await;
     let scoped = app_scoped(&pool).await;
     let signer = AgentSigner::from_bytes(&[0x44; 32]).expect("signer");
@@ -573,7 +573,7 @@ async fn the_413_definer_writes_a_membership_once(pool: PgPool) {
         signer: &signer,
         signer_id,
     };
-    let step = fixture::seed_public_claim(&pool, w.author, "m413 once").await;
+    let step = fixture::seed_public_claim(&pool, w.author, "m414 once").await;
     let props = serde_json::json!({"level": 2, "plan_index": 0});
     let (first, created) = add_member_as(&pool, &scoped, w.o, key, w.wf, step, props.clone(), None)
         .await

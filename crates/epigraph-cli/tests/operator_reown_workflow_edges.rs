@@ -1,15 +1,15 @@
 //! `epigraph-operator reown-workflow-edges` and `reverse-workflow-edges`
-//! (backlog 367c0615, the deploy-time step of migration 409), driven through
+//! (backlog 367c0615, the deploy-time step of migration 413), driven through
 //! the real binary against a `#[sqlx::test]` database migrated 001 -> head,
 //! on a REAL `NOSUPERUSER` maintenance login.
 //!
-//! The fixture is the legacy population 409 leaves world-owned: public edges
+//! The fixture is the legacy population 413 leaves world-owned: public edges
 //! with a workflow end, stamped `('public', world)` (one with a recorded
 //! writer, the rest with none), plus edges the verb must not touch (an
 //! `AUTHORED` agent end, a group-private meet, a claim-to-claim edge) and one
 //! it must hold (a plan whose own group is the world).
 //!
-//! What is pinned: the dry run prints 409's measure and the eligible edges by
+//! What is pinned: the dry run prints 413's measure and the eligible edges by
 //! relationship and target group kind and writes nothing (and takes no row
 //! lock); `--apply` moves each eligible edge to its SOURCE end's group (a
 //! workflow source's own group, a step claim's group), never its writer's and
@@ -116,7 +116,7 @@ async fn workflow(pool: &PgPool, name: &str, owner: Uuid) -> Uuid {
 
 /// An edge written principal-less on the harness pool, with no writer
 /// recorded. [`seed`] restamps the workflow-end ones to `('public', world)`,
-/// the shape they had before migration 409.
+/// the shape they had before migration 413.
 async fn edge(pool: &PgPool, source: (Uuid, &str), target: (Uuid, &str), rel: &str) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
@@ -257,7 +257,7 @@ async fn seed(pool: &PgPool) -> Fx {
     // edge. The apply test compares every column of them before and after.
     edge(pool, (c1, "claim"), (c2, "claim"), "step_follows").await;
 
-    // The legacy shape: before 409 every one of them was ('public', world).
+    // The legacy shape: before 413 every one of them was ('public', world).
     sqlx::query(
         "UPDATE edges SET owner_group_id = $1 \
           WHERE visibility = 'public' AND 'workflow' IN (source_type, target_type)",
@@ -265,7 +265,7 @@ async fn seed(pool: &PgPool) -> Fx {
     .bind(WORLD)
     .execute(pool)
     .await
-    .expect("restamp the workflow-end edges to their pre-409 owner");
+    .expect("restamp the workflow-end edges to their pre-413 owner");
 
     // A recorded writer on one legacy edge, so the rule is seen NOT to follow it.
     sqlx::query("UPDATE edges SET writer_group_id = $2 WHERE id = $1")
@@ -328,7 +328,7 @@ fn apply_args<'a>(fx: &'a Fx, count: &'a str, manifest: &'a str) -> Vec<&'a str>
     ]
 }
 
-/// The dry run prints 409's measure, the eligible edges by relationship and
+/// The dry run prints 413's measure, the eligible edges by relationship and
 /// target group kind, the held ones, and writes nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_dry_run_counts_by_relationship_and_target_kind_and_writes_nothing(pool: PgPool) {

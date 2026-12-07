@@ -1834,7 +1834,7 @@ async fn edges_from(pool: &PgPool, wf: Uuid) -> Vec<(String, String, Uuid)> {
 /// operator's own group, `resolve_caller_owner`: it does not write the
 /// lineage's group), and every edge whose source is that row (`variant_of`
 /// to its parent, `executes` into the reused public steps) is owned by the
-/// new row's group (409: the source end). So no definer is needed here.
+/// new row's group (413: the source end). So no definer is needed here.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_own_group(
     pool: PgPool,
@@ -1931,7 +1931,7 @@ async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_ow
     }
 }
 
-/// The `workflows.plan_member_write` arms of migration 413's definer about
+/// The `workflows.plan_member_write` arms of migration 414's definer about
 /// `wf` written by `acting` (harness read).
 async fn definer_arms(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<String> {
     sqlx::query_scalar(
@@ -1976,7 +1976,7 @@ async fn planless_public_row(
 /// submitter's PLANLESS public row, in the submitter's own group, by the
 /// submitter's OPERATOR (REST) and by the operator's live-linked stdio agent
 /// (a delegate), neither of which writes that group. The plan's `executes`
-/// edges are the plan group's (409), so they go through migration 413's
+/// edges are the plan group's (413), so they go through migration 414's
 /// definer: the plan is attached, every edge public and owned by the
 /// submitter's group, and each audited with the arm that admitted it. An
 /// outsider is refused by the gate (403); an undeclared stdio signer, which

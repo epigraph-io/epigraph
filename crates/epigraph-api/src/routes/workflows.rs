@@ -4210,7 +4210,7 @@ async fn execute_admitted_ingest<'s>(
     ApiError,
 > {
     let mut admitted: Option<Uuid> = None;
-    // The audited admin act migration 413's plan membership definer re-checks
+    // The audited admin act migration 414's plan membership definer re-checks
     // when the caller was admitted over the existing row through the admin arm.
     let mut admin_act: Option<epigraph_db::repos::PlanMemberAdminAct> = None;
     let result = loop {
@@ -4383,7 +4383,7 @@ pub async fn add_step(
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows/steps").await?;
     let authority =
         require_api_workflow_authority(&mut tx, &auth, &viewer, &req.canonical_name).await?;
-    // The audited admin arm's act, which migration 413's plan membership
+    // The audited admin arm's act, which migration 414's plan membership
     // definer re-checks when the step's `executes` edge goes through it (a
     // public plan in a group the caller does not write).
     let admin_act = authority.filter(|(_, grant)| grant.is_admin()).map(|_| {

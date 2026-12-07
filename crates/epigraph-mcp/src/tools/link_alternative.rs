@@ -17,7 +17,7 @@
 //!   write identity can write (the edge takes the meet of the two rows'
 //!   tenancies, migration 219, so it is that group's; a pair of public
 //!   workflows is owned by the source workflow's group, `claim_a`'s, migration
-//!   409, which the write identity must write too), and authority over BOTH
+//!   413, which the write identity must write too), and authority over BOTH
 //!   workflows (`require_workflow_authority`, the gate `add_step` and a
 //!   `link_hierarchical` workflow source take), recorded as that gate's writes
 //!   are: the pair is listed as `mutual` on each workflow's readers, so it is
@@ -271,7 +271,7 @@ async fn rival_workflows_gate(
         grants.push((id, grant));
     }
     // A public pair is owned by its SOURCE workflow's group (`claim_a`,
-    // migration 409), which row security requires the caller to write.
+    // migration 413), which row security requires the caller to write.
     if let Some((_, owner)) =
         epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut *tx, viewer, a)
             .await

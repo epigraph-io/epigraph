@@ -573,7 +573,7 @@ async fn a_retracted_prev_to_next_alone_also_refuses_the_rewire(pool: PgPool) {
 /// edges a caller writes between two step claims (`step_follows`,
 /// `decomposes_to`) are owned by THAT caller's writer group; the public plan's
 /// `executes` edge (workflow -> claim) onto its public step is owned by the
-/// plan's own group whoever writes it (migration 409, its source end), which
+/// plan's own group whoever writes it (migration 413, its source end), which
 /// for this legacy row is the world; `AUTHORED` (agent -> claim) stays outside
 /// both rules, so world-owned. (Before, every caller wrote under the one shared
 /// `workflow-ingest-system` principal, so its group owned every caller's chain
@@ -627,7 +627,7 @@ async fn two_callers_chain_edges_are_owned_by_whichever_caller_wrote_them(pool: 
     let first_group = personal_group_of(&pool, first_agent).await;
     let second_group = personal_group_of(&pool, second_agent).await;
     let world = fixture::world_group(&pool).await;
-    // 409: `executes` is the plan's: its own group, or the world when the
+    // 413: `executes` is the plan's: its own group, or the world when the
     // plan's group is the world (this legacy row's).
     let plan_owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM workflows WHERE id = $1")
         .bind(wf.id)
@@ -666,7 +666,7 @@ async fn two_callers_chain_edges_are_owned_by_whichever_caller_wrote_them(pool: 
             );
             // `AUTHORED` (an agent endpoint) is outside both rules, so the
             // trigger owns it by the world; `executes` follows its source end,
-            // the plan (migration 409), whichever caller wrote it.
+            // the plan (migration 413), whichever caller wrote it.
             let want = match rel.as_str() {
                 "AUTHORED" => world,
                 "executes" => plan_edge_owner,
