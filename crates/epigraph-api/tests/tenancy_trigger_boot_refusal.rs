@@ -44,7 +44,16 @@ async fn a_database_at_head_boots(pool: PgPool) {
 /// database below 354 that holds harvester rows, see 354's header.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_below_354_boots(pool: PgPool) {
-    // 370 re-states two of 354's bodies, so its undo runs first.
+    // 370 re-states two of 354's bodies, so its undo runs first; 409
+    // re-states 370's publicize, so 409's undo runs before that.
+    let undo_409 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/409-undo.sql"),
+    )
+    .expect("409-undo.sql");
+    sqlx::raw_sql(&undo_409)
+        .execute(&pool)
+        .await
+        .expect("the 409 undo applies at head");
     let undo_370 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/370-undo.sql"),
     )

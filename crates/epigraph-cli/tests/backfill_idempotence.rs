@@ -1616,13 +1616,15 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// `284-undo.sql` before `258-undo.sql`. A later migration that re-states one
 /// of these bodies adds its runbook to the front of this list: 354 re-states
 /// 284's propagation (and drops the harvester tables, which its undo
-/// recreates empty); 370 re-states 354's publicize and share.
+/// recreates empty); 370 re-states 354's publicize and share; 409 re-states
+/// 370's publicize.
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
 /// a literal path to the file it names, and a bare directory literal would
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/409-undo.sql",
         "../../docs/runbooks/370-undo.sql",
         "../../docs/runbooks/354-undo.sql",
         "../../docs/runbooks/284-undo.sql",
