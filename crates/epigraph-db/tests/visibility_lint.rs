@@ -5031,6 +5031,18 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          hierarchical path uses `retire_for_workflow_deprecation` below), exactly as for \
          `deprecate_claim` above.",
     ),
+    // Backlog de65d02f: `deprecate_claim_if_current` now delegates here, so the
+    // typed retirement record can name the actor on a privileged session.
+    (
+        "claim.rs",
+        "deprecate_claim_if_current_by",
+        "The body of `deprecate_claim_if_current` (which calls it with no actor): the same \
+         UPDATE by primary key plus the typed retirement record, whose `retired_by` falls back \
+         to the named actor only on a privileged session (migration 398's guard stamps the \
+         session principal on an application one). The control is `claims_tenancy`'s \
+         `WITH CHECK`, exactly as for `deprecate_claim_if_current` above; its only other \
+         caller is the operator's withdrawal on the maintenance connection.",
+    ),
     // Backlog 1767f2ae: the hierarchical deprecation MARKS what it retires, and a
     // later generation or `add_step` that reuses the claim revives it.
     (

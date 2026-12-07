@@ -263,7 +263,8 @@ use epigraph_cli::operator::{
     hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
     paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
     reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    split_paper, system_agent, team_group, withdraw_claims, workflow_submitter, write_scopes,
+    split_paper, system_agent, team_group, type_retirements, withdraw_claims, workflow_submitter,
+    write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1614,6 +1615,53 @@ enum Command {
         /// `statement_timeout` for the census.
         #[arg(long, default_value = "10min")]
         statement_timeout: String,
+    },
+    /// Give every claim retired before the typed retirement record existed
+    /// its record (`retired_kind`, `retired_into`, and `retired_at` /
+    /// `retired_by` from exact sources only), classified from its pointers
+    /// and edges. Current claims are never touched. Rows that need a person
+    /// are listed (HAND), never written. Dry run (default) is read-only and
+    /// prints the count per class. Reversed by `reverse-retirement-types
+    /// --manifest`.
+    TypeRetirements {
+        /// Perform the writes. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_type`, repeated back.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist). Required under
+        /// `--apply`; fsynced before each batch's commit.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Retired claims per transaction.
+        #[arg(long, default_value_t = 2000)]
+        batch_size: usize,
+        /// Stop after this many batches; a re-run (new manifest) continues.
+        #[arg(long)]
+        max_batches: Option<usize>,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `type-retirements` run from its manifest: clear exactly the
+    /// records it wrote (restoring each row's prior time and actor), each only
+    /// while the row is still retired with the kind and pointer the run wrote.
+    /// A batch the manifest does not mark committed is skipped and listed
+    /// (UNCONFIRMED). Dry run rolls back.
+    ReverseRetirementTypes {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
     },
     /// Retire listed claims as WITHDRAWN: no successor, no `supersedes` link.
     /// Each current claim is retired, gets a `claim_withdrawals` record, and
@@ -3170,6 +3218,27 @@ async fn main_inner() -> anyhow::Result<i32> {
             statement_timeout: statement_timeout.clone(),
         };
         hash_agent_duplicates::validate(&o)?;
+    // type-retirements' options, likewise refused before any connection.
+    let type_retirements_opts = if let Command::TypeRetirements {
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        batch_size,
+        max_batches,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = type_retirements::Options {
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            batch_size: *batch_size,
+            max_batches: *max_batches,
+            lock_timeout: lock_timeout.clone(),
+        };
+        type_retirements::validate(&o)?;
         Some(o)
     } else {
         None
@@ -4608,6 +4677,21 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout,
         } => {
             backfill_markers::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
+                .await?;
+            Ok(0)
+        }
+        Command::TypeRetirements { .. } => {
+            let opts = type_retirements_opts.expect("built above");
+            let report =
+                type_retirements::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(if report.batch_failure.is_none() { 0 } else { 2 })
+        }
+        Command::ReverseRetirementTypes {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            type_retirements::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
                 .await?;
             Ok(0)
         }
