@@ -845,3 +845,64 @@ async fn a_pointer_outside_the_rows_audience_is_left_for_a_person(pool: PgPool) 
     assert_eq!(rec(&pool, p2).await, UNTYPED);
     assert_eq!(rec(&pool, p3).await, kind("identity", Some(t3), None, None));
 }
+
+/// The reversal clears only the rows of batches the manifest marks
+/// committed: a batch whose lines were written but whose commit marker never
+/// followed (a failed commit, or a crash after the fsync) is skipped and
+/// counted, never cleared, so a later run's identical record survives.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_reversal_skips_a_batch_with_no_commit_marker(pool: PgPool) {
+    let (a, g) = fixture::seed_agent_with_group(&pool, "tr-reverse").await;
+    let u1 = claim(&pool, a, g, false, None, 0.5, none()).await;
+    let u2 = claim(&pool, a, g, false, None, 0.5, none()).await;
+    for id in [u1, u2] {
+        sqlx::query("UPDATE claims SET retired_kind = 'withdrawal' WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("type a row");
+    }
+    let row = |batch: u32, id: Uuid| {
+        serde_json::json!({
+            "batch": batch, "claim_id": id, "class": "unknown", "kind": "withdrawal",
+            "into": null, "at": null, "by": null, "prior_at": null, "prior_by": null,
+        })
+        .to_string()
+    };
+    let manifest = scratch("manifest.jsonl");
+    std::fs::write(
+        &manifest,
+        [
+            serde_json::json!({ "manifest": "type-retirements", "version": 1 }).to_string(),
+            row(1, u1),
+            serde_json::json!({ "committed_batch": 1 }).to_string(),
+            row(2, u2),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .expect("write manifest");
+    let rev = run_op(
+        &pool,
+        &[
+            "reverse-retirement-types",
+            "--manifest",
+            p(&manifest),
+            "--apply",
+        ],
+    )
+    .await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert!(
+        rev.stdout
+            .contains("REVERSED: cleared=1\tkept=0\tunconfirmed=1"),
+        "{}",
+        rev.show()
+    );
+    assert_eq!(rec(&pool, u1).await, UNTYPED);
+    assert_eq!(
+        rec(&pool, u2).await,
+        kind("withdrawal", None, None, None),
+        "a row of an unconfirmed batch is never cleared"
+    );
+}

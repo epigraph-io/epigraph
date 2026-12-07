@@ -1525,7 +1525,8 @@ enum Command {
     /// Reverse a `type-retirements` run from its manifest: clear exactly the
     /// records it wrote (restoring each row's prior time and actor), each only
     /// while the row is still retired with the kind and pointer the run wrote.
-    /// Dry run rolls back.
+    /// A batch the manifest does not mark committed is skipped and listed
+    /// (UNCONFIRMED). Dry run rolls back.
     ReverseRetirementTypes {
         /// The run's manifest.
         #[arg(long)]

@@ -102,8 +102,12 @@
 //! manifest names (restoring the prior time and actor), and only on a row
 //! that is still retired and still carries exactly the record the run wrote
 //! (kind, pointer, time and actor); any other row (reopened, re-typed or
-//! re-retired by a live act since) is kept and counted. A dry run rolls
-//! back.
+//! re-retired by a live act since) is kept and counted. Only the rows of a
+//! batch that a `committed_batch` line confirms are cleared: a batch with no
+//! marker (the run stopped between its fsync and its marker, so it may or
+//! may not have committed) is skipped and reported on an UNCONFIRMED line,
+//! since a later run may have written the identical record to the same rows.
+//! A dry run rolls back.
 
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
@@ -898,7 +902,19 @@ struct RowLine {
     prior_by: Option<Uuid>,
 }
 
-fn read_manifest(path: &Path) -> anyhow::Result<Vec<RowLine>> {
+/// A manifest's reversible rows.
+#[derive(Debug, Default)]
+struct ManifestRows {
+    /// The rows of every batch a `committed_batch` line confirms.
+    rows: Vec<RowLine>,
+    /// Batches with row lines but no `committed_batch` line: the run stopped
+    /// between the batch's fsync and its marker (a failed COMMIT, or a crash
+    /// or a lost connection around it, after which the batch may or may not
+    /// have committed). Their rows are never cleared: (batch, rows).
+    unconfirmed: BTreeMap<u64, u64>,
+}
+
+fn read_manifest(path: &Path) -> anyhow::Result<ManifestRows> {
     let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut lines = BufReader::new(file).lines();
     let header: Value = serde_json::from_str(
@@ -913,16 +929,24 @@ fn read_manifest(path: &Path) -> anyhow::Result<Vec<RowLine>> {
             path.display()
         );
     }
-    let mut out = Vec::new();
+    let mut out: Vec<(u64, RowLine)> = Vec::new();
+    let mut committed: HashSet<u64> = HashSet::new();
     for line in lines {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let v: Value = serde_json::from_str(&line).context("a manifest line is not JSON")?;
-        if v.get("committed_batch").is_some() {
+        if let Some(b) = v.get("committed_batch") {
+            committed.insert(
+                b.as_u64()
+                    .ok_or_else(|| anyhow!("a committed_batch line is not a batch number"))?,
+            );
             continue;
         }
+        let batch = v["batch"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("a row line has no batch number"))?;
         let uuid = |k: &str| -> anyhow::Result<Option<Uuid>> {
             match &v[k] {
                 Value::Null => Ok(None),
@@ -937,20 +961,31 @@ fn read_manifest(path: &Path) -> anyhow::Result<Vec<RowLine>> {
                 other => bail!("manifest field {k} is {other}"),
             }
         };
-        out.push(RowLine {
-            claim_id: uuid("claim_id")?.ok_or_else(|| anyhow!("a line has no claim_id"))?,
-            kind: v["kind"]
-                .as_str()
-                .ok_or_else(|| anyhow!("a line has no kind"))?
-                .to_string(),
-            into: uuid("into")?,
-            at: time("at")?,
-            by: uuid("by")?,
-            prior_at: time("prior_at")?,
-            prior_by: uuid("prior_by")?,
-        });
+        out.push((
+            batch,
+            RowLine {
+                claim_id: uuid("claim_id")?.ok_or_else(|| anyhow!("a line has no claim_id"))?,
+                kind: v["kind"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("a line has no kind"))?
+                    .to_string(),
+                into: uuid("into")?,
+                at: time("at")?,
+                by: uuid("by")?,
+                prior_at: time("prior_at")?,
+                prior_by: uuid("prior_by")?,
+            },
+        ));
     }
-    Ok(out)
+    let mut m = ManifestRows::default();
+    for (batch, row) in out {
+        if committed.contains(&batch) {
+            m.rows.push(row);
+        } else {
+            *m.unconfirmed.entry(batch).or_default() += 1;
+        }
+    }
+    Ok(m)
 }
 
 /// What a reversal did (or, dry, would do).
@@ -960,6 +995,9 @@ pub struct ReverseReport {
     /// Rows the manifest names whose record is no longer the run's (reopened,
     /// re-typed or deleted since): kept.
     pub kept: u64,
+    /// Rows of batches the manifest does not confirm committed: never
+    /// cleared, listed for a person.
+    pub unconfirmed: u64,
 }
 
 /// Clear what one applied run wrote. Dry run unless `apply`.
@@ -974,12 +1012,20 @@ pub async fn reverse(
     lock_timeout: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<ReverseReport> {
-    let rows = read_manifest(manifest)?;
+    let m = read_manifest(manifest)?;
     refuse_unprivileged(conn).await?;
+    for (batch, n) in &m.unconfirmed {
+        writeln!(
+            out,
+            "UNCONFIRMED\tbatch {batch}\t{n} row(s)\tno committed_batch line follows it; \
+             skipped (check by hand whether it committed)"
+        )?;
+    }
+    let unconfirmed = m.unconfirmed.values().sum();
     if apply {
         try_lock(conn).await?;
     }
-    let result = reverse_locked(conn, &rows, apply, lock_timeout, out).await;
+    let result = reverse_locked(conn, &m.rows, unconfirmed, apply, lock_timeout, out).await;
     if apply {
         unlock(conn).await;
     }
@@ -989,6 +1035,7 @@ pub async fn reverse(
 async fn reverse_locked(
     conn: &mut PgConnection,
     rows: &[RowLine],
+    unconfirmed: u64,
     apply: bool,
     lock_timeout: &str,
     out: &mut impl Write,
@@ -1030,6 +1077,7 @@ async fn reverse_locked(
     let report = ReverseReport {
         cleared,
         kept: rows.len() as u64 - cleared,
+        unconfirmed,
     };
     if apply {
         sqlx::query(
@@ -1037,21 +1085,25 @@ async fn reverse_locked(
              VALUES ($1, NULL, true, $2)",
         )
         .bind(EVENT_REVERSE)
-        .bind(json!({ "cleared": report.cleared, "kept": report.kept }))
+        .bind(json!({
+            "cleared": report.cleared,
+            "kept": report.kept,
+            "unconfirmed": report.unconfirmed,
+        }))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         writeln!(
             out,
-            "REVERSED: cleared={}\tkept={}",
-            report.cleared, report.kept
+            "REVERSED: cleared={}\tkept={}\tunconfirmed={}",
+            report.cleared, report.kept, report.unconfirmed
         )?;
     } else {
         tx.rollback().await?;
         writeln!(
             out,
-            "DRY RUN (rolled back): cleared={}\tkept={}",
-            report.cleared, report.kept
+            "DRY RUN (rolled back): cleared={}\tkept={}\tunconfirmed={}",
+            report.cleared, report.kept, report.unconfirmed
         )?;
     }
     Ok(report)
