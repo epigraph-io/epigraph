@@ -163,6 +163,17 @@ pub const AGENT_SCOPE_GUARD_REFUSED: &str = "AGS02";
 /// coded `INVALID_REQUEST` (`data.code` = `WEX01`). Nothing is written.
 pub const PUBLIC_PLAN_EXECUTES_REFUSED: &str = "WEX01";
 
+/// `WSE01: ` (no SQLSTATE; raised by the repo layer, not by a migration): the
+/// generic `POST /api/v1/edges` asked to write an edge whose SOURCE is a
+/// workflow (operator ruling 2026-12-07, option a). Since migration 409 such
+/// an edge is owned by the source workflow's group, and every edge from a
+/// workflow is written only through the workflow tools (`ingest_workflow`,
+/// `add_step`, `link_hierarchical`, `link_alternative`), which check the
+/// caller's authority over the workflow; the generic route checks none.
+/// Built by [`crate::workflow_source_edge_refusal`] as `DbError::Refused` of
+/// kind authority: HTTP 403 with this code. Nothing is written.
+pub const WORKFLOW_SOURCE_EDGE_REFUSED: &str = "WSE01";
+
 /// How a refusal carries its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
@@ -367,6 +378,9 @@ pub const REGISTRY: &[RefusalCode] = &[
     // raises it): the generic edge patch / retraction of a PUBLIC plan's
     // `executes` edge. An authority refusal on both transports.
     prefix(PUBLIC_PLAN_EXECUTES_REFUSED, AUTHORITY),
+    // The generic edge route's refusal of a workflow source (ruling
+    // 2026-12-07, option a), raised by the repo layer: an authority refusal.
+    prefix(WORKFLOW_SOURCE_EDGE_REFUSED, AUTHORITY),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and

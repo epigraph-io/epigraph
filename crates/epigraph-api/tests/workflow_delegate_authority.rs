@@ -3091,3 +3091,68 @@ async fn an_armed_scope_refusal_in_the_plan_membership_definer_keeps_its_own_cod
         "no definer write survives"
     );
 }
+
+/// Operator ruling 2026-12-07 (option a): the generic `POST /api/v1/edges`
+/// refuses BY NAME, with `WSE01` (403), any edge whose SOURCE is a workflow,
+/// whatever the relationship and the spelling of `workflow`. `d` (operated
+/// by `p`, who administers `t`) could write `supports` / `relates_to` from
+/// `t`'s public workflow there (migration 392's operator-team INSERT arm,
+/// measured 201); now nothing is written. The same agent's claim -> claim edge
+/// still lands, and its workflow-tool write (add_step) is unaffected.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_generic_edge_route_refuses_a_workflow_source_by_name(pool: PgPool) {
+    let w = world(&pool).await;
+    let steps = steps_of(&pool, w.pub_wf).await;
+    let dl = &w.p_delegator;
+    let d_tok = rest_token(
+        &w.state,
+        dl.delegator_client,
+        w.d,
+        Some(dl.delegator),
+        WRITE_SCOPES,
+    );
+    for (source_type, rel) in [
+        ("workflow", "supports"),
+        ("workflow", "relates_to"),
+        ("Workflow", "supports"),
+    ] {
+        let before = row_counts(&pool).await;
+        let (s, b) = post(
+            &w.router,
+            "/api/v1/edges",
+            &d_tok,
+            &json!({
+                "source_id": w.pub_wf, "source_type": source_type,
+                "target_id": steps[0], "target_type": "claim", "relationship": rel,
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{source_type} {rel}: {b}");
+        assert!(
+            b.to_string().contains("WSE01"),
+            "{source_type} {rel}: coded: {b}"
+        );
+        assert_eq!(
+            row_counts(&pool).await,
+            before,
+            "{source_type} {rel}: nothing written"
+        );
+    }
+    // The same agent's claim -> claim edge still lands.
+    let (s, b) = post(
+        &w.router,
+        "/api/v1/edges",
+        &d_tok,
+        &json!({
+            "source_id": steps[0], "source_type": "claim",
+            "target_id": steps[1], "target_type": "claim", "relationship": "supports",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "a claim -> claim edge: {b}");
+    // And its workflow-tool write is unaffected.
+    Via::Rest(&w.router, d_tok)
+        .add_step(PUB, "acme step after the generic route refused")
+        .await
+        .expect("the workflow tool still writes the plan's executes edge");
+}

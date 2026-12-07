@@ -762,6 +762,9 @@ pub struct NeighborhoodResponse {
 /// - the document ingest's own provenance (a paper's `asserts` or
 ///   `authored`, `authored` into a paper, `ingested_claim`), in any
 ///   spelling, is refused by name (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
+/// - a WORKFLOW source, in any case, is refused by name: every edge from a
+///   workflow is written only through the workflow tools
+///   (`epigraph_db::workflow_source_edge_refusal`, `WSE01`, 403)
 /// - `OPERATED_BY`, in any spelling, is refused by name: only recording an
 ///   operator link writes it (`epigraph_db::OPERATED_BY_REFUSAL`, 400)
 /// - `AUTHORED`, in any spelling but the lower-case `authored`, is refused by
@@ -790,6 +793,13 @@ pub async fn create_edge(
         });
     };
     crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    // An edge whose SOURCE is a workflow, by name and before anything is
+    // read or written (operator ruling 2026-12-07, option a): it is the
+    // workflow group's (migration 409) and only the workflow tools, which
+    // check the caller's authority over the workflow, write one (`WSE01`, 403).
+    if let Some(refusal) = epigraph_db::workflow_source_edge_refusal(&request.source_type) {
+        return Err(ApiError::from(refusal));
+    }
     if let Some(reason) = request
         .properties
         .as_ref()
