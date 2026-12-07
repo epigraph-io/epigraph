@@ -77,6 +77,8 @@ generates includes the base path.
 | `GET /theme/{id}` · `/community/{id}` · `/neighborhood/{id}?mode=` | Clustering views (not permalinks; see Caveats) |
 | `GET /agent/{id}` · `/frame/{id}` · `/evidence/{id}` | Entity pages |
 | `GET /rulings?status=open\|ruled\|moot\|all&label=&after=` · `/rulings/item/{id}` · `/rulings/clusters?status=` | The Rulings Docket, read-only (see below) |
+| `GET` · `POST /rulings/item/{id}/rule` | The ruling form (step-up `claims:write`, CSRF-protected; see Rulings Docket) |
+| `GET /auth/step-up?return_to=` | Ask the signed-in viewer to grant `claims:write` for this session (the ruling form's "Rule") |
 | `GET /atlas` | The Atlas: a zoomable map of regions, themes and claims (Topics view). Deep links are `/atlas#c-<32 hex claim id>` |
 | `GET /bff/claim/{id}` · `/bff/search` · `/bff/graph/ego/{id}?max_degree=` · `/bff/themes` · `/bff/communities` · `/bff/neighborhood/{id}` | JSON for the canvas |
 | `GET /bff/atlas/layout` · `/bff/atlas/theme/{id}/claims` · `/bff/atlas/claim/{id}` · `/bff/atlas/links` · `/bff/atlas/search` · `/bff/atlas/resolve/{key}` | JSON for the Atlas, every response `private, no-store` |
@@ -152,10 +154,43 @@ the section unavailable with a sentence that says so; an item page uses one
 sentence for every 404, so it does not reveal whether an item the viewer
 cannot read exists.
 
-Not built yet: recording a ruling (a choice and a note) from the Explorer.
-Explorer sessions are read-only (`claims:read groups:read`, see Caveats), so
-a ruling form needs a session that also holds `claims:write`, and the kernel's
-ruling write route, first. Every docket page says so.
+#### Recording a ruling (step-up)
+
+Browsing stays read-only: every page and BFF call carries the session's
+`claims:read groups:read` token. Recording a ruling is a **step-up**, and the
+only write the Explorer can make:
+
+1. The item page's **Rule** link (`GET /rulings/item/{id}/rule`) sends a
+   session that holds no live write grant to `GET /auth/step-up`, which runs
+   the same authorization-code flow as sign-in (PKCE, `state`, the pre-auth
+   binding cookie) asking for `claims:write` **alone**. Inside the Notion
+   embed it offers a new tab instead.
+2. The callback creates no session and sets no cookie. It refuses, and
+   revokes what upstream issued, unless the browser still presents the
+   session that asked, upstream granted `claims:write`, and the new token
+   names the same `agent_id` as the session's (the ruling's author). It
+   revokes the step-up's refresh token at once and keeps only its access
+   token, as a write grant **beside** the read pair, with a fresh CSRF token.
+   Write authority therefore lasts one access token (1 h upstream), is never
+   refreshed, is revoked at sign-out, and ends with the process.
+3. With the grant, the form lists the current dossier's options (a radio per
+   option key, plus `moot`) and a note (at most 20 000 bytes).
+4. `POST /rulings/item/{id}/rule` checks, in order: the `Origin`, a real
+   session (the dev bearer cannot rule), the configured team, a live write
+   grant, the CSRF token (constant time), the form, and that the choice is
+   one of the item's current options. It then sends
+   `POST /api/v1/rulings/docket/{item_id}/ruling` with
+   `{group_id, choice, note}` and the grant's own bearer, so the operator is
+   the author and the team the owner, and shows the recorded ruling or the
+   API's coded refusal (status, `error` and reason). A 401 drops the write
+   grant only; the read session is untouched.
+
+The form and its result are sent with `frame-ancestors 'none'` and
+`no-store`. `tests/rulings_write.rs` pins that no other upstream write is
+reachable from the Explorer. Requirements: `EPIGRAPH_EXPLORER_RULINGS_GROUP_ID`
+(below), and the operator's own per-user OAuth client must be granted
+`claims:write` (the Explorer's client row needs no change; see Operator
+setup). Without the variable there is no Rule link and both routes refuse.
 
 ### Atlas nested levels and the fixture preview
 
@@ -284,6 +319,7 @@ code **2**.
 | `EPIGRAPH_EXPLORER_UPSTREAM_TIMEOUT_MS` | `8000` | Timeout for each upstream call, clamped to 250–60000. The time spent waiting for the semaphore counts against it. |
 | `EPIGRAPH_EXPLORER_INSECURE_COOKIES` | `false` | Drops `Secure` from the first-party session cookie. **Only for plain-http local development.** Logged as a warning. |
 | `EPIGRAPH_EXPLORER_DEV_BEARER` | unset | **Development only.** A bearer token used for every request that has no session. The process refuses to start with it unless the host of `EPIGRAPH_EXPLORER_PUBLIC_BASE_URL` is exactly `localhost` or `127.0.0.1`, and **each request** must earn it as well: its own `Host` must be a loopback name (`localhost`, an IPv4 loopback address or `[::1]`, any port, or no `Host` at all) and it must carry neither `X-Forwarded-For` nor `Forwarded`. A request that fails either check is simply anonymous — pages and `/health` still answer. Logged as a warning and redacted from logs. It must be a token minted by the **current** `/oauth/token`, because the API rejects a token that carries no `agent_id`; there is no refresh on this path, so it dies at its TTL (see Local development). |
+| `EPIGRAPH_EXPLORER_RULINGS_GROUP_ID` | unset | The UUID of the TEAM group that owns every ruling recorded from the Explorer (the ruling route's required `group_id`; the API keeps no team configuration). Unset: no ruling form. Must be a UUID. |
 | `RUST_LOG` | `info` | A `tracing-subscriber` filter, e.g. `info,epigraph_explorer=debug`. |
 
 Fixed limits, which are not configurable:
@@ -429,6 +465,10 @@ The row has to meet these constraints:
   authorization-code grant never checks a secret.
 - **Empty scopes are correct.** The scopes a token carries come from the
   signing-in user's own per-user client (`google:<sub>`), not from this row.
+  That holds for the ruling form's step-up too: an operator who should record
+  rulings needs `claims:write` in the `granted_scopes` of their OWN per-user
+  client; without it the step-up comes back without `claims:write` and the
+  Explorer refuses it ("did not grant this account permission").
 - **No `agent_id` column, on purpose.** The token endpoint materialises the
   principal at **mint** time and links it write-once
   (`principal_agent_id` → `AgentRepository::ensure_for_client`;
@@ -767,7 +807,9 @@ Then sign in through the browser and open a claim.
   the scopes the Explorer requested (`claims:read groups:read`) that the
   user is also granted, and a refresh keeps the presented token's scopes,
   narrowed to whatever the user is still granted; it never adds one. Every
-  session is therefore a read-only credential, but it holds a refresh token
+  session's read pair is therefore a read-only credential. A step-up adds a
+  separate `claims:write` access token (no refresh token) that only the
+  ruling form's POST sends, for at most its 1 h life. The read pair holds a refresh token
   that rotates on use and lasts 30 days. Sessions live **only in process
   memory**: they are never written to disk and never logged (`Debug` output
   redacts them). Treat core dumps and memory access to this process as
