@@ -921,8 +921,9 @@ async fn writer_scope_catalog(
     .expect("catalog row")
 }
 
-/// After `docs/runbooks/370-undo.sql` puts 361's body back (370 re-states
-/// the writer scope over 361's),
+/// After `docs/runbooks/406-undo.sql` (406 re-states 370's publicize and
+/// share, whose bodies 370's undo checks) and `docs/runbooks/370-undo.sql`
+/// put 361's body back (370 re-states the writer scope over 361's),
 /// `docs/runbooks/361-undo.sql` restores 256's writer scope and 123's
 /// `epigraph_is_instance_admin` byte for byte (owner, volatility, grants and
 /// search path kept), and a second run changes nothing. (What 123's custodian
@@ -934,10 +935,14 @@ async fn writer_scope_catalog(
 async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
     let undo = repo_text("docs/runbooks/361-undo.sql");
     let migration = repo_text("migrations/361_direct_writer_scope_read_committed.sql");
+    sqlx::raw_sql(&repo_text("docs/runbooks/406-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("406's undo applies first");
     sqlx::raw_sql(&repo_text("docs/runbooks/370-undo.sql"))
         .execute(&pool)
         .await
-        .expect("370's undo applies first");
+        .expect("370's undo applies next");
     let at_361 = writer_scope_md5(&pool).await;
     assert_ne!(
         at_361, BODY_256,
