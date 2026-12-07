@@ -128,6 +128,16 @@
 //!   (`operator.claims_withdrawn`); `withdraw-claims-reverse` revives exactly
 //!   what a manifest's run withdrew.
 //!
+//! And the typed retirement record of claims retired before it existed
+//! (backlog de65d02f; see [`type_retirements`]):
+//!
+//! * `type-retirements` — classify every retired, untyped claim from its
+//!   pointers and edges and write its `retired_kind` / `retired_into` (time
+//!   and actor from exact sources only), dry run by default (the count per
+//!   class, HAND rows left for a person), batched, with a manifest and an
+//!   audit row (`operator.retirements_typed`); `reverse-retirement-types`
+//!   clears exactly what a manifest's run wrote.
+//!
 //! And a frame's belief tier (backlog 8773a687; see [`frame_belief_profile`]):
 //!
 //! * `frame-belief-profile set` — write a frame's `belief_profile` override
@@ -318,6 +328,7 @@ pub mod split_paper;
 pub mod system_agent;
 pub mod tables;
 pub mod team_group;
+pub mod type_retirements;
 pub mod withdraw_claims;
 pub mod workflow_submitter;
 pub mod write_scopes;
