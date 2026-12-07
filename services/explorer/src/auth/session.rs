@@ -70,6 +70,12 @@ impl fmt::Debug for SessionId {
 }
 
 /// One signed-in browser. `Debug` hides the tokens.
+///
+/// `access_token` / `refresh_token` are the READ pair (`claims:read
+/// groups:read`, [`super::oauth::SCOPE`]) that every page and BFF call
+/// carries. `write` is the optional step-up grant (`claims:write`, backlog
+/// f717ae8c ruling form): held beside the read pair, never in its place, and
+/// used by the ruling POST alone.
 #[derive(Clone)]
 pub struct Session {
     pub access_token: String,
@@ -78,6 +84,8 @@ pub struct Session {
     /// Access-token expiry (from `expires_in` at mint/refresh time).
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    /// The step-up write grant, if the viewer has granted one.
+    pub write: Option<WriteGrant>,
 }
 
 impl fmt::Debug for Session {
@@ -87,7 +95,86 @@ impl fmt::Debug for Session {
             .field("refresh_token", &"<redacted>")
             .field("expires_at", &self.expires_at)
             .field("created_at", &self.created_at)
+            .field("write", &self.write)
             .finish()
+    }
+}
+
+impl Session {
+    /// The write grant if there is one and its token has not expired.
+    /// Every ruling-form gate asks this, never `write.is_some()`.
+    pub fn live_write_grant(&self) -> Option<&WriteGrant> {
+        self.write.as_ref().filter(|g| g.is_live(Utc::now()))
+    }
+}
+
+/// A step-up grant: a `claims:write` access token obtained by a second,
+/// explicit authorization (`GET /auth/step-up`), and the CSRF token minted
+/// with it.
+///
+/// - No refresh token is kept: the step-up's refresh token is revoked as soon
+///   as the code is redeemed, so write authority ends when this access token
+///   does (1 h upstream) and the viewer steps up again.
+/// - The token is private. [`WriteGrant::write_bearer`] is crate-only and called
+///   from exactly two places, pinned by `tests/rulings_write.rs`: the ruling
+///   POST (`upstream::ruling_write::record_ruling`) and its revocation
+///   (`auth::oauth::revoke_access_token`).
+#[derive(Clone)]
+pub struct WriteGrant {
+    access_token: String,
+    expires_at: DateTime<Utc>,
+    csrf_token: String,
+}
+
+impl fmt::Debug for WriteGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteGrant")
+            .field("access_token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("csrf_token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl WriteGrant {
+    /// A grant for `access_token` with a freshly minted CSRF token.
+    pub fn new(access_token: String, expires_at: DateTime<Utc>) -> Self {
+        Self {
+            access_token,
+            expires_at,
+            csrf_token: random_token(32),
+        }
+    }
+
+    /// Still usable at `now`. A token within a few seconds of expiry is
+    /// treated as expired, so a form is never posted with a token that dies
+    /// on the way.
+    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at - now > chrono::Duration::seconds(5)
+    }
+
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+
+    /// The CSRF token the ruling form carries.
+    pub fn csrf_token(&self) -> &str {
+        &self.csrf_token
+    }
+
+    /// Constant-time check of a submitted CSRF token. An absent or empty
+    /// value never matches.
+    pub fn csrf_matches(&self, presented: Option<&str>) -> bool {
+        use subtle::ConstantTimeEq;
+        match presented {
+            Some(p) if !p.is_empty() => bool::from(p.as_bytes().ct_eq(self.csrf_token.as_bytes())),
+            _ => false,
+        }
+    }
+
+    /// The `claims:write` bearer. See the type's doc for the only callers.
+    pub(crate) fn write_bearer(&self) -> &str {
+        &self.access_token
     }
 }
 
@@ -130,6 +217,7 @@ impl SessionStore {
                 refresh_token,
                 expires_at,
                 created_at: Utc::now(),
+                write: None,
             },
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
@@ -159,6 +247,26 @@ impl SessionStore {
             }
             None => false,
         }
+    }
+
+    /// Attach a step-up write grant to a live session, returning the one it
+    /// replaces. `Err(grant)` hands the grant back when the session is gone.
+    pub fn set_write_grant(
+        &self,
+        id: &SessionId,
+        grant: WriteGrant,
+    ) -> Result<Option<WriteGrant>, WriteGrant> {
+        match self.write().get_mut(&id.0) {
+            Some(e) => Ok(e.session.write.replace(grant)),
+            None => Err(grant),
+        }
+    }
+
+    /// Drop a session's write grant (expired, refused upstream), returning it.
+    pub fn take_write_grant(&self, id: &SessionId) -> Option<WriteGrant> {
+        self.write()
+            .get_mut(&id.0)
+            .and_then(|e| e.session.write.take())
     }
 
     pub fn remove(&self, id: &SessionId) -> Option<Session> {
@@ -311,6 +419,42 @@ mod tests {
         assert!(s.get(&id).is_none());
         assert!(!s.update_tokens(&id, "x".into(), "y".into(), exp));
         assert!(s.refresh_lock(&id).is_none());
+    }
+
+    #[test]
+    fn a_write_grant_sits_beside_the_read_pair_and_expires() {
+        let s = SessionStore::new();
+        let exp = Utc::now() + chrono::Duration::hours(1);
+        let id = s.create("read".into(), "r".into(), exp);
+        assert!(s.get(&id).unwrap().live_write_grant().is_none());
+
+        let g = WriteGrant::new("write".into(), exp);
+        let csrf = g.csrf_token().to_string();
+        assert_eq!(csrf.len(), 43);
+        assert!(s.set_write_grant(&id, g).unwrap().is_none());
+        let got = s.get(&id).unwrap();
+        assert_eq!(got.access_token, "read", "the read token is untouched");
+        let live = got.live_write_grant().expect("live grant");
+        assert_eq!(live.write_bearer(), "write");
+        assert!(live.csrf_matches(Some(&csrf)));
+        assert!(!live.csrf_matches(None));
+        assert!(!live.csrf_matches(Some("")));
+        assert!(!live.csrf_matches(Some(&csrf[..42])));
+        assert!(!format!("{got:?}").contains("write\""));
+        assert!(!format!("{got:?}").contains(&csrf));
+
+        // A token about to die is not live.
+        let dying = WriteGrant::new("w".into(), Utc::now() + chrono::Duration::seconds(2));
+        s.set_write_grant(&id, dying).unwrap();
+        assert!(s.get(&id).unwrap().write.is_some());
+        assert!(s.get(&id).unwrap().live_write_grant().is_none());
+
+        assert!(s.take_write_grant(&id).is_some());
+        assert!(s.get(&id).unwrap().write.is_none());
+        s.remove(&id);
+        assert!(s
+            .set_write_grant(&id, WriteGrant::new("w".into(), exp))
+            .is_err());
     }
 
     #[test]

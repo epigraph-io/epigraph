@@ -39,6 +39,14 @@ use crate::upstream::truncate_chars;
 ///   response cache (`upstream::groups`, backlog 757d5cdb). A token
 ///   without it still works; it just bypasses that cache.
 pub const SCOPE: &str = "claims:read groups:read";
+/// The scope a step-up asks for (`GET /auth/step-up`, the Rulings Docket
+/// ruling form, operator ruling 2026-12-07): `claims:write` ALONE. The
+/// ruling route checks only `claims:write`; the viewer it reads the item as
+/// is resolved from the token's principal whatever its read scopes. Upstream
+/// grants it only when the signing-in person's own grant holds it.
+pub const STEP_UP_SCOPE: &str = "claims:write";
+/// The one scope a step-up must come back with.
+pub const WRITE_SCOPE: &str = "claims:write";
 /// Largest token-endpoint body the BFF will buffer.
 const MAX_TOKEN_BODY: usize = 64 * 1024;
 /// `expires_in` is believed only up to this (upstream issues 1 h tokens).
@@ -53,6 +61,17 @@ pub struct TokenSet {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at: DateTime<Utc>,
+    /// The token response's `scope`: what upstream actually granted.
+    pub scope: Option<String>,
+}
+
+impl TokenSet {
+    /// Whether the granted `scope` names `wanted` exactly (space-separated).
+    pub fn grants(&self, wanted: &str) -> bool {
+        self.scope
+            .as_deref()
+            .is_some_and(|s| s.split_whitespace().any(|g| g == wanted))
+    }
 }
 
 impl std::fmt::Debug for TokenSet {
@@ -162,10 +181,23 @@ pub fn pkce_challenge_s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-/// The browser-facing authorize URL (oauth-auth.md §8 step 2). The
-/// `redirect_uri` is [`Config::redirect_uri`], which must equal the one in
-/// the operator-inserted client row exactly.
+/// The browser-facing authorize URL (oauth-auth.md §8 step 2) for a
+/// sign-in, asking for [`SCOPE`]. The `redirect_uri` is
+/// [`Config::redirect_uri`], which must equal the one in the
+/// operator-inserted client row exactly.
 pub fn authorize_url(config: &Config, client_id: &str, state: &str, code_challenge: &str) -> Url {
+    authorize_url_for(config, client_id, state, code_challenge, SCOPE)
+}
+
+/// [`authorize_url`] asking for `scope` (a sign-in's [`SCOPE`], or a
+/// step-up's [`STEP_UP_SCOPE`]).
+pub fn authorize_url_for(
+    config: &Config,
+    client_id: &str,
+    state: &str,
+    code_challenge: &str,
+    scope: &str,
+) -> Url {
     let base = config.oauth_base_url.as_str().trim_end_matches('/');
     let mut url = Url::parse(&format!("{base}/oauth/authorize"))
         .expect("a validated http(s) URL plus a fixed path parses");
@@ -176,8 +208,24 @@ pub fn authorize_url(config: &Config, client_id: &str, state: &str, code_challen
         .append_pair("code_challenge", code_challenge)
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state)
-        .append_pair("scope", SCOPE);
+        .append_pair("scope", scope);
     url
+}
+
+/// The `agent_id` claim of an access token, read from the JWT payload
+/// WITHOUT verifying it. Only for comparing two tokens this server received
+/// straight from `/oauth/token` (the step-up's and the session's), so that a
+/// step-up signed in as another account is refused: the ruling route records
+/// the token's `agent_id` as the ruling's author. `None` for anything that is
+/// not a three-part JWT with a UUID `agent_id`.
+pub fn token_agent_id(access_token: &str) -> Option<uuid::Uuid> {
+    let mut parts = access_token.split('.');
+    let (_, payload, _, None) = (parts.next()?, parts.next()?, parts.next()?, parts.next()) else {
+        return None;
+    };
+    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    uuid::Uuid::parse_str(claims.get("agent_id")?.as_str()?).ok()
 }
 
 /// `grant_type=authorization_code`. Upstream codes live 60 s, so the
@@ -257,6 +305,29 @@ fn refresh_error(e: TokenError) -> RefreshError {
 /// access token would only reach one API process's memory, so logout
 /// revokes the refresh token and lets the access token run out.
 pub async fn revoke_refresh_token(state: &AppState, refresh_token: &str) -> Result<(), TokenError> {
+    revoke(state, refresh_token, "refresh_token").await
+}
+
+/// Revoke a step-up write grant's access token (`token_type_hint:
+/// "access_token"`). Upstream records its `jti` on the durable revocation
+/// list (migration 141), so every API process refuses it from then on. Used
+/// when a grant is dropped: at logout, on a refused step-up, and when a new
+/// step-up replaces an old grant.
+pub async fn revoke_access_token(
+    state: &AppState,
+    grant: &super::session::WriteGrant,
+) -> Result<(), TokenError> {
+    revoke(state, grant.write_bearer(), "access_token").await
+}
+
+/// Best-effort [`revoke_access_token`]: failures are logged, never raised.
+pub async fn revoke_write_grant_quietly(state: &AppState, grant: &super::session::WriteGrant) {
+    if let Err(e) = revoke_access_token(state, grant).await {
+        tracing::warn!(error = %e, "write-grant revocation failed");
+    }
+}
+
+async fn revoke(state: &AppState, token: &str, hint: &'static str) -> Result<(), TokenError> {
     #[derive(Serialize)]
     struct RevokeRequest<'a> {
         token: &'a str,
@@ -269,8 +340,8 @@ pub async fn revoke_refresh_token(state: &AppState, refresh_token: &str) -> Resu
         .timeout(up.timeout())
         .header(ACCEPT, "application/json")
         .json(&RevokeRequest {
-            token: refresh_token,
-            token_type_hint: "refresh_token",
+            token,
+            token_type_hint: hint,
         })
         .send()
         .await
@@ -408,6 +479,7 @@ fn token_set(body: Vec<u8>) -> Result<TokenSet, TokenError> {
         access_token: r.access_token,
         refresh_token: r.refresh_token.unwrap_or_default(),
         expires_at: Utc::now() + chrono::Duration::seconds(lifetime),
+        scope: r.scope,
     })
 }
 
@@ -416,6 +488,7 @@ mod tests {
     use super::*;
     use crate::config::{ENV_CLIENT_ID, ENV_OAUTH_BASE_URL, ENV_PUBLIC_BASE_URL};
     use reqwest::StatusCode;
+    use serde_json::json;
     use std::collections::HashMap;
 
     #[test]
@@ -450,6 +523,61 @@ mod tests {
              &code_challenge=chal&code_challenge_method=S256&state=st%26ate\
              &scope=claims%3Aread+groups%3Aread"
         );
+    }
+
+    #[test]
+    fn a_step_up_asks_for_claims_write_alone() {
+        let c = config(&[
+            (ENV_PUBLIC_BASE_URL, "https://explorer.example.com/explorer"),
+            (ENV_CLIENT_ID, "epigraph_explorer_abc"),
+        ]);
+        let url = authorize_url_for(&c, "epigraph_explorer_abc", "s", "c", STEP_UP_SCOPE);
+        let scope: Vec<String> = url
+            .query_pairs()
+            .filter(|(k, _)| k == "scope")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert_eq!(scope, vec!["claims:write".to_string()]);
+    }
+
+    fn jwt(payload: serde_json::Value) -> String {
+        format!(
+            "eyJhbGciOiJFZERTQSJ9.{}.c2ln",
+            URL_SAFE_NO_PAD.encode(payload.to_string())
+        )
+    }
+
+    #[test]
+    fn agent_id_is_read_from_a_jwt_payload_only() {
+        let a = "a9e7c1d2-0002-4c4b-9a52-3f0d1e2c7a10";
+        assert_eq!(
+            token_agent_id(&jwt(json!({"sub": "x", "agent_id": a}))).map(|u| u.to_string()),
+            Some(a.to_string())
+        );
+        for bad in [
+            jwt(json!({"sub": a})),
+            jwt(json!({"agent_id": null})),
+            jwt(json!({"agent_id": "not-a-uuid"})),
+            "opaque-token".to_string(),
+            format!("{}.extra", jwt(json!({"agent_id": a}))),
+            "a.!!!.c".to_string(),
+        ] {
+            assert_eq!(token_agent_id(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn granted_scopes_are_matched_whole() {
+        let t = |scope: Option<&str>| TokenSet {
+            access_token: "a".into(),
+            refresh_token: String::new(),
+            expires_at: Utc::now(),
+            scope: scope.map(str::to_string),
+        };
+        assert!(t(Some("claims:read claims:write")).grants(WRITE_SCOPE));
+        assert!(!t(Some("claims:read")).grants(WRITE_SCOPE));
+        assert!(!t(Some("claims:writes")).grants(WRITE_SCOPE));
+        assert!(!t(None).grants(WRITE_SCOPE));
     }
 
     #[test]

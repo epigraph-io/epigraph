@@ -428,8 +428,10 @@ async fn the_docket_degrades_when_the_api_is_missing_or_failing() {
     assert!(!res.body.contains("boom"));
 }
 
-/// The docket is read-only: the page says that recording a ruling from the
-/// Explorer is not built yet, and carries no form other than sign-out.
+/// On a server without a rulings team configured the docket stays
+/// read-only: no Rule link, no form other than sign-out, and the page says
+/// recording is not enabled here. (The step-up ruling form is pinned in
+/// `tests/rulings_write.rs`.)
 #[tokio::test]
 async fn the_docket_pages_offer_no_write_form() {
     let app = spawn().await;
@@ -457,10 +459,11 @@ async fn the_docket_pages_offer_no_write_form() {
         assert_eq!(res.body.matches("method=\"post\"").count(), 1, "{uri}");
         assert!(
             res.body
-                .contains("Recording a ruling from the Explorer is not available yet"),
+                .contains("Recording a ruling from the Explorer is not enabled on this server"),
             "{uri}: {}",
             res.body
         );
+        assert!(!res.body.contains("/rule\""), "no Rule link: {}", res.body);
     }
 }
 

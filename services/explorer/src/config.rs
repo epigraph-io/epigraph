@@ -19,6 +19,10 @@ pub const ENV_UPSTREAM_CONCURRENCY: &str = "EPIGRAPH_EXPLORER_UPSTREAM_CONCURREN
 pub const ENV_UPSTREAM_TIMEOUT_MS: &str = "EPIGRAPH_EXPLORER_UPSTREAM_TIMEOUT_MS";
 pub const ENV_INSECURE_COOKIES: &str = "EPIGRAPH_EXPLORER_INSECURE_COOKIES";
 pub const ENV_DEV_BEARER: &str = "EPIGRAPH_EXPLORER_DEV_BEARER";
+/// The TEAM group that owns every ruling recorded from the Explorer (the
+/// ruling route's required `group_id`; the API holds no team configuration).
+/// Unset: the Explorer offers no ruling form.
+pub const ENV_RULINGS_GROUP_ID: &str = "EPIGRAPH_EXPLORER_RULINGS_GROUP_ID";
 
 pub const DEFAULT_API_URL: &str = "http://127.0.0.1:8080";
 pub const DEFAULT_PORT: u16 = 8096;
@@ -76,6 +80,9 @@ pub struct Config {
     pub insecure_cookies: bool,
     /// Dev-only bearer used for every anonymous request (localhost only).
     pub dev_bearer: Option<String>,
+    /// [`ENV_RULINGS_GROUP_ID`]: the team that owns rulings recorded here.
+    /// `None` turns the ruling form off.
+    pub rulings_group_id: Option<uuid::Uuid>,
 }
 
 impl std::fmt::Debug for Config {
@@ -92,6 +99,7 @@ impl std::fmt::Debug for Config {
             .field("upstream_timeout", &self.upstream_timeout)
             .field("insecure_cookies", &self.insecure_cookies)
             .field("dev_bearer", &self.dev_bearer.as_ref().map(|_| "<set>"))
+            .field("rulings_group_id", &self.rulings_group_id)
             .finish()
     }
 }
@@ -193,6 +201,14 @@ impl Config {
             ));
         }
 
+        let rulings_group_id = match get(ENV_RULINGS_GROUP_ID) {
+            Some(v) => Some(
+                uuid::Uuid::parse_str(&v)
+                    .map_err(|_| invalid(ENV_RULINGS_GROUP_ID, "expected a group UUID"))?,
+            ),
+            None => None,
+        };
+
         Ok(Config {
             api_url,
             port,
@@ -206,6 +222,7 @@ impl Config {
             upstream_timeout: Duration::from_millis(timeout_ms),
             insecure_cookies,
             dev_bearer,
+            rulings_group_id,
         })
     }
 
@@ -610,6 +627,18 @@ mod tests {
 
         assert!(cfg(&[BASE, (ENV_API_URL, "not a url")]).is_err());
         assert!(cfg(&[BASE, (ENV_CLIENT_ID, "a b")]).is_err());
+    }
+
+    #[test]
+    fn rulings_group_id_is_optional_and_must_be_a_uuid() {
+        assert_eq!(cfg(&[BASE]).unwrap().rulings_group_id, None);
+        let id = "6e6e6e6e-0000-4c4b-9a52-3f0d1e2c7a10";
+        let c = cfg(&[BASE, (ENV_RULINGS_GROUP_ID, id)]).unwrap();
+        assert_eq!(
+            c.rulings_group_id.map(|g| g.to_string()).as_deref(),
+            Some(id)
+        );
+        assert!(cfg(&[BASE, (ENV_RULINGS_GROUP_ID, "team-ops")]).is_err());
     }
 
     #[test]

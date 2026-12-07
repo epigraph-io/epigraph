@@ -405,6 +405,7 @@ async fn pending_logins_are_capped_by_eviction_not_refusal() {
                     popup: false,
                     binding: "b".into(),
                     created_at: std::time::Instant::now(),
+                    step_up: None,
                 },
                 ttl,
             );
@@ -1321,6 +1322,7 @@ async fn housekeeping_evicts_expired_sign_in_state() {
             popup: false,
             binding: "b".into(),
             created_at: std::time::Instant::now(),
+            step_up: None,
         },
         StdDuration::ZERO,
     );
