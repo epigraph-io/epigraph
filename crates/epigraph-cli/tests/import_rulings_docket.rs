@@ -649,3 +649,47 @@ async fn the_403_streak_counts_distinct_items_not_rows() {
     ));
     server.verify().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_429_is_retried_after_the_wait_its_retry_after_asks_for() {
+    let server = MockServer::start().await;
+    let fx = fixture();
+    // Mounted first, so it answers the first PUT of dossiers[0] only.
+    let first = &fx["dossiers"][0];
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "/api/v1/rulings/docket/{}/dossier",
+            item(first)
+        )))
+        .and(header("authorization", bearer().as_str()))
+        .and(body_json(dossier_body(first)))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "2")
+                .set_body_json(json!({"error": "RateLimited"})),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_every_row(&server, 201, true).await;
+    let token = token_file();
+    let uri = server.uri();
+
+    let started = std::time::Instant::now();
+    let r = run(&base_args(&uri, token.to_str().expect("utf-8")), &[]).await;
+    let elapsed = started.elapsed();
+
+    r.assert_private();
+    assert_eq!(r.code, Some(0), "a retried 429 that then succeeds is clean");
+    assert!(r
+        .stdout
+        .contains("dossiers: 2 created, 0 unchanged, 0 refused, 0 failed"));
+    // The default backoff before a second attempt is 250 ms; only honouring
+    // Retry-After: 2 makes the run take this long.
+    assert!(
+        elapsed >= Duration::from_millis(1900),
+        "the retry waited {elapsed:?}, not the 2 s Retry-After asked for"
+    );
+    server.verify().await;
+}

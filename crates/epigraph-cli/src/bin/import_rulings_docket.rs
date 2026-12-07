@@ -66,6 +66,8 @@ const NOTE_MAX_BYTES: usize = 20_000;
 /// claim and edge in one transaction, and a re-submit is idempotent, so a
 /// retry cannot write a row twice).
 const ATTEMPTS: u32 = 3;
+/// Longest wait a `Retry-After` header can ask for before the next attempt.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
 /// Import a private JSON export of rulings-docket dossiers and rulings through
 /// the rulings write API.
@@ -619,12 +621,29 @@ fn error_code(body: &str) -> Option<String> {
     ok.then(|| code.to_string())
 }
 
-/// Sends one write, retrying a transport error, a 429 or a 5xx.
+/// The wait a 429/503 asks for in its `Retry-After` header, in whole seconds
+/// (the form the server's rate limiter sends), capped at [`RETRY_AFTER_MAX`].
+fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
+    let secs: u64 = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(secs).min(RETRY_AFTER_MAX))
+}
+
+/// Sends one write, retrying a transport error, a 429 or a 5xx; a
+/// `Retry-After` on the refused attempt lengthens the wait before the next.
 async fn send(build: impl Fn() -> reqwest::RequestBuilder) -> Outcome {
     let mut last = String::new();
+    let mut asked: Option<Duration> = None;
     for attempt in 1..=ATTEMPTS {
         if attempt > 1 {
-            tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt - 1))).await;
+            let backoff = Duration::from_millis(250 * u64::from(attempt - 1));
+            tokio::time::sleep(asked.take().map_or(backoff, |a| a.max(backoff))).await;
         }
         let resp = match build().send().await {
             Ok(r) => r,
@@ -644,6 +663,7 @@ async fn send(build: impl Fn() -> reqwest::RequestBuilder) -> Outcome {
         let status = resp.status();
         if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
             last = status.as_u16().to_string();
+            asked = retry_after(&resp);
             continue;
         }
         let body = resp.text().await.unwrap_or_default();
