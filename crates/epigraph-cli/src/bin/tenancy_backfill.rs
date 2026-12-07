@@ -1227,9 +1227,12 @@ const REGISTRY_ENDPOINTS: &[(&str, &str)] = &[
     ("community", "communities"),
 ];
 
-/// Every endpoint type the meet reads from its own row at head (258's
-/// `epigraph_propagate_tenancy`, rebuilt over 246's): (entity type, table,
-/// join-alias stem). Any other type (agent, task, trace) contributes
+/// Every endpoint type the meet reads from its own row at head (the
+/// `epigraph_node_tenancy` oracle and `epigraph_propagate_tenancy`): (entity
+/// type, table, join-alias stem). Each is read as `(owner_group_id,
+/// visibility)` except `agent`, read as `(scope_group_id, 'group')` for a
+/// scoped group author node and as absent otherwise ([`endpoint_tenancy_cols`]).
+/// Any other type (task, trace), and an unscoped agent, contributes
 /// `('public', world)`.
 const MET_ENDPOINTS: &[(&str, &str, &str)] = &[
     ("claim", "claims", "c"),
@@ -1241,12 +1244,36 @@ const MET_ENDPOINTS: &[(&str, &str, &str)] = &[
     ("context", "contexts", "x"),
     ("perspective", "perspectives", "p"),
     ("community", "communities", "m"),
+    // 405: a group author node carries its ingest's tenancy.
+    ("agent", "agents", "g"),
 ];
 
+/// The `(group, visibility)` expressions of one [`MET_ENDPOINTS`] join alias,
+/// as the oracle's arm for `ty` reads them. An `agent` row meets only when it
+/// is scoped; an unscoped one yields NULLs, so the caller's COALESCE answers
+/// `('public', world)`, as the oracle's fallback does.
+fn endpoint_tenancy_cols(ty: &str, alias: &str) -> (String, String) {
+    if ty == "agent" {
+        (
+            format!("{alias}.scope_group_id"),
+            format!(
+                "CASE WHEN {alias}.scope_group_id IS NOT NULL \
+                 THEN 'group'::character varying(16) END"
+            ),
+        )
+    } else {
+        (
+            format!("{alias}.owner_group_id"),
+            format!("{alias}.visibility"),
+        )
+    }
+}
+
 /// Which of the oracle's later arms a database has, read from the catalog:
-/// 246's `paper` arm and 258's four registry arms. A type whose arm is absent
-/// is met as `('public', world)`, as that database's oracle meets it (and,
-/// below 246, `papers` has no tenancy columns to read).
+/// 246's `paper` arm, 258's four registry arms and 405's `agent` arm. A type
+/// whose arm is absent is met as `('public', world)`, as that database's
+/// oracle meets it (and, below 246, `papers` has no tenancy columns to read;
+/// below 405, `agents` has no `scope_group_id`).
 #[derive(Debug, Clone, Copy)]
 struct OracleArms {
     /// 246's `paper` arm ([`paper_endpoints_met`]).
@@ -1254,6 +1281,8 @@ struct OracleArms {
     /// 258's frame, context, perspective and community arms
     /// ([`registry_endpoints_met`]).
     registries: bool,
+    /// 405's `agent` arm ([`agent_endpoints_met`]).
+    agents: bool,
 }
 
 impl OracleArms {
@@ -1261,6 +1290,7 @@ impl OracleArms {
         Ok(Self {
             papers: paper_endpoints_met(pool).await?,
             registries: registry_endpoints_met(pool).await?,
+            agents: agent_endpoints_met(pool).await?,
         })
     }
 
@@ -1269,6 +1299,8 @@ impl OracleArms {
             self.registries
         } else if ty == "paper" {
             self.papers
+        } else if ty == "agent" {
+            self.agents
         } else {
             true
         }
@@ -1278,8 +1310,8 @@ impl OracleArms {
 /// One side of edge alias `e2`, as 258's propagation reads it: a LEFT JOIN per
 /// [`MET_ENDPOINTS`] type (aliases `<side letter><stem>`) and a `CROSS JOIN
 /// LATERAL` named `side_alias` with that endpoint's `(g, v)`. A type whose
-/// arm `arms` lacks (the [`REGISTRY_ENDPOINTS`] below 258, `paper` below 246)
-/// is left out, so the endpoint counts as `('public', world)` as that
+/// arm `arms` lacks (the [`REGISTRY_ENDPOINTS`] below 258, `paper` below 246,
+/// `agent` below 405) is left out, so the endpoint counts as `('public', world)` as that
 /// database's oracle meets it.
 fn endpoint_side_sql(column: &str, side_alias: &str, arms: OracleArms) -> String {
     let met: Vec<&(&str, &str, &str)> = MET_ENDPOINTS
@@ -1295,9 +1327,14 @@ fn endpoint_side_sql(column: &str, side_alias: &str, arms: OracleArms) -> String
             )
         })
         .collect();
-    let col = |c: &str| {
-        met.iter()
-            .map(|(_, _, stem)| format!("{side_alias}{stem}.{c}"))
+    let cols: Vec<(String, String)> = met
+        .iter()
+        .map(|(ty, _, stem)| endpoint_tenancy_cols(ty, &format!("{side_alias}{stem}")))
+        .collect();
+    let col = |pick: fn(&(String, String)) -> &String| {
+        cols.iter()
+            .map(pick)
+            .cloned()
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -1305,8 +1342,8 @@ fn endpoint_side_sql(column: &str, side_alias: &str, arms: OracleArms) -> String
         "{joins} CROSS JOIN LATERAL (\
            SELECT COALESCE({g}, '00000000-0000-0000-0000-000000000000'::uuid) AS g, \
                   COALESCE({v}, 'public'::character varying(16)) AS v) {side_alias}",
-        g = col("owner_group_id"),
-        v = col("visibility"),
+        g = col(|c| &c.0),
+        v = col(|c| &c.1),
     )
 }
 
@@ -1458,6 +1495,21 @@ async fn registry_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
                          WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
                            AND p.prosrc LIKE '%p_type = ''frame''%')",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether migration 405 is applied: `epigraph_node_tenancy` meets an `agent`
+/// endpoint with its own row (a scoped group author node's
+/// `scope_group_id`). Read from the catalog (the oracle's body), as
+/// [`registry_endpoints_met`]; below 405 `agents` has no `scope_group_id`
+/// column to read.
+async fn agent_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
+                         WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
+                           AND p.prosrc LIKE '%p_type = ''agent''%')",
     )
     .fetch_one(pool)
     .await?)
@@ -6887,7 +6939,7 @@ mod definer_register_tests {
 /// meeting an endpoint as public that the database meets with its own row.
 #[cfg(test)]
 mod met_endpoints_tests {
-    use super::{MET_ENDPOINTS, REGISTRY_ENDPOINTS};
+    use super::{endpoint_side_sql, OracleArms, MET_ENDPOINTS, REGISTRY_ENDPOINTS};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -6976,5 +7028,31 @@ mod met_endpoints_tests {
                 "REGISTRY_ENDPOINTS' ({ty}, {table}) is not in MET_ENDPOINTS"
             );
         }
+    }
+
+    /// The `agent` arm reads what the oracle's does (a scoped node's
+    /// `scope_group_id`, as `group`), and only on a database that has it.
+    #[test]
+    fn the_agent_arm_reads_the_scope_and_only_where_the_oracle_has_it() {
+        let all = OracleArms {
+            papers: true,
+            registries: true,
+            agents: true,
+        };
+        let sql = endpoint_side_sql("source", "s", all);
+        assert!(
+            sql.contains("LEFT JOIN public.agents sg ON e2.source_type = 'agent'"),
+            "{sql}"
+        );
+        assert!(sql.contains("sg.scope_group_id"), "{sql}");
+        assert!(!sql.contains("sg.owner_group_id"), "{sql}");
+        assert!(!sql.contains("sg.visibility"), "{sql}");
+        let below_405 = OracleArms {
+            agents: false,
+            ..all
+        };
+        let sql = endpoint_side_sql("source", "s", below_405);
+        assert!(!sql.contains("public.agents"), "{sql}");
+        assert!(!sql.contains("scope_group_id"), "{sql}");
     }
 }
