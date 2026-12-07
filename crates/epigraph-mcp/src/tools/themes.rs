@@ -30,7 +30,7 @@ use epigraph_db::{ClaimThemeRepository, ThemeSummaryRow};
 // Backlog c40689c9 / ac4d02b9: before these, `theme_cluster` (the retired
 // k-means wrapper) was the ONLY theme tool, so the only way to learn what the
 // current themes contain was to rebuild (and by default wipe) them. Both tools here are pure reads:
-// they never call `reject_if_read_only`, take `claims:read`, and issue no
+// a read-only server serves them (they take `claims:read`), and they issue no
 // statement that is not a SELECT.
 //
 // The auditor note on ac4d02b9 suggested wrapping the HTTP handlers

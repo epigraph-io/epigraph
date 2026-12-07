@@ -1,0 +1,128 @@
+/* Rulings docket: /rulings, /rulings/item/{id}, /rulings/clusters.
+ * Builds on app.css custom properties and entities.css; no inline styles
+ * (CSP style-src 'self').
+ */
+
+.rulings-readonly {
+  max-width: var(--measure);
+}
+
+.docket-labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin: calc(-1 * var(--space-3)) 0 var(--space-5);
+}
+
+.docket-labels a[aria-current="page"] {
+  color: var(--text);
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.docket-item__head {
+  margin: 0 0 var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+.docket-item__question {
+  margin: 0 0 var(--space-1);
+  font-style: italic;
+  overflow-wrap: anywhere;
+}
+
+.status-badge {
+  display: inline-block;
+  padding: 0 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.status-badge--open {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--text);
+}
+
+.status-badge--ruled {
+  border-color: var(--support);
+  color: var(--support);
+}
+
+.status-badge--moot {
+  font-style: italic;
+}
+
+.label-chip {
+  display: inline-block;
+  padding: 0 0.4rem;
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.dossier__question {
+  font-size: 1.1rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* Background, rationales and notes keep their own line breaks. */
+.dossier__background,
+.dossier__rationale,
+.ruling__note {
+  max-width: var(--measure);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  margin: var(--space-4) 0;
+}
+
+.dossier-options {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95rem;
+}
+
+.dossier-options th,
+.dossier-options td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.option--recommended {
+  background: var(--surface-muted);
+}
+
+.dossier__recommendation {
+  border-left: 3px solid var(--support);
+  padding-left: var(--space-4);
+  margin: var(--space-4) 0;
+}
+
+.ruling--current {
+  border-left: 3px solid var(--accent);
+  padding-left: var(--space-4);
+}
+
+.cluster {
+  margin-bottom: var(--space-6);
+}
+
+.cluster__title {
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}

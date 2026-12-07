@@ -58,7 +58,9 @@ to delete), and per the append-only rule above a failed migration panics the
 api binary on restart — turning silent drift into a deploy outage. The future
 target is a partial unique index `(content_hash, agent_id) WHERE is_current`
 (`CREATE UNIQUE INDEX CONCURRENTLY` in a `-- no-transaction` file), and only
-after the live duplicate groups are reconciled with `mark_duplicate`; the
+after the live duplicate groups are reconciled with `mark_duplicate` (in bulk:
+`epigraph-operator reconcile-hash-agent-duplicates`, dry run first; it holds
+groups across owner groups or visibilities, which need a decision); the
 repository's `DuplicateKey` catch arms stay for it. Audit first:
 
 ```bash
@@ -6578,6 +6580,207 @@ the commit that closes it. No block is open.
   `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **405**: `author_agents_tenancy` (backlog 34864fb5, the author-agent half of
+  `docs/tenancy/papers-tenancy-followup.md` section 7). A `team` or `private` document ingest's
+  name-derived author nodes carry its tenancy. (1) `agents.scope_group_id` (nullable, no default,
+  FK ON DELETE RESTRICT): the owning group of a GROUP author node, NULL for every other agent.
+  `agents` stays tier B: the tier-A `visibility` / `owner_group_id` pair would enrol it in 074's
+  no-default rule, a FORCE, the backfill ledger and the operator regroup's node types, which the
+  OAuth mint definers (077, 241, 311) cannot meet without being restated. (2)
+  `agents.scoped_name_key`, the name-derived key of a group node, unique per group
+  (`agents_scope_group_name_key`). 001's `UNIQUE (public_key)` is unchanged (077, 241 and 311 infer
+  it): a group node's `public_key` is a fresh keypair's public half, `key_kind = 'seed-derived'`, so
+  nobody can compute it from the name and probe a group's authors by a unique violation. (3)
+  CHECKs: scope and key together; a scoped row is a seed-derived author node owned by a real group,
+  so no principal (`ed25519`, `derived`) is ever scoped. The application role cannot UPDATE either
+  column (118's column grants). (4) 077's `agents_identity USING (true)` reads an unscoped agent as
+  before and a scoped one only through the session's read groups (or a maintenance / definer
+  session); a RESTRICTIVE INSERT policy `agents_scoped_row_writable` admits a scoped row only for a
+  group the session writes. (5) `epigraph_node_tenancy` gains an `agent` arm for a scoped node and
+  `epigraph_propagate_tenancy` meets a scoped `agent` endpoint with its group (258's and 354's
+  bodies otherwise, md5-guarded); publicize / share are not re-stated (they meet through the
+  oracle). Pinned by `epigraph-db/tests/agents_tenancy_405.rs` (read and write isolation, the
+  principal CHECK, the edge meet on insert and on re-tenant, the undo),
+  `epigraph-mcp/tests/ingest_author_tenancy_app_role.rs` (a private ingest's author through
+  `find_agent` / `get_agent`, one node per scope) and
+  `epigraph-api/tests/agents_routes_group_author_nodes.rs`. Undo: `docs/runbooks/405-undo.sql`
+  (refuses while any scoped node exists, or over a later re-statement of either function; run it
+  before 370's and 354's undos). **Locks:** the ADD COLUMN's ACCESS EXCLUSIVE on `agents` is held
+  until commit, over the constraint validation and the (empty) index build; token mints queue
+  behind it. **Measure first:** `count(*)` and the total size of `agents`; migrate in a quiet
+  window with no long transaction on `agents`. **Deploy order:** migrate FIRST, then roll the
+  binary: a 405 binary reads `agents.scoped_name_key` on every `find_agent` / `get_agent` card
+  and writes both new columns on every `team` / `private` document ingest, so on a database
+  below 405 those fail with 42703. A pre-405 binary on a 405 database is safe (it never writes a
+  scoped row). **Applied to throwaway databases only, NOT to any deployed
+  database.**
+- **406**: `paper_widening_and_narrowing` (backlog 34864fb5, items 6 and 7 for papers; 405 is
+  another wave's slot and 406 applies in any order with it). (1) **Narrowing guard:**
+  `papers_narrowing_guard` (BEFORE UPDATE OF visibility, owner_group_id, invoker) refuses PTN01
+  (42501) a privileged re-tenant that narrows a paper (public to a group, or one group's row to
+  another's) while an incident edge reaches a tenanted row (claim, evidence row, workflow, paper,
+  frame, context, perspective, community) that is public, whoever owns it, or not owned by the new
+  owner group, or is itself owned or co-owned by another group; the count is the maintenance-owned
+  definer `epigraph_paper_foreign_references(paper, owner)` (no application EXECUTE). A share's
+  in-place move passes it only by the declaration `epigraph.paper_widening_act =
+  '<xact id>:<paper id>'`, which the act sets around its one UPDATE. An application session is
+  still refused by 246's guards. `papers_edges_follow_tenancy` (AFTER UPDATE OF owner_group_id,
+  visibility; maintenance-owned definer `epigraph_paper_edges_follow`, 368's rule) re-meets a
+  re-tenanted paper's edges: it narrows or moves them and never makes one public. It is named
+  outside `%_inherit_tenancy` (D1's count), so the boot armed-check does not cover it. (2)
+  **Widening:** `epigraph_publicize_claims` and `epigraph_share_claims_with_team` are 370's bodies
+  plus one call each of `epigraph_widen_act_papers` (maintenance-owned definer, no application
+  EXECUTE; md5 precondition on 370's bodies, 55000). A group paper of the groups the act moved
+  claims out of that names one of its claims widens only when everything at the far end of its
+  edges is public (share: or the team's); then it is re-tenanted in place (publicize: public, owner
+  kept; share: owner the team) and its edges re-met with the acts' rule, or, when the target scope
+  holds a row of the same exact key, MERGED into it: every edge re-pointed (ingest markers kept)
+  and re-met, a now-parallel edge closed, 366 ingest records copied, the merged row retired under
+  `urn:epigraph:merged:<id>` through 376's `epigraph_correct_paper_doi`, metadata disagreements
+  recorded, one `paper_merges` row (new table: no application privilege; SELECT, INSERT, UPDATE
+  for maintenance). A licensed row, or one with an edge to the survivor, is kept. One
+  `paper.widened` security event per act with a candidate. Outcomes and signatures unchanged. (3)
+  `epigraph_paper_merged_into(paper)` (application EXECUTE) resolves a merged id for a caller who
+  may read both rows; `epigraph_revert_paper_merge(merge, reason)` (maintenance only, PTM01-05)
+  reverts one merge (key and its unresolved-key mark, edges, closed windows; the ingest-record
+  copies stay). Registered in
+  `tenancy_backfill`'s deferred-definer and EXECUTE registers; `paper_merges` is on
+  `rls_enforcement.rs::NO_APP_SELECT`. 370's body and undo tests now run on a database migrated
+  through 370. Pinned by `epigraph-db/tests/paper_widening_406.rs` (narrowing refused for another
+  group's claim, edge or frame and for a public claim; admitted, with its edges re-met; the act's
+  declaration bound to one transaction and paper; the edge-to-target keep;
+  a partial publicize keeps the paper private; a full publicize and a share widen it and its edges;
+  merges into a public row and a team row, the document counted once by
+  `ClaimIngestRepository::for_claim`; a licensed copy kept; the redirect for members only; the
+  revert, its refusal on a second run and the app role's lack of EXECUTE; the restated bodies; the
+  undo). Undo: `docs/runbooks/406-undo.sql` (refuses while a merge is not reverted). **Deploy
+  order:** either order (no binary reads anything 406 adds). **Applied to throwaway databases
+  only, NOT to any deployed database.**
+- **407**: `edges_decomposes_to_root_attach_guard` (backlog bf139ec8). One SECURITY INVOKER
+  `BEFORE INSERT OR UPDATE OF source_id, source_type, target_id, target_type, relationship,
+  valid_to` row trigger on `edges` (`epigraph_edges_decomposes_to_root_attach_guard()`,
+  `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC). It refuses `DCR01` (42501) an in-force
+  `decomposes_to` edge (any spelling) from a claim to a claim, INSERTED by a session that is not
+  `epigraph_bypass()`, or MOVED (an endpoint or the relationship changed) or REVIVED (out of force
+  to in force) by an UPDATE of a session that is not `epigraph_session_is_privileged_writer()` (the
+  predicate the supersede, dedup and consolidate cascades already require), when the target has no
+  in-force PUBLIC `decomposes_to` in-edge from a current PUBLIC claim other than the row itself
+  (the role rule's root test over the parents every reader sees) and the session does not write
+  the target's group by the arms the edges row security admits an INSERT with: its own write set
+  (115's `epigraph_session_writes_node`), or, on an application-role INSERT, a team its live human
+  operator writes (392's `epigraph_session_operator_teams`, the arm `edges_operator_team_insert`
+  admits, asked with class `edge_write` so that while 370's scopes are armed the agent needs a live
+  `edge_write` scope in the target's team; not credited on an UPDATE, which 392 does not grant). It
+  closes the ATTACH-TIME write of
+  the residual `claim_role.rs`'s `is_procedural!` documented: a stamped workflow root attached
+  above another group's ordinary root made that whole tree procedural for every reader. Decomposing
+  your own claim into atoms you wrote, attaching under a node with a public parent, attaching above a
+  root of a group you write, a retraction and a properties merge stay open. Not judged: existing
+  rows; a node that BECOMES a root later (its group retires, privatizes or supersedes its only
+  public parent after an outsider attached under it); an attach deeper than the role walk's
+  `ROLE_MAX_DEPTH` below its ordinary root. A world-owned public root can no longer be attached
+  above by any non-privileged session, since no session writes the world group.
+  `DCR01` is registered in `epigraph_db::refusal_codes` (`DECOMPOSES_TO_ROOT_ATTACH_REFUSED`) and
+  answered by `From<sqlx::Error>` for every caller as the authority refusal (HTTP 403);
+  `decompose_claims` skips and reports the refused atom (`REFUSED-ATTACH`) and wires the rest.
+  Pinned by `epigraph-db/tests/claim_role.rs` (the attach, re-point, revival and private-parent
+  cases on the app role), `epigraph-mcp/tests/operated_agent_team_writes_app_role.rs` (an operated
+  agent attaches above its operator's team root; one whose operator is not a member is refused),
+  `epigraph-cli/tests/decompose_claims_as_agent.rs` (the per-atom report) and
+  `epigraph-mcp/tests/claim_provenance_across_surfaces.rs` (the document walk's report). Undo:
+  `docs/runbooks/407-undo.sql`. The pre-deploy breakdown of backlog bf139ec8 is recorded on the
+  item: the measured cross-group `decomposes_to` workload is dominated by operated agents writing
+  into their operator's teams through the operator's writer membership, which the guard credits as
+  the edges row security does; a refused edge is skipped and reported by `decompose_claims` and by
+  the document walk (`refused_root_attach`). **Applied to throwaway
+  databases only, NOT to any deployed database.**
+- **408**: `webhook_secret_ciphertext` (backlog ec302794). `webhook_subscriptions` stops storing the
+  HMAC signing secret in plaintext. A guard first RAISEs (`55000`, `webhook_subscriptions has rows:
+  re-encrypt them before dropping plaintext (ec302794)`) while the table has any row, since SQL
+  cannot encrypt without the key; then `secret` is dropped (with 085's
+  `webhook_subscriptions_secret_min_len` CHECK) and `secret_ciphertext bytea`, `secret_nonce bytea`
+  and `secret_key_id text` are added, all NOT NULL, with CHECKs restating the floors
+  (ciphertext >= 48 bytes, a 32-byte secret plus the GCM tag; nonce exactly 12 bytes; key id not
+  blank). Grants, the 166 statement trigger and row security are table properties and carry over.
+  The API seals each secret with AES-256-GCM (`epigraph_crypto::encryption`) under
+  `EPIGRAPH_WEBHOOK_SECRET_KEY` / `EPIGRAPH_WEBHOOK_SECRET_KEY_ID`, the AAD binding the subscription
+  id and key id; registration answers 503 without a key, and delivery opens the secret per send and
+  delivers nothing on a missing key, another key id or other key bytes (`docs/deploy.md`, "Webhook
+  signing secrets at rest"). Pinned by `epigraph-db/tests/webhook_secret_ciphertext_408.rs` (the
+  guard against a pre-408 row, then applying once empty; the shape and floors; the undo's refusal,
+  shape and idempotence) and `epigraph-api/tests/webhook_secret_at_rest.rs` (only ciphertext at
+  rest, a delivery signature that verifies against the registered secret, nothing delivered under a
+  wrong key, key id or no key, 503 without a key). Undo: `docs/runbooks/408-undo.sql`, valid only
+  while the table is empty (it refuses otherwise; ciphertext cannot be turned back into plaintext
+  in SQL). **Deploy order:** measure `SELECT count(*) FROM webhook_subscriptions` (must be 0, or
+  re-encrypt first), set both variables, migrate, then deploy the binary. **Applied to throwaway
+  databases only, NOT to any deployed database.**
+- **410**: `custodial_frame_delete` (backlog e5afc944). Deleting a `frames` row is a custodial act.
+  158's DELETE on `frames` moves from `epigraph_maintenance` to `epigraph_frame_purger` (NOLOGIN,
+  NOSUPERUSER, NOBYPASSRLS, a member of `epigraph_maintenance` only; an existing role is checked
+  with 257's isolation arms and a fault refuses the migration), which owns exactly one definer,
+  `epigraph_custodial_delete_frames(actor uuid, frames uuid[], reason text, details jsonb) RETURNS
+  integer` (`pg_catalog, pg_temp`, EXECUTE: the maintenance role only). It refuses a non-privileged
+  session (42501), a reason outside 1..2000 characters, an empty or NULL-holding list or non-object
+  details (22023), and an actor with no live `role:platform-custodian` assignment at
+  `clock_timestamp()` (`CUS04`); then deletes the frames and writes one `platform.frames_deleted`
+  row (agent the actor; details the caller's object plus definer-set `assignment_id`, `role`,
+  `actor`, `reason`, `deleted`, `deleted_frame_ids`, `recorded_by`), in the auditor's platform
+  trail. A maintenance login's bare `DELETE FROM frames` is now refused 42501. `epigraph-operator
+  delete-frames --apply` needs `--actor <custodian>` and calls the definer. Not changed: 247's
+  DELETE on `claim_frames`, whose consumers are the duplicate un-mark (not a custodial act) and
+  `scripts/migrate_provenance_bba.py`'s `rollback` (see 410's header); the actor is a
+  caller-supplied id (123's limit). Needs a superuser migration login (42501, as 274 already does)
+  and the maintenance role (55000). `tenancy_backfill verify` re-checks the owner, the revoke, the
+  role's attributes, memberships and isolation, and a missing definer while 410 is recorded.
+  Pinned by `epigraph-db/tests/frame_delete_custodian.rs` and
+  `epigraph-cli/tests/operator_delete_frames.rs`. Undo: `docs/runbooks/410-undo.sql`. **Deploy
+  order:** install the `delete-frames` built with 410 together with it (an older binary's DELETE is
+  refused 42501 over 410; the new one finds no definer before 410; both fail closed, nothing
+  written). **Applied to throwaway databases only, NOT to any deployed database.**
+- **412**: `mass_functions_class_weight_baked` (backlog 71d09b8d, evidence-class weights at the
+  fold, shadow-first). Adds `mass_functions.class_weight_baked boolean NOT NULL DEFAULT false`
+  (catalog-only) and flags the rows whose stored masses already carry an evidence-class weight: an untyped
+  `assessment`-slot row (only `/claims/:id/assess` writes that slot), an untyped agent-less,
+  slot-less, perspective-less `discount` row (assess's input before slots; an anonymous
+  `/frames/:id/evidence` input has the same shape), and an untyped agent-less, slot-less,
+  perspective-less unlabelled row on an assess auto-frame (`research_validity`, `paper_validity_*`).
+  The fold (`edge_factor::effective_source_strength_profiled`) reads a flagged row through its untyped
+  chain (stored `source_strength`, else the unknown-type weight) whatever its `evidence_type`, so no
+  class weight of any lens tier reaches it; every clause of 412's predicate requires
+  `evidence_type IS NULL`, so no flagged row's value changes at deploy. The same release stops `build_bba_directed` multiplying the class weight into the masses
+  and has assess record the canonical `evidence_type` (with the class's served weight as
+  `source_strength`), so the fold applies the class weight once and a lens can move it; the repo's
+  upsert clears the flag when it rewrites a flagged row. The UPDATE fires 386's statement trigger,
+  which queues each flagged row's claim for a recompute that rewrites the same values. NOT flagged:
+  `ds_auto` rows written before the single-discount fix (m = c x w, typed, `source_strength` = w,
+  read c x w^2 today): the schema cannot tell them from the raw rows written since, so flagging them
+  is a separate, ruled step (the flagged arm would read them as c x w). Also NOT flagged: a TYPED
+  `assessment`-slot row (the old route never typed its row, but an earlier evidence-type backfill
+  could type an agent-owned assess row from its claim's declaration, `source_strength` left NULL);
+  it reads w x m' with m' already carrying w, and flagging it would drop it to the unknown-type
+  weight at deploy, so it stays as it is until a later ruling (count query in the migration header,
+  plan step 4). This release's evidence-type backfill leaves every untyped `assessment`-slot row and
+  every flagged row untyped. Pinned by
+  `epigraph-db/tests/class_weight_baked_migration_412.rs` (the cohorts flagged and the shapes left
+  alone; a written row unflagged; the upsert clears the flag),
+  `epigraph-engine/tests/class_weight_baked_fold.rs` (a lens change of a class weight moves an
+  unflagged row and not a flagged one; a flagged row reads bit for bit as untyped) and
+  `epigraph-api/tests/assess_class_weight_at_fold.rs` (over assess and the cache). Undo:
+  `docs/runbooks/412-undo.sql` (roll the binary back first: it selects the column). **Measure first**:
+  the per-cohort count of the rows 412 flags (query in the migration header): it sizes the lock
+  window, since ADD COLUMN holds ACCESS EXCLUSIVE on `mass_functions` through the UPDATE and the
+  386 recompute queueing it fires (`lock_timeout` only bounds acquiring it); and the count of the
+  typed `assessment`-slot cohort for the later ruling. **Deploy order:** migrate first (the binary
+  selects the column). An assessment the old binary writes between the migration and the switch is
+  untyped and unflagged (it reads as before); after the switch flag it with `UPDATE mass_functions
+  SET class_weight_baked = true WHERE slot_kind = 'assessment' AND evidence_type IS NULL AND
+  source_strength IS NULL AND NOT class_weight_baked`; do not run the evidence-type backfill from an
+  older CLI before that; and never re-run 412's full predicate after the switch (it would flag the
+  new route's untyped raw row, written when a caller sends a blank evidence type). New assessments then read `Bel = w x m` where the
+  old route read `0.5 x m'` with `m'` already carrying w, so a new assessment's belief roughly
+  doubles against an old one's on the same inputs. **Applied to throwaway databases only, NOT to any
+  deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -588,13 +588,19 @@ async fn two_callers_chain_edges_are_owned_by_whichever_caller_wrote_them(pool: 
             .expect("app-role ScopedPool");
     let plain = fixture::downgraded_pool(&pool, "epigraph_app").await;
     let first = build_scoped_test_server(plain.clone(), scoped.clone());
-    let second = build_scoped_test_server_generated_signer(plain, scoped);
+    // A second DECLARED signer: a server with none is refused every workflow
+    // mutation on stdio (backlog a37edb42).
+    let second = {
+        let signer = epigraph_crypto::AgentSigner::from_bytes(&[0xB3u8; 32]).expect("signer");
+        let embedder = epigraph_mcp::embed::McpEmbedder::new(plain.clone(), None)
+            .with_scoped_pool(scoped.clone());
+        EpiGraphMcpFull::new(plain, signer, embedder, false).with_scoped_pool(scoped)
+    };
     let first_agent = first.server_agent_id().await.expect("agent");
     let second_agent = second.server_agent_id().await.expect("agent");
     assert_ne!(first_agent, second_agent, "two different callers");
-    // The first caller submitted the row; the second, a server with no
-    // declared signer identity, is admitted over it with a WARN (ownership
-    // is undecidable for it). The chain edges below are the point.
+    // Each caller is admitted as the row's submitter when it writes (the
+    // record is moved between them). The chain edges below are the point.
     submitted_by(&pool, &wf, &first).await;
 
     async fn add(server: &EpiGraphMcpFull, name: &str, text: &str, position: Option<u32>) -> Uuid {
@@ -613,6 +619,7 @@ async fn two_callers_chain_edges_are_owned_by_whichever_caller_wrote_them(pool: 
         parse_uuid_field(&first_text(&r), "step_claim_id")
     }
     let a = add(&first, &wf.name, "by the first caller", None).await;
+    submitted_by(&pool, &wf, &second).await;
     let b = add(&second, &wf.name, "by the second caller", None).await;
 
     let first_group = personal_group_of(&pool, first_agent).await;

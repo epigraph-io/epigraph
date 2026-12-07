@@ -69,7 +69,7 @@ use epigraph_service::alternative_sets::{
     SuggestAlternativeSetsParams, SuggestAlternativeSetsResponse,
 };
 use epigraph_service::claims_read::{
-    QueryUndecomposedClaimsParams, UndecomposedClaimResponse, VerifyResponse,
+    QueryUndecomposedClaimsParams, UndecomposedClaimResponse, VerifyClaimReport,
 };
 use epigraph_service::errors::{HttpClass, ServiceError};
 use epigraph_service::ingest::{
@@ -218,7 +218,7 @@ pub async fn verify_claim(
     State(state): State<AppState>,
     auth_ctx: Option<Extension<AuthContext>>,
     Path(claim_id): Path<String>,
-) -> Result<Json<VerifyResponse>, ApiError> {
+) -> Result<Json<VerifyClaimReport>, ApiError> {
     require_claims_read(auth_ctx, "verify_claim")?;
     let id = epigraph_service::errors::parse_uuid(&claim_id).map_err(from_service)?;
     let mut read = super::open_scoped_read(&state, &viewer, "verify_claim").await?;

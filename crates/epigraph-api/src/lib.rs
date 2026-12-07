@@ -156,6 +156,22 @@ pub fn test_webhook_egress() -> epigraph_jobs::egress::EgressGuard {
     ))
 }
 
+/// The key id of [`test_webhook_secret_key`].
+pub const TEST_WEBHOOK_SECRET_KEY_ID: &str = "test-webhook-key";
+
+/// The webhook secret key every `build_app_for_tests*` router carries, as a
+/// server started with `EPIGRAPH_WEBHOOK_SECRET_KEY` and
+/// `EPIGRAPH_WEBHOOK_SECRET_KEY_ID` does (migration 408). A fixed, public test
+/// key: it seals only test data. A router built without it refuses
+/// `POST /api/v1/webhooks` with 503, which is what the server does with no key.
+#[must_use]
+pub fn test_webhook_secret_key() -> std::sync::Arc<routes::webhooks::WebhookSecretKey> {
+    std::sync::Arc::new(
+        routes::webhooks::WebhookSecretKey::new([0x5Au8; 32], TEST_WEBHOOK_SECRET_KEY_ID)
+            .expect("the test key id is not blank"),
+    )
+}
+
 /// [`build_app_for_tests`] with a caller-chosen webhook-registration guard.
 #[cfg(feature = "db")]
 pub async fn build_app_for_tests_with_webhook_egress(
@@ -175,7 +191,7 @@ pub async fn build_app_for_tests_with_webhook_egress(
     let state =
         crate::state::AppState::with_scoped_pool(scoped, crate::state::ApiConfig::default())
             .with_webhook_egress(webhook_egress);
-    Ok(crate::routes::create_router(state))
+    Ok(crate::routes::create_router(state).layer(axum::Extension(test_webhook_secret_key())))
 }
 
 /// [`build_app_for_tests`] with the ADMINISTRATIVE CASCADE enabled (migration
@@ -207,7 +223,7 @@ pub async fn build_app_for_tests_with_admin_cascade(
     )
     .with_webhook_egress(test_webhook_egress())
     .with_admin_cascade(true);
-    Ok(crate::routes::create_router(state))
+    Ok(crate::routes::create_router(state).layer(axum::Extension(test_webhook_secret_key())))
 }
 
 /// [`build_app_for_tests`] with BP apply switched ON
@@ -232,7 +248,7 @@ pub async fn build_app_for_tests_with_bp_apply(
         crate::state::AppState::with_scoped_pool(scoped, crate::state::ApiConfig::default())
             .with_webhook_egress(test_webhook_egress())
             .with_bp_apply(crate::state::BpApply::On);
-    Ok(crate::routes::create_router(state))
+    Ok(crate::routes::create_router(state).layer(axum::Extension(test_webhook_secret_key())))
 }
 
 /// [`build_app_for_tests`] with the API's edge signing key attached (ruling
@@ -257,7 +273,7 @@ pub async fn build_app_for_tests_with_edge_signer(
         crate::state::AppState::with_scoped_pool(scoped, crate::state::ApiConfig::default())
             .with_webhook_egress(test_webhook_egress())
             .with_edge_signer(Some(std::sync::Arc::new(edge_signer)));
-    Ok(crate::routes::create_router(state))
+    Ok(crate::routes::create_router(state).layer(axum::Extension(test_webhook_secret_key())))
 }
 
 #[cfg(test)]

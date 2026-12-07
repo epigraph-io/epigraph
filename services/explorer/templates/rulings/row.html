@@ -1,0 +1,14 @@
+<li class="docket-item">
+  <p class="docket-item__head"><span class="status-badge status-badge--{{ r.status.class }}">{{ r.status.word }}</span> <a href="{{ r.url }}">{{ r.content }}</a></p>
+  {%- if let Some(q) = r.question %}
+  <p class="docket-item__question">{{ q }}</p>
+  {%- else %}
+  <p class="small muted">No dossier.</p>
+  {%- endif %}
+  <p class="small muted">
+    {%- for l in r.labels %}<span class="label-chip">{{ l }}</span> {% endfor -%}
+    · filed {{ r.created }}
+    {%- if let Some(c) = r.choice %} · ruled <strong>{{ c }}</strong> on {{ r.ruled }}{% endif %}
+    {%- if r.ruling_count > 1 %} · {{ r.ruling_count }} rulings{% endif %}
+  </p>
+</li>

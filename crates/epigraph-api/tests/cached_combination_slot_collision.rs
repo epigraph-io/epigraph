@@ -28,7 +28,10 @@
 //! folded, each discounted at the reliability `effective_source_strength`
 //! gives the stored row. A row with no `evidence_type` keeps its stored
 //! `source_strength`. That is 1.0 for an `/evidence` input submitted at
-//! reliability 1.0. The `/assess` input stores none, so it falls back to 0.5.
+//! reliability 1.0. The `/assess` input is typed with its evidence class and
+//! its masses carry no class weight (backlog 71d09b8d), so its reliability is
+//! what the fold's own `effective_source_strength_profiled` gives that stored
+//! row under the served profile (the class weight, applied once).
 //!
 //! Its own binary because `/assess` reads `calibration.toml` relative to the
 //! working directory, so this test moves the process to the workspace root
@@ -48,14 +51,13 @@ use std::net::SocketAddr;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use epigraph_db::MassFunctionRepository;
+use epigraph_engine::belief_profile::BeliefProfile;
 use epigraph_engine::belief_query;
 use epigraph_engine::edge_factor::{
-    preview_claim_belief_on_frame, recompute_claim_belief_on_frame,
+    effective_source_strength_profiled, preview_claim_belief_on_frame,
+    recompute_claim_belief_on_frame,
 };
-
-/// `effective_source_strength`'s fallback for a row with neither an
-/// `evidence_type` nor a stored `source_strength`: the `/assess` input.
-const UNTYPED_FALLBACK_RELIABILITY: f64 = 0.5;
 
 /// The masses every `/evidence` submission below uses, at reliability 1.0.
 fn agent_masses() -> Value {
@@ -219,6 +221,29 @@ impl World {
         assert_eq!(status, 201, "POST evidence as {agent:?}: {body}");
     }
 
+    /// The reliability the fold gives the `/assess` input: its stored row (the
+    /// one typed row of the pair; an `/evidence` input here is untyped) read
+    /// through `effective_source_strength_profiled` under the served profile.
+    async fn assess_reliability(&self) -> f64 {
+        let viewer = fixture::public_viewer(&self.pool).await;
+        let rows = MassFunctionRepository::get_for_claim_frame(
+            &self.pool, &viewer, self.claim, self.frame,
+        )
+        .await
+        .expect("read the pair's rows");
+        let typed: Vec<_> = rows.iter().filter(|r| r.evidence_type.is_some()).collect();
+        assert_eq!(
+            typed.len(),
+            1,
+            "PREMISE: exactly one typed row, the /assess input: {rows:?}"
+        );
+        assert!(
+            !typed[0].class_weight_baked,
+            "PREMISE: a row written now carries no baked class weight"
+        );
+        effective_source_strength_profiled(typed[0], BeliefProfile::served())
+    }
+
     /// Every fold reader's BetP(TRUE) for the pair, after a recompute that
     /// writes the claim cache. Panics if a reader sees no BBA: that is the
     /// erased-input failure itself.
@@ -293,11 +318,9 @@ fn expected_betp(inputs: &[(&Value, f64)]) -> f64 {
 async fn a_lone_assess_input_is_folded_once(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) {
     let w = world(pool_opts, conn_opts, "lone-assess").await;
     let assess_bba = w.assess().await;
-    w.assert_folds_to(
-        expected_betp(&[(&assess_bba, UNTYPED_FALLBACK_RELIABILITY)]),
-        "lone /assess",
-    )
-    .await;
+    let r = w.assess_reliability().await;
+    w.assert_folds_to(expected_betp(&[(&assess_bba, r)]), "lone /assess")
+        .await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -309,11 +332,9 @@ async fn an_assess_input_then_an_agent_input_are_each_folded_once(
     let agent = seed_agent(&w.pool).await;
     let assess_bba = w.assess().await;
     w.submit(Some(agent)).await;
+    let r = w.assess_reliability().await;
     w.assert_folds_to(
-        expected_betp(&[
-            (&agent_masses(), 1.0),
-            (&assess_bba, UNTYPED_FALLBACK_RELIABILITY),
-        ]),
+        expected_betp(&[(&agent_masses(), 1.0), (&assess_bba, r)]),
         "/assess, then an agent's /evidence",
     )
     .await;
@@ -328,11 +349,9 @@ async fn an_agent_input_then_an_assess_input_are_each_folded_once(
     let agent = seed_agent(&w.pool).await;
     w.submit(Some(agent)).await;
     let assess_bba = w.assess().await;
+    let r = w.assess_reliability().await;
     w.assert_folds_to(
-        expected_betp(&[
-            (&agent_masses(), 1.0),
-            (&assess_bba, UNTYPED_FALLBACK_RELIABILITY),
-        ]),
+        expected_betp(&[(&agent_masses(), 1.0), (&assess_bba, r)]),
         "an agent's /evidence, then /assess",
     )
     .await;

@@ -19,11 +19,12 @@ privileged role's reach comes from policy ARMS (section 3), not an attribute.
 |---|---|
 | the migrating login (`<migrator>`) | Provisioned by the deployment, not by a migration. Owns most tables and the invoker helpers. |
 | `epigraph_app` | The application DSN (`epigraph-api`, `epigraph-mcp`). Meets every policy, including the elevation arms (section 6). |
-| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 317 of the 322 SECURITY DEFINER functions. |
+| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 322 of the 328 SECURITY DEFINER functions. |
 | `epigraph_seed` | Test and seeding harnesses only. An explicit member (a superuser alone does not count, migration 216) may insert an undeclared row, which the require-tenancy triggers then stamp into the seed group instead of refusing; `epigraph_session_is_seed()` is the check. |
 | `epigraph_identity_attestor` | The host's agent-identity registrar (161). Its one privilege is EXECUTE on `epigraph_register_agent_identity`. |
 | `epigraph_bba_guard_owner` | Owns only `epigraph_mf_guard_grant`, `epigraph_mf_guard_consume` and `epigraph_mf_purge_granted` (251), so no maintenance login can forge the retracted-BBA purge ledger. |
 | `epigraph_operator_link_retirer` | Owns only `epigraph_retire_operator_link` (257), so a link is retired through the audited verb alone. A member of `epigraph_maintenance`. |
+| `epigraph_frame_purger` | Owns only `epigraph_custodial_delete_frames` (410) and alone holds DELETE on `frames` beside the application role, so the maintenance DSN deletes a frame only for a named live `role:platform-custodian`, with a `platform.frames_deleted` audit row. A member of `epigraph_maintenance`. |
 | (not database roles) | Group membership roles (admin, writer, reader in `group_memberships`) and platform roles (`role:platform-custodian`, `role:auditor` in `platform_roles`, held through `role_assignments`) are rows. |
 
 ## 2. Who the session is: the stamped settings
@@ -87,10 +88,10 @@ What keeps that safe, all visible in the snapshot:
 * no SECURITY DEFINER is executable by PUBLIC (`public_execute=false` on every
   definer row); each is granted by name (`grant | function |`);
 * every definer pins its search path (the `config=` field), pg_temp last;
-* the 5 definers NOT owned by `epigraph_maintenance` are the three purge
-  ledger functions and the link retirer (section 1), kept out of every
-  maintenance login's reach, and `epigraph_prune_telemetry_events` (owned by
-  the migrating login), which refuses all but a maintenance session.
+* the 6 definers NOT owned by `epigraph_maintenance` are the three purge
+  ledger functions, the link retirer and the frame purger (section 1), out
+  of every maintenance login's reach, and `epigraph_prune_telemetry_events`
+  (owned by the migrating login), which refuses all but a maintenance session.
 
 ## 5. Write authority on claims (`trigger | claims |`, `policy | claims |`)
 

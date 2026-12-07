@@ -629,33 +629,41 @@ async fn c_a_maintenance_session_without_a_grant_cannot_delete_a_retracted_bba(p
 
 /// (c2) The FRAME cascade (`mass_functions_frame_id_fkey ON DELETE CASCADE`,
 /// SPEC §7.3 H10's second delete path): a NOSUPERUSER maintenance session's
-/// `DELETE FROM frames` over a frame holding a retracted BBA, with no purge
-/// first, is refused SR09, and the frame and both its BBAs survive. A control
-/// frame holding only a live BBA deletes cleanly on the same session first,
-/// so the refusal is the retracted row's and not another FK's.
+/// frame delete over a frame holding a retracted BBA, with no purge first, is
+/// refused SR09, and the frame and both its BBAs survive. A control frame
+/// holding only a live BBA deletes cleanly on the same session first, so the
+/// refusal is the retracted row's and not another FK's. Since migration 410
+/// the maintenance role deletes a frame only through the custodial definer
+/// `epigraph_custodial_delete_frames`, so both deletes go through it, for a
+/// live custodian.
 #[sqlx::test(migrations = "../../migrations")]
 async fn c2_a_frame_delete_that_cascades_onto_a_retracted_bba_is_refused(pool: PgPool) {
     let w = world(&pool).await;
     let control_frame = frame(&pool).await;
     let control_bba = bba(&pool, w.claim, control_frame, w.writer, None).await;
+    let (custodian, _) = fixture::seed_human_operator(&pool, "h10-custodian").await;
+    fixture::make_custodian(&pool, custodian).await;
     let m = maintenance(&pool).await;
+    let delete_frame = |f: Uuid| {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT public.epigraph_custodial_delete_frames($1, ARRAY[$2]::uuid[], \
+                    'h10 c2', '{}'::jsonb)",
+        )
+        .bind(custodian)
+        .bind(f)
+    };
 
-    let n = sqlx::query("DELETE FROM frames WHERE id = $1")
-        .bind(control_frame)
-        .execute(&m)
+    let n = delete_frame(control_frame)
+        .fetch_one(&m)
         .await
-        .expect("control: a frame holding only a live BBA deletes")
-        .rows_affected();
+        .expect("control: a frame holding only a live BBA deletes");
     assert_eq!(n, 1, "control: the frame delete takes its frame");
     assert!(
         !exists(&pool, "mass_functions", control_bba).await,
         "control: the frame's live BBA goes with it (ON DELETE CASCADE)"
     );
 
-    let r = sqlx::query("DELETE FROM frames WHERE id = $1")
-        .bind(w.frame)
-        .execute(&m)
-        .await;
+    let r = delete_frame(w.frame).fetch_one(&m).await;
     assert_sr09(
         refusal(r, "a frame delete cascading onto a retracted BBA"),
         "(c2)",

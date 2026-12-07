@@ -143,7 +143,7 @@ pub async fn compound_own_rows<'e, E: sqlx::PgExecutor<'e>>(
             r#"
             SELECT mf.id, mf.claim_id, mf.frame_id, mf.source_agent_id, mf.perspective_id,
                    mf.slot_kind, mf.slot_id, mf.masses, mf.conflict_k, mf.combination_method, mf.source_strength,
-                   mf.evidence_type, mf.locality_tag, mf.evidence_id, mf.created_at,
+                   mf.evidence_type, mf.locality_tag, mf.evidence_id, mf.class_weight_baked, mf.created_at,
                    f.name AS frame_name,
                    f.hypotheses AS frame_hypotheses,
                    cf.hypothesis_index,

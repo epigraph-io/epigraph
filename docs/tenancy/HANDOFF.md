@@ -289,6 +289,9 @@ anything added in 0.8.1–0.8.6 without confirming prod's patch version.
   `viewer_route_table_lint.rs`'s registers.) It is **NOT** closed for the
   communities migration 068 already projected — `communities` has no creator
   column to derive one from — so **still open for PR-18** for those.
+  **ACCEPTED 2026-12-06** (operator ruling d21a8533): those legacy groups stay
+  admin-less and the PR-18 backfill is withdrawn; migration 159 closed their
+  first-joiner bootstrap. See `progress.json` F-PR12-community-groups-still-have-no-admin.
   Original description follows.
   Migration 068 projects members as `reader` and leaves
   `groups.created_by_agent_id` NULL (`communities` has no creator column to

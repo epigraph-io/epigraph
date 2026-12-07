@@ -297,6 +297,7 @@ async fn preflight_write_authority(
     crate::tools::ingest_authors::preflight_document_authors(
         &mut tx,
         viewer,
+        crate::tools::ingest_authors::author_scope(decl)?,
         &source.authors,
         agent_id,
         paper.exists.then_some(paper.id),
@@ -1364,6 +1365,74 @@ fn is_rls_refusal(e: &epigraph_db::DbError) -> bool {
     )
 }
 
+/// Whether a plan edge is a claim-to-claim `decomposes_to`, the one edge the
+/// database's root-attach guard judges (migration 407, `DCR01`).
+fn is_claim_decomposition(relationship: &str, source_type: &str, target_type: &str) -> bool {
+    relationship.eq_ignore_ascii_case("decomposes_to")
+        && source_type == "claim"
+        && target_type == "claim"
+}
+
+/// Write one plan `decomposes_to` edge, or answer `None` when the database
+/// refuses it as an attach above another group's ROOT (migration 407,
+/// `DCR01`).
+///
+/// # Why the walk skips it instead of failing
+///
+/// A document's atom converges by content onto ANY existing row with its
+/// `content_hash`, so a document repeating a claim someone filed on its own
+/// (a standalone claim: no public parent) resolves to that claim, and the
+/// walk's `paragraph -decomposes_to-> claim` edge would attach above a root.
+/// When the claim's group is one this agent does not write, the guard is
+/// right to refuse that edge: it would change what the other group's tree is
+/// for every reader. Propagating the refusal aborted the WHOLE document for
+/// one converged atom (no papers row, no claims, no edges). The narrower
+/// outcome keeps both rules: the edge is not written, the claim stays the
+/// root it was, and the paper still `asserts` it and records this ingest of
+/// it (written before this step). `decompose_claims` skips such an atom the
+/// same way.
+///
+/// # Why a SAVEPOINT
+///
+/// As [`label_resolved_claim`]: without its own savepoint the refused INSERT
+/// would abort the walk's transaction and its COMMIT would roll everything
+/// back. Only DCR01 is swallowed; every other error fails the document.
+async fn write_decomposition_edge(
+    conn: &mut sqlx::PgConnection,
+    key: Option<epigraph_db::repos::EdgeSigningKey<'_>>,
+    source_id: Uuid,
+    target_id: Uuid,
+    relationship: &str,
+    properties: serde_json::Value,
+) -> Result<Option<(epigraph_db::EdgeRow, bool)>, McpError> {
+    use sqlx::Acquire;
+    let mut sp = conn.begin().await.map_err(internal_error)?;
+    match EdgeRepository::create_if_absent_including_retracted_signed_conn(
+        &mut sp,
+        key,
+        source_id,
+        "claim",
+        target_id,
+        "claim",
+        relationship,
+        Some(properties),
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(written) => {
+            sp.commit().await.map_err(internal_error)?;
+            Ok(Some(written))
+        }
+        Err(e) if e.is_decomposes_to_root_attach_refusal() => {
+            sp.rollback().await.map_err(internal_error)?;
+            Ok(None)
+        }
+        Err(e) => Err(internal_error(e)),
+    }
+}
+
 /// One plan edge the walk wrote, carried out of the walk's transaction so its
 /// DS factor can be wired post-commit on a transaction of its own.
 struct PlanEdgeForDs {
@@ -1556,6 +1625,7 @@ async fn ingest_document_walk_reporting(
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
+        refused_root_attach: walk.refused_root_attach,
     })?;
     Ok((result, tenancy))
 }
@@ -1627,6 +1697,9 @@ struct DocumentWalk {
     /// The paper already recorded another source digest
     /// ([`record_source_digest`]).
     source_digest_mismatch: Option<SourceDigestMismatch>,
+    /// Plan `decomposes_to` edges the database refused and the walk skipped
+    /// ([`write_decomposition_edge`]).
+    refused_root_attach: Vec<RefusedRootAttach>,
 }
 
 /// The BLAKE3 (plain, unkeyed, lowercase hex) of a Tier-1 extraction's exact
@@ -1864,7 +1937,9 @@ async fn walk_document(
     // An author with an `agent_id` IS that existing agent (backlog 94cc12db).
     // Every other author gets a deterministic ed25519 keypair via
     // `did_key_for_author` — same name maps to the same agent across papers,
-    // which is how co-authorship lights up in the graph — and is never
+    // which is how co-authorship lights up in the graph; a team or private
+    // ingest uses its owning group's own node for the name instead, so the
+    // name is never a world-readable row (migration 405) — and is never
     // attached to another agent that merely shares the name (those are
     // reported as `candidates`; see `tools::ingest_authors`). Affiliations and roles are
     // not yet first-class on Agent and remain in the extraction JSON
@@ -1937,6 +2012,7 @@ async fn walk_document(
     let resolved = crate::tools::ingest_authors::resolve_document_authors(
         &mut tx,
         viewer,
+        crate::tools::ingest_authors::author_scope(decl)?,
         authors,
         agent_id,
         paper_id,
@@ -2301,6 +2377,9 @@ async fn walk_document(
     // ── 5. Plan edges (decomposes_to / section_follows / supports / authored placeholders) ──
     let mut relationships_created = 0_usize;
     let mut wired_edges: Vec<PlanEdgeForDs> = Vec::new();
+    // `decomposes_to` edges the database refused onto a converged claim that
+    // is another group's root (DCR01); skipped, the rest is written.
+    let mut refused_root_attach: Vec<RefusedRootAttach> = Vec::new();
     for edge in &plan.edges {
         // An edge to or from a claim this walk does not write (a spine walk's
         // atoms) is not written either.
@@ -2354,6 +2433,35 @@ async fn walk_document(
                     Some(edge.properties.clone()),
                 )
                 .await
+                .map_err(internal_error)?
+            } else if is_claim_decomposition(&edge.relationship, &src_type, &edge.target_type) {
+                match write_decomposition_edge(
+                    &mut tx,
+                    edge_key,
+                    src,
+                    tgt,
+                    &edge.relationship,
+                    epigraph_db::without_ingest_marker(edge.properties.clone()),
+                )
+                .await?
+                {
+                    Some(written) => written,
+                    None => {
+                        tracing::warn!(
+                            target: "tenancy.scoped_write",
+                            source_id = %src,
+                            target_id = %tgt,
+                            "ingest converged on a claim that is the root of a tree in a group \
+                             this agent does not write; its decomposes_to edge was refused \
+                             (DCR01) and skipped, the rest of the document was written"
+                        );
+                        refused_root_attach.push(RefusedRootAttach {
+                            source_id: src.to_string(),
+                            target_id: tgt.to_string(),
+                        });
+                        continue;
+                    }
+                }
             } else {
                 EdgeRepository::create_if_absent_including_retracted_signed_conn(
                     &mut tx,
@@ -2368,8 +2476,8 @@ async fn walk_document(
                     None,
                 )
                 .await
-            }
-            .map_err(internal_error)?;
+                .map_err(internal_error)?
+            };
         relationships_created += usize::from(was_created);
 
         // The edge's DS factor is wired AFTER the walk commits (step 6), on its
@@ -2548,6 +2656,7 @@ async fn walk_document(
         claims_missing_bba,
         atom_bbas_backfilled,
         source_digest_mismatch,
+        refused_root_attach,
     })
 }
 
@@ -3157,6 +3266,7 @@ async fn spine_walk(
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.paragraphs_new == 0 && walk.paragraphs_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
+        refused_root_attach: walk.refused_root_attach,
     })
 }
 

@@ -1435,3 +1435,528 @@ async fn spine_counts_only_the_leaves_the_viewer_can_see(pool: PgPool) {
         ClaimRole::Compound { spine: false }
     );
 }
+
+// ── (8) no decomposes_to edge attaches above another group's root ──────────
+
+/// A claim authored by `author`, PUBLIC and owned by `group` (the shape the
+/// claim-create path gives a public claim: the writer's own group, not the
+/// memberless world group), with `properties`.
+async fn public_claim_of(
+    pool: &PgPool,
+    author: Uuid,
+    group: Uuid,
+    what: &str,
+    properties: serde_json::Value,
+) -> Uuid {
+    let content = format!("{what} {}", Uuid::new_v4());
+    sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             properties, visibility, owner_group_id) \
+         VALUES ($1, sha256($1::bytea), 0.5, $2, true, $3, 'public', $4) RETURNING id",
+    )
+    .bind(&content)
+    .bind(author)
+    .bind(properties)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("seed a group-owned public claim")
+}
+
+/// [`public_claim_of`] with no properties.
+async fn owned(pool: &PgPool, author: Uuid, group: Uuid, what: &str) -> Uuid {
+    public_claim_of(pool, author, group, what, serde_json::json!({})).await
+}
+
+/// `writer` inserts `parent -relationship-> child` on an `epigraph_app`
+/// session stamped exactly as `ScopedPool::begin_as` stamps one (read set,
+/// writable set, principal), through row security and every edges trigger.
+/// The statement's own result, so a refusal is the database's error.
+async fn app_edge(
+    pool: &PgPool,
+    writer: Uuid,
+    parent: Uuid,
+    child: Uuid,
+    relationship: &'static str,
+) -> Result<Uuid, sqlx::Error> {
+    let v = Viewer::resolve(pool, writer).await.expect("resolve writer");
+    let csv = |ids: &[Uuid]| {
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let groups = csv(v.group_bind().expect("a scoped viewer"));
+    let writable = csv(v.writable_groups());
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        let got = async {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            sqlx::query(
+                "SELECT set_config('epigraph.group_ids', $1, true), \
+                        set_config('epigraph.writable_group_ids', $2, true), \
+                        set_config('epigraph.principal_id', $3, true)",
+            )
+            .bind(&groups)
+            .bind(&writable)
+            .bind(writer.to_string())
+            .execute(&mut *tx)
+            .await?;
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+                 VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
+            )
+            .bind(parent)
+            .bind(child)
+            .bind(relationship)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(id)
+        }
+        .await;
+        (conn, got)
+    })
+    .await
+}
+
+/// [`app_edge`] for `decomposes_to`.
+async fn app_decomposes_to(
+    pool: &PgPool,
+    writer: Uuid,
+    parent: Uuid,
+    child: Uuid,
+) -> Result<Uuid, sqlx::Error> {
+    app_edge(pool, writer, parent, child, "decomposes_to").await
+}
+
+/// The guard's refusal, as the database raises it and as every caller reads
+/// it: `DCR01: ` under SQLSTATE 42501, which `From<sqlx::Error>` answers as
+/// the caller's authority refusal (HTTP 403) with the database's words.
+#[track_caller]
+fn assert_root_attach_refused(got: Result<Uuid, sqlx::Error>, what: &str) {
+    let err = got.expect_err(what);
+    let db = err
+        .as_database_error()
+        .unwrap_or_else(|| panic!("{what}: {err}"));
+    assert_eq!(db.code().as_deref(), Some("42501"), "{what}: {err}");
+    assert!(db.message().starts_with("DCR01: "), "{what}: {err}");
+    let converted = epigraph_db::DbError::from(err);
+    assert!(
+        converted.is_decomposes_to_root_attach_refusal(),
+        "{what}: {converted:?}"
+    );
+    assert!(
+        matches!(
+            converted,
+            epigraph_db::DbError::Refused {
+                kind: epigraph_db::RefusalKind::Authority,
+                ..
+            }
+        ),
+        "{what}: {converted:?}"
+    );
+}
+
+/// The residual the procedural rule could not tell apart (module doc of
+/// `claim_role`, `is_procedural!`): a claim stamped as a workflow root,
+/// attached by `decomposes_to` ABOVE another group's ordinary ROOT, leaves
+/// itself the only root of that tree, so the whole tree would read
+/// procedural for every reader. Migration 407 refuses the attach in the
+/// database: G's writer cannot give H's root an in-edge, so H's tree keeps
+/// its roles; H's own writer can (case 2), and attaching under a node that
+/// already has a parent stays open (case 3).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stamped_claim_cannot_attach_above_another_groups_root(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let s = seed(&pool).await;
+    let (g_writer, g) = fixture::seed_agent_with_group(&pool, "claim-role-g").await;
+    let (h_writer, h) = fixture::seed_agent_with_group(&pool, "claim-role-h").await;
+
+    // H's ordinary tree: root -> leaf.
+    let root = owned(&pool, h_writer, h, "H's ordinary root").await;
+    let leaf = owned(&pool, h_writer, h, "H's leaf").await;
+    decomposes_to(&pool, root, leaf).await;
+    // G's claim carrying the procedural stamp (a workflow thesis authored by
+    // the registered workflow-ingest agent).
+    let stamped = public_claim_of(
+        &pool,
+        s.agent,
+        g,
+        "G's stamped workflow thesis",
+        serde_json::json!({"level": 0, "source_type": "workflow"}),
+    )
+    .await;
+
+    // (1) G's writer may not attach its stamped claim above H's root.
+    assert_root_attach_refused(
+        app_decomposes_to(&pool, g_writer, stamped, root).await,
+        "a writer of G attaching above H's root",
+    );
+    let got = roles(&pool, &viewer, &[root, leaf, stamped]).await;
+    assert_eq!(
+        got[&root],
+        ClaimRole::Compound { spine: false },
+        "H's tree keeps its roles"
+    );
+    assert_eq!(got[&leaf], ClaimRole::Atom);
+    let in_edges: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM edges WHERE target_id = $1 AND source_id = $2")
+            .bind(root)
+            .bind(stamped)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(in_edges, 0, "nothing was written");
+
+    // (2) H's own writer may: it writes the root's group.
+    app_decomposes_to(&pool, h_writer, stamped, root)
+        .await
+        .expect("a writer of H attaches above its own root");
+    // Calibration: this is the attach that makes H's tree procedural, so the
+    // refusal in (1) is the guard, not a shape the rule ignores.
+    let got = roles(&pool, &viewer, &[root, leaf]).await;
+    assert_eq!(got[&root], ClaimRole::Procedural);
+    assert_eq!(got[&leaf], ClaimRole::Procedural);
+}
+
+/// Case 3: what the guard leaves open. A writer decomposing its OWN claim
+/// into atoms it just wrote (the decompose and ingest shape), and any writer
+/// attaching under a node that already has an in-force parent (the target is
+/// no root, so the attach adds a root above it and the node stays under its
+/// ordinary root: `a_node_under_an_ordinary_root_is_not_procedural...`).
+/// A parent that is SUPERSEDED does not count as a parent, the same root
+/// test the role rule uses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn decomposing_your_own_claim_and_attaching_under_a_non_root_still_work(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let s = seed(&pool).await;
+    let (g_writer, g) = fixture::seed_agent_with_group(&pool, "claim-role-g").await;
+    let (h_writer, h) = fixture::seed_agent_with_group(&pool, "claim-role-h").await;
+
+    // G decomposes its own claim into two new atoms of its own.
+    let parent = owned(&pool, g_writer, g, "G's compound").await;
+    let a1 = owned(&pool, g_writer, g, "G's atom 1").await;
+    let a2 = owned(&pool, g_writer, g, "G's atom 2").await;
+    for atom in [a1, a2] {
+        app_decomposes_to(&pool, g_writer, parent, atom)
+            .await
+            .expect("decomposing your own claim into your own atoms");
+    }
+    let got = roles(&pool, &viewer, &[parent, a1, a2]).await;
+    assert_eq!(got[&parent], ClaimRole::Compound { spine: false });
+    assert_eq!(got[&a1], ClaimRole::Atom);
+    assert_eq!(got[&a2], ClaimRole::Atom);
+
+    // H's tree root -> mid -> leaf; G attaches its compound under H's MID
+    // node (no root: it has an in-force parent).
+    let root = owned(&pool, h_writer, h, "H's root").await;
+    let mid = owned(&pool, h_writer, h, "H's mid").await;
+    let leaf = owned(&pool, h_writer, h, "H's leaf").await;
+    decomposes_to(&pool, root, mid).await;
+    decomposes_to(&pool, mid, leaf).await;
+    let stamped = public_claim_of(
+        &pool,
+        s.agent,
+        g,
+        "G's stamped workflow thesis",
+        serde_json::json!({"level": 0, "source_type": "workflow"}),
+    )
+    .await;
+    app_decomposes_to(&pool, g_writer, stamped, mid)
+        .await
+        .expect("attaching under a node that already has a parent");
+    let got = roles(&pool, &viewer, &[mid, leaf]).await;
+    assert_eq!(
+        got[&mid],
+        ClaimRole::Compound { spine: false },
+        "the node stays under its ordinary root"
+    );
+    assert_eq!(got[&leaf], ClaimRole::Atom);
+
+    // A node whose only parent is superseded IS a root again, for the guard
+    // as for the roles: G may not attach above it.
+    let old_root = owned(&pool, h_writer, h, "H's old root").await;
+    let orphan = owned(&pool, h_writer, h, "H's orphaned node").await;
+    decomposes_to(&pool, old_root, orphan).await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(old_root)
+        .execute(&pool)
+        .await
+        .expect("supersede the old root");
+    assert_root_attach_refused(
+        app_decomposes_to(&pool, g_writer, stamped, orphan).await,
+        "a superseded parent does not make the node a non-root",
+    );
+    // A retired in-edge does not either.
+    let retired_from = owned(&pool, h_writer, h, "H's retired parent").await;
+    let under_retired = owned(&pool, h_writer, h, "H's node").await;
+    edge(&pool, retired_from, under_retired, "decomposes_to", true).await;
+    assert_root_attach_refused(
+        app_decomposes_to(&pool, g_writer, stamped, under_retired).await,
+        "a retired in-edge does not make the node a non-root",
+    );
+    // Other relationships onto H's root are not this guard's.
+    app_edge(&pool, g_writer, stamped, root, "supports")
+        .await
+        .expect("a supports edge onto another group's root is not refused");
+}
+
+/// Case 5: `decompose_claims` POSTs each atom with `if_not_exists`, so an
+/// atom whose text the parent's author already has dedups onto that EXISTING
+/// claim, which can be a standalone root. The runner's edge onto it links
+/// when the runner writes that claim's group, and is refused with the coded
+/// error when it does not (`decompose_claims` reports that atom and skips it:
+/// `epigraph-cli/tests/decompose_claims_as_agent.rs`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_atom_deduped_onto_an_existing_standalone_links_only_for_a_writer_of_its_group(
+    pool: PgPool,
+) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let (runner, runner_group) = fixture::seed_agent_with_group(&pool, "claim-role-runner").await;
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "claim-role-author").await;
+
+    let parent = owned(&pool, author, runner_group, "the compound").await;
+    // Standalone claims of the parent's author: one in a group the runner
+    // writes, one in the author's own group, which it does not.
+    let writable = owned(&pool, author, runner_group, "an existing atom").await;
+    let foreign = owned(&pool, author, author_group, "another existing atom").await;
+    let got = roles(&pool, &viewer, &[writable, foreign]).await;
+    assert_eq!(got[&writable], ClaimRole::Standalone);
+    assert_eq!(got[&foreign], ClaimRole::Standalone);
+
+    app_decomposes_to(&pool, runner, parent, writable)
+        .await
+        .expect("the runner writes the deduped claim's group");
+    assert_root_attach_refused(
+        app_decomposes_to(&pool, runner, parent, foreign).await,
+        "the runner does not write the deduped claim's group",
+    );
+    // The author's group's own writer links it.
+    app_decomposes_to(&pool, author, parent, foreign)
+        .await
+        .expect("a writer of the deduped claim's group");
+    let got = roles(&pool, &viewer, &[parent, writable, foreign]).await;
+    assert_eq!(got[&parent], ClaimRole::Compound { spine: false });
+    assert_eq!(got[&writable], ClaimRole::Atom);
+    assert_eq!(got[&foreign], ClaimRole::Atom);
+}
+
+/// A session the database holds privileged (`epigraph_bypass()`: a
+/// maintenance member or a superuser, the harness pool here) is exempt: the
+/// seed and backfill writers that build trees across groups.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bypass_session_may_attach_above_any_root(pool: PgPool) {
+    let (h_writer, h) = fixture::seed_agent_with_group(&pool, "claim-role-h").await;
+    let (_, g) = fixture::seed_agent_with_group(&pool, "claim-role-g").await;
+    let root = owned(&pool, h_writer, h, "H's root").await;
+    let above = owned(&pool, h_writer, g, "G's claim").await;
+    decomposes_to(&pool, above, root).await;
+}
+
+/// `writer` runs `sql` (binding `$1`, and `$2` when given) on an
+/// `epigraph_app` session stamped as [`app_edge`] stamps one; the rows it
+/// touched, or the database's error.
+async fn app_exec(
+    pool: &PgPool,
+    writer: Uuid,
+    sql: &'static str,
+    first: Uuid,
+    second: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    let v = Viewer::resolve(pool, writer).await.expect("resolve writer");
+    let csv = |ids: &[Uuid]| {
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let groups = csv(v.group_bind().expect("a scoped viewer"));
+    let writable = csv(v.writable_groups());
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        let got = async {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            sqlx::query(
+                "SELECT set_config('epigraph.group_ids', $1, true), \
+                        set_config('epigraph.writable_group_ids', $2, true), \
+                        set_config('epigraph.principal_id', $3, true)",
+            )
+            .bind(&groups)
+            .bind(&writable)
+            .bind(writer.to_string())
+            .execute(&mut *tx)
+            .await?;
+            let mut q = sqlx::query(sql).bind(first);
+            if let Some(second) = second {
+                q = q.bind(second);
+            }
+            let n = q.execute(&mut *tx).await?.rows_affected();
+            tx.commit().await?;
+            Ok(n)
+        }
+        .await;
+        (conn, got)
+    })
+    .await
+}
+
+/// [`assert_root_attach_refused`] for a statement that returns a row count.
+#[track_caller]
+fn assert_refused_write(got: Result<u64, sqlx::Error>, what: &str) {
+    assert_root_attach_refused(got.map(|_| Uuid::nil()), what);
+}
+
+/// The guard judges the edge as WRITTEN, not only as inserted: 117 lets an
+/// edge's owner re-point it, so G could insert `stamped -> G's own claim`
+/// (allowed, G writes it) and then move the edge onto H's root, or revive a
+/// retracted edge onto a node that has since become a root. Both are refused;
+/// a retraction and a properties merge on the same edge are not, and a
+/// privileged session's re-point (the supersede, dedup and consolidate
+/// cascades) is exempt.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_point_or_a_revival_onto_another_groups_root_is_refused(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let s = seed(&pool).await;
+    let (g_writer, g) = fixture::seed_agent_with_group(&pool, "claim-role-g").await;
+    let (h_writer, h) = fixture::seed_agent_with_group(&pool, "claim-role-h").await;
+
+    let root = owned(&pool, h_writer, h, "H's root").await;
+    let leaf = owned(&pool, h_writer, h, "H's leaf").await;
+    decomposes_to(&pool, root, leaf).await;
+    let stamped = public_claim_of(
+        &pool,
+        s.agent,
+        g,
+        "G's stamped workflow thesis",
+        serde_json::json!({"level": 0, "source_type": "workflow"}),
+    )
+    .await;
+    let own = owned(&pool, g_writer, g, "G's own claim").await;
+    let e = app_decomposes_to(&pool, g_writer, stamped, own)
+        .await
+        .expect("G attaches above its own root");
+
+    // A properties merge on the edge is no move.
+    assert_eq!(
+        app_exec(
+            &pool,
+            g_writer,
+            "UPDATE edges SET properties = COALESCE(properties, '{}'::jsonb) || '{\"k\": 1}' \
+             WHERE id = $1",
+            e,
+            None,
+        )
+        .await
+        .expect("a properties merge"),
+        1
+    );
+    // The re-point onto H's root is refused.
+    assert_refused_write(
+        app_exec(
+            &pool,
+            g_writer,
+            "UPDATE edges SET target_id = $2 WHERE id = $1",
+            e,
+            Some(root),
+        )
+        .await,
+        "G re-points its edge onto H's root",
+    );
+    assert_eq!(
+        roles(&pool, &viewer, &[root, leaf]).await[&root],
+        ClaimRole::Compound { spine: false }
+    );
+
+    // A revival: H's node has a public parent, so G may attach under it;
+    // G retracts its edge (passes), the parent goes, and G's revival of its
+    // edge onto what is now a root is refused.
+    let parent = owned(&pool, h_writer, h, "H's parent").await;
+    let node = owned(&pool, h_writer, h, "H's node").await;
+    let parent_edge = decomposes_to(&pool, parent, node).await;
+    let attached = app_decomposes_to(&pool, g_writer, stamped, node)
+        .await
+        .expect("attaching under a node with a public parent");
+    app_exec(
+        &pool,
+        g_writer,
+        "UPDATE edges SET valid_to = now() WHERE id = $1",
+        attached,
+        None,
+    )
+    .await
+    .expect("a retraction is no attach");
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(parent_edge)
+        .execute(&pool)
+        .await
+        .expect("retire the node's parent");
+    assert_refused_write(
+        app_exec(
+            &pool,
+            g_writer,
+            "UPDATE edges SET valid_to = NULL WHERE id = $1",
+            attached,
+            None,
+        )
+        .await,
+        "G revives its edge onto a node that is now a root",
+    );
+
+    // Privileged (the harness superuser, as the cascades' maintenance
+    // connection): exempt.
+    sqlx::query("UPDATE edges SET target_id = $2 WHERE id = $1")
+        .bind(e)
+        .bind(root)
+        .execute(&pool)
+        .await
+        .expect("a privileged re-point");
+}
+
+/// Only a parent EVERY reader can see makes a claim a non-root for the
+/// guard. A private parent the writer can read does not count: a reader who
+/// cannot read it would see the claim as a root whose only parent is the new
+/// one, so the new parent's stamp would decide the tree for that reader.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_parent_does_not_make_a_root_attachable(pool: PgPool) {
+    let s = seed(&pool).await;
+    let (g_writer, g) = fixture::seed_agent_with_group(&pool, "claim-role-g").await;
+    let (h_writer, h) = fixture::seed_agent_with_group(&pool, "claim-role-h").await;
+
+    let root = owned(&pool, h_writer, h, "H's public root").await;
+    // A G-private claim decomposes into it (written privileged, so the edge
+    // takes the private meet and G's writer can read it).
+    let private_parent = claim_full(
+        &pool,
+        &s,
+        "G-private parent",
+        serde_json::json!({}),
+        &[],
+        Some(g),
+        true,
+    )
+    .await;
+    let hidden = decomposes_to(&pool, private_parent, root).await;
+    let vis: String = sqlx::query_scalar("SELECT visibility::text FROM edges WHERE id = $1")
+        .bind(hidden)
+        .fetch_one(&pool)
+        .await
+        .expect("edge visibility");
+    assert_eq!(vis, "group", "the in-edge is private");
+    let stamped = public_claim_of(
+        &pool,
+        s.agent,
+        g,
+        "G's stamped workflow thesis",
+        serde_json::json!({"level": 0, "source_type": "workflow"}),
+    )
+    .await;
+    assert_root_attach_refused(
+        app_decomposes_to(&pool, g_writer, stamped, root).await,
+        "a private parent G can read does not count",
+    );
+    // Calibration: a public parent does.
+    let public_parent = owned(&pool, h_writer, h, "H's public parent").await;
+    decomposes_to(&pool, public_parent, root).await;
+    app_decomposes_to(&pool, g_writer, stamped, root)
+        .await
+        .expect("a public parent makes it a non-root");
+}

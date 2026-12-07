@@ -691,15 +691,60 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
         .unwrap_or_else(|e| panic!("CALIBRATION: the writer adds: {}", e.message));
 }
 
-/// The undeclared-signer arm (`--agent-key` / `--agent-model` absent) admits
-/// a non-submitter with a WARN only AFTER the read and group-write checks. An
-/// outsider server with a generated signer identity is refused by every tool
-/// on a group-private lineage, nothing written and the id not named. The
-/// accepted residual is pinned too: on a PUBLIC lineage another agent
-/// submitted, that server is admitted and the write is recorded as
-/// `arm = undeclared_signer` over stdio.
+/// The refusal every tool must give a server with no declared signer.
+const NEEDS_DECLARED_SIGNER: &str = "over stdio needs a declared signer identity (--agent-key)";
+
+/// Every tool refused `server`'s stdio agent on lineage `name`, and nothing
+/// of `name` (nor any claim or provenance row) changed. With `readable`, the
+/// agent reads the row, so each refusal must be the declared-signer rule's;
+/// a row it cannot read may be answered by a tool's own not-found first.
+async fn refused_for_no_declared_signer(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    name: &str,
+    tag: &str,
+    readable: bool,
+) {
+    let before = snapshot(pool, name).await;
+    let outcomes = every_tool(pool, server, viewer, name, tag, None).await;
+    for (tool, message) in all_refused(&outcomes) {
+        if !readable {
+            continue;
+        }
+        assert!(
+            message.contains(NEEDS_DECLARED_SIGNER),
+            "{tool} on {name}: the refusal must be the declared-signer rule's: {message}"
+        );
+        assert!(message.contains("Nothing was written"), "{tool}: {message}");
+    }
+    assert_eq!(
+        snapshot(pool, name).await,
+        before,
+        "{name}: nothing written"
+    );
+}
+
+/// Backlog a37edb42 (operator ruling): a stdio server with NO declared signer
+/// identity (no `--agent-key`, so its agent is generated per process) is
+/// refused EVERY mutation of an existing workflow, with nothing written
+/// (row counts, step truths, claims and `workflows.caller_write` rows
+/// unchanged):
+///
+/// * a group-private lineage it cannot read;
+/// * a PUBLIC lineage another agent submitted. FAILS before the fix: that
+///   server was admitted there with a WARN and the write recorded as
+///   `arm = undeclared_signer`;
+/// * a lineage its OWN agent submitted. FAILS before the fix: admitted
+///   through the submitter arm;
+/// * a new generation of that lineage (`ingest_workflow`) and a
+///   `link_hierarchical` between two existing workflows, which take the same
+///   check. FAILS before the fix: the new generation was admitted.
+///
+/// CALIBRATION: the declared member server then mutates the same public
+/// lineage, so each refusal is the rule and not a broken fixture.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_undeclared_signer_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
+async fn a_stdio_server_without_a_declared_signer_cannot_mutate_any_workflow(pool: PgPool) {
     let member_server = app_role_server(&pool, MEMBER_SEED).await;
     let outsider_server = app_role_server(&pool, OUTSIDER_SEED)
         .await
@@ -708,58 +753,314 @@ async fn an_undeclared_signer_stdio_outsider_cannot_mutate_a_group_private_linea
     let name = "stdio-auth-undeclared";
     let (_g, member) = private_lineage(&pool, &member_server, name).await;
     assert_ne!(member, outsider);
-    let wf = head(&pool, name).await;
-    let before = snapshot(&pool, name).await;
-    let outcomes = every_tool(
+    refused_for_no_declared_signer(
         &pool,
         &outsider_server,
         &outsider_viewer,
         name,
-        "undeclared",
-        None,
+        "private",
+        false,
     )
     .await;
-    for (tool, message) in all_refused(&outcomes) {
-        assert!(
-            tool == "deprecate_workflow" || !message.contains(&wf.to_string()),
-            "{tool}: the refusal must not name the hidden workflow: {message}"
-        );
-    }
-    assert_eq!(snapshot(&pool, name).await, before, "nothing written");
 
-    // The residual, pinned: a PUBLIC lineage the member submitted.
+    // A PUBLIC lineage the member submitted.
     let (member_viewer, _) = stdio(&pool, &member_server, MEMBER_SEED).await;
     let public = "stdio-auth-undeclared-public";
     ingest_public(&pool, &member_server, &member_viewer, public).await;
-    tools::step_ops::add_step(
+    refused_for_no_declared_signer(
+        &pool,
         &outsider_server,
         &outsider_viewer,
-        add(public, "undeclared public add"),
+        public,
+        "public",
+        true,
+    )
+    .await;
+
+    // A lineage the undeclared server's own agent submitted: creating a NEW
+    // workflow is not a mutation of an existing one and stays open.
+    let own = "stdio-auth-undeclared-own";
+    ingest_public(&pool, &outsider_server, &outsider_viewer, own).await;
+    let submitter: Option<String> = sqlx::query_scalar(
+        "SELECT metadata->>'epigraph_submitted_by' FROM workflows WHERE canonical_name = $1",
+    )
+    .bind(own)
+    .fetch_one(&pool)
+    .await
+    .expect("the own lineage");
+    assert_eq!(
+        submitter,
+        Some(outsider.to_string()),
+        "CALIBRATION: the undeclared server's agent is the submitter"
+    );
+    refused_for_no_declared_signer(&pool, &outsider_server, &outsider_viewer, own, "own", true)
+        .await;
+
+    // The other writes that take the same authority check: a NEW GENERATION
+    // of its own lineage (`ingest_workflow` with a lineage head), and a
+    // `link_hierarchical` between two existing workflows. FAILS before the
+    // fix: the submitter arm admitted the new generation.
+    let before = (snapshot(&pool, own).await, snapshot(&pool, public).await);
+    let owner_group = common::default_owner_group(&pool, outsider).await;
+    let next: IngestWorkflowParams = serde_json::from_value(json!({
+        "extraction": {
+            "source": {"canonical_name": own, "goal": format!("workflow-plan goal for {own}"),
+                       "generation": 1, "metadata": {}},
+            "thesis_derivation": "TopDown",
+            "phases": [{"title": "Body", "summary": format!("{own} next phase"),
+                        "steps": [{"compound": format!("{own} next step"), "rationale": "r",
+                                   "operations": [], "generality": [], "confidence": 0.8}]}],
+            "relationships": []
+        },
+        "tenancy": {"visibility": "public", "owner_group_id": owner_group},
+    }))
+    .expect("next-generation params");
+    let generation =
+        tools::workflow_ingest::ingest_workflow(&outsider_server, &outsider_viewer, next, None)
+            .await;
+    let (own_head, public_head) = (head(&pool, own).await, head(&pool, public).await);
+    let linked = tools::link_hierarchical::do_link_hierarchical(
+        &outsider_server,
+        &outsider_viewer,
+        LinkHierarchicalParams {
+            source_claim_id: own_head.to_string(),
+            target_claim_id: public_head.to_string(),
+            relationship: "depends_on".to_string(),
+            source_type: Some("workflow".to_string()),
+            target_type: Some("workflow".to_string()),
+            ..Default::default()
+        },
         None,
     )
+    .await;
+    for (tool, outcome) in [
+        ("ingest_workflow (generation 1)", generation),
+        ("link_hierarchical", linked),
+    ] {
+        let message = match outcome {
+            Ok(out) if out.is_error == Some(true) => format!("{out:?}"),
+            Ok(out) => panic!("{tool}: admitted a server with no declared signer: {out:?}"),
+            Err(e) => e.message.to_string(),
+        };
+        assert!(
+            message.contains(NEEDS_DECLARED_SIGNER),
+            "{tool}: the refusal must be the declared-signer rule's: {message}"
+        );
+    }
+    assert_eq!(
+        (snapshot(&pool, own).await, snapshot(&pool, public).await),
+        before,
+        "no generation and no link written"
+    );
+    let links: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'depends_on'",
+    )
+    .bind(own_head)
+    .bind(public_head)
+    .fetch_one(&pool)
     .await
-    .unwrap_or_else(|e| {
-        panic!(
-            "the accepted residual: an undeclared stdio signer is admitted on a public lineage: {}",
-            e.message
-        )
-    });
-    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT details FROM security_events WHERE event_type = 'workflows.caller_write' \
+    .expect("the depends_on edge");
+    assert_eq!(links, 0, "link_hierarchical wrote no edge");
+
+    let acted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE event_type = 'workflows.caller_write' \
           AND details->>'acting_agent' = $1",
     )
     .bind(outsider.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("caller writes");
+    assert_eq!(acted, 0, "no write by the undeclared server was recorded");
+
+    tools::step_ops::add_step(
+        &member_server,
+        &member_viewer,
+        add(public, "declared member add"),
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CALIBRATION: the declared submitter adds: {}", e.message));
+}
+
+/// The host-keyed (separate-signing-key, "rung 0") identity: the agent's
+/// IDENTITY public key, and the random SIGNING key registered for it.
+const RUNG0_IDENTITY_SEED: u8 = 0x5C;
+const RUNG0_SIGNING_SEED: u8 = 0x5D;
+/// A server with neither a rung-0 pair nor `--agent-key`.
+const NEITHER_SEED: u8 = 0x5E;
+
+/// A stdio server in the separate-signing-key mode (`main::select_signer`
+/// rung 0), built as `main`'s stdio path builds it: the identity is
+/// registered for the signing key the way a keyed host registers it (migration
+/// 161's `epigraph_register_agent_identity`, on the attestor role), the boot
+/// check (`signing_identity::check_signing_key`) admits the pair, and the
+/// server signs with the signing key and is named by the identity key. Rung 0
+/// selects `identity_declared = true` (bin unit test
+/// `separate_keys_sign_with_the_signing_key_and_name_the_identity`), so
+/// `main` does NOT mark it generated; this fixture repeats that composition
+/// (it cannot run `main`).
+/// No `--agent-key`: `select_signer` refuses one beside the pair. Returns the
+/// server and the agent registered under the identity key.
+async fn rung0_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
+    use epigraph_db::{AgentIdentityRepository, IdentityRegistration, PromptFile};
+    let identity = epigraph_crypto::AgentSigner::from_bytes(&[RUNG0_IDENTITY_SEED; 32])
+        .expect("identity key")
+        .public_key();
+    let signing =
+        epigraph_crypto::AgentSigner::from_bytes(&[RUNG0_SIGNING_SEED; 32]).expect("signing key");
+    let reg = IdentityRegistration {
+        identity_pubkey: identity,
+        parent_agent_id: None,
+        model: "test-model-rung0".to_string(),
+        prompt_hash: blake3::hash(&identity).to_hex().to_string(),
+        group_folder: "g-stdio-auth-rung0".to_string(),
+        group_id: None,
+        signing_pubkey: Some(signing.public_key()),
+        identity_md: PromptFile::Absent,
+        global_claude_md: PromptFile::Absent,
+        group_claude_md: PromptFile::Absent,
+        learned_md: PromptFile::Absent,
+        in_prompt: json!({}),
+        runner_version: Some("runner-test".to_string()),
+        host_sha: None,
+    };
+    let registered = fixture::as_role(pool, "epigraph_identity_attestor", |mut conn| async move {
+        let r = AgentIdentityRepository::register(&mut conn, &reg).await;
+        (conn, r)
+    })
+    .await
+    .expect("the attestor registers the identity")
+    .agent_id;
+    let booted =
+        epigraph_mcp::signing_identity::check_signing_key(pool, &identity, &signing.public_key())
+            .await
+            .expect("CALIBRATION: the boot check admits the registered pair");
+    assert_eq!(booted, registered);
+
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let embedder =
+        epigraph_mcp::embed::McpEmbedder::new(plain.clone(), None).with_scoped_pool(scoped.clone());
+    let server = EpiGraphMcpFull::new(plain, signing, embedder, false)
+        .with_scoped_pool(scoped)
+        .with_identity_public_key(identity);
+    (server, registered)
+}
+
+/// The declared-signer gate (backlog a37edb42) on a keyed host's container
+/// server: a stdio `epigraph-mcp` in the separate-signing-key mode (its
+/// host-computed identity key plus its own registered signing key, no
+/// `--agent-key`) IS a declared signer, so it writes workflows on stdio:
+///
+/// * its agent is the one registered under the identity key (no agent is
+///   keyed by the signing key), and its stdio ingest records that agent as
+///   the lineage's submitter;
+/// * every stdio mutation tool (`add_step`, `delete_step`,
+///   `improve_workflow_hierarchy`, `evolve_step`, `deprecate_workflow`) is
+///   admitted on that lineage, each recorded as one `workflows.caller_write`
+///   row with `arm = "submitter"`, `transport = "stdio"` and the identity
+///   agent as `acting_agent`. FAILS if the gate refuses this server: every
+///   tool answers with the declared-signer refusal.
+///
+/// And a server with NEITHER (no rung-0 pair and no `--agent-key`, so `main`
+/// marks its per-process agent generated) is still refused every mutation of
+/// its own lineage, with the declared-signer rule's text and nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stdio_server_with_a_host_keyed_identity_passes_the_declared_signer_gate(pool: PgPool) {
+    let (server, agent) = rung0_server(&pool).await;
+    let viewer = tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("the rung-0 stdio viewer");
+    assert_eq!(
+        common::stdio_agent(&server).await,
+        agent,
+        "the stdio agent is the identity's"
+    );
+    let signing_key = epigraph_crypto::AgentSigner::from_bytes(&[RUNG0_SIGNING_SEED; 32])
+        .expect("signing key")
+        .public_key();
+    let keyed_by_signing: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM agents WHERE public_key = $1")
+            .bind(signing_key.as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("agents keyed by the signing key");
+    assert_eq!(keyed_by_signing, 0, "no agent is keyed by the signing key");
+
+    let name = "stdio-auth-rung0";
+    ingest_public(&pool, &server, &viewer, name).await;
+    let submitter: Option<String> = sqlx::query_scalar(
+        "SELECT metadata->>'epigraph_submitted_by' FROM workflows WHERE canonical_name = $1",
+    )
+    .bind(name)
+    .fetch_one(&pool)
+    .await
+    .expect("the submitter");
+    assert_eq!(
+        submitter,
+        Some(agent.to_string()),
+        "the rung-0 ingest records the identity agent"
+    );
+
+    let outcomes = every_tool(&pool, &server, &viewer, name, "rung0", None).await;
+    let refused: Vec<(&str, &String)> = outcomes
+        .iter()
+        .filter_map(|(tool, outcome)| outcome.as_ref().map(|m| (*tool, m)))
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "a host-keyed stdio server must pass the declared-signer gate; refused: {refused:?}"
+    );
+    let records: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT details FROM security_events WHERE event_type = 'workflows.caller_write' \
+          AND details->>'acting_agent' = $1 ORDER BY created_at",
+    )
+    .bind(agent.to_string())
     .fetch_all(&pool)
     .await
     .expect("caller writes");
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["arm"], "undeclared_signer", "{}", rows[0]);
-    assert_eq!(rows[0]["transport"], "stdio", "{}", rows[0]);
-    assert!(
-        rows[0]["client_id"].is_null() && rows[0]["token_jti"].is_null(),
-        "{}",
-        rows[0]
-    );
+    let actions: Vec<&str> = records
+        .iter()
+        .map(|r| r["action"].as_str().expect("action"))
+        .collect();
+    // `improve_workflow_hierarchy` mints the next generation, recorded
+    // against its lineage head as `workflow_ingest`.
+    for action in [
+        "add_step",
+        "delete_step",
+        "workflow_ingest",
+        "evolve_step",
+        "deprecate_workflow",
+    ] {
+        assert!(
+            actions.contains(&action),
+            "{action}: its write is recorded; recorded actions: {actions:?}"
+        );
+    }
+    for record in &records {
+        assert_eq!(record["arm"], "submitter", "{record}");
+        assert_eq!(record["transport"], "stdio", "{record}");
+        assert!(
+            record["client_id"].is_null() && record["token_jti"].is_null(),
+            "{record}"
+        );
+    }
+
+    // NEITHER: the per-process agent `main` builds without a rung-0 pair or
+    // `--agent-key`. Creating its own lineage stays open; mutating it is not.
+    let neither = app_role_server(&pool, NEITHER_SEED)
+        .await
+        .with_generated_signer_identity();
+    let (neither_viewer, neither_agent) = stdio(&pool, &neither, NEITHER_SEED).await;
+    assert_ne!(neither_agent, agent);
+    let own = "stdio-auth-neither-own";
+    ingest_public(&pool, &neither, &neither_viewer, own).await;
+    refused_for_no_declared_signer(&pool, &neither, &neither_viewer, own, "neither", true).await;
 }
 
 /// A stdio server whose ONE pool holds a single connection: its plain pool

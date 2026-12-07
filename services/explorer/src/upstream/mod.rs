@@ -53,6 +53,7 @@ pub mod entities;
 pub mod graph;
 pub mod groups;
 pub mod recalls;
+pub mod rulings;
 pub mod types;
 
 pub use degraded::{degrade, join_degraded, Degraded};

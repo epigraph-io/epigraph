@@ -4,7 +4,8 @@
 //! library level. No database required — pure math validation.
 //!
 //! Bug descriptions:
-//! - C1: evidence_type weight must produce different BBA masses
+//! - C1: evidence_type must produce different beliefs (through the fold's
+//!   reliability discount; the stored masses carry no class weight)
 //! - C2: 8 weak discounted BBAs must NOT reach "verified" (BetP < 0.7)
 //! - C3: 5 weak contradictions must NOT overwhelm 1 strong support
 //! - C4: Dempster combination is commutative (order-independent)
@@ -40,21 +41,27 @@ fn contradiction_bba(frame: FrameOfDiscernment, mass: f64) -> MassFunction {
 // C1: evidence_type weighting
 // ---------------------------------------------------------------------------
 
-/// C1 regression: evidence_type weighting must change BBA output.
+/// C1 regression: the evidence type must change the belief a BBA contributes.
 ///
-/// Real test: call `build_bba_directed` (the actual production code in
-/// `crates/epigraph-engine/src/bba.rs`) with two different `evidence_type`
-/// values and identical everything else. The resulting pignistic BetP on
-/// {supported} must differ — empirical evidence (type_weight = 1.0) must produce
-/// higher BetP(supported) than circumstantial (type_weight = 0.4).
+/// Real path: `build_bba_directed` (`crates/epigraph-engine/src/bba.rs`)
+/// builds the stored masses, which carry NO evidence-class weight (backlog
+/// 71d09b8d), so they are the same for every type; the fold then discounts
+/// each row by `effective_source_strength_profiled` (the per-row reliability
+/// every fold reads), where the row's `evidence_type` applies its class
+/// weight. On the served profile, empirical evidence (weight 1.0) must give a
+/// higher discounted BetP(supported) than circumstantial (a lower weight),
+/// by a clear margin.
 ///
-/// This catches the C1 bug class: any change in `bba.rs` that loses the
-/// evidence-type signal (e.g. removing the `* type_weight` multiplication,
-/// or replacing the weight lookup with a constant) breaks this assertion.
+/// This catches the C1 bug class: a change that loses the evidence-type
+/// signal anywhere on that path (the weight lookup made a constant, the
+/// row's type ignored by the fold, or the weight applied nowhere).
 #[tokio::test]
 async fn test_c1_evidence_type_produces_different_weights() {
+    use epigraph_db::MassFunctionRow;
     use epigraph_engine::bba::{build_bba_directed, BbaParams};
+    use epigraph_engine::belief_profile::BeliefProfile;
     use epigraph_engine::calibration::CalibrationConfig;
+    use epigraph_engine::edge_factor::effective_source_strength_profiled;
 
     let cfg = CalibrationConfig::load(std::path::Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -73,26 +80,59 @@ async fn test_c1_evidence_type_produces_different_weights() {
         uncertainty: None,
     };
 
-    let empirical = build_bba_directed(&base_params, &cfg).expect("empirical bba");
-    let circumstantial = build_bba_directed(
-        &BbaParams {
-            evidence_type: "circumstantial".to_string(),
-            ..base_params.clone()
-        },
-        &cfg,
-    )
-    .expect("circumstantial bba");
+    // The fold's view of one stored BBA: its masses and its row's type.
+    let belief = |evidence_type: &str| {
+        let mf = build_bba_directed(
+            &BbaParams {
+                evidence_type: evidence_type.to_string(),
+                ..base_params.clone()
+            },
+            &cfg,
+        )
+        .expect("bba");
+        let row = MassFunctionRow {
+            id: uuid::Uuid::new_v4(),
+            claim_id: uuid::Uuid::new_v4(),
+            frame_id: uuid::Uuid::new_v4(),
+            source_agent_id: None,
+            perspective_id: None,
+            slot_kind: None,
+            slot_id: None,
+            masses: mf.masses_to_json(),
+            conflict_k: None,
+            combination_method: Some("discount".to_string()),
+            source_strength: None,
+            evidence_type: Some(evidence_type.to_string()),
+            locality_tag: "cross".to_string(),
+            evidence_id: None,
+            class_weight_baked: false,
+            created_at: sqlx::types::chrono::DateTime::UNIX_EPOCH,
+        };
+        let reliability = effective_source_strength_profiled(&row, BeliefProfile::served());
+        let discounted = discount(&mf, reliability).expect("discount");
+        (
+            measures::pignistic_probability(&mf, 0),
+            measures::pignistic_probability(&discounted, 0),
+        )
+    };
 
     // The mass functions use frame ["supported", "unsupported"]; index 0 = supported.
-    let betp_emp = measures::pignistic_probability(&empirical, 0);
-    let betp_circ = measures::pignistic_probability(&circumstantial, 0);
+    let (raw_emp, betp_emp) = belief("empirical");
+    let (raw_circ, betp_circ) = belief("circumstantial");
 
-    println!("C1: BetP(supported) empirical={betp_emp:.4}, circumstantial={betp_circ:.4}");
+    println!(
+        "C1: BetP(supported) stored empirical={raw_emp:.4}, circumstantial={raw_circ:.4}; \
+         after the fold's discount empirical={betp_emp:.4}, circumstantial={betp_circ:.4}"
+    );
 
     assert!(
+        (raw_emp - raw_circ).abs() < 1e-12,
+        "C1 PREMISE: the stored masses carry no class weight ({raw_emp:.4} vs {raw_circ:.4})"
+    );
+    assert!(
         betp_emp > betp_circ,
-        "C1 FAILED: empirical BBA BetP({betp_emp:.4}) must exceed circumstantial ({betp_circ:.4}); \
-         bba.rs has stopped honouring evidence_type"
+        "C1 FAILED: empirical BetP({betp_emp:.4}) must exceed circumstantial ({betp_circ:.4}) \
+         after the fold's discount; the evidence_type signal is lost"
     );
     assert!(
         (betp_emp - betp_circ) > 0.05,

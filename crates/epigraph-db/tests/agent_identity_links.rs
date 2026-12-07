@@ -1225,3 +1225,67 @@ async fn an_unnamed_humans_link_moves_nothing_an_outsider_reads(pool: PgPool) {
         1
     );
 }
+
+/// Migration 405: a group's author node is hidden from a non-member, so a
+/// link from it to a public human is withheld from that non-member entirely,
+/// not shown by id. The link is made through 371's definer directly, below
+/// the repository's key arm (which refuses a group node's random key), as an
+/// admin's raw SQL could.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_from_a_group_author_node_is_withheld_from_a_non_member(pool: PgPool) {
+    let name = "Quillon Ashgrove";
+    let adm = admin(&pool).await;
+    let person = public_human(&pool, name).await;
+    let (member, g) = fixture::seed_agent_with_group(&pool, "member").await;
+    let (outsider, _) = fixture::seed_agent_with_group(&pool, "outsider").await;
+
+    // The group's author node for `name`, as a private ingest creates it,
+    // with the ingest's name-attached authorship of a paper.
+    let scoped = app_pool(&pool).await;
+    let mut tx = scoped
+        .begin_as(&viewer(&pool, member).await)
+        .await
+        .expect("stamped tx");
+    let (_, key) = epigraph_crypto::did_key::did_key_for_author(None, name);
+    let node = epigraph_db::AgentRepository::create_group_author_conn(&mut tx, g, &key, name)
+        .await
+        .expect("the group's author node");
+    tx.commit().await.expect("commit");
+    let p = paper(&pool, &format!("10.9999/ail405.{}", Uuid::new_v4())).await;
+    ingest_edge(
+        &pool,
+        member,
+        (node, "agent"),
+        (p, "paper"),
+        "authored",
+        Some(serde_json::json!({"position": 0, "role": "author"})),
+    )
+    .await;
+
+    let mut tx = scoped
+        .begin_as(&viewer(&pool, adm).await)
+        .await
+        .expect("stamped tx");
+    sqlx::query("SELECT link_id FROM public.epigraph_link_agent_identity($1, $2, $3)")
+        .bind(node)
+        .bind(person)
+        .bind("fixture")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("CALIBRATION: 371's definer admits a group author node");
+    tx.commit().await.expect("commit");
+
+    let linked = |c: epigraph_db::AgentCard| -> Vec<Uuid> {
+        c.linked_identities.iter().map(|l| l.agent_id).collect()
+    };
+    assert_eq!(
+        linked(card_as(&pool, member, person).await),
+        vec![node],
+        "CALIBRATION: the group's member, who reads the node, sees the link"
+    );
+    assert_eq!(
+        linked(card_as(&pool, outsider, person).await),
+        Vec::<Uuid>::new(),
+        "a non-member must not learn the id of a group's hidden author node"
+    );
+}

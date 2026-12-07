@@ -298,6 +298,7 @@ pub fn rows(case: &Case) -> Vec<MassFunctionRow> {
             evidence_type: spec.evidence_type.map(String::from),
             locality_tag: spec.locality_tag.to_string(),
             evidence_id: None,
+            class_weight_baked: false,
             created_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
         })
         .collect()

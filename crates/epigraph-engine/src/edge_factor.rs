@@ -1157,7 +1157,9 @@ pub struct CombinedBeliefPreview {
 /// 1. `evidence_type IS NULL` AND `source_strength IS NOT NULL` →
 ///    return the stored value clamped. This is the pre-Phase-1a
 ///    legacy cohort (5202ded backfill populated `source_strength`
-///    only, never `evidence_type`).
+///    only, never `evidence_type`). A row flagged `class_weight_baked`
+///    (migration 412) takes this step and step 5 whatever its
+///    `evidence_type`: its masses already carry the class weight.
 /// 2. **Phase 4 Tier 1** — `evidence_type IS NOT NULL` AND
 ///    `per_frame_evidence_weights.get(et.to_lowercase()) = Some(w)`
 ///    → compose `w` with locality (same locality discount Tier 3
@@ -1208,8 +1210,10 @@ fn global_source_strength(row: &MassFunctionRow, profile: &BeliefProfile) -> f64
     // populated `source_strength` on these rows without setting
     // `evidence_type`; we honor the stored value verbatim until Phase
     // 1c (backlog claim 7b934e58) derives `evidence_type` from the
-    // linked evidence rows.
-    if row.evidence_type.is_none() {
+    // linked evidence rows. A row whose masses already carry a class weight
+    // (`class_weight_baked`, migration 412) reads this chain whatever its
+    // `evidence_type`: a class weight applied here would be its second.
+    if row.evidence_type.is_none() || row.class_weight_baked {
         if let Some(ss) = row.source_strength {
             return ss.clamp(0.0, 1.0);
         }
@@ -1351,11 +1355,25 @@ pub fn effective_source_strength_with_perspective(
 /// When the perspective maps have no entry touching this BBA, the result is
 /// the global chain documented on [`effective_source_strength`], so a profile
 /// without a perspective opinion reproduces the global belief.
+///
+/// A row flagged `class_weight_baked` (migration 412) is read as if it had no
+/// `evidence_type`: its masses already carry a class weight, so no class
+/// weight of any tier applies to it, and a lens change of a class weight
+/// leaves it where it was.
 #[must_use]
 pub fn effective_source_strength_profiled(row: &MassFunctionRow, profile: &BeliefProfile) -> f64 {
     let lens = &profile.lens;
     let r = &profile.reliability;
-    let etype = row.evidence_type.as_deref().map(str::to_lowercase);
+    // A row flagged `class_weight_baked` (migration 412, backlog 71d09b8d)
+    // already carries its class weight in its masses, so no class-weight tier
+    // (perspective, frame, profile) may reach it: it reads exactly as an
+    // untyped row does (stored strength, else the unknown-type weight, with a
+    // perspective's locality opinion when it has one).
+    let etype = if row.class_weight_baked {
+        None
+    } else {
+        row.evidence_type.as_deref().map(str::to_lowercase)
+    };
     let locality_key = row.locality_tag.to_lowercase();
 
     let persp_base = etype

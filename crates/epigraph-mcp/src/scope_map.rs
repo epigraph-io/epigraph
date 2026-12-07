@@ -15,6 +15,19 @@
 
 pub use epigraph_service::catalog::{required_scope, CLAIMS_ADMIN, SCOPE_MAP};
 
+/// Whether `tool_name` writes, by its [`SCOPE_MAP`] row: every scope but a
+/// `:read` one (`claims:read`, `groups:read`) is a write, and a tool with no
+/// row fails closed as one.
+///
+/// The one rule both dispatch-time write refusals read: a `--read-only`
+/// server's (`EpiGraphMcpFull::refuse_if_read_only`, backlog 9ab1ffcb) and an
+/// elevated request's (`EpiGraphMcpFull::refuse_elevated_write`), so the two
+/// cannot disagree about which tools write.
+#[must_use]
+pub fn tool_writes(tool_name: &str) -> bool {
+    required_scope(tool_name).is_none_or(|scope| !scope.ends_with(":read"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

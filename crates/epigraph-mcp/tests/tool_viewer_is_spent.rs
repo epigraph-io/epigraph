@@ -825,7 +825,9 @@ fn call_spends_viewer(region: &str) -> bool {
 ///   caller's own rows (its bug reports, its elevation, its memberships), or a
 ///   boolean about an edge the fn just read or wrote. Stamping is not a spend
 ///   (row security only), so each is listed.
-/// * **untenanted** — the table has no tenancy columns: `agents`,
+/// * **untenanted** — the table has no tenancy columns: `agents` (whose
+///   group author nodes, migration 405, are hidden by row security, so a read
+///   of `agents` on a stamped connection is listed as stamped),
 ///   `entities` and `entity_types`, `claim_themes`, `match_candidates`.
 ///   (`papers` carries tenancy since migration 246 and `behavioral_executions`
 ///   since migration 240: a read of either is stamped or viewed.)
@@ -1096,6 +1098,21 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "supersede::admin_session_or_deferral",
         ],
     ),
+    // maintenance: the whole fn runs on the maintenance session (the semantic sweep's
+    // and the operator's id-list verbs' DSN, #1318), whose `viewer` is that session's
+    // bypass viewer, handed to the cascade: `collapse_pair_act_guarded` (the act and
+    // its `cascade.deferred` row; its pair guard re-reads the two claims and reports
+    // only their ids), `maintenance_lock::try_take` / `maintenance_lock::release` (the
+    // replay's advisory lock; no row read).
+    (
+        "epigraph-service/src/dedup_sweep.rs",
+        "collapse_pair",
+        &[
+            "collapse_pair_act_guarded",
+            "maintenance_lock::release",
+            "maintenance_lock::try_take",
+        ],
+    ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,
     // `ds_divergence::record_divergence`; opener: `claim_helper::begin_author_stamped_tx`;
     // authority: `foreign_attach::is_foreign_public_claim`; no SQL: `evidence_type_resolves`.
@@ -1254,12 +1271,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "preflight_document_authors",
         &["check_explicit_author_ids"],
     ),
-    // write: `AgentRepository::create_seed_derived_conn`; authority: `attributions`,
-    // `check_explicit_author_ids`; untenanted: `AgentLookupRepository::author_nodes`,
-    // `AgentLookupRepository::exact_name_candidates`, `AgentRepository::get_by_public_key`,
-    // `SystemAgentRepository::registered_agent_ids`; stamped:
+    // write: `AgentRepository::create_seed_derived_conn`,
+    // `AgentRepository::create_group_author_conn` (migration 405: a group row the walk's
+    // stamped transaction must write); authority: `attributions`,
+    // `check_explicit_author_ids`; untenanted: `SystemAgentRepository::registered_agent_ids`;
+    // stamped: `AgentLookupRepository::author_nodes`,
+    // `AgentLookupRepository::exact_name_candidates` (`agents` under 405's
+    // `agents_identity` on the walk's stamped transaction),
     // `AgentDisclosureRepository::disclosure` (migration 309's rule on the walk's
-    // stamped transaction, a definer that applies its own audience).
+    // stamped transaction, a definer that applies its own audience), `paper_name_node`
+    // (the name path's node in the ingest's scope, read under `agents_identity` on the
+    // walk's stamped transaction since 405; the public node by key, a group's by its
+    // scoped key, or the public node a pre-405 non-public ingest of this paper credits).
     (
         "ingest_authors.rs",
         "resolve_document_authors",
@@ -1267,18 +1290,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AgentDisclosureRepository::disclosure",
             "AgentLookupRepository::author_nodes",
             "AgentLookupRepository::exact_name_candidates",
+            "AgentRepository::create_group_author_conn",
             "AgentRepository::create_seed_derived_conn",
-            "AgentRepository::get_by_public_key",
             "SystemAgentRepository::registered_agent_ids",
             "attributions",
             "check_explicit_author_ids",
+            "paper_name_node",
         ],
     ),
-    // untenanted: `AgentRepository::get_by_public_key`.
+    // stamped: `paper_name_node` (as in `resolve_document_authors`).
     (
         "ingest_authors.rs",
         "retract_replaced_name_nodes",
-        &["AgentRepository::get_by_public_key"],
+        &["paper_name_node"],
     ),
     // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
     // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk
@@ -1321,6 +1345,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `epigraph_ingest_executor::record_caller_authorship` (backlog 261a3bba): the
     // ingesting agent's `AUTHORED` edge onto each claim this walk created, on the same stamped
     // transaction, by the id `persist_planned_claim` returned; it returns a count, no rows.
+    //
+    // write: `write_decomposition_edge` (backlog bf139ec8): the plan's claim-to-claim
+    // `decomposes_to` edge, between ids this walk wrote or converged on, on the same stamped
+    // transaction under a savepoint, so migration 407's root-attach refusal (DCR01) skips that
+    // one edge; it returns the edge row it wrote or found, or `None` when refused.
     (
         "ingestion.rs",
         "walk_document",
@@ -1352,6 +1381,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_source_digest",
             "resolve_ingest_visibility",
             "spawn_ingest_embeds",
+            "write_decomposition_edge",
         ],
     ),
     // opener: `begin_ingest_tx`; authority: `resolve_ingest_visibility`; stamped:

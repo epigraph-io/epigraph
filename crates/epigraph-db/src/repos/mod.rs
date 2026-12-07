@@ -101,6 +101,7 @@ pub mod recall_event;
 pub mod refresh_token;
 pub mod revoked_access_token;
 pub mod role_assignment;
+pub mod rulings_docket;
 pub mod scoped_belief;
 pub mod security_event;
 pub mod seed_posture;

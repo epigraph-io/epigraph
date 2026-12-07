@@ -2807,6 +2807,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "create_group_author_conn",
+        "WRITE. INSERT INTO `agents` of a group author node (migration 405, backlog 34864fb5): \
+         its `scope_group_id`, its scoped name key, a fresh non-verifier key. Row security on \
+         the stamped connection decides it (405's `agents_scoped_row_writable` admits only a \
+         group the session writes); its fallback re-read is `group_author_id_conn`'s."
+    ),
+    (
+        "agent.rs",
+        "group_author_id_conn",
+        "READ of one group's author node for a name (migration 405), by scope group and scoped \
+         name key. Filtered by 405's `agents_identity` on the stamped connection (a group the \
+         session reads), which is the viewer's filter: the walk asks it only for the scope its \
+         own ingest declared.",
+    ),
+    (
+        "agent.rs",
         "create_signer_conn",
         "WRITE. `create_conn`'s INSERT INTO `agents` with `agent_type` bound from the closed \
          `SignerAgentType` ('llm' | 'software_agent', backlog 9d4673a0) for a process's own \
@@ -4784,6 +4800,32 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          so the lookup rides the same transaction as the create it guards.",
     ),
     (
+        "agent.rs",
+        "list",
+        "READ of an `agents` page. Since migration 405 row security on the executor's stamp is \
+         the filter (`agents_identity`: every unscoped agent, a group author node to its \
+         group's members); `list_agents` passes the caller's stamped read. Widened from \
+         `&PgPool` for that (backlog 34864fb5).",
+    ),
+    (
+        "agent.rs",
+        "list_by_label",
+        "READ of an `agents` page by label. As `list`: row security on the executor's stamp \
+         (405's `agents_identity`) filters it; `list_agents` passes the caller's stamped read.",
+    ),
+    (
+        "agent.rs",
+        "count",
+        "READ of the `agents` count. As `list`: row security on the executor's stamp (405's \
+         `agents_identity`) filters it; `list_agents` passes the caller's stamped read.",
+    ),
+    (
+        "agent.rs",
+        "count_by_label",
+        "READ of the `agents` count by label. As `list`: row security on the executor's stamp \
+         (405's `agents_identity`) filters it; `list_agents` passes the caller's stamped read.",
+    ),
+    (
         "edge.rs",
         "owned_by_session",
         "READ of one `edges` row by primary key, returning only whether its owner or co-owner \
@@ -4988,6 +5030,18 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `deprecate_workflow` path runs it on the caller's stamped transaction; the \
          hierarchical path uses `retire_for_workflow_deprecation` below), exactly as for \
          `deprecate_claim` above.",
+    ),
+    // Backlog de65d02f: `deprecate_claim_if_current` now delegates here, so the
+    // typed retirement record can name the actor on a privileged session.
+    (
+        "claim.rs",
+        "deprecate_claim_if_current_by",
+        "The body of `deprecate_claim_if_current` (which calls it with no actor): the same \
+         UPDATE by primary key plus the typed retirement record, whose `retired_by` falls back \
+         to the named actor only on a privileged session (migration 398's guard stamps the \
+         session principal on an application one). The control is `claims_tenancy`'s \
+         `WITH CHECK`, exactly as for `deprecate_claim_if_current` above; its only other \
+         caller is the operator's withdrawal on the maintenance connection.",
     ),
     // Backlog 1767f2ae: the hierarchical deprecation MARKS what it retires, and a
     // later generation or `add_step` that reuses the claim revives it.

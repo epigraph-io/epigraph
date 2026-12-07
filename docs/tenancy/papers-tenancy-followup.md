@@ -1,12 +1,12 @@
 # Follow-up: tenancy for an ingested paper's own record
 
 Status: option 2 (section 3) chosen by the 2026-11-16 design decision (backlog 34864fb5), and
-implemented for the `papers` row by migration 246 (section 6). Still open: the author agents'
-own tenancy, widening and merging a paper on publicize/share, the narrowing guard and the `doi:`
-label on converged public claims (section 7). Until those land, an ingest's author NAMES stay
-readable by every agent whatever `visibility` you pass, and so does an author's `asserts`
-attribution edge onto an already-public claim the ingest converges onto, so do not ingest a
-document whose author list is itself confidential.
+implemented for the `papers` row by migration 246 (section 6) and for a non-public ingest's
+name-derived author nodes by migration 405 (section 7). Still open: widening and merging a paper
+or an author node on publicize/share, and the narrowing rule (section 7). An author named by an
+explicit `agent_id` is that existing agent, and an existing agent stays world-readable as an
+identity whatever `visibility` you pass, so do not name one in a document whose author list is
+itself confidential.
 
 The sections below are the original design note (operator ruling, 2026-11-11: document the gap
 in the claim visibility work and close it in a follow-up), kept as written.
@@ -141,25 +141,78 @@ On the app role (`ScopedPool::connect_downgraded_for_tests(.., "epigraph_app")`)
   /api/v1/papers` already read on the caller's stamp and is now filtered by the row security.
 * Undo: `docs/runbooks/246-undo.sql` (refuses while any paper is private or a key has two rows).
 
-## 7. What remains (backlog 34864fb5, items 2, 3, 6, 7 and part of 8)
+## 7. Author nodes (migration 405) and what remains (backlog 34864fb5)
 
-* Author agents (non-principal, name-derived identity nodes) carry no tenancy yet: an author's
-  name is world-readable, though the `authored` edge onto a group paper is not. The walk's
-  `author -asserts-> claim` attribution edge onto a claim it CONVERGES onto (an already-public
-  atom) declares no tenancy, so with both endpoints public the meet leaves it public, and
-  `get_neighborhood` / `traverse` from that claim tie the name to it. Private author agents
-  close this; until then it is part of "do not ingest a confidential author list". Their
-  deterministic name-derived key and `agents.public_key` uniqueness must become tenant-scoped
-  before they can be private; principals stay public. `find_agent` / `get_agent` and the agents
-  routes then need the viewer.
-* Widening: `epigraph_publicize_claims` / `share_claims_with_team` do not yet widen a paper or
-  merge it into the target scope's row (merge on equal document key, re-point the edges, keep
-  every ingest's provenance, a `merged_into` redirect, an audited and revertible event). Until
-  then a publicized claim's `asserts` edge from a group paper stays the group's.
-* Narrowing: a public paper cannot be privatized by an application session at all today (the
-  visibility guard); the rule for a maintenance re-tenant (privatize only while no other
-  group's claim or edge references the paper, as for evidence) is open.
-* The `doi:<doi>` label a non-public ingest adds to a converged public claim (section 4).
+### What migration 405 implemented (items 2, 3, 4, 5 and the agent part of 8)
+
+* `agents.scope_group_id`: the owning group of a GROUP author node, NULL for every other agent
+  (every principal, OAuth-derived, registered humans, system agents, operated agents, and every
+  public author node stays an instance-wide identity). A CHECK lets only a name-derived author
+  node (key kind `seed-derived`, with a scoped name key, owned by a real group) be scoped, so no
+  principal can ever be privatized, and the application role cannot UPDATE the column. `agents`
+  stays tier B: not the tier-A `visibility` / `owner_group_id` pair, whose machinery (074's
+  no-default rule, a FORCE, the backfill ledger) the OAuth mint definers cannot meet without being
+  restated.
+* Tenant-scoped names: 001's `UNIQUE (public_key)` is unchanged. A group's node for a name keeps
+  the name-derived key in `agents.scoped_name_key` (unique per group); its `public_key` is
+  a freshly generated non-verifier, so nobody can compute it from the name and probe, by a key
+  collision, whether a group holds a private author of that name.
+* Row security: 077's `agents_identity USING (true)` reads an unscoped agent as before and a
+  scoped one only through the session's read groups (or a maintenance / definer session); a
+  scoped row is inserted only for a group the session writes. The mint and `Viewer::resolve` read
+  principals, which are unscoped, on their definer paths as before.
+* `epigraph_node_tenancy` has an `agent` arm for a scoped node and `epigraph_propagate_tenancy`
+  meets a scoped `agent` endpoint with its group, so `authored` and `asserts` edges from a group node are the group's
+  (owned by it, so retractable by its writers) and keep the group as an owner when their claim is
+  re-tenanted.
+* The MCP document walk (`tools::ingest_authors`) writes a `team` or `private` ingest's
+  name-only authors as the owning group's own node for each name, on the walk's stamped
+  transaction, never the public node; a public ingest is unchanged. No `agent.registered` event
+  is published for a group node (the event log is listed to every reader).
+* Reads: `find_agent`, `get_agent`, `GET /api/v1/agents/search` and `GET /api/v1/agents/:id`
+  already read on the caller's stamped connection, so a stranger finds nothing and gets the
+  unknown-id answer; `GET /api/v1/agents` now lists and counts on it too. A member's card reads
+  the group node as `kind: ingest_author`.
+* Undo: `docs/runbooks/405-undo.sql` (refuses while any group author node exists).
+
+The `doi:<doi>` label (section 4) and the converged `asserts` edge (section 1's last two rows)
+no longer arise for a new document: since backlog 8f56a641 a `team` or `private` ingest writes
+its claims under scope-derived ids, so it does not converge onto another scope's public atom. The
+one exception is a re-ingest of a document whose pre-246 ingest already converged onto public
+rows (`ingest_plan_for_scope`'s public-twin adoption): those rows already carry that document's
+`doi:` label and edge, so the re-ingest discloses nothing new.
+
+### Papers: widening, merging and narrowing
+
+Handled separately under the same backlog item (its paper half, the sibling wave's migration 406),
+with no change to the agents table or the node-tenancy functions: `epigraph_publicize_claims` /
+`epigraph_share_claims_with_team` widen a group paper or merge it into the target scope's row on
+equal document key (re-point the edges, keep every ingest's provenance, a `merged_into`
+redirect, an audited and revertible event), and a maintenance re-tenant privatizes a public
+paper only while no other group's claim or edge references it. Until that lands, a publicized
+claim's `asserts` edge from a group paper stays the group's, and an application session cannot
+privatize a public paper at all (246's visibility guard).
+
+### Still open
+
+* Author nodes on widening: a group author node is not yet widened or merged when its claims are
+  publicized or shared (merge automatically only on a strong identifier, ORCID, ROR or an
+  explicit link; a name-only match becomes a match candidate), and the narrowing rule for a
+  public author node is open. Until then a publicized claim's `asserts` edge from a group author
+  node stays the group's.
+* Other writers of name-derived author nodes still write public rows: the workflow ingest
+  executor (`epigraph-ingest-executor`, which can run under a declared tenancy) and
+  `POST /api/v1/claims/:id/provenance`.
+* The operator CLI's meet replicas were not re-checked against a scoped author node:
+  `operator regroup` reads tier-A endpoint rows by type and any other endpoint through
+  `epigraph_node_tenancy` (which has the arm); `tenancy_backfill`'s edge checks
+  (`MET_ENDPOINTS`, `settle_world_edges_with_private_endpoints`) and migration 368's
+  `epigraph_workflow_edges_follow` meet endpoint rows by type with no agent arm. Both only
+  narrow, so neither makes an edge public, but an edge from a group author node to a workflow
+  that moves to another group is re-met as that group's alone.
+* Migration 396's `epigraph_narrow_own_claims` audience estimate counts `public.agents` under
+  its definer, which now includes every group's author nodes: an instance-wide count, not a
+  per-group one.
+* Author nodes that earlier non-public ingests created stay public (405 re-scopes nothing).
 * Engine reads of `papers` (`edge_factor.rs`, `matching/source_key.rs`) run under the session
   they are given, so on an unstamped pool a group paper is invisible to them.
-

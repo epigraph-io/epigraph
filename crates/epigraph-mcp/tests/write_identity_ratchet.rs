@@ -576,7 +576,9 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
     );
 }
 
-/// `#[tool]` bodies that run a WRITE (they call `reject_if_read_only`) and do
+/// `#[tool]` bodies that run a WRITE (their `SCOPE_MAP` scope is not a `:read`
+/// scope, `epigraph_mcp::scope_map::tool_writes`, the rule the read-only and
+/// elevated-write dispatch gates read; backlog 9ab1ffcb) and do
 /// NOT forward the request's `auth`, each with the reason. A new write tool
 /// that forgets `auth` is invisible to scan 2, which only sees a literal
 /// `None`; this list makes forgetting it a test failure instead (batch H-b
@@ -632,7 +634,7 @@ fn every_write_body_forwards_auth_or_is_listed() {
     let mut writes = 0usize;
     for (name, body) in tool_bodies(&text) {
         let body = body.split("\n    }\n").next().unwrap_or(&body).to_string();
-        if !body.contains("reject_if_read_only") {
+        if !epigraph_mcp::scope_map::tool_writes(&name) {
             continue;
         }
         writes += 1;

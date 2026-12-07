@@ -32,7 +32,11 @@
 //!    rows that go with them. A dry run (the default) stops there and writes
 //!    nothing, audit row included.
 //! 2. Any refused frame: exit 3, nothing written, even under `--apply`.
-//! 3. `--apply` needs `--confirm-delete <N>` with N the planned frame count.
+//! 3. `--apply` needs `--confirm-delete <N>` with N the planned frame count,
+//!    and `--actor <uuid>`, a registered human holding a live
+//!    `role:platform-custodian` assignment (checked before the transaction,
+//!    and again by the definer in it): deleting a frame is a custodial act
+//!    (migration 410).
 //! 4. In one transaction, under `lock_timeout`: the listed frames are locked
 //!    `FOR UPDATE` (every FK insert that names a frame takes `FOR KEY SHARE` on
 //!    it, so no new BBA or assignment can land mid-run), and the plan is
@@ -43,22 +47,29 @@
 //!    194 refuses any other delete of a retracted row, the frame's cascade
 //!    included (SPEC section 11 phase 1, K4b). The dry run prints the count as
 //!    `PURGE\tmass_functions\t<n>`.
-//! 6. Only the frames are deleted by this module; the companion rows go by the
-//!    foreign keys' `ON DELETE CASCADE`. A referential action runs as the
-//!    child table's owner and consults no row-security policy, which is why
-//!    `epigraph_maintenance` needs DELETE on `frames` alone (migration 158)
-//!    and why the cascade, not a policy, is what has to be accounted for.
-//!    The role holds DELETE on `mass_functions` (115) and none on
-//!    `claim_frames`, `ds_combined_beliefs` or `ds_bayesian_divergence`
-//!    (070); the cascade reaches all four regardless.
+//! 6. Only the frames are deleted by this module, through migration 410's
+//!    definer `epigraph_custodial_delete_frames(actor, frames, reason,
+//!    details)`; the companion rows go by the foreign keys' `ON DELETE
+//!    CASCADE`. The maintenance role holds no DELETE on `frames` since 410
+//!    (158 granted it, 410 moved it to the definer's NOLOGIN owner), so a
+//!    bare `DELETE FROM frames` on the maintenance DSN is refused. A
+//!    referential action runs as the child table's owner and consults no
+//!    row-security policy, which is why the cascade, not a policy, is what
+//!    has to be accounted for. The maintenance role holds DELETE on
+//!    `mass_functions` (115) and none on `claim_frames`, `ds_combined_beliefs`
+//!    or `ds_bayesian_divergence` (070); the cascade reaches all four
+//!    regardless.
 //! 7. The transaction's census (`pg_stat_xact_user_tables`, which counts the
 //!    cascade's deletes too) must be exactly the planned frames in `frames`,
 //!    the planned companion rows in each cascade table (purged rows included),
-//!    the purge's own grant rows and audit row, and nothing anywhere else. A row the plan did not see (a policy-filtered read, a write that
-//!    slipped past the locks) makes the counts differ, and the transaction is
-//!    rolled back.
-//! 8. One `security_events` row (`operator.frames_deleted`) naming the frames,
-//!    the cascade counts, the purge count and the reason, then the commit.
+//!    the purge's own grant rows and audit row, the definer's audit row, and
+//!    nothing anywhere else. A row the plan did not see (a policy-filtered
+//!    read, a write that slipped past the locks) makes the counts differ, and
+//!    the transaction is rolled back.
+//! 8. The definer's one `security_events` row (`platform.frames_deleted`, in
+//!    the platform audit trail) names the custodian's assignment, the actor,
+//!    the frames, the cascade counts, the purge count and the reason; then the
+//!    commit.
 //!
 //! # Residual race: edges
 //!
@@ -75,17 +86,22 @@
 use super::reown::{counter_delta, counter_violations};
 use super::tables;
 use anyhow::{bail, Context};
-use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use serde_json::json;
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// The `security_events.event_type` of an applied run.
-pub const EVENT: &str = "operator.frames_deleted";
+/// The `security_events.event_type` of an applied run, written by migration
+/// 410's definer. A `platform.` row, so the auditor role reads it through
+/// `epigraph_platform_audit` and no application session can forge one.
+pub const EVENT: &str = "platform.frames_deleted";
 
-/// The table migration 194's purge definer appends its audit row to.
-const PURGE_EVENT_TABLE: &str = "security_events";
+/// The platform role whose live assignment `--actor` must hold.
+pub const CUSTODIAN_ROLE: &str = "role:platform-custodian";
+
+/// The table migration 194's purge definer and migration 410's delete
+/// definer each append one audit row to.
+const EVENT_TABLE: &str = "security_events";
 /// Migration 194's purge-grant table, which the purge definer fills and
 /// empties inside this run's transaction.
 const PURGE_GRANT_TABLE: &str = "mass_function_purge_grants";
@@ -141,6 +157,9 @@ pub struct Options {
     pub confirm_delete: Option<usize>,
     pub reason: String,
     pub lock_timeout: String,
+    /// The custodian the delete is done for: a registered human holding a
+    /// live `role:platform-custodian` assignment. Required with `apply`.
+    pub actor: Option<Uuid>,
 }
 
 /// What a run decided and did.
@@ -433,12 +452,38 @@ pub async fn run(
         writeln!(out, "nothing to delete")?;
         return Ok(report);
     }
-    report.deleted = apply(conn, opts, &p).await?;
+    let Some(actor) = opts.actor else {
+        bail!(
+            "--apply needs --actor <uuid>, a live {CUSTODIAN_ROLE} (deleting a frame is a \
+             custodial act, migration 410). Nothing was written."
+        );
+    };
+    let assignment: Option<Uuid> =
+        sqlx::query_scalar("SELECT public.epigraph_role_assignment_for($1, $2, now())")
+            .bind(actor)
+            .bind(CUSTODIAN_ROLE)
+            .fetch_one(&mut *conn)
+            .await
+            .context("reading --actor's custodian assignment")?;
+    let Some(assignment) = assignment else {
+        bail!(
+            "--actor {actor} holds no live {CUSTODIAN_ROLE} assignment (list them with \
+             `epigraph-operator list-role-assignments --role {CUSTODIAN_ROLE}`). Nothing was \
+             written."
+        );
+    };
+    writeln!(out, "CUSTODIAN\t{actor}\t{assignment}")?;
+    report.deleted = apply(conn, opts, actor, &p).await?;
     writeln!(out, "DELETED: {} frame(s)", report.deleted)?;
     Ok(report)
 }
 
-async fn apply(conn: &mut PgConnection, opts: &Options, dry: &Plan) -> anyhow::Result<usize> {
+async fn apply(
+    conn: &mut PgConnection,
+    opts: &Options,
+    actor: Uuid,
+    dry: &Plan,
+) -> anyhow::Result<usize> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(&opts.lock_timeout)
@@ -518,28 +563,13 @@ async fn apply(conn: &mut PgConnection, opts: &Options, dry: &Plan) -> anyhow::R
             (want, 0, want)
         };
         expected.insert(PURGE_GRANT_TABLE.to_string(), grant_writes);
-        expected.insert(PURGE_EVENT_TABLE.to_string(), (1, 0, 0));
+        expected.insert(EVENT_TABLE.to_string(), (1, 0, 0));
     }
-    let got = sqlx::query("DELETE FROM frames WHERE id = ANY($1)")
-        .bind(&ids)
-        .execute(&mut *tx)
-        .await
-        .context("deleting the frames")?
-        .rows_affected();
-    let n = i64::try_from(ids.len())?;
-    if i64::try_from(got).ok() != Some(n) {
-        bail!("frames: deleted {got}, the plan has {n}; rolled back, nothing was written");
-    }
-    expected.insert("frames".to_string(), (0, 0, n));
-    let after = tables::xact_counters(&mut tx).await?;
-    let violations = counter_violations(&counter_delta(&before, &after), &expected);
-    if !violations.is_empty() {
-        bail!(
-            "the census found changes outside the plan; rolled back, nothing was written:\n{}",
-            violations.join("\n")
-        );
-    }
-
+    // The definer's own audit row (migration 410), beside the purge's.
+    expected
+        .entry(EVENT_TABLE.to_string())
+        .or_insert((0, 0, 0))
+        .0 += 1;
     let details = json!({
         "tool": "epigraph-operator",
         "command": "delete-frames",
@@ -554,25 +584,31 @@ async fn apply(conn: &mut PgConnection, opts: &Options, dry: &Plan) -> anyhow::R
         "purged_retracted_ids": dry.purge,
         "companion_claims": opts.companions,
         "missing": dry.missing,
-        "reason": opts.reason,
     });
-    let (client_addr, _) = SecurityEventRepository::connection_origin_conn(&mut tx).await?;
-    SecurityEventRepository::log_conn(
-        &mut tx,
-        &SecurityEventRow {
-            id: Uuid::new_v4(),
-            event_type: EVENT.to_string(),
-            agent_id: None,
-            success: Some(true),
-            details,
-            ip_address: client_addr,
-            user_agent: None,
-            correlation_id: None,
-            created_at: chrono::Utc::now(),
-        },
-    )
-    .await
-    .context("writing the audit row")?;
+    // Migration 410: the delete and its audit row, for the custodian, in one
+    // definer call. It re-checks the custodian (CUS04) and the reason itself.
+    let got: i32 =
+        sqlx::query_scalar("SELECT public.epigraph_custodial_delete_frames($1, $2, $3, $4)")
+            .bind(actor)
+            .bind(&ids)
+            .bind(&opts.reason)
+            .bind(&details)
+            .fetch_one(&mut *tx)
+            .await
+            .context("deleting the frames (epigraph_custodial_delete_frames)")?;
+    let n = i64::try_from(ids.len())?;
+    if i64::from(got) != n {
+        bail!("frames: deleted {got}, the plan has {n}; rolled back, nothing was written");
+    }
+    expected.insert("frames".to_string(), (0, 0, n));
+    let after = tables::xact_counters(&mut tx).await?;
+    let violations = counter_violations(&counter_delta(&before, &after), &expected);
+    if !violations.is_empty() {
+        bail!(
+            "the census found changes outside the plan; rolled back, nothing was written:\n{}",
+            violations.join("\n")
+        );
+    }
     tx.commit().await.context("committing")?;
     Ok(ids.len())
 }

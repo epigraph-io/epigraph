@@ -100,8 +100,12 @@ pub async fn delete_edge_bbas<'e, E: sqlx::PgExecutor<'e>>(
 /// repair's revert record), on the edge's slot. A record written before
 /// migration 267 names the edge in `perspective_id` and carries no slot; it is
 /// rewritten to `slot_kind = 'edge'`, `slot_id` = that id, no perspective, so
-/// it restores onto the key the row would hold today. A record that already
-/// carries a slot is returned unchanged.
+/// it restores onto the key the row would hold today. A record written before
+/// migration 412 carries no `class_weight_baked`; it gets `false` (an edge
+/// row's masses carry a transmission factor, never a class weight), because
+/// `jsonb_populate_record` would otherwise insert NULL into the NOT NULL
+/// column. A record that already carries a slot and the flag is returned
+/// unchanged.
 #[must_use]
 pub fn edge_bba_record_on_slot(mut record: serde_json::Value) -> serde_json::Value {
     if let Some(obj) = record.as_object_mut() {
@@ -111,6 +115,12 @@ pub fn edge_bba_record_on_slot(mut record: serde_json::Value) -> serde_json::Val
             obj.insert("slot_kind".to_string(), serde_json::json!("edge"));
             obj.insert("slot_id".to_string(), edge);
             obj.insert("perspective_id".to_string(), serde_json::Value::Null);
+        }
+        if obj
+            .get("class_weight_baked")
+            .is_none_or(serde_json::Value::is_null)
+        {
+            obj.insert("class_weight_baked".to_string(), serde_json::json!(false));
         }
     }
     record
@@ -640,6 +650,13 @@ pub struct MassFunctionRow {
     /// row's `properties->>'doi'` to the DOI of the paper asserting
     /// `claim_id`. See issue #197 Phase 3 and migration 046.
     pub evidence_id: Option<Uuid>,
+    /// `mass_functions.class_weight_baked` (migration 412): the stored masses
+    /// already carry an evidence-class weight (the assess route before 412),
+    /// so the fold reads the row through its untyped chain and never applies
+    /// a class weight to it (backlog 71d09b8d). Every writer stores raw
+    /// class-wise masses, so a written row is never flagged; the upsert
+    /// clears the flag when it rewrites a flagged row.
+    pub class_weight_baked: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -1073,8 +1090,12 @@ impl MassFunctionRepository {
                     evidence_type = EXCLUDED.evidence_type,
                     locality_tag = EXCLUDED.locality_tag,
                     evidence_id = EXCLUDED.evidence_id,
+                    -- Every writer stores raw class-wise masses (migration
+                    -- 412), so the rewritten row carries no baked weight.
+                    class_weight_baked = false,
                     created_at = NOW()
                 WHERE mass_functions.retracted_at IS NOT NULL
+                   OR mass_functions.class_weight_baked
                    OR (mass_functions.masses, mass_functions.conflict_k,
                        mass_functions.combination_method, mass_functions.source_strength,
                        mass_functions.evidence_type, mass_functions.locality_tag,
@@ -1371,7 +1392,7 @@ impl MassFunctionRepository {
         let sql = viewer.splice(
             &with_cached_combination_excluded(
                 r#"
-            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, created_at
+            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, class_weight_baked, created_at
             FROM mass_functions
             WHERE claim_id = $1 AND frame_id = $2
               /* {NOT_CACHED_COMBINATION} */
@@ -1403,7 +1424,7 @@ impl MassFunctionRepository {
     ) -> Result<Option<MassFunctionRow>, DbError> {
         let sql = viewer.splice(
             r#"
-            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, created_at
+            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, class_weight_baked, created_at
             FROM mass_functions
             WHERE id = $1
               /* {VISIBILITY:mass_functions} */
@@ -1433,7 +1454,7 @@ impl MassFunctionRepository {
         let sql = viewer.splice(
             &with_retracted_excluded(
                 r#"
-            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, created_at
+            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, class_weight_baked, created_at
             FROM mass_functions
             WHERE claim_id = $1
               /* {NOT_RETRACTED} */
@@ -1480,7 +1501,7 @@ impl MassFunctionRepository {
                 r#"
             SELECT mf.id, mf.claim_id, mf.frame_id, mf.source_agent_id, mf.perspective_id,
                    mf.slot_kind, mf.slot_id, mf.masses, mf.conflict_k, mf.combination_method, mf.source_strength,
-                   mf.evidence_type, mf.locality_tag, mf.evidence_id, mf.created_at
+                   mf.evidence_type, mf.locality_tag, mf.evidence_id, mf.class_weight_baked, mf.created_at
             FROM mass_functions mf
             JOIN frames f ON mf.frame_id = f.id
             WHERE mf.claim_id = $1 AND array_length(f.hypotheses, 1) = 2
@@ -1516,7 +1537,7 @@ impl MassFunctionRepository {
         let sql = viewer.splice(
             &with_retracted_excluded(
                 r#"
-            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, created_at
+            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, class_weight_baked, created_at
             FROM mass_functions
             WHERE claim_id = $1 AND frame_id = $2 AND perspective_id = $3
               /* {NOT_RETRACTED} */
@@ -1554,7 +1575,7 @@ impl MassFunctionRepository {
         let sql = viewer.splice(
             &with_retracted_excluded(
                 r#"
-            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, created_at
+            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, class_weight_baked, created_at
             FROM mass_functions
             WHERE claim_id = $1 AND frame_id = $2 AND perspective_id = ANY($3)
               /* {NOT_RETRACTED} */
@@ -2121,7 +2142,7 @@ impl MassFunctionRepository {
         let sql = viewer.splice(
             &with_retracted_excluded(
                 r#"
-            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, created_at
+            SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id, masses, conflict_k, combination_method, source_strength, evidence_type, locality_tag, evidence_id, class_weight_baked, created_at
             FROM mass_functions
             WHERE frame_id = $1
               /* {NOT_RETRACTED} */
@@ -2161,7 +2182,7 @@ impl MassFunctionRepository {
                 r#"
             SELECT id, claim_id, frame_id, source_agent_id, perspective_id, slot_kind, slot_id,
                    masses, conflict_k, combination_method,
-                   source_strength, evidence_type, locality_tag, evidence_id, created_at
+                   source_strength, evidence_type, locality_tag, evidence_id, class_weight_baked, created_at
             FROM mass_functions
             WHERE claim_id = ANY($1)
               /* {NOT_CACHED_COMBINATION} */
@@ -2522,6 +2543,12 @@ pub struct UntypedBbaProvenance {
     /// `mass_functions.slot_id` (migration 267): set for an edge, evidence or
     /// assessment BBA, which used to carry it as `perspective_id`.
     pub slot_id: Option<Uuid>,
+    /// `mass_functions.slot_kind` (migration 267): `edge`, `evidence` or
+    /// `assessment` when `slot_id` is set.
+    pub slot_kind: Option<String>,
+    /// `mass_functions.class_weight_baked` (migration 412): the masses
+    /// already carry an evidence-class weight.
+    pub class_weight_baked: bool,
     /// `frames.name` of the BBA's frame.
     pub frame_name: Option<String>,
     /// TRUE for a cached combination row, by [`cached_combination_predicate`].
@@ -2577,6 +2604,8 @@ impl MassFunctionRepository {
                    m.source_agent_id,
                    m.perspective_id,
                    m.slot_id,
+                   m.slot_kind::text AS slot_kind,
+                   m.class_weight_baked,
                    f.name::text AS frame_name,
                    {cached} AS cached_combination,
                    (m.combination_method IS NULL
@@ -3210,13 +3239,26 @@ mod tests {
         assert!(restored["perspective_id"].is_null(), "{restored}");
         assert_eq!(restored["masses"], legacy["masses"], "{restored}");
 
+        assert_eq!(restored["class_weight_baked"], false, "{restored}");
+
         let current = serde_json::json!({
+            "id": Uuid::new_v4(), "perspective_id": null,
+            "slot_kind": "edge", "slot_id": edge, "class_weight_baked": false,
+        });
+        assert_eq!(edge_bba_record_on_slot(current.clone()), current);
+        let unkeyed = serde_json::json!({
+            "id": Uuid::new_v4(), "perspective_id": null, "class_weight_baked": false,
+        });
+        assert_eq!(edge_bba_record_on_slot(unkeyed.clone()), unkeyed);
+        // A record written before migration 412 has no flag: it restores
+        // unflagged rather than as NULL into the NOT NULL column.
+        let pre_412 = serde_json::json!({
             "id": Uuid::new_v4(), "perspective_id": null,
             "slot_kind": "edge", "slot_id": edge,
         });
-        assert_eq!(edge_bba_record_on_slot(current.clone()), current);
-        let unkeyed = serde_json::json!({"id": Uuid::new_v4(), "perspective_id": null});
-        assert_eq!(edge_bba_record_on_slot(unkeyed.clone()), unkeyed);
+        let mut want = pre_412.clone();
+        want["class_weight_baked"] = serde_json::json!(false);
+        assert_eq!(edge_bba_record_on_slot(pre_412), want);
     }
 
     #[test]
@@ -3236,6 +3278,7 @@ mod tests {
             evidence_type: Some("rct".to_string()),
             locality_tag: "unknown".to_string(),
             evidence_id: Some(Uuid::new_v4()),
+            class_weight_baked: false,
             created_at: Utc::now(),
         };
     }
@@ -3262,6 +3305,7 @@ mod tests {
                 evidence_type: None,
                 locality_tag: "unknown".to_string(),
                 evidence_id: None,
+                class_weight_baked: false,
                 created_at: Utc::now(),
             };
         let some = Some(Uuid::new_v4());

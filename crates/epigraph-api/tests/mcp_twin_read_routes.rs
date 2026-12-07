@@ -308,6 +308,282 @@ async fn verify_twin_reports_as_the_tool_and_hides_an_unreadable_claim(pool: PgP
     assert_eq!(bad_request_message(status, &body), refused.message);
 }
 
+// ── verify_claim on a sealed claim (backlog 0a6ce179) ──────────────────────
+
+/// A keyed agent row whose `public_key` is `signer`'s (`key_kind` defaults to
+/// `ed25519`, a signature verifier).
+async fn keyed_agent(pool: &PgPool, signer: &epigraph_crypto::AgentSigner) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO agents (id, public_key, agent_type) VALUES ($1, $2, 'system') RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(signer.public_key().to_vec())
+    .fetch_one(pool)
+    .await
+    .expect("seed a keyed agent")
+}
+
+/// Seal `claim` under `group` exactly as the privatization route does: the
+/// real `seal_claims_conn` on a maintenance connection, re-signing the sealed
+/// form with `server` (signer agent `server_id`).
+async fn seal_claim(
+    pool: &PgPool,
+    claim: Uuid,
+    group: Uuid,
+    server: &epigraph_crypto::AgentSigner,
+    server_id: Uuid,
+) {
+    use epigraph_db::repos::privatization::{PrivatizationRepository, SealCommitItem};
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seed an active key epoch");
+    let content_ct = format!("ciphertext of {claim}").into_bytes();
+    let item = SealCommitItem {
+        claim_id: claim,
+        content_hash: blake3::hash(&content_ct).as_bytes().to_vec(),
+        content_ct,
+        labels_ct: b"labels ct".to_vec(),
+        properties_ct: b"properties ct".to_vec(),
+        versions: Vec::new(),
+        evidence: Vec::new(),
+    };
+    let (scoped, _viewer) = fixture::bypass(pool).await;
+    let (mut conn, _lease) = scoped
+        .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::PrivatizationApply)
+        .await
+        .expect("maintenance connection");
+    let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+    let sealed = PrivatizationRepository::seal_claims_conn(
+        &mut tx,
+        group,
+        0,
+        &[item],
+        Some(epigraph_db::repos::EdgeSigningKey {
+            signer: server,
+            signer_id: server_id,
+        }),
+    )
+    .await
+    .expect("seal");
+    tx.commit().await.expect("commit the seal");
+    assert_eq!(sealed, vec![claim], "CALIBRATION: the claim was sealed");
+}
+
+/// The tool's and the route's report for `claim` as `agent`, asserted equal.
+async fn verify_both(router: &Router, server: &EpiGraphMcpFull, agent: Uuid, claim: Uuid) -> Value {
+    let viewer = mcp_viewer(server, agent).await;
+    let tool = tools::claims::verify_claim(
+        server,
+        &viewer,
+        serde_json::from_value(json!({ "claim_id": claim.to_string() })).unwrap(),
+    )
+    .await
+    .expect("verify_claim");
+    let (status, body) = get(
+        router,
+        &format!("/api/v1/claims/{claim}/verify"),
+        &bearer(agent, &["claims:read"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, tool_json(&tool), "the route and the tool disagree");
+    body
+}
+
+/// A sealed claim is reported SEALED, with the server's signature valid over
+/// the stored ciphertext digest and the ciphertext matching it, on both
+/// transports. FAILS before the fix: the row was compared as a plain one
+/// (BLAKE3 of the sentinel body against the ciphertext digest), so every
+/// sealed claim reported `hash_check: "mismatch"`, the tampering signal, and
+/// no `sealed` field existed.
+///
+/// Then the ciphertext is rewritten: the member is told `mismatch`, still
+/// sealed. A sealed claim is not a pass for its ciphertext.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verify_reports_a_sealed_claim_as_sealed_on_both_transports(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "verify-seal-member").await;
+    let claim = fixture::seed_group_claim(&pool, member, group, "a claim to seal").await;
+    // The original carries a signature, so the seal stashes one.
+    sqlx::query("UPDATE claims SET signature = $2, signer_id = $3 WHERE id = $1")
+        .bind(claim)
+        .bind(vec![0x11u8; 64])
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("give the original a signature");
+    let server_key = epigraph_crypto::AgentSigner::generate();
+    let server_id = keyed_agent(&pool, &server_key).await;
+    seal_claim(&pool, claim, group, &server_key, server_id).await;
+
+    let body = verify_both(&router, &server, member, claim).await;
+    assert_eq!(body["sealed"], true, "{body}");
+    assert_eq!(body["signed"], true, "{body}");
+    assert_eq!(
+        body["signature_valid"], true,
+        "the server's signature over the ciphertext digest: {body}"
+    );
+    assert_eq!(body["hash_check"], "match", "{body}");
+    assert_eq!(body["hash_matches"], true, "{body}");
+    assert_eq!(
+        body["pre_seal_signature_present"], true,
+        "a member of the sealing group is told a stash exists: {body}"
+    );
+
+    // The body is rewritten, the ciphertext and digest left alone: other
+    // readers of the row would see the forged text, so it is no seal and is
+    // compared as a plain row. FAILS before the review fix: only the
+    // ciphertext was compared, and the member was told `match`.
+    let sentinel = format!("[sealed:x{}]", claim.simple());
+    set_content(&pool, claim, "a forged body under a sealed digest").await;
+    let body = verify_both(&router, &server, member, claim).await;
+    assert_eq!(body["sealed"], false, "{body}");
+    assert_eq!(body["hash_check"], "mismatch", "{body}");
+    set_content(&pool, claim, &sentinel).await;
+
+    sqlx::query("UPDATE claim_encryption SET encrypted_content = $2 WHERE claim_id = $1")
+        .bind(claim)
+        .bind(b"rewritten ciphertext".to_vec())
+        .execute(&pool)
+        .await
+        .expect("rewrite the ciphertext");
+    let body = verify_both(&router, &server, member, claim).await;
+    assert_eq!(body["sealed"], true, "{body}");
+    assert_eq!(body["hash_check"], "mismatch", "{body}");
+}
+
+/// Rewrite claim `claim`'s body, leaving its digest and signature alone.
+async fn set_content(pool: &PgPool, claim: Uuid, content: &str) {
+    sqlx::query("UPDATE claims SET content = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(content)
+        .execute(pool)
+        .await
+        .expect("rewrite the body");
+}
+
+/// A PUBLIC claim whose body is rewritten to the seal's sentinel is reported
+/// as tampered, not sealed, to every reader, on both transports: a public
+/// claim cannot be sealed (trigger `claim_encryption_no_public_sealed`), so
+/// the sentinel there can only be a rewritten body. FAILS before the review
+/// fix: a stranger and the claim's own author (neither in the claim's owner
+/// group) were told `sealed: true, hash_check: "not_applicable"`, so a signed
+/// public claim whose body was wiped reported a valid signature and no
+/// integrity verdict.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verify_reports_a_sentinel_body_on_a_public_claim_as_mismatch(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "verify-public-author").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "verify-public-stranger").await;
+    let claim = fixture::seed_public_claim(&pool, author, "a public claim").await;
+    sqlx::query("UPDATE claims SET content_hash = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(blake3::hash(b"a public claim").as_bytes().to_vec())
+        .execute(&pool)
+        .await
+        .expect("an honest digest");
+    let body = verify_both(&router, &server, stranger, claim).await;
+    assert_eq!(
+        (body["sealed"].clone(), body["hash_check"].clone()),
+        (json!(false), json!("match")),
+        "CALIBRATION: the honest row verifies: {body}"
+    );
+
+    set_content(&pool, claim, &format!("[sealed:x{}]", claim.simple())).await;
+    for reader in [stranger, author] {
+        let body = verify_both(&router, &server, reader, claim).await;
+        assert_eq!(body["sealed"], false, "{body}");
+        assert_eq!(body["hash_check"], "mismatch", "{body}");
+        assert_eq!(body["hash_matches"], false, "{body}");
+        assert!(body.get("pre_seal_signature_present").is_none(), "{body}");
+    }
+}
+
+/// A `fully_private` claim as `POST /api/v1/claims` writes it (`[private]`
+/// body, the digest over that body, the client's ciphertext in
+/// `claim_encryption`) is not a SEAL and stays an honest row, on both
+/// transports: `sealed: false`, `match`. FAILS on the first cut of the fix,
+/// which took any readable `claim_encryption` row for a seal and compared
+/// the client ciphertext's digest with the body's, telling the member
+/// `mismatch` on an untouched row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verify_reports_a_fully_private_row_as_an_honest_plain_row(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "verify-private-member").await;
+    let claim = fixture::seed_group_claim(&pool, member, group, "[private]").await;
+    sqlx::query("UPDATE claims SET content_hash = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(blake3::hash(b"[private]").as_bytes().to_vec())
+        .execute(&pool)
+        .await
+        .expect("the route's digest: BLAKE3 of the stored body");
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("seed an active key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption \
+             (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', $3)",
+    )
+    .bind(claim)
+    .bind(group)
+    .bind(b"client ciphertext".to_vec())
+    .execute(&pool)
+    .await
+    .expect("the client's ciphertext row");
+
+    let body = verify_both(&router, &server, member, claim).await;
+    assert_eq!(body["sealed"], false, "{body}");
+    assert_eq!(body["hash_check"], "match", "{body}");
+    assert!(body.get("pre_seal_signature_present").is_none(), "{body}");
+}
+
+/// The tampering signal survives the seal check, on both transports: a
+/// claim whose digest was altered without a seal is NOT sealed and reports
+/// `mismatch`; and a body rewritten to the seal's sentinel, with no
+/// `claim_encryption` row, is not taken for a seal by a member of the owner
+/// group (which would have read the row) and still reports `mismatch`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verify_still_reports_an_unsealed_digest_change_as_mismatch(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "verify-tamper-member").await;
+    let claim = fixture::seed_group_claim(&pool, member, group, "a claim to tamper with").await;
+    sqlx::query("UPDATE claims SET content_hash = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(blake3::hash(b"the original body").as_bytes().to_vec())
+        .execute(&pool)
+        .await
+        .expect("seed a digest that is not the body's");
+    let body = verify_both(&router, &server, member, claim).await;
+    assert_eq!(body["sealed"], false, "{body}");
+    assert_eq!(body["hash_check"], "mismatch", "{body}");
+    assert!(body.get("pre_seal_signature_present").is_none(), "{body}");
+
+    sqlx::query("UPDATE claims SET content = $2 WHERE id = $1")
+        .bind(claim)
+        // The seal's sentinel (`seal_content_sentinel`), spelled out.
+        .bind(format!("[sealed:x{}]", claim.simple()))
+        .execute(&pool)
+        .await
+        .expect("rewrite the body to the sentinel");
+    let body = verify_both(&router, &server, member, claim).await;
+    assert_eq!(
+        body["sealed"], false,
+        "a sentinel alone is not a seal: {body}"
+    );
+    assert_eq!(body["hash_check"], "mismatch", "{body}");
+}
+
 // ── compare_methods ────────────────────────────────────────────────────────
 
 /// `GET /api/v1/claims/:id/compare-methods` answers the tool's JSON for a

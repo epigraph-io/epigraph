@@ -1623,12 +1623,23 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              whose id the BBA may carry and grants nothing alone; it is AND-ed with the team \
              arm keyed on `epigraph_session_operator_teams`.",
         ),
+        // `agents_identity`'s `USING (true)` was listed here until migration
+        // 405 (backlog 34864fb5) keyed a group author node on the session
+        // (`epigraph_session_groups()`); the arm below is what is left of it.
         (
             "agents_identity",
-            "true",
-            "USING (true): an agent row must render authorship on a public claim, and \
-             PostgreSQL has no column-level RLS. The projection is the control; the \
-             VISIBILITY-EXEMPT comment in 077 names the call sites that do and do not apply it.",
+            "scope_group_id IS NULL",
+            "405: an UNSCOPED agent (every principal, every public author node) is an \
+             instance-wide identity that must render authorship on a public claim; row-only on \
+             purpose, as `visibility = 'public'` is for a tier-A row. A scoped author node is \
+             read through the session's groups in the sibling arm.",
+        ),
+        (
+            "agents_scoped_row_writable",
+            "scope_group_id IS NULL",
+            "405: the RESTRICTIVE insert policy grants nothing; its unscoped arm leaves an \
+             unscoped insert to 077's `agents_provision` exactly as before, and a scoped row \
+             needs a group the session writes (the sibling arm).",
         ),
         (
             "agents_provision",
@@ -2264,6 +2275,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          maintenance definers and read on the maintenance DSN",
     ),
     (
+        "paper_merges",
+        "migration 406 (backlog 34864fb5): each merge of a group paper into the target \
+         scope's row by publicize or share (audit, revert record, redirect); REVOKE ALL from \
+         epigraph_app, written by the widening definer, read through the 406 redirect definer",
+    ),
+    (
         "paper_key_unresolved",
         "migration 376 (backlog 8173292a): the papers whose key an operator marked \
          unresolved; REVOKE ALL from epigraph_app, written and cleared by the 376 \
@@ -2748,6 +2765,23 @@ async fn symmetric_dedup_holds_when_the_existing_edge_is_invisible_to_the_writer
     // excludes `decomposes_to` — true by inspection. The whole premise of this
     // test is that the app role is the filtered one, so the over-broad-refusal
     // this arm guards against has to be measured there.
+    //
+    // Migration 407 refuses a non-privileged `decomposes_to` edge onto a ROOT
+    // claim whose group the writer does not write, and c3/c4 are world-owned
+    // roots no session writes. Each gets a public parent on the owner
+    // connection first, so this arm still measures 090's predicate.
+    let parent = fixture::seed_public_claim(&pool, agent, "m090 public parent").await;
+    for child in [c3, c4] {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
+        )
+        .bind(parent)
+        .bind(child)
+        .execute(&pool)
+        .await
+        .expect("seed a public parent so the target is no root (407)");
+    }
     for (s, t) in [(c3, c4), (c4, c3)] {
         sqlx::query(
             "INSERT INTO edges (source_id, source_type, target_id, target_type, \

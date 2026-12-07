@@ -435,6 +435,12 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
+        "crates/epigraph-api/src/routes/rulings_record.rs",
+        "write_record",
+        2,
+        Signed,
+    ),
+    site(
         "crates/epigraph-api/src/routes/spans.rs",
         "close_span",
         2,
@@ -687,6 +693,15 @@ const REGISTER: &[Site] = &[
         "crates/epigraph-mcp/src/tools/ingestion.rs",
         "walk_document",
         4,
+        Signed,
+    ),
+    // The same walk's claim-to-claim `decomposes_to` plan edge, under its own
+    // savepoint so a root-attach refusal (DCR01) skips that one edge; signed
+    // with the walk's key at INSERT.
+    site(
+        "crates/epigraph-mcp/src/tools/ingestion.rs",
+        "write_decomposition_edge",
+        1,
         Signed,
     ),
     site(

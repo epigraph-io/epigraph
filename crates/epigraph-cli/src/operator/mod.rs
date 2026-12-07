@@ -115,7 +115,9 @@
 //! * `delete-frames` — remove an explicit list of test or probe `frames` rows
 //!   with the companion test-claim rows that cascade from them, refusing every
 //!   frame a real claim's BBA, a factor, a child frame, a cached belief or an
-//!   edge still depends on. Audited (`operator.frames_deleted`).
+//!   edge still depends on. A custodial act since migration 410: `--apply`
+//!   names a live `role:platform-custodian` (`--actor`), and the delete
+//!   definer writes the `platform.frames_deleted` audit row.
 //!
 //! And a claim retirement (backlog 83f392fd; migration 395; see
 //! [`withdraw_claims`]):
@@ -127,6 +129,16 @@
 //!   re-derived), dry run by default, with a manifest and an audit row
 //!   (`operator.claims_withdrawn`); `withdraw-claims-reverse` revives exactly
 //!   what a manifest's run withdrew.
+//!
+//! And the typed retirement record of claims retired before it existed
+//! (backlog de65d02f; see [`type_retirements`]):
+//!
+//! * `type-retirements` — classify every retired, untyped claim from its
+//!   pointers and edges and write its `retired_kind` / `retired_into` (time
+//!   and actor from exact sources only), dry run by default (the count per
+//!   class, HAND rows left for a person), batched, with a manifest and an
+//!   audit row (`operator.retirements_typed`); `reverse-retirement-types`
+//!   clears exactly what a manifest's run wrote.
 //!
 //! And a frame's belief tier (backlog 8773a687; see [`frame_belief_profile`]):
 //!
@@ -294,9 +306,11 @@ pub mod factor_audit;
 pub mod frame_belief_profile;
 pub mod group_role;
 pub mod hallucination_screen;
+pub mod hash_agent_duplicates;
 pub mod hide;
 pub mod human;
 pub mod legacy;
+pub mod legacy_dedup_residue;
 pub mod link;
 pub mod manifest;
 pub mod merge_papers;
@@ -318,6 +332,7 @@ pub mod split_paper;
 pub mod system_agent;
 pub mod tables;
 pub mod team_group;
+pub mod type_retirements;
 pub mod withdraw_claims;
 pub mod workflow_submitter;
 pub mod write_scopes;

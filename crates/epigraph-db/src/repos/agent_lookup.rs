@@ -8,10 +8,13 @@
 //!
 //! # A new disclosure surface, held to what the caller could already read
 //!
-//! `agents` rows are readable by every session (migration 077 section 9:
-//! `agents_identity ... USING (true)`), and `GET /api/v1/agents/:id` answers
-//! for any id, so the EXISTENCE of an agent, its `public_key` and
-//! `created_at` are not secrets. Its NAME is shown only when migration 309's
+//! Every `agents` row but a group's author node is readable by every session
+//! (migration 077 section 9's `agents_identity`; since migration 405 a row
+//! with a `scope_group_id` is read by that group's members only, and every
+//! read here is on the caller's stamped connection, so such a row is absent
+//! for anyone else), and `GET /api/v1/agents/:id` answers for any id, so the
+//! EXISTENCE of an unscoped agent, its `public_key` and `created_at` are not
+//! secrets. Its NAME is shown only when migration 309's
 //! `epigraph_agent_disclosure` admits the caller's stamped session (spec
 //! `docs/superpowers/specs/2026-11-24-human-identity-visibility-design.md`):
 //! every non-human agent is named to everyone; a human principal only to
@@ -835,11 +838,15 @@ impl AgentLookupRepository {
         //    reverse binding, roles and attachments are all withheld below,
         //    and its name is the `oauth:<client row id>` placeholder
         //    (migration 322), so its card reads as a nameless service
-        //    principal's (operator ruling C7).
+        //    principal's (operator ruling C7). The key the name evidence is
+        //    tested against is a group author node's scoped name key
+        //    (migration 405: its `public_key` is a random non-verifier, so the
+        //    public node of the name keeps the name's key); the row is read
+        //    under `agents_identity`, so only its group's members see it.
         let sql = format!(
             "SELECT a.id, CASE WHEN d_a.named THEN a.display_name \
                                ELSE public.epigraph_unnamed_agent_name(a.id) END AS display_name, \
-                    a.created_at, a.public_key, \
+                    a.created_at, COALESCE(a.scoped_name_key, a.public_key), \
                     COALESCE(a.agent_type = 'role', false) AS is_role_node, \
                     EXISTS (SELECT 1 FROM public.system_agents sa WHERE sa.agent_id = a.id) \
                         AS is_system, \
@@ -1022,10 +1029,14 @@ impl AgentLookupRepository {
     }
 
     /// What the document ingest needs to know about each of `ids` it may
-    /// attach as an author: public `agents` columns (`agents_identity` is
-    /// `USING (true)`, so this reveals nothing a caller could not read with
-    /// `GET /api/v1/agents/:id`) and migration 148's registry, which the
-    /// application role may read. Unknown ids are dropped; at most
+    /// attach as an author: `agents` columns read under `agents_identity` on
+    /// `conn` (every unscoped agent, and a group author node only for its
+    /// group's members since migration 405, so this reveals nothing a caller
+    /// could not read with `GET /api/v1/agents/:id`) and migration 148's
+    /// registry, which the application role may read. `public_key` is the
+    /// stored key, so a group author node's (a random one) never equals a
+    /// name-derived key: the name-path comparison in the ingest is against
+    /// the scope's own node, decided in the walk's transaction. Unknown ids are dropped; at most
     /// [`CANDIDATE_POOL`] ids.
     ///
     /// # Errors
@@ -1503,6 +1514,16 @@ impl IdentityLinks {
     /// The links with either side in `ids`, through the session-scoped reader
     /// (a link whose human the session may not see named is withheld), and the
     /// names of both sides through migration 309's disclosure.
+    ///
+    /// A link with a side the session cannot READ is withheld too: 371's
+    /// reader gates on the human alone, and since migration 405 an ingest
+    /// side may be a group's author node, which `agents_identity` hides from
+    /// a non-member. Showing its id on the human's card would tell a stranger
+    /// that some group holds a record of this person. [`AgentDisclosureRepository::names`]
+    /// reads `agents` under row security on `conn`, so a side it omits is one
+    /// the session cannot read.
+    ///
+    /// [`AgentDisclosureRepository::names`]: crate::repos::agent_disclosure::AgentDisclosureRepository::names
     async fn read(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Self, DbError> {
         let links =
             crate::repos::agent::AgentIdentityLinkRepository::live_links_conn(conn, ids).await?;
@@ -1518,6 +1539,9 @@ impl IdentityLinks {
         let mut by_human: HashMap<Uuid, Vec<LinkedIdentity>> = HashMap::new();
         let mut by_record = HashMap::new();
         for l in links {
+            if !(names.contains_key(&l.ingest_agent_id) && names.contains_key(&l.human_agent_id)) {
+                continue;
+            }
             by_human
                 .entry(l.human_agent_id)
                 .or_default()
