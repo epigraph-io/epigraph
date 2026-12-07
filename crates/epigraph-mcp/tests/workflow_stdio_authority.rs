@@ -697,7 +697,7 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
 /// on a group-private lineage, nothing written and the id not named. On a
 /// PUBLIC lineage another agent submitted in its own group, the gate's
 /// residual arm admits that server, and the plan membership definer
-/// (migration 410) refuses the step's `executes` edge, nothing written.
+/// (migration 413) refuses the step's `executes` edge, nothing written.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_undeclared_signer_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
     let member_server = app_role_server(&pool, MEMBER_SEED).await;
@@ -731,7 +731,7 @@ async fn an_undeclared_signer_stdio_outsider_cannot_mutate_a_group_private_linea
     // the member's group. The gate still admits the undeclared signer (its
     // `undeclared_signer` arm), but since migration 409 the plan's `executes`
     // edge is the plan group's, which the outsider does not write, so it goes
-    // through migration 410's definer, and the database admits no such arm:
+    // through migration 413's definer, and the database admits no such arm:
     // the database's own authority check refuses it, nothing is written and
     // no provenance row survives (operator ruling 2026-12-06, option 1).
     let (member_viewer, _) = stdio(&pool, &member_server, MEMBER_SEED).await;

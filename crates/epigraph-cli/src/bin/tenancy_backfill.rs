@@ -2108,13 +2108,13 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // edge another writer's group owns (a plan the shared system agent
     // ingested). The owner is load-bearing.
     ("epigraph_retire_plan_members", 364),
-    // 410, `add_step`'s write of a public plan's `executes` edge when the
+    // 413, `add_step`'s write of a public plan's `executes` edge when the
     // caller does not write the plan's group (operator ruling 2026-12-06,
     // option 1). Fails CLOSED under a non-member owner: its INSERT of an edge
     // owned by the plan's group is refused by `edges_tenancy`'s WITH CHECK
     // for exactly the callers it exists for, and its audit row is attributed
     // to the principal (admitted either way). The owner is load-bearing.
-    ("epigraph_add_plan_member", 410),
+    ("epigraph_add_plan_member", 413),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history
     // listing. It reads the FORCEd `agent_prompt_snapshots` and
@@ -4210,7 +4210,7 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_retire_plan_members(uuid, uuid[])",
         true,
     ),
-    // 410: MCP and REST `add_step` call it on the request DSN for a public
+    // 413: MCP and REST `add_step` call it on the request DSN for a public
     // plan in a group the caller does not write; without the grant every such
     // step (the submitter's operator, a delegate, the admin arm) is 42501.
     (

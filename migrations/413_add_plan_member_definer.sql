@@ -1,4 +1,4 @@
--- 410: `add_step` writes a public plan's `executes` edge through a SECURITY
+-- 413: `add_step` writes a public plan's `executes` edge through a SECURITY
 -- DEFINER that re-checks live workflow authority and stamps the plan's group
 -- (backlog 0239f852; operator ruling 2026-12-06, option 1).
 --
@@ -118,10 +118,10 @@
 -- 3. DEPLOY AND UNDO
 -- ===================================================================
 --
--- Order: migrate, then the binary (a 410 binary on a pre-410 database fails
+-- Order: migrate, then the binary (a 413 binary on a pre-413 database fails
 -- the identity-arm `add_step` with 42883, as it failed before with the
 -- row-security refusal). Undo (roll the binary back first):
--- `docs/runbooks/410-undo.sql` drops the function; edges it wrote stay the
+-- `docs/runbooks/413-undo.sql` drops the function; edges it wrote stay the
 -- plan group's.
 -- **Applied to throwaway databases only, NOT to any deployed database.**
 
@@ -322,7 +322,7 @@ DO $$ BEGIN
         EXECUTE 'ALTER FUNCTION public.epigraph_add_plan_member(uuid, uuid, jsonb, uuid, '
                 'timestamptz, bytea, bytea, uuid, uuid, uuid) OWNER TO epigraph_maintenance';
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 410 plan '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 413 plan '
                      'membership definer stays owned by the migration runner.';
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN

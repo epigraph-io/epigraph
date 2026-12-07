@@ -105,7 +105,7 @@ const CALLS: &[&str] = &[
     // The document ingest's marked writer's primitive: one row of a fact per
     // ingest principal (`ingest_written.rs`).
     "EdgeRepository::create_if_absent_for_ingest_principal_signed_conn(",
-    // A public plan's `executes` edge through migration 410's definer
+    // A public plan's `executes` edge through migration 413's definer
     // (`add_step` when the caller does not write the plan's group): a signed
     // twin taking the transport's key.
     "EdgeRepository::create_plan_member_by_definer_signed_conn(",
@@ -369,7 +369,7 @@ const DB_REGISTER: &[DbSite] = &[
     // attestation is computed by the caller's transport key and bound as
     // passed (`edge_signature::insert_plan_member_by_definer_conn`, Signed).
     DbSite {
-        migration: "410_add_plan_member_definer.sql",
+        migration: "413_add_plan_member_definer.sql",
         function: "epigraph_add_plan_member",
         count: 1,
         status: CallerAttested,
@@ -642,7 +642,7 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
-    // The attested INSERT through migration 410's plan membership definer:
+    // The attested INSERT through migration 413's plan membership definer:
     // the digest and the v1 signature computed here, bound by the definer.
     site(
         "crates/epigraph-db/src/repos/edge_signature.rs",

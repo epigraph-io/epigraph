@@ -989,7 +989,7 @@ const EXECUTOR_ENTRY_POINTS: &[&str] = &[
     // it inside the executor crate, which this scan does not read.
     "execute_workflow_ingest_plan_in_group(",
     "epigraph_ingest_executor::add_step(",
-    // `add_step` with the admin act migration 410's definer re-checks; both
+    // `add_step` with the admin act migration 413's definer re-checks; both
     // MCP and HTTP `add_step` call this form.
     "epigraph_ingest_executor::add_step_as(",
     "epigraph_ingest_executor::delete_step(",

@@ -3534,7 +3534,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "edge_signature.rs",
         "insert_plan_member_by_definer_conn",
-        "WRITE through migration 410's SECURITY DEFINER `epigraph_add_plan_member`: one public plan `executes` edge, attested at INSERT (the digest and v1 signature computed here, bound by the definer), re-made once over the stored row if the database rewrote a column. The definer re-checks the session principal's live workflow authority and stamps the plan's group; it returns only the row it wrote, so there is no read for a viewer to filter.",
+        "WRITE through migration 413's SECURITY DEFINER `epigraph_add_plan_member`: one public plan `executes` edge, attested at INSERT (the digest and v1 signature computed here, bound by the definer), re-made once over the stored row if the database rewrote a column. The definer re-checks the session principal's live workflow authority and stamps the plan's group; it returns only the row it wrote, so there is no read for a viewer to filter.",
     ),
     (
         "edge.rs",
@@ -3563,7 +3563,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "edge.rs",
         "create_plan_member_by_definer_signed_conn",
-        "WRITE PATH. `add_step`'s public plan `executes` edge for a caller that does not write the plan's group (migration 410): the same VISIBILITY-EXEMPT in-force dedup probe the edge primitives run inside a write (it must see an existing edge whoever asks, or the get half becomes a duplicate create), then the definer write; the edge is public, so the probe reads nothing the caller could not.",
+        "WRITE PATH. `add_step`'s public plan `executes` edge for a caller that does not write the plan's group (migration 413): the same VISIBILITY-EXEMPT in-force dedup probe the edge primitives run inside a write (it must see an existing edge whoever asks, or the get half becomes a duplicate create), then the definer write; the edge is public, so the probe reads nothing the caller could not.",
     ),
     // Atlas P3a (migration 197): the operator layout build's writes.
     (

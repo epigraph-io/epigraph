@@ -135,7 +135,7 @@ pub enum StepOpError {
     },
     /// `add_step` on a PUBLIC plan whose group the caller does not write: the
     /// plan's `executes` edge is the plan's group's (migration 409), so it is
-    /// written through migration 410's definer, which re-checks the caller's
+    /// written through migration 413's definer, which re-checks the caller's
     /// live workflow authority in the database and refused it (`WFO07`, or
     /// `WFO01` / `WFO09` / an armed agent scope's `AGS01`, all 42501). The
     /// workflow gate admitted the caller, so this is a gate and database
@@ -582,7 +582,7 @@ async fn remove_follows_pair(
 /// row security would refuse an edge in that group
 /// (`GroupMembershipRepository::session_admits_group_write_conn`: not a
 /// privileged session, and the stamp does not write it), the edge goes
-/// through migration 410's SECURITY
+/// through migration 413's SECURITY
 /// DEFINER (`EdgeRepository::create_plan_member_by_definer_signed_conn`),
 /// which re-checks the caller's live workflow authority in the database and
 /// stamps the plan's group; a refusal there is
@@ -609,7 +609,7 @@ pub async fn add_step(
 
 /// [`add_step`] for a caller the workflow gate admitted through its audited
 /// `claims:admin` arm: `admin` is that act (the token's client record and
-/// id), which migration 410's definer re-checks when the plan's `executes`
+/// id), which migration 413's definer re-checks when the plan's `executes`
 /// edge goes through it (see [`add_step`], "The membership edge"). `None`
 /// for every other arm.
 pub async fn add_step_as(
@@ -805,7 +805,7 @@ pub async fn add_step_as(
         None => serde_json::json!({"level": 2}),
     };
     // The membership edge of a public plan in a group the caller does not
-    // write goes through migration 410's definer ("The membership edge").
+    // write goes through migration 413's definer ("The membership edge").
     let definer_owner = match plan_public_owner {
         Some(owner) if !owner.is_nil() && owner != Uuid::from_u128(0xdead) => {
             if epigraph_db::GroupMembershipRepository::session_admits_group_write_conn(

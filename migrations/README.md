@@ -6633,7 +6633,7 @@ the commit that closes it. No block is open.
   and drops the predicate; source-owned edges written in between stay their groups'). **Deploy
   order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
   database.**
-- **410**: `add_plan_member_definer` (backlog 0239f852; operator ruling 2026-12-06, option 1:
+- **413**: `add_plan_member_definer` (backlog 0239f852; operator ruling 2026-12-06, option 1:
   "delegates write executes edges only through the workflow tools, via a SECURITY DEFINER function
   that checks live workflow authority and stamps the plan's group"). `epigraph_add_plan_member(
   p_workflow, p_step, p_properties, p_id, p_created_at, p_digest, p_signature, p_signer,
@@ -6656,11 +6656,11 @@ the commit that closes it. No block is open.
   (`edge_signature::insert_plan_member_by_definer_conn`, behind
   `EdgeRepository::create_plan_member_by_definer_signed_conn` and its in-force dedup probe) and
   bound as passed; `edge_writer_signing_ratchet` registers the function `CallerAttested`. The
-  generic edge tools never call it. Pinned by `epigraph-db/tests/workflow_add_plan_member_410.rs`
+  generic edge tools never call it. Pinned by `epigraph-db/tests/workflow_add_plan_member_413.rs`
   (application role, each arm admitted and stamped with a verifying attestation; every caller
   without live authority refused `WFO07` with nothing written; the shape refusals; one write per
   membership) and, through the tools, `epigraph-api/tests/workflow_delegate_authority.rs` and
-  `workflow_pin_read_contract.rs`. Undo: `docs/runbooks/410-undo.sql` (roll the binary back first;
+  `workflow_pin_read_contract.rs`. Undo: `docs/runbooks/413-undo.sql` (roll the binary back first;
   drops the function; edges it wrote stay their plan groups'). **Deploy order:** migrate, then the
   binary. **Applied to throwaway databases only, NOT to any deployed database.**
 

@@ -749,7 +749,7 @@ impl EdgeRepository {
     }
 
     /// A public plan's `executes` edge `workflow_id -executes-> step_claim_id`
-    /// written through migration 410's SECURITY DEFINER
+    /// written through migration 413's SECURITY DEFINER
     /// `epigraph_add_plan_member`, for `add_step` when the session does NOT
     /// write the plan's group (operator ruling 2026-12-06, option 1: the edge
     /// is the plan's group's since migration 409, and a caller the workflow
