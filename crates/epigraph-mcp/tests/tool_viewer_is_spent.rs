@@ -1098,6 +1098,21 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "supersede::admin_session_or_deferral",
         ],
     ),
+    // maintenance: the whole fn runs on the maintenance session (the semantic sweep's
+    // and the operator's id-list verbs' DSN, #1318), whose `viewer` is that session's
+    // bypass viewer, handed to the cascade: `collapse_pair_act_guarded` (the act and
+    // its `cascade.deferred` row; its pair guard re-reads the two claims and reports
+    // only their ids), `maintenance_lock::try_take` / `maintenance_lock::release` (the
+    // replay's advisory lock; no row read).
+    (
+        "epigraph-service/src/dedup_sweep.rs",
+        "collapse_pair",
+        &[
+            "collapse_pair_act_guarded",
+            "maintenance_lock::release",
+            "maintenance_lock::try_take",
+        ],
+    ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,
     // `ds_divergence::record_divergence`; opener: `claim_helper::begin_author_stamped_tx`;
     // authority: `foreign_attach::is_foreign_public_claim`; no SQL: `evidence_type_resolves`.
