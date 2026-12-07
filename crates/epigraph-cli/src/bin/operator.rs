@@ -169,7 +169,7 @@
 //!     epigraph-operator withdraw-claims-reverse --manifest withdraw-1.json --operator <uuid> \
 //!         [--apply --reason TEXT]
 //!     epigraph-operator delete-frames --ids-file frames.txt [--companion-claims-file claims.txt] \
-//!         --reason TEXT [--apply --confirm-delete N]
+//!         --reason TEXT [--apply --confirm-delete N --actor <custodian uuid>]
 //!     epigraph-operator create-group --kind team --name NAME --admin <uuid> --reason TEXT [--apply]
 //!     epigraph-operator define-group-role --key role:K --description TEXT --group <uuid> \
 //!         --member-role reader|writer [--include-agents | --agent-mode MODE] --reason TEXT \
@@ -1570,8 +1570,8 @@ enum Command {
         /// with them. A frame-keyed row of any other claim refuses its frame.
         #[arg(long)]
         companion_claims_file: Option<PathBuf>,
-        /// Remove the frames. Needs `--confirm-delete <N>`.
-        #[arg(long)]
+        /// Remove the frames. Needs `--confirm-delete <N>` and `--actor`.
+        #[arg(long, requires = "actor")]
         apply: bool,
         /// Under `--apply`, the planned frame count, repeated back.
         #[arg(long)]
@@ -1582,6 +1582,11 @@ enum Command {
         /// `lock_timeout` for the write (a PostgreSQL interval).
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
+        /// The custodian the delete is done for (required with `--apply`): a
+        /// registered human holding a live role:platform-custodian
+        /// assignment. Deleting a frame is a custodial act (migration 410).
+        #[arg(long)]
+        actor: Option<Uuid>,
     },
     /// Revoke every dynamically registered (RFC 7591) client that never
     /// completed an authorization and is older than the floor. Audited, one
@@ -4495,6 +4500,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             confirm_delete,
             reason,
             lock_timeout,
+            actor,
         } => {
             let frames = operator::read_ids_file(&ids_file)?;
             if frames.is_empty() {
@@ -4511,6 +4517,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 confirm_delete,
                 reason,
                 lock_timeout,
+                actor,
             };
             let report = delete_frames::run(&mut conn, &opts, &mut stdout).await?;
             Ok(if report.refused.is_empty() { 0 } else { 3 })

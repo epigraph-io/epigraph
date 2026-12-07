@@ -3170,6 +3170,148 @@ async fn verify_operator_link_retirer_isolation(
     Ok(faults.len())
 }
 
+/// Migration 410's checks on the owner role ITSELF (bound to its oid): a
+/// privileged attribute (a LOGIN role can be logged into and delete frames
+/// with no custodian and no audit row), or a membership other than
+/// `epigraph_maintenance` (the definer would run with that role's rights).
+/// [`RETIRER_ISOLATION_FAULTS_SQL`] covers who can act AS the role.
+const FRAME_PURGER_SELF_FAULTS_SQL: &str = "\
+    SELECT 'it ' || f FROM pg_roles r, \
+           LATERAL unnest(ARRAY[ \
+               CASE WHEN r.rolcanlogin THEN 'can LOGIN' END, \
+               CASE WHEN r.rolsuper THEN 'is SUPERUSER' END, \
+               CASE WHEN r.rolbypassrls THEN 'is BYPASSRLS' END, \
+               CASE WHEN r.rolcreaterole THEN 'is CREATEROLE' END, \
+               CASE WHEN r.rolcreatedb THEN 'is CREATEDB' END, \
+               CASE WHEN r.rolreplication THEN 'is REPLICATION' END]) AS f \
+     WHERE r.oid = $1 AND f IS NOT NULL \
+    UNION ALL \
+    SELECT 'it is a member of ' || g.rolname::text \
+      FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid \
+     WHERE m.member = $1 AND g.rolname <> 'epigraph_maintenance' \
+    ORDER BY 1";
+
+/// Whether `_sqlx_migrations` records `version` as successfully applied.
+/// `false` when the table does not exist or this login cannot read it.
+async fn migration_recorded(conn: &mut sqlx::PgConnection, version: i64) -> anyhow::Result<bool> {
+    let readable: bool = sqlx::query_scalar(
+        "SELECT CASE WHEN to_regclass('public._sqlx_migrations') IS NULL THEN false \
+                     ELSE has_table_privilege('public._sqlx_migrations', 'SELECT') END",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !readable {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public._sqlx_migrations WHERE version = $1 AND success)",
+    )
+    .bind(version)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// The role migration 410 moves DELETE on `frames` to, and the definer it
+/// owns.
+const FRAME_PURGER_ROLE: &str = "epigraph_frame_purger";
+const FRAME_PURGER_DEFINER: &str =
+    "public.epigraph_custodial_delete_frames(uuid, uuid[], text, jsonb)";
+
+/// Migration 410's control, re-checked against the LIVE catalog (backlog
+/// e5afc944): deleting a frame is a custodial act, done only by
+/// [`FRAME_PURGER_DEFINER`], which runs as [`FRAME_PURGER_ROLE`]. Each of
+/// these silently reopens the bare, unaudited `DELETE FROM frames` on the
+/// maintenance DSN that 158 allowed: the definer re-owned away from the role;
+/// DELETE on `frames` granted back to `epigraph_maintenance` (158's grant
+/// re-run by hand); a non-superuser that can act as the role or grant it to
+/// itself ([`RETIRER_ISOLATION_FAULTS_SQL`], the same three arms); the role
+/// given LOGIN or another privileged attribute, or a membership other than
+/// `epigraph_maintenance` ([`FRAME_PURGER_SELF_FAULTS_SQL`], the checks 410
+/// itself makes on an existing role). Returns the number of failing checks.
+///
+/// Presence is read from the catalog (the definer), as the other gates here
+/// do. With no definer, a database whose `_sqlx_migrations` records 410 is a
+/// FAILURE (the object is gone, e.g. `docs/runbooks/410-undo.sql` run without
+/// deleting the version row, so 158's bare delete is back); any other is
+/// NOTEd as UNCHECKED, not passing. The bookkeeping only ever turns a skip
+/// into a failure, never the reverse. On a `&mut PgConnection` so a test can
+/// stage a grant it never commits.
+async fn verify_frame_purger(conn: &mut sqlx::PgConnection) -> anyhow::Result<usize> {
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT pg_get_userbyid(p.proowner)::text FROM pg_proc p \
+          WHERE p.oid = to_regprocedure($1)",
+    )
+    .bind(FRAME_PURGER_DEFINER)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(owner) = owner else {
+        if migration_recorded(&mut *conn, 410).await? {
+            eprintln!(
+                "FAIL: migration 410 is recorded applied, but {FRAME_PURGER_DEFINER} does not \
+                 exist, so its custodial frame delete is gone (410-undo run with the version \
+                 row kept?). Re-apply 410's sections, or delete its _sqlx_migrations row and \
+                 re-run the migrations."
+            );
+            return Ok(1);
+        }
+        eprintln!(
+            "NOTE: skipping the custodial frame-delete check: migration 410, which installs \
+             {FRAME_PURGER_DEFINER}, has not been applied. Until it is, this check is \
+             UNCHECKED, not passing (epigraph_maintenance may still hold 158's DELETE on \
+             frames)."
+        );
+        return Ok(0);
+    };
+    let mut faults: Vec<String> = Vec::new();
+    if owner != FRAME_PURGER_ROLE {
+        faults.push(format!(
+            "{FRAME_PURGER_DEFINER} is owned by '{owner}', not '{FRAME_PURGER_ROLE}'"
+        ));
+    }
+    let maint_deletes: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1) \
+            AND has_table_privilege($1, 'public.frames', 'DELETE')",
+    )
+    .bind(MAINTENANCE_ROLE)
+    .fetch_one(&mut *conn)
+    .await?;
+    if maint_deletes {
+        faults.push(format!(
+            "'{MAINTENANCE_ROLE}' holds DELETE on public.frames again, so any maintenance \
+             login can delete a frame with no custodian and no audit row"
+        ));
+    }
+    let role: Option<sqlx::postgres::types::Oid> =
+        sqlx::query_scalar("SELECT oid FROM pg_roles WHERE rolname = $1")
+            .bind(FRAME_PURGER_ROLE)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(role) = role {
+        for sql in [RETIRER_ISOLATION_FAULTS_SQL, FRAME_PURGER_SELF_FAULTS_SQL] {
+            let isolation: Vec<String> = sqlx::query_scalar(sql)
+                .bind(role)
+                .fetch_all(&mut *conn)
+                .await?;
+            faults.extend(
+                isolation
+                    .into_iter()
+                    .map(|f| format!("'{FRAME_PURGER_ROLE}' is not isolated: {f}")),
+            );
+        }
+    } else {
+        faults.push(format!("role '{FRAME_PURGER_ROLE}' does not exist"));
+    }
+    for fault in &faults {
+        eprintln!(
+            "FAIL: migration 410's custodial frame delete: {fault}. Only \
+             epigraph_custodial_delete_frames, for a live role:platform-custodian, may delete a \
+             frame on the maintenance DSN. Revoke the grant or the attribute, or re-own the \
+             definer (docs/runbooks/410-undo.sql names the statements)."
+        );
+    }
+    Ok(faults.len())
+}
+
 /// The role migration 161 gates agent-identity registration on.
 const IDENTITY_ATTESTOR_ROLE: &str = "epigraph_identity_attestor";
 
@@ -4639,6 +4781,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_revert_paper_merge(uuid, text)",
         false,
     ),
+    // 410: the custodial frame delete. A maintenance verb (`delete-frames`);
+    // the request DSN must never delete frames for a custodian.
+    (
+        "epigraph_custodial_delete_frames",
+        "public.epigraph_custodial_delete_frames(uuid, uuid[], text, jsonb)",
+        false,
+    ),
 ];
 
 /// The EXECUTE grants to `epigraph_app` of the definers in
@@ -4986,6 +5135,7 @@ async fn verify(pool: &PgPool, mode: Option<LegacyOwner>) -> anyhow::Result<usiz
     failures += verify_definer_ownership(pool).await?;
     failures += verify_dedicated_definer_owners(pool).await?;
     failures += verify_operator_link_retirer_isolation(&mut *pool.acquire().await?).await?;
+    failures += verify_frame_purger(&mut *pool.acquire().await?).await?;
     failures += verify_identity_attestor_isolation(&mut *pool.acquire().await?).await?;
     failures += verify_operator_function_grants(pool).await?;
     failures += verify_no_maintenance_create_on_public(pool).await?;
@@ -6094,6 +6244,128 @@ mod definer_register_tests {
             creator_faults, 1,
             "a non-superuser CREATEROLE login is reported"
         );
+    }
+
+    /// Migration 410's control, re-checked by `verify`: DELETE on `frames`
+    /// granted back to the maintenance role (158's grant re-run by hand), and
+    /// a non-superuser granted the owner role, are each reported. Staged in ONE
+    /// transaction that is rolled back (roles are cluster-wide, and a committed
+    /// member would make 410 refuse in every database migrating beside this
+    /// test). CONTROL: at head, and after the rollback, it passes.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn verify_reports_a_reopened_frame_delete(pool: sqlx::PgPool) {
+        let mut conn = pool.acquire().await.expect("acquire");
+        assert_eq!(
+            super::verify_frame_purger(&mut conn)
+                .await
+                .expect("check at head"),
+            0,
+            "a database migrated to head passes"
+        );
+        let member = format!("t_frd_member_{}", uuid::Uuid::new_v4().simple());
+
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        sqlx::query("GRANT DELETE ON public.frames TO epigraph_maintenance")
+            .execute(&mut *tx)
+            .await
+            .expect("re-grant 158");
+        let regrant = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with 158's grant back");
+        sqlx::query("REVOKE DELETE ON public.frames FROM epigraph_maintenance")
+            .execute(&mut *tx)
+            .await
+            .expect("revoke it again");
+        sqlx::query(&format!(
+            "CREATE ROLE {member} NOLOGIN IN ROLE epigraph_frame_purger"
+        ))
+        .execute(&mut *tx)
+        .await
+        .expect("create a member of the owner role");
+        let membered = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with a member");
+        tx.rollback().await.expect("rollback: nothing is committed");
+        let after = super::verify_frame_purger(&mut conn)
+            .await
+            .expect("check after the rollback");
+
+        assert_eq!(
+            regrant, 1,
+            "the maintenance role's DELETE on frames is reported"
+        );
+        assert_eq!(
+            membered, 1,
+            "a non-superuser member of the owner role is reported"
+        );
+        assert_eq!(after, 0, "CONTROL: after the rollback it passes");
+    }
+
+    /// The rest of migration 410's control, re-checked by `verify` (review of
+    /// backlog e5afc944): the owner role given LOGIN (a superuser's `ALTER
+    /// ROLE`; a login as it deletes frames with no custodian and no audit
+    /// row), the owner role made a member of a role other than
+    /// `epigraph_maintenance`, and the definer dropped while `_sqlx_migrations`
+    /// still records 410 (410-undo run with the version row kept, so 158's
+    /// bare delete is back) are each reported. Staged in ONE transaction that
+    /// is rolled back (roles are cluster-wide). CONTROL: after the rollback it
+    /// passes.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn verify_reports_a_loginable_or_extra_membered_purger_or_a_dropped_definer(
+        pool: sqlx::PgPool,
+    ) {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let group = format!("t_frd_group_{}", uuid::Uuid::new_v4().simple());
+
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        sqlx::query("ALTER ROLE epigraph_frame_purger LOGIN")
+            .execute(&mut *tx)
+            .await
+            .expect("give the owner role LOGIN");
+        let login = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with LOGIN");
+        sqlx::query("ALTER ROLE epigraph_frame_purger NOLOGIN")
+            .execute(&mut *tx)
+            .await
+            .expect("take LOGIN back");
+        sqlx::query(&format!("CREATE ROLE {group} NOLOGIN"))
+            .execute(&mut *tx)
+            .await
+            .expect("create a group role");
+        sqlx::query(&format!("GRANT {group} TO epigraph_frame_purger"))
+            .execute(&mut *tx)
+            .await
+            .expect("make the owner role a member of it");
+        let membered = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with the extra membership");
+        sqlx::query(&format!("REVOKE {group} FROM epigraph_frame_purger"))
+            .execute(&mut *tx)
+            .await
+            .expect("revoke it");
+        sqlx::query(&format!("DROP FUNCTION {}", super::FRAME_PURGER_DEFINER))
+            .execute(&mut *tx)
+            .await
+            .expect("drop the definer (410-undo's first step)");
+        let dropped = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with no definer");
+        tx.rollback().await.expect("rollback: nothing is committed");
+        let after = super::verify_frame_purger(&mut conn)
+            .await
+            .expect("check after the rollback");
+
+        assert_eq!(login, 1, "a LOGIN owner role is reported");
+        assert_eq!(
+            membered, 1,
+            "an owner-role membership other than epigraph_maintenance is reported"
+        );
+        assert_eq!(
+            dropped, 1,
+            "a missing definer with 410 recorded applied is reported, not skipped"
+        );
+        assert_eq!(after, 0, "CONTROL: after the rollback it passes");
     }
 
     /// Migrations 161 and 350's attestor isolation, re-checked by `verify`

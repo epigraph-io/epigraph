@@ -6679,6 +6679,29 @@ the commit that closes it. No block is open.
   in SQL). **Deploy order:** measure `SELECT count(*) FROM webhook_subscriptions` (must be 0, or
   re-encrypt first), set both variables, migrate, then deploy the binary. **Applied to throwaway
   databases only, NOT to any deployed database.**
+- **410**: `custodial_frame_delete` (backlog e5afc944). Deleting a `frames` row is a custodial act.
+  158's DELETE on `frames` moves from `epigraph_maintenance` to `epigraph_frame_purger` (NOLOGIN,
+  NOSUPERUSER, NOBYPASSRLS, a member of `epigraph_maintenance` only; an existing role is checked
+  with 257's isolation arms and a fault refuses the migration), which owns exactly one definer,
+  `epigraph_custodial_delete_frames(actor uuid, frames uuid[], reason text, details jsonb) RETURNS
+  integer` (`pg_catalog, pg_temp`, EXECUTE: the maintenance role only). It refuses a non-privileged
+  session (42501), a reason outside 1..2000 characters, an empty or NULL-holding list or non-object
+  details (22023), and an actor with no live `role:platform-custodian` assignment at
+  `clock_timestamp()` (`CUS04`); then deletes the frames and writes one `platform.frames_deleted`
+  row (agent the actor; details the caller's object plus definer-set `assignment_id`, `role`,
+  `actor`, `reason`, `deleted`, `deleted_frame_ids`, `recorded_by`), in the auditor's platform
+  trail. A maintenance login's bare `DELETE FROM frames` is now refused 42501. `epigraph-operator
+  delete-frames --apply` needs `--actor <custodian>` and calls the definer. Not changed: 247's
+  DELETE on `claim_frames`, whose consumers are the duplicate un-mark (not a custodial act) and
+  `scripts/migrate_provenance_bba.py`'s `rollback` (see 410's header); the actor is a
+  caller-supplied id (123's limit). Needs a superuser migration login (42501, as 274 already does)
+  and the maintenance role (55000). `tenancy_backfill verify` re-checks the owner, the revoke, the
+  role's attributes, memberships and isolation, and a missing definer while 410 is recorded.
+  Pinned by `epigraph-db/tests/frame_delete_custodian.rs` and
+  `epigraph-cli/tests/operator_delete_frames.rs`. Undo: `docs/runbooks/410-undo.sql`. **Deploy
+  order:** install the `delete-frames` built with 410 together with it (an older binary's DELETE is
+  refused 42501 over 410; the new one finds no definer before 410; both fail closed, nothing
+  written). **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
