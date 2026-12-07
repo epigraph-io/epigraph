@@ -27,25 +27,34 @@
 //! | class | how it is recognised | kind | `retired_into` |
 //! |---|---|---|---|
 //! | `identity_edge` | a dedup `same_as` edge from the row to its `supersedes` | identity | `supersedes` |
-//! | `identity_legacy` | `properties.deduped_by` set (a raw-SQL dedup mark) | identity | `supersedes` |
+//! | `identity_legacy` | `properties.deduped_by` set (a raw-SQL dedup mark), unless it has no `supersedes` and an edge-backed revision successor | identity | `supersedes` |
 //! | `merge` | `supersedes` set and a `supersedes` edge from it to the row | merge | `supersedes` |
 //! | `revision` | a successor names the row in `supersedes` and has a `supersedes` edge to it | revision | the successor |
-//! | `revision_column_only` | a successor names the row in `supersedes` (not a duplicate or a merge), no edge | revision | the successor |
+//! | `revision_column_only` | a successor names the row in `supersedes` (not a duplicate or a merge), no edge, and the successor is current or has its own `supersedes` edge to the row | revision | the successor |
 //! | `replaced_edge_only` | a `supersedes` edge (either spelling) targets the row, no column link | replaced | the edge's source |
 //! | `deprecated` | truth 0.05 (the deprecation sentinel) | withdrawal | NULL |
 //! | `reverted_head` | `supersedes` set and the row's own `supersedes` edge to it (a reverted revision head) | withdrawal | NULL |
 //! | `pointer_dedup` | `supersedes` set and no other record (a dedup mark made before identity edges) | identity | `supersedes` |
 //! | `unknown` | none of the above | withdrawal | NULL |
 //!
+//! A RETIRED successor that names the row only in `supersedes` (no edge, no
+//! dedup record) is read as a pointer-only duplicate of the row, not as its
+//! revision: it is itself a `pointer_dedup` row into this one, and the two
+//! readings cannot both hold. Pointer-only dedup marks outnumber column-only
+//! revisions by orders of magnitude, so the row keeps its later class.
+//!
 //! Rows left for a person (HAND lines, never written): a legacy dedup mark
 //! with no `supersedes`; a `replaced_edge_only` row without exactly one
 //! in-force `supersedes` edge from a claim; any row whose pointer would name
-//! itself. A revision with more than one successor (a FORK line) is typed
-//! into the current successor, else the newest, with no time or actor (the
+//! itself.
+//!
+//! A revision with more than one successor (a FORK line) is typed into the
+//! current successor, else the newest, with no time or actor (the
 //! predecessor retired at an earlier successor's act), and listed.
 //!
-//! Rows typed but listed for review: every column-only revision and every
-//! unknown withdrawal (LIST lines), and every identity or merge row that a
+//! Rows typed but listed for review: every column-only revision, every
+//! unknown withdrawal, and every row a retired pointer-only successor names
+//! (LIST lines; the last carry a note), and every identity or merge row that a
 //! successor also names as a revision predecessor (AMBIGUOUS lines). Review
 //! them before `--apply`; a row that must be typed otherwise is resolved by
 //! hand first.
@@ -211,6 +220,11 @@ WITH r AS (
                         AND e.properties ? 'dedup' AND e.target_id = r.supersedes)
              THEN 'identity_edge'
         WHEN r.properties->>'deduped_by' IS NOT NULL
+             AND (r.supersedes IS NOT NULL
+                  OR NOT EXISTS (SELECT 1 FROM public.edges e
+                                   JOIN public.claims n ON n.id = e.source_id
+                                  WHERE e.target_id = r.id AND e.relationship = 'supersedes'
+                                    AND n.supersedes = r.id))
              THEN 'identity_legacy'
         WHEN r.supersedes IS NOT NULL
              AND EXISTS (SELECT 1 FROM public.edges e
@@ -229,7 +243,11 @@ WITH r AS (
                                            AND e.properties ? 'dedup')
                         AND NOT EXISTS (SELECT 1 FROM public.edges e
                                          WHERE e.source_id = r.id AND e.target_id = n.id
-                                           AND e.relationship = 'supersedes'))
+                                           AND e.relationship = 'supersedes')
+                        AND (n.is_current
+                             OR EXISTS (SELECT 1 FROM public.edges e
+                                         WHERE e.source_id = n.id AND e.target_id = r.id
+                                           AND lower(e.relationship) = 'supersedes')))
              THEN 'revision_column_only'
         WHEN EXISTS (SELECT 1 FROM public.edges e
                       WHERE e.target_id = r.id AND lower(e.relationship) = 'supersedes')
@@ -257,7 +275,21 @@ SELECT k.id, k.class, k.supersedes, k.retired_at, k.retired_by,
         AND EXISTS (SELECT 1 FROM public.claims n
                       JOIN public.edges e ON e.source_id = n.id AND e.target_id = k.id
                                          AND e.relationship = 'supersedes'
-                     WHERE n.supersedes = k.id)) AS ambiguous
+                     WHERE n.supersedes = k.id)) AS ambiguous,
+       EXISTS (SELECT 1 FROM public.claims n
+                WHERE n.supersedes = k.id AND NOT n.is_current
+                  AND n.properties->>'deduped_by' IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM public.edges e
+                                   WHERE e.source_id = n.id AND e.target_id = k.id
+                                     AND e.relationship = 'same_as'
+                                     AND e.properties ? 'dedup')
+                  AND NOT EXISTS (SELECT 1 FROM public.edges e
+                                   WHERE e.source_id = k.id AND e.target_id = n.id
+                                     AND e.relationship = 'supersedes')
+                  AND NOT EXISTS (SELECT 1 FROM public.edges e
+                                   WHERE e.source_id = n.id AND e.target_id = k.id
+                                     AND lower(e.relationship) = 'supersedes'))
+         AS retired_successor
   FROM k
   LEFT JOIN LATERAL (
       SELECT CASE WHEN e.properties->'dedup' ? 'backfilled_at' THEN NULL
@@ -299,7 +331,11 @@ SELECT k.id, k.class, k.supersedes, k.retired_at, k.retired_by,
                                   AND e.properties ? 'dedup')
                AND NOT EXISTS (SELECT 1 FROM public.edges e
                                 WHERE e.source_id = k.id AND e.target_id = n.id
-                                  AND e.relationship = 'supersedes')))
+                                  AND e.relationship = 'supersedes')
+               AND (n.is_current
+                    OR EXISTS (SELECT 1 FROM public.edges e
+                                WHERE e.source_id = n.id AND e.target_id = k.id
+                                  AND lower(e.relationship) = 'supersedes'))))
        ORDER BY n.is_current DESC, n.created_at DESC, n.id
        LIMIT 1) rv ON true
   LEFT JOIN LATERAL (
@@ -341,6 +377,7 @@ struct ClassifiedRow {
     cw_at: Option<DateTime<Utc>>,
     cw_by: Option<Uuid>,
     ambiguous: Option<bool>,
+    retired_successor: Option<bool>,
 }
 
 /// One untyped retired row and the record the run gives it.
@@ -363,6 +400,10 @@ pub struct Planned {
     /// Typed identity or merge, yet a successor also names it as a revision
     /// predecessor (a `supersedes` column AND edge): listed for a person.
     pub ambiguous: bool,
+    /// A retired claim names this row in `supersedes` with no edge and no
+    /// dedup record: read as a pointer-only duplicate of this row (not its
+    /// revision successor), so the row kept a later class; listed.
+    pub retired_successor: bool,
 }
 
 fn plan_row(r: ClassifiedRow) -> Planned {
@@ -385,6 +426,7 @@ fn plan_row(r: ClassifiedRow) -> Planned {
         cw_at,
         cw_by,
         ambiguous,
+        retired_successor,
     } = r;
     let mut p = Planned {
         claim_id: id,
@@ -398,6 +440,11 @@ fn plan_row(r: ClassifiedRow) -> Planned {
         hand: None,
         fork: None,
         ambiguous: ambiguous.unwrap_or(false),
+        retired_successor: retired_successor.unwrap_or(false)
+            && matches!(
+                class.as_str(),
+                "replaced_edge_only" | "deprecated" | "reverted_head" | "pointer_dedup" | "unknown"
+            ),
     };
     let (kind, into, at, by): (&'static str, Option<Uuid>, _, _) = match class.as_str() {
         "identity_edge" => ("identity", sup, ie_at, ie_by),
@@ -465,6 +512,10 @@ async fn classify(
     Ok(rows.into_iter().map(plan_row).collect())
 }
 
+/// The LIST note of a row a retired pointer-only successor names.
+const RETIRED_SUCCESSOR: &str =
+    "a retired successor names it (read as a duplicate, not a revision)";
+
 /// What the dry run reports.
 #[derive(Debug, Clone, Default)]
 pub struct Census {
@@ -477,8 +528,9 @@ pub struct Census {
     /// Revisions with more than one successor: (claim, successors, into).
     pub forks: Vec<(Uuid, i64, Option<Uuid>)>,
     /// Typed rows the approved rules say to list for review (a column-only
-    /// revision, an unknown withdrawal): (claim, class, into).
-    pub listed: Vec<(Uuid, String, Option<Uuid>)>,
+    /// revision, an unknown withdrawal, a row a retired pointer-only
+    /// successor names): (claim, class, into, why when not the class).
+    pub listed: Vec<(Uuid, String, Option<Uuid>, Option<&'static str>)>,
     /// Rows typed identity or merge that a successor also names as a
     /// revision predecessor: (claim, class).
     pub ambiguous: Vec<(Uuid, String)>,
@@ -504,8 +556,11 @@ pub async fn census(conn: &mut PgConnection) -> anyhow::Result<Census> {
         if let Some(n) = p.fork {
             c.forks.push((p.claim_id, n, p.into));
         }
-        if matches!(p.class.as_str(), "revision_column_only" | "unknown") {
-            c.listed.push((p.claim_id, p.class.clone(), p.into));
+        if p.retired_successor {
+            c.listed
+                .push((p.claim_id, p.class.clone(), p.into, Some(RETIRED_SUCCESSOR)));
+        } else if matches!(p.class.as_str(), "revision_column_only" | "unknown") {
+            c.listed.push((p.claim_id, p.class.clone(), p.into, None));
         }
         if p.ambiguous {
             c.ambiguous.push((p.claim_id, p.class.clone()));
@@ -536,9 +591,12 @@ pub fn describe(c: &Census) -> Vec<String> {
         let into = into.map_or_else(|| "-".to_string(), |u| u.to_string());
         out.push(format!("FORK\t{id}\tsuccessors={n}\tinto={into}"));
     }
-    for (id, class, into) in &c.listed {
+    for (id, class, into, why) in &c.listed {
         let into = into.map_or_else(|| "-".to_string(), |u| u.to_string());
-        out.push(format!("LIST\t{id}\t{class}\tinto={into}"));
+        match why {
+            Some(why) => out.push(format!("LIST\t{id}\t{class}\tinto={into}\t{why}")),
+            None => out.push(format!("LIST\t{id}\t{class}\tinto={into}")),
+        }
     }
     for (id, class) in &c.ambiguous {
         out.push(format!(

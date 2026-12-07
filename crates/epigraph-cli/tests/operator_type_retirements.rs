@@ -697,3 +697,72 @@ async fn a_wrong_confirm_count_writes_nothing(pool: PgPool) {
         assert_eq!(rec(&pool, id).await, UNTYPED);
     }
 }
+
+/// A pointer-only duplicate that is itself retired is a duplicate, not its
+/// canonical's revision successor: (a) a retired canonical (here deprecated)
+/// keeps its own class, and (b) the middle of a pointer-only dedup chain is a
+/// dedup mark into its canonical; both get a review line. A legacy dedup mark
+/// with no `supersedes` that a later act revised is a revision, not a HAND
+/// row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn pointer_only_duplicates_and_revised_marks_are_classified_by_their_act(pool: PgPool) {
+    let (a, g) = fixture::seed_agent_with_group(&pool, "tr-shapes").await;
+    let legacy_props = serde_json::json!({ "deduped_by": "fuzzy_dedup_claims" });
+
+    // (a) a deprecated canonical C and its retired pointer-only duplicate D.
+    let c = claim(&pool, a, g, false, None, 0.05, none()).await;
+    let d = claim(&pool, a, g, false, Some(c), 0.5, none()).await;
+    // (b) a pointer-only chain E -> D2 -> C2, C2 current.
+    let c2 = claim(&pool, a, g, true, None, 0.5, none()).await;
+    let d2 = claim(&pool, a, g, false, Some(c2), 0.5, none()).await;
+    let e = claim(&pool, a, g, false, Some(d2), 0.5, none()).await;
+    // a legacy dedup mark with no pointer, later revised by an edge-backed act.
+    let x = claim(&pool, a, g, false, None, 0.5, legacy_props).await;
+    let x2 = claim(&pool, a, g, true, Some(x), 0.5, none()).await;
+    edge(&pool, (x2, "claim"), x, "supersedes", None, None).await;
+
+    let r = run_op(&pool, &["type-retirements"]).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let note = "a retired successor names it (read as a duplicate, not a revision)";
+    for line in [
+        "CLASS\tdeprecated\t1".to_string(),
+        "CLASS\tpointer_dedup\t3".to_string(),
+        "CLASS\trevision\t1".to_string(),
+        format!("LIST\t{c}\tdeprecated\tinto=-\t{note}"),
+        format!("LIST\t{d2}\tpointer_dedup\tinto={c2}\t{note}"),
+        "TOTAL\tto_type=5\thand=0\tforks=0\tlisted=2\tambiguous=0".to_string(),
+    ] {
+        assert!(
+            r.stdout.lines().any(|l| l == line),
+            "missing {line:?}\n{}",
+            r.show()
+        );
+    }
+
+    let manifest = scratch("manifest.jsonl");
+    let applied = run_op(
+        &pool,
+        &[
+            "type-retirements",
+            "--apply",
+            "--confirm-count",
+            "5",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "fixture",
+        ],
+    )
+    .await;
+    assert_eq!(applied.code, 0, "{}", applied.show());
+    let x2_at = created_at(&pool, x2).await;
+    for (id, want) in [
+        (c, kind("withdrawal", None, None, None)),
+        (d, kind("identity", Some(c), None, None)),
+        (d2, kind("identity", Some(c2), None, None)),
+        (e, kind("identity", Some(d2), None, None)),
+        (x, kind("revision", Some(x2), Some(x2_at), None)),
+    ] {
+        assert_eq!(rec(&pool, id).await, want, "claim {id}");
+    }
+}
