@@ -6578,6 +6578,48 @@ the commit that closes it. No block is open.
   `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **406**: `paper_widening_and_narrowing` (backlog 34864fb5, items 6 and 7 for papers; 405 is
+  another wave's slot and 406 applies in any order with it). (1) **Narrowing guard:**
+  `papers_narrowing_guard` (BEFORE UPDATE OF visibility, owner_group_id, invoker) refuses PTN01
+  (42501) a privileged re-tenant that narrows a paper (public to a group, or one group's row to
+  another's) while an incident edge reaches a tenanted row (claim, evidence row, workflow, paper,
+  frame, context, perspective, community) that is public, whoever owns it, or not owned by the new
+  owner group, or is itself owned or co-owned by another group; the count is the maintenance-owned
+  definer `epigraph_paper_foreign_references(paper, owner)` (no application EXECUTE). A share's
+  in-place move passes it only by the declaration `epigraph.paper_widening_act =
+  '<xact id>:<paper id>'`, which the act sets around its one UPDATE. An application session is
+  still refused by 246's guards. `papers_edges_follow_tenancy` (AFTER UPDATE OF owner_group_id,
+  visibility; maintenance-owned definer `epigraph_paper_edges_follow`, 368's rule) re-meets a
+  re-tenanted paper's edges: it narrows or moves them and never makes one public. It is named
+  outside `%_inherit_tenancy` (D1's count), so the boot armed-check does not cover it. (2)
+  **Widening:** `epigraph_publicize_claims` and `epigraph_share_claims_with_team` are 370's bodies
+  plus one call each of `epigraph_widen_act_papers` (maintenance-owned definer, no application
+  EXECUTE; md5 precondition on 370's bodies, 55000). A group paper of the groups the act moved
+  claims out of that names one of its claims widens only when everything at the far end of its
+  edges is public (share: or the team's); then it is re-tenanted in place (publicize: public, owner
+  kept; share: owner the team) and its edges re-met with the acts' rule, or, when the target scope
+  holds a row of the same exact key, MERGED into it: every edge re-pointed (ingest markers kept)
+  and re-met, a now-parallel edge closed, 366 ingest records copied, the merged row retired under
+  `urn:epigraph:merged:<id>` through 376's `epigraph_correct_paper_doi`, metadata disagreements
+  recorded, one `paper_merges` row (new table: no application privilege; SELECT, INSERT, UPDATE
+  for maintenance). A licensed row, or one with an edge to the survivor, is kept. One
+  `paper.widened` security event per act with a candidate. Outcomes and signatures unchanged. (3)
+  `epigraph_paper_merged_into(paper)` (application EXECUTE) resolves a merged id for a caller who
+  may read both rows; `epigraph_revert_paper_merge(merge, reason)` (maintenance only, PTM01-05)
+  reverts one merge (key and its unresolved-key mark, edges, closed windows; the ingest-record
+  copies stay). Registered in
+  `tenancy_backfill`'s deferred-definer and EXECUTE registers; `paper_merges` is on
+  `rls_enforcement.rs::NO_APP_SELECT`. 370's body and undo tests now run on a database migrated
+  through 370. Pinned by `epigraph-db/tests/paper_widening_406.rs` (narrowing refused for another
+  group's claim, edge or frame and for a public claim; admitted, with its edges re-met; the act's
+  declaration bound to one transaction and paper; the edge-to-target keep;
+  a partial publicize keeps the paper private; a full publicize and a share widen it and its edges;
+  merges into a public row and a team row, the document counted once by
+  `ClaimIngestRepository::for_claim`; a licensed copy kept; the redirect for members only; the
+  revert, its refusal on a second run and the app role's lack of EXECUTE; the restated bodies; the
+  undo). Undo: `docs/runbooks/406-undo.sql` (refuses while a merge is not reverted). **Deploy
+  order:** either order (no binary reads anything 406 adds). **Applied to throwaway databases
+  only, NOT to any deployed database.**
 - **407**: `edges_decomposes_to_root_attach_guard` (backlog bf139ec8). One SECURITY INVOKER
   `BEFORE INSERT OR UPDATE OF source_id, source_type, target_id, target_type, relationship,
   valid_to` row trigger on `edges` (`epigraph_edges_decomposes_to_root_attach_guard()`,

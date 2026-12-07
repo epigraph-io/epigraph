@@ -3006,6 +3006,31 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // a subset of the frame's claims (quiet: the rest keep a stale cache, and
     // `epigraph-operator frame-belief-profile` refuses the write).
     ("epigraph_enqueue_belief_recompute_frame", 404),
+    // 406: the narrowing guard's count of what references a paper from
+    // outside its new owner group. Under a non-member owner it counts only
+    // the rows the re-tenanting session reads, so it can under-count and
+    // ADMIT a narrowing (fail OPEN on a privileged re-tenant only; an
+    // application session is refused by 246's guards before it is reached).
+    ("epigraph_paper_foreign_references", 406),
+    // 406: a paper's edges re-met on its re-tenant (368's rule). Under a
+    // non-member owner its UPDATE of `edges` would see only the rows the
+    // re-tenanting session reads, so it refuses (42501, loud) unless its
+    // owner reads every row.
+    ("epigraph_paper_edges_follow", 406),
+    // 406: the widening acts' paper step. Under a non-member owner its reads
+    // and writes of `papers` and `edges` are RLS-filtered: it misses a
+    // candidate paper (fail CLOSED: the paper stays private) or refuses the
+    // act (42501, loud).
+    ("epigraph_widen_act_papers", 406),
+    // 406: the merged-paper redirect. Under a non-member owner it reads only
+    // what `paper_merges`' privileges let the owner read (none for a
+    // non-maintenance owner: 42501, loud) and the session's papers (fail
+    // CLOSED: an old id resolves to nothing).
+    ("epigraph_paper_merged_into", 406),
+    // 406: the merge revert. Under a non-member owner its writes of `papers`
+    // and `edges` are RLS-filtered: it refuses (PTM05) or leaves edges
+    // unmoved, counted in its report (loud).
+    ("epigraph_revert_paper_merge", 406),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4583,6 +4608,35 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_enqueue_belief_recompute_frame",
         "public.epigraph_enqueue_belief_recompute_frame()",
+        false,
+    ),
+    // 406: called only from the papers narrowing guard, on a privileged
+    // session; an app grant would let the request DSN count references to any
+    // paper, a private one's included.
+    (
+        "epigraph_paper_foreign_references",
+        "public.epigraph_paper_foreign_references(uuid, uuid)",
+        false,
+    ),
+    // 406: called only from the two widening acts' maintenance-owned frames;
+    // an app grant would let the request DSN widen any group's paper.
+    (
+        "epigraph_widen_act_papers",
+        "public.epigraph_widen_act_papers(uuid[], uuid[], uuid, text, text)",
+        false,
+    ),
+    // 406: a merged paper's old id resolves through it on the request DSN,
+    // for a caller who may read both rows.
+    (
+        "epigraph_paper_merged_into",
+        "public.epigraph_paper_merged_into(uuid)",
+        true,
+    ),
+    // 406: reverting a merge is a maintenance act; an app grant would let the
+    // request DSN move a public paper's edges back onto a group's row.
+    (
+        "epigraph_revert_paper_merge",
+        "public.epigraph_revert_paper_merge(uuid, text)",
         false,
     ),
 ];
@@ -6383,6 +6437,8 @@ mod definer_register_tests {
         // 387: an anchored enrollment's two pending-credential guards.
         "epigraph_passkey_enrollments_guard_insert_pending",
         "epigraph_person_authenticators_guard_insert_pending",
+        // 406: a paper row's edges re-met on its re-tenant.
+        "epigraph_paper_edges_follow",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
