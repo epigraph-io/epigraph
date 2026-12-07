@@ -67,6 +67,13 @@
 //! /api/v1/claims` with `if_not_exists` does. A matched row that is not this
 //! item's ruling (or dossier), that has been retired, or that another group
 //! owns than the `group_id` asked for is a 409, never silently adopted.
+//!
+//! `ruled_at` is not part of a ruling's content, so repeating an OLDER ruling
+//! (`moot`, then `reopen`, then `moot` with the same note) matches the first
+//! claim, which a later ruling supersedes. That is a 409 (add to the note),
+//! not a 200 that leaves the item on the later choice, unless the request
+//! carries the matched ruling's own `ruled_at` (an import re-run), which is
+//! the idempotent 200.
 
 use axum::{
     extract::{Path, State},
@@ -601,6 +608,18 @@ fn ruling_order_key(ruled_at: &str, created_at: DateTime<Utc>, id: Uuid) -> (Dat
     (at, id)
 }
 
+/// Whether two RFC 3339 times name the same instant (false if either does
+/// not parse).
+fn same_instant(a: &str, b: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(a),
+        DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// A stored ruling claim as a [`Ruling`] (with `is_current` false), or
 /// `None` when the claim is not a current `operator-ruling` of `item_id`.
 async fn read_ruling(
@@ -720,6 +739,19 @@ pub async fn record_ruling(
             message: format!("ruling {claim_id} was written but does not read back"),
         })?;
     let ruling = with_currency(&mut tx, viewer, ruling).await?;
+    // A repeat of an OLDER ruling (moot, then reopen, then moot again) matches
+    // the first one on (content_hash, author), which is not current: a 200
+    // would report the item ruled while it stays on the later choice. Refused
+    // unless it is the same ruling re-sent with its own `ruled_at` (an import
+    // re-run), which is idempotent. Returning drops `tx`: nothing commits.
+    if !written.was_created && !ruling.is_current && !same_instant(&ruling.ruled_at, &ruled_at) {
+        return Err(ApiError::Conflict {
+            reason: format!(
+                "you already recorded this ruling as claim {claim_id}, and a later ruling \
+                 supersedes it; add to the note to record it again; nothing was written"
+            ),
+        });
+    }
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the ruling: {e}"),
     })?;
@@ -870,6 +902,19 @@ mod tests {
 
     /// A far-future `ruled_at` would pin a ruling as current; clock skew is
     /// tolerated.
+    #[test]
+    fn same_instant_compares_times_not_text() {
+        assert!(same_instant(
+            "2025-03-04T05:06:07.000000Z",
+            "2025-03-04T06:06:07+01:00"
+        ));
+        assert!(!same_instant(
+            "2025-03-04T05:06:07.000000Z",
+            "2025-03-04T05:06:07.000001Z"
+        ));
+        assert!(!same_instant("not a time", "not a time"));
+    }
+
     #[test]
     fn a_future_ruled_at_is_refused() {
         let now = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")

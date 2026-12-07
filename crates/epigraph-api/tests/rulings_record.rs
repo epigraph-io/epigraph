@@ -796,3 +796,74 @@ async fn a_resubmit_into_another_team_is_409(pool: PgPool) {
     assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 1);
     assert_eq!(count_edges(&pool, item, "relates_to").await, 1);
 }
+
+/// Repeating an OLDER ruling (`moot`, `reopen`, `moot` again with the same
+/// empty note) matches the first `moot` claim, which `reopen` supersedes: a
+/// 409, not a 200 that leaves the item on `reopen`. Re-sending a ruling with
+/// its OWN `ruled_at` (an import re-run) stays the idempotent 200 even when a
+/// later ruling supersedes it; the same text with another time is the 409.
+#[sqlx::test(migrations = "../../migrations")]
+async fn repeating_a_superseded_ruling_is_409_but_its_exact_resend_is_200(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic repeat").await;
+    label_item(&pool, item, &["decision"]).await;
+    let rule_now = |choice: &'static str| {
+        rule(
+            addr,
+            w.alice,
+            item,
+            json!({"group_id": w.t, "choice": choice, "note": ""}),
+        )
+    };
+
+    let (status, b) = rule_now("moot").await;
+    assert_eq!(status, 201, "{b}");
+    let (status, b) = rule_now("reopen").await;
+    assert_eq!(status, 201, "{b}");
+    let reopen = id_of(&b["ruling"]["claim_id"]);
+    let (status, b) = rule_now("moot").await;
+    assert_eq!(
+        status, 409,
+        "a repeat of a superseded ruling is refused: {b}"
+    );
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 2);
+    let (status, b) = rule_now("reopen").await;
+    assert_eq!(
+        status, 200,
+        "a re-sent CURRENT ruling stays idempotent: {b}"
+    );
+    assert_eq!(id_of(&b["ruling"]["claim_id"]), reopen);
+    assert_eq!(b["ruling"]["is_current"], true, "{b}");
+
+    // History with explicit times, as an import writes it.
+    let other = fixture::seed_public_claim(&pool, w.carol, "rul synthetic resend").await;
+    label_item(&pool, other, &["decision"]).await;
+    let a_t1 =
+        json!({"group_id": w.t, "choice": "a", "note": "", "ruled_at": "2025-01-01T00:00:00Z"});
+    let (status, b) = rule(addr, w.alice, other, a_t1.clone()).await;
+    assert_eq!(status, 201, "{b}");
+    let a = id_of(&b["ruling"]["claim_id"]);
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        other,
+        json!({"group_id": w.t, "choice": "b", "note": "", "ruled_at": "2025-02-01T00:00:00Z"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    let (status, b) = rule(addr, w.alice, other, a_t1).await;
+    assert_eq!(status, 200, "an import re-run of a superseded ruling: {b}");
+    assert_eq!(b["was_created"], false, "{b}");
+    assert_eq!(b["ruling"]["is_current"], false, "{b}");
+    assert_eq!(id_of(&b["ruling"]["claim_id"]), a);
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        other,
+        json!({"group_id": w.t, "choice": "a", "note": ""}),
+    )
+    .await;
+    assert_eq!(status, 409, "the same text ruled again now: {b}");
+    assert_eq!(count_edges(&pool, other, "RESOLVED_BY").await, 2);
+}
