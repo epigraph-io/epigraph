@@ -647,6 +647,109 @@ async fn a_document_repeating_a_directly_filed_claim_leaves_the_filer_its_author
     );
 }
 
+/// In-force `decomposes_to` edges from `source` to `target`.
+async fn decompositions(pool: &PgPool, source: Option<Uuid>, target: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+          WHERE target_id = $2 AND ($1::uuid IS NULL OR source_id = $1) \
+            AND source_type = 'claim' AND target_type = 'claim' \
+            AND relationship = 'decomposes_to' \
+            AND (valid_to IS NULL OR valid_to > now())",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(pool)
+    .await
+    .expect("count decompositions")
+}
+
+/// A document whose atom converges on a claim another agent filed on its
+/// own, in a group the ingester does not write, is still ingested. The
+/// database refuses the paragraph's `decomposes_to` edge onto that claim,
+/// which is the ROOT of its own tree (migration 407, `DCR01`); the walk skips
+/// that one edge, names it in `refused_root_attach`, and writes the rest of
+/// the document: the paper asserts both atoms, the paragraph decomposes into
+/// the new atom, and the filed claim keeps no parent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_document_repeating_another_groups_root_claim_is_ingested_without_attaching_above_it(
+    pool: PgPool,
+) {
+    let a = app_role_server(&pool).await;
+    let b = app_role_server(&pool).await;
+    let a_id = a.server_agent_id().await.expect("a");
+    let viewer = fixture::public_viewer(&pool).await;
+    let stated = "Stated on its own before a document repeated it beside a new atom.";
+    let fresh = "A new atom only the repeating document states.";
+    tools::claims::submit_claim(
+        &a,
+        &viewer,
+        SubmitClaimParams {
+            content: stated.into(),
+            methodology: "deductive_logic".into(),
+            evidence_data: "ev".into(),
+            evidence_type: "logical".into(),
+            confidence: 0.8,
+            source_url: None,
+            reasoning: None,
+            labels: vec![],
+            novelty_threshold: None,
+            visibility: Some("public".to_string()),
+            group_id: None,
+            dataset: None,
+        },
+        None,
+    )
+    .await
+    .expect("a files the claim directly");
+    let doi = "10.9999/provenance-root-attach";
+
+    let r = tools::ingestion::ingest_document_inline(
+        &b,
+        &viewer,
+        IngestDocumentInlineParams {
+            extraction: doc_with_atoms(doi, json!([]), &[stated, fresh]),
+            wait: Some(true),
+            visibility: Some("public".to_string()),
+            group_id: None,
+            workflow_id: None,
+        },
+        None,
+    )
+    .await
+    .map_err(|e| e.message.to_string())
+    .expect("the ingest succeeds although one attach is refused");
+    let r = text(&r);
+
+    let filed = claim_of(&pool, doi, stated).await;
+    let filer: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(filed)
+        .fetch_one(&pool)
+        .await
+        .expect("filer");
+    assert_eq!(
+        filer, a_id,
+        "CALIBRATION: the document converged on a's claim"
+    );
+    let paragraph = claim_of(&pool, doi, &format!("Paragraph of {doi}.")).await;
+    let new_atom = claim_of(&pool, doi, fresh).await;
+
+    assert_eq!(
+        r["refused_root_attach"],
+        json!([{"source_id": paragraph.to_string(), "target_id": filed.to_string()}]),
+        "the response names the one refused attach: {r}"
+    );
+    assert_eq!(
+        decompositions(&pool, None, filed).await,
+        0,
+        "the filed claim stays the root of its own tree"
+    );
+    assert_eq!(
+        decompositions(&pool, Some(paragraph), new_atom).await,
+        1,
+        "the document's other atom is wired under its paragraph"
+    );
+}
+
 async fn link(pool: &PgPool, agent: Uuid, operator: Uuid) {
     let out = fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
         let r = AgentRepository::link_operator(&mut conn, agent, operator).await;

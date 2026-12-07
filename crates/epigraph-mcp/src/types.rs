@@ -2854,6 +2854,11 @@ pub struct IngestDocumentSpineResponse {
     /// See `IngestDocumentResponse::source_digest_mismatch`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_digest_mismatch: Option<SourceDigestMismatch>,
+    /// See `IngestDocumentResponse::refused_root_attach`: a spine walk writes
+    /// only structural edges, so this is empty unless a structural node it
+    /// converged on is another group's root.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_root_attach: Vec<RefusedRootAttach>,
 }
 
 /// A Tier-1 ingest whose `source_text` digests differently from the digest
@@ -3409,6 +3414,29 @@ pub struct IngestDocumentResponse {
     /// document and is not recorded. A `wait: false` walk logs it instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_digest_mismatch: Option<SourceDigestMismatch>,
+    /// Plan `decomposes_to` edges this ingest did NOT write because the
+    /// database refused them (`DCR01`, migration 407): the target is a claim
+    /// this ingest converged on that is the ROOT of a tree (no public parent)
+    /// in a group the ingesting agent does not write, typically a claim
+    /// someone filed on its own that the document repeats. The paper still
+    /// `asserts` that claim and records this ingest of it; only the edge
+    /// placing it under the document's node is missing, and the claim stays
+    /// the root it was. Everything else the document holds was written.
+    /// Absent when nothing was refused. A `wait: false` walk logs one WARN
+    /// per refused edge (target `tenancy.scoped_write`) instead.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_root_attach: Vec<RefusedRootAttach>,
+}
+
+/// One plan `decomposes_to` edge a document ingest skipped because the
+/// database refused it as an attach above another group's root claim
+/// (`DCR01`; see [`IngestDocumentResponse::refused_root_attach`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedRootAttach {
+    /// The document's node the edge would have come from.
+    pub source_id: String,
+    /// The existing claim it would have attached above.
+    pub target_id: String,
 }
 
 // `check_already_ingested`'s parameters and answer: defined in the service

@@ -689,6 +689,15 @@ const REGISTER: &[Site] = &[
         4,
         Signed,
     ),
+    // The same walk's claim-to-claim `decomposes_to` plan edge, under its own
+    // savepoint so a root-attach refusal (DCR01) skips that one edge; signed
+    // with the walk's key at INSERT.
+    site(
+        "crates/epigraph-mcp/src/tools/ingestion.rs",
+        "write_decomposition_edge",
+        1,
+        Signed,
+    ),
     site(
         "crates/epigraph-mcp/src/tools/link_alternative.rs",
         "do_link_alternative",

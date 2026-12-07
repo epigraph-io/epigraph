@@ -6578,6 +6578,44 @@ the commit that closes it. No block is open.
   `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **407**: `edges_decomposes_to_root_attach_guard` (backlog bf139ec8). One SECURITY INVOKER
+  `BEFORE INSERT OR UPDATE OF source_id, source_type, target_id, target_type, relationship,
+  valid_to` row trigger on `edges` (`epigraph_edges_decomposes_to_root_attach_guard()`,
+  `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC). It refuses `DCR01` (42501) an in-force
+  `decomposes_to` edge (any spelling) from a claim to a claim, INSERTED by a session that is not
+  `epigraph_bypass()`, or MOVED (an endpoint or the relationship changed) or REVIVED (out of force
+  to in force) by an UPDATE of a session that is not `epigraph_session_is_privileged_writer()` (the
+  predicate the supersede, dedup and consolidate cascades already require), when the target has no
+  in-force PUBLIC `decomposes_to` in-edge from a current PUBLIC claim other than the row itself
+  (the role rule's root test over the parents every reader sees) and the session does not write
+  the target's group by the arms the edges row security admits an INSERT with: its own write set
+  (115's `epigraph_session_writes_node`), or, on an application-role INSERT, a team its live human
+  operator writes (392's `epigraph_session_operator_teams`, the arm `edges_operator_team_insert`
+  admits, asked with class `edge_write` so that while 370's scopes are armed the agent needs a live
+  `edge_write` scope in the target's team; not credited on an UPDATE, which 392 does not grant). It
+  closes the ATTACH-TIME write of
+  the residual `claim_role.rs`'s `is_procedural!` documented: a stamped workflow root attached
+  above another group's ordinary root made that whole tree procedural for every reader. Decomposing
+  your own claim into atoms you wrote, attaching under a node with a public parent, attaching above a
+  root of a group you write, a retraction and a properties merge stay open. Not judged: existing
+  rows; a node that BECOMES a root later (its group retires, privatizes or supersedes its only
+  public parent after an outsider attached under it); an attach deeper than the role walk's
+  `ROLE_MAX_DEPTH` below its ordinary root. A world-owned public root can no longer be attached
+  above by any non-privileged session, since no session writes the world group.
+  `DCR01` is registered in `epigraph_db::refusal_codes` (`DECOMPOSES_TO_ROOT_ATTACH_REFUSED`) and
+  answered by `From<sqlx::Error>` for every caller as the authority refusal (HTTP 403);
+  `decompose_claims` skips and reports the refused atom (`REFUSED-ATTACH`) and wires the rest.
+  Pinned by `epigraph-db/tests/claim_role.rs` (the attach, re-point, revival and private-parent
+  cases on the app role), `epigraph-mcp/tests/operated_agent_team_writes_app_role.rs` (an operated
+  agent attaches above its operator's team root; one whose operator is not a member is refused),
+  `epigraph-cli/tests/decompose_claims_as_agent.rs` (the per-atom report) and
+  `epigraph-mcp/tests/claim_provenance_across_surfaces.rs` (the document walk's report). Undo:
+  `docs/runbooks/407-undo.sql`. The pre-deploy breakdown of backlog bf139ec8 is recorded on the
+  item: the measured cross-group `decomposes_to` workload is dominated by operated agents writing
+  into their operator's teams through the operator's writer membership, which the guard credits as
+  the edges row security does; a refused edge is skipped and reported by `decompose_claims` and by
+  the document walk (`refused_root_attach`). **Applied to throwaway
+  databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

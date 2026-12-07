@@ -381,6 +381,76 @@ async fn an_operated_agent_decomposes_its_operators_team_claim(pool: PgPool) {
     assert_eq!(owner, w.team, "the edge is the team's");
 }
 
+/// The inherited arm reaches only teams the operator writes. A PUBLIC root
+/// claim of another team, which the operator is no member of, is readable to
+/// the operated agent, but a `decomposes_to` edge above it is refused by
+/// migration 407's root-attach guard (`DCR01`): the session writes that
+/// team neither through a membership of its own nor through its operator's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agent_cannot_attach_above_a_root_of_a_team_its_operator_does_not_write(
+    pool: PgPool,
+) {
+    let w = world(&pool).await;
+    let other_team = team(&pool).await;
+    let (stranger, _) = fixture::seed_human_operator(&pool, "bf139ec8-stranger").await;
+    add_member(&pool, other_team, stranger, "admin").await;
+    let root = Uuid::new_v4();
+    let hash: Vec<u8> = root.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, $2, $3, 0.6, $4, true, 'public', $5)",
+    )
+    .bind(root)
+    .bind(format!("bf139ec8 another team's public root {root}"))
+    .bind(&hash)
+    .bind(stranger)
+    .bind(other_team)
+    .execute(&pool)
+    .await
+    .expect("seed the other team's public root");
+    let operator_in_other: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM group_memberships WHERE group_id = $1 AND agent_id IN ($2, $3)",
+    )
+    .bind(other_team)
+    .bind(w.human)
+    .bind(w.agent)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(
+        operator_in_other, 0,
+        "PREMISE: neither the agent nor its operator is a member of the other team"
+    );
+    let v = viewer(&pool, w.agent).await;
+
+    let e = link_hierarchical(
+        &w.server,
+        &v,
+        LinkHierarchicalParams {
+            source_claim_id: w.claim.to_string(),
+            target_claim_id: root.to_string(),
+            relationship: "decomposes_to".to_string(),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .expect_err("an attach above a root of a team the operator does not write is refused");
+    assert!(
+        e.message.contains("DCR01"),
+        "refused by the root-attach guard: {e:?}"
+    );
+    let edges: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2")
+            .bind(w.claim)
+            .bind(root)
+            .fetch_one(&pool)
+            .await
+            .expect("count edges");
+    assert_eq!(edges, 0, "nothing written");
+}
+
 /// The BBAs the attach files on the claim: the acting agent's evidence BBA,
 /// and the claim AUTHOR's truth-value seed (the claim had no BBA, and
 /// `ds_auto` files the authored scalar as its author's opinion for every
@@ -428,6 +498,110 @@ async fn arm_scopes(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("arm the scopes");
+}
+
+/// A PUBLIC claim owned by `group`, authored by `agent`.
+async fn public_team_claim(pool: &PgPool, agent: Uuid, group: Uuid, tag: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let hash: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, $2, $3, 0.6, $4, true, 'public', $5)",
+    )
+    .bind(id)
+    .bind(format!("bf139ec8 public team claim {tag} {id}"))
+    .bind(&hash)
+    .bind(agent)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seed public claim");
+    id
+}
+
+async fn decompose(w: &World, v: &Viewer, source: Uuid, target: Uuid) -> Result<(), String> {
+    link_hierarchical(
+        &w.server,
+        v,
+        LinkHierarchicalParams {
+            source_claim_id: source.to_string(),
+            target_claim_id: target.to_string(),
+            relationship: "decomposes_to".to_string(),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.message.to_string())
+}
+
+async fn decompositions(pool: &PgPool, source: Uuid, target: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'decomposes_to'",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(pool)
+    .await
+    .expect("count edges")
+}
+
+/// While 370's scopes are armed, the root-attach guard (migration 407)
+/// credits the operator's team membership only where the agent declared
+/// `edge_write` in the TARGET's team. Between two PUBLIC claims the edge is
+/// owned by the writer's own group (120), so 370's edges door charges that
+/// group, not the team: the guard is the only check that asks about the
+/// team. Disarmed, the arm is the policy's, with no scope asked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_narrow_the_root_attach_guards_inherited_arm_to_edge_write_in_the_target_team(
+    pool: PgPool,
+) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let source = public_team_claim(&pool, w.human, w.team, "source").await;
+    let first_root = public_team_claim(&pool, w.human, w.team, "root-disarmed").await;
+    let root = public_team_claim(&pool, w.human, w.team, "root-armed").await;
+
+    // Disarmed: no scope is asked, as the edges policy asks none.
+    decompose(&w, &v, source, first_root)
+        .await
+        .expect("disarmed, the operated agent attaches above its operator's team root");
+    let writer_group: Uuid = sqlx::query_scalar(
+        "SELECT owner_group_id FROM edges WHERE source_id = $1 AND target_id = $2",
+    )
+    .bind(source)
+    .bind(first_root)
+    .fetch_one(&pool)
+    .await
+    .expect("the disarmed edge");
+    assert_ne!(
+        writer_group, w.team,
+        "PREMISE: an edge between two public claims is the writer's, not the team's"
+    );
+
+    // Armed, with `edge_write` only where 370's door charges this edge (the
+    // writer's group): the door passes, and the guard refuses for the team.
+    arm_scopes(&pool).await;
+    declare_scope(&pool, w.agent, writer_group, "edge_write").await;
+    let e = decompose(&w, &v, source, root)
+        .await
+        .expect_err("armed, no edge_write scope in the target's team");
+    assert!(e.contains("DCR01"), "refused by the root-attach guard: {e}");
+    assert_eq!(
+        decompositions(&pool, source, root).await,
+        0,
+        "nothing written"
+    );
+
+    // With `edge_write` in the team, the same attach lands.
+    declare_scope(&pool, w.agent, w.team, "edge_write").await;
+    decompose(&w, &v, source, root)
+        .await
+        .expect("armed, with edge_write in the target's team");
+    assert_eq!(decompositions(&pool, source, root).await, 1);
 }
 
 /// Declare `class` for `agent` in `group`, as a maintenance session does.
