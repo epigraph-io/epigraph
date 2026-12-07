@@ -10,8 +10,8 @@
 //! * status: `open` with no ruling, `ruled` with one, `moot` when the current
 //!   ruling's choice is `moot`; a superseded ruling does not count;
 //! * the current ruling is the newest by `properties.ruling.ruled_at` (not by
-//!   `created_at`), a missing or future `ruled_at` falls back to
-//!   `created_at`, and a tie goes to the larger id; the detail lists the
+//!   `created_at`), a missing `ruled_at` or one later than the ruling's own
+//!   `created_at` falls back to `created_at`, and a tie goes to the larger id; the detail lists the
 //!   current ruling first;
 //! * THE dossier is the newest by `created_at`, the detail lists dossiers
 //!   newest first, and the list names the same dossier as the detail;
@@ -398,7 +398,7 @@ struct Docket {
     not_docket: Uuid,
     r2_current: Uuid,
     r2_history: Uuid,
-    r3_future: Uuid,
+    r3_after_filing: Uuid,
     r5_low: Uuid,
     r5_high: Uuid,
     r7_fallback: Uuid,
@@ -423,6 +423,8 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
         .dossier(pool, &s(i1).to_uppercase(), Some("cluster-ignored"), 20)
         .await;
 
+    // Every honoured ruled_at is at or before its claim's created_at, as a
+    // real write is (a ruling is filed after it is made).
     // I2: the newer ruled_at was CREATED earlier; a newer superseded ruling
     // with choice `moot` must not count.
     let r2_current = w
@@ -431,7 +433,7 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
             Uuid::new_v4(),
             &s(i2),
             "option-a",
-            Some(w.at(500)),
+            Some(w.at(25)),
             30,
             true,
         )
@@ -442,7 +444,7 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
             Uuid::new_v4(),
             &s(i2),
             "option-b",
-            Some(w.at(400)),
+            Some(w.at(20)),
             40,
             true,
         )
@@ -452,7 +454,7 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
         Uuid::new_v4(),
         &s(i2),
         "moot",
-        Some(w.at(900)),
+        Some(w.at(41)),
         41,
         false,
     )
@@ -464,7 +466,7 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
         Uuid::new_v4(),
         &s(i3),
         "option-a",
-        Some(w.at(300)),
+        Some(w.at(31)),
         31,
         true,
     )
@@ -474,21 +476,22 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
         Uuid::new_v4(),
         &s(i3),
         "moot",
-        Some(w.at(310)),
+        Some(w.at(32)),
         32,
         true,
     )
     .await;
-    // ... and a team ruling dated far in the FUTURE but created first: its
-    // ruled_at is not believed (it falls back to created_at = t0+29), so it
-    // cannot pin itself as current over the later rulings above.
-    let r3_future = w
+    // ... and a team ruling FILED first (t0+29) but dated after its filing
+    // (t0+400, in the past at read time): a ruling cannot be made after it
+    // is filed, so its ruled_at is not believed and it falls back to
+    // created_at; it cannot outrank the rulings filed after it, now or later.
+    let r3_after_filing = w
         .ruling(
             pool,
             Uuid::new_v4(),
             &s(i3),
-            "future-pinned",
-            Some(Utc.with_ymd_and_hms(9999, 12, 31, 0, 0, 0).unwrap()),
+            "dated-after-filing",
+            Some(w.at(400)),
             29,
             true,
         )
@@ -501,9 +504,9 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
     // I5: in cluster-alpha too; two rulings tie on ruled_at, the larger id wins.
     w.dossier(pool, &s(i5), Some("cluster-alpha"), 35).await;
     let (r5_low, r5_high) = ordered_pair();
-    w.ruling(pool, r5_high, &s(i5), "tie-high", Some(w.at(600)), 36, true)
+    w.ruling(pool, r5_high, &s(i5), "tie-high", Some(w.at(36)), 36, true)
         .await;
-    w.ruling(pool, r5_low, &s(i5), "tie-low", Some(w.at(600)), 37, true)
+    w.ruling(pool, r5_low, &s(i5), "tie-low", Some(w.at(36)), 37, true)
         .await;
 
     // I6: no dossier, no ruling: an open singleton.
@@ -621,7 +624,7 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
         not_docket,
         r2_current,
         r2_history,
-        r3_future,
+        r3_after_filing,
         r5_low,
         r5_high,
         r7_fallback,
@@ -710,8 +713,8 @@ async fn the_docket_derives_status_current_ruling_and_dossier(pool: PgPool) {
     let future = &detail3["rulings"][2];
     assert_eq!(
         future["claim_id"],
-        json!(s(d.r3_future)),
-        "a future ruled_at does not make a ruling current: it sorts by created_at"
+        json!(s(d.r3_after_filing)),
+        "a ruled_at after the claim's filing does not make a ruling current: it sorts by created_at"
     );
     assert_eq!(future["is_current"], json!(false));
     assert_eq!(future["ruled_at"], json!(w.at(29).to_rfc3339()));

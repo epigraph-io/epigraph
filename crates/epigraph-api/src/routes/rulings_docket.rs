@@ -17,11 +17,13 @@
 //!   owning team group with team visibility, authored by the ruling operator,
 //!   whose `properties.ruling` is `{item_id, choice, note, ruled_at}`. The
 //!   item's CURRENT RULING is its newest ruling by `ruled_at` (an RFC 3339
-//!   string; a missing or unparseable one, or one later than the time of the
-//!   read, falls back to the claim's `created_at`), ties by id (the larger id
-//!   wins); every other ruling is history. A future `ruled_at` is not a time
-//!   a ruling was made, and honouring it would pin that ruling as current
-//!   against every later one.
+//!   string; a missing or unparseable one, or one later than the ruling
+//!   claim's own `created_at` plus [`RULED_AT_SKEW`], falls back to that
+//!   `created_at`), ties by id (the larger id wins); every other ruling is
+//!   history. A ruling is filed after it is made (the write path stamps
+//!   `ruled_at` with the server's now, an import carries past dates), so a
+//!   `ruled_at` after the filing is not a time a ruling was made; honouring
+//!   it would let a ruling outrank every ruling filed before that date.
 //! * **Status**: `moot` when the current ruling's choice is the literal
 //!   `moot`, `ruled` when there is a current ruling, else `open`.
 //! * **Conflict cluster**: the `graph_conflict` items grouped by their
@@ -110,6 +112,11 @@ pub const MIN_SCAN_BATCH: i64 = 200;
 
 /// The cluster read's batch size.
 const CLUSTER_BATCH: i64 = 500;
+
+/// How far a ruling's `ruled_at` may run past its claim's `created_at` and
+/// still be honoured: the clock skew between the server that stamps
+/// `ruled_at` and the database that stamps `created_at`.
+pub const RULED_AT_SKEW: chrono::Duration = chrono::Duration::minutes(5);
 
 /// The choice that makes a ruled item `moot`.
 const MOOT_CHOICE: &str = "moot";
@@ -301,9 +308,9 @@ fn parse_label(raw: Option<&str>) -> Result<Vec<String>, ApiError> {
 
 /// Each item's rulings, ordered current first: `ruled_at` (else `created_at`)
 /// DESC, then id DESC. The first is flagged `is_current`. A `ruled_at` later
-/// than now is treated as unparseable, so it falls back to `created_at`.
+/// than the claim's `created_at` plus [`RULED_AT_SKEW`] is treated as
+/// unparseable, so it falls back to `created_at`.
 fn rulings_by_item(rows: Vec<DocketCompanionRow>) -> HashMap<Uuid, Vec<Ruling>> {
-    let now = Utc::now();
     let mut keyed: HashMap<Uuid, Vec<(DateTime<Utc>, Ruling)>> = HashMap::new();
     for row in rows {
         let Ok(item_id) = Uuid::parse_str(&row.item_id) else {
@@ -318,7 +325,7 @@ fn rulings_by_item(rows: Vec<DocketCompanionRow>) -> HashMap<Uuid, Vec<Ruling>> 
             .as_deref()
             .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
             .map(|d| d.with_timezone(&Utc))
-            .filter(|d| *d <= now)
+            .filter(|d| *d <= row.created_at + RULED_AT_SKEW)
             .unwrap_or(row.created_at);
         keyed.entry(item_id).or_default().push((
             ruled_at,
