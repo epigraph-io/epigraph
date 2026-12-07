@@ -771,6 +771,90 @@ impl AgentRepository {
         .await
     }
 
+    /// The id of `owner_group_id`'s own author node for the name whose
+    /// name-derived key (`did_key_for_author(None, name)`) is `name_key`
+    /// (migration 405), or `None` when the group has none, or the session on
+    /// `conn` cannot read it.
+    ///
+    /// A `team` or `private` document ingest's author is this node, never the
+    /// public node that holds `name_key` as its `public_key`: that row is
+    /// world-readable, so crediting it from a non-public ingest would tie the
+    /// name to the ingest for every reader.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    pub async fn group_author_id_conn(
+        conn: &mut sqlx::PgConnection,
+        owner_group_id: Uuid,
+        name_key: &[u8; 32],
+    ) -> Result<Option<Uuid>, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM agents WHERE scope_group_id = $1 AND scoped_name_key = $2",
+        )
+        .bind(owner_group_id)
+        .bind(name_key.as_slice())
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
+    /// Create (or find, when a concurrent ingest just created it)
+    /// `owner_group_id`'s own author node for `display_name`, whose
+    /// name-derived key is `name_key` (migration 405), and return its id.
+    ///
+    /// The row is scoped to `owner_group_id` (`agents.scope_group_id`): only
+    /// that group's members read it, and the session on `conn` must write
+    /// that group (405's `agents_scoped_row_writable`). It keeps `name_key` in
+    /// `scoped_name_key`, unique per group, and NOT as its `public_key`
+    /// (001's `UNIQUE (public_key)` holds the public node of that name). Its
+    /// `public_key` is the public half of a freshly generated keypair whose
+    /// secret is dropped here, stored as [`KEY_KIND_SEED_DERIVED`] (not a
+    /// verifier): a key computable from the name and the group would let any
+    /// caller probe, by a unique violation on `POST /api/v1/agents`, whether a
+    /// group holds a private author of that name.
+    ///
+    /// Unlike [`Self::create_seed_derived_conn`], no `agent.registered` event
+    /// is published: the event log is listed to every reader and its payload
+    /// carries the name.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if a query fails, including a row
+    /// security refusal (`42501`) for a group the session does not write.
+    pub async fn create_group_author_conn(
+        conn: &mut sqlx::PgConnection,
+        owner_group_id: Uuid,
+        name_key: &[u8; 32],
+        display_name: &str,
+    ) -> Result<Uuid, DbError> {
+        let public_key = epigraph_crypto::AgentSigner::generate().public_key();
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO agents (id, public_key, display_name, key_kind, \
+                                 scope_group_id, scoped_name_key) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (scope_group_id, scoped_name_key) \
+                WHERE scope_group_id IS NOT NULL DO NOTHING \
+             RETURNING id",
+        )
+        .bind(Uuid::new_v4())
+        .bind(public_key.as_slice())
+        .bind(display_name)
+        .bind(KEY_KIND_SEED_DERIVED)
+        .bind(owner_group_id)
+        .bind(name_key.as_slice())
+        .fetch_optional(&mut *conn)
+        .await?;
+        match inserted {
+            Some(id) => Ok(id),
+            None => Self::group_author_id_conn(conn, owner_group_id, name_key)
+                .await?
+                .ok_or_else(|| DbError::InvalidData {
+                    reason: format!(
+                        "group {owner_group_id}'s author node for this name was neither \
+                         inserted nor readable"
+                    ),
+                }),
+        }
+    }
+
     /// [`Self::create`] for a process's own SIGNER, stored with an explicit
     /// `agent_type` instead of migration 001's `'human'` default (backlog
     /// 9d4673a0). See [`SignerAgentType`].
@@ -1301,7 +1385,11 @@ impl AgentRepository {
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(pool))]
-    pub async fn list(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Agent>, DbError> {
+    pub async fn list<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Agent>, DbError> {
         let rows = sqlx::query!(
             r#"
             SELECT id, public_key, display_name, created_at, labels, orcid, ror_id
@@ -1344,8 +1432,8 @@ impl AgentRepository {
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(pool))]
-    pub async fn list_by_label(
-        pool: &PgPool,
+    pub async fn list_by_label<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
         label: &str,
         limit: i64,
         offset: i64,
@@ -1393,7 +1481,7 @@ impl AgentRepository {
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(pool))]
-    pub async fn count(pool: &PgPool) -> Result<i64, DbError> {
+    pub async fn count<'e, E: sqlx::PgExecutor<'e>>(pool: E) -> Result<i64, DbError> {
         let row = sqlx::query!(
             r#"
             SELECT COUNT(*) as count
@@ -1411,7 +1499,10 @@ impl AgentRepository {
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(pool))]
-    pub async fn count_by_label(pool: &PgPool, label: &str) -> Result<i64, DbError> {
+    pub async fn count_by_label<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        label: &str,
+    ) -> Result<i64, DbError> {
         let row = sqlx::query!(
             r#"
             SELECT COUNT(*) as count

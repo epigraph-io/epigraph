@@ -289,13 +289,14 @@ at the 12 rows pinned by `tenancy_coverage.rs::REGISTRY`.
 
 These rows have no tenancy columns and no RLS, and they reference tenancy-bearing rows. A share
 neither moves them nor needs to. Each one is either a leak that already exists whatever a share
-does, or a stale aggregate. Two exceptions have since gained tenancy columns and row security but
-stay listed here because no share unit moves them: `papers` (migration 246) and
-`harvester_enriched_concepts` (migration 347, which references nothing at all).
+does, or a stale aggregate. Two exceptions have since gained tenancy columns and row security:
+`papers` (migration 246; since migration 406 a share or publicize moves or merges a paper row
+with the last of its claims, see its row below) and `harvester_enriched_concepts` (migration
+347, which references nothing at all, and which no share unit moves).
 
 | table(s) | references | note |
 |---|---|---|
-| `papers` | `asserts` / `authored` / `processed_by` edges | Since migration 246 a private ingest's paper row carries the ingest's tenancy and its edges take the meet with it. A share or publicize of the claims does not yet move or merge the paper row (follow-up in [papers-tenancy-followup.md](papers-tenancy-followup.md)): the paper's edges stay its group's. |
+| `papers` | `asserts` / `authored` / `processed_by` edges | Since migration 246 a private ingest's paper row carries the ingest's tenancy and its edges take the meet with it. Since migration 406 a share or publicize that leaves nothing the paper references narrower than the target moves the paper with its claims: in place when the target scope has no row of its document key, else merged into that row (edges re-pointed, ingest records kept, an audited and revertible `paper_merges` record). A paper with a claim still private stays its group's, and so do its edges. |
 | `entities`, `experiment_entities`, `entity_merge_candidates` | `entity_mentions`, `experiment_entity_mentions` | the entity registry is instance-wide; mentions carry the tenancy |
 | `graph_cluster_runs`, `graph_clusters`, `cluster_centroids`, `cluster_edges`, `cluster_labels`, `graph_neighborhoods`, `neighborhood_edges` | `claim_cluster_membership`, `claim_neighborhood_membership` | aggregates; section 6.2 |
 | `workflow_executions`, `tasks` | `workflows` (by `workflow_id`, no FK) | execution telemetry; section 3.2 |
@@ -618,7 +619,7 @@ The roles:
 | `harvester_audit_reports` | follow the fragment (173) | follow | — |
 | `harvester_sources` | **moved by the act's body (new)** when all its fragments now agree, using 173's derivation rule; otherwise held (`source-mixed`) and reported | same | otherwise a harvested source stays private while all its claims are public |
 | cached belief on the moved claim (`claims.belief` / `plausibility` / `pignistic_prob`, `ds_combined_beliefs`, `ds_bayesian_divergence`) | **recomputed by the act (new)** | **recomputed by the act (new)** | see "The DS cache" below |
-| `papers`, structural `authored` / `processed_by` edges | untouched | untouched | untenanted (2.5) |
+| `papers`, structural `authored` / `processed_by` edges | widened with the claims (406): in place, or merged into the public row of its key, once nothing the paper references stays private; otherwise untouched | likewise, into the team (or merged into the team's row of its key) | 2.5; migration 406 |
 | `experiments`, `counterfactual_scenarios`, `learning_events`, `match_candidates` | untouched | untouched | exempt (2.4) |
 
 **Why pinned evidence stays group in #784, and must stay group here.**

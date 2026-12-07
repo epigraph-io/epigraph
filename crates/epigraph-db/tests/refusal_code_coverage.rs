@@ -236,6 +236,12 @@ const REDACTED: &[(&[&str], &str)] = &[
     ),
     (&["FCT01"], "the factor triggers on edges"),
     (
+        &["FRD01", "FRD02", "FRD03", "FRD04"],
+        "migration 410's custodial frame delete definer; its one caller, \
+         `epigraph-operator delete-frames` (maintenance DSN), shows the coded text \
+         through its error context; no Rust arm",
+    ),
+    (
         &["GRA01", "GRA02", "GRA03"],
         "the group reseal-required mark",
     ),
@@ -311,6 +317,28 @@ const REDACTED: &[(&[&str], &str)] = &[
     (
         &["PMC01", "PMC02", "PMC03", "PMC04", "PMC05", "PMC06"],
         "migration 376's paper title and journal correction definer; no Rust caller",
+    ),
+    // Migration 406: the paper widening, narrowing guard and merge revert
+    // (backlog 34864fb5). None is answered by a Rust arm: through a repo that
+    // converts with `DbError::from_definer(_, Family::Vis)` an unregistered
+    // code falls through to the central conversion, `DbError::QueryFailed`.
+    (
+        &["PTM01", "PTM02", "PTM03", "PTM04", "PTM05"],
+        "migration 406's paper merge revert definer, reached only by a maintenance \
+         SESSION over SQL; no Rust caller",
+    ),
+    (
+        &["PTN01"],
+        "migration 406's papers narrowing guard; an ordinary session returns before \
+         the check, so only a privileged writer (a maintenance session or a definer) \
+         reaches it, as its 42501",
+    ),
+    (
+        &["PTW01", "PTW02"],
+        "migration 406's paper step of the publicize / share acts; PTW01 is a shape \
+         check the two acts never fail (they pass a fixed act), PTW02 (40001) a paper \
+         that changed while the act ran, answered as QueryFailed (not a retryable \
+         State refusal like VIS04)",
     ),
 ];
 

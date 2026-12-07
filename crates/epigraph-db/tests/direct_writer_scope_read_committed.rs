@@ -921,9 +921,10 @@ async fn writer_scope_catalog(
     .expect("catalog row")
 }
 
-/// After `docs/runbooks/409-undo.sql` (409 re-states 370's publicize, which
-/// 370's undo guards on) and `docs/runbooks/370-undo.sql` put 361's body
-/// back (370 re-states the writer scope over 361's),
+/// After `docs/runbooks/409-undo.sql` (409 re-states publicize again, the
+/// newest re-statement), `docs/runbooks/406-undo.sql` (406 re-states 370's
+/// publicize and share, whose bodies 370's undo checks) and `docs/runbooks/370-undo.sql`
+/// put 361's body back (370 re-states the writer scope over 361's),
 /// `docs/runbooks/361-undo.sql` restores 256's writer scope and 123's
 /// `epigraph_is_instance_admin` byte for byte (owner, volatility, grants and
 /// search path kept), and a second run changes nothing. (What 123's custodian
@@ -938,7 +939,11 @@ async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
     sqlx::raw_sql(&repo_text("docs/runbooks/409-undo.sql"))
         .execute(&pool)
         .await
-        .expect("409's undo applies first (409 re-states 370's publicize)");
+        .expect("409's undo applies first (409 re-states publicize, newest first)");
+    sqlx::raw_sql(&repo_text("docs/runbooks/406-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("406's undo applies next");
     sqlx::raw_sql(&repo_text("docs/runbooks/370-undo.sql"))
         .execute(&pool)
         .await

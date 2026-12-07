@@ -29,8 +29,8 @@
 //!   claim is a structural node (thesis, section or paragraph,
 //!   `properties.level` 0-2), with the named code `STRUCTURAL_ENDPOINT` in
 //!   `data.code`. Both arms refuse a row that is already decided, matching
-//!   the HTTP route's 409. Honours `reject_if_read_only` like other write
-//!   tools.
+//!   the HTTP route's 409. Refused on a read-only server, at dispatch like
+//!   every write tool, and here again for a direct caller.
 //! - `retire_match_candidate`: the undo of a promotion, and a SEPARATE tool
 //!   because it carries `claims:admin`. It retracts the matcher edge together
 //!   with the `factors` / `bp_messages` the `edges_auto_factor` trigger

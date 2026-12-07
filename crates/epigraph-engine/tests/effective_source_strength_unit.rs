@@ -57,6 +57,7 @@ fn row(
         evidence_type: evidence_type.map(String::from),
         locality_tag: locality_tag.to_string(),
         evidence_id: None,
+        class_weight_baked: false,
         created_at: Utc::now(),
     }
 }

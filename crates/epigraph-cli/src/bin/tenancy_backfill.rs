@@ -1227,9 +1227,12 @@ const REGISTRY_ENDPOINTS: &[(&str, &str)] = &[
     ("community", "communities"),
 ];
 
-/// Every endpoint type the meet reads from its own row at head (258's
-/// `epigraph_propagate_tenancy`, rebuilt over 246's): (entity type, table,
-/// join-alias stem). Any other type (agent, task, trace) contributes
+/// Every endpoint type the meet reads from its own row at head (the
+/// `epigraph_node_tenancy` oracle and `epigraph_propagate_tenancy`): (entity
+/// type, table, join-alias stem). Each is read as `(owner_group_id,
+/// visibility)` except `agent`, read as `(scope_group_id, 'group')` for a
+/// scoped group author node and as absent otherwise ([`endpoint_tenancy_cols`]).
+/// Any other type (task, trace), and an unscoped agent, contributes
 /// `('public', world)`.
 const MET_ENDPOINTS: &[(&str, &str, &str)] = &[
     ("claim", "claims", "c"),
@@ -1241,12 +1244,36 @@ const MET_ENDPOINTS: &[(&str, &str, &str)] = &[
     ("context", "contexts", "x"),
     ("perspective", "perspectives", "p"),
     ("community", "communities", "m"),
+    // 405: a group author node carries its ingest's tenancy.
+    ("agent", "agents", "g"),
 ];
 
+/// The `(group, visibility)` expressions of one [`MET_ENDPOINTS`] join alias,
+/// as the oracle's arm for `ty` reads them. An `agent` row meets only when it
+/// is scoped; an unscoped one yields NULLs, so the caller's COALESCE answers
+/// `('public', world)`, as the oracle's fallback does.
+fn endpoint_tenancy_cols(ty: &str, alias: &str) -> (String, String) {
+    if ty == "agent" {
+        (
+            format!("{alias}.scope_group_id"),
+            format!(
+                "CASE WHEN {alias}.scope_group_id IS NOT NULL \
+                 THEN 'group'::character varying(16) END"
+            ),
+        )
+    } else {
+        (
+            format!("{alias}.owner_group_id"),
+            format!("{alias}.visibility"),
+        )
+    }
+}
+
 /// Which of the oracle's later arms a database has, read from the catalog:
-/// 246's `paper` arm and 258's four registry arms. A type whose arm is absent
-/// is met as `('public', world)`, as that database's oracle meets it (and,
-/// below 246, `papers` has no tenancy columns to read).
+/// 246's `paper` arm, 258's four registry arms and 405's `agent` arm. A type
+/// whose arm is absent is met as `('public', world)`, as that database's
+/// oracle meets it (and, below 246, `papers` has no tenancy columns to read;
+/// below 405, `agents` has no `scope_group_id`).
 #[derive(Debug, Clone, Copy)]
 struct OracleArms {
     /// 246's `paper` arm ([`paper_endpoints_met`]).
@@ -1254,6 +1281,8 @@ struct OracleArms {
     /// 258's frame, context, perspective and community arms
     /// ([`registry_endpoints_met`]).
     registries: bool,
+    /// 405's `agent` arm ([`agent_endpoints_met`]).
+    agents: bool,
 }
 
 impl OracleArms {
@@ -1261,6 +1290,7 @@ impl OracleArms {
         Ok(Self {
             papers: paper_endpoints_met(pool).await?,
             registries: registry_endpoints_met(pool).await?,
+            agents: agent_endpoints_met(pool).await?,
         })
     }
 
@@ -1269,6 +1299,8 @@ impl OracleArms {
             self.registries
         } else if ty == "paper" {
             self.papers
+        } else if ty == "agent" {
+            self.agents
         } else {
             true
         }
@@ -1278,8 +1310,8 @@ impl OracleArms {
 /// One side of edge alias `e2`, as 258's propagation reads it: a LEFT JOIN per
 /// [`MET_ENDPOINTS`] type (aliases `<side letter><stem>`) and a `CROSS JOIN
 /// LATERAL` named `side_alias` with that endpoint's `(g, v)`. A type whose
-/// arm `arms` lacks (the [`REGISTRY_ENDPOINTS`] below 258, `paper` below 246)
-/// is left out, so the endpoint counts as `('public', world)` as that
+/// arm `arms` lacks (the [`REGISTRY_ENDPOINTS`] below 258, `paper` below 246,
+/// `agent` below 405) is left out, so the endpoint counts as `('public', world)` as that
 /// database's oracle meets it.
 fn endpoint_side_sql(column: &str, side_alias: &str, arms: OracleArms) -> String {
     let met: Vec<&(&str, &str, &str)> = MET_ENDPOINTS
@@ -1295,9 +1327,14 @@ fn endpoint_side_sql(column: &str, side_alias: &str, arms: OracleArms) -> String
             )
         })
         .collect();
-    let col = |c: &str| {
-        met.iter()
-            .map(|(_, _, stem)| format!("{side_alias}{stem}.{c}"))
+    let cols: Vec<(String, String)> = met
+        .iter()
+        .map(|(ty, _, stem)| endpoint_tenancy_cols(ty, &format!("{side_alias}{stem}")))
+        .collect();
+    let col = |pick: fn(&(String, String)) -> &String| {
+        cols.iter()
+            .map(pick)
+            .cloned()
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -1305,8 +1342,8 @@ fn endpoint_side_sql(column: &str, side_alias: &str, arms: OracleArms) -> String
         "{joins} CROSS JOIN LATERAL (\
            SELECT COALESCE({g}, '00000000-0000-0000-0000-000000000000'::uuid) AS g, \
                   COALESCE({v}, 'public'::character varying(16)) AS v) {side_alias}",
-        g = col("owner_group_id"),
-        v = col("visibility"),
+        g = col(|c| &c.0),
+        v = col(|c| &c.1),
     )
 }
 
@@ -1458,6 +1495,21 @@ async fn registry_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
                          WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
                            AND p.prosrc LIKE '%p_type = ''frame''%')",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether migration 405 is applied: `epigraph_node_tenancy` meets an `agent`
+/// endpoint with its own row (a scoped group author node's
+/// `scope_group_id`). Read from the catalog (the oracle's body), as
+/// [`registry_endpoints_met`]; below 405 `agents` has no `scope_group_id`
+/// column to read.
+async fn agent_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
+                         WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
+                           AND p.prosrc LIKE '%p_type = ''agent''%')",
     )
     .fetch_one(pool)
     .await?)
@@ -3018,6 +3070,31 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // a subset of the frame's claims (quiet: the rest keep a stale cache, and
     // `epigraph-operator frame-belief-profile` refuses the write).
     ("epigraph_enqueue_belief_recompute_frame", 404),
+    // 406: the narrowing guard's count of what references a paper from
+    // outside its new owner group. Under a non-member owner it counts only
+    // the rows the re-tenanting session reads, so it can under-count and
+    // ADMIT a narrowing (fail OPEN on a privileged re-tenant only; an
+    // application session is refused by 246's guards before it is reached).
+    ("epigraph_paper_foreign_references", 406),
+    // 406: a paper's edges re-met on its re-tenant (368's rule). Under a
+    // non-member owner its UPDATE of `edges` would see only the rows the
+    // re-tenanting session reads, so it refuses (42501, loud) unless its
+    // owner reads every row.
+    ("epigraph_paper_edges_follow", 406),
+    // 406: the widening acts' paper step. Under a non-member owner its reads
+    // and writes of `papers` and `edges` are RLS-filtered: it misses a
+    // candidate paper (fail CLOSED: the paper stays private) or refuses the
+    // act (42501, loud).
+    ("epigraph_widen_act_papers", 406),
+    // 406: the merged-paper redirect. Under a non-member owner it reads only
+    // what `paper_merges`' privileges let the owner read (none for a
+    // non-maintenance owner: 42501, loud) and the session's papers (fail
+    // CLOSED: an old id resolves to nothing).
+    ("epigraph_paper_merged_into", 406),
+    // 406: the merge revert. Under a non-member owner its writes of `papers`
+    // and `edges` are RLS-filtered: it refuses (PTM05) or leaves edges
+    // unmoved, counted in its report (loud).
+    ("epigraph_revert_paper_merge", 406),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -3152,6 +3229,148 @@ async fn verify_operator_link_retirer_isolation(
              retire a link directly, unserialised and with a forgeable audit. Revoke the grant \
              or the attribute. A cluster with no superuser (a managed service whose admin login \
              is CREATEROLE) cannot hold this control: see docs/deploy.md, migration 257."
+        );
+    }
+    Ok(faults.len())
+}
+
+/// Migration 410's checks on the owner role ITSELF (bound to its oid): a
+/// privileged attribute (a LOGIN role can be logged into and delete frames
+/// with no custodian and no audit row), or a membership other than
+/// `epigraph_maintenance` (the definer would run with that role's rights).
+/// [`RETIRER_ISOLATION_FAULTS_SQL`] covers who can act AS the role.
+const FRAME_PURGER_SELF_FAULTS_SQL: &str = "\
+    SELECT 'it ' || f FROM pg_roles r, \
+           LATERAL unnest(ARRAY[ \
+               CASE WHEN r.rolcanlogin THEN 'can LOGIN' END, \
+               CASE WHEN r.rolsuper THEN 'is SUPERUSER' END, \
+               CASE WHEN r.rolbypassrls THEN 'is BYPASSRLS' END, \
+               CASE WHEN r.rolcreaterole THEN 'is CREATEROLE' END, \
+               CASE WHEN r.rolcreatedb THEN 'is CREATEDB' END, \
+               CASE WHEN r.rolreplication THEN 'is REPLICATION' END]) AS f \
+     WHERE r.oid = $1 AND f IS NOT NULL \
+    UNION ALL \
+    SELECT 'it is a member of ' || g.rolname::text \
+      FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid \
+     WHERE m.member = $1 AND g.rolname <> 'epigraph_maintenance' \
+    ORDER BY 1";
+
+/// Whether `_sqlx_migrations` records `version` as successfully applied.
+/// `false` when the table does not exist or this login cannot read it.
+async fn migration_recorded(conn: &mut sqlx::PgConnection, version: i64) -> anyhow::Result<bool> {
+    let readable: bool = sqlx::query_scalar(
+        "SELECT CASE WHEN to_regclass('public._sqlx_migrations') IS NULL THEN false \
+                     ELSE has_table_privilege('public._sqlx_migrations', 'SELECT') END",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !readable {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public._sqlx_migrations WHERE version = $1 AND success)",
+    )
+    .bind(version)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// The role migration 410 moves DELETE on `frames` to, and the definer it
+/// owns.
+const FRAME_PURGER_ROLE: &str = "epigraph_frame_purger";
+const FRAME_PURGER_DEFINER: &str =
+    "public.epigraph_custodial_delete_frames(uuid, uuid[], text, jsonb)";
+
+/// Migration 410's control, re-checked against the LIVE catalog (backlog
+/// e5afc944): deleting a frame is a custodial act, done only by
+/// [`FRAME_PURGER_DEFINER`], which runs as [`FRAME_PURGER_ROLE`]. Each of
+/// these silently reopens the bare, unaudited `DELETE FROM frames` on the
+/// maintenance DSN that 158 allowed: the definer re-owned away from the role;
+/// DELETE on `frames` granted back to `epigraph_maintenance` (158's grant
+/// re-run by hand); a non-superuser that can act as the role or grant it to
+/// itself ([`RETIRER_ISOLATION_FAULTS_SQL`], the same three arms); the role
+/// given LOGIN or another privileged attribute, or a membership other than
+/// `epigraph_maintenance` ([`FRAME_PURGER_SELF_FAULTS_SQL`], the checks 410
+/// itself makes on an existing role). Returns the number of failing checks.
+///
+/// Presence is read from the catalog (the definer), as the other gates here
+/// do. With no definer, a database whose `_sqlx_migrations` records 410 is a
+/// FAILURE (the object is gone, e.g. `docs/runbooks/410-undo.sql` run without
+/// deleting the version row, so 158's bare delete is back); any other is
+/// NOTEd as UNCHECKED, not passing. The bookkeeping only ever turns a skip
+/// into a failure, never the reverse. On a `&mut PgConnection` so a test can
+/// stage a grant it never commits.
+async fn verify_frame_purger(conn: &mut sqlx::PgConnection) -> anyhow::Result<usize> {
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT pg_get_userbyid(p.proowner)::text FROM pg_proc p \
+          WHERE p.oid = to_regprocedure($1)",
+    )
+    .bind(FRAME_PURGER_DEFINER)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(owner) = owner else {
+        if migration_recorded(&mut *conn, 410).await? {
+            eprintln!(
+                "FAIL: migration 410 is recorded applied, but {FRAME_PURGER_DEFINER} does not \
+                 exist, so its custodial frame delete is gone (410-undo run with the version \
+                 row kept?). Re-apply 410's sections, or delete its _sqlx_migrations row and \
+                 re-run the migrations."
+            );
+            return Ok(1);
+        }
+        eprintln!(
+            "NOTE: skipping the custodial frame-delete check: migration 410, which installs \
+             {FRAME_PURGER_DEFINER}, has not been applied. Until it is, this check is \
+             UNCHECKED, not passing (epigraph_maintenance may still hold 158's DELETE on \
+             frames)."
+        );
+        return Ok(0);
+    };
+    let mut faults: Vec<String> = Vec::new();
+    if owner != FRAME_PURGER_ROLE {
+        faults.push(format!(
+            "{FRAME_PURGER_DEFINER} is owned by '{owner}', not '{FRAME_PURGER_ROLE}'"
+        ));
+    }
+    let maint_deletes: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1) \
+            AND has_table_privilege($1, 'public.frames', 'DELETE')",
+    )
+    .bind(MAINTENANCE_ROLE)
+    .fetch_one(&mut *conn)
+    .await?;
+    if maint_deletes {
+        faults.push(format!(
+            "'{MAINTENANCE_ROLE}' holds DELETE on public.frames again, so any maintenance \
+             login can delete a frame with no custodian and no audit row"
+        ));
+    }
+    let role: Option<sqlx::postgres::types::Oid> =
+        sqlx::query_scalar("SELECT oid FROM pg_roles WHERE rolname = $1")
+            .bind(FRAME_PURGER_ROLE)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(role) = role {
+        for sql in [RETIRER_ISOLATION_FAULTS_SQL, FRAME_PURGER_SELF_FAULTS_SQL] {
+            let isolation: Vec<String> = sqlx::query_scalar(sql)
+                .bind(role)
+                .fetch_all(&mut *conn)
+                .await?;
+            faults.extend(
+                isolation
+                    .into_iter()
+                    .map(|f| format!("'{FRAME_PURGER_ROLE}' is not isolated: {f}")),
+            );
+        }
+    } else {
+        faults.push(format!("role '{FRAME_PURGER_ROLE}' does not exist"));
+    }
+    for fault in &faults {
+        eprintln!(
+            "FAIL: migration 410's custodial frame delete: {fault}. Only \
+             epigraph_custodial_delete_frames, for a live role:platform-custodian, may delete a \
+             frame on the maintenance DSN. Revoke the grant or the attribute, or re-own the \
+             definer (docs/runbooks/410-undo.sql names the statements)."
         );
     }
     Ok(faults.len())
@@ -4615,6 +4834,42 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_enqueue_belief_recompute_frame()",
         false,
     ),
+    // 406: called only from the papers narrowing guard, on a privileged
+    // session; an app grant would let the request DSN count references to any
+    // paper, a private one's included.
+    (
+        "epigraph_paper_foreign_references",
+        "public.epigraph_paper_foreign_references(uuid, uuid)",
+        false,
+    ),
+    // 406: called only from the two widening acts' maintenance-owned frames;
+    // an app grant would let the request DSN widen any group's paper.
+    (
+        "epigraph_widen_act_papers",
+        "public.epigraph_widen_act_papers(uuid[], uuid[], uuid, text, text)",
+        false,
+    ),
+    // 406: a merged paper's old id resolves through it on the request DSN,
+    // for a caller who may read both rows.
+    (
+        "epigraph_paper_merged_into",
+        "public.epigraph_paper_merged_into(uuid)",
+        true,
+    ),
+    // 406: reverting a merge is a maintenance act; an app grant would let the
+    // request DSN move a public paper's edges back onto a group's row.
+    (
+        "epigraph_revert_paper_merge",
+        "public.epigraph_revert_paper_merge(uuid, text)",
+        false,
+    ),
+    // 410: the custodial frame delete. A maintenance verb (`delete-frames`);
+    // the request DSN must never delete frames for a custodian.
+    (
+        "epigraph_custodial_delete_frames",
+        "public.epigraph_custodial_delete_frames(uuid, uuid[], text, jsonb)",
+        false,
+    ),
 ];
 
 /// The EXECUTE grants to `epigraph_app` of the definers in
@@ -4962,6 +5217,7 @@ async fn verify(pool: &PgPool, mode: Option<LegacyOwner>) -> anyhow::Result<usiz
     failures += verify_definer_ownership(pool).await?;
     failures += verify_dedicated_definer_owners(pool).await?;
     failures += verify_operator_link_retirer_isolation(&mut *pool.acquire().await?).await?;
+    failures += verify_frame_purger(&mut *pool.acquire().await?).await?;
     failures += verify_identity_attestor_isolation(&mut *pool.acquire().await?).await?;
     failures += verify_operator_function_grants(pool).await?;
     failures += verify_no_maintenance_create_on_public(pool).await?;
@@ -6073,6 +6329,128 @@ mod definer_register_tests {
         );
     }
 
+    /// Migration 410's control, re-checked by `verify`: DELETE on `frames`
+    /// granted back to the maintenance role (158's grant re-run by hand), and
+    /// a non-superuser granted the owner role, are each reported. Staged in ONE
+    /// transaction that is rolled back (roles are cluster-wide, and a committed
+    /// member would make 410 refuse in every database migrating beside this
+    /// test). CONTROL: at head, and after the rollback, it passes.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn verify_reports_a_reopened_frame_delete(pool: sqlx::PgPool) {
+        let mut conn = pool.acquire().await.expect("acquire");
+        assert_eq!(
+            super::verify_frame_purger(&mut conn)
+                .await
+                .expect("check at head"),
+            0,
+            "a database migrated to head passes"
+        );
+        let member = format!("t_frd_member_{}", uuid::Uuid::new_v4().simple());
+
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        sqlx::query("GRANT DELETE ON public.frames TO epigraph_maintenance")
+            .execute(&mut *tx)
+            .await
+            .expect("re-grant 158");
+        let regrant = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with 158's grant back");
+        sqlx::query("REVOKE DELETE ON public.frames FROM epigraph_maintenance")
+            .execute(&mut *tx)
+            .await
+            .expect("revoke it again");
+        sqlx::query(&format!(
+            "CREATE ROLE {member} NOLOGIN IN ROLE epigraph_frame_purger"
+        ))
+        .execute(&mut *tx)
+        .await
+        .expect("create a member of the owner role");
+        let membered = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with a member");
+        tx.rollback().await.expect("rollback: nothing is committed");
+        let after = super::verify_frame_purger(&mut conn)
+            .await
+            .expect("check after the rollback");
+
+        assert_eq!(
+            regrant, 1,
+            "the maintenance role's DELETE on frames is reported"
+        );
+        assert_eq!(
+            membered, 1,
+            "a non-superuser member of the owner role is reported"
+        );
+        assert_eq!(after, 0, "CONTROL: after the rollback it passes");
+    }
+
+    /// The rest of migration 410's control, re-checked by `verify` (review of
+    /// backlog e5afc944): the owner role given LOGIN (a superuser's `ALTER
+    /// ROLE`; a login as it deletes frames with no custodian and no audit
+    /// row), the owner role made a member of a role other than
+    /// `epigraph_maintenance`, and the definer dropped while `_sqlx_migrations`
+    /// still records 410 (410-undo run with the version row kept, so 158's
+    /// bare delete is back) are each reported. Staged in ONE transaction that
+    /// is rolled back (roles are cluster-wide). CONTROL: after the rollback it
+    /// passes.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn verify_reports_a_loginable_or_extra_membered_purger_or_a_dropped_definer(
+        pool: sqlx::PgPool,
+    ) {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let group = format!("t_frd_group_{}", uuid::Uuid::new_v4().simple());
+
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        sqlx::query("ALTER ROLE epigraph_frame_purger LOGIN")
+            .execute(&mut *tx)
+            .await
+            .expect("give the owner role LOGIN");
+        let login = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with LOGIN");
+        sqlx::query("ALTER ROLE epigraph_frame_purger NOLOGIN")
+            .execute(&mut *tx)
+            .await
+            .expect("take LOGIN back");
+        sqlx::query(&format!("CREATE ROLE {group} NOLOGIN"))
+            .execute(&mut *tx)
+            .await
+            .expect("create a group role");
+        sqlx::query(&format!("GRANT {group} TO epigraph_frame_purger"))
+            .execute(&mut *tx)
+            .await
+            .expect("make the owner role a member of it");
+        let membered = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with the extra membership");
+        sqlx::query(&format!("REVOKE {group} FROM epigraph_frame_purger"))
+            .execute(&mut *tx)
+            .await
+            .expect("revoke it");
+        sqlx::query(&format!("DROP FUNCTION {}", super::FRAME_PURGER_DEFINER))
+            .execute(&mut *tx)
+            .await
+            .expect("drop the definer (410-undo's first step)");
+        let dropped = super::verify_frame_purger(&mut tx)
+            .await
+            .expect("check with no definer");
+        tx.rollback().await.expect("rollback: nothing is committed");
+        let after = super::verify_frame_purger(&mut conn)
+            .await
+            .expect("check after the rollback");
+
+        assert_eq!(login, 1, "a LOGIN owner role is reported");
+        assert_eq!(
+            membered, 1,
+            "an owner-role membership other than epigraph_maintenance is reported"
+        );
+        assert_eq!(
+            dropped, 1,
+            "a missing definer with 410 recorded applied is reported, not skipped"
+        );
+        assert_eq!(after, 0, "CONTROL: after the rollback it passes");
+    }
+
     /// Migrations 161 and 350's attestor isolation, re-checked by `verify`
     /// (backlog cfaa5065): a non-superuser granted the attestor WITH ADMIN
     /// OPTION only (no INHERIT, no SET: on PostgreSQL 16 it can still grant
@@ -6414,6 +6792,8 @@ mod definer_register_tests {
         // 387: an anchored enrollment's two pending-credential guards.
         "epigraph_passkey_enrollments_guard_insert_pending",
         "epigraph_person_authenticators_guard_insert_pending",
+        // 406: a paper row's edges re-met on its re-tenant.
+        "epigraph_paper_edges_follow",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
@@ -6590,7 +6970,7 @@ mod definer_register_tests {
 /// meeting an endpoint as public that the database meets with its own row.
 #[cfg(test)]
 mod met_endpoints_tests {
-    use super::{MET_ENDPOINTS, REGISTRY_ENDPOINTS};
+    use super::{endpoint_side_sql, OracleArms, MET_ENDPOINTS, REGISTRY_ENDPOINTS};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -6679,5 +7059,31 @@ mod met_endpoints_tests {
                 "REGISTRY_ENDPOINTS' ({ty}, {table}) is not in MET_ENDPOINTS"
             );
         }
+    }
+
+    /// The `agent` arm reads what the oracle's does (a scoped node's
+    /// `scope_group_id`, as `group`), and only on a database that has it.
+    #[test]
+    fn the_agent_arm_reads_the_scope_and_only_where_the_oracle_has_it() {
+        let all = OracleArms {
+            papers: true,
+            registries: true,
+            agents: true,
+        };
+        let sql = endpoint_side_sql("source", "s", all);
+        assert!(
+            sql.contains("LEFT JOIN public.agents sg ON e2.source_type = 'agent'"),
+            "{sql}"
+        );
+        assert!(sql.contains("sg.scope_group_id"), "{sql}");
+        assert!(!sql.contains("sg.owner_group_id"), "{sql}");
+        assert!(!sql.contains("sg.visibility"), "{sql}");
+        let below_405 = OracleArms {
+            agents: false,
+            ..all
+        };
+        let sql = endpoint_side_sql("source", "s", below_405);
+        assert!(!sql.contains("public.agents"), "{sql}");
+        assert!(!sql.contains("scope_group_id"), "{sql}");
     }
 }

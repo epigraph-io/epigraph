@@ -67,6 +67,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `backfill_dedup_identity_edges` | one-shot | Writes the missing `same_as` identity edge of duplicates the legacy raw-SQL dedup script marked (backlog `d5781a48`). |
 | `ingest_literature` | ingest | Submits a JSON file of literature extractions as signed packets to the API. |
 | `ingest_git` | ingest | Submits the repository's git history (Epistemic Commit Protocol) as signed packets to the API. |
+| `import_rulings_docket` | ingest | Imports a private JSON export of Rulings Docket dossiers and rulings through the rulings write API, with the operator's own token (backlog `f717ae8c`). The export is never committed. |
 | `ingest-document` | ingest | Operator wrapper of the hierarchical `ingest_document` pipeline with a per-invocation database target. |
 | `dekg` | ingest | HTTP client for the Dempster-Shafer routes: frames, beliefs, divergence, evidence submission, entities. |
 | `analyze_graph` | experiment | Runs the Datalog reasoning engine over all claims and edges and prints an analysis report. |

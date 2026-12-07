@@ -44,8 +44,9 @@ async fn a_database_at_head_boots(pool: PgPool) {
 /// database below 354 that holds harvester rows, see 354's header.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_below_354_boots(pool: PgPool) {
-    // 370 re-states two of 354's bodies, so its undo runs first; 409
-    // re-states 370's publicize, so 409's undo runs before that.
+    // 370 re-states two of 354's bodies, so its undo runs first. 409
+    // re-states publicize again (the source-owned edge rule) and is the newest,
+    // so its undo runs before 406's.
     let undo_409 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/409-undo.sql"),
     )
@@ -54,6 +55,26 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 409 undo applies at head");
+    // 406 re-states 370's publicize and share (the paper step), whose bodies
+    // 370's undo checks, so its undo runs before 370's.
+    let undo_406 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/406-undo.sql"),
+    )
+    .expect("406-undo.sql");
+    sqlx::raw_sql(&undo_406)
+        .execute(&pool)
+        .await
+        .expect("the 406 undo applies at head");
+    // 405 re-states 354's propagation (the agent arm), so its undo runs
+    // before 354's.
+    let undo_405 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/405-undo.sql"),
+    )
+    .expect("405-undo.sql");
+    sqlx::raw_sql(&undo_405)
+        .execute(&pool)
+        .await
+        .expect("the 405 undo applies at head");
     let undo_370 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/370-undo.sql"),
     )

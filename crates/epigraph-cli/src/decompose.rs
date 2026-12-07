@@ -991,6 +991,26 @@ mod db_writes {
         /// behind unwired. A deterministic refusal, not a failure: re-running
         /// the same answer refuses again.
         pub refused_cycle: Option<Uuid>,
+        /// Atoms whose `decomposes_to` edge the database refused because the
+        /// atom is the ROOT of a tree in a group this session does not write
+        /// (migration 407, `DCR01`). The usual shape: the atom POST's
+        /// `if_not_exists` deduped onto an EXISTING standalone claim of the
+        /// parent's author, owned by a group the runner does not write. Each
+        /// is skipped, not wired, and not in `atom_claim_ids`; the parent's
+        /// other atoms are still wired. Deterministic while the claim stays
+        /// where it is: re-running the same answer refuses it again.
+        ///
+        /// What a refusal leaves behind. The atom POST ran before the edge
+        /// was refused, and it records the atom's derivation on both of its
+        /// dedup arms (see the cycle guard below), so a refused atom keeps
+        /// that derivation row with no edge, as `refused_cycle`'s backstop
+        /// does. A parent with some atoms refused is wired to the rest only:
+        /// it can be a compound with ONE child, and having an edge it leaves
+        /// the undecomposed population, so the refused text is not retried.
+        /// A parent whose atoms are ALL refused gets no edge and no ledger
+        /// entry, so it stays undecomposed, and every later run sends it to
+        /// the model again and is refused again.
+        pub refused_root_attach: Vec<Uuid>,
     }
 
     /// Persist one compound claim's atoms as child claims and wire
@@ -1031,6 +1051,7 @@ mod db_writes {
                 edges_created: 0,
                 skipped_singletons: 1,
                 refused_cycle: None,
+                refused_root_attach: vec![],
             });
         }
         // Guard: parent must still be current (never wire onto a retired claim).
@@ -1065,6 +1086,7 @@ mod db_writes {
                         edges_created: 0,
                         skipped_singletons: 0,
                         refused_cycle: Some(*hit),
+                        refused_root_attach: vec![],
                     });
                 }
             }
@@ -1119,6 +1141,7 @@ mod db_writes {
                     edges_created: 0,
                     skipped_singletons: 0,
                     refused_cycle: Some(bad),
+                    refused_root_attach: vec![],
                 });
             }
         }
@@ -1135,17 +1158,34 @@ mod db_writes {
         // edge written, the atom still the parent's (backlog 7200fafd). For a
         // parent it only reads the definer answers NULL and the probe alone
         // decides, as before.
+        //
+        // The one exception is an atom the database refuses as a root of a
+        // group this session does not write (migration 407, DCR01): the atom
+        // POST's `if_not_exists` deduped onto an existing standalone claim.
+        // Each edge runs under its own SAVEPOINT, so that refusal rolls back
+        // only its own INSERT: the atom is skipped and reported
+        // (`refused_root_attach`), the other atoms are wired, and the run goes
+        // on. Any other error still fails the whole line.
         let filtered = db.rls_filtered();
         let mut tx = db.write(viewer).await?;
         let mut edges = 0usize;
+        let mut wired = Vec::with_capacity(atom_ids.len());
+        let mut refused_root_attach = Vec::new();
         for (&atom_id, &gen) in atom_ids.iter().zip(gens.iter()) {
             if filtered
                 && EdgeRepository::decomposition_exists(tx.conn(), parent_id, Some(atom_id)).await?
                     == Some(true)
             {
+                // Hidden but present: no edge written, the atom still the
+                // parent's (backlog 7200fafd), so it is reported as wired.
+                wired.push(atom_id);
                 continue;
             }
-            let (_row, was_created) = EdgeRepository::create_if_absent_including_retracted_conn(
+            sqlx::query("SAVEPOINT decompose_atom_edge")
+                .execute(&mut *tx.conn())
+                .await
+                .map_err(DbError::from)?;
+            match EdgeRepository::create_if_absent_including_retracted_conn(
                 tx.conn(),
                 parent_id,
                 "claim",
@@ -1156,17 +1196,35 @@ mod db_writes {
                 None,
                 None,
             )
-            .await?;
-            if was_created {
-                edges += 1;
+            .await
+            {
+                Ok((_row, was_created)) => {
+                    sqlx::query("RELEASE SAVEPOINT decompose_atom_edge")
+                        .execute(&mut *tx.conn())
+                        .await
+                        .map_err(DbError::from)?;
+                    if was_created {
+                        edges += 1;
+                    }
+                    wired.push(atom_id);
+                }
+                Err(e) if e.is_decomposes_to_root_attach_refusal() => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT decompose_atom_edge")
+                        .execute(&mut *tx.conn())
+                        .await
+                        .map_err(DbError::from)?;
+                    refused_root_attach.push(atom_id);
+                }
+                Err(e) => return Err(e.into()),
             }
         }
         tx.commit().await?;
         Ok(PersistOutcome {
-            atom_claim_ids: atom_ids,
+            atom_claim_ids: wired,
             edges_created: edges,
             skipped_singletons: 0,
             refused_cycle: None,
+            refused_root_attach,
         })
     }
 
@@ -1196,6 +1254,11 @@ mod db_writes {
         /// parent or one of its `decomposes_to` ancestors (see
         /// [`PersistOutcome::refused_cycle`]). Not a failure: the run goes on.
         pub cycles: Vec<(Uuid, Uuid)>,
+        /// `(parent, atom)`: atoms left unwired because the database refused
+        /// the edge onto them (a root of a group this session does not write;
+        /// see [`PersistOutcome::refused_root_attach`]). The parent's other
+        /// atoms are wired. Not a failure: the run goes on.
+        pub root_attach_refused: Vec<(Uuid, Uuid)>,
         /// Claims sent to the LLM that got no plan line (normal runs only;
         /// `--apply-plan` makes no LLM call and leaves this empty).
         pub gaps: PlanGaps,
@@ -1244,6 +1307,9 @@ mod db_writes {
             totals.edges += chunk_totals.edges;
             totals.singletons.extend(chunk_totals.singletons);
             totals.cycles.extend(chunk_totals.cycles);
+            totals
+                .root_attach_refused
+                .extend(chunk_totals.root_attach_refused);
             // A normal run still ABORTS on a persist failure (after finishing
             // the chunk): the next chunk would spend another LLM call on an
             // API that is probably down. `--apply-plan` makes no LLM call and
@@ -1434,6 +1500,12 @@ mod db_writes {
                 Ok(outcome) => {
                     totals.atoms += outcome.atom_claim_ids.len();
                     totals.edges += outcome.edges_created;
+                    totals.root_attach_refused.extend(
+                        outcome
+                            .refused_root_attach
+                            .iter()
+                            .map(|&atom| (plan.claim_id, atom)),
+                    );
                     if outcome.skipped_singletons > 0 {
                         totals.singletons.push(plan.claim_id);
                         // The verdict is on the text the model judged, which

@@ -131,6 +131,14 @@ path = "src/bin/ingest_literature.rs"
 name = "ingest_git"
 path = "src/bin/ingest_git.rs"
 
+# Backlog f717ae8c (Rulings Docket): imports a private JSON export of docket
+# dossiers and rulings through the rulings write API, as plain HTTP with the
+# operator's own token. No database and no route code, so no feature gate.
+# The export holds private text and is never committed (see the bin's --help).
+[[bin]]
+name = "import_rulings_docket"
+path = "src/bin/import_rulings_docket.rs"
+
 # `db` only: queries through sqlx on a MaintenancePool, so it cannot build with the feature off.
 [[bin]]
 name = "embed_bridge"

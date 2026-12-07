@@ -208,7 +208,10 @@ remaining conversions would be the wrong order.
 
 **3.1 `D-PR19-webhook-secret-at-rest`** — `webhook_subscriptions.secret` stores the
 HMAC-SHA256 signing secret **in plaintext**. Anyone who can read that table can forge
-webhook payloads. Highest-severity item in this plan.
+webhook payloads. Highest-severity item in this plan. *Closed in tree by
+migration 408 (backlog ec302794): the column is replaced by AES-256-GCM
+ciphertext under a server key; pending deploy, see `progress.json` and
+`docs/deploy.md`, "Webhook signing secrets at rest".*
 
 **3.2 `D-PR16-ownership-transfer-is-unguarded`** — `claims_block_widening` is
 `BEFORE UPDATE OF visibility`, so an `UPDATE` changing **only** `owner_group_id` fires no

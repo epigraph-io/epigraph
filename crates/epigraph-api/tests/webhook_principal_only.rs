@@ -80,13 +80,16 @@ fn token(
 
 /// A subscription owned by `owner`, in the process store and the table.
 async fn seed_subscription(state: &AppState, pool: &PgPool, owner: Uuid, label: &str) -> Uuid {
+    let id = Uuid::new_v4();
     let sub = WebhookSubscription {
-        id: Uuid::new_v4(),
+        id,
         url: format!("https://hooks.example.test/{label}"),
         event_types: Vec::new(),
         created_at: chrono::Utc::now(),
         active: true,
-        secret: "s".repeat(32),
+        sealed_secret: epigraph_api::test_webhook_secret_key()
+            .seal(id, &"s".repeat(32))
+            .expect("seal the test secret"),
         agent_id: Some(owner),
     };
     epigraph_db::WebhookSubscriptionRepository::insert(
@@ -96,7 +99,9 @@ async fn seed_subscription(state: &AppState, pool: &PgPool, owner: Uuid, label: 
             agent_id: owner,
             url: sub.url.clone(),
             event_types: sub.event_types.clone(),
-            secret: sub.secret.clone(),
+            secret_ciphertext: sub.sealed_secret.ciphertext.clone(),
+            secret_nonce: sub.sealed_secret.nonce.clone(),
+            secret_key_id: sub.sealed_secret.key_id.clone(),
             active: sub.active,
             created_at: sub.created_at,
         },

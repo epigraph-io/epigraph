@@ -136,6 +136,11 @@ impl PageCtx {
         self.links.recalls()
     }
 
+    /// The Rulings Docket.
+    pub fn rulings_url(&self) -> String {
+        self.links.rulings_home()
+    }
+
     /// Action of the sign-out `<form method="post">`.
     pub fn logout_url(&self) -> String {
         self.links.logout()

@@ -141,6 +141,13 @@ pub mod reasoning;
 #[cfg(feature = "db")]
 pub mod recall_events;
 pub mod revoke_signature;
+/// The Rulings Docket read API (`GET /api/v1/rulings/...`).
+#[cfg(feature = "db")]
+pub mod rulings_docket;
+/// The Rulings Docket write path (backlog f717ae8c): an operator's ruling and a
+/// docket item's dossier, written as team-owned claims.
+#[cfg(feature = "db")]
+pub mod rulings_record;
 #[cfg(feature = "db")]
 pub mod search;
 pub mod sources;
@@ -611,6 +618,16 @@ pub fn create_router_with_extensions(
             post(revoke_signature::revoke_claim_signature),
         )
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
+        // Rulings Docket write path (backlog f717ae8c, `routes/rulings_record.rs`):
+        // claims:write, checked in the handler.
+        .route(
+            "/api/v1/rulings/docket/:item_id/ruling",
+            post(rulings_record::record_ruling),
+        )
+        .route(
+            "/api/v1/rulings/docket/:item_id/dossier",
+            put(rulings_record::put_dossier),
+        )
         .route(
             "/api/v1/webhooks",
             post(webhooks::register_webhook).get(webhooks::list_webhooks),
@@ -1238,6 +1255,15 @@ pub fn create_router_with_extensions(
         .route("/api/v1/claims/:id/belief", get(belief::get_claim_belief))
         .route("/api/v1/claims/by-belief", get(belief::claims_by_belief))
         .route("/api/v1/claims/by-labels", get(claims::list_by_labels))
+        .route("/api/v1/rulings/docket", get(rulings_docket::list_docket))
+        .route(
+            "/api/v1/rulings/docket/:item_id",
+            get(rulings_docket::get_docket_item),
+        )
+        .route(
+            "/api/v1/rulings/clusters",
+            get(rulings_docket::list_clusters),
+        )
         .route("/api/v1/frames", get(belief::list_frames))
         .route("/api/v1/frames/:id", get(belief::get_frame))
         .route("/api/v1/frames/:id/conflict", get(belief::frame_conflict))

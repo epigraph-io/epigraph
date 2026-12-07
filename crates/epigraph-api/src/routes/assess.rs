@@ -305,6 +305,32 @@ pub async fn assess_claim(
         }
     })?;
 
+    // ── 5b. The evidence class the row records (backlog 71d09b8d) ────────
+    //
+    // `build_bba_directed` puts no class weight in the masses; the fold
+    // applies it, once, from the row's `evidence_type`, so a calibration or a
+    // lens can change it without rewriting the row. The stored key is the
+    // canonical one (an alias resolved), else the caller's own key trimmed and
+    // lowercased, as every other writer stores it; blank is no key. It must
+    // fit the column (`varchar(50)`), checked before anything is written.
+    // `source_strength` is that class's served weight, the fold's fallback
+    // should the calibration later stop knowing the key (as `ds_auto` stores
+    // it).
+    let stored_evidence_type = calibration_config.canonical_evidence_type(&request.evidence_type);
+    if let Err(len) = epigraph_engine::calibration::check_stored_evidence_type_len(
+        stored_evidence_type.as_deref(),
+    ) {
+        return Err(ApiError::ValidationError {
+            field: "evidence_type".to_string(),
+            reason: format!(
+                "evidence_type is {len} characters as stored (trimmed and lowercased); at most \
+                 {} are stored",
+                epigraph_engine::calibration::EVIDENCE_TYPE_MAX_CHARS
+            ),
+        });
+    }
+    let class_weight = calibration_config.get_evidence_type_weight(&request.evidence_type);
+
     // ── 6. Resolve the frame ─────────────────────────────────────────────
     //
     // U027: with no explicit frame this is ALWAYS the canonical
@@ -551,11 +577,12 @@ pub async fn assess_claim(
         &bba_json,
         None,
         Some("discount"),
-        None,
-        // Untyped on purpose (bc06ec6f). `build_bba_directed` already sized
-        // these masses with the request's type weight, so a typed row would be
-        // discounted by it a second time on any later fold.
-        None,
+        Some(class_weight),
+        // Typed (backlog 71d09b8d): the masses carry no class weight, so the
+        // fold applies it from this key, once, through every lens tier. (Until
+        // migration 412 the masses carried it and the row was stored untyped,
+        // bc06ec6f; 412 flags those rows so the fold never weights them.)
+        stored_evidence_type.as_deref(),
         "unknown", // assess endpoint lacks the source/target paper context (issue #197)
         None,      // assess endpoint has no evidence row in scope (issue #197 Phase 3)
     )

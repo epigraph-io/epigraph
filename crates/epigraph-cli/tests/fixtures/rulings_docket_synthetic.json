@@ -1,0 +1,58 @@
+{
+  "dossiers": [
+    {
+      "item_id": "00000000-0000-4000-8000-0000000d0001",
+      "question": "SYNTHETIC-FIXTURE-TEXT: should the imaginary widget registry paint its tabs teal or mauve?",
+      "background": "SYNTHETIC-FIXTURE-TEXT: an invented dilemma about an invented widget registry.",
+      "options": [
+        {
+          "key": "teal",
+          "label": "Paint them teal",
+          "consequence": "SYNTHETIC-FIXTURE-TEXT: the pretend users squint less.",
+          "effort": "small",
+          "follow_up": "SYNTHETIC-FIXTURE-TEXT: none"
+        },
+        {
+          "key": "mauve",
+          "label": "Paint them mauve",
+          "consequence": "SYNTHETIC-FIXTURE-TEXT: the pretend designers cheer.",
+          "effort": "medium",
+          "follow_up": "SYNTHETIC-FIXTURE-TEXT: repaint the pretend icons"
+        }
+      ],
+      "recommendation": {
+        "option_key": "teal",
+        "rationale": "SYNTHETIC-FIXTURE-TEXT: teal is the made-up house colour."
+      },
+      "cluster": "synthetic-cluster-colours"
+    },
+    {
+      "item_id": "00000000-0000-4000-8000-0000000d0002",
+      "question": "SYNTHETIC-FIXTURE-TEXT: does the fictional queue need a second fictional queue?",
+      "background": "",
+      "options": [],
+      "recommendation": null,
+      "cluster": null
+    }
+  ],
+  "rulings": [
+    {
+      "item_id": "00000000-0000-4000-8000-0000000d0001",
+      "choice": "teal",
+      "note": "SYNTHETIC-FIXTURE-TEXT: ruled for the invented test.",
+      "ruled_at": "2026-01-02T03:04:05Z"
+    },
+    {
+      "item_id": "00000000-0000-4000-8000-0000000d0002",
+      "choice": "moot",
+      "note": "",
+      "ruled_at": "2026-02-03T04:05:06+02:00"
+    },
+    {
+      "item_id": "00000000-0000-4000-8000-0000000d0003",
+      "choice": "SYNTHETIC-FIXTURE-TEXT: keep the pretend default",
+      "note": "SYNTHETIC-FIXTURE-TEXT: a ruling on an item with no dossier in the file.",
+      "ruled_at": "2026-03-04T05:06:07.250Z"
+    }
+  ]
+}

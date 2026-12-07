@@ -613,6 +613,7 @@ For the others, anything else is off.
 | `EPIGRAPH_API_SIGNING_KEY_FILE` | unset | A file holding the API's own 32-byte Ed25519 signing key, as 64 hex characters. The API attests the edges its routes write and the claims `POST /api/v1/claims` writes with it. Unset → those edges and claims are written unsigned, logged once. Set but unusable → the server refuses to start. The module doc of `crates/epigraph-api/src/edge_signer.rs` covers rotation. |
 | `EPIGRAPH_API_ALLOW_BORROWED_SIGNER` | unset | Set to exactly `1` to let the API start when `EPIGRAPH_API_SIGNING_KEY_FILE` holds a BORROWED key: one that is another agent's public key (the MCP server's, an author's), not a dedicated `epigraph-api-signer` agent's or an active `signing` row's. Unset, or any other value, refuses the boot with `is not a dedicated API signer agent`. Under the override the API signs its edges and claims as that agent and logs a WARNING naming the override. Not yet detected: a key that is ANOTHER agent's active `signing` row (for example the MCP server's separate signing key) is used as-is with no refusal and no warning, because the database does not tell the API's own provisioned signer from another server's; keep the API's key distinct from every other key. Backlog d03c7e78. |
 | `EPIGRAPH_API_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the edge verifier still admits its signing key (clamped to 1..=300). A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within the stop lead, logs an ERROR and stops the server; a revocation is seen at the next check, so a shorter interval narrows the window in which edges and claims carry a refused signature. Only read with `EPIGRAPH_API_SIGNING_KEY_FILE` set. |
+| `EPIGRAPH_WEBHOOK_SECRET_KEY`, `EPIGRAPH_WEBHOOK_SECRET_KEY_ID` | unset (webhooks unavailable) | The AES-256-GCM key that seals every webhook signing secret before it is stored (migration 408), as 32 bytes in standard base64 (`openssl rand -base64 32`), and the name stored beside each ciphertext. Set both or neither. Both unset → the server boots with webhooks unavailable (a WARN at boot): `POST /api/v1/webhooks` answers **503** and no stored subscription is delivered to. One set without the other, a key that is not standard base64 or does not decode to 32 bytes, or a blank key id → the server refuses to start (exit 1, naming the variable, never the value). One key at a time: changing either value, or losing the key, makes every stored subscription undeliverable until it is re-registered. See "Webhook signing secrets at rest". |
 | `EPIGRAPH_WEBAUTHN_RP_ID`, `EPIGRAPH_WEBAUTHN_ORIGIN` | unset | The passkey relying party. Both unset → passkeys off, and the ceremonies answer 503. A partial or malformed configuration → exit 1. The RP id is effectively permanent: a passkey registered under one never asserts under another. |
 | `EPIGRAPH_WEBAUTHN_AAGUIDS`, `EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE` | — | The attestation allowlist (authenticator model UUIDs) and the PEM file of the roots they chain to: `packed` and `tpm` attestation by a listed model. Both or neither; required unless `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` is set. |
 | `EPIGRAPH_WEBAUTHN_ANDROID_KEY_CA_FILE` | unset | A PEM file of Android hardware attestation roots. They are trusted for EVERY key they attest, but only in the `android-key` format, for a device-bound (not backup-eligible), user-verified credential whose attestation puts it in a TEE or StrongBox on a device with a locked bootloader and a Verified boot; any other format chaining to them is refused. Usable alone or with the allowlist. Requires `EPIGRAPH_WEBAUTHN_ANDROID_KEY_STATUS_FILE`. An unreadable file, one with no certificate, a certificate that does not parse, or a root also in `EPIGRAPH_WEBAUTHN_ATTESTATION_CA_FILE` → exit 1. Section 10, "Android hardware keys and a synced second passkey". |
@@ -1096,7 +1097,8 @@ schema-wide. Migration 119 grants it DELETE on the tables the job handlers
 delete from (`jobs`, `graph_cluster_runs`, `graph_clusters`, `cluster_edges`,
 `claim_cluster_membership`, `claim_themes`). Migrations 115, 117 and 118
 grant the cascade's. Later migrations add DELETE where a maintenance verb
-needs it: `frames` (158, for `epigraph-operator delete-frames`), and
+needs it: `frames` (158, for `epigraph-operator delete-frames`; moved off the
+role by 410 to the custodial delete definer's owner), and
 `recall_events` and `events` (186, for `prune_recall_events`). The
 sealed-content tables are deliberately not granted. 119 also removes the
 application role's ability to enqueue any job: `jobs_app`'s WITH CHECK admits
@@ -1798,6 +1800,62 @@ The dispatcher builds each request's client with
 never resolves the name again (a fallback resolver refuses every other name),
 and follows no redirects or proxies. Any future webhook sender must build its
 client there too.
+
+### Webhook signing secrets at rest (migration 408)
+
+Each subscription's HMAC signing secret is stored as AES-256-GCM ciphertext
+(`webhook_subscriptions.secret_ciphertext`, `secret_nonce`,
+`secret_key_id`). The table has no plaintext column. The key is not in the
+database. The API reads it once at boot from `EPIGRAPH_WEBHOOK_SECRET_KEY`
+(32 bytes, standard base64) and its name from
+`EPIGRAPH_WEBHOOK_SECRET_KEY_ID`:
+
+```ini
+EPIGRAPH_WEBHOOK_SECRET_KEY=<output of: openssl rand -base64 32>
+EPIGRAPH_WEBHOOK_SECRET_KEY_ID=webhook-2026-01   # any non-blank name
+```
+
+* **Registration** seals the secret under the key, bound to the new
+  subscription's id and the key id, before anything is stored. The plaintext
+  is never stored, never logged and never returned. With no key configured,
+  `POST /api/v1/webhooks` answers **503** and stores nothing.
+* **Delivery** opens the sealed secret only to sign one payload. If the
+  stored key id differs from the configured one, or the key does not open the
+  ciphertext, or no key is configured, that subscription is not delivered to.
+  The delivery is recorded as failed with `attempts: 0`, nothing is dialled,
+  and an ERROR is logged on the `webhook.delivery.secret` target with the
+  subscription id and the reason (key ids and lengths only, never the secret
+  or the key).
+* **Boot** logs `webhook secret key loaded` with the key id, or a WARN
+  naming the variables when both are unset (the server boots without
+  webhooks). A partial or malformed configuration refuses the boot (exit 1),
+  naming the variable and never its value, so a typo cannot become a silent
+  outage of every stored subscription.
+* **One key, no rotation.** There is no keyring. Changing the key bytes or the
+  key id, or losing the key, makes every stored subscription undeliverable
+  until its owner registers it again. Keep the key with the other server
+  secrets, and back it up: without it the stored secrets cannot be recovered.
+
+**Upgrading to migration 408.** The migration refuses (`webhook_subscriptions
+has rows: re-encrypt them before dropping plaintext (ec302794)`) while the
+table has any row, because SQL cannot encrypt without the key and dropping
+the plaintext column would destroy those secrets. Before you apply it:
+
+1. Measure: `SELECT count(*) FROM webhook_subscriptions;`.
+2. If it is not zero, the table must be emptied before 408 runs. The shipped
+   path is to delete those rows and have their owners register again after
+   the upgrade (each owner registers with its own secret; the server never
+   held a way to tell them a new one). Carrying the existing secrets over
+   instead (export them, empty the table, migrate, then seal each one through
+   `WebhookSecretKey::seal`) needs a re-seal tool this release does not
+   ship: the AAD binds a domain tag, the subscription id and the key id, so a
+   generic AES-GCM tool produces rows that never open. Which of the two to do
+   is an operator decision.
+3. Set both variables on the API, then migrate, then deploy the binary.
+
+The rollback, `docs/runbooks/408-undo.sql`, is valid only while the table is
+empty (it refuses otherwise): it cannot turn ciphertext back into the
+plaintext a pre-408 binary reads.
 
 ### Tokens for the in-repo Python helpers
 
@@ -3579,12 +3637,19 @@ per writer (`combination_method`) and reason. Rules and reasons:
 ### `epigraph-operator delete-frames`
 
 `delete-frames --ids-file <f> [--companion-claims-file <f>] --reason <text>
-[--apply --confirm-delete <N>]` removes an explicit list of test or probe
-`frames` rows, with the rows that cascade from them. It refuses any frame
-that a real claim or another row still depends on, and records one
-`operator.frames_deleted` audit row. Exit 3 means at least one listed frame
-was refused, and then nothing is written under `--apply`. It runs on a
-NOSUPERUSER maintenance login from migration 158 on. A `delete-frames`
+[--apply --confirm-delete <N> --actor <custodian>]` removes an explicit list
+of test or probe `frames` rows, with the rows that cascade from them. It
+refuses any frame that a real claim or another row still depends on. Exit 3
+means at least one listed frame was refused, and then nothing is written
+under `--apply`. It runs on a NOSUPERUSER maintenance login. From migration
+410 on, deleting a frame is a custodial act: `--apply` names `--actor`, a
+registered human holding a live `role:platform-custodian` assignment, and
+the delete goes through `epigraph_custodial_delete_frames`, which re-checks
+the custodian and writes one `platform.frames_deleted` row (before 410 the
+tool wrote an `operator.frames_deleted` row itself). The maintenance role no
+longer holds DELETE on `frames` after 410, so a bare `DELETE FROM frames` on
+the maintenance DSN is refused; install the `delete-frames` built with 410
+together with it. A `delete-frames`
 built for migration 194 purges retracted BBAs through the audited purge
 definer (`epigraph_purge_mass_functions`), so install it AFTER 194 is
 applied. It refuses, before connecting, a `--reason` that is blank after
@@ -5209,6 +5274,7 @@ here. Each migration's header is authoritative and holds its full undo.
 | 354 | The five harvester tables (`harvester_sources`, `harvester_fragments`, `harvester_audit_reports`, `harvester_claim_provenance`, `harvester_enriched_concepts`) are dropped with their grants, triggers and policies, and the four shared definers that named them are re-stated without those arms. **Measure first:** `SELECT count(*)` of each as a superuser; 354 refuses (`55000`, nothing changed) while any holds a row. **Migrate FIRST, then the API binary of this change**: that binary's seal no longer blanks harvester fragment text, so it must not serve a database below 354 that holds harvester rows. An older binary boots on 354 but its seal fails (`42P01`). The operator CLI of this change refuses a database below 354. Apply as a superuser. Undo: `docs/runbooks/354-undo.sql` (recreates the tables empty, owned by the login that runs it, with a fresh migrate's grants; run it before any older runbook that names them). **Before 354, record each table's owner and ACL** (`\dp public.harvester_*`) so an undo can be compared against it. |
 | 355 | Declares `papers.abstract_text` (`text`, nullable) and `papers.properties` (`jsonb NOT NULL DEFAULT '{}'`), with `epigraph_app` INSERT (not UPDATE) on both, as a deployed database already carries them. No order against the binaries. Where both columns already exist it runs no ALTER TABLE; where their INSERT grants exist too (255 ran after the columns appeared) it changes nothing, and where they do not it adds `epigraph_app` INSERT on them. A column that already exists with a different definition is left as it is, without a warning; only the end-state comparison below shows it. **After migrating**, the end-state catalog comparison should show no `papers` column or column-ACL difference from a fresh migrate. No undo: reversing it would mean dropping the columns, which destroys their data on a deployed database. |
 | 359 | The three `*_require_tenancy` trigger bodies' caller-reachable refusals carry a refusal code (`TEN03`–`TEN06`): 216's bodies re-stated with only the RAISE text changed (and row ids moved from the message to DETAIL) and every SQLSTATE kept. No order against the binaries: an older binary answers them as before; this change's binary answers each 400 with its code (a coded `23503` is an input refusal, an uncoded one keeps the foreign-key answer). **Precondition** (`55000`, nothing changed): each body must still be 216's (`md5(prosrc)` `f7b1d866f389d2ab9d92c214c3bdd91c` claims, `e2bfce6d72f7ddc4fdbe887239b0e130` derived, `892f65582789246ab3aeaf29213957a2` root); **measure first** that the deployed database's three bodies carry those md5s, and a database where one was re-stated otherwise needs a reconciling migration instead. Undo: `docs/runbooks/359-undo.sql` (re-states 216's bodies; refuses over a body a later migration re-stated). |
+| 410 | **Binding order.** Install the `delete-frames` built with 410 together with it: an older binary's `DELETE FROM frames` is refused 42501 over 410 and a 410 binary finds no definer before it (both roll back, nothing written). Moves DELETE on `frames` from the maintenance role to `epigraph_frame_purger`, the NOLOGIN owner of `epigraph_custodial_delete_frames`, which deletes only for a live `role:platform-custodian` and writes a `platform.frames_deleted` row. Needs a superuser migration login and the maintenance role (it refuses otherwise, nothing changed). `epigraph-tenancy-backfill verify` re-checks the owner, the revoke, the role's attributes, memberships and isolation, and reports a missing definer while 410 is recorded applied. Undo: `docs/runbooks/410-undo.sql`. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.

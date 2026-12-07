@@ -428,11 +428,18 @@ impl From<sqlx::Error> for DbError {
             // RT07's text is built here; only the row id is taken from the
             // database, from DETAIL, parsed as a uuid. A guard trigger's
             // code (`Answer::Guard`, 365's LIC05) is a `Refused` of its kind
-            // with the database's text. Every other code
-            // (a repo's own, a route's, a disclosed one) stays QueryFailed.
+            // with the database's text. Migration 407's
+            // DCR01 (a decomposes_to edge onto another group's root) is an
+            // edges trigger's refusal that any edge writer reaches, so it is
+            // the caller's authority refusal on every path, with the
+            // database's words. Every other code (a repo's own, a route's, a
+            // disclosed one) stays QueryFailed.
             sqlx::Error::Database(db_err) => {
                 let message = || db_err.message().to_string();
-                match refusal_codes::lookup(&*db_err).map(|c| c.answer) {
+                let found = refusal_codes::lookup(&*db_err);
+                let root_attach = found
+                    .is_some_and(|c| c.code == refusal_codes::DECOMPOSES_TO_ROOT_ATTACH_REFUSED);
+                match found.map(|c| c.answer) {
                     Some(Answer::MembershipRevoked) => {
                         Self::MembershipRevoked { message: message() }
                     }
@@ -463,6 +470,10 @@ impl From<sqlx::Error> for DbError {
                     // is the caller's refusal on every path, with the
                     // database's words (row ids stay in DETAIL).
                     Some(Answer::Guard(kind)) => Self::Refused {
+                        kind,
+                        message: message(),
+                    },
+                    Some(Answer::Refused(kind)) if root_attach => Self::Refused {
                         kind,
                         message: message(),
                     },
@@ -566,6 +577,17 @@ impl DbError {
                     | Self::RoleHolderRequired { .. }
                     | Self::ElevatedReadOnly
             )
+    }
+
+    /// `true` for migration 407's refusal of a `decomposes_to` edge onto a
+    /// root claim whose group the session does not write (`DCR01`). A
+    /// batch writer that wires many edges (`decompose_claims`) skips and
+    /// reports that one edge instead of failing the whole batch.
+    #[must_use]
+    pub fn is_decomposes_to_root_attach_refusal(&self) -> bool {
+        matches!(self, Self::Refused { message, .. }
+            if refusal_codes::lookup_message(message)
+                .is_some_and(|c| c.code == refusal_codes::DECOMPOSES_TO_ROOT_ATTACH_REFUSED))
     }
 }
 
@@ -782,6 +804,16 @@ mod tests {
             ("55000", "SR09: x", "QueryFailed".to_string()),
             // A custom SQLSTATE no one maps.
             ("ELV05", "ELV05: x", "QueryFailed".to_string()),
+            // 407's DCR01, an edges trigger's refusal, is the caller's
+            // authority refusal with the database's words.
+            (
+                "42501",
+                "DCR01: a root is not attached above",
+                "Refused(Authority): DCR01: a root is not attached above".to_string(),
+            ),
+            // Not at the start, or without ": ", it is not DCR01.
+            ("42501", "x DCR01: y", "QueryFailed".to_string()),
+            ("42501", "DCR01 y", "QueryFailed".to_string()),
         ] {
             assert_eq!(
                 shape(&DbError::from(error(code, message))),
@@ -789,5 +821,25 @@ mod tests {
                 "{code} {message:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_the_root_attach_refusal_is_one() {
+        assert!(DbError::from(error("42501", "DCR01: x")).is_decomposes_to_root_attach_refusal());
+        for (code, message) in [
+            ("42501", "VIS01: x"),
+            ("42501", "x DCR01: y"),
+            ("P0001", "DCR02: x"),
+        ] {
+            assert!(
+                !DbError::from(error(code, message)).is_decomposes_to_root_attach_refusal(),
+                "{code} {message:?}"
+            );
+        }
+        assert!(!DbError::Refused {
+            kind: RefusalKind::Authority,
+            message: "a refusal of another kind".to_string(),
+        }
+        .is_decomposes_to_root_attach_refusal());
     }
 }

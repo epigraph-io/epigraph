@@ -898,15 +898,18 @@ async fn a_group_private_non_claim_neighbour_is_dropped_rather_than_bared(pool: 
     let paper_edge = common::insert_edge(&pool, center, paper, "claim", "paper", "asserts").await;
     // A group-private paper (migration 246: a private ingest's paper row is
     // the group's): withheld like the private trace and evidence.
+    // Privatized BEFORE the public centre's edge onto it is written: since
+    // migration 406 a re-tenant may not narrow a paper that a claim outside
+    // the new owner group already references.
     let secret_paper = seed_paper(&pool, "A Confidential Title").await;
-    let secret_paper_edge =
-        common::insert_edge(&pool, center, secret_paper, "claim", "paper", "asserts").await;
     sqlx::query("UPDATE papers SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
         .bind(secret_paper)
         .bind(personal_group_for(&pool, owner).await)
         .execute(&pool)
         .await
         .expect("make the paper group-private");
+    let secret_paper_edge =
+        common::insert_edge(&pool, center, secret_paper, "claim", "paper", "asserts").await;
 
     force_edges_public(
         &pool,

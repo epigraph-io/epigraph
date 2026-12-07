@@ -233,6 +233,9 @@ async fn every_area_route_is_mounted() {
         format!("/explorer/theme/{CLAIM}"),
         format!("/explorer/community/{CLAIM}"),
         format!("/explorer/neighborhood/{CLAIM}?mode=compound"),
+        "/explorer/rulings".to_string(),
+        format!("/explorer/rulings/item/{CLAIM}"),
+        "/explorer/rulings/clusters".to_string(),
     ];
     for uri in &pages {
         let res = app.get_as(uri, &sid).await;

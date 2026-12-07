@@ -589,18 +589,15 @@ pub async fn get_agent(
 /// exact key (`total` 0 or 1), still filtered by `label` if that is given, so
 /// a caller resolves an agent by key in ONE request instead of paging the
 /// whole list. That lookup reads on the caller's viewer-stamped connection
-/// ([`AppState::read_as`]). `agents_identity` (migration 077 section 9) is
-/// `USING (true)`, so the stamp narrows nothing today and the row is the one
-/// the unfiltered list would page to: the filter exposes nothing the list
-/// does not, and its `orcid` / `ror_id` are nulled by the same
-/// profile-visibility rule (backlog 761c2b05).
+/// ([`AppState::read_as`]), as every arm does: `agents_identity` (migration
+/// 405) shows every public agent and a group author node to its group's
+/// members only, so the row is the one the caller's own list would page to:
+/// the filter exposes nothing the list does not, and its `orcid` / `ror_id`
+/// are nulled by the same profile-visibility rule (backlog 761c2b05).
 ///
 /// The handler takes a [`ViewerExtractor`], so a token that names no
 /// principal is refused 401 on every arm, as `search_agents` and
-/// `get_agent_reputation` in this file already refuse it. The label and
-/// unfiltered arms still read through `state.db_pool`: their repository
-/// functions take a `&PgPool`, and moving them is a repository-signature
-/// change this filter does not make.
+/// `get_agent_reputation` in this file already refuse it.
 ///
 /// [`AppState::read_as`]: crate::AppState::read_as
 #[cfg(feature = "db")]
@@ -651,22 +648,23 @@ pub async fn list_agents(
         }));
     }
 
+    // The rows, the count and the profile-visibility read all come from the
+    // caller's stamped connection: since migration 405 `agents_identity`
+    // shows a group author node to its group's members only, so the raw pool
+    // (no principal) would hide a member's own nodes and the stamp is what
+    // decides. The redaction is applied after both branches, so a label
+    // filter cannot skip it.
+    let mut read = scoped_read(&state, &viewer, "list_agents").await?;
     let (agents, total) = if let Some(ref label) = params.label {
-        let agents = AgentRepository::list_by_label(&state.db_pool, label, limit, offset).await?;
-        let total = AgentRepository::count_by_label(&state.db_pool, label).await?;
+        let agents = AgentRepository::list_by_label(&mut *read, label, limit, offset).await?;
+        let total = AgentRepository::count_by_label(&mut *read, label).await?;
         (agents, total)
     } else {
-        let agents = AgentRepository::list(&state.db_pool, limit, offset).await?;
-        let total = AgentRepository::count(&state.db_pool).await?;
+        let agents = AgentRepository::list(&mut *read, limit, offset).await?;
+        let total = AgentRepository::count(&mut *read).await?;
         (agents, total)
     };
-
-    // The rows come from the raw pool (`agents` is `USING (true)`, so a stamp
-    // narrows none of them); the profile-visibility read needs the stamp, for
-    // the shared-group arm. Applied after both branches, so a label filter
-    // cannot skip it.
     let ids: Vec<Uuid> = agents.iter().map(|a| Uuid::from(a.id)).collect();
-    let mut read = scoped_read(&state, &viewer, "list_agents").await?;
     let d = AgentDisclosureRepository::disclosure(&mut read, &ids).await?;
     let items: Vec<AgentResponse> = agents.into_iter().map(|a| redact_profile(a, &d)).collect();
 

@@ -716,9 +716,11 @@ async fn disarm(conn: &mut sqlx::PgConnection) {
 /// 126 names two harvester tables that migration 354 dropped, so its file
 /// re-runs only where they exist: `docs/runbooks/354-undo.sql` recreates them
 /// (in their pre-354 shape, 126's elevated policies included) before a rerun.
-/// 370 re-states two of 354's bodies, so its undo runs first; 409 re-states
-/// 370's publicize, so 409's undo runs before that.
+/// 370 re-states two of 354's bodies, so its undo runs first; the later
+/// re-statements' undos run before that, newest first.
 async fn restore_126_tables(pool: &PgPool) {
+    // 409 re-states publicize again (the source-owned edge rule) and is the
+    // newest, so its undo runs before 406's.
     let undo_409 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/409-undo.sql"),
     )
@@ -727,6 +729,26 @@ async fn restore_126_tables(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("the 409 undo applies at head");
+    // 406 re-states 370's publicize and share (the paper step), whose bodies
+    // 370's undo checks, so its undo runs before 370's.
+    let undo_406 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/406-undo.sql"),
+    )
+    .expect("406-undo.sql");
+    sqlx::raw_sql(&undo_406)
+        .execute(pool)
+        .await
+        .expect("the 406 undo applies at head");
+    // 405 re-states 354's propagation (the agent arm), so its undo runs
+    // before 354's.
+    let undo_405 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/405-undo.sql"),
+    )
+    .expect("405-undo.sql");
+    sqlx::raw_sql(&undo_405)
+        .execute(pool)
+        .await
+        .expect("the 405 undo applies at head");
     let undo_370 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/370-undo.sql"),
     )

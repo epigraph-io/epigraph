@@ -33,7 +33,7 @@
 --   member    the role memberships a reported role holds;
 --   trigger   the user triggers on claims, edges, papers and mass_functions.
 --
--- The reported roles are the six roles the migrations create (an absent one
+-- The reported roles are the seven roles the migrations create (an absent one
 -- prints as missing) plus every other role that, in THIS database, holds a
 -- privilege, owns a public object, is named by a policy or appears in a
 -- default-privilege entry. Privileges, ownership and policies are per
@@ -63,7 +63,7 @@ WITH
 roles(rolname) AS (
     VALUES ('epigraph_app'), ('epigraph_maintenance'), ('epigraph_seed'),
            ('epigraph_identity_attestor'), ('epigraph_bba_guard_owner'),
-           ('epigraph_operator_link_retirer')
+           ('epigraph_operator_link_retirer'), ('epigraph_frame_purger')
 ),
 this_db AS (
     SELECT d.oid, d.datdba, d.datacl FROM pg_catalog.pg_database d

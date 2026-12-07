@@ -85,6 +85,35 @@ mod fixture;
 use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+/// The migrations up to and including `max`: the body checks run on a
+/// database migrated through 370, since a later migration (406) re-states
+/// publicize and share on top of 370's bodies.
+fn up_to(max: i64) -> sqlx::migrate::Migrator {
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= max)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    }
+}
+
+/// Run `migrator` on one connection and reset it: 001's pg_dump header leaves
+/// session-level SETs behind.
+async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    migrator.run(&mut *conn).await.expect("migrate");
+    conn.execute("RESET ALL").await.expect("RESET ALL");
+}
+
 const AGS01: &str = "AGS01";
 const CLASSES: [&str; 5] = [
     "claim_write",
@@ -1084,31 +1113,11 @@ async fn disarmed_every_door_writes_as_before(pool: PgPool) {
 /// (where the statement returns at its first line) the body does what its
 /// predecessor did.
 ///
-/// At head every body still carries 370's statement exactly once (409
-/// re-states 370's publicize and keeps it). The md5 comparison is about 370's
-/// own bodies, so it runs after `docs/runbooks/409-undo.sql` has put 370's
-/// publicize back.
-#[sqlx::test(migrations = "../../migrations")]
+/// On a database migrated through 370: 406 re-states publicize and share
+/// again (its own test strips its statement the same way).
+#[sqlx::test(migrations = false)]
 async fn disarmed_the_restated_bodies_are_their_predecessors(pool: PgPool) {
-    for (signature, _, fragment, _) in RESTATED {
-        let count: i32 = sqlx::query_scalar(
-            "SELECT (length(p.prosrc) - length(replace(p.prosrc, $2, ''))) / length($2) \
-               FROM pg_proc p WHERE p.oid = to_regprocedure($1)",
-        )
-        .bind(signature)
-        .bind(fragment)
-        .fetch_one(&pool)
-        .await
-        .unwrap_or_else(|e| panic!("{signature}: {e}"));
-        assert_eq!(
-            count, 1,
-            "{signature}: at head 370's statement appears exactly once"
-        );
-    }
-    sqlx::raw_sql(&repo_text("docs/runbooks/409-undo.sql"))
-        .execute(&pool)
-        .await
-        .expect("409's undo applies at head (409 re-states 370's publicize)");
+    migrate(&pool, &up_to(370)).await;
     for (signature, predecessor, fragment, replaced) in RESTATED {
         let (count, stripped): (i32, String) = sqlx::query_as(
             "SELECT (length(p.prosrc) - length(replace(p.prosrc, $2, ''))) / length($2), \
@@ -1238,15 +1247,13 @@ async fn trigger_exists(pool: &PgPool, table: &str, name: &str) -> bool {
 /// and 356's grant guard byte for byte (owner and ACL kept), drops the five
 /// triggers and the three functions, and a second run changes nothing. Afterwards an armed
 /// switch is read by no door.
-#[sqlx::test(migrations = "../../migrations")]
+///
+/// On a database migrated through 370: the runbook refuses a body a later
+/// migration (406) re-stated, as it must.
+#[sqlx::test(migrations = false)]
 async fn the_370_undo_restores_the_bodies_and_drops_the_doors(pool: PgPool) {
+    migrate(&pool, &up_to(370)).await;
     let w = world(&pool).await;
-    // 409 re-states 370's publicize; its undo puts 370's body back first, so
-    // what is read below as "at 370" is 370's.
-    sqlx::raw_sql(&repo_text("docs/runbooks/409-undo.sql"))
-        .execute(&pool)
-        .await
-        .expect("409's undo applies at head");
     let mut before = Vec::new();
     for (signature, predecessor, _, _) in RESTATED {
         let at_370 = catalog(&pool, signature).await.expect("present at 370");

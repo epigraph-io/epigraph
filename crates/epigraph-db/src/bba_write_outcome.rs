@@ -146,6 +146,7 @@ mod tests {
             evidence_type: Some("statistical".to_string()),
             locality_tag: "unknown".to_string(),
             evidence_id: None,
+            class_weight_baked: false,
             created_at: chrono::Utc::now(),
         }
     }

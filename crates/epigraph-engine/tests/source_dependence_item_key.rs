@@ -89,6 +89,7 @@ fn row(
         evidence_type: None,
         locality_tag: "unknown".into(),
         evidence_id: evidence,
+        class_weight_baked: false,
         created_at: Utc::now(),
     }
 }

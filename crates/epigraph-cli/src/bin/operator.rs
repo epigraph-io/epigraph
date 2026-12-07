@@ -33,6 +33,9 @@
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
+//! * dedup repairs: `legacy-dedup-residue` / `reverse-legacy-dedup-residue`
+//!   (a conversion is reversed by `unmark_duplicate`),
+//!   `reconcile-hash-agent-duplicates`;
 //! * report-only screens: `hallucination-screen orphans`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
 //!
@@ -75,6 +78,10 @@
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
 //! is changed for any listed agent then.
+//! `legacy-dedup-residue --apply` and `reconcile-hash-agent-duplicates --apply`
+//! exit 2 when a batch failed or a pair's act or cascade failed (earlier
+//! batches and pairs stand); `reverse-legacy-dedup-residue` exits 3 when it
+//! held at least one claim (changed since the strip; not fully restored).
 //! `merge-papers` exits 1 when its dry run reports a REFUSED line (the pair may
 //! not be merged; nothing is written).
 //!
@@ -128,6 +135,15 @@
 //!     epigraph-operator backfill-evidence-edges [--batch-size N] [--max-batches N] \
 //!         [--apply --confirm-count N --manifest-out ev-edges-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-evidence-edges --manifest ev-edges-1.jsonl [--apply]
+//!     epigraph-operator legacy-dedup-residue [--sample N] [--sample-p1 N] [--limit N] \
+//!         [--batch-size N] [--apply --confirm-count N --manifest-out ldr-strip-1.jsonl \
+//!          --reason TEXT]
+//!     epigraph-operator legacy-dedup-residue --convert-exact [--acting-agent <uuid>] \
+//!         [--limit N] [--apply --confirm-count N --manifest-out ldr-p1-1.jsonl --reason TEXT]
+//!     epigraph-operator reverse-legacy-dedup-residue --manifest ldr-strip-1.jsonl [--apply]
+//!     epigraph-operator reconcile-hash-agent-duplicates [--hold-cross-group] [--limit N] \
+//!         [--sample N] [--apply --acting-agent <uuid> --confirm-count N \
+//!          --manifest-out rhad-1.jsonl --reason TEXT]
 //!     epigraph-operator reown-workflow-edges --operator <uuid> [--apply --confirm-count N \
 //!         --manifest-out wf-edges-1.jsonl --ruling TEXT --reason TEXT]
 //!     epigraph-operator reverse-workflow-edges --manifest wf-edges-1.jsonl --operator <uuid> \
@@ -174,7 +190,7 @@
 //!     epigraph-operator withdraw-claims-reverse --manifest withdraw-1.json --operator <uuid> \
 //!         [--apply --reason TEXT]
 //!     epigraph-operator delete-frames --ids-file frames.txt [--companion-claims-file claims.txt] \
-//!         --reason TEXT [--apply --confirm-delete N]
+//!         --reason TEXT [--apply --confirm-delete N --actor <custodian uuid>]
 //!     epigraph-operator create-group --kind team --name NAME --admin <uuid> --reason TEXT [--apply]
 //!     epigraph-operator define-group-role --key role:K --description TEXT --group <uuid> \
 //!         --member-role reader|writer [--include-agents | --agent-mode MODE] --reason TEXT \
@@ -248,11 +264,12 @@ use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
     client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, factor_audit, frame_belief_profile, group_role, hallucination_screen, hide,
-    human, legacy, link, merge_papers, paper_correct, passkey, privatization, reciprocal_edges,
-    regroup, reown, reown_linked, reown_seed, reown_workflows, restrict, retire_link, reverse,
-    role_agent, role_restore, split_paper, system_agent, team_group, withdraw_claims,
-    workflow_edges, workflow_submitter, write_scopes,
+    evidence_edges, factor_audit, frame_belief_profile, group_role, hallucination_screen,
+    hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
+    paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
+    reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
+    split_paper, system_agent, team_group, type_retirements, withdraw_claims, workflow_edges,
+    workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1536,6 +1553,161 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Classify the current claims that still carry the legacy fuzzy-dedup
+    /// residue (`properties.deduped_by = fuzzy_dedup_claims`, no supersedes,
+    /// no retired claim's canonical) by what their `deduped_into` names
+    /// (backlog cfc7ee0a). `--apply` STRIPS the stale `deduped` label and
+    /// `deduped_*` properties from classes P2..P6 (the un-mark's own strip,
+    /// reversed by `reverse-legacy-dedup-residue`), or with `--convert-exact`
+    /// CONVERTS class P1 (into a current claim with the same content hash)
+    /// into real dedup marks through the audited act and cascade (reversed by
+    /// `unmark_duplicate`). Rows with a dedup identity edge, P1 pairs across
+    /// owner groups or visibilities, and P1 chain cycles are held. Dry run
+    /// (default) is read-only.
+    LegacyDedupResidue {
+        /// Perform the writes. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Convert class P1 instead of stripping P2..P6.
+        #[arg(long)]
+        convert_exact: bool,
+        /// Under `--apply`, the dry run's count for this mode, repeated back.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the manifest (must not exist). Required under
+        /// `--apply`.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit rows). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// The agent every conversion is attributed to. Required under
+        /// `--apply --convert-exact`.
+        #[arg(long)]
+        acting_agent: Option<Uuid>,
+        /// Rows (strip) or pairs (convert) per batch.
+        #[arg(long, default_value_t = 500)]
+        batch_size: usize,
+        /// Act on at most this many rows or pairs; a re-run continues.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Sample ids printed per class.
+        #[arg(long, default_value_t = 5)]
+        sample: usize,
+        /// P1 pairs printed (the precision sample); default `--sample`.
+        #[arg(long)]
+        sample_p1: Option<usize>,
+        /// `lock_timeout` for each strip batch.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the census.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+    },
+    /// Reverse a `legacy-dedup-residue` strip from its manifest: put back
+    /// each claim's labels and `deduped_*` properties exactly, only while the
+    /// claim still lacks them (a changed claim is held, exit 3). Dry run rolls
+    /// back.
+    ReverseLegacyDedupResidue {
+        /// The strip run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, every batch is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for each batch.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Collapse the current claims sharing one `(content_hash, agent_id)`
+    /// into one survivor per group (the oldest, or the one member that
+    /// supersedes a claim) through the audited dedup act and cascade
+    /// (backlog 5ff7a0c9), so the partial unique index can follow. Groups
+    /// across owner groups or visibilities, groups with two successors, and
+    /// un-marked pairs are held. Dry run (default) is read-only; reversed by
+    /// `unmark_duplicate` on each collapsed claim.
+    ReconcileHashAgentDuplicates {
+        /// Perform the collapses. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Hold groups whose members differ in owner group or visibility.
+        /// Always on; accepted so a run states it.
+        #[arg(long)]
+        hold_cross_group: bool,
+        /// Under `--apply`, the dry run's `to_collapse`, repeated back.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the manifest (must not exist). Required under
+        /// `--apply`.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit rows). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// The agent every collapse is attributed to. Required under
+        /// `--apply`.
+        #[arg(long)]
+        acting_agent: Option<Uuid>,
+        /// Pairs per batch (one audit row each).
+        #[arg(long, default_value_t = 500)]
+        batch_size: usize,
+        /// Collapse at most this many pairs; a re-run continues.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Sample groups printed.
+        #[arg(long, default_value_t = 5)]
+        sample: usize,
+        /// `statement_timeout` for the census.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+    },
+    /// Give every claim retired before the typed retirement record existed
+    /// its record (`retired_kind`, `retired_into`, and `retired_at` /
+    /// `retired_by` from exact sources only), classified from its pointers
+    /// and edges. Current claims are never touched. Rows that need a person
+    /// are listed (HAND), never written. Dry run (default) is read-only and
+    /// prints the count per class. Reversed by `reverse-retirement-types
+    /// --manifest`.
+    TypeRetirements {
+        /// Perform the writes. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `to_type`, repeated back.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist). Required under
+        /// `--apply`; fsynced before each batch's commit.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Retired claims per transaction.
+        #[arg(long, default_value_t = 2000)]
+        batch_size: usize,
+        /// Stop after this many batches; a re-run (new manifest) continues.
+        #[arg(long)]
+        max_batches: Option<usize>,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
+    /// Reverse a `type-retirements` run from its manifest: clear exactly the
+    /// records it wrote (restoring each row's prior time and actor), each only
+    /// while the row is still retired with the kind and pointer the run wrote.
+    /// A batch the manifest does not mark committed is skipped and listed
+    /// (UNCONFIRMED). Dry run rolls back.
+    ReverseRetirementTypes {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, the reversal is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for the transaction.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
     /// Retire listed claims as WITHDRAWN: no successor, no `supersedes` link.
     /// Each current claim is retired, gets a `claim_withdrawals` record, and
     /// becomes inert (its outgoing edges' live BBAs on current claims are
@@ -1615,8 +1787,8 @@ enum Command {
         /// with them. A frame-keyed row of any other claim refuses its frame.
         #[arg(long)]
         companion_claims_file: Option<PathBuf>,
-        /// Remove the frames. Needs `--confirm-delete <N>`.
-        #[arg(long)]
+        /// Remove the frames. Needs `--confirm-delete <N>` and `--actor`.
+        #[arg(long, requires = "actor")]
         apply: bool,
         /// Under `--apply`, the planned frame count, repeated back.
         #[arg(long)]
@@ -1627,6 +1799,11 @@ enum Command {
         /// `lock_timeout` for the write (a PostgreSQL interval).
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
+        /// The custodian the delete is done for (required with `--apply`): a
+        /// registered human holding a live role:platform-custodian
+        /// assignment. Deleting a frame is a custodial act (migration 410).
+        #[arg(long)]
+        actor: Option<Uuid>,
     },
     /// Revoke every dynamically registered (RFC 7591) client that never
     /// completed an authorization and is older than the floor. Audited, one
@@ -3021,6 +3198,96 @@ async fn main_inner() -> anyhow::Result<i32> {
             statement_timeout: statement_timeout.clone(),
         };
         evidence_edges::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // legacy-dedup-residue's and reconcile-hash-agent-duplicates' options,
+    // likewise refused before any connection.
+    let residue_opts = if let Command::LegacyDedupResidue {
+        apply,
+        convert_exact,
+        confirm_count,
+        manifest_out,
+        reason,
+        acting_agent,
+        batch_size,
+        limit,
+        sample,
+        sample_p1,
+        lock_timeout,
+        statement_timeout,
+    } = &cli.command
+    {
+        let o = legacy_dedup_residue::Options {
+            apply: *apply,
+            convert_exact: *convert_exact,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            acting_agent: *acting_agent,
+            batch_size: *batch_size,
+            limit: *limit,
+            sample: *sample,
+            sample_p1: *sample_p1,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
+        };
+        legacy_dedup_residue::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    let hash_agent_opts = if let Command::ReconcileHashAgentDuplicates {
+        apply,
+        hold_cross_group: _,
+        confirm_count,
+        manifest_out,
+        reason,
+        acting_agent,
+        batch_size,
+        limit,
+        sample,
+        statement_timeout,
+    } = &cli.command
+    {
+        let o = hash_agent_duplicates::Options {
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            acting_agent: *acting_agent,
+            batch_size: *batch_size,
+            limit: *limit,
+            sample: *sample,
+            statement_timeout: statement_timeout.clone(),
+        };
+        hash_agent_duplicates::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // type-retirements' options, likewise refused before any connection.
+    let type_retirements_opts = if let Command::TypeRetirements {
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        batch_size,
+        max_batches,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = type_retirements::Options {
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            batch_size: *batch_size,
+            max_batches: *max_batches,
+            lock_timeout: lock_timeout.clone(),
+        };
+        type_retirements::validate(&o)?;
         Some(o)
     } else {
         None
@@ -4462,6 +4729,21 @@ async fn main_inner() -> anyhow::Result<i32> {
                 .await?;
             Ok(0)
         }
+        Command::TypeRetirements { .. } => {
+            let opts = type_retirements_opts.expect("built above");
+            let report =
+                type_retirements::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(if report.batch_failure.is_none() { 0 } else { 2 })
+        }
+        Command::ReverseRetirementTypes {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            type_retirements::reverse(&mut conn, &manifest, apply, &lock_timeout, &mut stdout)
+                .await?;
+            Ok(0)
+        }
         Command::BackfillEvidenceEdges { .. } => {
             let opts = evidence_edges_opts.expect("built above");
             let report =
@@ -4523,6 +4805,60 @@ async fn main_inner() -> anyhow::Result<i32> {
             .await?;
             Ok(if apply && r.held > 0 { 3 } else { 0 })
         }
+        Command::LegacyDedupResidue { .. } => {
+            let opts = residue_opts.expect("built above");
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::DedupSweep)
+                .await?;
+            // The census and the pair guard read claims and edges raw: on a
+            // login that cannot bypass row security they would see a subset,
+            // short the counts, and miss a retracted identity edge.
+            session.assert_privileged().await.map_err(|e| {
+                anyhow::anyhow!("the maintenance connection cannot bypass row security: {e}")
+            })?;
+            let report =
+                legacy_dedup_residue::run(&mut session, &opts, &db.session_user, &mut stdout)
+                    .await?;
+            Ok(
+                if report.batch_failure.is_none() && report.failures.is_empty() {
+                    0
+                } else {
+                    2
+                },
+            )
+        }
+        Command::ReverseLegacyDedupResidue {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            let r = legacy_dedup_residue::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(if r.held == 0 { 0 } else { 3 })
+        }
+        Command::ReconcileHashAgentDuplicates { .. } => {
+            let opts = hash_agent_opts.expect("built above");
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::DedupSweep)
+                .await?;
+            // The census and the pair guard read claims and edges raw: on a
+            // login that cannot bypass row security they would see a subset,
+            // short the counts, and miss a retracted identity edge.
+            session.assert_privileged().await.map_err(|e| {
+                anyhow::anyhow!("the maintenance connection cannot bypass row security: {e}")
+            })?;
+            let report =
+                hash_agent_duplicates::run(&mut session, &opts, &db.session_user, &mut stdout)
+                    .await?;
+            Ok(if report.failures.is_empty() { 0 } else { 2 })
+        }
         Command::RestrictClaims { claims_file, .. } => {
             let opts = restrict_opts.expect("built above");
             let ids = operator::read_ids_file(&claims_file)?;
@@ -4579,6 +4915,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             confirm_delete,
             reason,
             lock_timeout,
+            actor,
         } => {
             let frames = operator::read_ids_file(&ids_file)?;
             if frames.is_empty() {
@@ -4595,6 +4932,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 confirm_delete,
                 reason,
                 lock_timeout,
+                actor,
             };
             let report = delete_frames::run(&mut conn, &opts, &mut stdout).await?;
             Ok(if report.refused.is_empty() { 0 } else { 3 })

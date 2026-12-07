@@ -14,7 +14,11 @@
 //! same apply works as a real NOSUPERUSER maintenance login. After migration
 //! 194 (H10) a companion claim's RETRACTED BBA on a listed frame is purged
 //! through `epigraph_purge_mass_functions`, with the operator's reason, before
-//! the frame delete (SPEC section 11 phase 1, K4b; S-1 test (m)).
+//! the frame delete (SPEC section 11 phase 1, K4b; S-1 test (m)). After
+//! migration 410 (backlog e5afc944) deleting a frame is a custodial act:
+//! `--apply` names `--actor`, a live `role:platform-custodian`, the delete
+//! and its `platform.frames_deleted` audit row come from 410's definer, and a
+//! non-custodian actor is refused with nothing written.
 
 mod viewer_fixture;
 
@@ -29,7 +33,7 @@ use viewer_fixture as fixture;
 
 const BIN: &str = env!("CARGO_BIN_EXE_epigraph-operator");
 const DSN_ENV: &str = "EPIGRAPH_OPERATOR_MAINTENANCE_DSN";
-const EVENT: &str = "operator.frames_deleted";
+const EVENT: &str = "platform.frames_deleted";
 
 struct Run {
     code: i32,
@@ -138,6 +142,14 @@ async fn assign(pool: &PgPool, claim: Uuid, frame: Uuid) {
     .expect("seed claim_frames");
 }
 
+/// A registered human holding a live `role:platform-custodian` assignment:
+/// the `--actor` every `--apply` names since migration 410.
+async fn custodian(pool: &PgPool) -> String {
+    let (agent, _) = fixture::seed_human_operator(pool, "delete-frames-custodian").await;
+    fixture::make_custodian(pool, agent).await;
+    agent.to_string()
+}
+
 async fn frame_exists(pool: &PgPool, id: Uuid) -> bool {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM frames WHERE id = $1)")
         .bind(id)
@@ -173,6 +185,7 @@ async fn audit_rows(pool: &PgPool) -> Vec<serde_json::Value> {
 /// row: the run refuses `T`, names `rc`, and writes nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_frames_refuses_a_frame_carrying_a_bba_on_a_real_claim(pool: PgPool) {
+    let actor = custodian(&pool).await;
     let agent = seed_agent(&pool).await;
     let t = seed_frame(&pool, &format!("test-frame-all-{}", Uuid::new_v4())).await;
     let tc = seed_claim(
@@ -201,6 +214,8 @@ async fn delete_frames_refuses_a_frame_carrying_a_bba_on_a_real_claim(pool: PgPo
             "--companion-claims-file",
             &companions,
             "--apply",
+            "--actor",
+            &actor,
             "--confirm-delete",
             "1",
             "--reason",
@@ -256,6 +271,7 @@ async fn delete_frames_refuses_a_frame_carrying_a_bba_on_a_real_claim(pool: PgPo
 /// dangling. The tool must refuse it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_frames_refuses_a_frame_that_is_an_edge_endpoint(pool: PgPool) {
+    let actor = custodian(&pool).await;
     let agent = seed_agent(&pool).await;
     let t = seed_frame(&pool, "e2e-test-frame").await;
     let c = seed_claim(&pool, agent, "a claim linked to the frame by an edge").await;
@@ -277,6 +293,8 @@ async fn delete_frames_refuses_a_frame_that_is_an_edge_endpoint(pool: PgPool) {
             "--ids-file",
             &ids,
             "--apply",
+            "--actor",
+            &actor,
             "--confirm-delete",
             "1",
             "--reason",
@@ -390,6 +408,7 @@ async fn delete_frames_dry_run_writes_nothing(pool: PgPool) {
 /// write.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_frames_apply_needs_the_exact_planned_count(pool: PgPool) {
+    let actor = custodian(&pool).await;
     let (t1, t2, _k, tc, _rc) = seed_sweep(&pool).await;
     let ids = ids_file(&[t1, t2]);
     let companions = ids_file(&[tc]);
@@ -401,6 +420,8 @@ async fn delete_frames_apply_needs_the_exact_planned_count(pool: PgPool) {
             "--companion-claims-file".into(),
             companions.clone(),
             "--apply".into(),
+            "--actor".into(),
+            actor.clone(),
             "--reason".into(),
             "u048 test".into(),
         ];
@@ -470,6 +491,77 @@ async fn assert_swept(pool: &PgPool, r: &Run, ids: (Uuid, Uuid, Uuid, Uuid, Uuid
     assert_eq!(d["cascade"]["mass_functions"], 1, "{d}");
     assert_eq!(d["cascade"]["claim_frames"], 1, "{d}");
     assert_eq!(d["reason"], "u048 test", "{d}");
+    // Migration 410: the definer's row names the custodian and its assignment.
+    assert_eq!(d["role"], "role:platform-custodian", "{d}");
+    assert!(d["assignment_id"].is_string(), "{d}");
+    assert!(
+        r.stdout.lines().any(|l| l.starts_with(&format!(
+            "CUSTODIAN\t{}\t",
+            d["actor"].as_str().unwrap_or("?")
+        ))),
+        "{}",
+        r.show()
+    );
+}
+
+/// Migration 410: deleting a frame is a custodial act. `--apply` without
+/// `--actor` is refused before connecting (clap, exit 2), and an `--actor`
+/// that holds no live `role:platform-custodian` assignment is refused before
+/// the transaction, on a real NOSUPERUSER maintenance login; either way the
+/// frames, their companion rows and the audit trail are untouched.
+#[sqlx::test(migrations = "../../migrations")]
+async fn delete_frames_apply_needs_a_live_custodian_actor(pool: PgPool) {
+    let (t1, t2, _k, tc, _rc) = seed_sweep(&pool).await;
+    let ids = ids_file(&[t1, t2]);
+    let companions = ids_file(&[tc]);
+    let (plain, _) = fixture::seed_human_operator(&pool, "delete-frames-not-custodian").await;
+    let plain = plain.to_string();
+    let base = [
+        "delete-frames",
+        "--ids-file",
+        &ids,
+        "--companion-claims-file",
+        &companions,
+        "--apply",
+        "--confirm-delete",
+        "2",
+        "--reason",
+        "u048 test",
+    ];
+    let r = run_op(&pool, &base).await;
+    assert_eq!(r.code, 2, "--apply without --actor\n{}", r.show());
+    assert!(r.stderr.contains("--actor"), "{}", r.show());
+
+    let (role, dsn) = maintenance_login(&pool).await;
+    let mut args = base.to_vec();
+    args.extend(["--actor", &plain]);
+    let r = run_with_dsn(&args, &dsn);
+    sqlx::query(&format!("DROP ROLE {role}"))
+        .execute(&pool)
+        .await
+        .expect("drop role");
+    assert_eq!(r.code, 1, "a non-custodian actor\n{}", r.show());
+    assert!(
+        r.stderr.contains("holds no live role:platform-custodian"),
+        "{}",
+        r.show()
+    );
+    // The CLI's OWN pre-check refused, before any write: its message (only
+    // the CLI prints "list them with"), not the definer's CUS04 from inside
+    // the transaction, which carries the same phrase.
+    assert!(
+        r.stderr.contains("list them with") && !r.stderr.contains("CUS04"),
+        "the CLI refuses before calling the definer\n{}",
+        r.show()
+    );
+    assert!(
+        !r.stdout.contains("CUSTODIAN\t"),
+        "no custodian line is printed\n{}",
+        r.show()
+    );
+    assert!(frame_exists(&pool, t1).await && frame_exists(&pool, t2).await);
+    assert_eq!(bbas_on(&pool, tc).await, 1, "the companion BBA stays");
+    assert!(audit_rows(&pool).await.is_empty(), "no audit row");
 }
 
 /// The happy path: the listed frames and their companion rows go, an unlisted
@@ -477,6 +569,7 @@ async fn assert_swept(pool: &PgPool, r: &Run, ids: (Uuid, Uuid, Uuid, Uuid, Uuid
 /// and one audit row records the frames and the cascade counts.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_frames_apply_removes_only_listed_frames_and_their_companion_rows(pool: PgPool) {
+    let actor = custodian(&pool).await;
     let s = seed_sweep(&pool).await;
     let missing = Uuid::new_v4();
     let ids = ids_file(&[s.0, s.1, missing]);
@@ -490,6 +583,8 @@ async fn delete_frames_apply_removes_only_listed_frames_and_their_companion_rows
             "--companion-claims-file",
             &companions,
             "--apply",
+            "--actor",
+            &actor,
             "--confirm-delete",
             "2",
             "--reason",
@@ -510,6 +605,7 @@ async fn delete_frames_apply_removes_only_listed_frames_and_their_companion_rows
 /// non_superuser_maintenance_login` does.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_frames_applies_as_a_non_superuser_maintenance_login(pool: PgPool) {
+    let actor = custodian(&pool).await;
     let s = seed_sweep(&pool).await;
     let missing = Uuid::new_v4();
     let (role, dsn) = maintenance_login(&pool).await;
@@ -523,6 +619,8 @@ async fn delete_frames_applies_as_a_non_superuser_maintenance_login(pool: PgPool
             "--companion-claims-file",
             &companions,
             "--apply",
+            "--actor",
+            &actor,
             "--confirm-delete",
             "2",
             "--reason",
@@ -575,6 +673,7 @@ async fn table_rows(pool: &PgPool, table: &str) -> i64 {
 /// `--apply` writes nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_frames_refuses_every_blocker_kind_on_a_dry_run_and_under_apply(pool: PgPool) {
+    let actor = custodian(&pool).await;
     let agent = seed_agent(&pool).await;
     let rc = seed_claim(&pool, agent, "a real claim several frames depend on").await;
 
@@ -687,6 +786,8 @@ async fn delete_frames_refuses_every_blocker_kind_on_a_dry_run_and_under_apply(p
             "--ids-file",
             &ids,
             "--apply",
+            "--actor",
+            &actor,
             "--confirm-delete",
             "1",
             "--reason",
@@ -744,13 +845,16 @@ async fn delete_frames_refuses_every_blocker_kind_on_a_dry_run_and_under_apply(p
 /// exactly the planned companion rows went with them. A fixture-only trigger
 /// makes the frame delete also remove a REAL claim's BBA on an UNLISTED frame,
 /// a write the plan cannot see; the run must roll back, real BBA included.
+/// The trigger names `public.mass_functions`: since migration 410 it fires
+/// inside the delete definer, whose path is `pg_catalog, pg_temp`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_frames_rolls_back_when_the_census_finds_an_unplanned_change(pool: PgPool) {
+    let actor = custodian(&pool).await;
     let s = seed_sweep(&pool).await;
     let (t1, t2, k, tc, rc) = s;
     sqlx::query(&format!(
         "CREATE FUNCTION u048_unplanned_delete() RETURNS trigger LANGUAGE plpgsql AS $f$ \
-         BEGIN DELETE FROM mass_functions WHERE frame_id = '{k}'; RETURN NULL; END $f$"
+         BEGIN DELETE FROM public.mass_functions WHERE frame_id = '{k}'; RETURN NULL; END $f$"
     ))
     .execute(&pool)
     .await
@@ -774,6 +878,8 @@ async fn delete_frames_rolls_back_when_the_census_finds_an_unplanned_change(pool
             "--companion-claims-file",
             &companions,
             "--apply",
+            "--actor",
+            &actor,
             "--confirm-delete",
             "2",
             "--reason",
@@ -836,6 +942,7 @@ async fn maintenance_login(pool: &PgPool) -> (String, String) {
 async fn delete_frames_refuses_a_group_private_claims_bba_as_a_non_superuser_maintenance_login(
     pool: PgPool,
 ) {
+    let actor = custodian(&pool).await;
     let agent = seed_agent(&pool).await;
     let (owner, group) = fixture::seed_agent_with_group(&pool, "u048-private").await;
     let t = seed_frame(&pool, &format!("test-frame-all-{}", Uuid::new_v4())).await;
@@ -874,6 +981,8 @@ async fn delete_frames_refuses_a_group_private_claims_bba_as_a_non_superuser_mai
             "--companion-claims-file",
             &companions,
             "--apply",
+            "--actor",
+            &actor,
             "--confirm-delete",
             "1",
             "--reason",
@@ -922,6 +1031,7 @@ async fn delete_frames_refuses_a_group_private_claims_bba_as_a_non_superuser_mai
 /// purge's grant rows and audit row.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_frames_purges_a_retracted_companion_bba_then_deletes_the_frame(pool: PgPool) {
+    let actor = custodian(&pool).await;
     let (owner, group) = fixture::seed_agent_with_group(&pool, "k4b-frames").await;
     let (second, _) = fixture::seed_agent_with_group(&pool, "k4b-frames-2").await;
     let t = seed_frame(&pool, &format!("test-frame-k4b-{}", Uuid::new_v4())).await;
@@ -964,6 +1074,8 @@ async fn delete_frames_purges_a_retracted_companion_bba_then_deletes_the_frame(p
             "--companion-claims-file",
             &companions,
             "--apply",
+            "--actor",
+            &actor,
             "--confirm-delete",
             "1",
             "--reason",
@@ -1116,6 +1228,7 @@ async fn delete_frames_refuses_a_reason_outside_the_purge_bound_before_any_datab
 /// reason and deletes the frame.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_frames_accepts_a_2000_character_multibyte_reason_the_purge_accepts(pool: PgPool) {
+    let actor = custodian(&pool).await;
     let (owner, group) = fixture::seed_agent_with_group(&pool, "reason-bound").await;
     let (second, _) = fixture::seed_agent_with_group(&pool, "reason-bound-2").await;
     let t = seed_frame(&pool, &format!("test-frame-reason-mb-{}", Uuid::new_v4())).await;
@@ -1135,6 +1248,8 @@ async fn delete_frames_accepts_a_2000_character_multibyte_reason_the_purge_accep
             "--companion-claims-file",
             &companions,
             "--apply",
+            "--actor",
+            &actor,
             "--confirm-delete",
             "1",
             "--reason",

@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+
+{% block title %}Conflict clusters · Rulings docket · {{ ctx.product_name() }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ ctx.static_url("entities.css") }}">
+<link rel="stylesheet" href="{{ ctx.static_url("rulings.css") }}">
+{%- endblock %}
+
+{% block content %}
+<header class="entity-head">
+  <p class="entity-kind"><a href="{{ docket_url }}">Rulings docket</a></p>
+  <h1>Conflict clusters</h1>
+  <p class="small muted">Items labelled <span class="mono">graph_conflict</span>, grouped by their dossier's cluster. An item with no dossier or no cluster stands alone.</p>
+</header>
+
+<nav class="entity-tabs" aria-label="Docket status">
+  {%- for t in tabs %}
+  <a href="{{ t.url }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.title }}</a>
+  {%- endfor %}
+</nav>
+
+<section class="section" aria-labelledby="clusters-title">
+  <h2 id="clusters-title" class="section__title">Clusters</h2>
+  {%- match clusters %}
+  {%- when Degraded::Available { data } %}
+  {%- if data.is_empty() %}
+  <p class="muted">No conflict clusters in this view.</p>
+  {%- else %}
+  {%- for c in data %}
+  <section class="cluster">
+    {%- if c.singleton %}
+    <h3 class="cluster__title">Unclustered item</h3>
+    {%- else %}
+    <h3 class="cluster__title"><span class="mono">{{ c.title }}</span> <span class="small muted">{{ c.count_text }}</span></h3>
+    {%- endif %}
+    <ol class="link-list docket-list">
+      {%- for r in c.rows %}
+      {% include "rulings/row.html" %}
+      {%- endfor %}
+    </ol>
+  </section>
+  {%- endfor %}
+  {%- endif %}
+  {%- when Degraded::Unavailable { reason } %}
+  <p class="section-unavailable">{{ reason }}</p>
+  {%- endmatch %}
+</section>
+{%- endblock %}

@@ -21,10 +21,11 @@
 //!   privileges;
 //! * the SUPERUSER, BYPASSRLS, CREATEROLE, CREATEDB, REPLICATION and INHERIT
 //!   attributes, the `ALTER ROLE ... SET` settings that apply to this database,
-//!   and the memberships of every reported role: the six roles the migrations
+//!   and the memberships of every reported role: the seven roles the migrations
 //!   create (`epigraph_app`, `epigraph_maintenance`, `epigraph_seed`,
 //!   `epigraph_identity_attestor`, `epigraph_bba_guard_owner`,
-//!   `epigraph_operator_link_retirer`; an absent one prints as `missing`) and
+//!   `epigraph_operator_link_retirer`, `epigraph_frame_purger`; an absent one
+//!   prints as `missing`) and
 //!   any other role that holds a privilege, owns an object, is named by a
 //!   policy or appears in a default-privilege entry in this database, so a
 //!   migration that creates a new role and grants to it shows both;
