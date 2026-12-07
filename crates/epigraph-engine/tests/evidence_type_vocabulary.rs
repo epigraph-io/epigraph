@@ -34,6 +34,7 @@ fn bba(evidence_type: &str) -> MassFunctionRow {
         evidence_type: Some(evidence_type.to_string()),
         locality_tag: "unknown".to_string(),
         evidence_id: None,
+        class_weight_baked: false,
         created_at: Utc::now(),
     }
 }

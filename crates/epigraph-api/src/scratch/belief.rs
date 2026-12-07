@@ -128,6 +128,7 @@ pub fn seed_row(atom: Uuid, bba: &SeedBba) -> Result<MassFunctionRow, BeliefErro
         evidence_type: None,
         locality_tag: SEED_LOCALITY_TAG.to_string(),
         evidence_id: None,
+        class_weight_baked: false,
         // A constant: belief reads no clock (the row's time plays no part in
         // seeding).
         created_at: DateTime::<Utc>::UNIX_EPOCH,
