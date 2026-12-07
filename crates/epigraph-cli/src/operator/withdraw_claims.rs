@@ -430,9 +430,10 @@ async fn act<W: Write>(
     let (reason, ruling) = (placeholder(&opts.reason), placeholder(&opts.ruling));
     let mut withdrawn = Vec::with_capacity(planned.len());
     for (id, _, truth, owner, visibility) in &planned {
-        let n = ClaimRepository::deprecate_claim_if_current(
+        let n = ClaimRepository::deprecate_claim_if_current_by(
             &mut *tx,
             epigraph_core::ClaimId::from_uuid(*id),
+            Some(opts.operator),
         )
         .await
         .with_context(|| format!("retiring {id}"))?;

@@ -75,7 +75,8 @@ impl ReviveOutcome {
 /// a claim is never current with a live record or revived without its record
 /// ended. Only a claim that is not current and that no claim supersedes is
 /// revived. The vectors were nulled at the withdrawal; the claim is current
-/// with no embedding until `reembed` runs.
+/// with no embedding until `reembed` runs. The claim's typed retirement
+/// record (`retired_*`) is cleared with the flip.
 ///
 /// The recorded prior truth value is restored when there is one; with none
 /// the claim keeps the value it has. That is two UPDATEs keyed on whether the
@@ -91,6 +92,7 @@ revived_to_prior AS (
     UPDATE public.claims c
        SET is_current = true,
            truth_value = w.prior_truth_value,
+           retired_kind = NULL, retired_into = NULL, retired_at = NULL, retired_by = NULL,
            updated_at = now()
       FROM w
      WHERE c.id = $1 AND NOT c.is_current AND w.prior_truth_value IS NOT NULL
@@ -100,6 +102,7 @@ revived_to_prior AS (
 revived_as_is AS (
     UPDATE public.claims c
        SET is_current = true,
+           retired_kind = NULL, retired_into = NULL, retired_at = NULL, retired_by = NULL,
            updated_at = now()
       FROM w
      WHERE c.id = $1 AND NOT c.is_current AND w.prior_truth_value IS NULL

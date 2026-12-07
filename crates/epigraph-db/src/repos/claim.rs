@@ -1480,6 +1480,71 @@ impl DuplicateProvenance {
 /// new, it would read as pointing at its own predecessor.
 pub const NON_CARRIED_LABELS: &[&str] = &["near-duplicate"];
 
+/// The `retired_kind` of a revision: the supersede act and `evolve_step`'s
+/// `supersedes` arm (the successor is the claim it was retired into).
+pub const RETIRED_KIND_REVISION: &str = "revision";
+/// The `retired_kind` of a duplicate mark (retired into its canonical).
+pub const RETIRED_KIND_IDENTITY: &str = "identity";
+/// The `retired_kind` of a consolidation source (retired into the merged claim).
+pub const RETIRED_KIND_MERGE: &str = "merge";
+/// The `retired_kind` of a retirement with no successor (a deprecation or an
+/// operator withdrawal): `retired_into` stays NULL.
+pub const RETIRED_KIND_WITHDRAWAL: &str = "withdrawal";
+
+/// The SET-list fragment that writes the typed retirement record (migration
+/// 398's `retired_kind`, `retired_into`, `retired_at`, `retired_by`) in the
+/// SAME statement as a retiring `is_current = false` flip.
+///
+/// `kind` and `into` are SQL expressions (a bind parameter or `NULL`);
+/// `actor` is a bind parameter of type `uuid`, possibly NULL. Every column is
+/// written only on a row that is current before the statement (every
+/// expression of an UPDATE's SET list reads the row as it was), so a writer
+/// whose WHERE does not require `is_current` never overwrites the record of
+/// an earlier retirement (a retraction, a revision) on a row it touches again.
+///
+/// Who and when: on an application session migration 398's guard re-stamps
+/// `retired_by` (the session principal, or the caller on a `claims:admin`
+/// borrow) and `retired_at` (`now()`) whatever this supplies. A privileged
+/// session skips the guard, so the statement itself supplies them: the
+/// caller-named actor when there is one (the operator, the custodian, the
+/// marking agent), else the borrow's caller, else the session principal.
+#[must_use]
+pub fn retirement_record_set_sql(kind: &str, into: &str, actor: &str) -> String {
+    format!(
+        "retired_kind = CASE WHEN is_current THEN {kind} ELSE retired_kind END, \
+         retired_into = CASE WHEN is_current THEN {into} ELSE retired_into END, \
+         retired_at = CASE WHEN is_current THEN now() ELSE retired_at END, \
+         retired_by = CASE WHEN is_current THEN COALESCE({actor}::uuid, \
+             NULLIF(current_setting('epigraph.borrow_actor_id', true), '')::uuid, \
+             public.epigraph_principal_id()) ELSE retired_by END"
+    )
+}
+
+/// The SET-list fragment that CLEARS the typed retirement record, for every
+/// path that makes a retired claim current again (an un-mark, a revival).
+pub const RETIREMENT_RECORD_CLEAR_SQL: &str =
+    "retired_kind = NULL, retired_into = NULL, retired_at = NULL, retired_by = NULL";
+
+/// The row count of the statement that points a revision's retirement
+/// record at its successor, checked: exactly one row, else the act is refused.
+///
+/// The retiring statement wrote `retired_kind = 'revision'` with
+/// `retired_into` NULL, because migration 398's guard refuses a pointer at a
+/// claim the session cannot see and the successor did not exist yet; each
+/// revision act (`supersede_act_conn`, `evolve_step_conn`) points it once the
+/// successor row exists. The successor inherits the predecessor's tenancy, so
+/// a session that could retire the one writes the other.
+fn revision_pointed(rows: u64, retired: Uuid) -> Result<(), DbError> {
+    if rows != 1 {
+        return Err(DbError::WriteRefused {
+            entity: "Claim".to_string(),
+            id: retired,
+            action: "record the revision's successor".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// The agent that PERFORMS a supersession, and the write path it came through
 /// (backlog 73085534, operator ruling R-23).
 ///
@@ -7788,14 +7853,24 @@ impl ClaimRepository {
         // propagate the bug the supersede was meant to correct. Callers that
         // want to preserve specific properties on the new claim should set
         // them via a follow-up `patch_claim`.
-        let retired: Option<(Uuid, Vec<String>)> = sqlx::query_as(
+        //
+        // The typed retirement record (`retired_kind = 'revision'`, who and
+        // when) lands in this same statement; `retired_into` waits for the
+        // successor's INSERT below, because migration 398's guard refuses a
+        // pointer at a claim the session cannot see, and the successor does
+        // not exist yet.
+        let retire_sql = format!(
             "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
-             updated_at = NOW() WHERE id = $1 AND is_current \
+             {record}, updated_at = NOW() WHERE id = $1 AND is_current \
              RETURNING agent_id, COALESCE(labels, ARRAY[]::text[])",
-        )
-        .bind(old_uuid)
-        .fetch_optional(&mut *conn)
-        .await?;
+            record = retirement_record_set_sql("$2", "NULL", "$3"),
+        );
+        let retired: Option<(Uuid, Vec<String>)> = sqlx::query_as(&retire_sql)
+            .bind(old_uuid)
+            .bind(RETIRED_KIND_REVISION)
+            .bind(actor.agent)
+            .fetch_optional(&mut *conn)
+            .await?;
 
         let (agent_id, mut old_labels) = match retired {
             Some(r) => r,
@@ -7858,6 +7933,17 @@ impl ClaimRepository {
         .bind(&old_labels)
         .execute(&mut *conn)
         .await?;
+        let pointed = sqlx::query(
+            "UPDATE claims SET retired_into = $2 \
+              WHERE id = $1 AND NOT is_current AND retired_kind = $3 AND retired_into IS NULL",
+        )
+        .bind(old_uuid)
+        .bind(new_uuid)
+        .bind(RETIRED_KIND_REVISION)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        revision_pointed(pointed, old_uuid)?;
 
         // Insert supersedes edge for graph traversal. Signed at INSERT when
         // the caller passes its key; the edge then carries the writer's clock,
@@ -10076,14 +10162,22 @@ impl ClaimRepository {
             // of semantic search. Mirrors the invariant enforced by
             // supersede() and mark_duplicate(): is_current=false → embedding
             // (and embedding_3072) = NULL.
-            let retired = sqlx::query(
+            //
+            // The typed retirement record lands here too (a revision);
+            // `retired_into` is pointed at the successor once it exists, as
+            // in `supersede_act_conn`.
+            let retire_sql = format!(
                 "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
-                 updated_at = NOW() WHERE id = $1",
-            )
-            .bind(parent_uuid)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+                 {record}, updated_at = NOW() WHERE id = $1",
+                record = retirement_record_set_sql("$2", "NULL", "$3"),
+            );
+            let retired = sqlx::query(&retire_sql)
+                .bind(parent_uuid)
+                .bind(RETIRED_KIND_REVISION)
+                .bind(agent_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
             if retired != 1 {
                 return Err(DbError::WriteRefused {
                     entity: "Claim".to_string(),
@@ -10149,6 +10243,19 @@ impl ClaimRepository {
         .bind(supersedes)
         .execute(&mut *tx)
         .await?;
+        if supersedes.is_some() {
+            let pointed = sqlx::query(
+                "UPDATE claims SET retired_into = $2 \
+                  WHERE id = $1 AND NOT is_current AND retired_kind = $3 AND retired_into IS NULL",
+            )
+            .bind(parent_uuid)
+            .bind(new_uuid)
+            .bind(RETIRED_KIND_REVISION)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            revision_pointed(pointed, parent_uuid)?;
+        }
 
         let edge_id = crate::repos::edge::EdgeRepository::create_signed_conn(
             &mut *tx,
@@ -10919,8 +11026,13 @@ impl ClaimRepository {
         // wrote to say it was deduplicated (operator ruling R-18): the
         // `deduped` label and every `deduped_*` property. `o` is the row as it
         // was, so the act returns what it stripped, for the audit row.
+        // The typed retirement record is cleared with the flip (the same
+        // columns as `RETIREMENT_RECORD_CLEAR_SQL`): the maintenance session
+        // skips migration 398's guard, so nothing else would clear them.
         let claim_sql = viewer.splice_write(
             "UPDATE claims AS c SET supersedes = NULL, is_current = true, updated_at = NOW(), \
+                    retired_kind = NULL, retired_into = NULL, retired_at = NULL, \
+                    retired_by = NULL, \
                     labels = CASE WHEN $2 THEN array_remove(c.labels, 'deduped') \
                                   ELSE c.labels END, \
                     properties = CASE WHEN $2 THEN \
@@ -12433,15 +12545,20 @@ impl ClaimRepository {
         id: ClaimId,
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
-        let result = sqlx::query(
+        // The typed retirement record (a withdrawal: no successor) is written
+        // only on a row this call retires; a row already retired keeps its own.
+        let sql = format!(
             "UPDATE claims \
              SET truth_value = 0.05, is_current = false, embedding = NULL, \
-                 embedding_3072 = NULL, updated_at = NOW() \
+                 embedding_3072 = NULL, {record}, updated_at = NOW() \
              WHERE id = $1",
-        )
-        .bind(uuid)
-        .execute(executor)
-        .await?;
+            record = retirement_record_set_sql("$2", "NULL", "NULL"),
+        );
+        let result = sqlx::query(&sql)
+            .bind(uuid)
+            .bind(RETIRED_KIND_WITHDRAWAL)
+            .execute(executor)
+            .await?;
         Ok(result.rows_affected())
     }
 
@@ -12461,16 +12578,36 @@ impl ClaimRepository {
         executor: E,
         id: ClaimId,
     ) -> Result<u64, DbError> {
+        Self::deprecate_claim_if_current_by(executor, id, None).await
+    }
+
+    /// [`Self::deprecate_claim_if_current`] naming the agent the retirement
+    /// is recorded as made by (`retired_by`) on a PRIVILEGED session, which
+    /// migration 398's guard does not stamp: an operator verb on the
+    /// maintenance connection passes its operator. On an application session
+    /// the guard records the session principal whatever this names.
+    ///
+    /// # Errors
+    /// As [`Self::deprecate_claim_if_current`].
+    pub async fn deprecate_claim_if_current_by<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: ClaimId,
+        actor: Option<Uuid>,
+    ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
-        let result = sqlx::query(
+        let sql = format!(
             "UPDATE claims \
              SET truth_value = 0.05, is_current = false, embedding = NULL, \
-                 embedding_3072 = NULL, updated_at = NOW() \
+                 embedding_3072 = NULL, {record}, updated_at = NOW() \
              WHERE id = $1 AND is_current",
-        )
-        .bind(uuid)
-        .execute(executor)
-        .await?;
+            record = retirement_record_set_sql("$2", "NULL", "$3"),
+        );
+        let result = sqlx::query(&sql)
+            .bind(uuid)
+            .bind(RETIRED_KIND_WITHDRAWAL)
+            .bind(actor)
+            .execute(executor)
+            .await?;
         Ok(result.rows_affected())
     }
 
@@ -12493,19 +12630,22 @@ impl ClaimRepository {
         id: ClaimId,
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
-        let result = sqlx::query(
+        let sql = format!(
             "UPDATE claims \
              SET truth_value = 0.05, is_current = false, embedding = NULL, \
-                 embedding_3072 = NULL, updated_at = NOW(), \
-                 properties = COALESCE(properties, '{}'::jsonb) \
+                 embedding_3072 = NULL, {record}, updated_at = NOW(), \
+                 properties = COALESCE(properties, '{{}}'::jsonb) \
                      || jsonb_build_object($2::text, \
                                            jsonb_build_object('truth_value', truth_value)) \
              WHERE id = $1 AND is_current",
-        )
-        .bind(uuid)
-        .bind(Self::WORKFLOW_DEPRECATION_RETIRED_KEY)
-        .execute(executor)
-        .await?;
+            record = retirement_record_set_sql("$3", "NULL", "NULL"),
+        );
+        let result = sqlx::query(&sql)
+            .bind(uuid)
+            .bind(Self::WORKFLOW_DEPRECATION_RETIRED_KEY)
+            .bind(RETIRED_KIND_WITHDRAWAL)
+            .execute(executor)
+            .await?;
         Ok(result.rows_affected())
     }
 
@@ -12534,6 +12674,8 @@ impl ClaimRepository {
              SET is_current = true, \
                  truth_value = (c.properties -> $2::text ->> 'truth_value')::float8, \
                  properties = c.properties - $2::text, \
+                 retired_kind = NULL, retired_into = NULL, retired_at = NULL, \
+                 retired_by = NULL, \
                  updated_at = NOW() \
              WHERE c.id = $1 AND NOT c.is_current AND c.supersedes IS NULL \
                AND (c.properties -> $2::text ->> 'truth_value') IS NOT NULL \
@@ -13740,18 +13882,23 @@ impl ClaimRepository {
         // chk_deprecated_no_embedding (migration 052) is a per-statement
         // CHECK, so is_current=false and both embedding=NULL /
         // embedding_3072=NULL must land together.
+        // The typed retirement record (a merge, into the merged claim, which
+        // exists already) lands in the same statement.
         if mode.retires_sources() {
-            sqlx::query!(
-                r#"
-            UPDATE claims
-            SET supersedes = $1, is_current = false, embedding = NULL, embedding_3072 = NULL, updated_at = NOW()
-            WHERE id = ANY($2)
-            "#,
-                merged_id,
-                source_ids,
-            )
-            .execute(&mut *tx)
-            .await?;
+            let retire_sql = format!(
+                "UPDATE claims \
+                 SET supersedes = $1, is_current = false, embedding = NULL, \
+                     embedding_3072 = NULL, {record}, updated_at = NOW() \
+                 WHERE id = ANY($2)",
+                record = retirement_record_set_sql("$3", "$1", "$4"),
+            );
+            sqlx::query(&retire_sql)
+                .bind(merged_id)
+                .bind(source_ids)
+                .bind(RETIRED_KIND_MERGE)
+                .bind(acting_agent_id)
+                .execute(&mut *tx)
+                .await?;
         }
 
         // Reverse fan-out, new claim → each source: a merge's `supersedes`
@@ -14545,16 +14692,24 @@ async fn mark_duplicate_act(
     // so the CHECK constraint chk_deprecated_no_embedding (migration 052)
     // is not violated mid-transaction. Dropping it from semantic search is
     // the same invariant as supersede() and deprecate_claim().
-    sqlx::query(
+    //
+    // The typed retirement record (an identity, into the canonical) lands in
+    // the same statement; a duplicate that was already retired (a revision
+    // predecessor has no `supersedes` of its own) keeps the record it has.
+    let retire_sql = format!(
         "UPDATE claims \
          SET supersedes = $1, is_current = false, embedding = NULL, \
-             embedding_3072 = NULL, updated_at = NOW() \
+             embedding_3072 = NULL, {record}, updated_at = NOW() \
          WHERE id = $2",
-    )
-    .bind(canon_uuid)
-    .bind(dup_uuid)
-    .execute(&mut *conn)
-    .await?;
+        record = retirement_record_set_sql("$3", "$1", "$4"),
+    );
+    sqlx::query(&retire_sql)
+        .bind(canon_uuid)
+        .bind(dup_uuid)
+        .bind(RETIRED_KIND_IDENTITY)
+        .bind(provenance.marked_by)
+        .execute(&mut *conn)
+        .await?;
     // The identity, as a traversable and attributed graph fact: one `same_as`
     // edge duplicate -> canonical carrying who marked it, how and when.
     // `supersedes` stays the pointer readers already follow; the edge is what
