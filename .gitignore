@@ -21,3 +21,7 @@ providers.toml.bak-*
 # Only the placeholder template (.check_sensitive_local.example.yaml) is
 # committed; see scripts/check_sensitive.py.
 /.check_sensitive_local.yaml
+
+# Rulings Docket exports (import_rulings_docket --file): private dossier and
+# ruling text, never committed to this public repository.
+rulings-docket-export*.json
