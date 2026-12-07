@@ -9,6 +9,7 @@
 //! * `the_413_definer_refuses_every_caller_without_live_workflow_authority`
 //! * `the_413_definer_refuses_what_is_not_a_public_plan_heads_membership`
 //! * `the_413_definer_writes_a_membership_once`
+//! * `the_413_definer_refills_a_planless_older_generation_once`
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -430,6 +431,10 @@ async fn the_413_definer_refuses_what_is_not_a_public_plan_heads_membership(pool
     let private_plan = plan(&pool, "m413-private", 0, "group", w.g, Some(w.s)).await;
     let old_plan = plan(&pool, "m413-lineage", 0, "public", w.g, Some(w.s)).await;
     plan(&pool, "m413-lineage", 1, "public", w.g, Some(w.s)).await;
+    // The older generation HAS a plan (a non-head row is admitted only while
+    // it has none: `the_413_definer_refills_a_planless_older_generation_once`).
+    let old_step = fixture::seed_public_claim(&pool, w.author, "m413 old plan step").await;
+    harness_executes(&pool, old_plan, old_step).await;
     let world_plan = plan(&pool, "m413-world", 0, "public", world_group, Some(w.s)).await;
     let step = fixture::seed_public_claim(&pool, w.author, "m413 shape step").await;
     // Private to a group the submitter reads (its operator's), so the
@@ -467,15 +472,93 @@ async fn the_413_definer_refuses_what_is_not_a_public_plan_heads_membership(pool
             serde_json::json!({"level": 2, "owner": "me"}),
         ),
     ] {
+        let before = members(&pool, wf).await;
         let refused = add_member_as(&pool, &scoped, w.s, key, wf, target, props, None).await;
         let (code, message) = refused.expect_err(label);
         assert_eq!(code, "22023", "{label}: {message}");
         assert!(message.starts_with("WFO08:"), "{label}: {message}");
-        assert!(
-            members(&pool, wf).await.is_empty(),
-            "{label}: nothing written"
+        assert_eq!(members(&pool, wf).await, before, "{label}: nothing written");
+    }
+}
+
+/// An `executes` edge written on the harness's privileged session.
+async fn harness_executes(pool: &PgPool, workflow: Uuid, claim: Uuid) {
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES ($1, 'workflow', $2, 'claim', 'executes', '{\"level\": 2}'::jsonb)",
+    )
+    .bind(workflow)
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("seed an executes edge");
+}
+
+/// A PLANLESS row that is not its lineage's head (the row an earlier ingest
+/// left behind, refilled by the workflow ingest) takes its whole plan in ONE
+/// call, with the ingest's any-state dedup, each edge public in the plan's
+/// group; once it has a plan, a further member is refused WFO08 (a non-head
+/// plan is frozen), nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_413_definer_refills_a_planless_older_generation_once(pool: PgPool) {
+    let w = world(&pool).await;
+    let scoped = app_scoped(&pool).await;
+    let signer = AgentSigner::from_bytes(&[0x45; 32]).expect("signer");
+    let signer_id = signer_agent(&pool, &signer).await;
+    let key = EdgeSigningKey {
+        signer: &signer,
+        signer_id,
+    };
+    let old = plan(&pool, "m413-refill", 0, "public", w.g, Some(w.s)).await;
+    plan(&pool, "m413-refill", 1, "public", w.g, Some(w.s)).await;
+    let a = fixture::seed_public_claim(&pool, w.author, "m413 refill a").await;
+    let b = fixture::seed_public_claim(&pool, w.author, "m413 refill b").await;
+    let late = fixture::seed_public_claim(&pool, w.author, "m413 refill late").await;
+    let viewer = Viewer::resolve(&pool, w.o).await.expect("resolve");
+    let mut tx = scoped.begin_as(&viewer).await.expect("begin_as");
+    let out = EdgeRepository::create_plan_members_by_definer_signed_conn(
+        &mut tx,
+        Some(key),
+        old,
+        &[
+            (a, serde_json::json!({"level": 2, "plan_index": 0})),
+            (b, serde_json::json!({"level": 2, "plan_index": 1})),
+        ],
+        None,
+        true,
+    )
+    .await
+    .expect("the submitter's operator refills the planless older generation");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        out.iter()
+            .map(|(r, c)| (r.target_id, *c))
+            .collect::<Vec<_>>(),
+        vec![(a, true), (b, true)]
+    );
+    for (vis, owner, signer) in members(&pool, old).await {
+        assert_eq!(
+            (vis.as_str(), owner, signer),
+            ("public", w.g, Some(signer_id))
         );
     }
+    let before = members(&pool, old).await;
+    let refused = add_member_as(
+        &pool,
+        &scoped,
+        w.o,
+        key,
+        old,
+        late,
+        serde_json::json!({"level": 2}),
+        None,
+    )
+    .await;
+    let (code, message) = refused.expect_err("a non-head row with a plan is frozen");
+    assert_eq!(code, "22023", "{message}");
+    assert!(message.starts_with("WFO08:"), "{message}");
+    assert_eq!(members(&pool, old).await, before, "nothing written");
 }
 
 /// A membership already in force is not written twice: the second call

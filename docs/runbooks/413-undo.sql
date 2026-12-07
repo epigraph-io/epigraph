@@ -26,6 +26,6 @@ BEGIN;
 SET LOCAL lock_timeout = '3s';
 
 DROP FUNCTION IF EXISTS public.epigraph_add_plan_member(
-    uuid, uuid, jsonb, uuid, timestamptz, bytea, bytea, uuid, uuid, uuid);
+    uuid, uuid[], jsonb[], uuid[], timestamptz[], bytea[], bytea[], uuid, uuid, uuid, boolean);
 
 COMMIT;

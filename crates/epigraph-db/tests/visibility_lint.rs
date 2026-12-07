@@ -3533,7 +3533,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge_signature.rs",
-        "insert_plan_member_by_definer_conn",
+        "insert_plan_members_by_definer_conn",
         "WRITE through migration 413's SECURITY DEFINER `epigraph_add_plan_member`: one public plan `executes` edge, attested at INSERT (the digest and v1 signature computed here, bound by the definer), re-made once over the stored row if the database rewrote a column. The definer re-checks the session principal's live workflow authority and stamps the plan's group; it returns only the row it wrote, so there is no read for a viewer to filter.",
     ),
     (
@@ -3561,6 +3561,10 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          by the caller's own row security and answers a refusal, not data.",
     ),
     (
+        "edge.rs",
+        "create_plan_members_by_definer_signed_conn",
+        "WRITE PATH. A public plan's `executes` edges, in one migration 413 definer call, for `add_step` and the workflow ingest's refill of an existing row when the caller does not write the plan's group: per member the same VISIBILITY-EXEMPT dedup probe the edge primitives run inside a write (in force, or in any state for the ingest), then the definer write; the edges are public, so the probe reads nothing the caller could not.",
+    ),    (
         "edge.rs",
         "create_plan_member_by_definer_signed_conn",
         "WRITE PATH. `add_step`'s public plan `executes` edge for a caller that does not write the plan's group (migration 413): the same VISIBILITY-EXEMPT in-force dedup probe the edge primitives run inside a write (it must see an existing edge whoever asks, or the get half becomes a duplicate create), then the definer write; the edge is public, so the probe reads nothing the caller could not.",

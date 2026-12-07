@@ -749,30 +749,13 @@ impl EdgeRepository {
     }
 
     /// A public plan's `executes` edge `workflow_id -executes-> step_claim_id`
-    /// written through migration 413's SECURITY DEFINER
-    /// `epigraph_add_plan_member`, for `add_step` when the session does NOT
-    /// write the plan's group (operator ruling 2026-12-06, option 1: the edge
-    /// is the plan's group's since migration 409, and a caller the workflow
-    /// gate admits by identity need not write it). The definer re-checks the
-    /// session principal's live workflow authority (the submitter, its
-    /// operator, a delegate live-linked to either, a writer of the owner
-    /// group, or, with `admin`, the audited `claims:admin` arm), stamps the
-    /// plan's group, and refuses anything but a public plan head's membership
-    /// of a public claim.
-    ///
-    /// The same in-force dedup probe as [`Self::create_if_not_exists_signed_conn`]
-    /// runs first, under the same step-lineage lock, on a savepoint of `conn`;
-    /// a hit returns the existing row with `false` and writes nothing. The
-    /// edge is attested at INSERT by `key` (ruling R-50), the digest and
-    /// signature computed here and bound by the definer
-    /// (`edge_signature::insert_plan_member_by_definer_conn`).
+    /// for `add_step` when the session's row security would refuse an edge in
+    /// the plan's group: [`Self::create_plan_members_by_definer_signed_conn`]
+    /// with one member and the in-force dedup of
+    /// [`Self::create_if_not_exists_signed_conn`].
     ///
     /// # Errors
-    /// `DbError::QueryFailed` carrying the definer's refusal (`WFO07`: no live
-    /// workflow authority; `WFO08`: not a public plan head's membership of a
-    /// public claim; `WFO01` / `WFO09`; `AGS01`), nothing written;
-    /// `DbError::InvalidData` if the stored row twice failed to recompute to
-    /// the signed digest.
+    /// As [`Self::create_plan_members_by_definer_signed_conn`].
     pub async fn create_plan_member_by_definer_signed_conn(
         conn: &mut sqlx::PgConnection,
         key: Option<EdgeSigningKey<'_>>,
@@ -781,101 +764,154 @@ impl EdgeRepository {
         properties: serde_json::Value,
         admin: Option<crate::repos::edge_signature::PlanMemberAdminAct>,
     ) -> Result<(EdgeRow, bool), DbError> {
+        Self::create_plan_members_by_definer_signed_conn(
+            conn,
+            key,
+            workflow_id,
+            &[(step_claim_id, properties)],
+            admin,
+            false,
+        )
+        .await?
+        .pop()
+        .ok_or_else(|| DbError::InvalidData {
+            reason: "the plan membership write returned no edge".to_string(),
+        })
+    }
+
+    /// A public plan's `executes` edges `workflow_id -executes-> member` written
+    /// through migration 413's SECURITY DEFINER `epigraph_add_plan_member`, in
+    /// one call, for a session whose row security would refuse an edge in the
+    /// plan's group (operator ruling 2026-12-06, option 1: since migration 409
+    /// the edge is the plan's group's, and a caller the workflow gate admits by
+    /// identity need not write it). Its callers: `add_step` (one member) and
+    /// the workflow ingest's walk over an existing row. The definer re-checks
+    /// the session principal's live workflow authority (the submitter, its
+    /// operator, a delegate live-linked to either, a writer of the owner group,
+    /// or, with `admin`, the audited `claims:admin` arm), stamps the plan's
+    /// group, and refuses anything but members of a public plan (its head, or a
+    /// row with no plan in force) that are public claims.
+    ///
+    /// Each member is probed first, on a savepoint of `conn`, under the same
+    /// step-lineage lock as the other edge primitives: an `executes` edge from
+    /// the plan in force (or, with `any_state`, in any state: the ingest's
+    /// re-run never resurrects a retracted membership) is returned with
+    /// `false` and nothing is written for it. The rest are attested at INSERT
+    /// by `key` (ruling R-50), the digests and signatures computed here and
+    /// bound by the definer (`edge_signature::insert_plan_members_by_definer_conn`).
+    /// One `(row, created)` per member, in the order given.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` carrying the definer's refusal (`WFO07`: no live
+    /// workflow authority; `WFO08`: not such a membership; `WFO01` / `WFO09`;
+    /// an armed agent scope's `AGS01`), nothing written;
+    /// `DbError::InvalidData` if a stored row twice failed to recompute to its
+    /// signed digest.
+    pub async fn create_plan_members_by_definer_signed_conn(
+        conn: &mut sqlx::PgConnection,
+        key: Option<EdgeSigningKey<'_>>,
+        workflow_id: Uuid,
+        members: &[(Uuid, serde_json::Value)],
+        admin: Option<crate::repos::edge_signature::PlanMemberAdminAct>,
+        any_state: bool,
+    ) -> Result<Vec<(EdgeRow, bool)>, DbError> {
         use sqlx::Acquire;
         let mut tx = conn.begin().await?;
-        lock_executes_target(&mut tx, "executes", "claim", step_claim_id).await?;
-        // VISIBILITY-EXEMPT: dedup probe inside a WRITE path (in-force rows), as
-        // `create_if_absent_conn`'s; the definer asks it again.
-        #[allow(clippy::type_complexity)]
-        let existing: Option<(
+        let probe = if any_state {
+            "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (retracted rows included).\n\
+             SELECT e.id, e.properties, e.valid_from, e.valid_to \
+               FROM edges e \
+              WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = 'executes' \
+              ORDER BY e.created_at, e.id \
+              LIMIT 1"
+                .to_string()
+        } else {
+            format!(
+                "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (in-force rows).\n\
+                 SELECT e.id, e.properties, e.valid_from, e.valid_to \
+                   FROM edges e \
+                  WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = 'executes' \
+                    AND {EDGE_IN_FORCE} \
+                  ORDER BY e.created_at, e.id \
+                  LIMIT 1"
+            )
+        };
+        let row_of = |target: Uuid,
+                      (id, properties, valid_from, valid_to): (
             Uuid,
             serde_json::Value,
             Option<chrono::DateTime<chrono::Utc>>,
             Option<chrono::DateTime<chrono::Utc>>,
-        )> = sqlx::query_as(&format!(
-            "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (in-force rows).\n\
-             SELECT e.id, e.properties, e.valid_from, e.valid_to \
-               FROM edges e \
-              WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = 'executes' \
-                AND {EDGE_IN_FORCE} \
-              LIMIT 1"
-        ))
-        .bind(workflow_id)
-        .bind(step_claim_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let row = match existing {
-            Some((id, properties, valid_from, valid_to)) => Some((
-                EdgeRow {
-                    id,
-                    source_id: workflow_id,
-                    source_type: "workflow".to_string(),
-                    target_id: step_claim_id,
-                    target_type: "claim".to_string(),
-                    relationship: "executes".to_string(),
-                    properties,
-                    valid_from,
-                    valid_to,
-                },
-                false,
-            )),
-            None => {
-                let a = new_attestation(
-                    workflow_id,
-                    "workflow",
-                    step_claim_id,
-                    "claim",
-                    "executes",
-                    properties,
-                    None,
-                );
-                crate::repos::edge_signature::insert_plan_member_by_definer_conn(
-                    &mut tx, key, a, admin,
-                )
-                .await?
-                .map(|r| (r, true))
-            }
+        )| EdgeRow {
+            id,
+            source_id: workflow_id,
+            source_type: "workflow".to_string(),
+            target_id: target,
+            target_type: "claim".to_string(),
+            relationship: "executes".to_string(),
+            properties,
+            valid_from,
+            valid_to,
         };
-        let row = match row {
-            Some(r) => r,
-            // The definer's own dedup found an edge the probe above did not
-            // (one written since): read it back.
-            None => {
-                let (id, properties, valid_from, valid_to): (
-                    Uuid,
-                    serde_json::Value,
-                    Option<chrono::DateTime<chrono::Utc>>,
-                    Option<chrono::DateTime<chrono::Utc>>,
-                ) = sqlx::query_as(&format!(
-                    "-- VISIBILITY-EXEMPT: dedup read-back inside a WRITE path (in-force rows).\n\
-                     SELECT e.id, e.properties, e.valid_from, e.valid_to \
-                       FROM edges e \
-                      WHERE e.source_id = $1 AND e.target_id = $2 \
-                        AND e.relationship = 'executes' AND {EDGE_IN_FORCE} \
-                      LIMIT 1"
-                ))
+        let mut out: Vec<Option<(EdgeRow, bool)>> = Vec::with_capacity(members.len());
+        let mut to_write = Vec::new();
+        for (target, properties) in members {
+            lock_executes_target(&mut tx, "executes", "claim", *target).await?;
+            #[allow(clippy::type_complexity)]
+            let existing: Option<(
+                Uuid,
+                serde_json::Value,
+                Option<chrono::DateTime<chrono::Utc>>,
+                Option<chrono::DateTime<chrono::Utc>>,
+            )> = sqlx::query_as(&probe)
                 .bind(workflow_id)
-                .bind(step_claim_id)
-                .fetch_one(&mut *tx)
+                .bind(*target)
+                .fetch_optional(&mut *tx)
                 .await?;
-                (
-                    EdgeRow {
-                        id,
-                        source_id: workflow_id,
-                        source_type: "workflow".to_string(),
-                        target_id: step_claim_id,
-                        target_type: "claim".to_string(),
-                        relationship: "executes".to_string(),
-                        properties,
-                        valid_from,
-                        valid_to,
-                    },
-                    false,
-                )
+            match existing {
+                Some(r) => out.push(Some((row_of(*target, r), false))),
+                None => {
+                    out.push(None);
+                    to_write.push(new_attestation(
+                        workflow_id,
+                        "workflow",
+                        *target,
+                        "claim",
+                        "executes",
+                        properties.clone(),
+                        None,
+                    ));
+                }
             }
-        };
+        }
+        let written = crate::repos::edge_signature::insert_plan_members_by_definer_conn(
+            &mut tx,
+            key,
+            workflow_id,
+            to_write,
+            admin,
+            any_state,
+        )
+        .await?;
+        let mut result = Vec::with_capacity(members.len());
+        for ((target, _), slot) in members.iter().zip(out) {
+            if let Some(hit) = slot {
+                result.push(hit);
+            } else if let Some(row) = written.iter().find(|r| r.target_id == *target) {
+                result.push((row.clone(), true));
+            } else {
+                // The definer's own dedup found an edge the probe above did
+                // not (one written since): read it back.
+                let r = sqlx::query_as(&probe)
+                    .bind(workflow_id)
+                    .bind(*target)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                result.push((row_of(*target, r), false));
+            }
+        }
         tx.commit().await?;
-        Ok(row)
+        Ok(result)
     }
 
     /// [`Self::create_if_absent_including_retracted_conn`] on a pool.

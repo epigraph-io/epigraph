@@ -4210,9 +4210,12 @@ async fn execute_admitted_ingest<'s>(
     ApiError,
 > {
     let mut admitted: Option<Uuid> = None;
+    // The audited admin act migration 413's plan membership definer re-checks
+    // when the caller was admitted over the existing row through the admin arm.
+    let mut admin_act: Option<epigraph_db::repos::PlanMemberAdminAct> = None;
     let result = loop {
         match epigraph_ingest_executor::execute_workflow_ingest_plan_in_group(
-            &mut tx, key, plan, extraction, viewer, declared, admitted,
+            &mut tx, key, plan, extraction, viewer, declared, admitted, admin_act,
         )
         .await
         {
@@ -4243,6 +4246,17 @@ async fn execute_admitted_ingest<'s>(
                     decision.grants.push((existing, grant));
                 }
                 admitted = Some(existing);
+                admin_act = auth
+                    .filter(|_| {
+                        decision
+                            .grants
+                            .iter()
+                            .any(|(a, g)| *a == existing && g.is_admin())
+                    })
+                    .map(|a| epigraph_db::repos::PlanMemberAdminAct {
+                        client_id: a.client_id,
+                        token_jti: a.jti,
+                    });
             }
             other => break other.map_err(workflow_ingest_error)?,
         }

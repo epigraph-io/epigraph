@@ -109,6 +109,7 @@ const CALLS: &[&str] = &[
     // (`add_step` when the caller does not write the plan's group): a signed
     // twin taking the transport's key.
     "EdgeRepository::create_plan_member_by_definer_signed_conn(",
+    "EdgeRepository::create_plan_members_by_definer_signed_conn(",
 ];
 
 /// SQL entry points that INSERT an edge with an attestation the CALLER binds
@@ -367,7 +368,7 @@ const DB_REGISTER: &[DbSite] = &[
     // A public plan's `executes` edge for `add_step` when the caller does not
     // write the plan's group (operator ruling 2026-12-06, option 1): the
     // attestation is computed by the caller's transport key and bound as
-    // passed (`edge_signature::insert_plan_member_by_definer_conn`, Signed).
+    // passed (`edge_signature::insert_plan_members_by_definer_conn`, Signed).
     DbSite {
         migration: "413_add_plan_member_definer.sql",
         function: "epigraph_add_plan_member",
@@ -646,7 +647,7 @@ const REGISTER: &[Site] = &[
     // the digest and the v1 signature computed here, bound by the definer.
     site(
         "crates/epigraph-db/src/repos/edge_signature.rs",
-        "insert_plan_member_by_definer_conn",
+        "insert_plan_members_by_definer_conn",
         1,
         Signed,
     ),
@@ -686,7 +687,9 @@ const REGISTER: &[Site] = &[
     site(
         "crates/epigraph-ingest-executor/src/workflow.rs",
         "execute_plan",
-        3,
+        // 3 + the plan's `executes` edges through migration 413's definer
+        // (an existing public row in a group the caller does not write).
+        4,
         Signed,
     ),
     site(

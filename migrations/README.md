@@ -6636,33 +6636,41 @@ the commit that closes it. No block is open.
 - **413**: `add_plan_member_definer` (backlog 0239f852; operator ruling 2026-12-06, option 1:
   "delegates write executes edges only through the workflow tools, via a SECURITY DEFINER function
   that checks live workflow authority and stamps the plan's group"). `epigraph_add_plan_member(
-  p_workflow, p_step, p_properties, p_id, p_created_at, p_digest, p_signature, p_signer,
-  p_admin_client, p_admin_jti)`, SECURITY DEFINER on `pg_catalog, pg_temp`, owned by
-  `epigraph_maintenance`, EXECUTE revoked from PUBLIC and granted to `epigraph_app`. `add_step` (MCP
-  and HTTP) writes a PUBLIC plan's `executes` edge through it ONLY when the caller does not write the
-  plan's group (since 409 the edge is that group's); otherwise the ordinary INSERT is unchanged. In
-  order: an elevated session is refused (`WFO01`); ADMISSION, re-checked in the database, by the
-  workflow gate's arms: the row's recorded submitter, the submitter's operator
-  (`epigraph_operator_of_author`), a delegate whose acting link (`epigraph_operator_actor`, after
-  107's link lock in shared mode) names either, a writer of the row's owner group (stamp and live
-  membership), or, with `p_admin_client`, 237's admin-definer predicate (an active client record
-  bound to the principal granting `claims:admin`); otherwise `WFO07` (42501); 370's `edge_write`
-  scope once armed; SHAPE (`WFO08`, 22023): the public head of its lineage in a real group, an
-  existing public claim, properties keyed only `level` / `plan_index`, the attestation all or
-  none; the INSERT binds `visibility = 'public'` and the plan's group, and a stored row that is
-  not exactly that is refused `WFO09` (42501, loud); one `workflows.plan_member_write`
-  `security_events` row names the arm. The edge is attested at INSERT by the transport's key
-  (ruling R-50): the digest and signature are computed in Rust
-  (`edge_signature::insert_plan_member_by_definer_conn`, behind
-  `EdgeRepository::create_plan_member_by_definer_signed_conn` and its in-force dedup probe) and
-  bound as passed; `edge_writer_signing_ratchet` registers the function `CallerAttested`. The
-  generic edge tools never call it. Pinned by `epigraph-db/tests/workflow_add_plan_member_413.rs`
-  (application role, each arm admitted and stamped with a verifying attestation; every caller
-  without live authority refused `WFO07` with nothing written; the shape refusals; one write per
-  membership) and, through the tools, `epigraph-api/tests/workflow_delegate_authority.rs` and
-  `workflow_pin_read_contract.rs`. Undo: `docs/runbooks/413-undo.sql` (roll the binary back first;
-  drops the function; edges it wrote stay their plan groups'). **Deploy order:** migrate, then the
-  binary. **Applied to throwaway databases only, NOT to any deployed database.**
+  p_workflow, p_steps, p_properties, p_ids, p_created_at, p_digests, p_signatures, p_signer,
+  p_admin_client, p_admin_jti, p_any_state)`, SECURITY DEFINER on `pg_catalog, pg_temp`, owned by
+  `epigraph_maintenance`, EXECUTE revoked from PUBLIC and granted to `epigraph_app`; it writes a
+  plan's `executes` members in ONE call. Two callers, each ONLY for an edge from a PUBLIC plan in a
+  real group the session's row security would refuse (since 409 the edge is that group's) into a
+  public claim: `add_step` (MCP and HTTP, one member) and the workflow ingest's walk over an
+  existing row (the refill of a planless row; every such member in one call, any-state dedup).
+  Every other edge, a `variant_of` included, keeps the ordinary INSERT. In order: an elevated
+  session is refused (`WFO01`); ADMISSION, re-checked in the database, by the workflow gate's
+  arms: the row's recorded submitter, the submitter's operator (`epigraph_operator_of_author`), a
+  delegate whose acting link (`epigraph_operator_actor`, after 107's link lock in shared mode)
+  names either, a writer of the row's owner group (stamp and live membership), or, with
+  `p_admin_client`, 237's admin-definer predicate (an active client record bound to the principal
+  granting `claims:admin`); otherwise `WFO07` (42501); 370's `edge_write` scope once armed (its
+  `AGS01` reaches the caller as written); SHAPE (`WFO08`, 22023): a public row in a real group that
+  is the head of its lineage or has no `executes` edge in force (a planless row; one call carries
+  its whole refill), existing public claims named once, properties keyed only `level` /
+  `plan_index`, the attestation all or none; each INSERT binds `visibility = 'public'` and the
+  plan's group, and a stored row that is not exactly that is refused `WFO09` (42501, loud); one
+  `workflows.plan_member_write` `security_events` row per edge names the arm. The edges are
+  attested at INSERT by the transport's key (ruling R-50): the digests and signatures are computed
+  in Rust (`edge_signature::insert_plan_members_by_definer_conn`, behind
+  `EdgeRepository::create_plan_members_by_definer_signed_conn` and its dedup probe) and bound as
+  passed; `edge_writer_signing_ratchet` registers the function `CallerAttested`. A definer refusal
+  is the caller's coded authority refusal (`PlanMemberRefused`: HTTP 403, MCP a denial), never a
+  500. The generic edge tools never call it. Pinned by
+  `epigraph-db/tests/workflow_add_plan_member_413.rs` (application role, each arm admitted and
+  stamped with a verifying attestation; every caller without live authority refused `WFO07` with
+  nothing written; the shape refusals; one write per membership; a planless older generation
+  refilled once, then frozen) and, through the tools, `epigraph-api/tests/workflow_delegate_authority.rs`
+  (including `AGS01` with scopes armed) and `workflow_pin_read_contract.rs` (the operator's and
+  its delegate's refill of a planless public row). Undo: `docs/runbooks/413-undo.sql` (roll the
+  binary back first; drops the function; edges it wrote stay their plan groups'). **Deploy
+  order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
+  database.**
 
 ## `-- no-transaction` migrations
 

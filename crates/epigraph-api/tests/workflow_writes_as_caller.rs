@@ -1259,6 +1259,7 @@ async fn a_membership_ended_after_the_viewer_resolved_is_refused_live(pool: PgPo
         &stale,
         Some(epigraph_core::TenancyDecl::group(w.alpha)),
         None,
+        None,
     )
     .await;
     assert!(
@@ -1278,7 +1279,7 @@ async fn a_membership_ended_after_the_viewer_resolved_is_refused_live(pool: PgPo
         .await
         .expect("stamp from the stale viewer");
     let out = epigraph_ingest_executor::execute_workflow_ingest_plan_in_group(
-        &mut tx, None, &plan, &x, &stale, None, None,
+        &mut tx, None, &plan, &x, &stale, None, None, None,
     )
     .await
     .expect("an undeclared ingest still lands");

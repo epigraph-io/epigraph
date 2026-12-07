@@ -4210,13 +4210,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_retire_plan_members(uuid, uuid[])",
         true,
     ),
-    // 413: MCP and REST `add_step` call it on the request DSN for a public
-    // plan in a group the caller does not write; without the grant every such
-    // step (the submitter's operator, a delegate, the admin arm) is 42501.
+    // 413: MCP and REST `add_step`, and the workflow ingest's refill of an
+    // existing public row, call it on the request DSN for a public plan in a
+    // group the caller does not write; without the grant every such write
+    // (the submitter's operator, a delegate, the admin arm) is 42501.
     (
         "epigraph_add_plan_member",
-        "public.epigraph_add_plan_member(uuid, uuid, jsonb, uuid, timestamp with time zone, \
-         bytea, bytea, uuid, uuid, uuid)",
+        "public.epigraph_add_plan_member(uuid, uuid[], jsonb[], uuid[], \
+         timestamp with time zone[], bytea[], bytea[], uuid, uuid, uuid, boolean)",
         true,
     ),
     // 255: setting a paper's licence is a maintenance act; an app grant

@@ -1930,3 +1930,148 @@ async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_ow
         }
     }
 }
+
+/// The `workflows.plan_member_write` arms of migration 413's definer about
+/// `wf` written by `acting` (harness read).
+async fn definer_arms(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT details->>'arm' FROM security_events \
+          WHERE event_type = 'workflows.plan_member_write' \
+            AND details->>'workflow_id' = $1::text AND details->>'acting_agent' = $2::text \
+          ORDER BY created_at, id",
+    )
+    .bind(wf)
+    .bind(acting)
+    .fetch_all(pool)
+    .await
+    .expect("definer audit rows")
+}
+
+/// A public row of the curator's, in the curator's own group, whose plan was
+/// lost (the row an earlier ingest left behind): its `executes` edges deleted
+/// on the harness session. Returns the row.
+async fn planless_public_row(
+    api: &Api,
+    pool: &PgPool,
+    curator_t: &str,
+    group: Uuid,
+    name: &str,
+) -> Uuid {
+    api.ingest(curator_t, &public_in(small_extraction(name, 2), group))
+        .await;
+    let wf: Uuid = sqlx::query_scalar("SELECT id FROM workflows WHERE canonical_name = $1")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .expect("the row");
+    sqlx::query("DELETE FROM edges WHERE source_id = $1 AND relationship = 'executes'")
+        .bind(wf)
+        .execute(pool)
+        .await
+        .expect("strip the plan");
+    wf
+}
+
+/// Ruling 2026-12-06 option 1, the planless refill: a re-ingest of the
+/// submitter's PLANLESS public row, in the submitter's own group, by the
+/// submitter's OPERATOR (REST) and by the operator's live-linked stdio agent
+/// (a delegate), neither of which writes that group. The plan's `executes`
+/// edges are the plan group's (409), so they go through migration 413's
+/// definer: the plan is attached, every edge public and owned by the
+/// submitter's group, and each audited with the arm that admitted it. An
+/// outsider is refused by the gate (403); an undeclared stdio signer, which
+/// the stdio gate's residual arm admits, is refused by the definer with the
+/// coded authority refusal, not a 500. Nothing is written by either refusal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_operator_and_its_delegate_refill_a_planless_public_row_through_the_definer(
+    pool: PgPool,
+) {
+    let (o1, og1) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
+    let (o2, _og2) = fixture::seed_human_operator(&pool, "workflow-plan-o2").await;
+    let (curator, curator_own) =
+        fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let api = Api::prod_shaped(&pool).await;
+    let curator_t = token(curator, WRITE_SCOPES);
+    let by_operator = "acme-planless-operator";
+    let by_delegate = "acme-planless-delegate";
+    let by_outsiders = "acme-planless-outsiders";
+    let op_wf = planless_public_row(&api, &pool, &curator_t, curator_own, by_operator).await;
+    let dl_wf = planless_public_row(&api, &pool, &curator_t, curator_own, by_delegate).await;
+    let out_wf = planless_public_row(&api, &pool, &curator_t, curator_own, by_outsiders).await;
+    link_as_maintenance(&pool, curator, o1)
+        .await
+        .expect("link the curator to its operator");
+    let od_server = mcp_server(&pool, 0x6E).await;
+    let od = stdio_agent(&pool, &od_server, 0x6E).await;
+    link_as_maintenance(&pool, od, o1)
+        .await
+        .expect("link the operator's stdio agent");
+    assert_ne!(
+        og1, curator_own,
+        "PREMISE: the operator's group is not the plan's"
+    );
+
+    // The operator over REST.
+    let (s, b) = api
+        .post(
+            "/api/v1/workflows/ingest",
+            &token(o1, WRITE_SCOPES),
+            &small_extraction(by_operator, 2),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the operator refills the planless row: {b}"
+    );
+    // Its delegate on stdio.
+    stdio_ingest(&od_server, &small_extraction(by_delegate, 2))
+        .await
+        .expect("the operator's stdio agent refills the planless row");
+    for (wf, acting, arm) in [(op_wf, o1, "operator"), (dl_wf, od, "delegate")] {
+        let edges = edges_from(&pool, wf).await;
+        let executes: Vec<_> = edges.iter().filter(|(r, _, _)| r == "executes").collect();
+        assert!(
+            !executes.is_empty(),
+            "{arm}: the plan is attached: {edges:?}"
+        );
+        for (_, visibility, owner) in &executes {
+            assert_eq!(
+                (visibility.as_str(), *owner),
+                ("public", curator_own),
+                "{arm}: owned by the plan's group, not the caller's"
+            );
+        }
+        assert_eq!(
+            definer_arms(&pool, wf, acting).await,
+            vec![arm.to_string(); executes.len()],
+            "{arm}: each executes edge was written by the definer and audited with its arm"
+        );
+    }
+
+    // An outsider (no link, no membership): the gate refuses it, 403.
+    let before = edges_from(&pool, out_wf).await;
+    let (s, b) = api
+        .post(
+            "/api/v1/workflows/ingest",
+            &token(o2, WRITE_SCOPES),
+            &small_extraction(by_outsiders, 2),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.to_string().contains("was submitted by agent"), "{b}");
+    // An undeclared stdio signer: the stdio gate's residual arm admits it, and
+    // the definer refuses it with the coded authority refusal.
+    let undeclared = mcp_server(&pool, 0x6F)
+        .await
+        .with_generated_signer_identity();
+    stdio_agent(&pool, &undeclared, 0x6F).await;
+    let refused = stdio_ingest(&undeclared, &small_extraction(by_outsiders, 2))
+        .await
+        .expect_err("the definer refuses an agent with no workflow authority");
+    assert!(
+        refused.contains("the database found no live workflow authority"),
+        "the coded refusal, not an internal error: {refused}"
+    );
+    assert_eq!(edges_from(&pool, out_wf).await, before, "nothing written");
+}
