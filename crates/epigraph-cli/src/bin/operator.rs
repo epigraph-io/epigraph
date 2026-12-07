@@ -3218,6 +3218,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             statement_timeout: statement_timeout.clone(),
         };
         hash_agent_duplicates::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
     // type-retirements' options, likewise refused before any connection.
     let type_retirements_opts = if let Command::TypeRetirements {
         apply,
