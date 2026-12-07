@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+
+{% block title %}Docket item {{ short }} · {{ ctx.product_name() }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ ctx.static_url("entities.css") }}">
+<link rel="stylesheet" href="{{ ctx.static_url("rulings.css") }}">
+{%- endblock %}
+
+{% block content %}
+{%- match detail %}
+{%- when Degraded::Available { data } %}
+<header class="entity-head">
+  <p class="entity-kind"><a href="{{ docket_url }}">Rulings docket</a> · item <span class="mono">{{ short }}</span></p>
+  <h1 class="claim-text"><a href="{{ data.claim_url }}">{{ data.content }}</a></h1>
+  <p class="small muted"><span class="status-badge status-badge--{{ data.status.class }}">{{ data.status.word }}</span>
+    {%- for l in data.labels %} <span class="label-chip">{{ l }}</span>{% endfor %}
+    · filed {{ data.created }}
+    {%- if let Some(a) = data.author %} by <a class="mono" href="{{ a.url }}">{{ a.short }}</a>{% endif %}
+  </p>
+  {% include "rulings/readonly.html" %}
+</header>
+
+<section class="section" aria-labelledby="dossier-title">
+  <h2 id="dossier-title" class="section__title">Dossier</h2>
+  {%- if let Some(d) = data.dossier %}
+  <p class="dossier__question">{{ d.question }}</p>
+  {%- if !d.background.is_empty() %}
+  <p class="dossier__background">{{ d.background }}</p>
+  {%- endif %}
+  {%- if !d.options.is_empty() %}
+  <div class="table-scroll">
+  <table class="dossier-options">
+    <caption class="visually-hidden">Options</caption>
+    <thead><tr><th scope="col">Option</th><th scope="col">Consequence</th><th scope="col">Effort</th><th scope="col">Follow-up</th></tr></thead>
+    <tbody>
+      {%- for o in d.options %}
+      <tr class="option{% if o.recommended %} option--recommended{% endif %}">
+        <th scope="row">{{ o.label }} <span class="mono small muted">{{ o.key }}</span>{% if o.recommended %} <span class="badge badge--current">recommended</span>{% endif %}</th>
+        <td>{{ o.consequence }}</td>
+        <td>{{ o.effort }}</td>
+        <td>{{ o.follow_up }}</td>
+      </tr>
+      {%- endfor %}
+    </tbody>
+  </table>
+  </div>
+  {%- endif %}
+  {%- if let Some(rec) = d.recommendation %}
+  <div class="dossier__recommendation">
+    <p>Recommended: <strong>{{ rec.option }}</strong></p>
+    {%- if !rec.rationale.is_empty() %}
+    <p class="dossier__rationale">{{ rec.rationale }}</p>
+    {%- endif %}
+  </div>
+  {%- else %}
+  <p class="small muted">No recommendation.</p>
+  {%- endif %}
+  <p class="small muted">
+    {%- if let Some(c) = d.cluster %}Conflict cluster <a class="mono" href="{{ d.clusters_url }}">{{ c }}</a>{% else %}No conflict cluster{% endif %}
+    {%- if let Some(u) = d.claim_url %} · <a href="{{ u }}">dossier claim</a>{% endif %}
+  </p>
+  {%- else %}
+  <p class="muted">No dossier is recorded for this item, or none is shared with you.</p>
+  {%- endif %}
+</section>
+
+<section class="section" aria-labelledby="ruling-title">
+  <h2 id="ruling-title" class="section__title">Current ruling</h2>
+  {%- if let Some(r) = data.current %}
+  <div class="ruling ruling--current">
+    <p><strong>{{ r.choice }}</strong></p>
+    {%- if !r.note.is_empty() %}
+    <p class="ruling__note">{{ r.note }}</p>
+    {%- endif %}
+    <p class="small muted">ruled {{ r.when }}{% if let Some(a) = r.author %} by <a class="mono" href="{{ a.url }}">{{ a.short }}</a>{% endif %} · <a href="{{ r.claim_url }}">ruling claim</a></p>
+  </div>
+  {%- else %}
+  <p class="muted">Not ruled yet.</p>
+  {%- endif %}
+</section>
+
+{%- if !data.rulings.is_empty() %}
+<section class="section" aria-labelledby="rulings-title">
+  <h2 id="rulings-title" class="section__title">Ruling history <span class="small muted">{{ data.rulings_text }}</span></h2>
+  <ol class="link-list ruling-list">
+    {%- for r in data.rulings %}
+    <li class="ruling{% if r.current %} ruling--current{% endif %}">
+      <p><strong>{{ r.choice }}</strong>{% if r.current %} <span class="badge badge--current">current</span>{% else %} <span class="badge badge--superseded">earlier</span>{% endif %}</p>
+      {%- if !r.note.is_empty() %}
+      <p class="ruling__note">{{ r.note }}</p>
+      {%- endif %}
+      <p class="small muted">ruled {{ r.when }}{% if let Some(a) = r.author %} by <a class="mono" href="{{ a.url }}">{{ a.short }}</a>{% endif %} · <a href="{{ r.claim_url }}">ruling claim</a></p>
+    </li>
+    {%- endfor %}
+  </ol>
+</section>
+{%- endif %}
+
+{%- if !data.history.is_empty() %}
+<section class="section" aria-labelledby="dossier-history-title">
+  <h2 id="dossier-history-title" class="section__title">Dossier history</h2>
+  <p class="small muted">Earlier dossiers for this item, newest first.</p>
+  <ol class="link-list">
+    {%- for h in data.history %}
+    <li>
+      <p>{{ h.question }}</p>
+      <p class="small muted">{{ h.when }} · <a href="{{ h.claim_url }}">dossier claim</a>
+        {%- if !h.options.is_empty() %} · options: {% for o in h.options %}{% if !loop.first %}, {% endif %}{{ o }}{% endfor %}{% endif %}
+        {%- if let Some(rec) = h.recommended %} · recommended {{ rec }}{% endif %}
+      </p>
+    </li>
+    {%- endfor %}
+  </ol>
+</section>
+{%- endif %}
+{%- when Degraded::Unavailable { reason } %}
+<header class="entity-head">
+  <p class="entity-kind"><a href="{{ docket_url }}">Rulings docket</a> · item <span class="mono">{{ short }}</span></p>
+</header>
+<p class="section-unavailable">{{ reason }}</p>
+{%- endmatch %}
+{%- endblock %}
