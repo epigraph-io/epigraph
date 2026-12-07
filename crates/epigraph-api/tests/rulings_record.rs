@@ -439,6 +439,13 @@ async fn unreadable_is_404_non_docket_is_400_and_the_scope_is_required(pool: PgP
     assert_eq!(status, 400, "{b}");
     let (status, b) = rule(addr, w.alice, retired, body.clone()).await;
     assert_eq!(status, 400, "{b}");
+    // The dossier route shares the gate: 404 unreadable, 400 not a docket item.
+    let dossier = json!({"group_id": w.t, "dossier": synthetic_dossier("gate")});
+    let (status, b) = put_dossier(addr, w.alice, hidden, dossier.clone()).await;
+    assert_eq!(status, 404, "dossier on an unreadable item: {b}");
+    let (status, b) = put_dossier(addr, w.alice, plain, dossier).await;
+    assert_eq!(status, 400, "dossier on a non-docket item: {b}");
+    assert_eq!(count_labelled(&pool, "ruling-dossier").await, 0);
 
     let docket = fixture::seed_public_claim(&pool, w.carol, "rul synthetic scoped").await;
     label_item(&pool, docket, &["decision"]).await;
@@ -689,4 +696,103 @@ async fn an_edge_refusal_rolls_the_ruling_back(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(edges_after, edges_before, "no edge written");
+}
+
+/// A minimal synthetic dossier body (without `item_id`), varied by `q`.
+fn synthetic_dossier(q: &str) -> Value {
+    json!({
+        "question": format!("Synthetic question {q}?"),
+        "background": "Synthetic background.",
+        "options": [{"key": "a", "label": "A", "consequence": "c", "effort": "s", "follow_up": "f"}],
+        "recommendation": null,
+        "cluster": null
+    })
+}
+
+/// A re-submit that matches a RETIRED claim of the caller's is a 409 (the
+/// read side skips retired claims, so a 200 would report a record nobody
+/// sees), for a ruling and for a dossier, and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resubmit_matching_a_retired_record_is_409(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic retire").await;
+    label_item(&pool, item, &["decision"]).await;
+    let retire = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+
+    let ruling = json!({"group_id": w.t, "choice": "a", "note": "n"});
+    let (status, b) = rule(addr, w.alice, item, ruling.clone()).await;
+    assert_eq!(status, 201, "{b}");
+    retire(id_of(&b["ruling"]["claim_id"])).await;
+    let (status, b) = rule(addr, w.alice, item, ruling).await;
+    assert_eq!(status, 409, "a retired ruling is not re-adopted: {b}");
+
+    let dossier = json!({"group_id": w.t, "dossier": synthetic_dossier("retire")});
+    let (status, b) = put_dossier(addr, w.alice, item, dossier.clone()).await;
+    assert_eq!(status, 201, "{b}");
+    retire(id_of(&b["dossier_claim_id"])).await;
+    let (status, b) = put_dossier(addr, w.alice, item, dossier).await;
+    assert_eq!(status, 409, "a retired dossier is not re-adopted: {b}");
+
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 1);
+    assert_eq!(count_labelled(&pool, "ruling-dossier").await, 1);
+    assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 1);
+    assert_eq!(count_edges(&pool, item, "relates_to").await, 1);
+}
+
+/// A re-submit into ANOTHER team than the matched claim's owner is a 409, not
+/// a 200 naming the first team's claim, and writes nothing in either team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resubmit_into_another_team_is_409(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let t2 = team(&pool, "rul-second-team").await;
+    add_member(&pool, t2, w.alice, "writer").await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic two teams").await;
+    label_item(&pool, item, &["graph_conflict"]).await;
+
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "a", "note": "n"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": t2, "choice": "a", "note": "n"}),
+    )
+    .await;
+    assert_eq!(status, 409, "the match is owned by the other team: {b}");
+
+    let d = synthetic_dossier("two teams");
+    let (status, b) =
+        put_dossier(addr, w.alice, item, json!({"group_id": w.t, "dossier": d})).await;
+    assert_eq!(status, 201, "{b}");
+    let (status, b) = put_dossier(addr, w.alice, item, json!({"group_id": t2, "dossier": d})).await;
+    assert_eq!(
+        status, 409,
+        "the dossier match is owned by the other team: {b}"
+    );
+
+    let in_t2: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE owner_group_id = $1")
+        .bind(t2)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(in_t2, 0, "nothing written into the second team");
+    assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 1);
+    assert_eq!(count_edges(&pool, item, "relates_to").await, 1);
 }

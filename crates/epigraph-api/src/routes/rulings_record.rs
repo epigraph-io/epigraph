@@ -65,7 +65,8 @@
 //! An identical re-submit by the same caller returns the existing claim with
 //! `was_created: false` (200) and rewrites nothing on it, as `POST
 //! /api/v1/claims` with `if_not_exists` does. A matched row that is not this
-//! item's ruling (or dossier) is a 409, never silently adopted.
+//! item's ruling (or dossier), that has been retired, or that another group
+//! owns than the `group_id` asked for is a 409, never silently adopted.
 
 use axum::{
     extract::{Path, State},
@@ -505,6 +506,29 @@ async fn write_record(
         .await
         .map_err(write_error("claim"))?;
     } else {
+        // A dedup hit is adopted only when it is still live and owned by the
+        // team the caller asked for; else answering it would tell the caller
+        // a record exists that the read side does not show (a retired claim)
+        // or that another team owns. 409, not a second claim: (content_hash,
+        // agent) has no unique index (migration 150) and the lookup is
+        // unordered, so a second match would make every later re-submit pick
+        // one at random.
+        if !row.is_current {
+            return Err(ApiError::Conflict {
+                reason: format!(
+                    "you already authored claim {claim_id} with this content, and it has been \
+                     retired; change the text to record it again; nothing was written"
+                ),
+            });
+        }
+        if owner_of(&mut *tx, claim_id).await? != team {
+            return Err(ApiError::Conflict {
+                reason: format!(
+                    "you already authored claim {claim_id} with this content, and it is not \
+                     owned by group {team}; nothing was written"
+                ),
+            });
+        }
         // A dedup hit is adopted only when it IS this item's record.
         let labels = ClaimRepository::get_by_id_with_labels(&mut *tx, viewer, row.id)
             .await?
