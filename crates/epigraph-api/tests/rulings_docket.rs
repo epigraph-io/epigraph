@@ -20,7 +20,7 @@
 //! * `label` filters to one docket label; a bad `status`, `label` or `after`
 //!   is a 400;
 //! * keyset paging under a status filter visits each item once, across the
-//!   list's internal scan batches;
+//!   list's internal scan batches (at least `MIN_SCAN_BATCH` items each);
 //! * conflict clusters group `graph_conflict` items by their dossier's
 //!   `cluster`, singletons keyed by the item id;
 //! * a PUBLIC claim carrying a companion label (which any `claims:write`
@@ -41,6 +41,7 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use epigraph_api::routes::create_router;
+use epigraph_api::routes::rulings_docket::MIN_SCAN_BATCH;
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::{ScopedPool, SessionGucMode};
 use http_body_util::BodyExt;
@@ -849,24 +850,37 @@ async fn walk(state: &AppState, agent: Uuid, uri: &str) -> (Vec<String>, Vec<usi
     panic!("the cursor walk did not terminate: {walked:?}");
 }
 
+/// The page lengths a walk of `total` items at `limit` should see.
+fn page_lens(total: usize, limit: usize) -> Vec<usize> {
+    let mut lens = vec![limit; total / limit];
+    if !total.is_multiple_of(limit) {
+        lens.push(total % limit);
+    }
+    lens
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_cursor_walk_visits_each_item_once_across_scan_batches(pool: PgPool) {
     let w = world(&pool).await;
-    // Twelve items; only the newest (n=11) and the second oldest (n=1) are
-    // ruled. At limit=1 the list scans 8 items a batch, so each ruled page
-    // has to read a SECOND batch: page 1 to learn whether another ruled item
-    // exists, page 2 to find n=1 at all.
+    // Two scan batches and a bit more; only the newest item and the second
+    // oldest (n=1) are ruled. At limit=1 a status-filtered list scans
+    // MIN_SCAN_BATCH items a batch, so each ruled page has to read past the
+    // FIRST batch: page 1 to learn whether another ruled item exists, page 2
+    // to find n=1 at all, in the last batch.
+    let batch = usize::try_from(MIN_SCAN_BATCH).unwrap();
+    let total = 2 * batch + 12;
+    let newest = i64::try_from(total - 1).unwrap();
     let mut seeded = Vec::new();
-    for n in 0..12 {
+    for n in 0..i64::try_from(total).unwrap() {
         let id = w.item(&pool, &["decision"], n, true).await;
-        if n == 11 || n == 1 {
+        if n == newest || n == 1 {
             w.ruling(
                 &pool,
                 Uuid::new_v4(),
                 &s(id),
                 "option-a",
-                Some(w.at(100 + n)),
-                100 + n,
+                Some(w.at(10_000 + n)),
+                10_000 + n,
                 true,
             )
             .await;
@@ -878,7 +892,7 @@ async fn the_cursor_walk_visits_each_item_once_across_scan_batches(pool: PgPool)
 
     let ruled: Vec<String> = seeded
         .iter()
-        .filter(|(n, _)| *n == 11 || *n == 1)
+        .filter(|(n, _)| *n == newest || *n == 1)
         .map(|(_, id)| s(*id))
         .collect();
     let (walked, lens) = walk(&st, w.member, &format!("{DOCKET}?status=ruled&limit=1")).await;
@@ -887,17 +901,17 @@ async fn the_cursor_walk_visits_each_item_once_across_scan_batches(pool: PgPool)
 
     let open: Vec<String> = seeded
         .iter()
-        .filter(|(n, _)| *n != 11 && *n != 1)
+        .filter(|(n, _)| *n != newest && *n != 1)
         .map(|(_, id)| s(*id))
         .collect();
-    let (walked, lens) = walk(&st, w.member, &format!("{DOCKET}?status=open&limit=3")).await;
-    assert_eq!(walked, open, "open, limit=3");
-    assert_eq!(lens, vec![3, 3, 3, 1]);
+    let (walked, lens) = walk(&st, w.member, &format!("{DOCKET}?status=open&limit=90")).await;
+    assert_eq!(walked, open, "open, limit=90");
+    assert_eq!(lens, page_lens(open.len(), 90));
 
     let all: Vec<String> = seeded.iter().map(|(_, id)| s(*id)).collect();
-    let (walked, lens) = walk(&st, w.member, &format!("{DOCKET}?status=all&limit=5")).await;
-    assert_eq!(walked, all, "all, limit=5");
-    assert_eq!(lens, vec![5, 5, 2]);
+    let (walked, lens) = walk(&st, w.member, &format!("{DOCKET}?status=all&limit=100")).await;
+    assert_eq!(walked, all, "all, limit=100");
+    assert_eq!(lens, page_lens(all.len(), 100));
 }
 
 /// The outsider reads every public item and none of the team's companions;

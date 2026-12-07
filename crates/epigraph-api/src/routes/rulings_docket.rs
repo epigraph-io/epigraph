@@ -72,9 +72,10 @@
 //! # Paging under a status filter
 //!
 //! Status is derived from the rulings the viewer reads, so it is not a column
-//! the item read can filter on. The list reads items in batches of
-//! `(limit + 1) * SCAN_FACTOR` and keeps those whose status passes, until it
-//! has one past the page or the items run out. The cursor names the last item
+//! the item read can filter on. Under a status filter the list reads items in
+//! batches of `(limit + 1) * SCAN_FACTOR`, at least [`MIN_SCAN_BATCH`], and
+//! keeps those whose status passes, until it has one past the page or the
+//! items run out; `status=all` reads `limit + 1`. The cursor names the last item
 //! RETURNED, so the next page resumes right after it.
 
 use std::collections::{BTreeMap, HashMap};
@@ -95,8 +96,14 @@ use crate::middleware::bearer::ViewerExtractor;
 use crate::routes::pagination::{Page, PageParams, DEFAULT_LIMIT, MAX_LIMIT};
 use crate::state::AppState;
 
-/// A status-filtered list reads `(limit + 1) * SCAN_FACTOR` items per batch.
+/// A status-filtered list reads `(limit + 1) * SCAN_FACTOR` items per batch,
+/// and never fewer than [`MIN_SCAN_BATCH`].
 const SCAN_FACTOR: i64 = 4;
+
+/// The smallest batch a status-filtered list reads. Without it a small
+/// `limit` over a rare status (e.g. `status=moot&limit=1`) walks the whole
+/// docket in batches of 8, two queries per batch.
+pub const MIN_SCAN_BATCH: i64 = 200;
 
 /// The cluster read's batch size.
 const CLUSTER_BATCH: i64 = 500;
@@ -414,7 +421,13 @@ pub async fn list_docket(
     let limit = q.paging.limit(DEFAULT_LIMIT, MAX_LIMIT);
     let mut after = q.paging.position()?;
     let page_len = usize::try_from(limit).unwrap_or(1);
-    let batch = (limit + 1) * SCAN_FACTOR;
+    // `all` keeps every item read, so it needs only the one-past-the-page
+    // read-ahead; a status filter reads wider batches to fill a page.
+    let batch = if status == StatusFilter::All {
+        limit + 1
+    } else {
+        ((limit + 1) * SCAN_FACTOR).max(MIN_SCAN_BATCH)
+    };
 
     let mut read = super::open_scoped_read(&state, &viewer, HANDLER).await?;
     let mut kept: Vec<(DocketItemRow, Vec<Ruling>)> = Vec::new();
