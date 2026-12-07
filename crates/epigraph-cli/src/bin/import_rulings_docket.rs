@@ -503,17 +503,20 @@ fn validate(bytes: &[u8]) -> Result<Docket, Vec<String>> {
         }
     }
 
-    let mut ruling_seen: HashMap<(Uuid, String, String), usize> = HashMap::new();
+    // Keyed as the server keys a re-submit: the ruling claim's content
+    // (`Ruling on <item_id>: <choice>. <note>`), so `choice "a. b", note "c"`
+    // and `choice "a", note "b. c"` on one item collide here as they would there.
+    let mut ruling_seen: HashMap<(Uuid, String), usize> = HashMap::new();
     for (i, v) in rulings.iter().enumerate() {
         let path = format!("rulings[{i}]");
         if let Some(row) = validate_ruling(&mut p, v, &path) {
-            let key = (row.item_id, row.choice.clone(), row.note.clone());
+            let key = (row.item_id, format!("{}. {}", row.choice, row.note));
             if let Some(first) = ruling_seen.insert(key, i) {
                 p.push(
                     &path,
                     format!(
-                        "has the item_id, choice and note of rulings[{first}]; the server \
-                         would take it for a re-submit and drop it"
+                        "has the same ruling content (item, choice and note) as \
+                         rulings[{first}]; the server would take it for a re-submit and drop it"
                     ),
                 );
             }
@@ -1013,7 +1016,7 @@ mod tests {
             "dossiers[4].options[1].key: repeats the key of options[0]",
             "rulings[1].choice: must be 1..=200",
             "rulings[2].ruled_at: is not an RFC 3339",
-            "rulings[3]: has the item_id, choice and note of rulings[0]",
+            "rulings[3]: has the same ruling content (item, choice and note) as rulings[0]",
             "rulings[4]: missing field `ruled_at`",
             "rulings[4].choice: must be 1..=200",
             "rulings[4].note: is 20001 bytes",
@@ -1027,6 +1030,27 @@ mod tests {
                 .any(|p| p.starts_with("dossiers[0]") || p.starts_with("rulings[0]")),
             "a valid row was flagged"
         );
+    }
+
+    #[test]
+    fn rulings_whose_content_strings_collide_are_refused() {
+        // Different (choice, note) pairs, one content string: `x. y. z`.
+        let mut first = ruling(A, "x. y");
+        first["note"] = Value::from("z");
+        let mut second = ruling(A, "x");
+        second["note"] = Value::from("y. z");
+        // Same pair on another item: a different content string, accepted.
+        let mut other_item = ruling(B, "x");
+        other_item["note"] = Value::from("y. z");
+        let file = serde_json::json!({
+            "dossiers": [],
+            "rulings": [first, second, other_item],
+        });
+        let problems = validate(file.to_string().as_bytes()).expect_err("invalid");
+        assert_eq!(problems.len(), 1, "only rulings[1] collides");
+        assert!(problems[0].starts_with(
+            "rulings[1]: has the same ruling content (item, choice and note) as rulings[0]"
+        ));
     }
 
     #[test]
