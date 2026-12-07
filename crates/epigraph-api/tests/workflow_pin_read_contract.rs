@@ -1979,9 +1979,11 @@ async fn planless_public_row(
 /// edges are the plan group's (413), so they go through migration 414's
 /// definer: the plan is attached, every edge public and owned by the
 /// submitter's group, and each audited with the arm that admitted it. An
-/// outsider is refused by the gate (403); an undeclared stdio signer, which
-/// the stdio gate's residual arm admits, is refused by the definer with the
-/// coded authority refusal, not a 500. Nothing is written by either refusal.
+/// outsider is refused by the gate (403); an undeclared stdio signer is
+/// refused by the stdio gate's declared-signer rule, not a 500. Nothing is
+/// written by either refusal. (The definer's own refusal of a caller without
+/// live workflow authority is pinned on the database by
+/// `workflow_add_plan_member_414`.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_operator_and_its_delegate_refill_a_planless_public_row_through_the_definer(
     pool: PgPool,
@@ -2060,18 +2062,18 @@ async fn the_operator_and_its_delegate_refill_a_planless_public_row_through_the_
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
     assert!(b.to_string().contains("was submitted by agent"), "{b}");
-    // An undeclared stdio signer: the stdio gate's residual arm admits it, and
-    // the definer refuses it with the coded authority refusal.
+    // An undeclared stdio signer: the stdio gate refuses every mutation of an
+    // existing workflow by a server with no declared signer identity.
     let undeclared = mcp_server(&pool, 0x6F)
         .await
         .with_generated_signer_identity();
     stdio_agent(&pool, &undeclared, 0x6F).await;
     let refused = stdio_ingest(&undeclared, &small_extraction(by_outsiders, 2))
         .await
-        .expect_err("the definer refuses an agent with no workflow authority");
+        .expect_err("the stdio gate refuses a server with no declared signer");
     assert!(
-        refused.contains("the database found no live workflow authority"),
-        "the coded refusal, not an internal error: {refused}"
+        refused.contains("over stdio needs a declared signer identity (--agent-key)"),
+        "the declared-signer refusal, not an internal error: {refused}"
     );
     assert_eq!(edges_from(&pool, out_wf).await, before, "nothing written");
 }
