@@ -1083,8 +1083,32 @@ async fn disarmed_every_door_writes_as_before(pool: PgPool) {
 /// statement: removing it gives the predecessor's md5 exactly, so disarmed
 /// (where the statement returns at its first line) the body does what its
 /// predecessor did.
+///
+/// At head every body still carries 370's statement exactly once (409
+/// re-states 370's publicize and keeps it). The md5 comparison is about 370's
+/// own bodies, so it runs after `docs/runbooks/409-undo.sql` has put 370's
+/// publicize back.
 #[sqlx::test(migrations = "../../migrations")]
 async fn disarmed_the_restated_bodies_are_their_predecessors(pool: PgPool) {
+    for (signature, _, fragment, _) in RESTATED {
+        let count: i32 = sqlx::query_scalar(
+            "SELECT (length(p.prosrc) - length(replace(p.prosrc, $2, ''))) / length($2) \
+               FROM pg_proc p WHERE p.oid = to_regprocedure($1)",
+        )
+        .bind(signature)
+        .bind(fragment)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{signature}: {e}"));
+        assert_eq!(
+            count, 1,
+            "{signature}: at head 370's statement appears exactly once"
+        );
+    }
+    sqlx::raw_sql(&repo_text("docs/runbooks/409-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("409's undo applies at head (409 re-states 370's publicize)");
     for (signature, predecessor, fragment, replaced) in RESTATED {
         let (count, stripped): (i32, String) = sqlx::query_as(
             "SELECT (length(p.prosrc) - length(replace(p.prosrc, $2, ''))) / length($2), \
@@ -1217,6 +1241,12 @@ async fn trigger_exists(pool: &PgPool, table: &str, name: &str) -> bool {
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_370_undo_restores_the_bodies_and_drops_the_doors(pool: PgPool) {
     let w = world(&pool).await;
+    // 409 re-states 370's publicize; its undo puts 370's body back first, so
+    // what is read below as "at 370" is 370's.
+    sqlx::raw_sql(&repo_text("docs/runbooks/409-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("409's undo applies at head");
     let mut before = Vec::new();
     for (signature, predecessor, _, _) in RESTATED {
         let at_370 = catalog(&pool, signature).await.expect("present at 370");
