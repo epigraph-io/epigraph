@@ -26,7 +26,10 @@
 //!   `moot`, `ruled` when there is a current ruling, else `open`.
 //! * **Conflict cluster**: the `graph_conflict` items grouped by their
 //!   dossier's `cluster`. An item with no dossier, or a null or blank
-//!   `cluster`, is a singleton cluster keyed by its item id.
+//!   `cluster`, is a singleton cluster keyed by its item id. Named clusters
+//!   and singletons share one key space, so a dossier whose `cluster` is
+//!   another conflict item's id joins that item's cluster (only team-visible
+//!   dossiers name a cluster, see below).
 //!
 //! Dossiers and rulings are joined to their item by the `item_id` in their
 //! properties (matched case-insensitively), not by an edge. Only claims
