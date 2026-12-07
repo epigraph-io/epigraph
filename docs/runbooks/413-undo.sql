@@ -9,13 +9,13 @@
 -- group), but its tool text reports public workflow references as owned,
 -- which below 413 they are not.
 --
--- WHAT IT DOES: re-states 284's `epigraph_edges_tenancy` body and 370's
+-- WHAT IT DOES: re-states 284's `epigraph_edges_tenancy` body and 406's
 -- `epigraph_publicize_claims` body (CREATE OR REPLACE keeps owner and ACL),
 -- then drops `epigraph_edge_source_owned(text, text)`, which nothing else
 -- names once those two bodies are back.
 --
 -- GUARD: it refuses (55000, nothing changed) unless both bodies are 413's,
--- or both already 284's / 370's (then the re-statements are no-ops), so it
+-- or both already 284's / 406's (then the re-statements are no-ops), so it
 -- never reverts a later re-statement.
 --
 -- WHAT IT LEAVES:
@@ -46,12 +46,12 @@ BEGIN
      WHERE p.oid = 'public.epigraph_edges_tenancy()'::regprocedure;
     SELECT md5(p.prosrc) INTO v_pub FROM pg_catalog.pg_proc p
      WHERE p.oid = 'public.epigraph_publicize_claims(uuid[], text)'::regprocedure;
-    IF NOT ((v_edges = '3b322c30fad11298afee0c3cd3093661' AND v_pub = 'e7f8899658a186e85644a5313be6f40a')
+    IF NOT ((v_edges = 'aab630ac54ca790bd6609a088ba5e572' AND v_pub = 'a6b211023c1fde20494d75aa92f51879')
             OR (v_edges = '83dbb7a19239ba6ec80d7b9094612e29'
-                AND v_pub = 'deba7e2e4683b737c5a6f21ce3a4bb72')) THEN
+                AND v_pub = 'b21e95d0e341c121bd0cb68a1f41311d')) THEN
         RAISE EXCEPTION '413-undo: epigraph_edges_tenancy (prosrc md5 %) and '
                         'epigraph_publicize_claims (prosrc md5 %) are neither 413''s nor '
-                        '284''s / 370''s bodies; a later migration re-stated them, undo that first',
+                        '284''s / 406''s bodies; a later migration re-stated them, undo that first',
                         v_edges, v_pub
             USING ERRCODE = '55000';
     END IF;
@@ -339,6 +339,9 @@ BEGIN
           INTO v_edges, v_ev_edges, v_decl_held
           FROM upd;
     END IF;
+
+    -- 406: the act's group papers follow their claims (section 4).
+    PERFORM public.epigraph_widen_act_papers(v_todo, v_owners, NULL, 'publicize', p_reason);
 
     -- 215 section 3: the moved claims' stored scoped folds are stale.
     DELETE FROM public.ds_combined_beliefs d WHERE d.claim_id = ANY(v_todo);

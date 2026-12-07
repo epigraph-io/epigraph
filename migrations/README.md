@@ -6791,11 +6791,11 @@ the commit that closes it. No block is open.
   `pg_catalog, pg_temp`, maintenance-owned, EXECUTE revoked from PUBLIC, granted to the maintenance
   role): `workflow` -> `claim` | `workflow`, `claim` -> `workflow`. (2) 284's `epigraph_edges_tenancy`
   re-stated with an arm ahead of 120's writer arm: such an INSERT takes the source end's group (the
-  edges policy's WITH CHECK, unchanged, then requires the session to write it). (3) 370's
-  `epigraph_publicize_claims` re-stated, its two `wg` reads by the same rule; the privatization
+  edges policy's WITH CHECK, unchanged, then requires the session to write it). (3) 406's
+  `epigraph_publicize_claims` (370's with 406's paper step) re-stated, its two `wg` reads by the same rule; the privatization
   revert (`PrivatizationRepository::recompute_boundary_meet_conn`) reads it the same way. 120's
   `epigraph_edge_writer_scope` is NOT re-stated, so 253's legacy re-own never hands a workflow-end
-  edge to a signer. Refuses (55000, nothing changed) unless both bodies are still 284's / 370's by
+  edge to a signer. Refuses (55000, nothing changed) unless both bodies are still 284's / 406's by
   `md5(prosrc)`. With it the MCP `link_hierarchical` and `link_alternative` no longer refuse a
   reference touching a non-public workflow (219's meet gives that edge the workflow's group); they
   refuse a group-private end in a group the caller cannot write, the co-owned meet row security
@@ -6832,7 +6832,7 @@ the commit that closes it. No block is open.
   `epigraph-cli/tests/operator_reown_workflow_edges.rs` (dry count with a candidate locked
   elsewhere, apply, a refused count, the reversal compared row by row) and
   `operator_reown_workflows.rs::a_keep_move_carries_its_source_owned_workflow_references`.
-  Undo: `docs/runbooks/413-undo.sql` (roll the binary back first; re-states 284's and 370's bodies
+  Undo: `docs/runbooks/413-undo.sql` (roll the binary back first; re-states 284's and 406's bodies
   and drops the predicate; source-owned edges written in between stay their groups'). **Deploy
   order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
   database.**

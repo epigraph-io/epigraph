@@ -50,7 +50,8 @@
 --      re-point of a public edge still keeps its owner (arm (u)). The edges
 --      policy's WITH CHECK is unchanged, so a session that does not write the
 --      source end's group cannot write such an edge (nothing is written).
---   3. 370's `epigraph_publicize_claims`, re-stated with its two `wg` reads
+--   3. 406's `epigraph_publicize_claims` (370's, with 406's paper step),
+--      re-stated with its two `wg` reads
 --      taking the source end's group in the predicate's scope, so a publicize
 --      that re-meets such an edge to both-public gives it to the same group.
 --      The application's privatization revert
@@ -111,10 +112,10 @@
 -- refuses non-public workflow references itself; a 413 binary on a pre-413
 -- database writes a public workflow reference world-owned. Undo (roll the
 -- binary back first): `docs/runbooks/413-undo.sql` re-states 284's trigger
--- and 370's publicize bodies and drops the predicate; edges written
+-- and 406's publicize bodies and drops the predicate; edges written
 -- source-owned in between stay their source groups' (still public).
 --
--- GUARD: re-state only over 284's trigger body and 370's publicize body (by
+-- GUARD: re-state only over 284's trigger body and 406's publicize body (by
 -- md5 of `prosrc`); a re-statement applied before this file fails it loudly
 -- (55000) instead of being silently reverted. A later file that re-states
 -- either must start from this file's body.
@@ -129,10 +130,10 @@ BEGIN
     SELECT md5(p.prosrc) INTO v_pub FROM pg_catalog.pg_proc p
      WHERE p.oid = 'public.epigraph_publicize_claims(uuid[], text)'::regprocedure;
     IF v_edges IS DISTINCT FROM '83dbb7a19239ba6ec80d7b9094612e29'
-       OR v_pub IS DISTINCT FROM 'deba7e2e4683b737c5a6f21ce3a4bb72' THEN
+       OR v_pub IS DISTINCT FROM 'b21e95d0e341c121bd0cb68a1f41311d' THEN
         RAISE EXCEPTION '413: epigraph_edges_tenancy (prosrc md5 %) or epigraph_publicize_claims '
                         '(prosrc md5 %) is not the body this file was written from (284''s, '
-                        '370''s); re-state the merged bodies in a later migration instead',
+                        '406''s); re-state the merged bodies in a later migration instead',
                         v_edges, v_pub
             USING ERRCODE = '55000';
     END IF;
@@ -234,7 +235,7 @@ END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_edges_tenancy() FROM PUBLIC;
 
 -- ===================================================================
--- 3. PUBLICIZE: 370's epigraph_publicize_claims, its `wg` reads by the rule
+-- 3. PUBLICIZE: 406's epigraph_publicize_claims, its `wg` reads by the rule
 -- ===================================================================
 CREATE OR REPLACE FUNCTION public.epigraph_publicize_claims(p_claim_ids uuid[], p_reason text)
 RETURNS TABLE (claim_id uuid, outcome text)
@@ -452,6 +453,9 @@ BEGIN
           INTO v_edges, v_ev_edges, v_decl_held
           FROM upd;
     END IF;
+
+    -- 406: the act's group papers follow their claims (section 4).
+    PERFORM public.epigraph_widen_act_papers(v_todo, v_owners, NULL, 'publicize', p_reason);
 
     -- 215 section 3: the moved claims' stored scoped folds are stale.
     DELETE FROM public.ds_combined_beliefs d WHERE d.claim_id = ANY(v_todo);

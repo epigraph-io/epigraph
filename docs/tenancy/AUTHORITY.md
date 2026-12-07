@@ -123,10 +123,9 @@ A claim INSERT passes every one of these; none widens another.
    human holds the role (`ROL01`).
 
 `claims_block_widening` refuses a group-to-public widening without `epigraph.allow_declassify`.
-Edges take their endpoints' tenancy (`edges_tenancy`); between two public ends, one with a workflow
-end (`epigraph_edge_source_owned`) is owned by its SOURCE end's group (413, ruling 2026-12-06 option
-1), an epistemic one (`epigraph_edge_writer_scope`) its writer's. A caller not writing a public plan's
-group adds its executes edge through `epigraph_add_plan_member` (414: live workflow authority).
+Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end edge
+(`epigraph_edge_source_owned`, 413) is its SOURCE end's group's, an epistemic one its writer's. A
+non-writer of a public plan's group adds its executes edge via `epigraph_add_plan_member` (414).
 
 ## 6. Instance admin, the custodian role, and elevation
 

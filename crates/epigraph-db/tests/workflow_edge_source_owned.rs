@@ -15,7 +15,7 @@
 //!   that is not 284's, so it never silently reverts a re-statement made
 //!   before it;
 //! * `docs/runbooks/413-undo.sql`, applied twice, restores 284's trigger and
-//!   370's publicize bodies and drops the predicate, and refuses over a
+//!   406's publicize bodies and drops the predicate, and refuses over a
 //!   foreign body.
 //!
 //! The MCP tool behaviour that rides on it is in
@@ -35,10 +35,10 @@ static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 const MIGRATION_413: i64 = 413;
 const WORLD: Uuid = Uuid::nil();
 
-/// `md5(prosrc)` of 284's `epigraph_edges_tenancy` and 370's
+/// `md5(prosrc)` of 284's `epigraph_edges_tenancy` and 406's
 /// `epigraph_publicize_claims`, the bodies 413 re-states.
 const BODY_284_MD5: &str = "83dbb7a19239ba6ec80d7b9094612e29";
-const BODY_370_MD5: &str = "deba7e2e4683b737c5a6f21ce3a4bb72";
+const BODY_406_MD5: &str = "b21e95d0e341c121bd0cb68a1f41311d";
 
 fn up_to(max: i64) -> Migrator {
     Migrator {
@@ -319,23 +319,23 @@ async fn a_public_workflow_edge_is_owned_by_its_source_ends_group(pool: PgPool) 
     );
 }
 
-/// The undo, run twice, puts 284's trigger and 370's publicize bodies back
+/// The undo, run twice, puts 284's trigger and 406's publicize bodies back
 /// and drops the predicate; a both-public workflow edge is then world-owned
 /// again.
 #[sqlx::test(migrations = false)]
-async fn the_413_undo_restores_284s_and_370s_bodies(pool: PgPool) {
+async fn the_413_undo_restores_284s_and_406s_bodies(pool: PgPool) {
     migrate(&pool, &up_to(MIGRATION_413 - 1)).await;
     let before = facts(&pool).await;
     assert_eq!(
         before,
-        (BODY_284_MD5.to_string(), BODY_370_MD5.to_string(), false),
-        "CALIBRATION: 284's and 370's bodies, no predicate, below 413"
+        (BODY_284_MD5.to_string(), BODY_406_MD5.to_string(), false),
+        "CALIBRATION: 284's and 406's bodies, no predicate, below 413"
     );
 
     migrate(&pool, &up_to(MIGRATION_413)).await;
     let at = facts(&pool).await;
     assert_ne!(at.0, BODY_284_MD5, "413 re-stated the trigger");
-    assert_ne!(at.1, BODY_370_MD5, "413 re-stated publicize");
+    assert_ne!(at.1, BODY_406_MD5, "413 re-stated publicize");
     assert!(at.2, "413 created the predicate");
 
     let undo = undo_sql();
@@ -348,7 +348,7 @@ async fn the_413_undo_restores_284s_and_370s_bodies(pool: PgPool) {
     assert_eq!(
         facts(&pool).await,
         before,
-        "284's and 370's bodies, no predicate"
+        "284's and 406's bodies, no predicate"
     );
 
     let (agent, group) = fixture::seed_agent_with_group(&pool, "413-undo-writer").await;
@@ -363,7 +363,7 @@ const FOREIGN_TRIGGER: &str = "CREATE OR REPLACE FUNCTION public.epigraph_edges_
      RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp \
      AS $$ BEGIN RETURN NEW; END $$";
 
-/// The undo refuses over a body that is neither 413's nor 284's / 370's, and
+/// The undo refuses over a body that is neither 413's nor 284's / 406's, and
 /// changes nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_413_undo_refuses_a_foreign_body(pool: PgPool) {

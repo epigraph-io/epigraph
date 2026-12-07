@@ -536,9 +536,12 @@ const FRAGMENT_PUBLICIZE: &str = "    -- 406: the act's group papers follow thei
 const FRAGMENT_SHARE: &str = "    -- 406: the act's group papers follow their claims (section 4).\n    PERFORM public.epigraph_widen_act_papers(v_cls_ids, ARRAY[v_home], p_group_id, 'share',\n                                             p_reason);\n\n";
 
 /// Each re-stated act is 370's body plus exactly one statement: stripped of
-/// it, the md5 is 370's (the value 406's precondition checks).
-#[sqlx::test(migrations = "../../migrations")]
+/// it, the md5 is 370's (the value 406's precondition checks). On a database
+/// migrated through 412: 413 re-states publicize again (the source-owned edge
+/// rule, over this body), and its own test pins that body.
+#[sqlx::test(migrations = false)]
 async fn the_restated_acts_are_370s_bodies_plus_one_statement(pool: PgPool) {
+    migrate(&pool, &up_to(412)).await;
     for (signature, fragment, md5_370) in [
         (
             "public.epigraph_publicize_claims(uuid[], text)",
