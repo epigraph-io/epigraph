@@ -14,7 +14,9 @@
 //! * the oracle answers a workflow's own tuple, and keeps 070's owner and ACL;
 //! * the write-time stamp (`epigraph_edges_tenancy`, 120) meets a group plan's
 //!   `executes` / `variant_of` edge with the plan, and an edge between two
-//!   public endpoints stays `('public', world)` (calibration);
+//!   public endpoints with a workflow end is owned by its source end's group
+//!   (migration 409, operator ruling 2026-12-06 option 1; before 409 it was
+//!   `('public', world)`);
 //! * the claim-side cascade (`epigraph_propagate_tenancy`, arm (d)) meets an
 //!   `executes` edge with the plan's row when the claim narrows: co-owned when
 //!   the claim moves into ANOTHER group, never handed to that group alone;
@@ -197,8 +199,8 @@ async fn a_group_plans_new_edges_are_stamped_with_the_plans_group(pool: PgPool) 
     );
     assert_eq!(
         edge_tenancy(&pool, public_executes).await,
-        public_world(),
-        "CALIBRATION: a public plan's edge onto a public step stays structural, ('public', world)"
+        ("public".to_string(), g, None),
+        "a public plan's edge onto a public step is its source end's group's, ('public', g) (migration 409)"
     );
 }
 
