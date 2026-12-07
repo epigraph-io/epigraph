@@ -689,6 +689,15 @@ pub fn read_ordered(
                 p.display()
             );
         }
+        if super::workflow_edges::is_manifest_file(p) {
+            bail!(
+                "{} is a reown-workflow-edges manifest; reverse it with \
+                 `epigraph-operator reverse-workflow-edges --manifest {} --operator <uuid>` (it \
+                 records edge owners, not a reown run's row tenancy)",
+                p.display(),
+                p.display()
+            );
+        }
         let m = if allow_truncated_tail {
             manifest::read_tolerating_truncated_tail(p)?
         } else {

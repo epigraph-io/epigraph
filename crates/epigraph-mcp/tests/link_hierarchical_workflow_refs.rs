@@ -353,42 +353,62 @@ async fn own_viewer(server: &epigraph_mcp::EpiGraphMcpFull) -> epigraph_db::visi
         .expect("stdio viewer")
 }
 
-/// `epigraph_node_tenancy` treats a workflow endpoint as public, so a
-/// `depends_on` or `invokes` touching a group-private workflow would be
-/// stored as a PUBLIC edge naming that workflow to every reader. Both are
-/// refused with nothing written, even for the workflow's own submitter, and
-/// the private workflow stays unnamed by any edge.
+/// The tenancy of the in-force `relationship` edge `source -> target`.
+async fn edge_tenancy(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+) -> (String, Uuid) {
+    sqlx::query_as(
+        "SELECT visibility::text, owner_group_id FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = $3 \
+            AND valid_to IS NULL",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("the {relationship} edge: {e}"))
+}
+
+/// Since migration 219 an edge meets a workflow end with its own row, so a
+/// `depends_on` or `invokes` touching a group-private workflow of the
+/// caller's own group is that group's edge, never a public one (backlog
+/// 0239f852 lifted the refusal written when a workflow end was met as
+/// public). Each is admitted and stored no wider than the private workflow.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_reference_to_a_group_private_workflow_is_refused(pool: PgPool) {
+async fn a_reference_to_an_own_group_private_workflow_takes_its_tenancy(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let viewer = own_viewer(&server).await;
     let public = store(&server, &["call the private workflow"]).await;
     let private = store(&server, &["private step"]).await;
+    // A second public workflow, so the private source's depends_on closes no
+    // cycle with the first.
+    let other = store(&server, &["another public workflow"]).await;
     let (_, step) = step_claim(&pool, public, "call the private workflow").await;
-    sqlx::query("UPDATE workflows SET visibility = 'group' WHERE id = $1")
-        .bind(private)
-        .execute(&pool)
-        .await
-        .expect("make the workflow group-private in its owner group");
+    let (owner,): (Uuid,) = sqlx::query_as(
+        "UPDATE workflows SET visibility = 'group' WHERE id = $1 RETURNING owner_group_id",
+    )
+    .bind(private)
+    .fetch_one(&pool)
+    .await
+    .expect("make the workflow group-private in its owner group");
 
     for (s, st, t, tt, rel) in [
         (public, "workflow", private, "workflow", "depends_on"),
-        (private, "workflow", public, "workflow", "depends_on"),
+        (private, "workflow", other, "workflow", "depends_on"),
         (public, "workflow", private, "workflow", "invokes"),
         (step, "claim", private, "workflow", "invokes"),
     ] {
-        let err = do_link_hierarchical(&server, &viewer, link(s, st, t, tt, rel), None)
+        do_link_hierarchical(&server, &viewer, link(s, st, t, tt, rel), None)
             .await
-            .expect_err("a reference touching a group-private workflow is refused");
-        assert!(
-            err.message.contains("is not public"),
-            "{rel} {st} -> {tt}: {}",
-            err.message
-        );
+            .unwrap_or_else(|e| panic!("{rel} {st} -> {tt} is admitted: {}", e.message));
         assert_eq!(
-            in_force(&pool, s, t, rel).await,
-            0,
-            "{rel}: nothing written"
+            edge_tenancy(&pool, s, t, rel).await,
+            ("group".to_string(), owner),
+            "{rel} {st} -> {tt}: the private workflow's group owns the edge"
         );
     }
     let naming: i64 = sqlx::query_scalar(
@@ -400,7 +420,7 @@ async fn a_reference_to_a_group_private_workflow_is_refused(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .expect("count public edges naming the private workflow");
-    assert_eq!(naming, 0);
+    assert_eq!(naming, 0, "no public edge names the private workflow");
 }
 
 /// A step claim's `invokes` is its workflow's reference, so it takes the
@@ -551,13 +571,12 @@ async fn executes_refuses_adopting_another_agents_claim(pool: PgPool) {
     assert!(executing.is_empty(), "the foreign claim gained no executor");
 }
 
-/// From a non-public workflow, the `executes` edge takes the claim's tenancy
-/// (a workflow endpoint has none in the edges trigger), so a public target
-/// would name the private plan in a public edge. Refused until the claim
-/// carries the plan's own tenancy, then admitted, and the stored edge is no
-/// wider than the plan.
+/// From a non-public workflow, the `executes` edge takes the plan's tenancy
+/// (migration 219 meets the workflow end with its row), so a public step of
+/// the caller's own is admitted without first narrowing the claim, and the
+/// stored edge is no wider than the plan (backlog 0239f852).
 #[sqlx::test(migrations = "../../migrations")]
-async fn executes_from_a_private_workflow_needs_the_plans_tenancy(pool: PgPool) {
+async fn executes_from_a_private_workflow_takes_the_plans_tenancy(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let viewer = own_viewer(&server).await;
     let private = store(&server, &["private step"]).await;
@@ -570,24 +589,13 @@ async fn executes_from_a_private_workflow_needs_the_plans_tenancy(pool: PgPool) 
     .fetch_one(&pool)
     .await
     .expect("make the workflow group-private in its owner group");
-
-    let err = do_link_hierarchical(
-        &server,
-        &viewer,
-        link(private, "workflow", step, "claim", "executes"),
-        None,
-    )
-    .await
-    .expect_err("a private plan's executes to a public claim is refused");
-    assert!(err.message.contains("is not public"), "{}", err.message);
-    assert_eq!(in_force(&pool, private, step, "executes").await, 0);
-
-    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+    let claim_vis: String = sqlx::query_scalar("SELECT visibility::text FROM claims WHERE id = $1")
         .bind(step)
-        .bind(plan_owner)
-        .execute(&pool)
+        .fetch_one(&pool)
         .await
-        .expect("give the claim the plan's tenancy");
+        .expect("the step's visibility");
+    assert_eq!(claim_vis, "public", "CALIBRATION: the step claim is public");
+
     do_link_hierarchical(
         &server,
         &viewer,
@@ -595,18 +603,12 @@ async fn executes_from_a_private_workflow_needs_the_plans_tenancy(pool: PgPool) 
         None,
     )
     .await
-    .expect("a claim with the plan's tenancy is admitted");
-    let (vis, owner): (String, Uuid) = sqlx::query_as(
-        "SELECT visibility::text, owner_group_id FROM edges \
-          WHERE source_id = $1 AND target_id = $2 AND relationship = 'executes' \
-            AND valid_to IS NULL",
-    )
-    .bind(private)
-    .bind(step)
-    .fetch_one(&pool)
-    .await
-    .expect("the edge");
-    assert_eq!((vis.as_str(), owner), ("group", plan_owner));
+    .expect("a private plan's executes onto its own public step is admitted");
+    assert_eq!(
+        edge_tenancy(&pool, private, step, "executes").await,
+        ("group".to_string(), plan_owner),
+        "the edge takes the plan's tenancy, not the public claim's"
+    );
 }
 
 /// The executes target of `workflow` at plan `level` (a thesis is level 0, a

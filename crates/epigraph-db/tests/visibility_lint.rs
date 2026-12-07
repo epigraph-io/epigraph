@@ -3318,6 +3318,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "group_membership.rs",
+        "session_admits_group_write_conn",
+        "READ of NO table: `epigraph_bypass() OR $1 = ANY(epigraph_writable_groups())` over the \
+         caller's own connection, the predicate `edges_tenancy`'s WITH CHECK applies to a row \
+         owned by the group (the session login and the stamped GUC). There is no FROM for a \
+         viewer marker; the question is what the connection carries, as for \
+         session_can_write_group_conn.",
+    ),
+    (
+        "group_membership.rs",
         "session_can_write_group_conn",
         "READ of NO table: it evaluates `$1 = ANY(epigraph_writable_groups())` over the \
          caller's stamped connection, i.e. the `epigraph.writable_group_ids` GUC (migration 067), \
@@ -3537,6 +3546,44 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "edge_signature.rs",
         "insert_attested_conn",
         "WRITE. The attested edge INSERT (ruling R-50) every signed edge twin runs: one INSERT carrying content_hash, the v1 edge signature and signer_id, re-made once over the stored row if the database rewrote a column; nothing to filter, and the INSERT is authorised by edges_tenancy's WITH CHECK.",
+    ),
+    (
+        "edge_signature.rs",
+        "insert_plan_members_by_definer_conn",
+        "WRITE through migration 414's SECURITY DEFINER `epigraph_add_plan_member`: one public plan `executes` edge, attested at INSERT (the digest and v1 signature computed here, bound by the definer), re-made once over the stored row if the database rewrote a column. The definer re-checks the session principal's live workflow authority and stamps the plan's group; it returns only the row it wrote, so there is no read for a viewer to filter.",
+    ),
+    (
+        "edge.rs",
+        "retract_by_id",
+        "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key, on the caller's \
+         stamped connection (the MCP `delete_edge` tool, the HTTP DELETE route), after \
+         `refuse_public_plan_executes`. Authority is edges_tenancy on that connection: its USING \
+         decides whether the row is reachable at all (an unreachable edge is `false`, i.e. not \
+         found), and its WITH CHECK decides whether it may be kept.",
+    ),
+    (
+        "edge.rs",
+        "update_valid_to_and_properties",
+        "WRITE. One `UPDATE edges` by primary key, on the caller's stamped connection (`patch_edge`, \
+         the HTTP PATCH route), after `refuse_public_plan_executes`. edges_tenancy on that \
+         connection authorises the row; an unreachable edge is `DbError::NotFound`.",
+    ),
+    (
+        "edge.rs",
+        "refuse_public_plan_executes",
+        "WRITE GUARD (backlog 526f35fd). Reads one `edges` row by primary key, joined to its source \
+         `workflows` row, on the caller's own stamped connection, before the generic patch or \
+         retraction: refuses (WEX01) a public `executes` edge of a public plan. The read is bounded \
+         by the caller's own row security and answers a refusal, not data.",
+    ),
+    (
+        "edge.rs",
+        "create_plan_members_by_definer_signed_conn",
+        "WRITE PATH. A public plan's `executes` edges, in one migration 414 definer call, for `add_step` and the workflow ingest's refill of an existing row when the caller does not write the plan's group: per member the same VISIBILITY-EXEMPT dedup probe the edge primitives run inside a write (in force, or in any state for the ingest), then the definer write; the edges are public, so the probe reads nothing the caller could not.",
+    ),    (
+        "edge.rs",
+        "create_plan_member_by_definer_signed_conn",
+        "WRITE PATH. `add_step`'s public plan `executes` edge for a caller that does not write the plan's group (migration 414): the same VISIBILITY-EXEMPT in-force dedup probe the edge primitives run inside a write (it must see an existing edge whoever asks, or the get half becomes a duplicate create), then the definer write; the edge is public, so the probe reads nothing the caller could not.",
     ),
     // Atlas P3a (migration 197): the operator layout build's writes.
     (
@@ -4850,23 +4897,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          transaction just created or fetched; the edge's authority was decided by the \
          statement that produced its id, and `edges_tenancy` on the stamped connection still \
          backstops the read.",
-    ),
-    (
-        "edge.rs",
-        "retract_by_id",
-        "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key. Widened from \
-         `&PgPool` so the MCP `delete_edge` tool runs it on an author-stamped transaction. \
-         Authority is edges_tenancy on that connection: its USING decides whether the row is \
-         reachable at all (an unreachable edge is `false`, i.e. not found), and its WITH CHECK \
-         decides whether it may be kept. SCOPE: executor only; the SQL is unchanged.",
-    ),
-    (
-        "edge.rs",
-        "update_valid_to_and_properties",
-        "WRITE. One `UPDATE edges` by primary key. Widened from `&PgPool` for the same reason as \
-         retract_by_id, for `patch_edge`. edges_tenancy on the stamped connection authorises the \
-         row; an unreachable edge is `DbError::NotFound`. SCOPE: executor only; the SQL is \
-         unchanged.",
     ),
     (
         "frame.rs",

@@ -494,7 +494,7 @@ pub async fn execute_workflow_ingest_plan(
     plan: &IngestPlan,
     extraction: &WorkflowExtraction,
 ) -> Result<WorkflowIngestExecutionResult, IngestExecutorError> {
-    execute_plan(conn, key, plan, extraction, None, None, None).await
+    execute_plan(conn, key, plan, extraction, None, None, None, None).await
 }
 
 /// Execute a workflow ingest plan AS THE CALLER: every row the walk creates
@@ -551,6 +551,19 @@ pub async fn execute_workflow_ingest_plan(
 /// `key` attests every edge the walk INSERTS (see `execute_plan`): the entry
 /// point's own key, never the caller's.
 ///
+/// # A public plan in a group the caller does not write
+///
+/// The plan's `executes` edges from an existing PUBLIC row (a planless row
+/// the walk refills) into public claims are the plan group's (migration 413),
+/// so when the caller's row security would refuse an edge in that group they
+/// go through migration 414's definer, in one call, with the any-state dedup,
+/// which re-checks the caller's live workflow authority and stamps the plan's
+/// group (operator ruling 2026-12-06, option 1). `admin` is the audited
+/// `claims:admin` act when the entry point admitted the caller over the row
+/// through its admin arm (`None` otherwise); the definer re-checks it. A
+/// refusal there is [`IngestExecutorError::PlanMemberRefused`]. No other edge
+/// goes through it: a `variant_of` from such a row stays an ordinary INSERT.
+///
 /// # Errors
 /// As [`execute_workflow_ingest_plan`], plus
 /// [`IngestExecutorError::CallerUnidentified`] for a viewer with no principal,
@@ -558,6 +571,7 @@ pub async fn execute_workflow_ingest_plan(
 /// [`IngestExecutorError::InheritedGroupNotWritable`],
 /// [`IngestExecutorError::ReusedClaimOutsideCallerGroups`] and
 /// [`IngestExecutorError::ExistingWorkflowNeedsAuthority`].
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_workflow_ingest_plan_in_group(
     conn: &mut sqlx::PgConnection,
     key: Option<EdgeSigningKey<'_>>,
@@ -566,6 +580,7 @@ pub async fn execute_workflow_ingest_plan_in_group(
     caller: &epigraph_db::visibility::Viewer,
     declared: Option<epigraph_core::TenancyDecl>,
     admitted: Option<Uuid>,
+    admin: Option<epigraph_db::repos::PlanMemberAdminAct>,
 ) -> Result<WorkflowIngestExecutionResult, IngestExecutorError> {
     // The attempt runs inside a savepoint, so a stop at an existing row the
     // caller has not been admitted over leaves nothing this call wrote (a
@@ -582,6 +597,7 @@ pub async fn execute_workflow_ingest_plan_in_group(
         Some(caller),
         declared,
         admitted,
+        admin,
     )
     .await;
     match &out {
@@ -748,6 +764,7 @@ pub fn refuse_malformed_workflow_plan(
 /// key (the MCP server's, the API's), never the caller's. With `None` they are
 /// written unsigned; a dedup hit writes nothing onto the existing row.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn execute_plan(
     conn: &mut sqlx::PgConnection,
     key: Option<EdgeSigningKey<'_>>,
@@ -756,6 +773,7 @@ async fn execute_plan(
     caller: Option<&epigraph_db::visibility::Viewer>,
     declared: Option<epigraph_core::TenancyDecl>,
     admitted: Option<Uuid>,
+    admin: Option<epigraph_db::repos::PlanMemberAdminAct>,
 ) -> Result<WorkflowIngestExecutionResult, IngestExecutorError> {
     // WHO WRITES: the caller's own agent when there is a caller (every
     // request path), the system agent only for the caller-less entry point.
@@ -1283,8 +1301,89 @@ async fn execute_plan(
     // timestamp. That is strictly more robust than what it replaces: a
     // `created_at` tiebreak was already fragile for two edges written inside the
     // same clock tick, which is why `c.id ASC` was there at all.
-    let mut executes_edges = 0_usize;
+    //
+    // A PUBLIC row in a real group the caller's row security would refuse an
+    // edge in (an existing row the walk refills: a new row is always in a
+    // group the caller writes): its `executes` edges into PUBLIC claims are
+    // the plan group's (migration 413), so they go through migration 414's
+    // definer, first and in one call (it admits a non-head row only while the
+    // row has no plan in force), with the any-state dedup this loop has
+    // always used. Every other `executes` edge is the ordinary INSERT below.
+    let mut definer_members: Vec<(Uuid, serde_json::Value)> = Vec::new();
+    if let Some(viewer) = caller {
+        let plan_owner = match WorkflowRepository::tenancy_of(&mut *conn, workflow_id).await? {
+            Some((visibility, owner))
+                if visibility == "public"
+                    && !owner.is_nil()
+                    && owner != Uuid::from_u128(0xdead) =>
+            {
+                Some(owner)
+            }
+            _ => None,
+        };
+        if let Some(owner) = plan_owner {
+            if !epigraph_db::GroupMembershipRepository::session_admits_group_write_conn(
+                &mut *conn, owner,
+            )
+            .await?
+            {
+                let ids: Vec<Uuid> = plan.claims.iter().map(|c| c.id).collect();
+                let public: std::collections::HashSet<Uuid> =
+                    ClaimRepository::tenancy_of_conn(&mut *conn, viewer, &ids)
+                        .await?
+                        .into_iter()
+                        .filter(|(_, v, _)| v == "public")
+                        .map(|(id, _, _)| id)
+                        .collect();
+                for (plan_index, planned) in plan.claims.iter().enumerate() {
+                    // A claim the plan names twice is one membership (the
+                    // ordinary loop's dedup keeps the first index too).
+                    if public.contains(&planned.id)
+                        && !definer_members.iter().any(|(id, _)| *id == planned.id)
+                    {
+                        definer_members.push((
+                            planned.id,
+                            serde_json::json!({
+                                "level": planned.level,
+                                "plan_index": plan_index,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !definer_members.is_empty() {
+        EdgeRepository::create_plan_members_by_definer_signed_conn(
+            &mut *conn,
+            key,
+            workflow_id,
+            &definer_members,
+            admin,
+            true,
+        )
+        .await
+        .map_err(|e| {
+            let refused = matches!(&e, epigraph_db::DbError::QueryFailed { source }
+                if source.as_database_error().and_then(|d| d.code()).as_deref()
+                    == Some("42501"))
+                && !e.is_agent_scope_refusal();
+            if refused {
+                IngestExecutorError::PlanMemberRefused {
+                    canonical_name: canonical_name.to_string(),
+                    generation,
+                    caller: author_id,
+                }
+            } else {
+                IngestExecutorError::Repository(e)
+            }
+        })?;
+    }
+    let mut executes_edges = definer_members.len();
     for (plan_index, planned) in plan.claims.iter().enumerate() {
+        if definer_members.iter().any(|(id, _)| *id == planned.id) {
+            continue;
+        }
         let (_row, _was_created) =
             EdgeRepository::create_if_absent_including_retracted_signed_conn(
                 &mut *conn,

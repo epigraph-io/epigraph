@@ -1920,7 +1920,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::embed_opt_out_any",
             "WorkflowRepository::step_lineage_executors",
             "audit_api_admin_workflow_write",
-            "epigraph_ingest_executor::add_step",
+            "epigraph_ingest_executor::add_step_as",
             "record_api_authorship",
             "record_api_caller_workflow_write",
         ],

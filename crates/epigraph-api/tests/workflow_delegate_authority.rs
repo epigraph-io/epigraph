@@ -588,6 +588,23 @@ async fn caller_writes(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<CallerWrite
     .expect("provenance rows")
 }
 
+/// The arms of migration 414's `workflows.plan_member_write` rows about
+/// `wf` written by `acting`: one per `executes` edge the plan membership
+/// definer wrote for a caller that does not write the plan's group.
+async fn definer_arms(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT details->>'arm' FROM security_events \
+          WHERE event_type = 'workflows.plan_member_write' \
+            AND details->>'workflow_id' = $1::text AND details->>'acting_agent' = $2::text \
+          ORDER BY created_at, id",
+    )
+    .bind(wf)
+    .bind(acting)
+    .fetch_all(pool)
+    .await
+    .expect("definer audit rows")
+}
+
 /// The number of `workflows.admin_write` rows about `wf`.
 async fn admin_writes(pool: &PgPool, wf: Uuid) -> i64 {
     sqlx::query_scalar(
@@ -973,6 +990,14 @@ async fn a_live_delegate_of_the_submitter_writes_its_public_workflow(pool: PgPoo
         "the stdio write is recorded: {transports:?}"
     );
     assert_eq!(admin_writes(&pool, w.pub_wf).await, 0, "no admin arm ran");
+    // The delegate does not write `t`, which owns the plan's `executes`
+    // edges (413): each went through migration 414's definer, which
+    // re-checked the live delegation itself.
+    assert_eq!(
+        definer_arms(&pool, w.pub_wf, w.d).await,
+        vec!["delegate", "delegate", "delegate"],
+        "every executes edge was written by the plan membership definer"
+    );
 }
 
 /// Where the owner-group writer arm would ALSO admit (the submitter's own
@@ -1036,6 +1061,186 @@ async fn a_delegate_write_is_recorded_as_delegate_not_as_an_owner_group_write(po
     assert_eq!(
         arms, expected,
         "every write is recorded as the delegate's, naming the submitter"
+    );
+}
+
+/// A REST request with any method and an optional JSON body.
+async fn call(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let body = match body {
+        Some(b) => {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(b.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = router
+        .clone()
+        .oneshot(req.body(body).expect("request"))
+        .await
+        .expect("router");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, value)
+}
+
+/// `(plan_index, valid_to IS NULL)` of an edge (harness read).
+async fn edge_index_and_live(pool: &PgPool, edge: Uuid) -> (Option<String>, bool) {
+    sqlx::query_as("SELECT properties->>'plan_index', valid_to IS NULL FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(pool)
+        .await
+        .expect("edge state")
+}
+
+/// Backlog 526f35fd (MAJOR 1 of the 0239f852 review): a LAPSED delegate
+/// cannot change a public plan's membership through the generic edge tools.
+/// While its link was live, `d` added a step to the submitter's PUBLIC plan
+/// in the submitter's own group; since migration 413 the `executes` edge is
+/// that plan group's. The link is then retired, which takes `d`'s workflow
+/// authority away (the gate refuses its `delete_step`). The guard refuses its
+/// generic patch and retraction (`WEX01`, a coded `INVALID_REQUEST`), and over
+/// HTTP it refuses the submitter too, whom row security alone WOULD admit (it
+/// writes the plan's group): 403 `WEX01` for PATCH and DELETE. The submitter
+/// takes the step out with `delete_step`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lapsed_delegate_cannot_rewrite_a_public_plans_executes_edge(pool: PgPool) {
+    let w = world(&pool).await;
+    const PUB_OWN: &str = "acme-delegate-public-in-own-group";
+    Via::Rest(
+        &w.router,
+        rest_token(&w.state, Uuid::new_v4(), w.p, None, WRITE_SCOPES),
+    )
+    .ingest(&extraction(PUB_OWN, 2), public_in(w.p_g))
+    .await
+    .unwrap_or_else(|e| panic!("p ingests {PUB_OWN}: {e}"));
+    let plan = workflow_named(&pool, PUB_OWN).await;
+    let stdio = Via::McpStdio(&w.d_server);
+    let added = stdio
+        .add_step(PUB_OWN, "acme step a delegate wrote before its link ended")
+        .await
+        .expect("the live delegate adds a step to the public plan");
+    let (edge, owner, visibility): (Uuid, Uuid, String) = sqlx::query_as(
+        "SELECT id, owner_group_id, visibility::text FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'executes' \
+            AND valid_to IS NULL",
+    )
+    .bind(plan)
+    .bind(added)
+    .fetch_one(&pool)
+    .await
+    .expect("the delegate's executes edge");
+    assert_eq!(
+        (visibility.as_str(), owner),
+        ("public", w.p_g),
+        "PREMISE: a public plan's edge, owned by the plan's group (413), not the delegate's"
+    );
+    let lineage = step_lineage(&pool, added).await;
+
+    // Lapsed: the link retired AND its writer membership of the submitter's
+    // group revoked, so no arm of the gate admits `d` any more.
+    delegation::retire_link(&pool, w.d).await;
+    delegation::revoke_membership(&pool, w.d, w.p_g).await;
+    assert_eq!(
+        acting_operator(&pool, w.d).await,
+        None,
+        "PREMISE: d's delegation has lapsed"
+    );
+    let before = edge_index_and_live(&pool, edge).await;
+    assert!(before.1, "PREMISE: in force");
+
+    // The lapsed delegate over stdio: both generic tools refused WEX01.
+    let viewer = Via::mcp_viewer(&w.d_server, None)
+        .await
+        .expect("d's stdio viewer");
+    let e = epigraph_mcp::tools::edge_mutation::do_patch_edge(
+        &w.d_server,
+        &viewer,
+        epigraph_mcp::types::PatchEdgeParams {
+            edge_id: edge.to_string(),
+            valid_to: None,
+            properties: Some(json!({"plan_index": 0})),
+        },
+        None,
+    )
+    .await
+    .expect_err("a lapsed delegate does not reorder the public plan");
+    let data = e.data.clone().expect("coded data");
+    assert_eq!(data["code"], "WEX01", "{e:?}");
+    assert_eq!(data["kind"], "forbidden", "{e:?}");
+    let e = epigraph_mcp::tools::edge_mutation::do_delete_edge(
+        &w.d_server,
+        &viewer,
+        epigraph_mcp::types::DeleteEdgeParams {
+            edge_id: edge.to_string(),
+        },
+        None,
+    )
+    .await
+    .expect_err("a lapsed delegate does not retract the public plan's membership");
+    assert_eq!(
+        e.data.clone().expect("coded data")["code"],
+        "WEX01",
+        "{e:?}"
+    );
+    // Its workflow authority is gone: the gate refuses its delete_step.
+    let refused = stdio
+        .delete_step(PUB_OWN, lineage)
+        .await
+        .expect_err("the lapsed delegate's delete_step is refused at the gate");
+    assert!(refused.contains(GATE_REFUSAL), "{refused}");
+    assert_eq!(
+        edge_index_and_live(&pool, edge).await,
+        before,
+        "nothing was written"
+    );
+
+    // Over HTTP: the submitter, who writes the owner group too, is refused
+    // 403 WEX01 by the same guard on PATCH and DELETE.
+    assert!(
+        writes(&pool, w.p, owner).await,
+        "PREMISE: p writes the owner group"
+    );
+    let p_token = rest_token(&w.state, Uuid::new_v4(), w.p, None, WRITE_SCOPES);
+    let uri = format!("/api/v1/edges/{edge}");
+    let (status, body) = call(
+        &w.router,
+        Method::PATCH,
+        &uri,
+        &p_token,
+        Some(&json!({"properties": {"plan_index": 0}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("WEX01"), "{body}");
+    let (status, body) = call(&w.router, Method::DELETE, &uri, &p_token, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("WEX01"), "{body}");
+    assert_eq!(
+        edge_index_and_live(&pool, edge).await,
+        before,
+        "nothing was written"
+    );
+
+    // The submitter, under live workflow authority, takes the step out.
+    Via::Rest(&w.router, p_token)
+        .delete_step(PUB_OWN, lineage)
+        .await
+        .unwrap_or_else(|e| panic!("the submitter's delete_step: {e}"));
+    assert!(
+        !edge_index_and_live(&pool, edge).await.1,
+        "delete_step retired the executes edge"
     );
 }
 
@@ -1315,6 +1520,11 @@ async fn the_owner_group_writer_arm_is_unchanged(pool: PgPool) {
         .map(|r| r.1)
         .collect();
     assert_eq!(arms, vec!["owner_group_writer", "owner_group_writer"]);
+    assert!(
+        definer_arms(&pool, w.pub_wf, m).await.is_empty(),
+        "a writer of the plan's group writes its executes edge on its own stamp, not through \
+         migration 414's definer"
+    );
 }
 
 /// The audited admin arm is unchanged: a live `claims:admin` holder with no
@@ -1356,6 +1566,14 @@ async fn the_admin_arm_is_unchanged(pool: PgPool) {
     assert!(
         caller_writes(&pool, w.pub_wf, z).await.is_empty(),
         "an admin write records no caller-write row"
+    );
+    // `z` writes no group of the plan: each executes edge went through
+    // migration 414's definer, which re-checked the client record's live
+    // claims:admin grant (237's predicate).
+    assert_eq!(
+        definer_arms(&pool, w.pub_wf, z).await,
+        vec!["admin", "admin"],
+        "the admin's executes edges were written through the audited definer arm"
     );
 }
 
@@ -2807,4 +3025,134 @@ async fn an_http_delegate_write_completes_on_a_one_connection_pool(pool: PgPool)
         rows[0].1, "delegate",
         "admitted on the delegate arm: {rows:?}"
     );
+}
+
+/// Declare `class` for `agent` in `group`, as a maintenance session does
+/// (migration 356's verb).
+async fn declare_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &'static str) {
+    as_maintenance(pool, move |mut conn| async move {
+        sqlx::query(
+            "SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)",
+        )
+        .bind(agent)
+        .bind(group)
+        .bind(class)
+        .execute(&mut *conn)
+        .await
+        .unwrap_or_else(|e| panic!("declare {class} for {agent} in {group}: {e}"));
+        (conn, ())
+    })
+    .await;
+}
+
+/// With migration 370's agent scopes ARMED, the live delegate holds every
+/// declared scope in its own group but no `edge_write` scope in `t`, which
+/// owns `PUB`'s `executes` edges. Its add_step reaches migration 414's
+/// definer (the gate admits it as a delegate; it does not write `t`), whose
+/// scope door refuses it: the caller reads the scope refusal's own code and
+/// text (`AGS01`, the class and the group), not the definer's "no live
+/// workflow authority", on every transport (REST 403), and nothing is
+/// written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_armed_scope_refusal_in_the_plan_membership_definer_keeps_its_own_code(pool: PgPool) {
+    let w = world(&pool).await;
+    for class in ["claim_write", "edge_write", "evidence_write", "label_write"] {
+        declare_scope(&pool, w.d, w.p_g, class).await;
+    }
+    sqlx::query(
+        "UPDATE public.agent_scope_arming \
+            SET armed = true, changed_at = now(), changed_by = session_user, \
+                reason = 'plan membership definer scope test'",
+    )
+    .execute(&pool)
+    .await
+    .expect("arm the agent scopes");
+    for via in w.d_vias() {
+        let label = via.label();
+        let before = row_counts(&pool).await;
+        let err = via
+            .add_step(PUB, &format!("acme scoped step via {label}"))
+            .await
+            .expect_err("the definer's scope door refuses the delegate");
+        assert!(
+            err.contains("AGS01")
+                && err.contains("edge_write")
+                && err.contains(&w.t.to_string())
+                && !err.contains("no live workflow authority"),
+            "{label}: the scope refusal's own code and text: {err}"
+        );
+        if matches!(via, Via::Rest(..)) {
+            assert!(err.starts_with("403"), "{label}: 403: {err}");
+        }
+        assert_eq!(row_counts(&pool).await, before, "{label}: nothing written");
+    }
+    assert!(
+        definer_arms(&pool, w.pub_wf, w.d).await.is_empty(),
+        "no definer write survives"
+    );
+}
+
+/// Operator ruling 2026-12-07 (option a): the generic `POST /api/v1/edges`
+/// refuses BY NAME, with `WSE01` (403), any edge whose SOURCE is a workflow,
+/// whatever the relationship and the spelling of `workflow`. `d` (operated
+/// by `p`, who administers `t`) could write `supports` / `relates_to` from
+/// `t`'s public workflow there (migration 392's operator-team INSERT arm,
+/// measured 201); now nothing is written. The same agent's claim -> claim edge
+/// still lands, and its workflow-tool write (add_step) is unaffected.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_generic_edge_route_refuses_a_workflow_source_by_name(pool: PgPool) {
+    let w = world(&pool).await;
+    let steps = steps_of(&pool, w.pub_wf).await;
+    let dl = &w.p_delegator;
+    let d_tok = rest_token(
+        &w.state,
+        dl.delegator_client,
+        w.d,
+        Some(dl.delegator),
+        WRITE_SCOPES,
+    );
+    for (source_type, rel) in [
+        ("workflow", "supports"),
+        ("workflow", "relates_to"),
+        ("Workflow", "supports"),
+    ] {
+        let before = row_counts(&pool).await;
+        let (s, b) = post(
+            &w.router,
+            "/api/v1/edges",
+            &d_tok,
+            &json!({
+                "source_id": w.pub_wf, "source_type": source_type,
+                "target_id": steps[0], "target_type": "claim", "relationship": rel,
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{source_type} {rel}: {b}");
+        assert!(
+            b.to_string().contains("WSE01"),
+            "{source_type} {rel}: coded: {b}"
+        );
+        assert_eq!(
+            row_counts(&pool).await,
+            before,
+            "{source_type} {rel}: nothing written"
+        );
+    }
+    // The same agent's claim -> claim edge still lands.
+    let (s, b) = post(
+        &w.router,
+        "/api/v1/edges",
+        &d_tok,
+        &json!({
+            "source_id": steps[0], "source_type": "claim",
+            "target_id": steps[1], "target_type": "claim", "relationship": "supports",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "a claim -> claim edge: {b}");
+    // And its workflow-tool write is unaffected.
+    Via::Rest(&w.router, d_tok)
+        .add_step(PUB, "acme step after the generic route refused")
+        .await
+        .expect("the workflow tool still writes the plan's executes edge");
 }

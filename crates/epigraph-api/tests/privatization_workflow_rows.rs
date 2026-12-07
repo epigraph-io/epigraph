@@ -389,6 +389,11 @@ async fn workflow_edges(pool: &PgPool, workflow: Uuid) -> Vec<(Uuid, String, Uui
 /// edges once it is public again (before, the `executes` edges onto the
 /// restored claims stayed in the target group, met with the still-private
 /// row). Run on the `epigraph_maintenance` role the job connection is.
+///
+/// Since migration 413 (operator ruling 2026-12-06, option 1: an edge with a
+/// workflow end is owned by its SOURCE end's group) the plan's public edges
+/// start as `('public', owner)`, not `('public', world)`; that is the
+/// pre-apply tuple the revert must restore.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_privatized_plans_edges_follow_its_row_and_a_revert_restores_them(pool: PgPool) {
     let world = fx::World::seed(&pool).await;
@@ -421,8 +426,8 @@ async fn a_privatized_plans_edges_follow_its_row_and_a_revert_restores_them(pool
     assert!(
         before
             .iter()
-            .all(|e| (e.1.as_str(), e.2, e.3) == ("public", Uuid::nil(), None)),
-        "CALIBRATION: a public plan's edges are structural, ('public', world): {before:?}"
+            .all(|e| (e.1.as_str(), e.2, e.3) == ("public", owner, None)),
+        "CALIBRATION: a public plan's edges are its group's, ('public', owner) (migration 413): {before:?}"
     );
 
     let plan = apply(&pool, &world, &scoped, &[thesis, a]).await;

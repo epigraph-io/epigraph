@@ -6781,6 +6781,99 @@ the commit that closes it. No block is open.
   old route read `0.5 x m'` with `m'` already carrying w, so a new assessment's belief roughly
   doubles against an old one's on the same inputs. **Applied to throwaway databases only, NOT to any
   deployed database.**
+- **413**: `workflow_edges_source_owned` (backlog 0239f852; operator ruling 2026-12-06, option 1).
+  A both-public edge with a WORKFLOW end is owned by the owning group of its SOURCE end: a plan's
+  group owns its `executes`, the source workflow owns a reference between workflows (`invokes`,
+  `depends_on`, `related_to`, `alternative_of`, `variant_of`, `supersedes`), a step claim's group
+  owns its `invokes` of a workflow; the world when that end's group is the world or seed group.
+  Ownership belongs to the owning team, not the author: `writer_group_id` stays provenance only.
+  (1) `epigraph_edge_source_owned(src_type, tgt_type)`, a new IMMUTABLE SQL predicate (search path
+  `pg_catalog, pg_temp`, maintenance-owned, EXECUTE revoked from PUBLIC, granted to the maintenance
+  role): `workflow` -> `claim` | `workflow`, `claim` -> `workflow`. (2) 284's `epigraph_edges_tenancy`
+  re-stated with an arm ahead of 120's writer arm: such an INSERT takes the source end's group (the
+  edges policy's WITH CHECK, unchanged, then requires the session to write it). (3) 406's
+  `epigraph_publicize_claims` (370's with 406's paper step) re-stated, its two `wg` reads by the same rule; the privatization
+  revert (`PrivatizationRepository::recompute_boundary_meet_conn`) reads it the same way. 120's
+  `epigraph_edge_writer_scope` is NOT re-stated, so 253's legacy re-own never hands a workflow-end
+  edge to a signer. Refuses (55000, nothing changed) unless both bodies are still 284's / 406's by
+  `md5(prosrc)`. With it the MCP `link_hierarchical` and `link_alternative` no longer refuse a
+  reference touching a non-public workflow (219's meet gives that edge the workflow's group); they
+  refuse a group-private end in a group the caller cannot write, the co-owned meet row security
+  would admit included, and a public source end in a group the caller cannot write (the HTTP edges
+  route has no such check, a gap since 219). `reown-workflows` carries a moving plan's
+  source-owned workflow-end edges (its `executes`, its outgoing references, a moving step claim's
+  `invokes`) and leaves an edge whose moving row is only its target with its source.
+  **Guard (backlog 526f35fd):** `EdgeRepository::update_valid_to_and_properties` and
+  `retract_by_id` (the path the HTTP `PATCH`/`DELETE /api/v1/edges/:id` routes and the MCP
+  `patch_edge` / `delete_edge` tools share) refuse a public `executes` edge whose source is a PUBLIC
+  workflow, whoever owns it (a group-private edge stays its group's), with `WEX01`
+  (`refusal_codes::PUBLIC_PLAN_EXECUTES_REFUSED`; HTTP 403, MCP a coded `INVALID_REQUEST`), nothing
+  written; a public plan's membership changes only through `delete_step` / `add_step`.
+  **Measure** before deploy: public world-owned edges in the predicate's pairs, by relationship and
+  `writer_group_id IS NULL` (the query is in the migration header).
+  **Deploy-time step (backlog 367c0615):** after the migration, `epigraph-operator
+  reown-workflow-edges --operator <uuid>` (dry run, read-only and lock-free: that measure, and the
+  eligible edges by relationship and target group kind), then `--apply --confirm-count
+  <ELIGIBLE-EDGES> --manifest-out <file> --ruling <text> --reason <text>`: each existing world-owned
+  public edge in the predicate's pairs moves to its SOURCE end's group, in one transaction with a
+  before-image manifest and one `security_events` row; an edge with a non-public or dangling
+  endpoint, or whose source end is world- or seed-owned, is held and counted. Undo:
+  `epigraph-operator reverse-workflow-edges --manifest <file> --operator <uuid> --apply --reason
+  <text>` (compare-and-swap per edge; one moved since is held).
+  Pinned by `epigraph-db/tests/workflow_edge_source_owned.rs` (on the application role each pair
+  lands in its source end's group, not the writer's or the target's; a claim -> workflow edge from
+  a claim the writer cannot write is refused; an agent end stays world; the refusal over a foreign
+  body; the undo twice and its refusal), `writer_owned_edges.rs` (120's scope unchanged),
+  `epigraph-mcp/tests/workflow_reference_writer_owned.rs` (application role: public references and
+  `store_workflow`'s `executes` edges are the source workflow's group's; the referrer owns its
+  reference; a public plan's `executes` edges refused `WEX01` to the generic tools and taken out by
+  `delete_step`), `epigraph-api/tests/workflow_delegate_authority.rs` (a lapsed delegate refused
+  `WEX01`; a delegate passes the gate but not tenancy on a team plan it does not write),
+  `epigraph-cli/tests/operator_reown_workflow_edges.rs` (dry count with a candidate locked
+  elsewhere, apply, a refused count, the reversal compared row by row) and
+  `operator_reown_workflows.rs::a_keep_move_carries_its_source_owned_workflow_references`.
+  Undo: `docs/runbooks/413-undo.sql` (roll the binary back first; re-states 284's and 406's bodies
+  and drops the predicate; source-owned edges written in between stay their groups'). **Deploy
+  order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
+  database.**
+- **414**: `add_plan_member_definer` (backlog 0239f852; operator ruling 2026-12-06, option 1:
+  "delegates write executes edges only through the workflow tools, via a SECURITY DEFINER function
+  that checks live workflow authority and stamps the plan's group"). `epigraph_add_plan_member(
+  p_workflow, p_steps, p_properties, p_ids, p_created_at, p_digests, p_signatures, p_signer,
+  p_admin_client, p_admin_jti, p_any_state)`, SECURITY DEFINER on `pg_catalog, pg_temp`, owned by
+  `epigraph_maintenance`, EXECUTE revoked from PUBLIC and granted to `epigraph_app`; it writes a
+  plan's `executes` members in ONE call. Two callers, each ONLY for an edge from a PUBLIC plan in a
+  real group the session's row security would refuse (since 413 the edge is that group's) into a
+  public claim: `add_step` (MCP and HTTP, one member) and the workflow ingest's walk over an
+  existing row (the refill of a planless row; every such member in one call, any-state dedup).
+  Every other edge, a `variant_of` included, keeps the ordinary INSERT. In order: an elevated
+  session is refused (`WFO01`); ADMISSION, re-checked in the database, by the workflow gate's
+  arms: the row's recorded submitter, the submitter's operator (`epigraph_operator_of_author`), a
+  delegate whose acting link (`epigraph_operator_actor`, after 107's link lock in shared mode)
+  names either, a writer of the row's owner group (stamp and live membership), or, with
+  `p_admin_client`, 237's admin-definer predicate (an active client record bound to the principal
+  granting `claims:admin`); otherwise `WFO07` (42501); 370's `edge_write` scope once armed (its
+  `AGS01` reaches the caller as written); SHAPE (`WFO08`, 22023): a public row in a real group that
+  is the head of its lineage or has no `executes` edge in force (a planless row; one call carries
+  its whole refill), existing public claims named once, properties keyed only `level` /
+  `plan_index`, the attestation all or none; each INSERT binds `visibility = 'public'` and the
+  plan's group, and a stored row that is not exactly that is refused `WFO09` (42501, loud); one
+  `workflows.plan_member_write` `security_events` row per edge names the arm. The edges are
+  attested at INSERT by the transport's key (ruling R-50): the digests and signatures are computed
+  in Rust (`edge_signature::insert_plan_members_by_definer_conn`, behind
+  `EdgeRepository::create_plan_members_by_definer_signed_conn` and its dedup probe) and bound as
+  passed; `edge_writer_signing_ratchet` registers the function `CallerAttested`. A definer refusal
+  is the caller's coded authority refusal (`PlanMemberRefused`: HTTP 403, MCP a denial), never a
+  500. The generic edge tools never call it. Pinned by
+  `epigraph-db/tests/workflow_add_plan_member_414.rs` (application role, each arm admitted and
+  stamped with a verifying attestation; every caller without live authority refused `WFO07` with
+  nothing written; the shape refusals; one write per membership; a planless older generation
+  refilled once, then frozen) and, through the tools, `epigraph-api/tests/workflow_delegate_authority.rs`
+  (including `AGS01` with scopes armed) and `workflow_pin_read_contract.rs` (the operator's and
+  its delegate's refill of a planless public row). Undo: `docs/runbooks/414-undo.sql` (roll the
+  binary back first; drops the function; edges it wrote stay their plan groups'). **Deploy
+  order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
+  database.**
 
 ## `-- no-transaction` migrations
 

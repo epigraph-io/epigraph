@@ -1571,7 +1571,7 @@ async fn a_retracted_link_asserted_again_is_a_new_edge(pool: PgPool) {
         let first_owned = EdgeRepository::owned_by_session(&mut *conn, first.id)
             .await
             .expect("owned");
-        let retracted = EdgeRepository::retract_by_id(&mut *conn, first.id)
+        let retracted = EdgeRepository::retract_by_id(&mut conn, first.id)
             .await
             .expect("W retracts its own edge");
         let (again, again_created) = link_ab(&mut conn, a, b).await.expect("W links again");
@@ -1580,7 +1580,7 @@ async fn a_retracted_link_asserted_again_is_a_new_edge(pool: PgPool) {
         )
         .await
         .expect("a re-run writer's first link");
-        let rerun_retracted = EdgeRepository::retract_by_id(&mut *conn, rerun.id)
+        let rerun_retracted = EdgeRepository::retract_by_id(&mut conn, rerun.id)
             .await
             .expect("retract it");
         let (rerun_again, rerun_again_created) =
@@ -1925,6 +1925,9 @@ fn the_privatization_revert_reads_the_scope_and_the_author_record() {
     }
 }
 
+/// 120's scope, which 413 leaves as it is: an edge with a workflow end is
+/// owned by its source end's group under 413's own predicate
+/// (`epigraph_edge_source_owned`), never by its writer.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_scope_is_two_epistemic_endpoints_or_a_synthesis_source(pool: PgPool) {
     let cases = [
@@ -1939,6 +1942,8 @@ async fn the_scope_is_two_epistemic_endpoints_or_a_synthesis_source(pool: PgPool
         ("claim", "agent", false),
         ("paper", "claim", false),
         ("workflow", "claim", false),
+        ("claim", "workflow", false),
+        ("workflow", "workflow", false),
         ("trace", "claim", false),
         ("claim", "trace", false),
         ("analysis", "claim", false),

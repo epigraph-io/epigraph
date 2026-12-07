@@ -321,6 +321,146 @@ pub(crate) async fn insert_attested_conn(
     })
 }
 
+/// The audited admin act a caller admitted through the workflow gate's
+/// `claims:admin` arm passes to migration 414's plan membership definer: the
+/// token's client record and the token's id. The definer re-checks the client
+/// record's live grant (migration 111's predicate, as 237's admin definer
+/// does); the token's scope is checked by the request path, which the
+/// database cannot see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanMemberAdminAct {
+    pub client_id: Uuid,
+    pub token_jti: Uuid,
+}
+
+/// INSERT a plan's `executes` edges (`members`: `workflow -executes-> claim`
+/// attestations from [`new_attestation`], one source) through migration 414's
+/// SECURITY DEFINER `epigraph_add_plan_member`, in ONE call, ATTESTED AT
+/// INSERT (ruling R-50) as [`insert_attested_conn`] attests: each member's
+/// digest and the v1 edge signature over it by `key` are computed here and
+/// bound as the definer's `p_digests` / `p_signatures` / `p_signer`; with no
+/// key the edges are written unsigned, as the ordinary INSERT would be. The
+/// definer re-checks the session principal's live workflow authority, binds the
+/// plan's group, skips a member that already has an `executes` edge from the
+/// plan (in force, or in any state with `any_state`), and returns the stored
+/// attestation columns of each edge it wrote, which are recomputed: if the
+/// database rewrote one, the call is rolled back to its savepoint and made once
+/// more over the stored values.
+///
+/// Returns the edges written (a member the definer's dedup skipped has none).
+/// Runs inside a savepoint of `conn`'s transaction.
+///
+/// # Errors
+/// `DbError::QueryFailed` carrying the definer's refusal (`WFO01` / `WFO07`
+/// / `WFO09`, 42501; `WFO08`, 22023; `AGS01`, 42501); `DbError::InvalidData`
+/// if a stored row twice failed to recompute to the signed digest.
+pub(crate) async fn insert_plan_members_by_definer_conn(
+    conn: &mut sqlx::PgConnection,
+    key: Option<EdgeSigningKey<'_>>,
+    workflow_id: Uuid,
+    mut members: Vec<EdgeAttestation>,
+    admin: Option<PlanMemberAdminAct>,
+    any_state: bool,
+) -> Result<Vec<crate::repos::edge::EdgeRow>, DbError> {
+    use sqlx::Acquire;
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    for _attempt in 0..2 {
+        let digests = members
+            .iter()
+            .map(edge_attestation_digest)
+            .collect::<Result<Vec<_>, _>>()?;
+        let (stored_digests, signatures, signer) = match key {
+            Some(k) => (
+                Some(digests.iter().map(|d| d.to_vec()).collect::<Vec<_>>()),
+                Some(
+                    digests
+                        .iter()
+                        .map(|d| k.signer.sign_entity(SignedEntity::Edge, d).to_vec())
+                        .collect::<Vec<_>>(),
+                ),
+                Some(k.signer_id),
+            ),
+            None => (None, None, None),
+        };
+        let steps: Vec<Uuid> = members.iter().map(|m| m.target_id).collect();
+        let properties: Vec<serde_json::Value> =
+            members.iter().map(|m| m.properties.clone()).collect();
+        let ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
+        let created: Vec<DateTime<Utc>> = members.iter().map(|m| m.created_at).collect();
+        let mut sp = conn.begin().await?;
+        let rows = sqlx::query(
+            "SELECT out_step, out_id, out_properties, out_valid_from, out_valid_to, \
+                    out_created_at \
+               FROM public.epigraph_add_plan_member($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+                                                    $11)",
+        )
+        .bind(workflow_id)
+        .bind(&steps)
+        .bind(&properties)
+        .bind(&ids)
+        .bind(&created)
+        .bind(stored_digests)
+        .bind(signatures)
+        .bind(signer)
+        .bind(admin.map(|x| x.client_id))
+        .bind(admin.map(|x| x.token_jti))
+        .bind(any_state)
+        .fetch_all(&mut *sp)
+        .await?;
+        let mut written = Vec::with_capacity(rows.len());
+        let mut stored_all = Vec::with_capacity(rows.len());
+        let mut matches = true;
+        for row in &rows {
+            let step: Uuid = row.get("out_step");
+            let Some(i) = members.iter().position(|m| m.target_id == step) else {
+                return Err(DbError::InvalidData {
+                    reason: "the plan membership definer returned a step it was not given"
+                        .to_string(),
+                });
+            };
+            let stored = EdgeAttestation {
+                id: row.get("out_id"),
+                source_id: workflow_id,
+                source_type: members[i].source_type.clone(),
+                target_id: step,
+                target_type: members[i].target_type.clone(),
+                relationship: members[i].relationship.clone(),
+                properties: row.get("out_properties"),
+                valid_from: row.get("out_valid_from"),
+                created_at: row.get("out_created_at"),
+            };
+            if key.is_some() && edge_attestation_digest(&stored)? != digests[i] {
+                matches = false;
+            }
+            written.push(crate::repos::edge::EdgeRow {
+                id: stored.id,
+                source_id: stored.source_id,
+                source_type: stored.source_type.clone(),
+                target_id: stored.target_id,
+                target_type: stored.target_type.clone(),
+                relationship: stored.relationship.clone(),
+                properties: stored.properties.clone(),
+                valid_from: stored.valid_from,
+                valid_to: row.get("out_valid_to"),
+            });
+            stored_all.push(stored);
+        }
+        if matches {
+            sp.commit().await?;
+            return Ok(written);
+        }
+        sp.rollback().await?;
+        members = stored_all;
+    }
+    Err(DbError::InvalidData {
+        reason: "a plan membership edge the database stores does not recompute to the digest \
+                 signed over it; nothing was written"
+            .to_string(),
+    })
+}
+
 /// What [`EdgeSignatureRepository::sign_created_edge_conn`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeSignOutcome {

@@ -93,9 +93,10 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> McpError {
         // A denial of authority over a row (the chain edge, the step claim),
         // not a server fault and not a parameter the caller can fix: the same
         // INVALID_REQUEST `db_caller_error` gives migration 105's refusals.
-        E::ChainRewireRefused { .. } | E::StepNotWritable { .. } | E::GroupNotWritable { .. } => {
-            crate::errors::denied(e.to_string())
-        }
+        E::ChainRewireRefused { .. }
+        | E::StepNotWritable { .. }
+        | E::GroupNotWritable { .. }
+        | E::PlanMemberRefused { .. } => crate::errors::denied(e.to_string()),
         E::Executor(x) => crate::errors::executor_caller_error("executor error", x),
         // The TYPED error, never its `to_string()` (backlog 0bc4636e): a
         // designed refusal (`DbError::Refused`, a coded database message) is
@@ -191,10 +192,23 @@ pub async fn add_step(
         "add_step",
     )
     .await?;
-    let r = epigraph_ingest_executor::add_step(
+    // The audited admin arm's act, which migration 414's plan membership
+    // definer re-checks when the step's `executes` edge goes through it (a
+    // public plan in a group the caller does not write).
+    let admin_act = match (&authority, auth) {
+        (Some((_, grant)), Some(a)) if grant.is_admin() => {
+            Some(epigraph_db::repos::PlanMemberAdminAct {
+                client_id: a.client_id,
+                token_jti: a.jti,
+            })
+        }
+        _ => None,
+    };
+    let r = epigraph_ingest_executor::add_step_as(
         &mut tx,
         Some(edge_key),
         caller.agent_id(),
+        admin_act,
         &params.canonical_name,
         &params.step_text,
         params.position,

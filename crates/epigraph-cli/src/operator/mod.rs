@@ -334,6 +334,7 @@ pub mod tables;
 pub mod team_group;
 pub mod type_retirements;
 pub mod withdraw_claims;
+pub mod workflow_edges;
 pub mod workflow_submitter;
 pub mod write_scopes;
 

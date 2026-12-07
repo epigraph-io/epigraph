@@ -133,6 +133,24 @@ pub enum StepOpError {
         canonical_name: String,
         caller: Uuid,
     },
+    /// `add_step` on a PUBLIC plan whose group the caller does not write: the
+    /// plan's `executes` edge is the plan's group's (migration 413), so it is
+    /// written through migration 414's definer, which re-checks the caller's
+    /// live workflow authority in the database and refused it (`WFO07`, or
+    /// `WFO01` / `WFO09`, all 42501; an armed agent scope's `AGS01` is not
+    /// this: it stays [`StepOpError::Repo`] with its own coded text). The
+    /// workflow gate admitted the caller, so this is a gate and database
+    /// disagreeing (a link or grant that ended between the two, or a defect):
+    /// refused rather than written. Nothing is written.
+    #[error(
+        "workflow {canonical_name:?}: the database found no live workflow authority of the \
+         calling agent {caller} over it, so the step's membership edge was not written; \
+         nothing was written"
+    )]
+    PlanMemberRefused {
+        canonical_name: String,
+        caller: Uuid,
+    },
     #[error("db error: {0}")]
     Db(#[from] sqlx::Error),
     #[error("repo error: {0}")]
@@ -411,16 +429,17 @@ async fn plan_edges(
 /// `step_follows` order [`ordered_steps`] walks.
 ///
 /// * The new edge is public: `add_step` writes a public step claim, and the
-///   edge between it and the workflow is public and world-owned (migration
-///   120). An index derived from a group-private edge would tell every
+///   edge between it and the workflow is public (owned by the plan's group
+///   since migration 413; world-owned before). An index derived from a group-private edge would tell every
 ///   reader of that edge something about the private plan (its size, or a
 ///   private step's position), so a plan with any non-public `executes` edge
 ///   gets none.
 /// * An insert would have to move every `executes` edge at or past its index
-///   up by one. On an all-public plan those edges are world-owned, and no
-///   application session may update them (migration 117's owner-scoped
-///   UPDATE); taking the index without moving them would give two items one
-///   index. So an insert is never indexed.
+///   up by one. On an all-public plan those edges are world-owned (written
+///   before migration 413) or the plan group's, and the generic edge path
+///   refuses to rewrite a public plan's `executes` edge (`WEX01`); taking the
+///   index without moving them would give two items one index. So an insert
+///   is never indexed.
 ///
 /// An unindexed edge is what every `add_step` wrote before this: the frozen
 /// plan read counts it in `unindexed_edges`. Plan order does NOT depend on it:
@@ -553,6 +572,25 @@ async fn remove_follows_pair(
 /// the public container (the plan's group when `caller` writes it, else
 /// `caller`'s own group): a public plan's step stays public.
 ///
+/// # The membership edge
+///
+/// Since migration 413 a PUBLIC plan's `executes` edge is owned by the plan's
+/// group, so row security admits its INSERT only from a session that writes
+/// that group. A caller the workflow gate admits by identity (the plan's
+/// submitter, the submitter's operator, a delegate live-linked to either, the
+/// audited admin arm) need not write it (operator ruling 2026-12-06, option
+/// 1). So when the plan is public, owned by a real group, and the session's
+/// row security would refuse an edge in that group
+/// (`GroupMembershipRepository::session_admits_group_write_conn`: not a
+/// privileged session, and the stamp does not write it), the edge goes
+/// through migration 414's SECURITY
+/// DEFINER (`EdgeRepository::create_plan_member_by_definer_signed_conn`),
+/// which re-checks the caller's live workflow authority in the database and
+/// stamps the plan's group; a refusal there is
+/// [`StepOpError::PlanMemberRefused`]. Every other add writes it on the
+/// caller's own stamp, unchanged. The step claim and the chain edges are
+/// always the caller's own writes.
+///
 /// # Signed at INSERT
 ///
 /// Every edge it writes (`executes`, `decomposes_to`, the `step_follows`
@@ -563,6 +601,23 @@ pub async fn add_step(
     conn: &mut sqlx::PgConnection,
     key: Option<epigraph_db::repos::EdgeSigningKey<'_>>,
     caller: Uuid,
+    canonical_name: &str,
+    step_text: &str,
+    position: Option<u32>,
+) -> Result<AddStepResult, StepOpError> {
+    add_step_as(conn, key, caller, None, canonical_name, step_text, position).await
+}
+
+/// [`add_step`] for a caller the workflow gate admitted through its audited
+/// `claims:admin` arm: `admin` is that act (the token's client record and
+/// id), which migration 414's definer re-checks when the plan's `executes`
+/// edge goes through it (see [`add_step`], "The membership edge"). `None`
+/// for every other arm.
+pub async fn add_step_as(
+    conn: &mut sqlx::PgConnection,
+    key: Option<epigraph_db::repos::EdgeSigningKey<'_>>,
+    caller: Uuid,
+    admin: Option<epigraph_db::repos::PlanMemberAdminAct>,
     canonical_name: &str,
     step_text: &str,
     position: Option<u32>,
@@ -750,19 +805,61 @@ pub async fn add_step(
         Some(k) => serde_json::json!({"level": 2, "plan_index": k}),
         None => serde_json::json!({"level": 2}),
     };
-    epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
-        &mut *conn,
-        key,
-        workflow_id,
-        "workflow",
-        step_claim_id,
-        "claim",
-        "executes",
-        Some(executes_properties),
-        None,
-        None,
-    )
-    .await?;
+    // The membership edge of a public plan in a group the caller does not
+    // write goes through migration 414's definer ("The membership edge").
+    let definer_owner = match plan_public_owner {
+        Some(owner) if !owner.is_nil() && owner != Uuid::from_u128(0xdead) => {
+            if epigraph_db::GroupMembershipRepository::session_admits_group_write_conn(
+                &mut *conn, owner,
+            )
+            .await?
+            {
+                None
+            } else {
+                Some(owner)
+            }
+        }
+        _ => None,
+    };
+    if definer_owner.is_some() {
+        epigraph_db::EdgeRepository::create_plan_member_by_definer_signed_conn(
+            &mut *conn,
+            key,
+            workflow_id,
+            step_claim_id,
+            executes_properties,
+            admin,
+        )
+        .await
+        .map_err(|e| match &e {
+            // An armed agent scope's AGS01 keeps its own coded refusal.
+            epigraph_db::DbError::QueryFailed { source }
+                if !e.is_agent_scope_refusal()
+                    && source.as_database_error().and_then(|d| d.code()).as_deref()
+                        == Some("42501") =>
+            {
+                StepOpError::PlanMemberRefused {
+                    canonical_name: canonical_name.to_string(),
+                    caller,
+                }
+            }
+            _ => StepOpError::Repo(e),
+        })?;
+    } else {
+        epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+            &mut *conn,
+            key,
+            workflow_id,
+            "workflow",
+            step_claim_id,
+            "claim",
+            "executes",
+            Some(executes_properties),
+            None,
+            None,
+        )
+        .await?;
+    }
     epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
         &mut *conn,
         key,

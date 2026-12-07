@@ -1811,3 +1811,269 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
         "the stdio retraction set valid_to and kept the row"
     );
 }
+
+/// `(relationship, visibility, owner group)` of every edge whose SOURCE is
+/// workflow `wf` (harness read).
+async fn edges_from(pool: &PgPool, wf: Uuid) -> Vec<(String, String, Uuid)> {
+    sqlx::query_as(
+        "SELECT relationship::text, visibility::text, owner_group_id FROM edges \
+          WHERE source_id = $1 ORDER BY relationship, created_at, id",
+    )
+    .bind(wf)
+    .fetch_all(pool)
+    .await
+    .expect("edges from the workflow")
+}
+
+/// Ruling 2026-12-06 option 1, the next generation (backlog 0239f852): the
+/// submitter's OPERATOR, which does not write the plan's group, publishes the
+/// next generation of the submitter's public plan over REST, and the
+/// operator's live-linked stdio agent (a delegate: its link names the
+/// submitter's operator) the one after. Neither hits the refusal `add_step`
+/// does: a new generation is a NEW row, in a group its publisher writes (the
+/// operator's own group, `resolve_caller_owner`: it does not write the
+/// lineage's group), and every edge whose source is that row (`variant_of`
+/// to its parent, `executes` into the reused public steps) is owned by the
+/// new row's group (413: the source end). So no definer is needed here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_own_group(
+    pool: PgPool,
+) {
+    let (o1, og1) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
+    let (curator, curator_own) =
+        fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let api = Api::prod_shaped(&pool).await;
+    let name = "acme-next-generation-plan";
+    api.ingest(
+        &token(curator, WRITE_SCOPES),
+        &public_in(small_extraction(name, 2), curator_own),
+    )
+    .await;
+    link_as_maintenance(&pool, curator, o1)
+        .await
+        .expect("link the curator to its operator");
+    let od_server = mcp_server(&pool, 0x6D).await;
+    let od = stdio_agent(&pool, &od_server, 0x6D).await;
+    link_as_maintenance(&pool, od, o1)
+        .await
+        .expect("link the operator's stdio agent");
+    let o1_writes_the_plan_group: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_memberships \
+                         WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL)",
+    )
+    .bind(curator_own)
+    .bind(o1)
+    .fetch_one(&pool)
+    .await
+    .expect("membership read");
+    assert!(
+        !o1_writes_the_plan_group,
+        "PREMISE: the operator holds no membership of the plan's group"
+    );
+
+    let generation = |g: u64| {
+        let mut e = small_extraction(name, 2);
+        e["source"]["generation"] = json!(g);
+        e
+    };
+    let (s, b) = api
+        .post(
+            "/api/v1/workflows/ingest",
+            &token(o1, WRITE_SCOPES),
+            &generation(1),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the operator publishes generation 1: {b}"
+    );
+    stdio_ingest(&od_server, &generation(2))
+        .await
+        .expect("the operator's stdio agent publishes generation 2");
+
+    for g in [1, 2] {
+        let wf: Uuid = sqlx::query_scalar(
+            "SELECT id FROM workflows WHERE canonical_name = $1 AND generation = $2",
+        )
+        .bind(name)
+        .bind(g)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("generation {g}: {e}"));
+        let row: (String, Uuid) =
+            sqlx::query_as("SELECT visibility::text, owner_group_id FROM workflows WHERE id = $1")
+                .bind(wf)
+                .fetch_one(&pool)
+                .await
+                .expect("the row");
+        assert_eq!(
+            row,
+            ("public".to_string(), og1),
+            "generation {g}: public, in the operator's own group"
+        );
+        let edges = edges_from(&pool, wf).await;
+        let rels: std::collections::BTreeSet<&str> =
+            edges.iter().map(|(r, _, _)| r.as_str()).collect();
+        assert_eq!(
+            rels,
+            ["executes", "variant_of"].into_iter().collect(),
+            "generation {g}: its plan and its lineage edge were written: {edges:?}"
+        );
+        for (rel, visibility, owner) in &edges {
+            assert_eq!(
+                (visibility.as_str(), *owner),
+                ("public", og1),
+                "generation {g}: its {rel} edge is owned by the new row's group (its source \
+                 end), not the plan group {curator_own}"
+            );
+        }
+    }
+}
+
+/// The `workflows.plan_member_write` arms of migration 414's definer about
+/// `wf` written by `acting` (harness read).
+async fn definer_arms(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT details->>'arm' FROM security_events \
+          WHERE event_type = 'workflows.plan_member_write' \
+            AND details->>'workflow_id' = $1::text AND details->>'acting_agent' = $2::text \
+          ORDER BY created_at, id",
+    )
+    .bind(wf)
+    .bind(acting)
+    .fetch_all(pool)
+    .await
+    .expect("definer audit rows")
+}
+
+/// A public row of the curator's, in the curator's own group, whose plan was
+/// lost (the row an earlier ingest left behind): its `executes` edges deleted
+/// on the harness session. Returns the row.
+async fn planless_public_row(
+    api: &Api,
+    pool: &PgPool,
+    curator_t: &str,
+    group: Uuid,
+    name: &str,
+) -> Uuid {
+    api.ingest(curator_t, &public_in(small_extraction(name, 2), group))
+        .await;
+    let wf: Uuid = sqlx::query_scalar("SELECT id FROM workflows WHERE canonical_name = $1")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .expect("the row");
+    sqlx::query("DELETE FROM edges WHERE source_id = $1 AND relationship = 'executes'")
+        .bind(wf)
+        .execute(pool)
+        .await
+        .expect("strip the plan");
+    wf
+}
+
+/// Ruling 2026-12-06 option 1, the planless refill: a re-ingest of the
+/// submitter's PLANLESS public row, in the submitter's own group, by the
+/// submitter's OPERATOR (REST) and by the operator's live-linked stdio agent
+/// (a delegate), neither of which writes that group. The plan's `executes`
+/// edges are the plan group's (413), so they go through migration 414's
+/// definer: the plan is attached, every edge public and owned by the
+/// submitter's group, and each audited with the arm that admitted it. An
+/// outsider is refused by the gate (403); an undeclared stdio signer is
+/// refused by the stdio gate's declared-signer rule, not a 500. Nothing is
+/// written by either refusal. (The definer's own refusal of a caller without
+/// live workflow authority is pinned on the database by
+/// `workflow_add_plan_member_414`.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_operator_and_its_delegate_refill_a_planless_public_row_through_the_definer(
+    pool: PgPool,
+) {
+    let (o1, og1) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
+    let (o2, _og2) = fixture::seed_human_operator(&pool, "workflow-plan-o2").await;
+    let (curator, curator_own) =
+        fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let api = Api::prod_shaped(&pool).await;
+    let curator_t = token(curator, WRITE_SCOPES);
+    let by_operator = "acme-planless-operator";
+    let by_delegate = "acme-planless-delegate";
+    let by_outsiders = "acme-planless-outsiders";
+    let op_wf = planless_public_row(&api, &pool, &curator_t, curator_own, by_operator).await;
+    let dl_wf = planless_public_row(&api, &pool, &curator_t, curator_own, by_delegate).await;
+    let out_wf = planless_public_row(&api, &pool, &curator_t, curator_own, by_outsiders).await;
+    link_as_maintenance(&pool, curator, o1)
+        .await
+        .expect("link the curator to its operator");
+    let od_server = mcp_server(&pool, 0x6E).await;
+    let od = stdio_agent(&pool, &od_server, 0x6E).await;
+    link_as_maintenance(&pool, od, o1)
+        .await
+        .expect("link the operator's stdio agent");
+    assert_ne!(
+        og1, curator_own,
+        "PREMISE: the operator's group is not the plan's"
+    );
+
+    // The operator over REST.
+    let (s, b) = api
+        .post(
+            "/api/v1/workflows/ingest",
+            &token(o1, WRITE_SCOPES),
+            &small_extraction(by_operator, 2),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the operator refills the planless row: {b}"
+    );
+    // Its delegate on stdio.
+    stdio_ingest(&od_server, &small_extraction(by_delegate, 2))
+        .await
+        .expect("the operator's stdio agent refills the planless row");
+    for (wf, acting, arm) in [(op_wf, o1, "operator"), (dl_wf, od, "delegate")] {
+        let edges = edges_from(&pool, wf).await;
+        let executes: Vec<_> = edges.iter().filter(|(r, _, _)| r == "executes").collect();
+        assert!(
+            !executes.is_empty(),
+            "{arm}: the plan is attached: {edges:?}"
+        );
+        for (_, visibility, owner) in &executes {
+            assert_eq!(
+                (visibility.as_str(), *owner),
+                ("public", curator_own),
+                "{arm}: owned by the plan's group, not the caller's"
+            );
+        }
+        assert_eq!(
+            definer_arms(&pool, wf, acting).await,
+            vec![arm.to_string(); executes.len()],
+            "{arm}: each executes edge was written by the definer and audited with its arm"
+        );
+    }
+
+    // An outsider (no link, no membership): the gate refuses it, 403.
+    let before = edges_from(&pool, out_wf).await;
+    let (s, b) = api
+        .post(
+            "/api/v1/workflows/ingest",
+            &token(o2, WRITE_SCOPES),
+            &small_extraction(by_outsiders, 2),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.to_string().contains("was submitted by agent"), "{b}");
+    // An undeclared stdio signer: the stdio gate refuses every mutation of an
+    // existing workflow by a server with no declared signer identity.
+    let undeclared = mcp_server(&pool, 0x6F)
+        .await
+        .with_generated_signer_identity();
+    stdio_agent(&pool, &undeclared, 0x6F).await;
+    let refused = stdio_ingest(&undeclared, &small_extraction(by_outsiders, 2))
+        .await
+        .expect_err("the stdio gate refuses a server with no declared signer");
+    assert!(
+        refused.contains("over stdio needs a declared signer identity (--agent-key)"),
+        "the declared-signer refusal, not an internal error: {refused}"
+    );
+    assert_eq!(edges_from(&pool, out_wf).await, before, "nothing written");
+}

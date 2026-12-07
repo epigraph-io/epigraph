@@ -1735,6 +1735,30 @@ pub const RESERVED_EDGE_PROPERTIES: &[&str] = &[
     crate::repos::paper::AUTHORED_REPLACES_KEY,
 ];
 
+/// The generic edge route's refusal of an edge whose SOURCE is a workflow
+/// (`source_type` `workflow`, in any case), as `DbError::Refused` of kind
+/// authority with [`crate::refusal_codes::WORKFLOW_SOURCE_EDGE_REFUSED`]
+/// (operator ruling 2026-12-07, option a): such an edge is owned by the
+/// workflow's group (migration 413) and is written only through the workflow
+/// tools, which check the caller's authority over the workflow. `None` for any
+/// other source.
+#[must_use]
+pub fn workflow_source_edge_refusal(source_type: &str) -> Option<crate::errors::DbError> {
+    source_type
+        .trim()
+        .eq_ignore_ascii_case("workflow")
+        .then(|| crate::errors::DbError::Refused {
+            kind: crate::errors::RefusalKind::Authority,
+            message: format!(
+                "{}: an edge whose source is a workflow is written only through the workflow \
+                 tools (ingest_workflow, add_step, link_hierarchical, link_alternative), which \
+                 check the caller's authority over the workflow; POST /api/v1/edges does not \
+                 write one. Nothing was written",
+                crate::refusal_codes::WORKFLOW_SOURCE_EDGE_REFUSED
+            ),
+        })
+}
+
 /// The refusal for an application edge write whose `properties` carry a key
 /// of [`RESERVED_EDGE_PROPERTIES`], or `None` when it carries none.
 #[must_use]

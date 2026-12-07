@@ -1105,4 +1105,31 @@ impl GroupMembershipRepository {
                 .await?;
         Ok(writable)
     }
+
+    /// Whether `edges_tenancy`'s WITH CHECK admits, on this connection, a row
+    /// owned by `group_id`: a privileged session (`epigraph_bypass()`, the
+    /// maintenance or harness login), or [`Self::session_can_write_group_conn`].
+    /// `add_step` asks it to decide whether a public plan's `executes` edge
+    /// (owned by the plan's group since migration 413) needs migration 414's
+    /// definer: only a session this answers `false` for does. Migration 392's
+    /// operator-team INSERT arm is NOT asked, so an operated agent that does
+    /// not write the group itself goes through the definer, which re-checks
+    /// its workflow authority.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    #[instrument(skip(conn))]
+    pub async fn session_admits_group_write_conn(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let admits: bool = sqlx::query_scalar(
+            "SELECT public.epigraph_bypass() \
+                 OR $1 = ANY(public.epigraph_writable_groups()::uuid[])",
+        )
+        .bind(group_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(admits)
+    }
 }

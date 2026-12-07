@@ -3340,7 +3340,7 @@ pub struct DeleteStepRequest {
 fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> ApiError {
     match e {
         epigraph_ingest_executor::IngestExecutorError::Repository(db)
-            if db.is_write_authority_refusal() =>
+            if db.is_write_authority_refusal() || db.is_agent_scope_refusal() =>
         {
             ApiError::from(db)
         }
@@ -3425,12 +3425,15 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> ApiError {
         E::Invalid(msg) => ApiError::BadRequest { message: msg },
         e @ (E::ChainRewireRefused { .. }
         | E::StepNotWritable { .. }
-        | E::GroupNotWritable { .. }) => ApiError::Forbidden {
+        | E::GroupNotWritable { .. }
+        | E::PlanMemberRefused { .. }) => ApiError::Forbidden {
             reason: e.to_string(),
         },
-        E::Repo(db) if db.is_write_authority_refusal() => ApiError::from(db),
+        E::Repo(db) if db.is_write_authority_refusal() || db.is_agent_scope_refusal() => {
+            ApiError::from(db)
+        }
         E::Executor(epigraph_ingest_executor::IngestExecutorError::Repository(db))
-            if db.is_write_authority_refusal() =>
+            if db.is_write_authority_refusal() || db.is_agent_scope_refusal() =>
         {
             ApiError::from(db)
         }
@@ -4207,9 +4210,12 @@ async fn execute_admitted_ingest<'s>(
     ApiError,
 > {
     let mut admitted: Option<Uuid> = None;
+    // The audited admin act migration 414's plan membership definer re-checks
+    // when the caller was admitted over the existing row through the admin arm.
+    let mut admin_act: Option<epigraph_db::repos::PlanMemberAdminAct> = None;
     let result = loop {
         match epigraph_ingest_executor::execute_workflow_ingest_plan_in_group(
-            &mut tx, key, plan, extraction, viewer, declared, admitted,
+            &mut tx, key, plan, extraction, viewer, declared, admitted, admin_act,
         )
         .await
         {
@@ -4240,6 +4246,17 @@ async fn execute_admitted_ingest<'s>(
                     decision.grants.push((existing, grant));
                 }
                 admitted = Some(existing);
+                admin_act = auth
+                    .filter(|_| {
+                        decision
+                            .grants
+                            .iter()
+                            .any(|(a, g)| *a == existing && g.is_admin())
+                    })
+                    .map(|a| epigraph_db::repos::PlanMemberAdminAct {
+                        client_id: a.client_id,
+                        token_jti: a.jti,
+                    });
             }
             other => break other.map_err(workflow_ingest_error)?,
         }
@@ -4366,10 +4383,20 @@ pub async fn add_step(
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows/steps").await?;
     let authority =
         require_api_workflow_authority(&mut tx, &auth, &viewer, &req.canonical_name).await?;
-    let r = epigraph_ingest_executor::add_step(
+    // The audited admin arm's act, which migration 414's plan membership
+    // definer re-checks when the step's `executes` edge goes through it (a
+    // public plan in a group the caller does not write).
+    let admin_act = authority.filter(|(_, grant)| grant.is_admin()).map(|_| {
+        epigraph_db::repos::PlanMemberAdminAct {
+            client_id: auth.client_id,
+            token_jti: auth.jti,
+        }
+    });
+    let r = epigraph_ingest_executor::add_step_as(
         &mut tx,
         state.edge_signing_key(),
         author,
+        admin_act,
         &req.canonical_name,
         &req.step_text,
         req.position,

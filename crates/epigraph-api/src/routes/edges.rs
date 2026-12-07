@@ -762,6 +762,9 @@ pub struct NeighborhoodResponse {
 /// - the document ingest's own provenance (a paper's `asserts` or
 ///   `authored`, `authored` into a paper, `ingested_claim`), in any
 ///   spelling, is refused by name (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
+/// - a WORKFLOW source, in any case, is refused by name: every edge from a
+///   workflow is written only through the workflow tools
+///   (`epigraph_db::workflow_source_edge_refusal`, `WSE01`, 403)
 /// - `OPERATED_BY`, in any spelling, is refused by name: only recording an
 ///   operator link writes it (`epigraph_db::OPERATED_BY_REFUSAL`, 400)
 /// - `AUTHORED`, in any spelling but the lower-case `authored`, is refused by
@@ -790,6 +793,13 @@ pub async fn create_edge(
         });
     };
     crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    // An edge whose SOURCE is a workflow, by name and before anything is
+    // read or written (operator ruling 2026-12-07, option a): it is the
+    // workflow group's (migration 413) and only the workflow tools, which
+    // check the caller's authority over the workflow, write one (`WSE01`, 403).
+    if let Some(refusal) = epigraph_db::workflow_source_edge_refusal(&request.source_type) {
+        return Err(ApiError::from(refusal));
+    }
     if let Some(reason) = request
         .properties
         .as_ref()
@@ -1283,7 +1293,10 @@ pub async fn create_edge(
 /// RETRACTS the edge (`valid_to = now()`; the row survives). Returns 204 No
 /// Content on success, 404 when the caller cannot see the edge (or it is
 /// already retracted), and 403 `not_owner` when the caller can see it but it is
-/// another writer's or an administrative edge (migration 120, D8).
+/// another writer's or an administrative edge (migration 120, D8). A public
+/// `executes` edge of a PUBLIC workflow is refused 403 `WEX01` whoever owns it
+/// (migration 413's guard, in `EdgeRepository::retract_by_id`): a public
+/// plan's membership changes only through `delete_step`.
 #[cfg(feature = "db")]
 pub async fn delete_edge(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1303,7 +1316,7 @@ pub async fn delete_edge(
     // Stamped with the CALLER's viewer (migration 120): the edge's owner or
     // co-owner retracts it; anybody else who can read it is refused by name.
     let mut tx = state.write_as(&viewer, "delete_edge").await?;
-    let deleted = match EdgeRepository::retract_by_id(&mut *tx, id).await {
+    let deleted = match EdgeRepository::retract_by_id(&mut tx, id).await {
         Ok(deleted) => deleted,
         Err(e @ epigraph_db::DbError::WriteRefused { .. }) => {
             return Err(
@@ -1592,6 +1605,10 @@ pub async fn create_hierarchical_edge(
 /// shallow-merged via JSONB `||`: existing keys are preserved unless
 /// overwritten by the patch, new keys are added.
 ///
+/// A public `executes` edge of a PUBLIC workflow is refused 403 `WEX01` whoever owns
+/// it (migration 413's guard, in
+/// `EdgeRepository::update_valid_to_and_properties`), with nothing written.
+///
 /// Edges previously had no in-place lifecycle update path — retiring an
 /// edge required DELETE + POST, which loses audit. PATCH closes that gap.
 #[cfg(feature = "db")]
@@ -1656,7 +1673,7 @@ pub async fn patch_edge(
     // the From impl in crates/epigraph-api/src/errors.rs.
     let mut tx = state.write_as(&viewer, "patch_edge").await?;
     let updated = match EdgeRepository::update_valid_to_and_properties(
-        &mut *tx,
+        &mut tx,
         id,
         request.valid_to,
         request.properties,

@@ -105,7 +105,19 @@ const CALLS: &[&str] = &[
     // The document ingest's marked writer's primitive: one row of a fact per
     // ingest principal (`ingest_written.rs`).
     "EdgeRepository::create_if_absent_for_ingest_principal_signed_conn(",
+    // A public plan's `executes` edge through migration 414's definer
+    // (`add_step` when the caller does not write the plan's group): a signed
+    // twin taking the transport's key.
+    "EdgeRepository::create_plan_member_by_definer_signed_conn(",
+    "EdgeRepository::create_plan_members_by_definer_signed_conn(",
 ];
+
+/// SQL entry points that INSERT an edge with an attestation the CALLER binds
+/// (ruling R-50 through a definer, [`CallerAttested`]): a Rust line calling
+/// one is an edge-emitting site, like a raw `INSERT INTO edges`.
+/// Matched as a CALL with bound arguments (`name($1`), so a register or
+/// a grant naming the function's signature is not a site.
+const DEFINER_EDGE_WRITERS: &[&str] = &["epigraph_add_plan_member($1"];
 
 /// The after-the-fact signing call: one way a [`Signed`] writer attests.
 const SIGN_CALL: &str = "sign_created_edge_conn";
@@ -238,8 +250,16 @@ enum Status {
     Signed,
     /// The function does not sign, for the stated reason.
     Unsigned(&'static str),
+    /// DATABASE functions only: the function INSERTs the attestation its
+    /// CALLER computed and passed in (ruling R-50 through a definer:
+    /// `content_hash`, `signature`, `signer_id` bound from the parameters
+    /// `p_digest`, `p_signature`, `p_signer`), so the edge is signed by the
+    /// transport key of the Rust writer that calls it, itself a registered
+    /// [`Signed`] site. [`every_caller_attested_db_writer_binds_its_callers_attestation`]
+    /// reads the live body for the binding.
+    CallerAttested,
 }
-use Status::{Signed, Unsigned};
+use Status::{CallerAttested, Signed, Unsigned};
 
 struct Site {
     file: &'static str,
@@ -344,6 +364,16 @@ const DB_REGISTER: &[DbSite] = &[
         function: "epigraph_role_assignments_audit",
         count: 1,
         status: Unsigned(NO_KEY_DB_FUNCTION),
+    },
+    // A public plan's `executes` edge for `add_step` when the caller does not
+    // write the plan's group (operator ruling 2026-12-06, option 1): the
+    // attestation is computed by the caller's transport key and bound as
+    // passed (`edge_signature::insert_plan_members_by_definer_conn`, Signed).
+    DbSite {
+        migration: "414_add_plan_member_definer.sql",
+        function: "epigraph_add_plan_member",
+        count: 1,
+        status: CallerAttested,
     },
 ];
 
@@ -619,6 +649,14 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // The attested INSERT through migration 414's plan membership definer:
+    // the digest and the v1 signature computed here, bound by the definer.
+    site(
+        "crates/epigraph-db/src/repos/edge_signature.rs",
+        "insert_plan_members_by_definer_conn",
+        1,
+        Signed,
+    ),
     // The document ingest's writer of the edges a provenance read trusts
     // (`authored`, paper and agent `asserts`): the walks call it with their
     // `edge_signing_key()`, so their counts above are the edges they write
@@ -655,13 +693,15 @@ const REGISTER: &[Site] = &[
     site(
         "crates/epigraph-ingest-executor/src/workflow.rs",
         "execute_plan",
-        3,
+        // 3 + the plan's `executes` edges through migration 414's definer
+        // (an existing public row in a group the caller does not write).
+        4,
         Signed,
     ),
     site(
         "crates/epigraph-ingest-executor/src/workflow_steps.rs",
-        "add_step",
-        6,
+        "add_step_as",
+        7,
         Signed,
     ),
     // The `step_follows` bridge between a deleted step's neighbours (backlog
@@ -839,7 +879,10 @@ fn scan_source(src: &str) -> FileScan {
         let body = out.bodies.entry(func.clone()).or_default();
         body.push_str(code);
         body.push('\n');
-        if CALLS.iter().any(|c| code.contains(c)) || is_raw_insert(code) {
+        if CALLS.iter().any(|c| code.contains(c))
+            || is_raw_insert(code)
+            || DEFINER_EDGE_WRITERS.iter().any(|d| code.contains(d))
+        {
             *out.sites.entry(func).or_default() += 1;
         }
     }
@@ -1163,6 +1206,12 @@ fn check(
                         s.count
                     ));
                 }
+                if s.status == CallerAttested {
+                    problems.push(format!(
+                        "{file}::{func} is registered CallerAttested, a status only a database \
+                         function can hold: register it Signed or Unsigned"
+                    ));
+                }
                 if s.status == Signed && !signs(body) {
                     problems.push(format!(
                         "{file}::{func} is registered Signed but no longer calls {SIGN_CALL} \
@@ -1249,6 +1298,76 @@ fn every_edge_emitting_site_is_registered_with_its_signing_status() {
         UNSIGNED_SITES_HIGH_WATER,
     );
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The body of the LAST `CREATE [OR REPLACE] FUNCTION [public.]<function>`
+/// in `sql` (comments removed), or `None`.
+fn function_body_in(sql: &str, function: &str) -> Option<String> {
+    let sql = strip_sql_comments(sql);
+    let lower = sql.to_ascii_lowercase();
+    let at = ["create or replace function", "create function"]
+        .iter()
+        .flat_map(|c| {
+            [
+                format!("{c} public.{function}("),
+                format!("{c} {function}("),
+            ]
+        })
+        .collect::<Vec<_>>()
+        .iter()
+        .filter_map(|needle| lower.rfind(needle.as_str()).map(|i| i + needle.len()))
+        .max()?;
+    let (start, end, _) = dollar_body(&sql, at)?;
+    Some(sql[start..end].to_string())
+}
+
+/// Whether a database writer's body INSERTs the attestation its caller
+/// passed: the three attestation columns, each bound from its parameter.
+fn binds_callers_attestation(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    ["content_hash", "signature", "signer_id"]
+        .iter()
+        .all(|c| lower.contains(c))
+        && ["p_digest", "p_signature", "p_signer"]
+            .iter()
+            .all(|p| lower.contains(p))
+}
+
+/// A [`CallerAttested`] database writer must, in the definition the register
+/// names, bind `content_hash` / `signature` / `signer_id` from its
+/// `p_digest` / `p_signature` / `p_signer` parameters: the status says its
+/// edges carry the calling transport's attestation, and a body that stopped
+/// binding them would write unsigned edges under it. (A later migration that
+/// redefines the function already trips the register's migration key.)
+#[test]
+fn every_caller_attested_db_writer_binds_its_callers_attestation() {
+    let mut seen = 0;
+    for d in DB_REGISTER.iter().filter(|d| d.status == CallerAttested) {
+        seen += 1;
+        let path = workspace_root().join("migrations").join(d.migration);
+        let sql = std::fs::read_to_string(&path).expect("read the registered migration");
+        let body = function_body_in(&sql, d.function)
+            .unwrap_or_else(|| panic!("{}: no definition of {}", d.migration, d.function));
+        assert!(
+            binds_callers_attestation(&body),
+            "{}::{} is registered CallerAttested but its body does not bind content_hash, \
+             signature and signer_id from p_digest, p_signature and p_signer",
+            d.migration,
+            d.function
+        );
+    }
+    assert!(seen > 0, "the CallerAttested register is not vacuous");
+    // And the check is not vacuous: a body that inserts no attestation fails.
+    let unsigned = "CREATE OR REPLACE FUNCTION public.f() RETURNS void LANGUAGE sql AS $$ \
+                    INSERT INTO public.edges (id, source_id) VALUES (p_id, p_src) $$;";
+    assert!(!binds_callers_attestation(
+        &function_body_in(unsigned, "f").expect("the synthetic body")
+    ));
+    let signed = "CREATE FUNCTION f() RETURNS void AS $b$ INSERT INTO edges (content_hash, \
+                  signature, signer_id) VALUES (p_digest, p_signature, p_signer) $b$;";
+    assert!(binds_callers_attestation(
+        &function_body_in(signed, "f").expect("the synthetic body")
+    ));
 }
 
 /// The rules themselves, on a synthetic register (so each has a committed

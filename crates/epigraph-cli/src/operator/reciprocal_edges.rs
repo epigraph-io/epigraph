@@ -1104,7 +1104,7 @@ async fn apply_batch<'c>(
             continue;
         }
         for e in &d.retract {
-            if !EdgeRepository::retract_by_id(&mut *tx, e.id)
+            if !EdgeRepository::retract_by_id(&mut tx, e.id)
                 .await
                 .with_context(|| format!("retracting edge {}", e.id))?
             {

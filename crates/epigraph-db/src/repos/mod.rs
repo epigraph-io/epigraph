@@ -184,14 +184,14 @@ pub use authored_by::{
 pub use challenge::{ChallengeRepository, ChallengeRow, GapChallengeRow};
 pub use claim::{
     carries_dedup_identity_key, is_telemetry_shaped, reserved_edge_property_refusal,
-    AdminClaimAction, AdminClaimWrite, AdminToken, BeliefBoundedClaimHit, BeliefSort,
-    BetaTrackInput, ClaimBeliefColumns, ClaimDispute, ClaimEmbeddingHit, ClaimListFilter,
-    ClaimNeighbor, ClaimPairDistance, ClaimRepository, ClaimSortField, ClaimSortOrder,
-    ConsolidateEdgeMigration, ConsolidateMode, ConsolidateResult, CreatedWindow, DedupRepair,
-    DedupReversal, DedupRevert, DuplicateProvenance, EdgeTenancy, EmbeddingSeedScope,
-    EvolveStepResult, FlatPage, FlatRanking, FrameClaimBeliefHit, GraphExpansionHit,
-    GroundedNeighbor, HybridCandidates, HybridHit, HybridPage, LabelFamilyRow, LabelQuery,
-    LevelAndSourceType, LineageHead, MarkedDuplicateRow, MarkedDuplicates, MovedBba,
+    workflow_source_edge_refusal, AdminClaimAction, AdminClaimWrite, AdminToken,
+    BeliefBoundedClaimHit, BeliefSort, BetaTrackInput, ClaimBeliefColumns, ClaimDispute,
+    ClaimEmbeddingHit, ClaimListFilter, ClaimNeighbor, ClaimPairDistance, ClaimRepository,
+    ClaimSortField, ClaimSortOrder, ConsolidateEdgeMigration, ConsolidateMode, ConsolidateResult,
+    CreatedWindow, DedupRepair, DedupReversal, DedupRevert, DuplicateProvenance, EdgeTenancy,
+    EmbeddingSeedScope, EvolveStepResult, FlatPage, FlatRanking, FrameClaimBeliefHit,
+    GraphExpansionHit, GroundedNeighbor, HybridCandidates, HybridHit, HybridPage, LabelFamilyRow,
+    LabelQuery, LevelAndSourceType, LineageHead, MarkedDuplicateRow, MarkedDuplicates, MovedBba,
     NearestClaimHit, PatchClaimDiff, PatchClaimInput, PromotionStanding, SemanticFlatPage,
     SemanticSelectedClaim, SortDirection, SupersedeActor, SupersedeEdgeMigration, SupersedeTool,
     SweepCandidate, UnmarkedDuplicate, CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES,
@@ -339,6 +339,7 @@ pub use edge_encryption::{EdgeEncryptionRepository, EdgeEncryptionRow};
 pub use edge_signature::{
     edge_attestation_canonical_json, edge_attestation_digest, EdgeAttestation, EdgeSignOutcome,
     EdgeSignatureCheck, EdgeSignatureRepository, EdgeSigningCoverage, EdgeSigningKey,
+    PlanMemberAdminAct,
 };
 pub use evidence_encryption::{EvidenceEncryptionRepository, EvidenceEncryptionRow};
 pub use group::{GroupRepository, GroupRow};

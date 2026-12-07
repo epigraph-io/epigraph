@@ -19,7 +19,7 @@ privileged role's reach comes from policy ARMS (section 3), not an attribute.
 |---|---|
 | the migrating login (`<migrator>`) | Provisioned by the deployment, not by a migration. Owns most tables and the invoker helpers. |
 | `epigraph_app` | The application DSN (`epigraph-api`, `epigraph-mcp`). Meets every policy, including the elevation arms (section 6). |
-| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 322 of the 328 SECURITY DEFINER functions. |
+| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 323 of the 329 SECURITY DEFINER functions. |
 | `epigraph_seed` | Test and seeding harnesses only. An explicit member (a superuser alone does not count, migration 216) may insert an undeclared row, which the require-tenancy triggers then stamp into the seed group instead of refusing; `epigraph_session_is_seed()` is the check. |
 | `epigraph_identity_attestor` | The host's agent-identity registrar (161). Its one privilege is EXECUTE on `epigraph_register_agent_identity`. |
 | `epigraph_bba_guard_owner` | Owns only `epigraph_mf_guard_grant`, `epigraph_mf_guard_consume` and `epigraph_mf_purge_granted` (251), so no maintenance login can forge the retracted-BBA purge ledger. |
@@ -122,10 +122,10 @@ A claim INSERT passes every one of these; none widens another.
    agent with a live attachment in `role_agents` writes only while its own
    human holds the role (`ROL01`).
 
-`claims_block_widening` (`epigraph_claims_block_widening`) refuses a
-group-to-public widening without `epigraph.allow_declassify`, an interlock,
-not an authorization boundary (`docs/tenancy.md`, "What actually controls
-it"). Edges take their endpoints' tenancy (`edges_tenancy`).
+`claims_block_widening` refuses a group-to-public widening without `epigraph.allow_declassify`.
+Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end edge
+(`epigraph_edge_source_owned`, 413) is its SOURCE end's group's, an epistemic one its writer's. A
+non-writer of a public plan's group adds its executes edge via `epigraph_add_plan_member` (414).
 
 ## 6. Instance admin, the custodian role, and elevation
 
