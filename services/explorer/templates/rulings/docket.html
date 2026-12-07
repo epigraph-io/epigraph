@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+
+{% block title %}Rulings docket · {{ ctx.product_name() }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ ctx.static_url("entities.css") }}">
+<link rel="stylesheet" href="{{ ctx.static_url("rulings.css") }}">
+{%- endblock %}
+
+{% block content %}
+<header class="entity-head">
+  <p class="entity-kind">Rulings docket</p>
+  <h1>Decisions waiting on a ruling</h1>
+  {% include "rulings/readonly.html" %}
+</header>
+
+<nav class="entity-tabs" aria-label="Docket status">
+  {%- for t in tabs %}
+  <a href="{{ t.url }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.title }}</a>
+  {%- endfor %}
+  <a href="{{ clusters_url }}">Conflict clusters</a>
+</nav>
+<nav class="docket-labels small" aria-label="Docket label">
+  {%- for t in labels %}
+  <a href="{{ t.url }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.title }}</a>
+  {%- endfor %}
+</nav>
+
+<section class="section" aria-labelledby="docket-title">
+  <h2 id="docket-title" class="section__title">Items</h2>
+  {%- match docket %}
+  {%- when Degraded::Available { data } %}
+  {%- if data.rows.is_empty() %}
+  {%- if data.paged %}
+  <p class="muted">No older items.</p>
+  {%- else %}
+  <p class="muted">{{ empty_text }}</p>
+  {%- endif %}
+  {%- else %}
+  <ol class="link-list docket-list">
+    {%- for r in data.rows %}
+    {% include "rulings/row.html" %}
+    {%- endfor %}
+  </ol>
+  {%- endif %}
+  {%- if data.paged || data.older_url.is_some() %}
+  <nav class="pager" aria-label="Docket pages">
+    {%- if data.paged %}
+    <a class="button-quiet button" href="{{ data.newest_url }}">Newest</a>
+    {%- endif %}
+    {%- if let Some(url) = data.older_url %}
+    <a class="button-quiet button" href="{{ url }}" rel="next">Older</a>
+    {%- endif %}
+  </nav>
+  {%- endif %}
+  {%- when Degraded::Unavailable { reason } %}
+  <p class="section-unavailable">{{ reason }}</p>
+  {%- endmatch %}
+</section>
+{%- endblock %}

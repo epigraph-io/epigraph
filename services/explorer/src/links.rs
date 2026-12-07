@@ -164,6 +164,38 @@ impl Links {
         format!("{}?{}", self.recalls(), query(&[("after", cursor)]))
     }
 
+    /// The Rulings Docket, `/rulings?status=&label=&after=`. The tab is
+    /// always spelled out so every docket link names the view it shows.
+    pub fn rulings(&self, status: &str, label: Option<&str>, after: Option<&str>) -> String {
+        let mut pairs = vec![("status", status)];
+        if let Some(l) = label {
+            pairs.push(("label", l));
+        }
+        if let Some(a) = after {
+            pairs.push(("after", a));
+        }
+        format!("{}?{}", self.rulings_home(), query(&pairs))
+    }
+
+    /// `/rulings` with no query: the docket's default (Open) tab.
+    pub fn rulings_home(&self) -> String {
+        self.path("/rulings")
+    }
+
+    /// One docket item's dossier and ruling history.
+    pub fn rulings_item(&self, id: Uuid) -> String {
+        self.path(&format!("/rulings/item/{id}"))
+    }
+
+    /// The conflict clusters in one tab.
+    pub fn rulings_clusters(&self, status: &str) -> String {
+        format!(
+            "{}?{}",
+            self.path("/rulings/clusters"),
+            query(&[("status", status)])
+        )
+    }
+
     pub fn agent(&self, id: Uuid) -> String {
         self.path(&format!("/agent/{id}"))
     }

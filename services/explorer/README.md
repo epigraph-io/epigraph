@@ -76,6 +76,7 @@ generates includes the base path.
 | `GET /claim/{id}/history` · `/provenance` · `/graph` | Version history · derivation chain · graph canvas |
 | `GET /theme/{id}` · `/community/{id}` · `/neighborhood/{id}?mode=` | Clustering views (not permalinks; see Caveats) |
 | `GET /agent/{id}` · `/frame/{id}` · `/evidence/{id}` | Entity pages |
+| `GET /rulings?status=open\|ruled\|moot\|all&label=&after=` · `/rulings/item/{id}` · `/rulings/clusters?status=` | The Rulings Docket, read-only (see below) |
 | `GET /atlas` | The Atlas: a zoomable map of regions, themes and claims (Topics view). Deep links are `/atlas#c-<32 hex claim id>` |
 | `GET /bff/claim/{id}` · `/bff/search` · `/bff/graph/ego/{id}?max_degree=` · `/bff/themes` · `/bff/communities` · `/bff/neighborhood/{id}` | JSON for the canvas |
 | `GET /bff/atlas/layout` · `/bff/atlas/theme/{id}/claims` · `/bff/atlas/claim/{id}` · `/bff/atlas/links` · `/bff/atlas/search` · `/bff/atlas/resolve/{key}` | JSON for the Atlas, every response `private, no-store` |
@@ -130,6 +131,31 @@ The Atlas draws on a canvas with a few d3 modules (`d3-color`,
 `static/vendor/` with their ISC licences in `static/vendor/LICENSE-d3.txt`,
 and served from this origin like every other asset, so the CSP stays
 `script-src 'self'`.
+
+### Rulings Docket
+
+`/rulings` lists the docket: current claims labelled `decision`,
+`decision-needed` or `graph_conflict`, in an Open, Ruled, Moot or All tab,
+optionally narrowed to one of those labels, 25 per page with an Older link.
+`/rulings/item/{id}` shows one item's dossier (question, background, the
+options with their consequence, effort and follow-up, the recommendation and
+its rationale, the conflict cluster), its current ruling, every ruling newest
+first, and the item's earlier dossiers. `/rulings/clusters` groups the
+`graph_conflict` items by their dossier's cluster; an item without one stands
+alone.
+
+All three read the kernel's docket read API (`GET /api/v1/rulings/docket`,
+`/rulings/docket/{item_id}` and `/rulings/clusters`) as the signed-in viewer,
+so a viewer outside the team that owns the dossiers and rulings sees the items
+with none of them. An API that does not serve those routes yet (a 404) leaves
+the section unavailable with a sentence that says so; an item page uses one
+sentence for every 404, so it does not reveal whether an item the viewer
+cannot read exists.
+
+Not built yet: recording a ruling (a choice and a note) from the Explorer.
+Explorer sessions are read-only (`claims:read groups:read`, see Caveats), so
+a ruling form needs a session that also holds `claims:write`, and the kernel's
+ruling write route, first. Every docket page says so.
 
 ### Atlas nested levels and the fixture preview
 
