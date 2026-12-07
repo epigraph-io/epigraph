@@ -58,7 +58,9 @@ to delete), and per the append-only rule above a failed migration panics the
 api binary on restart — turning silent drift into a deploy outage. The future
 target is a partial unique index `(content_hash, agent_id) WHERE is_current`
 (`CREATE UNIQUE INDEX CONCURRENTLY` in a `-- no-transaction` file), and only
-after the live duplicate groups are reconciled with `mark_duplicate`; the
+after the live duplicate groups are reconciled with `mark_duplicate` (in bulk:
+`epigraph-operator reconcile-hash-agent-duplicates`, dry run first; it holds
+groups across owner groups or visibilities, which need a decision); the
 repository's `DuplicateKey` catch arms stay for it. Audit first:
 
 ```bash
