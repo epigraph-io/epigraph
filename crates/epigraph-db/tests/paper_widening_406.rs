@@ -1083,12 +1083,13 @@ fn repo_file(rel: &str) -> String {
 /// (370's two acts byte for byte with owner and ACL, everything 406 added
 /// dropped), and a second run changes nothing. Mutation: a re-statement or a
 /// DROP removed from the undo, or one character of a re-stated body edited,
-/// leaves an entry in the diff.
+/// leaves an entry in the diff. Migrated through 406 only, so a later
+/// migration's objects (which the undo does not touch) are not in the diff.
 #[sqlx::test(migrations = false)]
 async fn the_406_undo_returns_the_catalog_below_406(pool: PgPool) {
     migrate(&pool, &up_to(405)).await;
     let before = catalog(&pool).await;
-    migrate(&pool, &MIGRATOR).await;
+    migrate(&pool, &up_to(406)).await;
     let through = catalog(&pool).await;
     assert!(
         through.iter().any(|e| e.starts_with("rel paper_merges ")),
