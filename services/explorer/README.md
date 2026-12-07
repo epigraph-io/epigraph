@@ -172,9 +172,15 @@ only write the Explorer can make:
    revokes the step-up's refresh token at once and keeps only its access
    token, as a write grant **beside** the read pair, with a fresh CSRF token.
    Write authority therefore lasts one access token (1 h upstream), is never
-   refreshed, is revoked at sign-out, and ends with the process.
+   refreshed, and is revoked at sign-out. A restart makes the Explorer forget
+   it (sessions are in memory); the token itself then expires upstream within
+   the hour. A session that ends any other way (a refused refresh, the
+   30-day purge) drops its grant without revoking it, with the same bound.
 3. With the grant, the form lists the current dossier's options (a radio per
-   option key, plus `moot`) and a note (at most 20 000 bytes).
+   option key, plus `moot`, the API's literal for "no longer needs a
+   decision") and a note (at most 20 000 bytes, checked on the server; the
+   browser's `maxlength` counts characters, and the 64 KiB request body cap
+   refuses a form far over that).
 4. `POST /rulings/item/{id}/rule` checks, in order: the `Origin`, a real
    session (the dev bearer cannot rule), the configured team, a live write
    grant, the CSRF token (constant time), the form, and that the choice is

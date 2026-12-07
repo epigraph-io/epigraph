@@ -32,7 +32,8 @@
       {%- endfor %}
     </fieldset>
     <label class="ruling-form__note-label" for="ruling-note">Note</label>
-    <textarea class="ruling-form__note" id="ruling-note" name="note" rows="6" maxlength="{{ note_max }}"></textarea>
+    <textarea class="ruling-form__note" id="ruling-note" name="note" rows="6" maxlength="{{ note_max }}" aria-describedby="ruling-note-limit"></textarea>
+    <p class="small muted" id="ruling-note-limit">At most {{ note_max }} bytes: letters outside plain ASCII count two to four bytes each, so a long note in another script may be refused.</p>
     <p><button class="button" type="submit">Record ruling</button> <a href="{{ item_url }}">Cancel</a></p>
   </form>
 </section>
