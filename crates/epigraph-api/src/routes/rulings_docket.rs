@@ -17,9 +17,11 @@
 //!   owning team group with team visibility, authored by the ruling operator,
 //!   whose `properties.ruling` is `{item_id, choice, note, ruled_at}`. The
 //!   item's CURRENT RULING is its newest ruling by `ruled_at` (an RFC 3339
-//!   string; a missing or unparseable one falls back to the claim's
-//!   `created_at`), ties by id (the larger id wins); every other ruling is
-//!   history.
+//!   string; a missing or unparseable one, or one later than the time of the
+//!   read, falls back to the claim's `created_at`), ties by id (the larger id
+//!   wins); every other ruling is history. A future `ruled_at` is not a time
+//!   a ruling was made, and honouring it would pin that ruling as current
+//!   against every later one.
 //! * **Status**: `moot` when the current ruling's choice is the literal
 //!   `moot`, `ruled` when there is a current ruling, else `open`.
 //! * **Conflict cluster**: the `graph_conflict` items grouped by their
@@ -288,8 +290,10 @@ fn parse_label(raw: Option<&str>) -> Result<Vec<String>, ApiError> {
 }
 
 /// Each item's rulings, ordered current first: `ruled_at` (else `created_at`)
-/// DESC, then id DESC. The first is flagged `is_current`.
+/// DESC, then id DESC. The first is flagged `is_current`. A `ruled_at` later
+/// than now is treated as unparseable, so it falls back to `created_at`.
 fn rulings_by_item(rows: Vec<DocketCompanionRow>) -> HashMap<Uuid, Vec<Ruling>> {
+    let now = Utc::now();
     let mut keyed: HashMap<Uuid, Vec<(DateTime<Utc>, Ruling)>> = HashMap::new();
     for row in rows {
         let Ok(item_id) = Uuid::parse_str(&row.item_id) else {
@@ -303,7 +307,9 @@ fn rulings_by_item(rows: Vec<DocketCompanionRow>) -> HashMap<Uuid, Vec<Ruling>> 
             .ruled_at
             .as_deref()
             .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-            .map_or(row.created_at, |d| d.with_timezone(&Utc));
+            .map(|d| d.with_timezone(&Utc))
+            .filter(|d| *d <= now)
+            .unwrap_or(row.created_at);
         keyed.entry(item_id).or_default().push((
             ruled_at,
             Ruling {

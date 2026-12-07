@@ -10,8 +10,9 @@
 //! * status: `open` with no ruling, `ruled` with one, `moot` when the current
 //!   ruling's choice is `moot`; a superseded ruling does not count;
 //! * the current ruling is the newest by `properties.ruling.ruled_at` (not by
-//!   `created_at`), a missing `ruled_at` falls back to `created_at`, and a tie
-//!   goes to the larger id; the detail lists the current ruling first;
+//!   `created_at`), a missing or future `ruled_at` falls back to
+//!   `created_at`, and a tie goes to the larger id; the detail lists the
+//!   current ruling first;
 //! * THE dossier is the newest by `created_at`, the detail lists dossiers
 //!   newest first, and the list names the same dossier as the detail;
 //! * a superseded item, and a claim with no docket label, are neither listed
@@ -396,6 +397,7 @@ struct Docket {
     not_docket: Uuid,
     r2_current: Uuid,
     r2_history: Uuid,
+    r3_future: Uuid,
     r5_low: Uuid,
     r5_high: Uuid,
     r7_fallback: Uuid,
@@ -476,6 +478,20 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
         true,
     )
     .await;
+    // ... and a team ruling dated far in the FUTURE but created first: its
+    // ruled_at is not believed (it falls back to created_at = t0+29), so it
+    // cannot pin itself as current over the later rulings above.
+    let r3_future = w
+        .ruling(
+            pool,
+            Uuid::new_v4(),
+            &s(i3),
+            "future-pinned",
+            Some(Utc.with_ymd_and_hms(9999, 12, 31, 0, 0, 0).unwrap()),
+            29,
+            true,
+        )
+        .await;
 
     // I4: two dossiers; the NEWER (created later) puts it in cluster-alpha.
     let d4_old = w.dossier(pool, &s(i4), Some("cluster-old"), 33).await;
@@ -604,6 +620,7 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
         not_docket,
         r2_current,
         r2_history,
+        r3_future,
         r5_low,
         r5_high,
         r7_fallback,
@@ -687,6 +704,16 @@ async fn the_docket_derives_status_current_ruling_and_dossier(pool: PgPool) {
         "the tie's smaller id is history"
     );
     assert_eq!(detail5["rulings"][1]["is_current"], json!(false));
+    let detail3 = get_ok(&st, m, &format!("{DOCKET}/{}", d.i3)).await;
+    assert_eq!(detail3["item"]["current_ruling"]["choice"], json!("moot"));
+    let future = &detail3["rulings"][2];
+    assert_eq!(
+        future["claim_id"],
+        json!(s(d.r3_future)),
+        "a future ruled_at does not make a ruling current: it sorts by created_at"
+    );
+    assert_eq!(future["is_current"], json!(false));
+    assert_eq!(future["ruled_at"], json!(w.at(29).to_rfc3339()));
     let i7 = by_id(items, d.i7);
     assert_eq!(i7["current_ruling"]["claim_id"], json!(s(d.r7_fallback)));
     assert_eq!(
