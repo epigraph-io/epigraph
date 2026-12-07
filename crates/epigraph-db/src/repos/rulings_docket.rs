@@ -166,9 +166,16 @@ impl RulingsDocketRepository {
         Self::companions_for(executor, viewer, DOSSIER_LABEL, "dossier", item_ids).await
     }
 
-    /// The shared companion read: current claims labelled `label` whose
-    /// `properties -> key -> item_id` names one of `item_ids`. `key` is one of
-    /// two literals chosen above, bound as a parameter all the same.
+    /// The shared companion read: current, GROUP-visible claims labelled
+    /// `label` whose `properties -> key -> item_id` names one of `item_ids`.
+    /// `key` is one of two literals chosen above, bound as a parameter all the
+    /// same.
+    ///
+    /// Only `visibility = 'group'` claims count: the contract files every
+    /// dossier and ruling with team visibility, and `POST /api/v1/claims`
+    /// lets any `claims:write` caller file a PUBLIC claim with any label and
+    /// properties. Counting public companions would let such a caller mark
+    /// any item `moot` (or move its dossier and cluster) for every viewer.
     async fn companions_for<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &Viewer,
@@ -190,6 +197,7 @@ impl RulingsDocketRepository {
                    c.agent_id, c.owner_group_id, c.created_at
             FROM claims c
             WHERE c.labels @> ARRAY[$1::text]
+              AND c.visibility = 'group'
               AND COALESCE(c.is_current, true)
               AND jsonb_typeof(c.properties -> $2::text) = 'object'
               AND lower(c.properties -> $2::text ->> 'item_id') = ANY($3::text[])

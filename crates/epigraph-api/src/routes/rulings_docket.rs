@@ -27,7 +27,11 @@
 //!   `cluster`, is a singleton cluster keyed by its item id.
 //!
 //! Dossiers and rulings are joined to their item by the `item_id` in their
-//! properties (matched case-insensitively), not by an edge. A dossier or ruling
+//! properties (matched case-insensitively), not by an edge. Only claims
+//! carrying the label AND filed with group (team) visibility count: a PUBLIC
+//! claim labelled `operator-ruling` or `ruling-dossier` is ignored, since any
+//! `claims:write` caller can file one and it would otherwise rule or
+//! re-cluster an item for every viewer. A dossier or ruling
 //! whose object does not parse (a ruling with no `choice`, a dossier with no
 //! `question`) is skipped, the same way in every read.
 //!

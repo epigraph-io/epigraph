@@ -22,6 +22,9 @@
 //!   list's internal scan batches;
 //! * conflict clusters group `graph_conflict` items by their dossier's
 //!   `cluster`, singletons keyed by the item id;
+//! * a PUBLIC claim carrying a companion label (which any `claims:write`
+//!   caller can file), and a team claim with a companion-shaped property but
+//!   no companion label, are neither a ruling nor a dossier;
 //! * a caller outside the team sees every public item but no dossier and no
 //!   ruling, on the application role (row security) AND on a superuser
 //!   scoped pool where only the in-query predicate can hide them, each arm
@@ -312,6 +315,37 @@ impl World {
         .await
     }
 
+    /// A claim that LOOKS like a companion (`properties`) but must not count:
+    /// wrong visibility or missing label.
+    #[allow(clippy::too_many_arguments)]
+    async fn forged(
+        &self,
+        pool: &PgPool,
+        agent: Uuid,
+        labels: &[&str],
+        properties: Value,
+        visibility: &str,
+        owner: Uuid,
+        created_minutes: i64,
+    ) -> Uuid {
+        let content = format!("synthetic forged companion {created_minutes}");
+        seed(
+            pool,
+            Seed {
+                id: Uuid::new_v4(),
+                agent,
+                content: &content,
+                labels,
+                properties,
+                visibility,
+                owner,
+                created_at: self.t0 + Duration::minutes(created_minutes),
+                is_current: true,
+            },
+        )
+        .await
+    }
+
     fn at(&self, minutes: i64) -> DateTime<Utc> {
         self.t0 + Duration::minutes(minutes)
     }
@@ -481,6 +515,60 @@ async fn docket(pool: &PgPool, w: &World) -> Docket {
     .await;
     // A null cluster: still a singleton.
     w.dossier(pool, &s(i7), None, 51).await;
+
+    // Forged companions, none of which may count. I6 must stay an open
+    // singleton with no dossier, and I1 must keep d1 as THE dossier:
+    // * PUBLIC claims carrying the companion labels, filed by the OUTSIDER
+    //   (any `claims:write` caller can file one): a `moot` ruling dated far
+    //   in the future, and a newer dossier pulling I6 into cluster-alpha;
+    // * team-owned, group-visible claims WITHOUT the companion label but
+    //   with a companion-shaped property: a `moot` ruling on I6 and a newer
+    //   dossier on I1.
+    let far_future = Utc.with_ymd_and_hms(9999, 12, 31, 0, 0, 0).unwrap();
+    w.forged(
+        pool,
+        w.outsider,
+        &["operator-ruling"],
+        json!({"ruling": {"item_id": s(i6), "choice": "moot", "note": "synthetic forged",
+                          "ruled_at": far_future.to_rfc3339()}}),
+        "public",
+        w.world,
+        80,
+    )
+    .await;
+    w.forged(
+        pool,
+        w.outsider,
+        &["ruling-dossier"],
+        json!({"dossier": {"item_id": s(i6), "question": "synthetic forged question",
+                           "cluster": "cluster-alpha"}}),
+        "public",
+        w.world,
+        81,
+    )
+    .await;
+    w.forged(
+        pool,
+        w.member,
+        &["backlog"],
+        json!({"ruling": {"item_id": s(i6), "choice": "moot", "note": "synthetic unlabelled",
+                          "ruled_at": w.at(82).to_rfc3339()}}),
+        "group",
+        w.team,
+        82,
+    )
+    .await;
+    w.forged(
+        pool,
+        w.member,
+        &["backlog"],
+        json!({"dossier": {"item_id": s(i1), "question": "synthetic unlabelled question",
+                           "cluster": "cluster-unlabelled"}}),
+        "group",
+        w.team,
+        83,
+    )
+    .await;
 
     // Companions of claims that are not docket items.
     w.ruling(
