@@ -46,7 +46,11 @@
 //! Rows left for a person (HAND lines, never written): a legacy dedup mark
 //! with no `supersedes`; a `replaced_edge_only` row without exactly one
 //! in-force `supersedes` edge from a claim; any row whose pointer would name
-//! itself.
+//! itself; any row whose pointer a reader of the row may not see (it names a
+//! missing claim, or a claim that is neither public nor private to the row's
+//! own group, or the row is public and the claim is not). Migration 398's
+//! guard refuses such a pointer on an app session; this run is privileged,
+//! so it applies the row's audience itself.
 //!
 //! A revision with more than one successor (a FORK line) is typed into the
 //! current successor, else the newest, with no time or actor (the
@@ -105,7 +109,7 @@ use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -509,8 +513,55 @@ async fn classify(
         .fetch_all(&mut *conn)
         .await
         .context("classifying the untyped retired claims")?;
-    Ok(rows.into_iter().map(plan_row).collect())
+    let mut planned: Vec<Planned> = rows.into_iter().map(plan_row).collect();
+    let (ids, intos): (Vec<Uuid>, Vec<Uuid>) = planned
+        .iter()
+        .filter(|p| p.kind.is_some())
+        .filter_map(|p| p.into.map(|into| (p.claim_id, into)))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(planned);
+    }
+    let outside: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(OUTSIDE_AUDIENCE_SQL)
+        .bind(&ids)
+        .bind(&intos)
+        .fetch_all(&mut *conn)
+        .await
+        .context("checking each pointer's audience")?
+        .into_iter()
+        .collect();
+    for p in planned.iter_mut().filter(|p| outside.contains(&p.claim_id)) {
+        p.kind = None;
+        p.into = None;
+        p.at = None;
+        p.by = None;
+        p.fork = None;
+        p.hand = Some(OUTSIDE_AUDIENCE.into());
+    }
+    Ok(planned)
 }
+
+/// The HAND reason of a row whose pointer is outside its audience.
+const OUTSIDE_AUDIENCE: &str = "its pointer names a claim that is neither public nor private to \
+                                its own group (or no claim at all): readers of the row would \
+                                learn an id they cannot see";
+
+/// Of the planned `(row, pointer)` pairs, the rows whose pointer a reader of
+/// the row may not see: the pointer names a missing claim, or a claim that is
+/// not public and is not private to the row's own group, or the row is public
+/// and the pointer is not. (Migration 398's guard refuses such a pointer on
+/// an app session; this run is privileged, so it checks the row's audience
+/// itself.)
+const OUTSIDE_AUDIENCE_SQL: &str = r#"
+SELECT v.id
+  FROM unnest($1::uuid[], $2::uuid[]) AS v(id, into_id)
+  JOIN public.claims r ON r.id = v.id
+  LEFT JOIN public.claims t ON t.id = v.into_id
+ WHERE t.id IS NULL
+    OR NOT (t.visibility::text = 'public'
+            OR (r.visibility::text IS DISTINCT FROM 'public'
+                AND t.owner_group_id = r.owner_group_id))
+"#;
 
 /// The LIST note of a row a retired pointer-only successor names.
 const RETIRED_SUCCESSOR: &str =

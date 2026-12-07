@@ -75,11 +75,29 @@ async fn claim(
     truth: f64,
     props: serde_json::Value,
 ) -> Uuid {
+    claim_vis(
+        pool, agent, group, "group", current, supersedes, truth, props,
+    )
+    .await
+}
+
+/// [`claim`] with the given `visibility` (`group` or `public`).
+#[allow(clippy::too_many_arguments)]
+async fn claim_vis(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    visibility: &str,
+    current: bool,
+    supersedes: Option<Uuid>,
+    truth: f64,
+    props: serde_json::Value,
+) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
                              supersedes, properties, visibility, owner_group_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'group', $9)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $10, $9)",
     )
     .bind(id)
     .bind(format!("type-retirements fixture {id}"))
@@ -90,6 +108,7 @@ async fn claim(
     .bind(supersedes)
     .bind(props)
     .bind(group)
+    .bind(visibility)
     .execute(pool)
     .await
     .expect("fixture claim");
@@ -765,4 +784,64 @@ async fn pointer_only_duplicates_and_revised_marks_are_classified_by_their_act(p
     ] {
         assert_eq!(rec(&pool, id).await, want, "claim {id}");
     }
+}
+
+/// A pointer that would show a private claim's id to a reader who cannot
+/// see that claim (another group's private claim, or a private successor
+/// named by a public row) is left for a person; a pointer at a public claim
+/// is typed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pointer_outside_the_rows_audience_is_left_for_a_person(pool: PgPool) {
+    let (a, g) = fixture::seed_agent_with_group(&pool, "tr-scope").await;
+    let (b, h) = fixture::seed_agent_with_group(&pool, "tr-other").await;
+    // a private row marked a duplicate of another group's private claim.
+    let t1 = claim(&pool, b, h, true, None, 0.5, none()).await;
+    let p1 = claim(&pool, a, g, false, Some(t1), 0.5, none()).await;
+    // a public claim revised by a private successor (the tenancy trigger
+    // allows that direction; the reverse is refused at insert).
+    let p2 = claim_vis(&pool, a, g, "public", false, None, 0.5, none()).await;
+    let s2 = claim(&pool, a, g, true, Some(p2), 0.5, none()).await;
+    edge(&pool, (s2, "claim"), p2, "supersedes", None, None).await;
+    // a private row marked a duplicate of another group's PUBLIC claim.
+    let t3 = claim_vis(&pool, b, h, "public", true, None, 0.5, none()).await;
+    let p3 = claim(&pool, a, g, false, Some(t3), 0.5, none()).await;
+
+    let r = run_op(&pool, &["type-retirements"]).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert!(
+        r.stdout
+            .lines()
+            .any(|l| l == "TOTAL\tto_type=1\thand=2\tforks=0\tlisted=0\tambiguous=0"),
+        "{}",
+        r.show()
+    );
+    for (id, class) in [(p1, "pointer_dedup"), (p2, "revision")] {
+        assert!(
+            r.stdout
+                .lines()
+                .any(|l| l.starts_with(&format!("HAND\t{id}\t{class}\t"))),
+            "{id} must be left for a person\n{}",
+            r.show()
+        );
+    }
+
+    let manifest = scratch("manifest.jsonl");
+    let applied = run_op(
+        &pool,
+        &[
+            "type-retirements",
+            "--apply",
+            "--confirm-count",
+            "1",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "fixture",
+        ],
+    )
+    .await;
+    assert_eq!(applied.code, 0, "{}", applied.show());
+    assert_eq!(rec(&pool, p1).await, UNTYPED);
+    assert_eq!(rec(&pool, p2).await, UNTYPED);
+    assert_eq!(rec(&pool, p3).await, kind("identity", Some(t3), None, None));
 }
