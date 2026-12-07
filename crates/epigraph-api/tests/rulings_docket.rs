@@ -1,0 +1,862 @@
+#![cfg(feature = "db")]
+//! The Rulings Docket read API (`routes/rulings_docket.rs`, backlog
+//! f717ae8c wave 1): `GET /api/v1/rulings/docket`, `/docket/:item_id` and
+//! `/clusters`, driven through `create_router` over a fresh database.
+//!
+//! Items, dossiers and rulings are seeded directly, with synthetic text only.
+//! Dossiers and rulings are owned by a TEAM group the member writes, with
+//! group visibility, as the write wave files them. What is pinned:
+//!
+//! * status: `open` with no ruling, `ruled` with one, `moot` when the current
+//!   ruling's choice is `moot`; a superseded ruling does not count;
+//! * the current ruling is the newest by `properties.ruling.ruled_at` (not by
+//!   `created_at`), a missing `ruled_at` falls back to `created_at`, and a tie
+//!   goes to the larger id; the detail lists the current ruling first;
+//! * THE dossier is the newest by `created_at`, the detail lists dossiers
+//!   newest first, and the list names the same dossier as the detail;
+//! * a superseded item, and a claim with no docket label, are neither listed
+//!   nor served by the detail (404);
+//! * `label` filters to one docket label; a bad `status`, `label` or `after`
+//!   is a 400;
+//! * keyset paging under a status filter visits each item once, across the
+//!   list's internal scan batches;
+//! * conflict clusters group `graph_conflict` items by their dossier's
+//!   `cluster`, singletons keyed by the item id;
+//! * a caller outside the team sees every public item but no dossier and no
+//!   ruling, on the application role (row security) AND on a superuser
+//!   scoped pool where only the in-query predicate can hide them, each arm
+//!   calibrated by the member seeing them on the same state.
+
+#[allow(dead_code)]
+mod common;
+
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use epigraph_api::routes::create_router;
+use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_db::{ScopedPool, SessionGucMode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+// ── states ──
+
+/// Application role on both pools: row security applies everywhere.
+async fn app_role_state(pool: &PgPool) -> AppState {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: the arm is vacuous"
+    );
+    let url = viewer_fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
+    let mut state = AppState::with_db(raw, ApiConfig::default());
+    state.scoped = Some(scoped);
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+    state
+}
+
+/// The scoped pool is the SUPERUSER login, so only the in-query visibility
+/// predicate can hide a row read through `read_as`.
+async fn predicate_only_state(pool: &PgPool) -> AppState {
+    let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
+    let scoped = viewer_fixture::scoped_pool(pool).await;
+    let privileged: bool = sqlx::query_scalar(
+        "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(scoped.inner())
+    .await
+    .expect("role of the scoped pool");
+    assert!(
+        privileged,
+        "CALIBRATION: the scoped pool must bypass row security"
+    );
+    let mut state = AppState::with_db(raw, ApiConfig::default());
+    state.scoped = Some(scoped);
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+    state
+}
+
+async fn get(state: &AppState, agent: Uuid, uri: &str) -> (StatusCode, Value) {
+    let token = common::mint_token_with_agent(&["claims:read"], agent);
+    let resp = create_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn get_ok(state: &AppState, agent: Uuid, uri: &str) -> Value {
+    let (status, body) = get(state, agent, uri).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    body
+}
+
+// ── seeding ──
+
+async fn team(pool: &PgPool, label: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let key: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, $2, 'did:epigraph:test-team:' || $1::text, $3, 'team')",
+    )
+    .bind(id)
+    .bind(label)
+    .bind(&key)
+    .execute(pool)
+    .await
+    .expect("seed team");
+    id
+}
+
+async fn add_writer(pool: &PgPool, group: Uuid, agent: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(group)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("seed writer membership");
+}
+
+struct Seed<'a> {
+    id: Uuid,
+    agent: Uuid,
+    content: &'a str,
+    labels: &'a [&'a str],
+    properties: Value,
+    visibility: &'a str,
+    owner: Uuid,
+    created_at: DateTime<Utc>,
+    is_current: bool,
+}
+
+async fn seed(pool: &PgPool, s: Seed<'_>) -> Uuid {
+    let hash: Vec<u8> = Uuid::new_v4()
+        .as_bytes()
+        .iter()
+        .chain(Uuid::new_v4().as_bytes())
+        .copied()
+        .collect();
+    let labels: Vec<String> = s.labels.iter().map(|l| (*l).to_string()).collect();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, labels, properties, created_at) \
+         VALUES ($1, $2, $3, 0.5, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(s.id)
+    .bind(s.content)
+    .bind(&hash)
+    .bind(s.agent)
+    .bind(s.is_current)
+    .bind(s.visibility)
+    .bind(s.owner)
+    .bind(&labels)
+    .bind(&s.properties)
+    .bind(s.created_at)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    s.id
+}
+
+/// The people and groups of a scenario.
+struct World {
+    author: Uuid,
+    member: Uuid,
+    outsider: Uuid,
+    world: Uuid,
+    team: Uuid,
+    t0: DateTime<Utc>,
+}
+
+async fn world(pool: &PgPool) -> World {
+    let (author, _) = viewer_fixture::seed_agent_with_group(pool, "docket-author").await;
+    let (member, _) = viewer_fixture::seed_agent_with_group(pool, "docket-member").await;
+    let (outsider, _) = viewer_fixture::seed_agent_with_group(pool, "docket-outsider").await;
+    let team = team(pool, "docket-fixture-team").await;
+    add_writer(pool, team, member).await;
+    World {
+        author,
+        member,
+        outsider,
+        world: viewer_fixture::world_group(pool).await,
+        team,
+        t0: Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap(),
+    }
+}
+
+impl World {
+    /// A public item authored by `author`, created `minutes` after `t0`.
+    async fn item(&self, pool: &PgPool, labels: &[&str], minutes: i64, current: bool) -> Uuid {
+        let content = format!("synthetic docket item {minutes}");
+        seed(
+            pool,
+            Seed {
+                id: Uuid::new_v4(),
+                agent: self.author,
+                content: &content,
+                labels,
+                properties: json!({}),
+                visibility: "public",
+                owner: self.world,
+                created_at: self.t0 + Duration::minutes(minutes),
+                is_current: current,
+            },
+        )
+        .await
+    }
+
+    /// A team-owned ruling on `item`.
+    #[allow(clippy::too_many_arguments)]
+    async fn ruling(
+        &self,
+        pool: &PgPool,
+        id: Uuid,
+        item: &str,
+        choice: &str,
+        ruled_at: Option<DateTime<Utc>>,
+        created_minutes: i64,
+        current: bool,
+    ) -> Uuid {
+        let mut ruling = json!({"item_id": item, "choice": choice, "note": "synthetic note"});
+        if let Some(at) = ruled_at {
+            ruling["ruled_at"] = json!(at.to_rfc3339());
+        }
+        let content = format!("Ruling on {item}: {choice}. synthetic {id}");
+        seed(
+            pool,
+            Seed {
+                id,
+                agent: self.member,
+                content: &content,
+                labels: &["operator-ruling"],
+                properties: json!({ "ruling": ruling }),
+                visibility: "group",
+                owner: self.team,
+                created_at: self.t0 + Duration::minutes(created_minutes),
+                is_current: current,
+            },
+        )
+        .await
+    }
+
+    /// A team-owned dossier on `item`.
+    async fn dossier(
+        &self,
+        pool: &PgPool,
+        item: &str,
+        cluster: Option<&str>,
+        created_minutes: i64,
+    ) -> Uuid {
+        let content = format!("Dossier for {item}: synthetic question {created_minutes}");
+        seed(
+            pool,
+            Seed {
+                id: Uuid::new_v4(),
+                agent: self.member,
+                content: &content,
+                labels: &["ruling-dossier"],
+                properties: json!({ "dossier": {
+                    "item_id": item,
+                    "question": format!("synthetic question {created_minutes}"),
+                    "background": "synthetic background",
+                    "options": [{
+                        "key": "a", "label": "synthetic option",
+                        "consequence": "synthetic", "effort": "small", "follow_up": "none"
+                    }],
+                    "recommendation": {"option_key": "a", "rationale": "synthetic"},
+                    "cluster": cluster,
+                }}),
+                visibility: "group",
+                owner: self.team,
+                created_at: self.t0 + Duration::minutes(created_minutes),
+                is_current: true,
+            },
+        )
+        .await
+    }
+
+    fn at(&self, minutes: i64) -> DateTime<Utc> {
+        self.t0 + Duration::minutes(minutes)
+    }
+}
+
+/// Two fresh ids, the second larger.
+fn ordered_pair() -> (Uuid, Uuid) {
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn ids(items: &Value) -> Vec<String> {
+    items
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|i| i["item_id"].as_str().expect("item_id").to_string())
+        .collect()
+}
+
+fn by_id(items: &Value, id: Uuid) -> &Value {
+    items
+        .as_array()
+        .expect("an array")
+        .iter()
+        .find(|i| i["item_id"] == json!(id.to_string()))
+        .unwrap_or_else(|| panic!("item {id} listed"))
+}
+
+fn s(id: Uuid) -> String {
+    id.to_string()
+}
+
+/// The main scenario's ids.
+struct Docket {
+    i1: Uuid,
+    i2: Uuid,
+    i3: Uuid,
+    i4: Uuid,
+    i5: Uuid,
+    i6: Uuid,
+    i7: Uuid,
+    stale_item: Uuid,
+    not_docket: Uuid,
+    r2_current: Uuid,
+    r2_history: Uuid,
+    r5_low: Uuid,
+    r5_high: Uuid,
+    r7_fallback: Uuid,
+    d1: Uuid,
+    d4_old: Uuid,
+    d4_new: Uuid,
+}
+
+async fn docket(pool: &PgPool, w: &World) -> Docket {
+    let i1 = w.item(pool, &["decision"], 1, true).await;
+    let i2 = w.item(pool, &["decision-needed", "backlog"], 2, true).await;
+    let i3 = w.item(pool, &["graph_conflict"], 3, true).await;
+    let i4 = w.item(pool, &["graph_conflict"], 4, true).await;
+    let i5 = w.item(pool, &["graph_conflict", "decision"], 5, true).await;
+    let i6 = w.item(pool, &["graph_conflict"], 6, true).await;
+    let i7 = w.item(pool, &["graph_conflict"], 7, true).await;
+    let stale_item = w.item(pool, &["decision"], 8, false).await;
+    let not_docket = w.item(pool, &["backlog"], 9, true).await;
+
+    // I1: open, its dossier filed with an UPPER-CASE item id.
+    let d1 = w
+        .dossier(pool, &s(i1).to_uppercase(), Some("cluster-ignored"), 20)
+        .await;
+
+    // I2: the newer ruled_at was CREATED earlier; a newer superseded ruling
+    // with choice `moot` must not count.
+    let r2_current = w
+        .ruling(
+            pool,
+            Uuid::new_v4(),
+            &s(i2),
+            "option-a",
+            Some(w.at(500)),
+            30,
+            true,
+        )
+        .await;
+    let r2_history = w
+        .ruling(
+            pool,
+            Uuid::new_v4(),
+            &s(i2),
+            "option-b",
+            Some(w.at(400)),
+            40,
+            true,
+        )
+        .await;
+    w.ruling(
+        pool,
+        Uuid::new_v4(),
+        &s(i2),
+        "moot",
+        Some(w.at(900)),
+        41,
+        false,
+    )
+    .await;
+
+    // I3: moot by its newest ruling, over an older real choice.
+    w.ruling(
+        pool,
+        Uuid::new_v4(),
+        &s(i3),
+        "option-a",
+        Some(w.at(300)),
+        31,
+        true,
+    )
+    .await;
+    w.ruling(
+        pool,
+        Uuid::new_v4(),
+        &s(i3),
+        "moot",
+        Some(w.at(310)),
+        32,
+        true,
+    )
+    .await;
+
+    // I4: two dossiers; the NEWER (created later) puts it in cluster-alpha.
+    let d4_old = w.dossier(pool, &s(i4), Some("cluster-old"), 33).await;
+    let d4_new = w.dossier(pool, &s(i4), Some("cluster-alpha"), 34).await;
+
+    // I5: in cluster-alpha too; two rulings tie on ruled_at, the larger id wins.
+    w.dossier(pool, &s(i5), Some("cluster-alpha"), 35).await;
+    let (r5_low, r5_high) = ordered_pair();
+    w.ruling(pool, r5_high, &s(i5), "tie-high", Some(w.at(600)), 36, true)
+        .await;
+    w.ruling(pool, r5_low, &s(i5), "tie-low", Some(w.at(600)), 37, true)
+        .await;
+
+    // I6: no dossier, no ruling: an open singleton.
+    // I7: a ruling with NO ruled_at (falls back to created_at = t0+50) beats
+    // one whose explicit ruled_at (t0+45) is earlier, though created later.
+    let r7_fallback = w
+        .ruling(
+            pool,
+            Uuid::new_v4(),
+            &s(i7),
+            "fallback-wins",
+            None,
+            50,
+            true,
+        )
+        .await;
+    w.ruling(
+        pool,
+        Uuid::new_v4(),
+        &s(i7),
+        "explicit-loses",
+        Some(w.at(45)),
+        60,
+        true,
+    )
+    .await;
+    // A null cluster: still a singleton.
+    w.dossier(pool, &s(i7), None, 51).await;
+
+    // Companions of claims that are not docket items.
+    w.ruling(
+        pool,
+        Uuid::new_v4(),
+        &s(not_docket),
+        "option-a",
+        Some(w.at(70)),
+        70,
+        true,
+    )
+    .await;
+    w.ruling(
+        pool,
+        Uuid::new_v4(),
+        &s(stale_item),
+        "option-a",
+        Some(w.at(71)),
+        71,
+        true,
+    )
+    .await;
+
+    Docket {
+        i1,
+        i2,
+        i3,
+        i4,
+        i5,
+        i6,
+        i7,
+        stale_item,
+        not_docket,
+        r2_current,
+        r2_history,
+        r5_low,
+        r5_high,
+        r7_fallback,
+        d1,
+        d4_old,
+        d4_new,
+    }
+}
+
+const DOCKET: &str = "/api/v1/rulings/docket";
+const CLUSTERS: &str = "/api/v1/rulings/clusters";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_docket_derives_status_current_ruling_and_dossier(pool: PgPool) {
+    let w = world(&pool).await;
+    let d = docket(&pool, &w).await;
+    let st = app_role_state(&pool).await;
+    let m = w.member;
+
+    // Status lists, newest item first. The default is `open`.
+    let open = get_ok(&st, m, DOCKET).await;
+    assert_eq!(ids(&open["items"]), vec![s(d.i6), s(d.i4), s(d.i1)], "open");
+    assert_eq!(open["next_cursor"], Value::Null);
+    let ruled = get_ok(&st, m, &format!("{DOCKET}?status=ruled")).await;
+    assert_eq!(
+        ids(&ruled["items"]),
+        vec![s(d.i7), s(d.i5), s(d.i2)],
+        "ruled (a superseded `moot` ruling must not make I2 moot)"
+    );
+    let moot = get_ok(&st, m, &format!("{DOCKET}?status=moot")).await;
+    assert_eq!(ids(&moot["items"]), vec![s(d.i3)], "moot");
+    let all = get_ok(&st, m, &format!("{DOCKET}?status=all")).await;
+    assert_eq!(
+        ids(&all["items"]),
+        vec![
+            s(d.i7),
+            s(d.i6),
+            s(d.i5),
+            s(d.i4),
+            s(d.i3),
+            s(d.i2),
+            s(d.i1)
+        ],
+        "all: neither the superseded item nor the unlabelled claim is listed"
+    );
+    let items = &all["items"];
+    for (id, status) in [
+        (d.i1, "open"),
+        (d.i2, "ruled"),
+        (d.i3, "moot"),
+        (d.i4, "open"),
+        (d.i5, "ruled"),
+        (d.i6, "open"),
+        (d.i7, "ruled"),
+    ] {
+        assert_eq!(by_id(items, id)["status"], json!(status), "status of {id}");
+    }
+
+    // The current ruling: by ruled_at, not created_at; ties to the larger id;
+    // a missing ruled_at falls back to created_at.
+    let i2 = by_id(items, d.i2);
+    assert_eq!(i2["current_ruling"]["claim_id"], json!(s(d.r2_current)));
+    assert_eq!(i2["current_ruling"]["choice"], json!("option-a"));
+    assert_eq!(i2["current_ruling"]["is_current"], json!(true));
+    assert_eq!(i2["current_ruling"]["author_agent_id"], json!(s(w.member)));
+    assert_eq!(i2["current_ruling"]["owner_group_id"], json!(s(w.team)));
+    assert_eq!(
+        i2["ruling_count"],
+        json!(2),
+        "the superseded ruling is not counted"
+    );
+    assert_eq!(
+        by_id(items, d.i5)["current_ruling"]["claim_id"],
+        json!(s(d.r5_high)),
+        "a ruled_at tie goes to the larger id"
+    );
+    let detail5 = get_ok(&st, m, &format!("{DOCKET}/{}", d.i5)).await;
+    assert_eq!(
+        detail5["rulings"][1]["claim_id"],
+        json!(s(d.r5_low)),
+        "the tie's smaller id is history"
+    );
+    assert_eq!(detail5["rulings"][1]["is_current"], json!(false));
+    let i7 = by_id(items, d.i7);
+    assert_eq!(i7["current_ruling"]["claim_id"], json!(s(d.r7_fallback)));
+    assert_eq!(
+        i7["current_ruling"]["ruled_at"],
+        json!(w.at(50).to_rfc3339()),
+        "a missing ruled_at reports the created_at it fell back to"
+    );
+
+    // THE dossier is the newest; an upper-case item id still joins.
+    let i4 = by_id(items, d.i4);
+    assert_eq!(i4["dossier_claim_id"], json!(s(d.d4_new)));
+    assert_eq!(i4["dossier"]["cluster"], json!("cluster-alpha"));
+    assert_eq!(i4["dossier"]["options"][0]["key"], json!("a"));
+    assert_eq!(by_id(items, d.i1)["dossier_claim_id"], json!(s(d.d1)));
+    assert_eq!(by_id(items, d.i6)["dossier"], Value::Null);
+    assert_eq!(by_id(items, d.i6)["current_ruling"], Value::Null);
+    assert_eq!(by_id(items, d.i6)["ruling_count"], json!(0));
+
+    // label filters to ONE docket label (ANY-of is the default).
+    let conflicts = get_ok(&st, m, &format!("{DOCKET}?status=all&label=graph_conflict")).await;
+    assert_eq!(
+        ids(&conflicts["items"]),
+        vec![s(d.i7), s(d.i6), s(d.i5), s(d.i4), s(d.i3)]
+    );
+    let decisions = get_ok(&st, m, &format!("{DOCKET}?status=all&label=decision")).await;
+    assert_eq!(ids(&decisions["items"]), vec![s(d.i5), s(d.i1)]);
+
+    // Refusals.
+    for bad in [
+        format!("{DOCKET}?status=closed"),
+        format!("{DOCKET}?label=backlog"),
+        format!("{DOCKET}?after=garbage"),
+        format!("{CLUSTERS}?status=closed"),
+    ] {
+        let (status, body) = get(&st, m, &bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    // The detail: rulings current first then newest first; dossiers newest
+    // first; the list names the same dossier as the detail.
+    let detail = get_ok(&st, m, &format!("{DOCKET}/{}", d.i2)).await;
+    let rulings: Vec<(String, bool)> = detail["rulings"]
+        .as_array()
+        .expect("rulings")
+        .iter()
+        .map(|r| {
+            (
+                r["claim_id"].as_str().unwrap().to_string(),
+                r["is_current"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rulings,
+        vec![(s(d.r2_current), true), (s(d.r2_history), false)]
+    );
+    assert_eq!(detail["item"]["status"], json!("ruled"));
+    assert_eq!(
+        detail["item"]["current_ruling"]["claim_id"],
+        json!(s(d.r2_current))
+    );
+    let detail4 = get_ok(&st, m, &format!("{DOCKET}/{}", d.i4)).await;
+    let dossiers: Vec<String> = detail4["dossiers"]
+        .as_array()
+        .expect("dossiers")
+        .iter()
+        .map(|e| e["claim_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(dossiers, vec![s(d.d4_new), s(d.d4_old)]);
+    assert_eq!(
+        detail4["item"]["dossier_claim_id"],
+        by_id(items, d.i4)["dossier_claim_id"]
+    );
+    assert_eq!(detail4["dossiers"][0]["dossier"]["item_id"], json!(s(d.i4)));
+
+    // 404: superseded item, a claim with no docket label, an unknown id.
+    for missing in [d.stale_item, d.not_docket, Uuid::new_v4()] {
+        let (status, body) = get(&st, m, &format!("{DOCKET}/{missing}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}: {body}");
+    }
+
+    // Clusters: graph_conflict items by their dossier's cluster.
+    let clusters = get_ok(&st, m, CLUSTERS).await;
+    let mut want = vec![
+        ("cluster-alpha".to_string(), vec![s(d.i5), s(d.i4)]),
+        (s(d.i3), vec![s(d.i3)]),
+        (s(d.i6), vec![s(d.i6)]),
+        (s(d.i7), vec![s(d.i7)]),
+    ];
+    want.sort();
+    assert_eq!(
+        cluster_shape(&clusters),
+        want,
+        "clusters, default status all"
+    );
+    let open_clusters = get_ok(&st, m, &format!("{CLUSTERS}?status=open")).await;
+    let mut want_open = vec![
+        ("cluster-alpha".to_string(), vec![s(d.i4)]),
+        (s(d.i6), vec![s(d.i6)]),
+    ];
+    want_open.sort();
+    assert_eq!(cluster_shape(&open_clusters), want_open, "open clusters");
+}
+
+fn cluster_shape(body: &Value) -> Vec<(String, Vec<String>)> {
+    body["clusters"]
+        .as_array()
+        .expect("clusters")
+        .iter()
+        .map(|c| (c["cluster"].as_str().unwrap().to_string(), ids(&c["items"])))
+        .collect()
+}
+
+/// Walk `uri` (which already carries a `?`) by `next_cursor`.
+async fn walk(state: &AppState, agent: Uuid, uri: &str) -> (Vec<String>, Vec<usize>) {
+    let mut walked = Vec::new();
+    let mut lens = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..30 {
+        let req = match &after {
+            Some(a) => format!("{uri}&after={a}"),
+            None => uri.to_string(),
+        };
+        let body = get_ok(state, agent, &req).await;
+        let page = ids(&body["items"]);
+        lens.push(page.len());
+        walked.extend(page);
+        match body["next_cursor"].as_str() {
+            Some(c) => after = Some(c.to_string()),
+            None => return (walked, lens),
+        }
+    }
+    panic!("the cursor walk did not terminate: {walked:?}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_cursor_walk_visits_each_item_once_across_scan_batches(pool: PgPool) {
+    let w = world(&pool).await;
+    // Twelve items; only the newest (n=11) and the second oldest (n=1) are
+    // ruled. At limit=1 the list scans 8 items a batch, so each ruled page
+    // has to read a SECOND batch: page 1 to learn whether another ruled item
+    // exists, page 2 to find n=1 at all.
+    let mut seeded = Vec::new();
+    for n in 0..12 {
+        let id = w.item(&pool, &["decision"], n, true).await;
+        if n == 11 || n == 1 {
+            w.ruling(
+                &pool,
+                Uuid::new_v4(),
+                &s(id),
+                "option-a",
+                Some(w.at(100 + n)),
+                100 + n,
+                true,
+            )
+            .await;
+        }
+        seeded.push((n, id));
+    }
+    seeded.reverse();
+    let st = app_role_state(&pool).await;
+
+    let ruled: Vec<String> = seeded
+        .iter()
+        .filter(|(n, _)| *n == 11 || *n == 1)
+        .map(|(_, id)| s(*id))
+        .collect();
+    let (walked, lens) = walk(&st, w.member, &format!("{DOCKET}?status=ruled&limit=1")).await;
+    assert_eq!(walked, ruled, "ruled, limit=1");
+    assert_eq!(lens, vec![1, 1], "no empty trailing page");
+
+    let open: Vec<String> = seeded
+        .iter()
+        .filter(|(n, _)| *n != 11 && *n != 1)
+        .map(|(_, id)| s(*id))
+        .collect();
+    let (walked, lens) = walk(&st, w.member, &format!("{DOCKET}?status=open&limit=3")).await;
+    assert_eq!(walked, open, "open, limit=3");
+    assert_eq!(lens, vec![3, 3, 3, 1]);
+
+    let all: Vec<String> = seeded.iter().map(|(_, id)| s(*id)).collect();
+    let (walked, lens) = walk(&st, w.member, &format!("{DOCKET}?status=all&limit=5")).await;
+    assert_eq!(walked, all, "all, limit=5");
+    assert_eq!(lens, vec![5, 5, 2]);
+}
+
+/// The outsider reads every public item and none of the team's companions;
+/// the member, on the SAME state, reads them (the calibration).
+async fn outsider_sees_no_team_companions(st: &AppState, w: &World, d: &Docket, arm: &str) {
+    // Calibration: the member sees the ruling and the dossier on this arm.
+    let member_all = get_ok(st, w.member, &format!("{DOCKET}?status=all")).await;
+    assert_eq!(
+        by_id(&member_all["items"], d.i2)["current_ruling"]["claim_id"],
+        json!(s(d.r2_current)),
+        "{arm}: CALIBRATION, the member reads the team's ruling"
+    );
+    assert_eq!(
+        by_id(&member_all["items"], d.i4)["dossier_claim_id"],
+        json!(s(d.d4_new)),
+        "{arm}: CALIBRATION, the member reads the team's dossier"
+    );
+
+    let o = w.outsider;
+    let all = get_ok(st, o, &format!("{DOCKET}?status=all")).await;
+    assert_eq!(
+        ids(&all["items"]),
+        vec![
+            s(d.i7),
+            s(d.i6),
+            s(d.i5),
+            s(d.i4),
+            s(d.i3),
+            s(d.i2),
+            s(d.i1)
+        ],
+        "{arm}: the outsider reads every public item"
+    );
+    for item in all["items"].as_array().unwrap() {
+        assert_eq!(item["status"], json!("open"), "{arm}: {item}");
+        assert_eq!(item["dossier"], Value::Null, "{arm}: {item}");
+        assert_eq!(item["dossier_claim_id"], Value::Null, "{arm}: {item}");
+        assert_eq!(item["current_ruling"], Value::Null, "{arm}: {item}");
+        assert_eq!(item["ruling_count"], json!(0), "{arm}: {item}");
+    }
+    let ruled = get_ok(st, o, &format!("{DOCKET}?status=ruled")).await;
+    assert_eq!(ids(&ruled["items"]), Vec::<String>::new(), "{arm}: ruled");
+
+    let detail = get_ok(st, o, &format!("{DOCKET}/{}", d.i2)).await;
+    assert_eq!(detail["rulings"], json!([]), "{arm}: detail rulings");
+    assert_eq!(detail["dossiers"], json!([]), "{arm}: detail dossiers");
+    let detail4 = get_ok(st, o, &format!("{DOCKET}/{}", d.i4)).await;
+    assert_eq!(detail4["dossiers"], json!([]), "{arm}: detail dossiers");
+
+    let clusters = get_ok(st, o, CLUSTERS).await;
+    let mut want: Vec<(String, Vec<String>)> = [d.i3, d.i4, d.i5, d.i6, d.i7]
+        .iter()
+        .map(|id| (s(*id), vec![s(*id)]))
+        .collect();
+    want.sort();
+    assert_eq!(
+        cluster_shape(&clusters),
+        want,
+        "{arm}: with no dossier every conflict item is a singleton"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outsider_sees_items_but_no_dossier_or_ruling_under_row_security(pool: PgPool) {
+    let w = world(&pool).await;
+    let d = docket(&pool, &w).await;
+    let st = app_role_state(&pool).await;
+    outsider_sees_no_team_companions(&st, &w, &d, "application role").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outsider_sees_items_but_no_dossier_or_ruling_by_the_predicate_alone(pool: PgPool) {
+    let w = world(&pool).await;
+    let d = docket(&pool, &w).await;
+    let st = predicate_only_state(&pool).await;
+    outsider_sees_no_team_companions(&st, &w, &d, "predicate only").await;
+}
