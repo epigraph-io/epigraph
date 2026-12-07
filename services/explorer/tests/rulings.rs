@@ -663,6 +663,51 @@ async fn an_item_without_a_dossier_or_rulings_says_so() {
     assert!(!body.contains("Dossier history"), "{body}");
 }
 
+/// When the item does not carry its dossier or current ruling inline, the
+/// page falls back to the newest listed dossier (shown in full, not as
+/// history) and to the ruling marked `is_current`.
+#[tokio::test]
+async fn an_item_without_inline_dossier_or_ruling_uses_the_listed_ones() {
+    let app = spawn().await;
+    let mut detail = full_item_detail();
+    detail["item"]["dossier"] = Value::Null;
+    detail["item"]["dossier_claim_id"] = Value::Null;
+    detail["item"]["current_ruling"] = Value::Null;
+    Mock::given(method("GET"))
+        .and(path(item_path(ITEM_A)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+    let res = app
+        .get_as(&format!("/explorer/rulings/item/{ITEM_A}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let body = &res.body;
+    // The newest listed dossier is THE dossier: its full option table and
+    // background render (history rows carry neither).
+    assert!(!body.contains("No dossier is recorded"), "{body}");
+    assert!(body.contains("dossier__background"), "{body}");
+    assert!(body.contains("Alpha consequence text"), "{body}");
+    assert_eq!(
+        body.matches(&format!("href=\"/explorer/claim/{DOSSIER_NEW}\""))
+            .count(),
+        1,
+        "the newest dossier is not repeated as history: {body}"
+    );
+    assert!(
+        body.contains(&format!("href=\"/explorer/claim/{DOSSIER_OLD}\"")),
+        "{body}"
+    );
+    // The ruling marked is_current is the current ruling.
+    assert!(!body.contains("Not ruled yet."), "{body}");
+    assert_eq!(
+        body.matches("ruling--current").count(),
+        2,
+        "the current ruling block and its history row are marked current: {body}"
+    );
+}
+
 /// A 404 says one neutral sentence: it does not tell "not a docket item",
 /// "you cannot read it" and "this API has no docket" apart.
 #[tokio::test]
