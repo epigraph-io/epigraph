@@ -484,3 +484,168 @@ async fn a_transient_server_error_is_retried() {
         .contains("dossiers: 2 created, 0 unchanged, 0 refused, 0 failed"));
     server.verify().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_403_on_one_item_is_a_refusal_and_the_run_goes_on() {
+    // An item private to a group the caller only reads is refused 403 for its
+    // own rows; every other row must still be sent.
+    let server = MockServer::start().await;
+    let fx = fixture();
+    let d = fx["dossiers"].as_array().expect("dossiers");
+    let rl = fx["rulings"].as_array().expect("rulings");
+    let forbidden = json!({"error": "Forbidden", "message": format!("{TEXT} quoted back")});
+    dossier_mock(&d[0], 403, forbidden.clone())
+        .expect(1)
+        .mount(&server)
+        .await;
+    dossier_mock(&d[1], 201, dossier_ack(true))
+        .expect(1)
+        .mount(&server)
+        .await;
+    ruling_mock(&rl[0], 201, ruling_ack(&rl[0], true))
+        .expect(1)
+        .mount(&server)
+        .await;
+    ruling_mock(&rl[1], 403, forbidden)
+        .expect(1)
+        .mount(&server)
+        .await;
+    ruling_mock(&rl[2], 201, ruling_ack(&rl[2], true))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let token = token_file();
+    let uri = server.uri();
+
+    let r = run(&base_args(&uri, token.to_str().expect("utf-8")), &[]).await;
+
+    r.assert_private();
+    assert_eq!(r.code, Some(1), "a 403 row makes the run exit non-zero");
+    assert!(r.stdout.contains(
+        "dossiers: 1 created, 0 unchanged, 1 refused (403: 1), 0 failed, 0 not attempted"
+    ));
+    assert!(r.stdout.contains(
+        "rulings: 2 created, 0 unchanged, 1 refused (403: 1), 0 failed, 0 not attempted"
+    ));
+    assert!(r.stderr.contains(
+        "dossiers[0] item 00000000-0000-4000-8000-0000000d0001: refused 403 (Forbidden)"
+    ));
+    server.verify().await;
+}
+
+/// A file of `n` dossiers, each on its own synthetic item, plus the fixture's
+/// rulings.
+fn many_dossiers(n: usize) -> Value {
+    let mut fx = fixture();
+    let template = fx["dossiers"][0].clone();
+    let rows: Vec<Value> = (0..n)
+        .map(|i| {
+            let mut row = template.clone();
+            row["item_id"] = json!(format!("00000000-0000-4000-8000-0000000e{i:04}"));
+            row
+        })
+        .collect();
+    fx["dossiers"] = json!(rows);
+    fx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forbidden_on_ten_distinct_items_in_a_row_stops_the_run() {
+    // A --group-id the token cannot write to is refused 403 on every row: the
+    // run stops at the default streak of 10 distinct items instead of sending
+    // every row of a large export.
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"error": "Forbidden"})))
+        .expect(10)
+        .mount(&server)
+        .await;
+    let file = write_file(&many_dossiers(12));
+    let token = token_file();
+    let uri = server.uri();
+
+    let r = run(
+        &[
+            "--file",
+            file.to_str().expect("utf-8"),
+            "--api-url",
+            &uri,
+            "--group-id",
+            GROUP,
+            "--token-file",
+            token.to_str().expect("utf-8"),
+        ],
+        &[],
+    )
+    .await;
+
+    r.assert_private();
+    assert_eq!(r.code, Some(1));
+    assert!(r.stdout.contains(
+        "dossiers: 0 created, 0 unchanged, 10 refused (403: 10), 0 failed, 2 not attempted"
+    ));
+    assert!(r
+        .stdout
+        .contains("rulings: 0 created, 0 unchanged, 0 refused, 0 failed, 3 not attempted"));
+    assert!(r.stderr.contains("check that --group-id"));
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_403_streak_counts_distinct_items_not_rows() {
+    // Five rulings on one forbidden item are five per-row refusals of ONE item;
+    // with --max-403-streak 2 the run stops only at the second distinct item.
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"error": "Forbidden"})))
+        .expect(6)
+        .mount(&server)
+        .await;
+    let mut fx = fixture();
+    fx["dossiers"] = json!([]);
+    let mut rows = Vec::new();
+    for i in 0..5 {
+        rows.push(json!({
+            "item_id": "00000000-0000-4000-8000-0000000f0001",
+            "choice": format!("{TEXT} choice {i}"),
+            "note": "",
+            "ruled_at": "2026-01-01T00:00:00Z",
+        }));
+    }
+    for i in 2..5 {
+        rows.push(json!({
+            "item_id": format!("00000000-0000-4000-8000-0000000f000{i}"),
+            "choice": format!("{TEXT} choice"),
+            "note": "",
+            "ruled_at": "2026-01-01T00:00:00Z",
+        }));
+    }
+    fx["rulings"] = json!(rows);
+    let file = write_file(&fx);
+    let token = token_file();
+    let uri = server.uri();
+
+    let r = run(
+        &[
+            "--file",
+            file.to_str().expect("utf-8"),
+            "--api-url",
+            &uri,
+            "--group-id",
+            GROUP,
+            "--token-file",
+            token.to_str().expect("utf-8"),
+            "--max-403-streak",
+            "2",
+        ],
+        &[],
+    )
+    .await;
+
+    r.assert_private();
+    assert_eq!(r.code, Some(1));
+    assert!(r.stdout.contains(
+        "rulings: 0 created, 0 unchanged, 6 refused (403: 6), 0 failed, 2 not attempted"
+    ));
+    server.verify().await;
+}

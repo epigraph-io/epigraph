@@ -34,11 +34,18 @@
 //! are private); a message names the row, the field and the problem only. The
 //! token is never printed and never taken from argv.
 //!
+//! A refused row (any 4xx but 401) is counted and the run goes on, 403
+//! included: the server refuses one item with 403 when the caller may read it
+//! but may not write the edge to it (an item private to a group the caller only
+//! reads). A 401 (the token itself is refused) stops the run, and so does a
+//! streak of 403s on `--max-403-streak` distinct items in a row, which is what a
+//! wrong `--group-id` (a group the caller does not write to) looks like.
+//!
 //! Exit status: 0 when every attempted row was created or unchanged; 1 when a
 //! row was refused, failed after retries, or the run stopped early; 2 when the
 //! arguments, the token or the file are unusable (nothing was written).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -68,8 +75,10 @@ const ATTEMPTS: u32 = 3;
 /// file is validated before any write; a bad row is reported by its index and
 /// field only, never by its text. A re-run is idempotent: rows the server
 /// already holds come back unchanged and nothing new is written. A refused row
-/// (4xx) is counted and the run goes on; a 401 or 403 stops the run, since
-/// every later row would be refused the same way.
+/// (4xx, 403 included: one item can be private to a group the caller only
+/// reads) is counted and the run goes on. A 401 stops the run (the token is
+/// refused), and so do 403s on --max-403-streak distinct items in a row (a
+/// wrong --group-id is refused 403 on every row).
 ///
 /// AUTHORSHIP: run it with YOUR OWN operator token. The server records the
 /// token's principal as the author of every dossier and ruling it writes; the
@@ -114,6 +123,12 @@ struct Args {
     /// file order). The whole file is still validated.
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
+
+    /// Stop the run once rows on N distinct items in a row are refused 403 (a
+    /// group the token cannot write to); 0 never stops. A 403 on a single item
+    /// is a per-row refusal and the run goes on.
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    max_403_streak: usize,
 }
 
 // ── Validated rows ──────────────────────────────────────────────────────────
@@ -537,10 +552,10 @@ struct WriteAck {
 enum Outcome {
     Created,
     Unchanged,
-    /// A 4xx other than 401/403 (and 429), with the body's `error` code when it
-    /// is a short identifier.
+    /// A 4xx other than 401 (and 429), with the body's `error` code when it is
+    /// a short identifier. A 403 is one of these: it can refuse one item only.
     Refused(u16, Option<String>),
-    /// 401 or 403: the token or the group cannot write; the run stops.
+    /// 401: the token is refused; the run stops.
     Unauthorized(u16),
     /// Transport error, 5xx or 429 after every attempt, or a success body
     /// without `was_created`.
@@ -639,7 +654,7 @@ async fn send(build: impl Fn() -> reqwest::RequestBuilder) -> Outcome {
                 Err(_) => Outcome::Failed(format!("{} without was_created", status.as_u16())),
             };
         }
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        if status == StatusCode::UNAUTHORIZED {
             return Outcome::Unauthorized(status.as_u16());
         }
         return Outcome::Refused(status.as_u16(), error_code(&body));
@@ -659,8 +674,8 @@ fn report(what: &str, index: usize, item_id: Uuid, outcome: &Outcome) {
         }
         Outcome::Unauthorized(s) => {
             eprintln!(
-                "{what}[{index}] item {item_id}: refused {s}; the token cannot write to the \
-                 group, so the run stops here"
+                "{what}[{index}] item {item_id}: refused {s}; the token is not accepted, so \
+                 the run stops here"
             );
         }
         Outcome::Failed(why) => eprintln!("{what}[{index}] item {item_id}: failed ({why})"),
@@ -694,14 +709,47 @@ struct Summary {
     rulings: Tally,
 }
 
+/// Consecutive 403s, by distinct item: one item private to a group the caller
+/// only reads refuses its own rows, while a group the caller cannot write to
+/// refuses every item.
+struct ForbiddenStreak {
+    /// Distinct items at which the run stops; 0 never stops.
+    max: usize,
+    items: HashSet<Uuid>,
+}
+
+impl ForbiddenStreak {
+    /// Records one row's outcome; true when the streak reached `max`.
+    fn stop_after(&mut self, item_id: Uuid, outcome: &Outcome) -> bool {
+        if matches!(outcome, Outcome::Refused(403, _)) {
+            self.items.insert(item_id);
+            self.max > 0 && self.items.len() >= self.max
+        } else {
+            self.items.clear();
+            false
+        }
+    }
+
+    fn report(&self) {
+        eprintln!(
+            "rows on {} distinct items in a row were refused 403: check that --group-id is \
+             a team group your token writes to; the run stops here (--max-403-streak 0 \
+             never stops)",
+            self.items.len()
+        );
+    }
+}
+
 /// Writes the validated docket: every dossier first, then every ruling, each
-/// list capped at `limit`. Stops at a 401/403.
+/// list capped at `limit`. Stops at a 401, or at a streak of 403s on
+/// `max_403_streak` distinct items.
 async fn import(
     client: &reqwest::Client,
     api_url: &str,
     group_id: Uuid,
     docket: &Docket,
     limit: Option<usize>,
+    max_403_streak: usize,
 ) -> Summary {
     let base = format!("{}/api/v1/rulings/docket", api_url.trim_end_matches('/'));
     let cap = |n: usize| limit.map_or(n, |l| l.min(n));
@@ -709,6 +757,10 @@ async fn import(
     let mut rulings = Tally::default();
     let n_dossiers = cap(docket.dossiers.len());
     let n_rulings = cap(docket.rulings.len());
+    let mut streak = ForbiddenStreak {
+        max: max_403_streak,
+        items: HashSet::new(),
+    };
 
     for (i, row) in docket.dossiers.iter().take(n_dossiers).enumerate() {
         let url = format!("{base}/{}/dossier", row.item_id);
@@ -719,7 +771,11 @@ async fn import(
         let outcome = send(|| client.put(&url).json(&body)).await;
         report("dossiers", i, row.item_id, &outcome);
         dossiers.record(&outcome);
-        if matches!(outcome, Outcome::Unauthorized(_)) {
+        let stop = streak.stop_after(row.item_id, &outcome);
+        if stop {
+            streak.report();
+        }
+        if stop || matches!(outcome, Outcome::Unauthorized(_)) {
             dossiers.not_attempted = n_dossiers - i - 1;
             rulings.not_attempted = n_rulings;
             return Summary { dossiers, rulings };
@@ -737,7 +793,11 @@ async fn import(
         let outcome = send(|| client.post(&url).json(&body)).await;
         report("rulings", i, row.item_id, &outcome);
         rulings.record(&outcome);
-        if matches!(outcome, Outcome::Unauthorized(_)) {
+        let stop = streak.stop_after(row.item_id, &outcome);
+        if stop {
+            streak.report();
+        }
+        if stop || matches!(outcome, Outcome::Unauthorized(_)) {
             rulings.not_attempted = n_rulings - i - 1;
             break;
         }
@@ -805,7 +865,15 @@ async fn main() -> ExitCode {
         }
     };
 
-    let summary = import(&client, &args.api_url, args.group_id, &docket, args.limit).await;
+    let summary = import(
+        &client,
+        &args.api_url,
+        args.group_id,
+        &docket,
+        args.limit,
+        args.max_403_streak,
+    )
+    .await;
     println!("{}", summary.dossiers.line("dossiers"));
     println!("{}", summary.rulings.line("rulings"));
 
