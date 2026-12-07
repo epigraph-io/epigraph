@@ -535,6 +535,19 @@ impl DbError {
         )
     }
 
+    /// Whether this is migration 370's `AGS01` (an armed agent outside its
+    /// declared write scopes), raised as written by
+    /// `epigraph_require_agent_scope` from a trigger or a definer, e.g. 413's
+    /// plan membership definer. Both transports answer it with its own coded
+    /// text (403 / a denial), so a caller that maps a definer's 42501 to its
+    /// own refusal must leave this one as it is.
+    #[must_use]
+    pub fn is_agent_scope_refusal(&self) -> bool {
+        matches!(self, Self::QueryFailed { source: sqlx::Error::Database(db) }
+            if crate::refusal_codes::lookup(&**db).map(|c| c.code)
+                == Some(crate::refusal_codes::AGENT_SCOPE_REFUSED))
+    }
+
     /// `true` for every refusal of the WRITER's authority that the caller
     /// cannot fix by changing a parameter and that is never a server fault:
     /// migration 105's two personal-group refusals

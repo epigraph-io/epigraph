@@ -137,7 +137,8 @@ pub enum StepOpError {
     /// plan's `executes` edge is the plan's group's (migration 409), so it is
     /// written through migration 413's definer, which re-checks the caller's
     /// live workflow authority in the database and refused it (`WFO07`, or
-    /// `WFO01` / `WFO09` / an armed agent scope's `AGS01`, all 42501). The
+    /// `WFO01` / `WFO09`, all 42501; an armed agent scope's `AGS01` is not
+    /// this: it stays [`StepOpError::Repo`] with its own coded text). The
     /// workflow gate admitted the caller, so this is a gate and database
     /// disagreeing (a link or grant that ended between the two, or a defect):
     /// refused rather than written. Nothing is written.
@@ -831,9 +832,11 @@ pub async fn add_step_as(
         )
         .await
         .map_err(|e| match &e {
+            // An armed agent scope's AGS01 keeps its own coded refusal.
             epigraph_db::DbError::QueryFailed { source }
-                if source.as_database_error().and_then(|d| d.code()).as_deref()
-                    == Some("42501") =>
+                if !e.is_agent_scope_refusal()
+                    && source.as_database_error().and_then(|d| d.code()).as_deref()
+                        == Some("42501") =>
             {
                 StepOpError::PlanMemberRefused {
                     canonical_name: canonical_name.to_string(),

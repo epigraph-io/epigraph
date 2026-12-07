@@ -3026,3 +3026,68 @@ async fn an_http_delegate_write_completes_on_a_one_connection_pool(pool: PgPool)
         "admitted on the delegate arm: {rows:?}"
     );
 }
+
+/// Declare `class` for `agent` in `group`, as a maintenance session does
+/// (migration 356's verb).
+async fn declare_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &'static str) {
+    as_maintenance(pool, move |mut conn| async move {
+        sqlx::query(
+            "SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)",
+        )
+        .bind(agent)
+        .bind(group)
+        .bind(class)
+        .execute(&mut *conn)
+        .await
+        .unwrap_or_else(|e| panic!("declare {class} for {agent} in {group}: {e}"));
+        (conn, ())
+    })
+    .await;
+}
+
+/// With migration 370's agent scopes ARMED, the live delegate holds every
+/// declared scope in its own group but no `edge_write` scope in `t`, which
+/// owns `PUB`'s `executes` edges. Its add_step reaches migration 413's
+/// definer (the gate admits it as a delegate; it does not write `t`), whose
+/// scope door refuses it: the caller reads the scope refusal's own code and
+/// text (`AGS01`, the class and the group), not the definer's "no live
+/// workflow authority", on every transport (REST 403), and nothing is
+/// written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_armed_scope_refusal_in_the_plan_membership_definer_keeps_its_own_code(pool: PgPool) {
+    let w = world(&pool).await;
+    for class in ["claim_write", "edge_write", "evidence_write", "label_write"] {
+        declare_scope(&pool, w.d, w.p_g, class).await;
+    }
+    sqlx::query(
+        "UPDATE public.agent_scope_arming \
+            SET armed = true, changed_at = now(), changed_by = session_user, \
+                reason = 'plan membership definer scope test'",
+    )
+    .execute(&pool)
+    .await
+    .expect("arm the agent scopes");
+    for via in w.d_vias() {
+        let label = via.label();
+        let before = row_counts(&pool).await;
+        let err = via
+            .add_step(PUB, &format!("acme scoped step via {label}"))
+            .await
+            .expect_err("the definer's scope door refuses the delegate");
+        assert!(
+            err.contains("AGS01")
+                && err.contains("edge_write")
+                && err.contains(&w.t.to_string())
+                && !err.contains("no live workflow authority"),
+            "{label}: the scope refusal's own code and text: {err}"
+        );
+        if matches!(via, Via::Rest(..)) {
+            assert!(err.starts_with("403"), "{label}: 403: {err}");
+        }
+        assert_eq!(row_counts(&pool).await, before, "{label}: nothing written");
+    }
+    assert!(
+        definer_arms(&pool, w.pub_wf, w.d).await.is_empty(),
+        "no definer write survives"
+    );
+}

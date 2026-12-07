@@ -750,7 +750,7 @@ pub fn executor_caller_error(
 ) -> McpError {
     match e {
         epigraph_ingest_executor::IngestExecutorError::Repository(db)
-            if db.is_write_authority_refusal() =>
+            if db.is_write_authority_refusal() || db.is_agent_scope_refusal() =>
         {
             db_caller_error(db)
         }
