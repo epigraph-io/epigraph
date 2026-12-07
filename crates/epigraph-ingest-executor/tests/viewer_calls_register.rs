@@ -112,7 +112,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // * stamped: `find_root_by_canonical` (twice), `resolve_ingest_parent`,
     //   `inherited_generation_tenancy` (ids and tenancy pairs of the lineage);
     // * untenanted: `get_by_public_key`, `registered_agent_ids`,
-    //   `get_or_create_system_agent`.
+    //   `get_or_create_system_agent`;
+    // * the refill of an existing public row (migration 413): stamped
+    //   `WorkflowRepository::tenancy_of` (the row's own tenancy, on the stamp
+    //   that just wrote or found it), authority
+    //   `session_admits_group_write_conn` (the stamp's write set, one
+    //   boolean), viewed `ClaimRepository::tenancy_of_conn` (handed the
+    //   caller's viewer through the `Some(viewer)` binding of `caller`), and
+    //   write `create_plan_members_by_definer_signed_conn` (the definer
+    //   re-checks the caller's authority).
     (
         "workflow.rs",
         "execute_plan",
@@ -121,16 +129,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AgentRepository::get_by_public_key",
             "ClaimRepository::create_with_id_if_absent_conn",
             "ClaimRepository::default_decl_for_author",
+            "ClaimRepository::tenancy_of_conn",
             "ClaimRepository::tenancy_on_session_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
+            "EdgeRepository::create_plan_members_by_definer_signed_conn",
+            "GroupMembershipRepository::session_admits_group_write_conn",
             "SystemAgentRepository::registered_agent_ids",
             "WorkflowRepository::find_root_by_canonical",
             "WorkflowRepository::find_root_by_canonical",
             "WorkflowRepository::insert_root",
             "WorkflowRepository::name_has_hidden_rows_conn",
             "WorkflowRepository::resolve_ingest_parent",
+            "WorkflowRepository::tenancy_of",
             "get_or_create_system_agent",
             "inherited_generation_tenancy",
             "owner::caller_writes_group_now",

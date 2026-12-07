@@ -822,7 +822,6 @@ impl EdgeRepository {
              SELECT e.id, e.properties, e.valid_from, e.valid_to \
                FROM edges e \
               WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = 'executes' \
-              ORDER BY e.created_at, e.id \
               LIMIT 1"
                 .to_string()
         } else {
@@ -832,7 +831,6 @@ impl EdgeRepository {
                    FROM edges e \
                   WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = 'executes' \
                     AND {EDGE_IN_FORCE} \
-                  ORDER BY e.created_at, e.id \
                   LIMIT 1"
             )
         };
