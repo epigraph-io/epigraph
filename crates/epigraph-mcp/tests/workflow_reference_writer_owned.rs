@@ -12,7 +12,11 @@
 //! a refusal written when the edges trigger met a workflow end as public.
 //!
 //! Two MCP servers with different signing agents share one database, both on
-//! `epigraph_app`: A (the writer) and Z (a bystander in no group of A's).
+//! `epigraph_app`: A (the writer) and Z (a bystander in no group of A's). Both
+//! declare their signer (`--agent-key`): the stdio workflow gate refuses every
+//! mutation of an existing workflow to a server whose agent is generated per
+//! process (backlog a37edb42), so an undeclared Z could not write the
+//! reference (1) pins.
 //!
 //! 1. A's public -> public references (`invokes`, `depends_on`, `related_to`,
 //!    `alternative_of`) and `store_workflow`'s `executes` edges are owned by
@@ -34,8 +38,10 @@ mod fixture;
 mod common;
 use common::*;
 
+use epigraph_crypto::AgentSigner;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_mcp::embed::McpEmbedder;
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools::edge_mutation::{do_delete_edge, do_patch_edge};
 use epigraph_mcp::tools::link_alternative::do_link_alternative;
@@ -82,12 +88,22 @@ impl Side {
     }
 }
 
+/// Z's declared signing key, distinct from A's (`build_scoped_test_server`'s).
+const Z_SEED: u8 = 0x7B;
+
 async fn sides(pool: &PgPool) -> (Side, Side) {
     let (plain, scoped) = app_role_pools(pool).await;
+    let z_server = EpiGraphMcpFull::new(
+        plain.clone(),
+        AgentSigner::from_bytes(&[Z_SEED; 32]).expect("Z's signer"),
+        McpEmbedder::new(plain.clone(), None).with_scoped_pool(scoped.clone()),
+        /* read_only */ false,
+    )
+    .with_scoped_pool(scoped.clone());
     let mut out = Vec::new();
     for server in [
         build_scoped_test_server(plain.clone(), scoped.clone()),
-        build_scoped_test_server_generated_signer(plain.clone(), scoped.clone()),
+        z_server,
     ] {
         let agent = server.server_agent_id().await.expect("server agent");
         let group = personal_group_of(pool, agent).await;
