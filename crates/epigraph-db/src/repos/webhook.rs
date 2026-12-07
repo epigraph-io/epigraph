@@ -3,7 +3,9 @@
 //! # Why there is no `&Viewer` on any function here
 //!
 //! `webhook_subscriptions` holds no claim content. It holds a delivery URL, an
-//! event-type filter, an HMAC secret and the `agents.id` that registered it —
+//! event-type filter, an HMAC secret sealed with AES-256-GCM (migration 408:
+//! ciphertext, nonce and key id, never the plaintext) and the `agents.id` that
+//! registered it —
 //! and it is outside the §2.4 protected set by construction, because
 //! `tenancy_coverage.rs::protected_set` selects relations with a `claim_id`
 //! column (Generator A) or a foreign key onto `claims` (Generator B) and this
@@ -49,7 +51,17 @@ use uuid::Uuid;
 ///
 /// Primitives only, so `epigraph-db` need not know about `epigraph-api`'s
 /// `WebhookSubscription` (which additionally carries the serde attributes that
-/// keep `secret` out of API responses).
+/// keep the sealed secret out of API responses).
+///
+/// # The secret is sealed before it gets here
+///
+/// Since migration 408 the table has no plaintext column. The three
+/// `secret_*` fields are what `epigraph-api` (`routes/webhooks.rs`,
+/// `WebhookSecretKey::seal`) produced with the server's
+/// `EPIGRAPH_WEBHOOK_SECRET_KEY`; this crate never sees the key and cannot
+/// open them. The schema's CHECKs refuse a nonce that is not 12 bytes, a
+/// ciphertext shorter than a 32-byte secret plus its 16-byte tag, and a blank
+/// key id.
 #[derive(Debug, Clone)]
 pub struct WebhookSubscriptionRow {
     pub id: Uuid,
@@ -59,7 +71,12 @@ pub struct WebhookSubscriptionRow {
     pub agent_id: Uuid,
     pub url: String,
     pub event_types: Vec<String>,
-    pub secret: String,
+    /// AES-256-GCM ciphertext of the signing secret, tag appended.
+    pub secret_ciphertext: Vec<u8>,
+    /// The 12-byte nonce `secret_ciphertext` was sealed with.
+    pub secret_nonce: Vec<u8>,
+    /// `EPIGRAPH_WEBHOOK_SECRET_KEY_ID` of the key that sealed it.
+    pub secret_key_id: String,
     pub active: bool,
     pub created_at: DateTime<Utc>,
 }
@@ -81,14 +98,17 @@ impl WebhookSubscriptionRepository {
     pub async fn insert(pool: &PgPool, row: &WebhookSubscriptionRow) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO webhook_subscriptions \
-                 (id, agent_id, url, event_types, secret, active, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 (id, agent_id, url, event_types, secret_ciphertext, secret_nonce, \
+                  secret_key_id, active, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(row.id)
         .bind(row.agent_id)
         .bind(&row.url)
         .bind(&row.event_types)
-        .bind(&row.secret)
+        .bind(&row.secret_ciphertext)
+        .bind(&row.secret_nonce)
+        .bind(&row.secret_key_id)
         .bind(row.active)
         .bind(row.created_at)
         .execute(pool)
@@ -129,26 +149,47 @@ impl WebhookSubscriptionRepository {
     /// # Errors
     /// [`DbError`] on any database error.
     pub async fn list_active(pool: &PgPool) -> Result<Vec<WebhookSubscriptionRow>, DbError> {
-        let rows =
-            sqlx::query_as::<_, (Uuid, Uuid, String, Vec<String>, String, bool, DateTime<Utc>)>(
-                "SELECT id, agent_id, url, event_types, secret, active, created_at \
+        type Raw = (
+            Uuid,
+            Uuid,
+            String,
+            Vec<String>,
+            Vec<u8>,
+            Vec<u8>,
+            String,
+            bool,
+            DateTime<Utc>,
+        );
+        let rows = sqlx::query_as::<_, Raw>(
+            "SELECT id, agent_id, url, event_types, secret_ciphertext, secret_nonce, \
+                    secret_key_id, active, created_at \
                FROM webhook_subscriptions WHERE active ORDER BY created_at",
-            )
-            .fetch_all(pool)
-            .await?;
+        )
+        .fetch_all(pool)
+        .await?;
         Ok(rows
             .into_iter()
             .map(
-                |(id, agent_id, url, event_types, secret, active, created_at)| {
-                    WebhookSubscriptionRow {
-                        id,
-                        agent_id,
-                        url,
-                        event_types,
-                        secret,
-                        active,
-                        created_at,
-                    }
+                |(
+                    id,
+                    agent_id,
+                    url,
+                    event_types,
+                    secret_ciphertext,
+                    secret_nonce,
+                    secret_key_id,
+                    active,
+                    created_at,
+                )| WebhookSubscriptionRow {
+                    id,
+                    agent_id,
+                    url,
+                    event_types,
+                    secret_ciphertext,
+                    secret_nonce,
+                    secret_key_id,
+                    active,
+                    created_at,
                 },
             )
             .collect())
