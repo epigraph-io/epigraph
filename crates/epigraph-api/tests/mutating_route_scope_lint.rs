@@ -257,6 +257,9 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
         "revoke_signature::revoke_claim_signature",
         Scope("claims:revoke-signature"),
     ),
+    // Rulings Docket write path (backlog f717ae8c): team-owned claims.
+    ("rulings_record::put_dossier", Scope("claims:write")),
+    ("rulings_record::record_ruling", Scope("claims:write")),
     ("search::semantic_search", Exempt(READ_ONLY_POST)),
     ("spans::close_span", Scope("claims:write")),
     ("spans::create_span", Scope("claims:write")),

@@ -141,6 +141,10 @@ pub mod reasoning;
 #[cfg(feature = "db")]
 pub mod recall_events;
 pub mod revoke_signature;
+/// The Rulings Docket write path (backlog f717ae8c): an operator's ruling and a
+/// docket item's dossier, written as team-owned claims.
+#[cfg(feature = "db")]
+pub mod rulings_record;
 #[cfg(feature = "db")]
 pub mod search;
 pub mod sources;
@@ -611,6 +615,16 @@ pub fn create_router_with_extensions(
             post(revoke_signature::revoke_claim_signature),
         )
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
+        // Rulings Docket write path (backlog f717ae8c, `routes/rulings_record.rs`):
+        // claims:write, checked in the handler.
+        .route(
+            "/api/v1/rulings/docket/:item_id/ruling",
+            post(rulings_record::record_ruling),
+        )
+        .route(
+            "/api/v1/rulings/docket/:item_id/dossier",
+            put(rulings_record::put_dossier),
+        )
         .route(
             "/api/v1/webhooks",
             post(webhooks::register_webhook).get(webhooks::list_webhooks),

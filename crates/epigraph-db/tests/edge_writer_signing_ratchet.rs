@@ -435,6 +435,12 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
+        "crates/epigraph-api/src/routes/rulings_record.rs",
+        "write_record",
+        2,
+        Signed,
+    ),
+    site(
         "crates/epigraph-api/src/routes/spans.rs",
         "close_span",
         2,

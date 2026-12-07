@@ -1,0 +1,692 @@
+//! The Rulings Docket write path (backlog f717ae8c, wave W03):
+//! `POST /api/v1/rulings/docket/:item_id/ruling` and
+//! `PUT /api/v1/rulings/docket/:item_id/dossier`, served over HTTP on the
+//! APPLICATION ROLE (`epigraph_app`, `connect_downgraded_for_tests`) with the
+//! API edge signer attached, as `bin/server.rs` builds it. The raw `pool` is
+//! the harness superuser, used only to seed and to read state back.
+//!
+//! Every text here is synthetic.
+#![cfg(feature = "db")]
+
+#[allow(dead_code)]
+mod common;
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use epigraph_api::edge_signer::{self, ApiEdgeSigner};
+use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_crypto::AgentSigner;
+use epigraph_db::{ScopedPool, SessionGucMode};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+/// Serve the router on the app role with a fresh API signing key; returns the
+/// address, the shutdown handle and the signer agent.
+async fn spawn(pool: &PgPool) -> (SocketAddr, oneshot::Sender<()>, Uuid) {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: every arm is vacuous"
+    );
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let signer = AgentSigner::generate();
+    let signer_id = edge_signer::resolve_signer_agent(pool, &signer)
+        .await
+        .expect("resolve the API signer agent");
+    let mut state = AppState::with_db(raw, ApiConfig::default())
+        .with_edge_signer(Some(Arc::new(ApiEdgeSigner::new(signer, signer_id))));
+    state.scoped = Some(scoped);
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+    let app = epigraph_api::routes::create_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    (addr, tx, signer_id)
+}
+
+async fn team(pool: &PgPool, label: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let key: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, $2, 'did:epigraph:test-team:' || $1::text, $3, 'team')",
+    )
+    .bind(id)
+    .bind(label)
+    .bind(&key)
+    .execute(pool)
+    .await
+    .expect("seed team");
+    id
+}
+
+async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+/// Give `item` labels and a properties object (so "unchanged" is measurable).
+async fn label_item(pool: &PgPool, item: Uuid, labels: &[&str]) {
+    sqlx::query(
+        "UPDATE claims SET labels = $2, properties = '{\"synthetic\": {\"k\": 1}}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(item)
+    .bind(labels.iter().map(|l| (*l).to_string()).collect::<Vec<_>>())
+    .execute(pool)
+    .await
+    .expect("label the item");
+}
+
+async fn item_state(pool: &PgPool, item: Uuid) -> (Vec<String>, Value, String, Uuid) {
+    sqlx::query_as(
+        "SELECT labels, properties, visibility::text, owner_group_id FROM claims WHERE id = $1",
+    )
+    .bind(item)
+    .fetch_one(pool)
+    .await
+    .expect("item state")
+}
+
+async fn send(
+    addr: SocketAddr,
+    method: reqwest::Method,
+    path: &str,
+    agent: Uuid,
+    body: Value,
+) -> (u16, Value) {
+    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    send_with(addr, method, path, &token, body).await
+}
+
+async fn send_with(
+    addr: SocketAddr,
+    method: reqwest::Method,
+    path: &str,
+    token: &str,
+    body: Value,
+) -> (u16, Value) {
+    let resp = reqwest::Client::new()
+        .request(method, format!("http://{addr}{path}"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .expect("request");
+    let status = resp.status().as_u16();
+    let text = resp.text().await.expect("body");
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+async fn rule(addr: SocketAddr, agent: Uuid, item: Uuid, body: Value) -> (u16, Value) {
+    send(
+        addr,
+        reqwest::Method::POST,
+        &format!("/api/v1/rulings/docket/{item}/ruling"),
+        agent,
+        body,
+    )
+    .await
+}
+
+async fn put_dossier(addr: SocketAddr, agent: Uuid, item: Uuid, body: Value) -> (u16, Value) {
+    send(
+        addr,
+        reqwest::Method::PUT,
+        &format!("/api/v1/rulings/docket/{item}/dossier"),
+        agent,
+        body,
+    )
+    .await
+}
+
+async fn count_labelled(pool: &PgPool, label: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM claims WHERE $1 = ANY(labels)")
+        .bind(label)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn count_edges(pool: &PgPool, source: Uuid, relationship: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = $2")
+        .bind(source)
+        .bind(relationship)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[derive(sqlx::FromRow, Debug)]
+struct StoredClaim {
+    content: String,
+    agent_id: Uuid,
+    visibility: String,
+    owner_group_id: Uuid,
+    labels: Vec<String>,
+    properties: Value,
+    signer_id: Option<Uuid>,
+    signed: bool,
+}
+
+async fn stored(pool: &PgPool, id: Uuid) -> StoredClaim {
+    sqlx::query_as(
+        "SELECT content, agent_id, visibility::text AS visibility, owner_group_id, labels, \
+                properties, signer_id, signature IS NOT NULL AS signed \
+           FROM claims WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("stored claim")
+}
+
+/// `(owner_group_id, co_owner_group_id, signer_id, signed)` of the one
+/// `source -relationship-> target` edge.
+async fn edge(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+) -> (Uuid, Option<Uuid>, Option<Uuid>, bool) {
+    sqlx::query_as(
+        "SELECT owner_group_id, co_owner_group_id, signer_id, signature IS NOT NULL \
+           FROM edges WHERE source_id = $1 AND target_id = $2 AND relationship = $3",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("edge {source} -{relationship}-> {target}: {e}"))
+}
+
+fn id_of(v: &Value) -> Uuid {
+    v.as_str()
+        .unwrap_or_else(|| panic!("not an id: {v}"))
+        .parse()
+        .unwrap()
+}
+
+/// The world: a TEAM `t` that `alice` writes and `bob` only reads, `carol`
+/// (a foreign author, also a writer of `t`), and `dave` in no team.
+struct World {
+    t: Uuid,
+    alice: Uuid,
+    alice_home: Uuid,
+    bob: Uuid,
+    carol: Uuid,
+    dave: Uuid,
+}
+
+async fn world(pool: &PgPool) -> World {
+    let t = team(pool, "rul-team").await;
+    let (alice, alice_home) = fixture::seed_agent_with_group(pool, "rul-alice").await;
+    let (bob, _) = fixture::seed_agent_with_group(pool, "rul-bob").await;
+    let (carol, _) = fixture::seed_agent_with_group(pool, "rul-carol").await;
+    let (dave, _) = fixture::seed_agent_with_group(pool, "rul-dave").await;
+    add_member(pool, t, alice, "writer").await;
+    add_member(pool, t, bob, "reader").await;
+    add_member(pool, t, carol, "writer").await;
+    World {
+        t,
+        alice,
+        alice_home,
+        bob,
+        carol,
+        dave,
+    }
+}
+
+/// A ruling lands in the TEAM (owner, visibility, author = the caller), with
+/// its label, properties and content shape, a signed `item -RESOLVED_BY->`
+/// edge and an `AUTHORED` edge; the item, a PUBLIC claim another agent wrote
+/// and the world group owns (a group the caller cannot write), is untouched.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_ruling_is_team_owned_operator_authored_and_leaves_the_item_untouched(pool: PgPool) {
+    let (addr, _stop, signer) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic public item").await;
+    label_item(&pool, item, &["backlog", "decision-needed"]).await;
+    let before = item_state(&pool, item).await;
+    let world_group = fixture::world_group(&pool).await;
+    assert_eq!(before.3, world_group, "the item is world-owned");
+
+    let (status, body) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "option-a", "note": "synthetic note"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["was_created"], true, "{body}");
+    let r = &body["ruling"];
+    let id = id_of(&r["claim_id"]);
+    assert_eq!(id_of(&r["item_id"]), item);
+    assert_eq!(r["choice"], "option-a");
+    assert_eq!(r["note"], "synthetic note");
+    assert_eq!(id_of(&r["author_agent_id"]), w.alice);
+    assert_eq!(id_of(&r["owner_group_id"]), w.t);
+    assert_eq!(r["is_current"], true, "{body}");
+
+    let c = stored(&pool, id).await;
+    assert_eq!(
+        c.content,
+        format!("Ruling on {item}: option-a. synthetic note")
+    );
+    assert_eq!(c.agent_id, w.alice, "the operator is the author");
+    assert_eq!(
+        (c.visibility.as_str(), c.owner_group_id),
+        ("group", w.t),
+        "owned by the TEAM, never the caller's personal group {}",
+        w.alice_home
+    );
+    assert_eq!(c.labels, vec!["operator-ruling".to_string()]);
+    assert_eq!(c.properties["ruling"]["item_id"], item.to_string());
+    assert_eq!(c.properties["ruling"]["choice"], "option-a");
+    assert_eq!(c.properties["ruling"]["note"], "synthetic note");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(c.properties["ruling"]["ruled_at"].as_str().unwrap())
+            .is_ok(),
+        "{:?}",
+        c.properties
+    );
+    assert_eq!(c.signer_id, Some(signer), "the API attests the claim");
+    assert!(c.signed);
+
+    let (owner, co, edge_signer, edge_signed) = edge(&pool, item, id, "RESOLVED_BY").await;
+    assert_eq!(
+        (owner, co),
+        (w.t, None),
+        "a public item's edge is the team's"
+    );
+    assert_eq!(edge_signer, Some(signer), "signed by the API edge signer");
+    assert!(edge_signed);
+    let (_, _, authored_signer, _) = edge(&pool, w.alice, id, "AUTHORED").await;
+    assert_eq!(authored_signer, Some(signer));
+
+    assert_eq!(
+        item_state(&pool, item).await,
+        before,
+        "nothing written on the item"
+    );
+}
+
+/// An item another agent wrote INTO the team (private to it) takes a ruling
+/// from any writer of the team; its edge is the team's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_item_by_another_author_takes_a_ruling(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_group_claim(&pool, w.carol, w.t, "rul synthetic team item").await;
+    label_item(&pool, item, &["graph_conflict"]).await;
+    let before = item_state(&pool, item).await;
+
+    let (status, body) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "moot", "note": ""}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let id = id_of(&body["ruling"]["claim_id"]);
+    assert_eq!(
+        stored(&pool, id).await.content,
+        format!("Ruling on {item}: moot. ")
+    );
+    assert_eq!(edge(&pool, item, id, "RESOLVED_BY").await.0, w.t);
+    assert_eq!(item_state(&pool, item).await, before);
+}
+
+/// `group_id` naming the caller's PERSONAL group is a 400 (ownership goes to
+/// the team), a reader of the team and an outsider are 403, and none of them
+/// writes anything. Both routes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn personal_group_is_400_and_a_non_writer_is_403_with_nothing_written(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic gate item").await;
+    label_item(&pool, item, &["decision"]).await;
+    let ruling = |g: Uuid| json!({"group_id": g, "choice": "a", "note": "n"});
+    let dossier = |g: Uuid| json!({"group_id": g, "dossier": {"question": "q?"}});
+
+    let (status, body) = rule(addr, w.alice, item, ruling(w.alice_home)).await;
+    assert_eq!(status, 400, "personal group: {body}");
+    let (status, body) = put_dossier(addr, w.alice, item, dossier(w.alice_home)).await;
+    assert_eq!(status, 400, "personal group (dossier): {body}");
+
+    for (who, name) in [(w.bob, "reader"), (w.dave, "outsider")] {
+        let (status, body) = rule(addr, who, item, ruling(w.t)).await;
+        assert_eq!(status, 403, "{name}: {body}");
+        let (status, body) = put_dossier(addr, who, item, dossier(w.t)).await;
+        assert_eq!(status, 403, "{name} (dossier): {body}");
+    }
+
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
+    assert_eq!(count_labelled(&pool, "ruling-dossier").await, 0);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE content LIKE 'Ruling on %'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "nothing written");
+}
+
+/// An unreadable item is a 404; a readable claim that is not a docket item
+/// (no docket label, or no longer current) is a 400; claims:write is required.
+#[sqlx::test(migrations = "../../migrations")]
+async fn unreadable_is_404_non_docket_is_400_and_the_scope_is_required(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let other = team(&pool, "rul-other-team").await;
+    add_member(&pool, other, w.dave, "writer").await;
+    let hidden = fixture::seed_group_claim(&pool, w.dave, other, "rul synthetic hidden").await;
+    label_item(&pool, hidden, &["decision"]).await;
+    let plain = fixture::seed_public_claim(&pool, w.carol, "rul synthetic plain").await;
+    label_item(&pool, plain, &["backlog"]).await;
+    let retired = fixture::seed_public_claim(&pool, w.carol, "rul synthetic retired").await;
+    label_item(&pool, retired, &["decision"]).await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(retired)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let body = json!({"group_id": w.t, "choice": "a", "note": "n"});
+
+    let (status, b) = rule(addr, w.alice, hidden, body.clone()).await;
+    assert_eq!(status, 404, "{b}");
+    let (status, b) = rule(addr, w.alice, Uuid::new_v4(), body.clone()).await;
+    assert_eq!(status, 404, "{b}");
+    let (status, b) = rule(addr, w.alice, plain, body.clone()).await;
+    assert_eq!(status, 400, "{b}");
+    let (status, b) = rule(addr, w.alice, retired, body.clone()).await;
+    assert_eq!(status, 400, "{b}");
+
+    let docket = fixture::seed_public_claim(&pool, w.carol, "rul synthetic scoped").await;
+    label_item(&pool, docket, &["decision"]).await;
+    let read_only = common::mint_token_with_agent(&["claims:read"], w.alice);
+    let (status, b) = send_with(
+        addr,
+        reqwest::Method::POST,
+        &format!("/api/v1/rulings/docket/{docket}/ruling"),
+        &read_only,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, 403, "claims:write is required: {b}");
+
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        docket,
+        json!({"group_id": w.t, "choice": "x".repeat(201), "note": ""}),
+    )
+    .await;
+    assert_eq!(status, 400, "choice over 200 characters: {b}");
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        docket,
+        json!({"group_id": w.t, "choice": "a", "note": "n".repeat(20_001)}),
+    )
+    .await;
+    assert_eq!(status, 400, "note over 20000 bytes: {b}");
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        docket,
+        json!({"group_id": w.t, "choice": "a", "ruled_at": "not a time"}),
+    )
+    .await;
+    assert_eq!(status, 400, "ruled_at not RFC 3339: {b}");
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        docket,
+        json!({"group_id": w.t, "choice": "a", "ruled_at": "2999-01-01T00:00:00Z"}),
+    )
+    .await;
+    assert_eq!(status, 400, "ruled_at in the future: {b}");
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
+}
+
+/// An identical re-submit by the same caller returns the same claim with
+/// `was_created: false` (200) and writes no second claim or edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_identical_resubmit_is_idempotent(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic idem").await;
+    label_item(&pool, item, &["decision"]).await;
+    let body = json!({"group_id": w.t, "choice": "b", "note": "same"});
+
+    let (s1, b1) = rule(addr, w.alice, item, body.clone()).await;
+    assert_eq!(s1, 201, "{b1}");
+    let (s2, b2) = rule(addr, w.alice, item, body).await;
+    assert_eq!(s2, 200, "{b2}");
+    assert_eq!(b2["was_created"], false, "{b2}");
+    assert_eq!(b1["ruling"]["claim_id"], b2["ruling"]["claim_id"]);
+    assert_eq!(b1["ruling"]["ruled_at"], b2["ruling"]["ruled_at"]);
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 1);
+    assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 1);
+}
+
+/// A historical `ruled_at` is stored (normalized to UTC), and the CURRENT
+/// ruling is the newest by `ruled_at`, not by write order.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_historical_ruled_at_is_stored_and_orders_currency(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic history").await;
+    label_item(&pool, item, &["decision"]).await;
+
+    let (status, body) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "first", "note": "", "ruled_at": "2025-03-04T06:06:07+01:00"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let first = id_of(&body["ruling"]["claim_id"]);
+    assert_eq!(body["ruling"]["ruled_at"], "2025-03-04T05:06:07.000000Z");
+    assert_eq!(
+        stored(&pool, first).await.properties["ruling"]["ruled_at"],
+        "2025-03-04T05:06:07.000000Z"
+    );
+    assert_eq!(body["ruling"]["is_current"], true);
+
+    // Written later, ruled EARLIER: history, not current.
+    let (status, body) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "older", "note": "", "ruled_at": "2024-01-01T00:00:00Z"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["ruling"]["is_current"], false, "{body}");
+
+    // Ruled now: current.
+    let (status, body) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "latest", "note": ""}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["ruling"]["is_current"], true, "{body}");
+    assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 3);
+}
+
+/// A dossier PUT writes a team-owned `ruling-dossier` claim with the contract
+/// content and an `item -relates_to->` edge; the same dossier again is 200
+/// `was_created: false`; a CHANGED dossier is a newer claim, the first kept as
+/// history; the item is untouched.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_dossier_is_a_newer_claim(pool: PgPool) {
+    let (addr, _stop, signer) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic dossier item").await;
+    label_item(&pool, item, &["decision-needed"]).await;
+    let before = item_state(&pool, item).await;
+    let d1 = json!({
+        "question": "Synthetic question?",
+        "background": "Synthetic background.",
+        "options": [{"key": "a", "label": "A", "consequence": "c", "effort": "s", "follow_up": "f"}],
+        "recommendation": {"option_key": "a", "rationale": "r"},
+        "cluster": null
+    });
+
+    let (status, b1) =
+        put_dossier(addr, w.alice, item, json!({"group_id": w.t, "dossier": d1})).await;
+    assert_eq!(status, 201, "{b1}");
+    assert_eq!(b1["was_created"], true);
+    let first = id_of(&b1["dossier_claim_id"]);
+    let c = stored(&pool, first).await;
+    assert_eq!((c.visibility.as_str(), c.owner_group_id), ("group", w.t));
+    assert_eq!(c.agent_id, w.alice);
+    assert_eq!(c.labels, vec!["ruling-dossier".to_string()]);
+    assert_eq!(c.signer_id, Some(signer));
+    let mut expected = d1.clone();
+    expected["item_id"] = json!(item.to_string());
+    assert_eq!(
+        c.properties["dossier"], expected,
+        "properties.dossier is the contract shape"
+    );
+    let digest = {
+        let canonical = epigraph_crypto::to_canonical_json(&expected).unwrap();
+        let mut h = hex::encode(epigraph_crypto::ContentHasher::hash(canonical.as_bytes()));
+        h.truncate(16);
+        h
+    };
+    assert_eq!(
+        c.content,
+        format!("Dossier for {item} ({digest}): Synthetic question?")
+    );
+    let (owner, _, edge_signer, _) = edge(&pool, item, first, "relates_to").await;
+    assert_eq!(owner, w.t);
+    assert_eq!(edge_signer, Some(signer));
+
+    let (status, again) =
+        put_dossier(addr, w.alice, item, json!({"group_id": w.t, "dossier": d1})).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["was_created"], false);
+    assert_eq!(id_of(&again["dossier_claim_id"]), first);
+
+    let mut d2 = d1.clone();
+    d2["cluster"] = json!("synthetic-cluster");
+    let (status, b2) =
+        put_dossier(addr, w.alice, item, json!({"group_id": w.t, "dossier": d2})).await;
+    assert_eq!(status, 201, "{b2}");
+    let second = id_of(&b2["dossier_claim_id"]);
+    assert_ne!(second, first, "a changed dossier is a new claim");
+    let (t1, t2): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT (SELECT created_at FROM claims WHERE id = $1), \
+                    (SELECT created_at FROM claims WHERE id = $2)",
+    )
+    .bind(first)
+    .bind(second)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(t2 >= t1, "the changed dossier is the newer one");
+    assert_eq!(
+        count_labelled(&pool, "ruling-dossier").await,
+        2,
+        "history kept"
+    );
+    assert_eq!(count_edges(&pool, item, "relates_to").await, 2);
+
+    let (status, b) = put_dossier(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "dossier": {"item_id": Uuid::new_v4(), "question": "q"}}),
+    )
+    .await;
+    assert_eq!(status, 400, "a dossier.item_id naming another item: {b}");
+    assert_eq!(
+        item_state(&pool, item).await,
+        before,
+        "nothing written on the item"
+    );
+}
+
+/// The claim and its edge commit together or not at all. An item PRIVATE to
+/// another group the caller only READS gives an edge owned by that group
+/// (co-owned by the team), which the caller may not write: the edge insert is
+/// refused AFTER the ruling claim was inserted, and the 403 leaves neither.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_refusal_rolls_the_ruling_back(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let foreign = team(&pool, "rul-foreign-team").await;
+    add_member(&pool, foreign, w.dave, "writer").await;
+    add_member(&pool, foreign, w.alice, "reader").await;
+    let item = fixture::seed_group_claim(&pool, w.dave, foreign, "rul synthetic foreign").await;
+    label_item(&pool, item, &["decision"]).await;
+    let edges_before: i64 = sqlx::query_scalar("SELECT count(*) FROM edges")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let (status, body) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "a", "note": "rollback probe"}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE content = $1")
+        .bind(format!("Ruling on {item}: a. rollback probe"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "the ruling claim rolled back with the refused edge");
+    let edges_after: i64 = sqlx::query_scalar("SELECT count(*) FROM edges")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(edges_after, edges_before, "no edge written");
+}
