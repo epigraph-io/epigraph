@@ -1425,6 +1425,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // `item -RESOLVED_BY|relates_to-> claim` edge and the caller's `AUTHORED`
     // edge, on the transaction stamped from the caller after the item was read
     // through the viewer; the edge trigger and WITH CHECK decide the edges.
+    // stamped: `owner_of` reads the tenancy of the duplicate claim
+    // `create_or_get_signed` just found through the viewer, on the same
+    // transaction, to refuse (409) a match another group owns.
     (
         "rulings_record.rs",
         "write_record",
@@ -1434,6 +1437,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::update_labels_conn",
             "EdgeRepository::create_if_not_exists_signed_conn",
             "EdgeRepository::create_if_not_exists_signed_conn",
+            "owner_of",
         ],
     ),
     // no SQL (embeddings, including `generate_walk_query_embedding`, the
