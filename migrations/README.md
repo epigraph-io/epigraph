@@ -6874,6 +6874,39 @@ the commit that closes it. No block is open.
   binary back first; drops the function; edges it wrote stay their plan groups'). **Deploy
   order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
   database.**
+- **415**: `belief_fold_provenance_marker` (backlog d96bf019; operator ruling 2026-12-08, option
+  (b)). Ruling R-80 vacates a claim's cache only when the cache COULD HAVE FOLDED one of the
+  inadmissible inputs it finds: before, any cached belief counted, so a group-private source wired
+  onto a claim after its cache was written blanked a legitimate value at the next claim-wide
+  recompute and told the claim's readers that a hidden input existed. Adds
+  `claims.belief_folded_at timestamptz` (when the cache was last written) and
+  `mass_functions.first_stored_at timestamptz NOT NULL` (when the row's key was first stored; not
+  `created_at`, which the BBA upsert resets on an in-place rewrite), both with the default
+  `now()` (catalog-only: every existing cache and BBA reads the migration time, so every existing
+  input vacates exactly as before; the default is then dropped on `claims`). Two row triggers keep
+  them, so no writer can forget either: `epigraph_stamp_belief_folded_at()` stamps
+  `clock_timestamp()` on every INSERT that carries a cache and every UPDATE that CHANGES `belief`,
+  `plausibility`, `pignistic_prob` (or the marker itself; a write of the same values is no new
+  fold and moves nothing), NULL when all three are NULL after the write (a clear);
+  it covers the owner's writer, the foreign-writer definers (267/367 cache, 114 clear) inside their
+  own UPDATEs, BP apply, the CLI cache restore and any later writer. `epigraph_keep_first_stored_at()`
+  lets `first_stored_at` only move earlier (a missing or future time on INSERT becomes `now()`). Both
+  functions are SECURITY INVOKER on `pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC. 392's
+  operator-team column guard (`epigraph_operator_team_claim_guard`, AFTER UPDATE) is re-stated
+  with `belief_folded_at` admitted beside the cache columns, or an evidence attach through an
+  operator's team grant would be refused `OPW01`; 166's role-agent check fires before the stamp
+  and is unchanged. The rule,
+  read by `DerivationScopeRepository::cache_could_have_folded`: an input could have been folded iff
+  `belief_folded_at IS NULL OR first_stored_at <= belief_folded_at`; a narrowing after the fold
+  moves neither time, so R-80's guarantee holds. The factor backfill's `rewire_one` carries the
+  deleted rows' earliest `first_stored_at` onto their successor; a restore from a row image takes
+  the image's own time (or its `created_at` before 415). Pinned by
+  `epigraph-engine/tests/belief_fold_marker_migration_415.rs` (backfill, writers, clamp, upsert,
+  concurrent store), `epigraph-engine/tests/r80_vacate_only_a_cache_that_could_have_folded.rs`
+  (the defect, the guarantee for each derivation source, the cascade oracle) and `epigraph-api/tests/bp_apply_stamps_belief_folded_at.rs`.
+  Undo: `docs/runbooks/415-undo.sql` (roll the binary back first: it reads both columns).
+  **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the triggers).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
