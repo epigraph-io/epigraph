@@ -656,6 +656,42 @@ The roles:
   the move. Using `edge_factor::recompute_claim_cached_belief`, or vacating where
   `derivation_scope::must_vacate_cache` says so (R-80). It also drops or recomputes that
   claim's `ds_combined_beliefs` / `ds_bayesian_divergence` rows.
+  * **R-80 vacates only a cache that could have folded the input** (migration 415, backlog
+    d96bf019). A cache is vacated when the claim has inputs, none of them is admissible, and the
+    cache **could have folded** one of them. Two times decide "could have folded":
+    * `claims.belief_folded_at`, when the cache was last written. A row trigger stamps it on
+      every write that changes `belief`, `plausibility` or `pignistic_prob`, whoever writes, and
+      nulls it on a clear. A write of the same values moves nothing.
+    * `mass_functions.first_stored_at`, when the row's key was first stored. The BBA upsert never
+      touches it, and it only moves earlier. `created_at` cannot serve: the upsert resets it on
+      every in-place rewrite.
+
+    An input could have been folded iff `belief_folded_at IS NULL OR first_stored_at <=
+    belief_folded_at`. The check is `DerivationScopeRepository::cache_could_have_folded`, and
+    every vacate path asks it: `must_vacate_cache` (claim-wide), the widening acts' owner-frame
+    gate, and the atom cache's AEF fold.
+    * **Why times, and why no narrowing event.** A narrowing after the fold (of the edge, the
+      edge's source claim, the BBA or its evidence) changes neither time, so a cache that folded
+      an input which later becomes inadmissible **is still vacated**: R-80's original guarantee.
+      Only an input first stored after the cache was written no longer vacates it. Such an input
+      cannot be in the value. Before 415, the next claim-wide recompute replaced a legitimate value
+      with Bel 0 / Pl 1. That told the claim's readers that a hidden input had just been wired.
+    * **The same rule on the other paths.** The retraction cascade's unbacked arm, the factor
+      backfill's clear and the supersede preview treat rows the cache could not have folded as
+      absent (`derivation_scope::inputs_hidden_from_cache`). A claim whose folded admissible input
+      is withdrawn therefore ends exactly as it would without the later hidden one. When the
+      factor backfill replaces an edge's rows with their successor, the successor carries over the
+      earliest `first_stored_at`.
+    * **Backfill.** 415 adds both columns with the default `now()` (catalog-only). Every existing
+      cache and every existing BBA reads the same migration time, so every existing input behaves
+      exactly as before. Caches already blanked under the old rule are not repaired; that is an
+      operator data step.
+    * **What it leaves.**
+      * An input deleted outside the rewiring paths is not compared.
+      * An inadmissible input stored before a later change of the cache (a fold of other
+        admissible inputs, a BP apply, a restore) is read as foldable from then on, because the
+        marker moves past it. That errs toward vacating. Telling "existed at fold time" from
+        "was admissible at fold time" would need admissibility history.
   * The combination runs in Rust, so this is a step in the repository call that wraps the
     definer. It is not part of the definer body: 114 records why a definer takes cache values
     from the caller rather than computing them.
