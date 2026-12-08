@@ -339,6 +339,8 @@ impl DerivationScopeRepository {
     ///
     /// Empty `row_ids`: `false` unless the fold time is unknown, since then no
     /// row is in question. Callers pass the inputs they found inadmissible.
+    /// A retracted row is no input: it never counts as one the cache could
+    /// have folded (the callers' reads already exclude retracted rows).
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
@@ -359,11 +361,13 @@ impl DerivationScopeRepository {
                             OR EXISTS (SELECT 1 FROM mass_functions mf \
                                         WHERE mf.id = ANY($2) \
                                           AND mf.claim_id = c.id \
+                                          AND {not_retracted} \
                                           AND mf.first_stored_at <= c.belief_folded_at)) \
                        /* {{VISIBILITY:c}} */)",
                 // Named in code, as in `claim_has_fold_cache`, so the
                 // role-blind belief-read lint sees the role dispatch.
                 is_compound = IS_COMPOUND_DEFINER_CALL,
+                not_retracted = not_retracted_predicate("mf."),
             ),
             3,
         );
