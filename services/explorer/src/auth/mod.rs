@@ -21,6 +21,15 @@
 //!   `SameSite=None; Partitioned` cookie the iframe can hold.
 //! - `POST /auth/logout` (Origin-checked) revokes the refresh token upstream,
 //!   drops the session and clears both cookies.
+//! - `GET /auth/step-up?return_to=` (the Rulings Docket ruling form, operator
+//!   ruling 2026-12-07) runs the same code flow for an EXISTING session,
+//!   asking for `claims:write` alone ([`oauth::STEP_UP_SCOPE`]). Its callback
+//!   creates no session and sets no cookie: it checks that the browser still
+//!   presents the session that asked, that upstream granted `claims:write`,
+//!   and that the new token names the same principal (`agent_id`) as the
+//!   session's; revokes the new refresh token at once; and attaches the
+//!   access token beside the read pair as a [`WriteGrant`] with a fresh CSRF
+//!   token. Browsing keeps using the read pair.
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -45,8 +54,8 @@ pub use extract::{resolve_auth, Caller, PageCtx, RequestAuth, SignedIn, PRODUCT_
 pub use refresh::{refresh_session, RefreshError};
 pub use session::{
     clear_embed_session_cookie, clear_session_cookie, embed_session_cookie, random_token,
-    read_session_cookie, session_cookie, Session, SessionId, SessionStore, SESSION_COOKIE,
-    SESSION_COOKIE_HOST_PREFIXED,
+    read_session_cookie, session_cookie, Session, SessionId, SessionStore, WriteGrant,
+    SESSION_COOKIE, SESSION_COOKIE_HOST_PREFIXED,
 };
 
 use flow::{Handoff, PendingLogin, HANDOFF_TTL, MAX_PENDING_LOGINS, PENDING_LOGIN_TTL};
@@ -58,6 +67,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/callback", get(callback))
         .route("/auth/logout", post(logout))
         .route("/auth/redeem", post(redeem))
+        .route("/auth/step-up", get(step_up))
 }
 
 // ---- templates ----------------------------------------------------------------
@@ -88,7 +98,7 @@ struct PopupPage {
     message: String,
 }
 
-/// A page-mode sign-in that could not finish.
+/// A page-mode sign-in (or step-up) that could not finish.
 #[derive(askama::Template)]
 #[template(path = "auth/failed.html")]
 struct FailedPage {
@@ -97,6 +107,16 @@ struct FailedPage {
     title: &'static str,
     message: String,
     retry_url: String,
+    retry_text: &'static str,
+}
+
+/// A step-up navigation inside an iframe: the AS cannot be framed, and the
+/// embed's partitioned cookie is a different session anyway.
+#[derive(askama::Template)]
+#[template(path = "auth/step_up_framed.html")]
+struct StepUpFramedPage {
+    ctx: PageCtx,
+    open_url: String,
 }
 
 // ---- helpers ------------------------------------------------------------------
@@ -137,7 +157,7 @@ fn see_other(location: &str, cookies: &[HeaderValue]) -> Result<Response, AppErr
 /// State-changing POSTs must come from our own pages: `Origin` must equal
 /// the public origin exactly. A missing or `null` Origin is refused too;
 /// browsers send it on every POST.
-fn require_same_origin(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
+pub(crate) fn require_same_origin(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     if origin == Some(state.config.public_origin.as_str()) {
         Ok(())
@@ -196,24 +216,8 @@ async fn login(
         return Ok(html(StatusCode::OK, render(&page)?));
     }
 
-    // The cap bounds memory; it must never bound *sign-in*. Anyone can start
-    // a pending login without a session, so refusing at the cap let one
-    // flooder lock every user out of `/auth/login` — and every page but
-    // `/claim/:id` sends a signed-out viewer here. Evict instead: purge what
-    // has expired, then drop the entries nearest their deadline until there
-    // is room for this one. The map still holds at most MAX_PENDING_LOGINS.
+    make_room_for_a_pending_login(&state);
     let pending = &state.auth_flow.pending;
-    if pending.len() >= MAX_PENDING_LOGINS {
-        pending.purge_expired();
-        let evicted = pending.evict_oldest_beyond(MAX_PENDING_LOGINS - 1);
-        if evicted > 0 {
-            tracing::warn!(
-                evicted,
-                held = pending.len(),
-                "pending-login cap reached; evicted the oldest in-flight sign-ins"
-            );
-        }
-    }
 
     // ALWAYS a freshly minted binding, never the one the request presented.
     // Adopting a presented value is a login-CSRF primitive: a page that can
@@ -241,6 +245,7 @@ async fn login(
             popup,
             binding: binding.clone(),
             created_at: std::time::Instant::now(),
+            step_up: None,
         },
         PENDING_LOGIN_TTL,
     );
@@ -248,6 +253,168 @@ async fn login(
         authorize.as_str(),
         &[flow::pre_auth_cookie(&state.config, &binding)],
     )
+}
+
+/// The cap bounds memory; it must never bound *sign-in*. Anyone can start
+/// a pending login without a session, so refusing at the cap let one
+/// flooder lock every user out of `/auth/login` — and every page but
+/// `/claim/:id` sends a signed-out viewer here. Evict instead: purge what
+/// has expired, then drop the entries nearest their deadline until there
+/// is room for this one. The map still holds at most MAX_PENDING_LOGINS.
+fn make_room_for_a_pending_login(state: &AppState) {
+    let pending = &state.auth_flow.pending;
+    if pending.len() >= MAX_PENDING_LOGINS {
+        pending.purge_expired();
+        let evicted = pending.evict_oldest_beyond(MAX_PENDING_LOGINS - 1);
+        if evicted > 0 {
+            tracing::warn!(
+                evicted,
+                held = pending.len(),
+                "pending-login cap reached; evicted the oldest in-flight sign-ins"
+            );
+        }
+    }
+}
+
+// ---- GET /auth/step-up --------------------------------------------------------
+
+#[derive(Deserialize)]
+struct StepUpQuery {
+    return_to: Option<String>,
+}
+
+/// Ask the signed-in viewer to grant `claims:write` for this session (the
+/// ruling form's "Rule"). A viewer without a session signs in first and
+/// lands back on `return_to`, which sends them here again.
+async fn step_up(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<StepUpQuery>,
+) -> Result<Response, AppError> {
+    let Some(client_id) = state.config.client_id.clone() else {
+        return Err(AppError::Degraded(
+            "Sign-in is not configured on this server.".into(),
+        ));
+    };
+    let return_to = flow::safe_return_to(&state.links, q.return_to.as_deref());
+    let session_id =
+        read_session_cookie(&state.config, &headers).filter(|id| state.sessions.get(id).is_some());
+    let Some(session_id) = session_id else {
+        return see_other(&state.links.login(Some(&return_to)), &[]);
+    };
+    if is_iframe_navigation(&headers) {
+        let page = StepUpFramedPage {
+            open_url: state.links.absolute(&return_to),
+            ctx: page_ctx(&state, &headers, return_to),
+        };
+        return Ok(html(StatusCode::OK, render(&page)?));
+    }
+
+    make_room_for_a_pending_login(&state);
+    // A fresh binding, exactly as `login` mints one (never a presented value).
+    let binding = random_token(32);
+    let pkce_verifier = random_token(32);
+    let code_challenge = oauth::pkce_challenge_s256(&pkce_verifier);
+    let oauth_state = random_token(32);
+    let authorize = oauth::authorize_url_for(
+        &state.config,
+        &client_id,
+        &oauth_state,
+        &code_challenge,
+        oauth::STEP_UP_SCOPE,
+    );
+    state.auth_flow.pending.insert(
+        oauth_state,
+        PendingLogin {
+            pkce_verifier,
+            return_to,
+            popup: false,
+            binding: binding.clone(),
+            created_at: std::time::Instant::now(),
+            step_up: Some(session_id),
+        },
+        PENDING_LOGIN_TTL,
+    );
+    tracing::info!("step-up to claims:write requested");
+    see_other(
+        authorize.as_str(),
+        &[flow::pre_auth_cookie(&state.config, &binding)],
+    )
+}
+
+/// The step-up half of `/auth/callback`: attach a write grant to the
+/// session that asked, or refuse and revoke what upstream issued.
+async fn finish_step_up(
+    state: &AppState,
+    headers: &HeaderMap,
+    pending: &PendingLogin,
+    asked: &SessionId,
+    tokens: oauth::TokenSet,
+) -> Result<Response, AppError> {
+    // Write authority is never refreshed: the step-up's refresh token goes
+    // at once, whatever happens next.
+    if !tokens.refresh_token.is_empty() {
+        if let Err(e) = oauth::revoke_refresh_token(state, &tokens.refresh_token).await {
+            tracing::warn!(error = %e, "step-up refresh-token revocation failed");
+        }
+    }
+    let granted = tokens.grants(oauth::WRITE_SCOPE);
+    let principal = oauth::token_agent_id(&tokens.access_token);
+    let grant = WriteGrant::new(tokens.access_token, tokens.expires_at);
+
+    // The browser must still present the session that asked.
+    let session = read_session_cookie(&state.config, headers)
+        .filter(|id| id == asked)
+        .and_then(|id| state.sessions.get(&id));
+    let refusal = match &session {
+        None => Some((
+            StatusCode::BAD_REQUEST,
+            "This permission request does not belong to the session signed in here. \
+             Press Rule again.",
+        )),
+        Some(_) if !granted => Some((
+            StatusCode::FORBIDDEN,
+            "EpiGraph did not grant this account permission to record rulings \
+             (claims:write). Nothing was changed; browsing is unaffected.",
+        )),
+        Some(s) => match (principal, oauth::token_agent_id(&s.access_token)) {
+            (Some(a), Some(b)) if a == b => None,
+            _ => Some((
+                StatusCode::FORBIDDEN,
+                "The permission was granted by a different account than the one signed \
+                 in here, so it was discarded. Sign in again with one account.",
+            )),
+        },
+    };
+    if let Some((status, message)) = refusal {
+        tracing::warn!(
+            status = status.as_u16(),
+            "step-up refused; revoking the issued write token"
+        );
+        oauth::revoke_write_grant_quietly(state, &grant).await;
+        return failed(state, headers, Some(pending), status, message.into());
+    }
+
+    match state.sessions.set_write_grant(asked, grant) {
+        Ok(replaced) => {
+            if let Some(old) = replaced {
+                oauth::revoke_write_grant_quietly(state, &old).await;
+            }
+        }
+        // Logged out between the check above and now.
+        Err(grant) => {
+            oauth::revoke_write_grant_quietly(state, &grant).await;
+            return failed(
+                state,
+                headers,
+                Some(pending),
+                StatusCode::BAD_REQUEST,
+                "Your session ended before the permission arrived. Sign in again.".into(),
+            );
+        }
+    }
+    tracing::info!("step-up granted: claims:write attached to the session");
+    see_other(&pending.return_to, &[])
 }
 
 // ---- GET /auth/callback -------------------------------------------------------
@@ -336,6 +503,10 @@ async fn callback(
             );
         }
     };
+    if let Some(asked) = pending.step_up.as_ref() {
+        return finish_step_up(&state, &headers, &pending, asked, tokens).await;
+    }
+
     let session_id =
         state
             .sessions
@@ -385,10 +556,11 @@ fn failed(
     status: StatusCode,
     message: String,
 ) -> Result<Response, AppError> {
-    let title = if status == StatusCode::FORBIDDEN {
-        "Not signed in"
-    } else {
-        "Sign-in failed"
+    let step_up = pending.is_some_and(|p| p.step_up.is_some());
+    let title = match (step_up, status == StatusCode::FORBIDDEN) {
+        (true, _) => "Permission not granted",
+        (false, true) => "Not signed in",
+        (false, false) => "Sign-in failed",
     };
     let return_to = pending.map_or_else(|| state.links.home(), |p| p.return_to.clone());
     let ctx = page_ctx(state, headers, return_to.clone());
@@ -402,8 +574,14 @@ fn failed(
         };
         return Ok(html(status, render(&page)?));
     }
+    let (retry_url, retry_text) = if step_up {
+        (state.links.step_up(&return_to), "Ask again")
+    } else {
+        (state.links.login(Some(&return_to)), "Sign in again")
+    };
     let page = FailedPage {
-        retry_url: state.links.login(Some(&return_to)),
+        retry_url,
+        retry_text,
         ctx,
         status: status.as_u16(),
         title,
@@ -458,6 +636,9 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
             None => None,
         };
         if let Some(session) = state.sessions.remove(&id) {
+            if let Some(grant) = session.write.as_ref() {
+                oauth::revoke_write_grant_quietly(&state, grant).await;
+            }
             if !session.refresh_token.is_empty() {
                 // Best effort: the local session is gone either way.
                 if let Err(e) = oauth::revoke_refresh_token(&state, &session.refresh_token).await {

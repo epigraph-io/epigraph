@@ -19,6 +19,9 @@
     {%- if let Some(a) = data.author %} by <a class="mono" href="{{ a.url }}">{{ a.short }}</a>{% endif %}
   </p>
   {% include "rulings/readonly.html" %}
+  {%- if let Some(u) = rule_url %}
+  <p><a class="button" href="{{ u }}">Rule</a></p>
+  {%- endif %}
 </header>
 
 <section class="section" aria-labelledby="dossier-title">

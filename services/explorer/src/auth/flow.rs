@@ -50,6 +50,11 @@ pub struct PendingLogin {
     /// pre-auth cookie. Never a value the request presented.
     pub binding: String,
     pub created_at: Instant,
+    /// A step-up (`GET /auth/step-up`): the session that asked for
+    /// `claims:write`. The callback attaches the write grant to THIS session
+    /// (and only while the browser still presents it) instead of creating a
+    /// new one. `None` for a sign-in.
+    pub step_up: Option<SessionId>,
 }
 
 /// A popup-issued code the iframe redeems at `POST /auth/redeem`.

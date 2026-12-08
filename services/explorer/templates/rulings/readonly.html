@@ -1,1 +1,5 @@
-<p class="small muted rulings-readonly">Recording a ruling from the Explorer is not available yet: Explorer sessions are read-only. Rulings and dossiers are shown here as the EpiGraph API returns them to you.</p>
+{%- if ruling_enabled %}
+<p class="small muted rulings-readonly">Browsing the docket is read-only. To record a ruling, open an item and press Rule: EpiGraph then asks you to grant this session permission to write (claims:write), which the Explorer uses only to record that ruling, as you.</p>
+{%- else %}
+<p class="small muted rulings-readonly">Recording a ruling from the Explorer is not enabled on this server. Rulings and dossiers are shown here as the EpiGraph API returns them to you.</p>
+{%- endif %}

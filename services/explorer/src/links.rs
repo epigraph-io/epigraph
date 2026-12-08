@@ -187,6 +187,11 @@ impl Links {
         self.path(&format!("/rulings/item/{id}"))
     }
 
+    /// The ruling form for one docket item (step-up gated, backlog f717ae8c).
+    pub fn rulings_rule(&self, id: Uuid) -> String {
+        self.path(&format!("/rulings/item/{id}/rule"))
+    }
+
     /// The conflict clusters in one tab.
     pub fn rulings_clusters(&self, status: &str) -> String {
         format!(
@@ -328,6 +333,16 @@ impl Links {
 
     pub fn auth_callback(&self) -> String {
         self.path("/auth/callback")
+    }
+
+    /// Ask the signed-in viewer to grant `claims:write` (a step-up), then
+    /// come back to `return_to`.
+    pub fn step_up(&self, return_to: &str) -> String {
+        format!(
+            "{}?{}",
+            self.path("/auth/step-up"),
+            query(&[("return_to", return_to)])
+        )
     }
 
     pub fn logout(&self) -> String {

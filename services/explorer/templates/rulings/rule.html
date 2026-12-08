@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+
+{% block title %}Rule on {{ short }} · {{ ctx.product_name() }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ ctx.static_url("entities.css") }}">
+<link rel="stylesheet" href="{{ ctx.static_url("rulings.css") }}">
+<meta name="robots" content="noindex">
+{%- endblock %}
+
+{% block content %}
+<header class="entity-head">
+  <p class="entity-kind"><a href="{{ item_url }}">Docket item <span class="mono">{{ short }}</span></a> · record a ruling</p>
+  <h1 class="claim-text">{{ content }}</h1>
+  {%- if let Some(q) = question %}
+  <p class="dossier__question">{{ q }}</p>
+  {%- endif %}
+</header>
+
+<section class="section" aria-labelledby="rule-title">
+  <h2 id="rule-title" class="section__title">Your ruling</h2>
+  <p class="small muted">Recorded as you, owned by the operators' team. This session may record rulings until {{ grant_until }}.</p>
+  <form class="ruling-form" method="post" action="{{ action }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <fieldset class="ruling-form__options">
+      <legend>Option</legend>
+      {%- for o in options %}
+      <label class="ruling-form__option">
+        <input type="radio" name="choice" value="{{ o.key }}" required>
+        <span>{{ o.label }} <span class="mono small muted">{{ o.key }}</span>{% if o.recommended %} <span class="badge badge--current">recommended</span>{% endif %}</span>
+      </label>
+      {%- endfor %}
+    </fieldset>
+    <label class="ruling-form__note-label" for="ruling-note">Note</label>
+    <textarea class="ruling-form__note" id="ruling-note" name="note" rows="6" maxlength="{{ note_max }}" aria-describedby="ruling-note-limit"></textarea>
+    <p class="small muted" id="ruling-note-limit">At most {{ note_max }} bytes: letters outside plain ASCII count two to four bytes each, so a long note in another script may be refused.</p>
+    <p><button class="button" type="submit">Record ruling</button> <a href="{{ item_url }}">Cancel</a></p>
+  </form>
+</section>
+{%- endblock %}

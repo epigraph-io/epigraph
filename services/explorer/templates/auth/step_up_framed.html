@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+
+{% block title %}Open in its own tab · {{ ctx.product_name() }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ ctx.static_url("auth.css") }}">
+<meta name="robots" content="noindex">
+{% endblock %}
+
+{% block content %}
+<section class="auth-page" aria-labelledby="step-up-framed-title">
+  <h1 id="step-up-framed-title">Open the Explorer in its own tab</h1>
+  <p class="lead">Recording a ruling asks EpiGraph for permission to write, and that cannot happen inside an embed. Open this page in its own tab, then press Rule again.</p>
+  <div class="auth-page__actions">
+    <a class="button" href="{{ open_url }}" target="_blank" rel="noopener">Open in a new tab</a>
+  </div>
+</section>
+{% endblock %}

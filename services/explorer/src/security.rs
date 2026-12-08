@@ -36,7 +36,11 @@ pub const PAGE_CACHE_CONTROL: &str = "private, no-store";
 pub async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_SECURITY_POLICY, state.csp.clone());
+    // A handler may set a STRICTER policy (the ruling form and its result
+    // send `frame-ancestors 'none'`, since they carry a CSRF token and a
+    // write button that must never be framed); otherwise the configured one.
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| state.csp.clone());
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

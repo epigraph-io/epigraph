@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+
+{% block title %}{{ title }} · {{ ctx.product_name() }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ ctx.static_url("entities.css") }}">
+<link rel="stylesheet" href="{{ ctx.static_url("rulings.css") }}">
+<meta name="robots" content="noindex">
+{%- endblock %}
+
+{% block content %}
+<header class="entity-head">
+  <p class="entity-kind"><a href="{{ item_url }}">Docket item <span class="mono">{{ short }}</span></a></p>
+  <h1>{{ title }}</h1>
+</header>
+{%- match result %}
+{%- when RuledResult::Recorded { choice, note, ruled, claim_url, was_created } %}
+<div class="ruling ruling--current ruling-recorded">
+  <p><strong>{{ choice }}</strong></p>
+  {%- if !note.is_empty() %}
+  <p class="ruling__note">{{ note }}</p>
+  {%- endif %}
+  <p class="small muted">ruled {{ ruled }} · <a href="{{ claim_url }}">ruling claim</a>{% if !was_created %} · you had already recorded this exact ruling, so nothing new was written{% endif %}</p>
+</div>
+{%- when RuledResult::Refused { status, code, field, reason } %}
+<div class="ruling-refused" role="alert">
+  <p>EpiGraph refused the ruling (HTTP {{ status }}{% if let Some(c) = code %}, <span class="mono">{{ c }}</span>{% endif %}{% if let Some(f) = field %}, field <span class="mono">{{ f }}</span>{% endif %}). Nothing was recorded.</p>
+  <p class="ruling-refused__reason">{{ reason }}</p>
+</div>
+{%- when RuledResult::Notice { message } %}
+<p class="ruling-refused" role="alert">{{ message }}</p>
+{%- endmatch %}
+<p><a href="{{ item_url }}">Back to the item</a>{% if let Some(u) = again_url %} · <a href="{{ u }}">Rule again</a>{% endif %}</p>
+{%- endblock %}

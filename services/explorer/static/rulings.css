@@ -126,3 +126,48 @@
   font-size: 1rem;
   overflow-wrap: anywhere;
 }
+
+/* The ruling form (/rulings/item/{id}/rule) and its result. */
+
+.ruling-form {
+  max-width: var(--measure);
+}
+
+.ruling-form__options {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-4);
+  border: 1px solid var(--border);
+  padding: var(--space-3);
+}
+
+.ruling-form__option {
+  display: flex;
+  gap: var(--space-2);
+  align-items: baseline;
+  overflow-wrap: anywhere;
+}
+
+.ruling-form__note-label {
+  display: block;
+  font-weight: 600;
+  margin: 0 0 var(--space-1);
+}
+
+.ruling-form__note {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+}
+
+.ruling-refused {
+  max-width: var(--measure);
+  border-left: 3px solid var(--warn-border);
+  padding-left: var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.ruling-refused__reason {
+  white-space: pre-wrap;
+}
