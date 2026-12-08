@@ -247,6 +247,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "must_vacate_cache",
         &["DerivationScopeRepository::cache_admissible"],
     ),
+    // narrows: the same admissibility test, over rows the caller read with
+    // its viewer.
+    (
+        "derivation_scope.rs",
+        "inputs_hidden_from_cache",
+        &["DerivationScopeRepository::cache_admissible"],
+    ),
     // narrows
     (
         "ds_divergence.rs",

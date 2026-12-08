@@ -315,6 +315,36 @@ async fn an_atom_whose_only_input_is_private_derived_is_vacated_or_left_without_
     );
 }
 
+/// The vacate is for a cache that could have folded the input it can no
+/// longer admit (ruling R-80, migration 415): an atom cache written BEFORE its
+/// only inadmissible input was first stored cannot carry it, so the write
+/// proceeds as if that input did not exist and leaves the cache.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_atom_cache_written_before_its_only_private_input_is_kept(pool: PgPool) {
+    let s = seed(&pool, "atom-scope-legacy").await;
+    let legacy = fixture::seed_public_claim(&pool, s.author, "atom scope legacy cache").await;
+    set_sentinel(&pool, legacy).await;
+    let before = cache(&pool, legacy).await;
+    private_edge_factor(&pool, &s, legacy).await;
+    assert!(
+        !aef_rows(&pool, &s.member_viewer, legacy).await.is_empty(),
+        "PREMISE: the member sees the atom's AEF input"
+    );
+    assert_eq!(
+        cache(&pool, legacy).await,
+        before,
+        "PREMISE: wiring the private input left the cache"
+    );
+
+    let out = write_as(&pool, &s.member_viewer, legacy).await;
+    assert_eq!(
+        cache(&pool, legacy).await,
+        before,
+        "a cache written before its only inadmissible input existed is kept"
+    );
+    assert_eq!(out, AtomCacheOutcome::KeptEmpty);
+}
+
 /// The scope rule runs BEFORE the seed rule. A public atom whose only public
 /// input is its reliability-1 `truth_value_seed` of .7 folds to BetP .85; a
 /// group-private edge factor beside it is no input to the cache, so it must

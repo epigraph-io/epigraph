@@ -1020,3 +1020,83 @@ async fn the_delta_reports_kept_other_frame_and_vacate_possible(pool: PgPool) {
         sweep.report
     );
 }
+
+/// The preview decides "unbacked" by the rule the cascade's unbacked arm uses
+/// (ruling R-80, migration 415): a surviving row the claim's cache could not
+/// have folded (none may enter it, and it was first stored after the cache
+/// was written) does not keep the cache. A claim whose cache folded only the
+/// retired refuter's binary row, beside a group-private `claim_validity` row
+/// stored after that fold, is predicted `Unbacked`, exactly as without the
+/// private row, and the real K10 sweep writes what was predicted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_the_cache_never_folded_does_not_keep_the_predicted_cache(pool: PgPool) {
+    let (_scoped, bypass) = fixture::bypass(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "k0h-author").await;
+    let (_member, group) = fixture::seed_agent_with_group(&pool, "k0h-private").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let validity = epigraph_engine::edge_factor::resolve_claim_validity_frame(&mut conn, &public)
+        .await
+        .expect("claim_validity frame");
+    let retired = believed(&pool, agent, "k0h refuter", 0.9, 0.95).await;
+    let lonely = fixture::seed_public_claim(&pool, agent, "k0h lonely").await;
+    wire(&pool, &public, agent, retired, lonely, "contradicts").await;
+    let folded = cache(&pool, lonely).await;
+    assert!(
+        folded.0.is_some(),
+        "PREMISE: the cache folded the refuter's row: {folded:?}"
+    );
+    // After the fold: a claim_validity BBA, narrowed to a group, so no
+    // reader may fold it into the cache.
+    let private_row = MassFunctionRepository::store_with_perspective(
+        &pool,
+        lonely,
+        validity,
+        Some(agent),
+        None,
+        &serde_json::json!({"0": 0.6, "0,1": 0.4}),
+        None,
+        None,
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("a claim_validity BBA");
+    sqlx::query(
+        "UPDATE mass_functions SET visibility = 'group', owner_group_id = $2 WHERE id = $1",
+    )
+    .bind(private_row)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("narrow the later row");
+    assert_eq!(
+        cache(&pool, lonely).await,
+        folded,
+        "PREMISE: the later row leaves the fold"
+    );
+    retire(&pool, retired).await;
+
+    let report = run_read_only(&mut conn, &bypass, &ALL)
+        .await
+        .expect("the delta runs");
+    let k10 = report.k10_retro.as_ref().expect("k10-retro block");
+    let predicted = find(&k10.delta.claims, lonely);
+    assert_eq!(
+        predicted.outcome,
+        DeltaOutcome::Unbacked,
+        "a row the cache never folded must not keep it: {predicted:?}"
+    );
+
+    // The oracle: the real K10(3) sweep writes the predicted vacuous cache.
+    let rows = epigraph_engine::supersede_delta::retired_source_edge_bbas(&mut conn, None)
+        .await
+        .expect("the selection");
+    let sweep =
+        epigraph_engine::retraction_cascade::sweep_retired_source_bbas(&mut conn, &bypass, &rows)
+            .await;
+    assert!(sweep.report.errors.is_empty(), "{sweep:?}");
+    assert_written_as_predicted(&pool, std::slice::from_ref(predicted)).await;
+}

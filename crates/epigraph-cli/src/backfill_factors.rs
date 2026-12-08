@@ -364,13 +364,13 @@ pub async fn rewire_edges(
 
 /// Delete `edge`'s `edge_factor` rows on its target, except the one at
 /// `keep` = `(frame, source_agent_id)` when given; return each deleted row's
-/// `(id, frame)`. A retracted row (migration 184) is kept for audit: the
-/// rewire neither selects nor deletes it.
+/// `(id, frame, first_stored_at)`. A retracted row (migration 184) is kept for
+/// audit: the rewire neither selects nor deletes it.
 async fn delete_edge_rows(
     conn: &mut sqlx::PgConnection,
     edge: &RewireEdge,
     keep: Option<(Uuid, Uuid)>,
-) -> Result<Vec<(Uuid, Uuid)>, String> {
+) -> Result<Vec<(Uuid, Uuid, DateTime<Utc>)>, String> {
     let (keep_frame, keep_agent) = keep.unzip();
     sqlx::query_as(
         "DELETE FROM mass_functions \
@@ -378,7 +378,7 @@ async fn delete_edge_rows(
             AND combination_method = 'edge_factor' AND retracted_at IS NULL \
             AND NOT ($3::uuid IS NOT NULL AND frame_id = $3 \
                      AND source_agent_id IS NOT DISTINCT FROM $4) \
-         RETURNING id, frame_id",
+         RETURNING id, frame_id, first_stored_at",
     )
     .bind(edge.edge_id)
     .bind(edge.target_id)
@@ -391,7 +391,8 @@ async fn delete_edge_rows(
 
 /// Recompute `target` on every frame in `frames` (deduplicated, `last`
 /// recomputed last because the claim's cached scalars are last-writer-wins);
-/// clear its cache when it holds no BBA at all any more.
+/// clear its cache when it holds no BBA at all any more, or only BBAs its
+/// cache could not have folded (R-80, migration 415).
 ///
 /// Every recompute goes through the single atom-cache writer
 /// (`epigraph_engine::edge_factor::recompute_atom_cache`, backlog 2be5efb8),
@@ -437,7 +438,18 @@ async fn recompute_after_removal(
     let remaining = MassFunctionRepository::get_for_claim(&mut *conn, viewer, target)
         .await
         .map_err(|e| format!("surviving BBAs: {e}"))?;
-    if remaining.is_empty() {
+    // Rows the cache could not have folded (none may enter it, and each was
+    // first stored after it was written) leave the target as unbacked as it
+    // would be without them: the R-80 one check decides it
+    // (`derivation_scope::inputs_hidden_from_cache`).
+    let ids: Vec<Uuid> = remaining.iter().map(|r| r.id).collect();
+    let unbacked = remaining.is_empty()
+        || epigraph_engine::derivation_scope::inputs_hidden_from_cache(
+            &mut *conn, viewer, target, &ids,
+        )
+        .await
+        .map_err(|e| format!("surviving BBAs hidden from the cache: {e}"))?;
+    if unbacked {
         MassFunctionRepository::clear_claim_belief(&mut *conn, target)
             .await
             .map_err(|e| format!("clear unbacked belief: {e}"))?;
@@ -582,8 +594,11 @@ async fn rewire_one(
     }
     // The selected row itself is replaced, not a duplicate, when it was not
     // at the key the wire writes.
-    let duplicate_rows_deleted = others.iter().filter(|(id, _)| *id != selected_id).count();
-    let other_frames: Vec<Uuid> = others.iter().map(|(_, f)| *f).collect();
+    let duplicate_rows_deleted = others
+        .iter()
+        .filter(|(id, _, _)| *id != selected_id)
+        .count();
+    let other_frames: Vec<Uuid> = others.iter().map(|(_, f, _)| *f).collect();
     // The deletes left the edge's slot EMPTY (the selected row was off the
     // wire's key): to `auto_wire_ds_for_edge` the row it stores is then a
     // first wire, and a first wire whose row the target's cache may not fold
@@ -637,6 +652,30 @@ async fn rewire_one(
             .execute(&mut *tx)
             .await
             .map_err(|e| format!("keep the selected row's owner: {e}"))?;
+            // The wired row is the deleted rows' successor on the same edge
+            // and source: it keeps the earliest `first_stored_at` among them
+            // (migration 415), so a cache that folded the edge's input before
+            // this rewire still counts as having folded it (R-80). Without it
+            // a fresh insert would date the edge's input to now and a narrowed
+            // edge would stop vacating the cache that folded it. The column
+            // only moves earlier (415's trigger); an in-place row that is
+            // already earlier is untouched.
+            if let Some(earliest) = others.iter().map(|(_, _, t)| *t).min() {
+                sqlx::query(
+                    "UPDATE mass_functions SET first_stored_at = $5 \
+                      WHERE slot_kind = 'edge' AND slot_id = $1 AND claim_id = $2 AND frame_id = $3 \
+                        AND source_agent_id = $4 AND retracted_at IS NULL \
+                        AND first_stored_at > $5",
+                )
+                .bind(edge.edge_id)
+                .bind(edge.target_id)
+                .bind(binary)
+                .bind(edge.agent_id)
+                .bind(earliest)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("carry the edge input's first_stored_at: {e}"))?;
+            }
             // A frame other than binary_truth that lost a row is recomputed,
             // then binary_truth again so it stays the cache's last writer
             // (the wire recomputed it before those, unless it stored a first
@@ -708,7 +747,7 @@ async fn rewire_one(
                 delete_edge_rows(&mut tx, edge, None)
                     .await?
                     .into_iter()
-                    .map(|(_, f)| f),
+                    .map(|(_, f, _)| f),
             );
             frames.push(binary);
             recompute_after_removal(&mut tx, viewer, edge.target_id, &frames, binary, cause)

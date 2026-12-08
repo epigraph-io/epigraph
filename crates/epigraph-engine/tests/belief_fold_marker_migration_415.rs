@@ -4,8 +4,8 @@
 //!
 //! * The backfill keeps today's behaviour: a cache and an inadmissible input
 //!   that both exist when 415 is applied still vacate (R-80), and no claim row
-//!   is rewritten by the migration. An input first stored AFTER the cache was
-//!   written is dated after it.
+//!   is rewritten by the migration. Only an input first stored AFTER the cache
+//!   was written no longer vacates it.
 //! * Every write of a cache column stamps the marker (a row trigger, so no
 //!   writer can forget it, including one that writes `pignistic_prob` alone),
 //!   a clear nulls it, and a direct write of the marker cannot date a cache
@@ -202,11 +202,15 @@ async fn migration_415_keeps_every_existing_input_vacating_as_before(pool: PgPoo
         "an input that existed when 415 was applied still vacates the legacy cache (R-80)"
     );
 
-    // An input first stored AFTER the legacy cache is dated after it.
+    // An input first stored AFTER the legacy cache: the cache cannot carry it.
     let later_row = inadmissible_bba(&pool, later, f, agent, group).await;
     assert!(
         first_stored(&pool, later_row).await > m,
         "PREMISE: stored after 415"
+    );
+    assert!(
+        !vacates(&pool, &bypass, later).await,
+        "a cache written before its only inadmissible input existed is kept"
     );
 
     // A claim inserted after 415 with no cache starts without a marker.

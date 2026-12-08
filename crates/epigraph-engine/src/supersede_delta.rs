@@ -775,12 +775,22 @@ async fn delta_block(
                 None => (DeltaOutcome::VacatePossible, None),
             }
         } else {
-            let elsewhere =
+            // As the cascade's unbacked arm decides it: surviving rows the
+            // cache could not have folded do not keep it (R-80, migration 415).
+            let survivors: Vec<Uuid> =
                 epigraph_db::MassFunctionRepository::get_for_claim(&mut *conn, viewer, id)
                     .await
                     .map_err(|e| format!("read {id}'s BBAs: {e}"))?
                     .into_iter()
-                    .any(|r| !gone.contains(&r.id));
+                    .map(|r| r.id)
+                    .filter(|r| !gone.contains(r))
+                    .collect();
+            let elsewhere = !survivors.is_empty()
+                && !crate::derivation_scope::inputs_hidden_from_cache(
+                    &mut *conn, viewer, id, &survivors,
+                )
+                .await
+                .map_err(|e| format!("read {id}'s fold provenance: {e}"))?;
             if elsewhere {
                 (DeltaOutcome::KeptOtherFrame, Some(old))
             } else if had_cache {
