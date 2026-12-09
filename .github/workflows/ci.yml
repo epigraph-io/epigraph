@@ -219,7 +219,8 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        # Pinned to pgvector 0.8.7 (the last green digest): 1.0.0 changes transaction-scoped settings under savepoint rollback; unpin once the HNSW tests are digest-independent.
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_USER: epigraph
           POSTGRES_PASSWORD: epigraph
@@ -492,7 +493,8 @@ jobs:
     timeout-minutes: 60
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        # Pinned to pgvector 0.8.7 (the last green digest): 1.0.0 changes transaction-scoped settings under savepoint rollback; unpin once the HNSW tests are digest-independent.
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_USER: epigraph
           POSTGRES_PASSWORD: epigraph
@@ -1001,7 +1003,8 @@ jobs:
     timeout-minutes: 60
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        # Pinned to pgvector 0.8.7 (the last green digest): 1.0.0 changes transaction-scoped settings under savepoint rollback; unpin once the HNSW tests are digest-independent.
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_USER: epigraph
           POSTGRES_PASSWORD: epigraph
