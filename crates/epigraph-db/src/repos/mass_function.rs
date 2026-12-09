@@ -104,8 +104,12 @@ pub async fn delete_edge_bbas<'e, E: sqlx::PgExecutor<'e>>(
 /// migration 412 carries no `class_weight_baked`; it gets `false` (an edge
 /// row's masses carry a transmission factor, never a class weight), because
 /// `jsonb_populate_record` would otherwise insert NULL into the NOT NULL
-/// column. A record that already carries a slot and the flag is returned
-/// unchanged.
+/// column. A record written before migration 415 carries no
+/// `first_stored_at`; it gets its own `created_at`, the latest time the row
+/// can have been first stored (an image taken before 415 predates every cache
+/// marker 415 compares it with, so the restored row reads as foldable by any
+/// cache, as every row did before 415). A record that already carries a slot,
+/// the flag and the time is returned unchanged.
 #[must_use]
 pub fn edge_bba_record_on_slot(mut record: serde_json::Value) -> serde_json::Value {
     if let Some(obj) = record.as_object_mut() {
@@ -121,6 +125,14 @@ pub fn edge_bba_record_on_slot(mut record: serde_json::Value) -> serde_json::Val
             .is_none_or(serde_json::Value::is_null)
         {
             obj.insert("class_weight_baked".to_string(), serde_json::json!(false));
+        }
+        if obj
+            .get("first_stored_at")
+            .is_none_or(serde_json::Value::is_null)
+        {
+            if let Some(created) = obj.get("created_at").filter(|v| !v.is_null()).cloned() {
+                obj.insert("first_stored_at".to_string(), created);
+            }
         }
     }
     record
@@ -1833,6 +1845,10 @@ impl MassFunctionRepository {
     /// a `claims.foreign_aggregate_write` audit event. Every other session runs
     /// the UPDATE below exactly as before.
     ///
+    /// The clear also nulls the fold provenance marker
+    /// (`claims.belief_folded_at`, migration 415's row trigger): there is no
+    /// cache left to date, and the next cache write stamps it afresh.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor))]
@@ -1899,6 +1915,11 @@ impl MassFunctionRepository {
     /// a recorded frame that holds no cache-admissible input may be left for
     /// the canonical frame the cache-owner rule elects. The caller's BBA is
     /// stored either way.
+    ///
+    /// A write (by either statement) stamps the fold provenance marker
+    /// `claims.belief_folded_at` with the write time (migration 415's row
+    /// trigger, not this statement), so ruling R-80 can tell the inputs this
+    /// cache could have folded from those stored after it.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -3259,6 +3280,21 @@ mod tests {
         let mut want = pre_412.clone();
         want["class_weight_baked"] = serde_json::json!(false);
         assert_eq!(edge_bba_record_on_slot(pre_412), want);
+        // A record written before migration 415 has no `first_stored_at`: it
+        // restores with its own `created_at` rather than as NULL into the NOT
+        // NULL column. One that carries it keeps it.
+        let pre_415 = serde_json::json!({
+            "id": Uuid::new_v4(), "perspective_id": null, "class_weight_baked": false,
+            "slot_kind": "edge", "slot_id": edge, "created_at": "2026-01-02T03:04:05+00:00",
+        });
+        let restored = edge_bba_record_on_slot(pre_415.clone());
+        assert_eq!(
+            restored["first_stored_at"], pre_415["created_at"],
+            "{restored}"
+        );
+        let mut post_415 = pre_415;
+        post_415["first_stored_at"] = serde_json::json!("2025-12-31T00:00:00+00:00");
+        assert_eq!(edge_bba_record_on_slot(post_415.clone()), post_415);
     }
 
     #[test]

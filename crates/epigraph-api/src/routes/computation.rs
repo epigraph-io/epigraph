@@ -681,6 +681,10 @@ async fn apply_bp_updates(
             skipped_less_readable += 1;
             continue;
         }
+        // Either UPDATE stamps the fold provenance marker
+        // (`claims.belief_folded_at`) through migration 415's row trigger on
+        // the cache columns, the scalar one included: it names
+        // `pignistic_prob` alone.
         let result = match interval {
             Some((bel, pl)) => {
                 sqlx::query(

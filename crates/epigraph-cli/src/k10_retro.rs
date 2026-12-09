@@ -659,9 +659,14 @@ SELECT r.* FROM jsonb_populate_record(NULL::mass_functions, $1::jsonb) r
 RETURNING id"#;
 
 /// Why a row was not re-inserted: (a row with its id holds exactly the
-/// image, its id is taken, its key is taken, its holder exists).
+/// image, its id is taken, its key is taken, its holder exists). "Exactly"
+/// leaves out `first_stored_at` (migration 415): an image taken before 415
+/// carries none, and [`row_image`] gives it the row's `created_at`, which a
+/// row that was never deleted does not hold.
 const RESTORE_PROBE_SQL: &str = r#"-- VISIBILITY-EXEMPT: the K10(3) sweep's undo runs on the privileged maintenance connection only.
-SELECT EXISTS (SELECT 1 FROM mass_functions m WHERE m.id = r.id AND to_jsonb(m.*) = $1::jsonb),
+SELECT EXISTS (SELECT 1 FROM mass_functions m
+                WHERE m.id = r.id
+                  AND to_jsonb(m.*) - 'first_stored_at' = $1::jsonb - 'first_stored_at'),
        EXISTS (SELECT 1 FROM mass_functions m WHERE m.id = r.id),
        EXISTS (SELECT 1 FROM mass_functions m
                 WHERE m.claim_id = r.claim_id AND m.frame_id = r.frame_id

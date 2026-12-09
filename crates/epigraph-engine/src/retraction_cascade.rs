@@ -999,21 +999,17 @@ async fn repair_one(
     let outcome =
         match recompute_claim_belief_on_frame(&mut probe, viewer, target_id, frame_id).await {
             Ok(true) => Ok(()),
-            Ok(false) => {
-                match MassFunctionRepository::get_for_claim(&mut *probe, viewer, target_id).await {
-                    Ok(rows) if rows.is_empty() => {
-                        match claim_holds_belief_cache(&mut probe, target_id).await {
-                            Ok(true) => vacate_unbacked(&mut probe, viewer, target_id)
-                                .await
-                                .map(|_| ()),
-                            Ok(false) => Ok(()),
-                            Err(e) => Err(format!("read the cache of {target_id}: {e}")),
-                        }
-                    }
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(format!("check surviving BBAs: {e}")),
-                }
-            }
+            Ok(false) => match bbas_left_for_cache(&mut probe, viewer, target_id).await {
+                Ok(false) => match claim_holds_belief_cache(&mut probe, target_id).await {
+                    Ok(true) => vacate_unbacked(&mut probe, viewer, target_id)
+                        .await
+                        .map(|_| ()),
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(format!("read the cache of {target_id}: {e}")),
+                },
+                Ok(true) => Ok(()),
+                Err(e) => Err(format!("check surviving BBAs: {e}")),
+            },
             Err(e) => Err(format!("recompute: {e}")),
         };
     let _ = probe.rollback().await;
@@ -1116,9 +1112,9 @@ async fn mark_unbacked_if_evidence_free(
     claim_id: Uuid,
     report: &mut CascadeReport,
 ) -> UnbackedOutcome {
-    match MassFunctionRepository::get_for_claim(&mut *conn, viewer, claim_id).await {
-        Ok(rows) if !rows.is_empty() => UnbackedOutcome::BbasLeft,
-        Ok(_) => match claim_holds_belief_cache(&mut *conn, claim_id).await {
+    match bbas_left_for_cache(&mut *conn, viewer, claim_id).await {
+        Ok(true) => UnbackedOutcome::BbasLeft,
+        Ok(false) => match claim_holds_belief_cache(&mut *conn, claim_id).await {
             Ok(false) => UnbackedOutcome::NothingToClear,
             Ok(true) => match vacate_unbacked(&mut *conn, viewer, claim_id).await {
                 Ok(true) => UnbackedOutcome::Vacated,
@@ -1142,6 +1138,31 @@ async fn mark_unbacked_if_evidence_free(
             UnbackedOutcome::Failed
         }
     }
+}
+
+/// Whether `claim_id` still has BBAs that count against the unbacked arm, as
+/// `viewer` reads them: any (non-retracted) BBA, EXCEPT when every one of them
+/// is a row the claim's cache must be treated as never having seen
+/// ([`crate::derivation_scope::inputs_hidden_from_cache`]: none may enter the
+/// cache, and each was first stored after the cache was written). Such rows
+/// leave the claim as unbacked as it would be without them, so the cache
+/// folded from the input that is now gone is vacated just as it would be had
+/// they never been stored; keeping it would both serve the stale fold and,
+/// by the difference, tell its readers that a hidden BBA exists.
+///
+/// # Errors
+/// A database read.
+async fn bbas_left_for_cache(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+) -> Result<bool, epigraph_db::DbError> {
+    let rows = MassFunctionRepository::get_for_claim(&mut *conn, viewer, claim_id).await?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    Ok(!crate::derivation_scope::inputs_hidden_from_cache(conn, viewer, claim_id, &ids).await?)
 }
 
 /// The unbacked arm's write: the explicit vacuous cache

@@ -617,6 +617,11 @@ pub async fn restore_wave_with<F>(
 where
     F: FnMut(&RestoreReport) -> anyhow::Result<()>,
 {
+    // The restore stamps the fold provenance marker
+    // (`claims.belief_folded_at`) with the restore time through migration
+    // 415's row trigger, not the snapshot's: every input stored before the
+    // restore then counts as one the restored cache could have folded, which
+    // is R-80's conservative side.
     let restore_sql = format!(
         "{WAVE_ROWS_CTE} \
          UPDATE claims c \

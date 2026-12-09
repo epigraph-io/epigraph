@@ -1267,6 +1267,27 @@ async fn rewire_replacing_an_off_key_row_of_a_narrowed_edge_still_recomputes_the
     .execute(&pool)
     .await
     .expect("move the edge's row off the wire's key");
+    // The target's cache folds that row while it is admissible (R-80 vacates
+    // only a cache that could have folded the input: written no earlier than
+    // the row was first stored, migration 415).
+    let (_scoped_fold, fold_viewer) = viewer_fixture::bypass(&pool).await;
+    {
+        let mut conn = pool.acquire().await.expect("conn");
+        epigraph_engine::edge_factor::recompute_claim_cached_belief(
+            &mut conn,
+            &fold_viewer,
+            w.target,
+        )
+        .await
+        .expect("fold the admissible edge row");
+    }
+    let first_stored: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT first_stored_at FROM mass_functions WHERE slot_kind = 'edge' AND slot_id = $1",
+    )
+    .bind(w.edge)
+    .fetch_one(&pool)
+    .await
+    .expect("the off-key row's first_stored_at");
     let (_member, group) = viewer_fixture::seed_agent_with_group(&pool, "rewire-narrow").await;
     sqlx::query(
         "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = NULL \
@@ -1298,6 +1319,20 @@ async fn rewire_replacing_an_off_key_row_of_a_narrowed_edge_still_recomputes_the
         "PREMISE: the edge is rewired: {summary:?}"
     );
     assert_eq!(edge_rows(&pool, w.edge).await.len(), 1, "PREMISE: one row");
+    // The row the wire stored is the deleted row's successor: it keeps the
+    // time the edge's input was first stored, so the cache that folded the
+    // deleted row still counts as having folded it.
+    let carried: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT first_stored_at FROM mass_functions WHERE slot_kind = 'edge' AND slot_id = $1",
+    )
+    .bind(w.edge)
+    .fetch_one(&pool)
+    .await
+    .expect("the successor's first_stored_at");
+    assert_eq!(
+        carried, first_stored,
+        "the rewire carries the deleted row's first_stored_at onto its successor"
+    );
     let cache: (Option<f64>, Option<f64>, Option<f64>) =
         sqlx::query_as("SELECT belief, plausibility, pignistic_prob FROM claims WHERE id = $1")
             .bind(w.target)
@@ -1308,5 +1343,82 @@ async fn rewire_replacing_an_off_key_row_of_a_narrowed_edge_still_recomputes_the
         cache,
         (Some(0.0), Some(1.0), Some(0.5)),
         "the narrowed edge's fold must not outlive the rewire (R-80 vacate)"
+    );
+}
+
+/// The removal arm's clear asks the R-80 rule (migration 415): a BBA stored
+/// after the target's cache was written, which the cache may not fold, leaves
+/// the target as unbacked as it would be without it. So when the rewire
+/// removes the edge row the cache DID fold, the cache is cleared exactly as
+/// for a target with no BBA left; keeping it would serve the removed row's
+/// fold and, by the difference, tell the target's readers a hidden BBA exists.
+#[sqlx::test(migrations = "../../migrations")]
+async fn rewire_removal_clears_a_cache_whose_only_remaining_bba_it_never_folded(pool: PgPool) {
+    let author = seed_agent(&pool, "rewire-author-hidden").await;
+    let wirer = seed_agent(&pool, "rewire-wirer-hidden").await;
+    let frame = binary_frame(&pool).await;
+    let factorless = seed_claim(&pool, author, "factorless source hidden", None).await;
+    let target = seed_claim(&pool, author, "target hidden", Some((SENTINEL, 1.0, 0.0))).await;
+    let edge = seed_edge(&pool, factorless, target, "supports").await;
+    seed_stale_edge_factor(&pool, edge, target, frame, wirer).await;
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+
+    // The cache folds the edge row, then a group-private BBA the cache may not
+    // fold is stored on the target.
+    let mut conn = pool.acquire().await.expect("conn");
+    epigraph_engine::edge_factor::recompute_claim_cached_belief(&mut conn, &viewer, target)
+        .await
+        .expect("fold the edge row");
+    drop(conn);
+    let folded = cached_belief(&pool, target).await;
+    assert!(
+        folded.is_some_and(|b| (b - SENTINEL).abs() > 1e-6),
+        "PREMISE: the cache is the edge row's fold: {folded:?}"
+    );
+    let (_member, group) = viewer_fixture::seed_agent_with_group(&pool, "rewire-hidden").await;
+    let hidden: Uuid = sqlx::query_scalar(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses, locality_tag) \
+         VALUES ($1, $2, $3, $4::jsonb, 'unknown') RETURNING id",
+    )
+    .bind(target)
+    .bind(frame)
+    .bind(author)
+    .bind(EVIDENCE_BBA)
+    .fetch_one(&pool)
+    .await
+    .expect("store a later BBA");
+    sqlx::query(
+        "UPDATE mass_functions SET visibility = 'group', owner_group_id = $2 WHERE id = $1",
+    )
+    .bind(hidden)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("narrow it");
+    assert_eq!(
+        cached_belief(&pool, target).await,
+        folded,
+        "PREMISE: storing the hidden BBA left the cache"
+    );
+
+    let summary = run_rewire_phase(&pool, &viewer, &RewireOptions::default())
+        .await
+        .expect("rewire");
+    assert_eq!(summary.removed_source_factorless, 1, "{summary:?}");
+    assert!(
+        edge_rows(&pool, edge).await.is_empty(),
+        "the edge row is gone"
+    );
+    assert_eq!(
+        claim_rows(&pool, target).await,
+        1,
+        "PREMISE: the hidden BBA stays"
+    );
+
+    assert_eq!(
+        cached_belief(&pool, target).await,
+        None,
+        "with the folded row gone and only a BBA the cache never folded left, the \
+         cache is cleared as for a target with no BBA"
     );
 }

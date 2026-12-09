@@ -320,4 +320,61 @@ impl DerivationScopeRepository {
         }
         Ok(q.fetch_one(executor).await?)
     }
+
+    /// Whether `claim_id`, as `viewer` reads it, holds a fold cache
+    /// ([`Self::claim_has_fold_cache`]: a non-compound claim with a cached
+    /// belief) that COULD HAVE FOLDED one of the `mass_functions` rows
+    /// `row_ids` (ruling R-80 as amended for backlog d96bf019, migration 415):
+    /// the cache's fold time is unknown (`claims.belief_folded_at` NULL), or
+    /// one of the rows was first stored no later than it
+    /// (`mass_functions.first_stored_at <= claims.belief_folded_at`).
+    ///
+    /// A cache cannot carry the direction and weight of an input that did not
+    /// exist when it was written, so a row first stored after the cache was
+    /// last written never makes it vacatable. `first_stored_at`, not
+    /// `created_at`: the BBA upsert resets `created_at` when it rewrites a row
+    /// in place, and a row folded while admissible, narrowed, then rewritten
+    /// must still count. A narrowing after the fold changes neither time, so a
+    /// cache that folded a since-narrowed input still could have folded it.
+    ///
+    /// Empty `row_ids`: `false` unless the fold time is unknown, since then no
+    /// row is in question. Callers pass the inputs they found inadmissible.
+    /// A retracted row is no input: it never counts as one the cache could
+    /// have folded (the callers' reads already exclude retracted rows).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn cache_could_have_folded<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_id: Uuid,
+        row_ids: &[Uuid],
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM claims c \
+                     WHERE c.id = $1 \
+                       AND (c.belief IS NOT NULL OR c.plausibility IS NOT NULL \
+                            OR c.pignistic_prob IS NOT NULL) \
+                       AND NOT (SELECT {is_compound}) \
+                       AND (c.belief_folded_at IS NULL \
+                            OR EXISTS (SELECT 1 FROM mass_functions mf \
+                                        WHERE mf.id = ANY($2) \
+                                          AND mf.claim_id = c.id \
+                                          AND {not_retracted} \
+                                          AND mf.first_stored_at <= c.belief_folded_at)) \
+                       /* {{VISIBILITY:c}} */)",
+                // Named in code, as in `claim_has_fold_cache`, so the
+                // role-blind belief-read lint sees the role dispatch.
+                is_compound = IS_COMPOUND_DEFINER_CALL,
+                not_retracted = not_retracted_predicate("mf."),
+            ),
+            3,
+        );
+        let mut q = sqlx::query_scalar(&sql).bind(claim_id).bind(row_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
 }

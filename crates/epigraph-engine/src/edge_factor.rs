@@ -1821,8 +1821,10 @@ async fn preview_of_combined(
 /// * **Every BBA inadmissible (ruling R-80).** The frame has BBAs, the
 ///   derivation scope rule (R-22 / R-71) leaves none of them in the fold, and
 ///   [`crate::derivation_scope::must_vacate_cache`] holds (no admissible input
-///   on ANY frame of the claim, a non-compound claim, and a cache to
-///   replace): full ignorance on this frame (`vacated` true). Bel 0, Pl 1,
+///   on ANY frame of the claim, a non-compound claim, and a cache to replace
+///   that could have folded one of the inputs: written no earlier than one of
+///   them was first stored, migration 415): full ignorance on this frame
+///   (`vacated` true). Bel 0, Pl 1,
 ///   BetP 1/|frame| (0.5 on the binary frame), no conflict or missing mass,
 ///   and the classification `not_enough_info` on every frame (the classifier
 ///   gives ignorance that label on the binary frame; on any other frame an
@@ -1831,7 +1833,8 @@ async fn preview_of_combined(
 ///   claim, so keeping it would go on serving their direction and weight to
 ///   every reader.
 /// * Otherwise (no BBA on the frame, or every BBA inadmissible but the claim
-///   has no cache, is a compound, or has admissible input on another frame):
+///   has no cache, is a compound, has admissible input on another frame, or
+///   holds a cache written before every inadmissible input was first stored):
 ///   `None`.
 ///
 /// `frame_overrides` is the frame's `belief_profile` object, taken from the
@@ -1852,6 +1855,7 @@ async fn compute_combined_belief(
         .await
         .map_err(|e| format!("get_for_claim_frame: {e}"))?;
     let had_input = !rows.is_empty();
+    let frame_inputs: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let folded = compute_combined_belief_over(
         &mut *conn,
         viewer,
@@ -1866,7 +1870,11 @@ async fn compute_combined_belief(
     // `None` with input on the frame: the scope rule left none of it.
     match folded {
         Some(preview) => Ok(Some((preview, false))),
-        None if had_input && gate.vacates(&mut *conn, viewer, claim_id).await? => {
+        None if had_input
+            && gate
+                .vacates(&mut *conn, viewer, claim_id, &frame_inputs)
+                .await? =>
+        {
             let profile = fold_profile(
                 &mut *conn,
                 frame_id,
@@ -1896,29 +1904,38 @@ enum VacateGate {
     /// input ([`crate::derivation_scope::must_vacate_cache`]). An admissible
     /// input on another frame leaves the cache as it was.
     ClaimWide,
-    /// A widening act (publicize, share with a team): whenever the claim has a
-    /// fold cache. The act has just widened the audience the cached value is
-    /// served to, and that value was folded from the owner frame's inputs
-    /// under the OLD audience. When none of them may reach the new audience,
-    /// keeping it serves their direction and weight to readers who may not
-    /// see them, whatever another frame holds.
+    /// A widening act (publicize, share with a team): whenever the claim's
+    /// fold cache could have folded one of the owner frame's inputs
+    /// ([`crate::derivation_scope::cache_could_have_folded`]). The act has
+    /// just widened the audience the cached value is served to, and that
+    /// value was folded from the owner frame's inputs under the OLD audience.
+    /// When none of them may reach the new audience, keeping it serves their
+    /// direction and weight to readers who may not see them, whatever another
+    /// frame holds. An input first stored after the cache was written is not
+    /// in it, so it does not vacate it (backlog d96bf019).
     OwnerFrame,
 }
 
 impl VacateGate {
+    /// `frame_inputs`: the rows of the frame whose fold the scope rule just
+    /// emptied (every one of them inadmissible).
     async fn vacates(
         self,
         conn: &mut sqlx::PgConnection,
         viewer: &epigraph_db::visibility::Viewer,
         claim_id: Uuid,
+        frame_inputs: &[Uuid],
     ) -> Result<bool, String> {
         match self {
             Self::ClaimWide => {
                 crate::derivation_scope::must_vacate_cache(&mut *conn, viewer, claim_id).await
             }
             Self::OwnerFrame => {
-                epigraph_db::repos::derivation_scope::DerivationScopeRepository::claim_has_fold_cache(
-                    &mut *conn, viewer, claim_id,
+                crate::derivation_scope::cache_could_have_folded(
+                    &mut *conn,
+                    viewer,
+                    claim_id,
+                    frame_inputs,
                 )
                 .await
             }
@@ -2090,8 +2107,11 @@ async fn recompute_combined_belief(
 /// compound's decomposition (backlog 0dc20fad).
 ///
 /// The one exception is ruling R-80: a claim whose every BBA the derivation
-/// scope rule keeps out of its cache gets full ignorance in place of its old
-/// value (see `recompute_combined_belief`); a claim with no cache keeps none.
+/// scope rule keeps out of its cache, and whose cache could have folded one
+/// of them ([`crate::derivation_scope::must_vacate_cache`]), gets full
+/// ignorance in place of its old value (see `recompute_combined_belief`); a
+/// claim with no cache keeps none, and a cache written before every such BBA
+/// was first stored is kept.
 ///
 /// Resolving the owner is a read: this function creates no frame. (It used to
 /// get-or-create `binary_truth` here only to compare ids.)
@@ -2135,7 +2155,8 @@ pub async fn recompute_claim_cached_belief(
 /// rule admits none of them for the claim's new audience, the cache is set to
 /// full ignorance (as [`recompute_claim_cached_belief`] does only when no
 /// frame of the claim has an admissible input), provided the claim has a fold
-/// cache. Without this, a claim whose `binary_truth` inputs all stay behind
+/// cache that could have folded one of those inputs
+/// ([`crate::derivation_scope::cache_could_have_folded`]). Without this, a claim whose `binary_truth` inputs all stay behind
 /// (pinned evidence, an edge-factor BBA whose edge the new audience cannot
 /// read) while its `claim_validity` keeps an admissible input would serve the
 /// old `binary_truth` fold, and the influence of what stayed behind, to the
@@ -2477,18 +2498,18 @@ pub async fn recompute_atom_cache_with(
     let had_input = read.had_input.contains(&claim_id);
     let rows = read.rows.remove(&claim_id).unwrap_or_default();
     if had_input && rows.is_empty() {
-        // Input exists but none of it may enter the cache. The cache, if any,
-        // was folded from sources narrower than the atom (a source narrowed
-        // after the fact, or a cache written before the rule), so it is
-        // vacated. The gate is the claim cache's widening-act gate
-        // (`VacateGate::OwnerFrame`: any fold cache), stricter than its
-        // ordinary recompute gate (`VacateGate::ClaimWide`, which keeps the
-        // cache when an input on a frame this fold does not read is
-        // admissible), and it does not wait for `vacate_on_evidence_removal`:
-        // a cache this fold cannot reproduce from rows its readers may see is
+        // Input exists but none of it may enter the cache. A cache that could
+        // have folded any of that input (R-80, the one check
+        // `derivation_scope::cache_could_have_folded`: it holds a fold cache
+        // and an input row was first stored no later than the cache was
+        // written) may carry a source narrower than the atom, so it is
+        // vacated. The gate does not wait for `vacate_on_evidence_removal`: a
+        // cache this fold cannot reproduce from rows its readers may see is
         // not kept. An atom with no cache gets none: a vacuous value written
         // where there was none would tell its readers that an unseen BBA
-        // exists.
+        // exists. A cache written before every one of those inputs existed
+        // carries none of them; the write then proceeds as if they did not
+        // exist (the empty-fold rule below).
         let has_cache =
             epigraph_db::repos::derivation_scope::DerivationScopeRepository::claim_has_fold_cache(
                 &mut *conn, viewer, claim_id,
@@ -2498,22 +2519,29 @@ pub async fn recompute_atom_cache_with(
         if !has_cache {
             return Ok(AtomCacheOutcome::KeptEmpty);
         }
-        let written = write_vacuous_cache(conn, viewer, claim_id).await?;
-        if written {
-            tracing::warn!(
-                target: "epigraph::atom_cache::scope_vacate",
-                claim = %claim_id,
-                "derivation-scope vacate: no AEF input row may enter the atom's cache; \
-                 explicit vacuous cache (basis unproven)"
-            );
-        } else {
-            tracing::info!(
-                claim = %claim_id,
-                "derivation-scope vacate not taken by the cache (non-owner write on \
-                 another recorded frame); the cache is unchanged"
-            );
+        let inputs = read.input_rows.remove(&claim_id).unwrap_or_default();
+        let could_have_folded =
+            crate::derivation_scope::cache_could_have_folded(&mut *conn, viewer, claim_id, &inputs)
+                .await
+                .map_err(|e| format!("fold provenance read: {e}"))?;
+        if could_have_folded {
+            let written = write_vacuous_cache(conn, viewer, claim_id).await?;
+            if written {
+                tracing::warn!(
+                    target: "epigraph::atom_cache::scope_vacate",
+                    claim = %claim_id,
+                    "derivation-scope vacate: no AEF input row may enter the atom's cache; \
+                     explicit vacuous cache (basis unproven)"
+                );
+            } else {
+                tracing::info!(
+                    claim = %claim_id,
+                    "derivation-scope vacate not taken by the cache (non-owner write on \
+                     another recorded frame); the cache is unchanged"
+                );
+            }
+            return Ok(AtomCacheOutcome::Vacated { written });
         }
-        return Ok(AtomCacheOutcome::Vacated { written });
     }
 
     if rows.is_empty() {
@@ -2581,8 +2609,10 @@ pub enum VacateOutcome {
 /// it for those. The single atom-cache writer writes it on its own in two
 /// cases only, neither of them residue: an atom that lost all its AEF input
 /// to a lifecycle act, and an atom that HAS AEF input of which the
-/// derivation-scope rule admits none to its cache (under the claim cache's
-/// widening-act gate: any fold cache); see [`recompute_atom_cache_with`].
+/// derivation-scope rule admits none to its cache, when its cache could have
+/// folded some of that input (R-80,
+/// [`crate::derivation_scope::cache_could_have_folded`]); see
+/// [`recompute_atom_cache_with`].
 ///
 /// # Errors
 /// A database read or write.

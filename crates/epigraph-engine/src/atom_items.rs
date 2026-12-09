@@ -471,6 +471,11 @@ pub struct AtomCacheRows {
     /// rows for in [`AxiomMode::Display`]. An atom here and absent from
     /// `rows` has input, none of which may enter its cache.
     pub had_input: BTreeSet<Uuid>,
+    /// Per atom of `had_input`, the ids of those input rows (before the
+    /// derivation-scope rule): what a vacate asks
+    /// `derivation_scope::cache_could_have_folded` about when none of them
+    /// may enter the cache.
+    pub input_rows: HashMap<Uuid, Vec<Uuid>>,
 }
 
 /// The [`AxiomMode::Display`] rows of each atom that may enter its CACHED
@@ -492,7 +497,11 @@ pub async fn atom_cache_rows_under(
     ctx: &FramedBeliefContext,
     compound_source_edges: CompoundSourceEdges,
 ) -> Result<AtomCacheRows, String> {
-    let Selected { rows, had_input } = select_atom_rows(
+    let Selected {
+        rows,
+        had_input,
+        input_rows,
+    } = select_atom_rows(
         &mut *conn,
         viewer,
         ids,
@@ -508,6 +517,7 @@ pub async fn atom_cache_rows_under(
     Ok(AtomCacheRows {
         rows: out,
         had_input,
+        input_rows,
     })
 }
 
@@ -710,6 +720,9 @@ struct Selected {
     /// The atoms with input before the derivation-scope rule (under
     /// [`RowScope::Viewer`], the atoms of `rows`).
     had_input: BTreeSet<Uuid>,
+    /// Under [`RowScope::Cache`], per atom of `had_input`, the ids of its
+    /// input rows before the scope rule; empty under the other scopes.
+    input_rows: HashMap<Uuid, Vec<Uuid>>,
 }
 
 /// Steps 1 to 4 of [`atom_axiom_rows_under`] (see there): the stored rows
@@ -739,6 +752,7 @@ async fn select_atom_rows(
         return Ok(Selected {
             rows: Vec::new(),
             had_input: BTreeSet::new(),
+            input_rows: HashMap::new(),
         });
     }
 
@@ -785,7 +799,11 @@ async fn select_atom_rows(
         RowScope::Viewer => {
             let rows = seed_then_mode(kept, mode);
             let had_input = rows.iter().map(|(r, _, _)| r.row.claim_id).collect();
-            return Ok(Selected { rows, had_input });
+            return Ok(Selected {
+                rows,
+                had_input,
+                input_rows: HashMap::new(),
+            });
         }
         RowScope::ViewerFrame(frame_id) => {
             // This frame's rows, then the viewer's derivation-scope rule, both
@@ -804,16 +822,22 @@ async fn select_atom_rows(
             kept.retain(|(r, _, _)| foldable.contains(&r.row.id));
             let rows = seed_then_mode(kept, mode);
             let had_input = rows.iter().map(|(r, _, _)| r.row.claim_id).collect();
-            return Ok(Selected { rows, had_input });
+            return Ok(Selected {
+                rows,
+                had_input,
+                input_rows: HashMap::new(),
+            });
         }
         RowScope::Cache => {}
     }
 
-    // The atoms with input as the viewer reads them, before the scope rule.
-    let had_input: BTreeSet<Uuid> = seed_then_mode(kept.clone(), mode)
-        .iter()
-        .map(|(r, _, _)| r.row.claim_id)
-        .collect();
+    // The atoms with input as the viewer reads them, before the scope rule,
+    // and those input rows.
+    let mut input_rows: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for (r, _, _) in seed_then_mode(kept.clone(), mode) {
+        input_rows.entry(r.row.claim_id).or_default().push(r.row.id);
+    }
+    let had_input: BTreeSet<Uuid> = input_rows.keys().copied().collect();
     // The derivation-scope rule (the cache scope only), BEFORE the seed rule:
     // a row the cache may not fold is no input to it, so it must not count
     // against the atom's seed either.
@@ -828,6 +852,7 @@ async fn select_atom_rows(
     Ok(Selected {
         rows: seed_then_mode(kept, mode),
         had_input,
+        input_rows,
     })
 }
 
