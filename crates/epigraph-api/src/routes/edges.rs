@@ -146,6 +146,10 @@ const VALID_RELATIONSHIPS: &[&str] = &[
     "generated",
     "attributed_to",   // prov:wasAttributedTo — Claim → Author Agent
     "associated_with", // prov:wasAssociatedWith — Activity → Author Agent
+    // Structural verbs from the relation registry (backlog 0bd0d926), typed on
+    // write by `epigraph_core::relation_registry::write_refusal`.
+    "used",     // prov:used — activity/experiment → source_artifact or instrument agent
+    "based_on", // prov:wasDerivedFrom — source_artifact → source_artifact
     // DS/DEKG edge types (created by submit_evidence, perspective/community handlers)
     "WITHIN_FRAME",
     "SCOPED_BY",
@@ -914,6 +918,20 @@ pub async fn create_edge(
     request.relationship =
         epigraph_core::edge::relationships::canonical_relationship(&request.relationship)
             .to_string();
+    // A relation the registry types on write (backlog 0bd0d926) connects only
+    // the entity types it names: a `claim -used-> claim` is refused, naming
+    // the types `used` takes, rather than stored as a PROV `used` no reader
+    // can interpret.
+    if let Some(reason) = epigraph_core::relation_registry::write_refusal(
+        &request.relationship,
+        &request.source_type,
+        &request.target_type,
+    ) {
+        return Err(ApiError::ValidationError {
+            field: "relationship".to_string(),
+            reason,
+        });
+    }
 
     // Validate no self-loops (same ID AND same type)
     if request.source_id == request.target_id && request.source_type == request.target_type {
@@ -3365,6 +3383,7 @@ mod tests {
             "COMPOSED_OF",
             "METHODOLOGY",
             "INSTANTIATES",
+            "based_on",
         ];
         // Relations between agents and organizations, or an activity's
         // participants: they credit no agent with any claim's content.
@@ -3373,6 +3392,7 @@ mod tests {
             "EMPLOYED_BY",
             "MANUFACTURED_BY",
             "associated_with",
+            "used",
         ];
         for r in VALID_RELATIONSHIPS {
             let credits = epigraph_db::credited_agent_end("agent", "claim", r).is_some()
@@ -3427,6 +3447,8 @@ mod tests {
         assert!(is_valid_relationship("authored_by"));
         assert!(is_valid_relationship("derived_from"));
         assert!(is_valid_relationship("uses_evidence"));
+        assert!(is_valid_relationship("used"));
+        assert!(is_valid_relationship("based_on"));
         // Inverted by ruling R-132 ("supersedes = revision only"; supersede
         // SPEC K12a): the lineage edge is the supersession act's, in every
         // spelling, and `create_edge` refuses it by name.
@@ -3897,6 +3919,117 @@ mod db_tests {
         .await
         .unwrap();
         assert_eq!(count, 1);
+    }
+
+    // ── Relation registry: the structural verbs `used` and `based_on` ──
+    //
+    // `epigraph_core::relation_registry` gives each its domain and range and
+    // enforces them on write (backlog 0bd0d926): a run or activity `used` an
+    // artifact or an instrument agent; an artifact is `based_on` an artifact.
+
+    async fn seed_activity(pool: &PgPool) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO activities (activity_type, started_at) VALUES ('registry-test', now()) \
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("seed activity")
+    }
+
+    async fn seed_artifact(pool: &PgPool, agent_id: Uuid, name: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO source_artifacts (agent_id, name) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(agent_id)
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .expect("seed source_artifact")
+    }
+
+    fn typed_edge_body(
+        (source_id, source_type): (Uuid, &str),
+        (target_id, target_type): (Uuid, &str),
+        relationship: &str,
+    ) -> Body {
+        Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_id": source_id,
+                "source_type": source_type,
+                "target_id": target_id,
+                "target_type": target_type,
+                "relationship": relationship,
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn used_and_based_on_are_written_between_their_registered_types(pool: PgPool) {
+        let agent_id = ensure_system_agent(&pool).await;
+        let activity = seed_activity(&pool).await;
+        let input = seed_artifact(&pool, agent_id, "registry input").await;
+        let derived = seed_artifact(&pool, agent_id, "registry derived").await;
+        let router = edges_router_with_auth(test_state(pool.clone()).await, auth_ctx(agent_id));
+
+        for (source, target, relationship) in [
+            ((activity, "activity"), (input, "source_artifact"), "used"),
+            ((activity, "activity"), (agent_id, "agent"), "used"),
+            ((derived, "source_artifact"), (input, "source_artifact"), "based_on"),
+        ] {
+            let (status, body) =
+                post_edge(&router, typed_edge_body(source, target, relationship)).await;
+            assert_eq!(status, StatusCode::CREATED, "{relationship}: {body}");
+            let stored: (String, String, String) = sqlx::query_as(
+                "SELECT source_type, target_type, relationship FROM edges WHERE id = $1",
+            )
+            .bind(body_id(&body, "id"))
+            .fetch_one(&pool)
+            .await
+            .expect("stored edge");
+            assert_eq!(
+                stored,
+                (
+                    source.1.to_string(),
+                    target.1.to_string(),
+                    relationship.to_string()
+                )
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_wrong_typed_used_or_based_on_is_refused_naming_the_types(pool: PgPool) {
+        let agent_id = ensure_system_agent(&pool).await;
+        let activity = seed_activity(&pool).await;
+        let artifact = seed_artifact(&pool, agent_id, "registry artifact").await;
+        let a = seed_claim(&pool, agent_id, "registry claim a").await;
+        let b = seed_claim(&pool, agent_id, "registry claim b").await;
+        let router = edges_router_with_auth(test_state(pool.clone()).await, auth_ctx(agent_id));
+
+        for (source, target, relationship, wrong_end) in [
+            ((a, "claim"), (b, "claim"), "used", "source"),
+            ((activity, "activity"), (a, "claim"), "used", "target"),
+            ((a, "claim"), (artifact, "source_artifact"), "based_on", "source"),
+            ((artifact, "source_artifact"), (a, "claim"), "based_on", "target"),
+        ] {
+            let (status, body) =
+                post_edge(&router, typed_edge_body(source, target, relationship)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{relationship}: {body}");
+            let reason = body["details"]["reason"].as_str().unwrap_or_default();
+            assert!(
+                reason.starts_with(&format!("'{relationship}' takes a {wrong_end} of type")),
+                "{relationship} {source:?} -> {target:?}: {body}"
+            );
+        }
+        let written: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM edges WHERE relationship IN ('used', 'based_on')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(written, 0, "a refused edge is not written");
     }
 
     // ── Symmetric claim/claim relationships dedup on the UNORDERED pair ──
