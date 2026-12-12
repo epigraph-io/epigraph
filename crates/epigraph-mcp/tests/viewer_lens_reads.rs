@@ -7,12 +7,19 @@
 //! is served the fold of that input; a caller inside one is served the
 //! vacuous value; without the flag the key is absent; the flag and a
 //! perspective lens (or a `frame_id`) together are refused.
+//!
+//! The fold reads group-private rows (the co-owned edge, its membership
+//! checks), which row security hides from an unstamped application session
+//! while the superuser test pool bypasses it. So the served values are
+//! asserted twice: on the default test server, and on a server whose pools
+//! both run as `epigraph_app` (as `member_framed_belief_app_role.rs` does),
+//! with the graph seeded on the harness pool.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
 use epigraph_db::visibility::Viewer;
-use epigraph_db::PgPool;
+use epigraph_db::{PgPool, ScopedPool, SessionGucMode};
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, ensure_binary_frame, recompute_atom_cache, CacheWriteCause,
     EdgeFactorOutcome, LegacyFold,
@@ -20,6 +27,7 @@ use epigraph_engine::edge_factor::{
 use epigraph_mcp::tools::claims::get_claim;
 use epigraph_mcp::tools::ds::get_belief;
 use epigraph_mcp::types::{GetBeliefParams, GetClaimParams};
+use epigraph_mcp::{embed::McpEmbedder, EpiGraphMcpFull};
 use rmcp::model::{CallToolResult, ErrorCode};
 use serde_json::Value;
 use uuid::Uuid;
@@ -117,18 +125,31 @@ fn belief_params(claim: Uuid, viewer_lens: Option<bool>) -> GetBeliefParams {
     }
 }
 
+/// A server whose plain and scoped pools both run as `epigraph_app`, so
+/// every read is under row security as in production.
+async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let signer = epigraph_crypto::AgentSigner::from_bytes(&[0x6bu8; 32]).expect("signer");
+    let embedder = McpEmbedder::new(plain.clone(), None).with_scoped_pool(scoped.clone());
+    EpiGraphMcpFull::new(plain, signer, embedder, false).with_scoped_pool(scoped)
+}
+
 /// `lensed_belief` of `get_claim` and of `get_belief` for `viewer`.
 async fn both_tools(
-    pool: &PgPool,
+    server: &EpiGraphMcpFull,
     viewer: &Viewer,
     claim: Uuid,
     viewer_lens: Option<bool>,
 ) -> [Value; 2] {
-    let server = build_test_server(pool.clone());
-    let c = get_claim(&server, viewer, claim_params(claim, viewer_lens))
+    let c = get_claim(server, viewer, claim_params(claim, viewer_lens))
         .await
         .expect("get_claim");
-    let b = get_belief(&server, viewer, belief_params(claim, viewer_lens))
+    let b = get_belief(server, viewer, belief_params(claim, viewer_lens))
         .await
         .expect("get_belief");
     [
@@ -137,11 +158,10 @@ async fn both_tools(
     ]
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn the_viewer_lens_folds_what_the_caller_reads(pool: PgPool) {
-    let f = co_owned_input(&pool).await;
-
-    for lens in both_tools(&pool, &f.both, f.target, Some(true)).await {
+/// A caller inside both groups is served a non-vacuous fold; a caller
+/// inside one is served the vacuous value.
+async fn assert_served_lenses(server: &EpiGraphMcpFull, f: &Fixture) {
+    for lens in both_tools(server, &f.both, f.target, Some(true)).await {
         assert_eq!(lens["kind"], "viewer", "{lens}");
         assert!(lens.get("perspective_id").is_none(), "{lens}");
         let belief = lens["belief"].as_f64().expect("belief");
@@ -151,7 +171,7 @@ async fn the_viewer_lens_folds_what_the_caller_reads(pool: PgPool) {
         );
     }
 
-    for lens in both_tools(&pool, &f.co_owner_only, f.target, Some(true)).await {
+    for lens in both_tools(server, &f.co_owner_only, f.target, Some(true)).await {
         assert_eq!(lens["kind"], "viewer", "{lens}");
         assert_eq!(
             (lens["belief"].as_f64(), lens["plausibility"].as_f64()),
@@ -159,9 +179,22 @@ async fn the_viewer_lens_folds_what_the_caller_reads(pool: PgPool) {
             "a caller inside one group is served the vacuous value: {lens}"
         );
     }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_viewer_lens_folds_what_the_caller_reads_on_the_app_role(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    assert_served_lenses(&app_role_server(&pool).await, &f).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_viewer_lens_folds_what_the_caller_reads(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    let server = build_test_server(pool.clone());
+    assert_served_lenses(&server, &f).await;
 
     for flag in [None, Some(false)] {
-        for lens in both_tools(&pool, &f.both, f.target, flag).await {
+        for lens in both_tools(&server, &f.both, f.target, flag).await {
             assert!(lens.is_null(), "{flag:?}: no lensed_belief key, got {lens}");
         }
     }
