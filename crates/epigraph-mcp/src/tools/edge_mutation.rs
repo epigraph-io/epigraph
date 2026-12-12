@@ -69,7 +69,10 @@
 //! RFC3339 timestamp; an LLM-driven MCP client has no wall clock, so
 //! requiring one would make the primary use case ("retire this wrong edge")
 //! depend on the model guessing the time. `"now"` resolves server-side to
-//! `Utc::now()`. Any other value must still parse as RFC3339.
+//! the database's `now()` inside the patch transaction: the clock that
+//! `EDGE_IN_FORCE`, the BBA withdrawal and the `retired` answer read, and the
+//! instant the call's events carry. Any other value must still parse as
+//! RFC3339.
 //!
 //! # Deferred, matching `link_epistemic`'s precedent
 //!
@@ -108,16 +111,35 @@ fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpErro
     )]))
 }
 
-/// Resolve the `valid_to` parameter: the literal `"now"` (case-insensitive,
-/// trimmed) becomes the current UTC instant; anything else must be RFC3339.
-fn resolve_valid_to(raw: Option<&str>) -> Result<Option<DateTime<Utc>>, McpError> {
+/// A parsed `valid_to`: the literal `"now"`, or an explicit instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValidTo {
+    /// Resolved later, from the database clock inside the patch transaction
+    /// (see the module doc): the application clock can disagree with it.
+    Now,
+    At(DateTime<Utc>),
+}
+
+impl ValidTo {
+    /// The instant to store, given the transaction's `now()`.
+    fn at(self, db_now: DateTime<Utc>) -> DateTime<Utc> {
+        match self {
+            ValidTo::Now => db_now,
+            ValidTo::At(t) => t,
+        }
+    }
+}
+
+/// Parse the `valid_to` parameter: the literal `"now"` (case-insensitive,
+/// trimmed) is [`ValidTo::Now`]; anything else must be RFC3339.
+fn resolve_valid_to(raw: Option<&str>) -> Result<Option<ValidTo>, McpError> {
     let Some(raw) = raw else { return Ok(None) };
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("now") {
-        return Ok(Some(Utc::now()));
+        return Ok(Some(ValidTo::Now));
     }
     DateTime::parse_from_rfc3339(trimmed)
-        .map(|dt| Some(dt.with_timezone(&Utc)))
+        .map(|dt| Some(ValidTo::At(dt.with_timezone(&Utc))))
         .map_err(|e| {
             invalid_params(format!(
                 "valid_to must be an RFC3339 timestamp or the literal \"now\"; got {raw:?} ({e})"
@@ -217,7 +239,7 @@ pub async fn do_patch_edge(
         return Err(invalid_params(reason));
     }
 
-    let valid_to = resolve_valid_to(params.valid_to.as_deref())?;
+    let requested_valid_to = resolve_valid_to(params.valid_to.as_deref())?;
 
     // ONE TRANSACTION, STAMPED FROM THE WRITE IDENTITY (the caller over HTTP, the server's own agent on stdio; batch H-b D1): the UPDATE and
     // both events.
@@ -241,6 +263,14 @@ pub async fn do_patch_edge(
     let actor_id = actor.agent_id();
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, actor, "patch_edge").await?;
     require_visible_edge(&mut tx, viewer, edge_id).await?;
+    // The transaction's `now()`: `"now"` resolves to it, and `retired` below
+    // is judged on it, so a `"now"` retirement is retired by the same clock
+    // that reads it (an application-clock instant ahead of the database's
+    // stored an edge still in force).
+    let now = EdgeRepository::db_now(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    let valid_to = requested_valid_to.map(|v| v.at(now));
     let updated = match EdgeRepository::update_valid_to_and_properties(
         &mut tx,
         edge_id,
@@ -300,6 +330,12 @@ pub async fn do_patch_edge(
         )
         .await;
     }
+    // `retired` reports the ROW, not the request: a properties-only patch of
+    // an edge retired earlier is still retired, and a `valid_to` in the future
+    // schedules a retirement without taking the edge out of force yet. Judged
+    // on the database clock (`now`, read above), the one `EDGE_IN_FORCE` and
+    // the BBA withdrawal above read.
+    let retired = updated.retired_at(now);
     tx.commit().await.map_err(internal_error)?;
 
     success_json(&PatchEdgeResponse {
@@ -312,7 +348,7 @@ pub async fn do_patch_edge(
         properties: updated.properties,
         valid_from: updated.valid_from.map(|t| t.to_rfc3339()),
         valid_to: updated.valid_to.map(|t| t.to_rfc3339()),
-        retired: valid_to.is_some(),
+        retired,
         bba_cleanup,
     })
 }
@@ -393,20 +429,20 @@ mod tests {
     use super::*;
 
     /// `"now"` is the documented divergence from the HTTP contract — an MCP
-    /// client has no wall clock. It must resolve to roughly the current
-    /// instant, case-insensitively and tolerant of surrounding whitespace.
+    /// client has no wall clock. It is accepted case-insensitively and
+    /// tolerant of surrounding whitespace, and resolves to the database
+    /// instant it is given, not to the application clock.
     #[test]
-    fn valid_to_now_resolves_to_current_instant() {
+    fn valid_to_now_resolves_to_the_database_instant() {
+        let db_now = DateTime::parse_from_rfc3339("2001-02-03T04:05:06Z")
+            .unwrap()
+            .with_timezone(&Utc);
         for literal in ["now", "NOW", "  Now  "] {
-            let before = Utc::now();
             let resolved = resolve_valid_to(Some(literal))
                 .expect("\"now\" must be accepted")
                 .expect("\"now\" must resolve to Some");
-            let after = Utc::now();
-            assert!(
-                resolved >= before && resolved <= after,
-                "{literal:?} resolved to {resolved}, outside [{before}, {after}]"
-            );
+            assert_eq!(resolved, ValidTo::Now, "{literal:?}");
+            assert_eq!(resolved.at(db_now), db_now, "{literal:?}");
         }
     }
 
@@ -416,7 +452,8 @@ mod tests {
     fn valid_to_rfc3339_is_normalised_to_utc() {
         let resolved = resolve_valid_to(Some("2026-01-02T03:04:05+02:00"))
             .expect("RFC3339 must be accepted")
-            .expect("must resolve to Some");
+            .expect("must resolve to Some")
+            .at(Utc::now());
         assert_eq!(
             resolved.to_rfc3339(),
             "2026-01-02T01:04:05+00:00",

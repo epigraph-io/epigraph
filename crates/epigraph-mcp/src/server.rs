@@ -2447,7 +2447,7 @@ impl EpiGraphMcpFull {
     // ── Graph (2 tools) ──
 
     #[tool(
-        description = "Get the immediate graph neighborhood of any node (a claim, paper, workflow, agent, or any other entity type) — all connected edges you can see, with optional relationship and direction filters. The node's type is read from its visible edges and returned as node_types; edges are read under each of those types, so a paper's asserts edges or a workflow's executes edges are returned, not only a claim's."
+        description = "Get the immediate graph neighborhood of any node (a claim, paper, workflow, agent, or any other entity type) — the connected edges you can see that are in force (include_retired adds the retired ones; every edge carries valid_to and retired), with optional relationship and direction filters. The node's type is read from its visible edges and returned as node_types; edges are read under each of those types, so a paper's asserts edges or a workflow's executes edges are returned, not only a claim's."
     )]
     async fn get_neighborhood(
         &self,

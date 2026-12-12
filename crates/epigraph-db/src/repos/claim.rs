@@ -1828,6 +1828,40 @@ pub struct SupersedeEdgeMigration {
 pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
     &["executes", "step_follows", "phase_follows", "revises"];
 
+/// Entity types whose edges to or from a claim record an EXECUTION of that
+/// claim (a run, a task, a traced span, a measured result): every supersession
+/// ([`migrate_superseded_edges`]) leaves such an edge on the retired claim, in
+/// either direction, whatever its relationship (backlog
+/// 4cca5b35).
+///
+/// An execution happened against the claim version that existed when it ran.
+/// Re-pointed onto the replacement, the record would say a step version ran
+/// that never ran, and a later method-change invalidation (which finds the
+/// runs of a faulted step by these edges) would miss the runs of the retired
+/// version and blame the head's. The rule is the edge's endpoint type, read
+/// from the row, so the plain `supersede_claim`, `evolve_step(supersedes)` and
+/// the deferred replay all apply it, and it needs no step lineage: a plain
+/// supersede of a step writes a successor with none.
+///
+/// It covers EVERY claim, not only workflow steps: a plain supersede carries
+/// no marker that would tell a step apart, and a record names the version
+/// that existed when it ran whatever that claim is. The production writer of
+/// these shapes today is `close_span` (`PUT /api/v1/spans/:id/close`:
+/// `span -generated->` and `span -uses_evidence->` any claim): after a
+/// supersession those edges stay on the retired version, so an edge read
+/// of the head no longer lists that span; the head reaches it by
+/// following `supersedes` to the version the span ran against.
+///
+/// `activity` and `span` are the PROV activity and the traced agent span that
+/// generated or used the claim; `experiment_result` is a measured result. The
+/// set is closed: `task`, `event`, `experiment` and `analysis` nodes are
+/// plans, announcements or interpretations, not records of one execution, and
+/// keep moving with the head until a decision names them. An execution record
+/// stored as a CLAIM (an actual, an observation) carries no row marker this
+/// rule can read; it is not covered here.
+pub(crate) const EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] =
+    &["activity", "span", "experiment_result"];
+
 /// Relationships every replacement of a NON-PUBLIC claim leaves on the retired
 /// claim, in either direction: a supersession ([`migrate_superseded_edges`]),
 /// a dedup ([`repair_marked_duplicate`]) and a merge
@@ -2015,6 +2049,66 @@ async fn lock_repoint_destination(
     crate::repos::workflow::WorkflowRepository::lock_step_lineage_shared(conn, destination).await
 }
 
+/// SQL: a live edge other than the row being moved already states, on the
+/// destination `$1`, the fact the moved row would state once it is moved
+/// (backlog c7b9d39f).
+///
+/// `kept` is the column of the moved row's other endpoint (`source_id` for an
+/// incoming re-point, `target_id` for an outgoing one); `incoming` says which
+/// end `$1` takes. The match is `link_epistemic`'s idempotency probe
+/// (`EdgeRepository::create_if_absent_conn`, `DedupProbe::InForce`): same ids,
+/// a relationship in the same spelling set
+/// (`epigraph_core::edge::relationships::relationship_spellings`: the
+/// case-folded relationships in `$folded` match their lower- and upper-case
+/// spellings, every other relationship byte-exact), and the existing edge in
+/// force. A symmetric relationship (`$symmetric`) also matches the reverse
+/// pair, as `link_epistemic`'s symmetric probe
+/// (`EdgeRepository::create_symmetric_if_absent_oriented_signed_conn`, which
+/// also counts only an edge in force) does.
+///
+/// The probe runs on the caller's stamped transaction, where RLS hides every
+/// edge the caller may not read; this check runs on the maintenance
+/// connection, which sees every group's edges. So the twin must also be one
+/// every reader of the moved row can see: a PUBLIC edge, or one with the moved
+/// row's own `visibility`, `owner_group_id` and `co_owner_group_id`
+/// (`edges_tenancy` decides readability from exactly those columns). A twin
+/// private to another group states the fact to that group only: counting it
+/// would strip the fact from the head for every other reader, and the edge left
+/// behind would tell them the hidden twin exists.
+fn live_duplicate_on_destination_sql(
+    kept: &str,
+    incoming: bool,
+    folded: &str,
+    symmetric: &str,
+) -> String {
+    let (same, reverse) = if incoming {
+        (
+            format!("d.source_id = edges.{kept} AND d.target_id = $1"),
+            format!("d.source_id = $1 AND d.target_id = edges.{kept}"),
+        )
+    } else {
+        (
+            format!("d.source_id = $1 AND d.target_id = edges.{kept}"),
+            format!("d.source_id = edges.{kept} AND d.target_id = $1"),
+        )
+    };
+    format!(
+        "EXISTS (SELECT 1 FROM edges d \
+                  WHERE d.id <> edges.id \
+                    AND (d.valid_to IS NULL OR d.valid_to > now()) \
+                    AND (d.relationship = edges.relationship \
+                         OR (lower(edges.relationship) = ANY({folded}) \
+                             AND d.relationship IN (lower(edges.relationship), \
+                                                    upper(edges.relationship)))) \
+                    AND (({same}) \
+                         OR (lower(edges.relationship) = ANY({symmetric}) AND {reverse})) \
+                    AND (d.visibility = 'public' \
+                         OR (d.visibility = edges.visibility \
+                             AND d.owner_group_id IS NOT DISTINCT FROM edges.owner_group_id \
+                             AND d.co_owner_group_id IS NOT DISTINCT FROM edges.co_owner_group_id)))"
+    )
+}
+
 /// The two edge-migration statements of a supersession, unchecked: the
 /// callers ([`ClaimRepository::supersede_conn`],
 /// [`ClaimRepository::migrate_superseded_edges_conn`]) establish the privilege
@@ -2044,6 +2138,18 @@ async fn lock_repoint_destination(
 ///
 /// EVERY supersession leaves the document ingest's own edges on the retired
 /// claim ([`INGEST_WRITTEN_FROZEN`]).
+///
+/// EVERY supersession leaves an edge to or from an execution record
+/// ([`EXECUTION_RECORD_ENDPOINT_TYPES`]: `activity`, `span`,
+/// `experiment_result`) on the retired claim, in either direction: the
+/// execution ran against that version (backlog 4cca5b35).
+///
+/// Neither direction moves an edge onto the replacement when a live edge
+/// there already states the same `(source, target, relationship)` fact to
+/// every reader of the moved edge ([`live_duplicate_on_destination_sql`],
+/// `link_epistemic`'s idempotency rule as the moved edge's own tenancy would
+/// see it; backlog c7b9d39f): it stays on the retired claim, as history,
+/// instead of becoming a second copy of the fact on the head.
 ///
 /// Neither direction moves a RETRACTED edge (`valid_to` set): it is history
 /// about the retired claim, as the dedup and merge cascades already treat
@@ -2134,13 +2240,27 @@ async fn migrate_superseded_edges(
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    // An execution record stays on the claim version it executed, in every
+    // supersession (see the constant's doc).
+    let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
 
     // Migrate incoming edges: redirect edges pointing TO old claim to point
     // to new claim. `NOT (source_type = 'claim' AND source_id = ANY($10))` is
     // mark_duplicate's self-loop guard, carried over so the two replacement
     // paths share one rule (over the whole chain: see the doc comment); see
     // the doc comment for the one shape that reaches it here.
-    let retargeted: Vec<Uuid> = sqlx::query_scalar(
+    let folded: Vec<String> = epigraph_core::edge::relationships::CASE_FOLDED_RELATIONSHIPS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let symmetric: Vec<String> = epigraph_core::edge::relationships::SYMMETRIC_CLAIM_RELATIONSHIPS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let retarget_sql = format!(
         "UPDATE edges SET target_id = $1 \
          WHERE target_id = $2 AND target_type = 'claim' \
            AND valid_to IS NULL \
@@ -2152,23 +2272,30 @@ async fn migrate_superseded_edges(
            AND NOT (source_type = 'claim' AND source_id = ANY($10)) \
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
            AND NOT (properties ? $8 OR labels @> ARRAY[$9]::text[]) \
+           AND NOT (source_type = ANY($11)) \
+           AND NOT {} \
          RETURNING id",
-    )
-    .bind(onto)
-    .bind(old_uuid)
-    .bind(&weakening)
-    .bind(&frozen)
-    .bind(&agent_authorship)
-    .bind(&act_tools)
-    .bind(SUPERSEDE_ACT_PROPERTY)
-    .bind(INGEST_WRITTEN_FROZEN)
-    .bind(INGEST_WRITTEN_FROZEN_LABEL)
-    .bind(chain)
-    .fetch_all(&mut *conn)
-    .await?;
+        live_duplicate_on_destination_sql("source_id", true, "$12", "$13"),
+    );
+    let retargeted: Vec<Uuid> = sqlx::query_scalar(&retarget_sql)
+        .bind(onto)
+        .bind(old_uuid)
+        .bind(&weakening)
+        .bind(&frozen)
+        .bind(&agent_authorship)
+        .bind(&act_tools)
+        .bind(SUPERSEDE_ACT_PROPERTY)
+        .bind(INGEST_WRITTEN_FROZEN)
+        .bind(INGEST_WRITTEN_FROZEN_LABEL)
+        .bind(chain)
+        .bind(&execution_records)
+        .bind(&folded)
+        .bind(&symmetric)
+        .fetch_all(&mut *conn)
+        .await?;
 
     // Migrate outgoing edges: redirect edges FROM old claim to come from new claim
-    let resourced: Vec<Uuid> = sqlx::query_scalar(
+    let resource_sql = format!(
         "UPDATE edges SET source_id = $1 \
          WHERE source_id = $2 AND source_type = 'claim' \
            AND valid_to IS NULL \
@@ -2177,15 +2304,22 @@ async fn migrate_superseded_edges(
            AND NOT (relationship = ANY($4)) \
            AND NOT (target_type = 'claim' AND target_id = ANY($5)) \
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
+           AND NOT (target_type = ANY($6)) \
+           AND NOT {} \
          RETURNING id",
-    )
-    .bind(onto)
-    .bind(old_uuid)
-    .bind(&weakening)
-    .bind(&frozen)
-    .bind(chain)
-    .fetch_all(&mut *conn)
-    .await?;
+        live_duplicate_on_destination_sql("target_id", false, "$7", "$8"),
+    );
+    let resourced: Vec<Uuid> = sqlx::query_scalar(&resource_sql)
+        .bind(onto)
+        .bind(old_uuid)
+        .bind(&weakening)
+        .bind(&frozen)
+        .bind(chain)
+        .bind(&execution_records)
+        .bind(&folded)
+        .bind(&symmetric)
+        .fetch_all(&mut *conn)
+        .await?;
 
     Ok(SupersedeEdgeMigration {
         retargeted,
