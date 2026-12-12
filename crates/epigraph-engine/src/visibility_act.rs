@@ -113,9 +113,14 @@
 //!
 //! # What is not refolded here (residuals)
 //!
-//! * A claim with no cache-owner frame (only ingest template rows, or a
-//!   non-procedural compound) is left as `recompute_claim_cached_belief` leaves
-//!   it: unchanged.
+//! * A claim with no cache-owner frame is left as `recompute_claim_cached_belief`
+//!   leaves it, unchanged, unless it is a non-procedural compound whose cache
+//!   could have folded an input the new audience may not read: that cache
+//!   (which `update_with_evidence` writes as a fold of the compound's own
+//!   BBAs) is refolded on the frame it records from the admissible inputs, or
+//!   vacated, and `truth_value` follows it (backlog 0d9dfd24,
+//!   `edge_factor::recompute_widened_claim_cached_belief`). A template-only
+//!   claim has no combine input, so neither value is a fold of one.
 //! * A claim whose owner frame has only inadmissible rows while ANOTHER frame
 //!   still has an admissible one is vacated, not refolded from that other
 //!   frame: the act keeps the recorded owner
@@ -123,11 +128,13 @@
 //!   claim's next ordinary recompute hands the cache to that other frame
 //!   (the admissible-first owner rule, backlog 8d720490 (1)).
 //! * `claims.truth_value` follows the refold only where the cache was
-//!   written. A claim the refold leaves unchanged (the first item: a
-//!   template-only claim, a non-procedural compound) keeps its `truth_value`,
-//!   which can still carry an input the new audience cannot read (a value a
-//!   propagation wrote); there is no admissible fold to replace it with here.
-//!   A claim at the deprecation marker keeps it (see "`truth_value`").
+//!   written. A claim the refold leaves unchanged (the first item) keeps its
+//!   `truth_value`: a value no fold of a combine input wrote (authored, or a
+//!   template-only claim's), or a compound copy whose cache was written before
+//!   every inadmissible input was first stored, so it cannot carry one. A
+//!   value some other writer put there without writing the cache (a
+//!   propagation) is not told apart and is kept. A claim at the deprecation
+//!   marker keeps it (see "`truth_value`").
 //! * Claims moved by 206 before this ran keep the value folded then. Claims
 //!   moved before the Beta-track rebuild existed keep the track they carried
 //!   (see "The Beta track") until an operator runs the one-off

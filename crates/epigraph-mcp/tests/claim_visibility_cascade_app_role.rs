@@ -47,8 +47,11 @@
 //!   behind (pinned), is replaced by the refolded value: the new audience is
 //!   served the truth value of a control claim that never had that BBA. The
 //!   same holds for a flat workflow claim whose copy `report_workflow_outcome`
-//!   wrote, and for a vacated cache (`truth_value` 0.5). A current claim at
-//!   the deprecation marker (a step's soft delete) keeps 0.05.
+//!   wrote, for a vacated cache (`truth_value` 0.5), and for a
+//!   non-procedural compound, which has no cache-owner frame but whose cache
+//!   `update_with_evidence` folded from its own BBAs (cache and copy both
+//!   refolded, on both acts). A current claim at the deprecation marker (a
+//!   step's soft delete) keeps 0.05.
 //! * backlog 6e4ff46e: the claim's Beta track (`beta_alpha` / `beta_beta`),
 //!   which `update_with_evidence` moved with a BBA on evidence that stays
 //!   behind (pinned), is rebuilt from the evidence the new audience may read:
@@ -1240,6 +1243,124 @@ async fn publicize_replaces_a_truth_value_copied_from_a_fold_of_evidence_left_be
     assert!(
         betp.is_some_and(|p| (p - served).abs() < 1e-12),
         "truth_value {served} is the refolded cache {betp:?}"
+    );
+}
+
+/// An in-force `parent -decomposes_to-> child` edge: `parent` becomes a
+/// non-procedural compound, which has no cache-owner frame.
+async fn decompose(pool: &PgPool, parent: Uuid, child: Uuid) {
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, \
+                            valid_from) \
+         VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', 'decomposes_to', \
+                 now() - interval '1 day')",
+    )
+    .bind(parent)
+    .bind(child)
+    .execute(pool)
+    .await
+    .expect("decomposes_to");
+}
+
+/// Publicize a non-procedural compound (no cache-owner frame), whose cache
+/// and `truth_value` `update_with_evidence` wrote as a fold that took in a
+/// BBA citing evidence pinned in the team. After the act a stranger is served
+/// the value of a public control claim that never had that BBA, in both, not
+/// the team's fold.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_replaces_a_compounds_truth_value_copied_from_evidence_left_behind(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_agent_with_group(&pool, "cmp-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(
+        &pool,
+        &s,
+        eve,
+        "a team compound, refuted in the team",
+        "team",
+        Some(t),
+    )
+    .await;
+    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(&pool, c, part).await;
+    let control = write(&pool, &s, eve, "the same compound, public", "public", None).await;
+    let hidden = refute_through_mcp(&pool, &s, eve, c).await;
+    pin(&pool, hidden, eve).await;
+    refold(&pool, &s, eve, control).await;
+    let expected = cache(&pool, control)
+        .await
+        .0
+        .expect("PREMISE: the control has a cache");
+    let stale = truth(&pool, c).await;
+    assert_truth_premise(stale, expected);
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_eq!(tenancy(&pool, "evidence", hidden).await, group(t), "pinned");
+    let (served, betp) = served_truth(&pool, &s, carol, c).await;
+    assert!(
+        (served - expected).abs() < 1e-9,
+        "a stranger is served the compound's truth_value {served}, which must be the public \
+         value {expected} (the control's), not the team's copy {}",
+        stale.0
+    );
+    assert!(
+        betp.is_some_and(|p| (p - served).abs() < 1e-12),
+        "the compound's cache {betp:?} is refolded too, not the old audience's fold"
+    );
+}
+
+/// Share a non-procedural compound: as the publicize case, with the
+/// refuting evidence pinned at home and a teammate as the new reader.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_replaces_a_compounds_truth_value_copied_from_evidence_left_at_home(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (alice, home) = fixture::seed_agent_with_group(&pool, "cmp-alice").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "cmp-bob").await;
+    add_member(&pool, t, alice, "writer").await;
+    add_member(&pool, t, bob, "reader").await;
+    let c = write(
+        &pool,
+        &s,
+        alice,
+        "a private compound, refuted at home",
+        "private",
+        None,
+    )
+    .await;
+    let part = write(&pool, &s, alice, "one part of it", "private", None).await;
+    decompose(&pool, c, part).await;
+    let control = write(&pool, &s, alice, "the same compound, team", "team", Some(t)).await;
+    let hidden = refute_through_mcp(&pool, &s, alice, c).await;
+    pin(&pool, hidden, alice).await;
+    refold(&pool, &s, alice, control).await;
+    let expected = cache(&pool, control)
+        .await
+        .0
+        .expect("PREMISE: the control has a cache");
+    let stale = truth(&pool, c).await;
+    assert_truth_premise(stale, expected);
+
+    share(&pool, &s, alice, &[c], t).await.expect("shared");
+
+    assert_eq!(
+        tenancy(&pool, "evidence", hidden).await,
+        group(home),
+        "pinned"
+    );
+    let (served, betp) = served_truth(&pool, &s, bob, c).await;
+    assert!(
+        (served - expected).abs() < 1e-9,
+        "the teammate is served the compound's truth_value {served}, which must be the \
+         team-readable value {expected} (the control's), not the home copy {}",
+        stale.0
+    );
+    assert!(
+        betp.is_some_and(|p| (p - served).abs() < 1e-12),
+        "the compound's cache {betp:?} is refolded too, not the old audience's fold"
     );
 }
 

@@ -1914,6 +1914,10 @@ enum VacateGate {
     /// frame holds. An input first stored after the cache was written is not
     /// in it, so it does not vacate it (backlog d96bf019).
     OwnerFrame,
+    /// The caller has already decided the cache may carry an input the scope
+    /// rule does not admit (a widened compound's recorded frame,
+    /// `recompute_widened_compound_cache`): an emptied fold vacates.
+    Decided,
 }
 
 impl VacateGate {
@@ -1939,6 +1943,7 @@ impl VacateGate {
                 )
                 .await
             }
+            Self::Decided => Ok(true),
         }
         .map_err(|e| format!("derivation scope read: {e}"))
     }
@@ -2161,8 +2166,12 @@ pub async fn recompute_claim_cached_belief(
 /// read) while its `claim_validity` keeps an admissible input would serve the
 /// old `binary_truth` fold, and the influence of what stayed behind, to the
 /// wider audience (backlog 31285392). A claim with no cache still gets none,
-/// and a claim with no owner frame (a non-procedural compound, template-only
-/// rows) is left as it was.
+/// and a claim with no owner frame (template-only rows) is left as it was.
+///
+/// **A compound** (no owner frame either) whose cache could have folded an
+/// input the new audience may not read is refolded on the frame its cache
+/// records, from the inputs the rule admits, or vacated
+/// (`recompute_widened_compound_cache`, backlog 0d9dfd24).
 ///
 /// Returns whether the cache was written (as [`recompute_claim_cached_belief`]).
 ///
@@ -2178,7 +2187,7 @@ pub async fn recompute_widened_claim_cached_belief(
             .await
             .map_err(|e| format!("cache_owner_frame_keeping_recorded: {e}"))?
     else {
-        return Ok(false);
+        return recompute_widened_compound_cache(&mut *conn, viewer, claim_id).await;
     };
     let row = FrameRepository::get_by_id(&mut *conn, viewer, owner)
         .await
@@ -2194,6 +2203,72 @@ pub async fn recompute_widened_claim_cached_belief(
         &frame,
         crate::belief_profile::overrides_in(&row.properties),
         VacateGate::OwnerFrame,
+    )
+    .await
+}
+
+/// [`recompute_widened_claim_cached_belief`] for a claim with no cache-owner
+/// frame (backlog 0d9dfd24). A non-procedural compound has none, so no
+/// owner-rule recompute refolds its cache, yet `update_with_evidence` writes
+/// it (and the caller copies it into `truth_value`) as a fold of the
+/// compound's own BBAs. Such a cache, and its copy, carry an input the act
+/// leaves behind (evidence pinned in the old audience) to the new one.
+///
+/// So when the claim has a combine input the derivation scope rule does not
+/// admit for its new audience, and it is a compound whose cache could have
+/// folded one of those inputs
+/// (`DerivationScopeRepository::compound_cache_frame_that_could_have_folded`),
+/// the cache is refolded on the frame it records from the inputs the rule
+/// admits, or set to full ignorance when it admits none there. Otherwise
+/// (no inadmissible input, a cache written before every such input, no
+/// cache, a template-only claim) nothing is written, as before.
+///
+/// Returns whether the cache was written.
+async fn recompute_widened_compound_cache(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+) -> Result<bool, String> {
+    use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
+    let inputs =
+        DerivationScopeRepository::combine_input_ids_for_claim(&mut *conn, viewer, claim_id)
+            .await
+            .map_err(|e| format!("combine_input_ids_for_claim: {e}"))?;
+    if inputs.is_empty() {
+        return Ok(false);
+    }
+    let admissible = DerivationScopeRepository::cache_admissible(&mut *conn, &inputs)
+        .await
+        .map_err(|e| format!("derivation scope read: {e}"))?;
+    let hidden: Vec<Uuid> = inputs
+        .into_iter()
+        .filter(|id| !admissible.contains(id))
+        .collect();
+    if hidden.is_empty() {
+        return Ok(false);
+    }
+    let Some(frame_id) = DerivationScopeRepository::compound_cache_frame_that_could_have_folded(
+        &mut *conn, viewer, claim_id, &hidden,
+    )
+    .await
+    .map_err(|e| format!("derivation scope read: {e}"))?
+    else {
+        return Ok(false);
+    };
+    let row = FrameRepository::get_by_id(&mut *conn, viewer, frame_id)
+        .await
+        .map_err(|e| format!("frame get_by_id: {e}"))?
+        .ok_or_else(|| format!("frame {frame_id} not found"))?;
+    let frame = FrameOfDiscernment::new(row.name.clone(), row.hypotheses.clone())
+        .map_err(|e| format!("build frame {}: {e}", row.name))?;
+    recompute_combined_belief(
+        &mut *conn,
+        viewer,
+        claim_id,
+        frame_id,
+        &frame,
+        crate::belief_profile::overrides_in(&row.properties),
+        VacateGate::Decided,
     )
     .await
 }
