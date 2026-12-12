@@ -6913,7 +6913,7 @@ the commit that closes it. No block is open.
   `verb_event` and `enforced_on_write`. Seeded with 14 rows: the nine relations that move belief
   (the seven epistemic ones plus `informs` and `frame_validates`; unconstrained endpoints) and the structural verbs `generated`, `used`, `based_on`,
   `associated_with` and `tests_hypothesis` (belief-neutral; `used` and `based_on` are enforced on
-  write by `POST /api/v1/edges`). Two CHECKs: a verb never moves belief, and an enforced relation
+  write by `POST /api/v1/edges` only, their one writer; no SQL reads the table yet). Two CHECKs: a verb never moves belief, and an enforced relation
   names both endpoint sets. The application role has SELECT only (077's default DML is revoked);
   the table has no tenancy columns and is outside 069's coverage. No function, trigger or policy.
   Pinned by `epigraph-db/tests/relation_registry_416.rs` (the table equals the Rust registry, every

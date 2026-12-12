@@ -10,8 +10,9 @@
 -- epistemic list in the MCP tool and in the edge repository, the PROV-O
 -- mapping only in the export, and the belief movers in two SQL functions
 -- (175's `edge_to_factor_type`, 386's `epigraph_relationship_moves_belief`).
--- The Rust registry is now the one source of truth; SQL checks read this
--- table instead of carrying another copy.
+-- The Rust registry is now the one source of truth. This table mirrors it
+-- for future SQL readers; nothing reads it yet, and 175 and 386 keep their
+-- own lists, which the 416 tests check against it.
 --
 -- ===================================================================
 -- 2. WHAT

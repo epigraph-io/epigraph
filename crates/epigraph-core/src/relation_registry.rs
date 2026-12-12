@@ -2,9 +2,11 @@
 //! what it connects, whether it moves belief, its PROV-O term and whether it
 //! is a structural verb (backlog 0bd0d926).
 //!
-//! Migration 416 mirrors [`REGISTRY`] in `public.relation_registry` for SQL
-//! checks; `epigraph-db/tests/relation_registry_416.rs` fails when the two
-//! differ, and checks the SQL belief-movers against [`RelationSpec::moves_belief`].
+//! Migration 416 mirrors [`REGISTRY`] in `public.relation_registry` for
+//! future SQL readers (none reads it yet: 175 and 386 keep their own lists);
+//! `epigraph-db/tests/relation_registry_416.rs` fails when the two differ,
+//! and checks 386's belief movers against [`RelationSpec::moves_belief`] in
+//! both directions.
 //!
 //! # What is registered
 //!
@@ -30,11 +32,15 @@
 //! * Writers: [`write_refusal`] refuses a wrong-typed edge for a relation
 //!   with [`RelationSpec::enforced_on_write`] set. It is set only on the
 //!   relations this registry introduced (`used`, `based_on`), which had no
-//!   writer before it. A reused verb keeps its existing writers' shapes until
-//!   they are measured.
-//! * Readers: a reader that walks a relationship drops an edge [`admits`]
-//!   refuses, whether or not writes are enforced, so a wrong-typed row already
-//!   stored is not read as the relation it names.
+//!   writer before it, and today only `POST /api/v1/edges` (the one writer
+//!   of either) calls it. A reused verb keeps its existing writers' shapes
+//!   until they are measured; the MCP and ingest writers do not consult the
+//!   registry yet.
+//! * Readers: only the PROV-O export (`epigraph_engine::export::prov`) drops
+//!   an edge [`admits`] refuses today, whether or not writes are enforced, so
+//!   a wrong-typed row already stored is not exported as the relation it
+//!   names. The other readers (reasoning, lineage, neighborhood) do not
+//!   consult the registry yet.
 //!
 //! # PROV-O direction
 //!
