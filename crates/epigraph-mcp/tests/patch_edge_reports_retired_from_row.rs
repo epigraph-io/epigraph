@@ -135,3 +135,34 @@ async fn a_past_valid_to_reports_retired_and_a_live_edge_does_not(pool: PgPool) 
     );
     assert_eq!(retired["retired"], true, "{retired}");
 }
+
+/// `"now"` is the database's now, the transaction's: the stored `valid_to`
+/// equals the `created_at` of the `edge.retired` event written in the same
+/// transaction (both `now()`). Resolved from the application clock before the
+/// transaction began, it was an earlier instant than every other timestamp
+/// the call wrote, and on a host whose clock runs ahead of the database's it
+/// could land after the database's now, so the edge read as in force while
+/// the call reported it retired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn valid_to_now_is_the_transactions_database_now(pool: PgPool) {
+    let edge_id = seed_edge(&pool).await;
+
+    let retire = patch(&pool, edge_id, Some("now".into()), None).await;
+    assert_eq!(retire["retired"], true, "{retire}");
+
+    let (stored, event_at): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as(
+            "SELECT e.valid_to, ev.created_at FROM edges e \
+             JOIN events ev ON ev.event_type = 'edge.retired' \
+                           AND ev.payload->>'edge_id' = e.id::text \
+             WHERE e.id = $1",
+        )
+        .bind(edge_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the retired edge and its edge.retired event");
+    assert_eq!(
+        stored, event_at,
+        "valid_to \"now\" must be the transaction's now(), the instant its event carries"
+    );
+}
