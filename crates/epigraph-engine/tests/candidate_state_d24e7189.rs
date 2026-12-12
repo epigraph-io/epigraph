@@ -514,6 +514,56 @@ async fn a_reviewer_decides_only_what_it_may_write_and_sees_only_what_it_may_rea
         ids.contains(&edge) && ids.contains(&private),
         "the group sees both: {ids:?}"
     );
+
+    // The queue's own splice, not row security, keeps a group's candidates
+    // from an outsider: on the owner connection (no row security) the
+    // outsider still sees neither the private claim nor a private edge.
+    let private_edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            candidate_state) \
+         VALUES ($1, 'claim', $2, 'claim', 'corroborates', 'candidate') RETURNING id",
+    )
+    .bind(private)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("a candidate edge out of the private claim");
+    let edge_visibility: String =
+        sqlx::query_scalar("SELECT visibility::text FROM edges WHERE id = $1")
+            .bind(private_edge)
+            .fetch_one(&pool)
+            .await
+            .expect("read the edge's visibility");
+    assert_ne!(
+        edge_visibility, "public",
+        "PREMISE: an edge out of a group-private claim is not public"
+    );
+    let mut conn = pool.acquire().await.expect("owner connection");
+    let unguarded = |rows: Vec<epigraph_db::CandidateQueueRow>| {
+        rows.into_iter().map(|r| r.id).collect::<Vec<Uuid>>()
+    };
+    let group_ids = unguarded(
+        CandidateStateRepository::list_queue(&mut conn, &w.viewer, 100)
+            .await
+            .expect("author's queue, owner connection"),
+    );
+    assert!(
+        group_ids.contains(&private) && group_ids.contains(&private_edge),
+        "PREMISE: the group's queue lists both on the owner connection: {group_ids:?}"
+    );
+    let outsider_ids = unguarded(
+        CandidateStateRepository::list_queue(&mut conn, &w.outsider, 100)
+            .await
+            .expect("outsider's queue, owner connection"),
+    );
+    assert!(
+        !outsider_ids.contains(&private) && !outsider_ids.contains(&private_edge),
+        "the splice alone keeps a group's candidates from an outsider: {outsider_ids:?}"
+    );
+    assert!(
+        outsider_ids.contains(&edge),
+        "the public candidate stays listed"
+    );
 }
 
 /// `docs/runbooks/417-undo.sql` refuses while a candidate is staged, and
