@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RecallWithContextParams",
+  "type": "object",
+  "properties": {
+    "candidate_pool": {
+      "description": "Candidate-pool top-K — the second-stage cutoff after theme\nselection. The diverse pipeline first picks the `max_themes`\nmost-similar themes, then pulls up to this many claims from\nthem as input to submodular `diverse_select`. Bigger pool =\nfiner cluster granularity reaches retrieval, at the cost of more\nSQL work and a quadratic in-memory similarity matrix.\n\nDefault is\n[`DEFAULT_CANDIDATE_POOL`](epigraph_engine::diverse_retrieval::DEFAULT_CANDIDATE_POOL)\n(100). Clamped to\n[`MAX_CANDIDATE_POOL`](epigraph_engine::diverse_retrieval::MAX_CANDIDATE_POOL)\n(1000) to keep the matrix bounded. Ignored when `diverse=false`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "centroid_dim": {
+      "description": "Query-embedding dimension. Only `1536` (the default, the\n`claims.embedding` column every write path fills) is accepted. `3072`\nis refused: `claims.embedding_3072` is offline-only, written by\n`epigraph-cli reembed` alone.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "corroborates_limit": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "diverse": {
+      "description": "When `true`, run the diverse retrieval pipeline before structural\nenrichment: pull candidates from the most-similar themes and use\nsubmodular [`diverse_select`] to spread the selection across the\ntheme graph. Mirrors `POST /api/v1/search/semantic?diverse=true`.\nDefault `false` (existing flat ANN behaviour).\n\nFalls back to flat ANN if the corpus has no themes yet.\n\nRejected together with `paper_doi_filter` (see there).\n\n[`diverse_select`]: epigraph_engine::diverse_select::diverse_select",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "diversity_radius": {
+      "description": "Optional intra-result diversity constraint, as a COSINE DISTANCE in\n`(0.0, 2.0]`. When set, a greedy MMR pass walks the ranked page\ntop-down and DROPS any hit sitting closer than this to a hit already\nkept above it, so a query cannot come back as ten paraphrases of one\nparagraph. `0.15` is a reasonable starting value.\n\nMeasured in the SAME vector space the retrieval used, the 1536-d\n`claims.embedding` that `centroid_dim_used` names (the 3072-d column is\noffline-only and never retrieved here, backlog c54590e7).\n\nSHRINKS the page rather than back-filling: with `rerank=false` the\ncandidate pool is exactly `limit`, so there is nothing below to promote.\nSame contract as `exclude_contested`. (`min_truth` differs: it runs\nbefore the cut to `limit` and back-fills from the retrieved pool.)\n\nHits whose distance cannot be MEASURED are always KEPT — a paragraph\nwith no vector in the searched column is not known to be near anything.\n\nRuns LAST, after `min_truth` and `exclude_contested`, so only a hit\nthat is ITSELF being returned can suppress another. Ordering it\nearlier would let a paragraph\nthose filters are about to discard evict its surviving near-duplicate on\nthe way out — which makes switching on a de-duplication filter DELETE a\nhit rather than merely de-duplicate.\n\nA value outside the range is REJECTED, not clamped. Default: no\ndiversity filtering.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double",
+      "default": null
+    },
+    "diversity_weight": {
+      "description": "Coverage vs relevance tradeoff for diverse mode. `0.0` = pure\nrelevance, `1.0` = pure coverage. Default `0.4`. Ignored when\n`diverse=false`.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "float"
+    },
+    "epistemic_limit": {
+      "description": "Max epistemic-edge neighbours returned **per relationship** per hit\n(supports / refutes / contradicts / specializes / elaborates / cites / qualifies).\nDefault 4, minimum 1 (0 is raised to 1). Per-relationship rather than\nper-hit so a claim with many `supports` edges cannot crowd out its single\n`refutes`. The floor keeps `epistemic_edges_total` honest: the total rides\non the returned rows, so a cap of 0 would report `total: 0,\ntruncated: false` for a hit that has visible neighbours.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "epistemic_partition": {
+      "description": "SHAPE-CHANGING OPT-IN. When `true`, REPLACE the flat `results` array with an\n`epistemic_partition` object grouping the same hits into `confirmed`\n(`belief_score` at or above the served belief profile's\n`gates.confirmed_score`, default 0.75, and not contested), `open_question`\n(`is_contested` — any live `contradicts`/`refutes`), and `uncertain`\n(everything else). The score is each hit's `belief_score`, the same\nvalue `min_truth` gates on, not its authored `truth_value`. Contest is\nchecked FIRST, so a high-scoring paragraph\ncarrying a live refutation is reported as an open question rather than\nas confirmed.\n\nRanking is UNCHANGED: each bucket keeps the order the flat list would\nhave had, and the union of the three buckets is exactly the flat list.\nThis regroups the page; it does not filter or re-rank it, and it runs\nafter every other post-filter (`min_truth`, `exclude_contested`), so\nthe returned SET is identical with and without it.\n\n`results` is OMITTED when this is true. Default `false`: output is\nbyte-identical to `recall_with_context` without this parameter.",
+      "type": "boolean",
+      "default": false
+    },
+    "exclude_contested": {
+      "description": "When `true`, drop hits that are actively contested (any `is_current`\nclaim `contradicts`/`refutes` them). Applied AFTER ranking and context\nenrichment, so a page may come back short rather than back-filling with\nworse-ranked material. Default `false`: contested hits are returned,\nannotated with `dispute_count` / `is_contested` / `contesting_claim_ids`.",
+      "type": "boolean",
+      "default": false
+    },
+    "frame_id": {
+      "description": "Optional lens frame UUID (from `list_frames`). Must be paired with\n`perspective_id`. When both are set, each returned hit carries an\nadditive `lensed_belief` computed under that `(frame, perspective)` lens.\nRetrieval and rerank stay on similarity; `min_truth` stays UNLENSED —\nsince backlog `14b98adc` it gates on the global DS pignistic probability\n(`belief_score`), which is a different value from `lensed_belief` and\nfrom the raw `truth_value` the gate used to read.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "graph_expansion_depth": {
+      "description": "When set, after the normal ANN seed retrieval, follow outgoing\nsupports/corroborates/elaborates edges up to this many hops from each\nANN seed and fold the reached claims into the candidate pool (deduped\nagainst the seeds), reranked by\n`similarity * (1 + 0.1 * in_epistemic_degree)` before the usual\n`min_truth`/context-enrichment pipeline runs. `None` (the default)\npreserves today's flat-ANN-only behaviour byte-for-byte. Clamped to\n`[1, 4]` to match the `traverse` MCP tool's depth bound. Composes with\n`diverse`/`rerank` — expansion runs on whichever seed pool those\nstages already produced.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "groundedness_gate": {
+      "description": "When `true` (and `rerank=true`), run the MiniCheck-style groundedness\ngate and DROP passages judged ungrounded. Requires a registered\n`LlmProvider`; degrades to annotate-only when none is active. Default\n`false`.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "group_by_parent": {
+      "description": "When `true`, REORDER the page so hits that share a `decomposes_to`\nparent (the atoms of one compound claim, the paragraphs of one\nsection) come back adjacent, each group at the rank of its\nbest-ranked member and in rank order within it (backlog 4e856a99).\nEach hit with a visible parent then carries `parent_claim_id`; a hit\nwith none keeps its own rank. A hit with several parents is grouped\nunder its first by `(created_at, id)`.\n\nRegroups, never filters: the returned SET is identical with and\nwithout it. Runs after every post-filter (`min_truth`,\n`exclude_contested`, `diversity_radius`), so grouping cannot change\nwhich hits survive, and before `epistemic_partition`, whose buckets\nkeep the grouped order. Default `false`: hit order and shape are\nunchanged.",
+      "type": "boolean",
+      "default": false
+    },
+    "limit": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "max_themes": {
+      "description": "Max number of themes to consider in diverse mode. Default 5.\nIgnored when `diverse=false`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "min_truth": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "neighbor_paragraphs_limit": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "paper_doi_filter": {
+      "description": "Restrict hits to claims a paper with this DOI / document key `asserts`.\nApplies to the flat ANN path only: combined with `diverse=true` it is\nREJECTED (backlog a2991ea6), because the diverse pipeline's theme\ncandidate query has no DOI predicate and would silently ignore it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "perspective_id": {
+      "description": "Optional lens perspective UUID (from `list_perspectives`). Must be paired\nwith `frame_id`. The perspective's source/locality reliability re-weights\neach hit's BBAs on-read.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "query": {
+      "type": "string"
+    },
+    "rerank": {
+      "description": "When `true`, widen the flat-ANN candidate pool and re-rank it with a\ncross-encoder before structural enrichment. Degrades to plain flat ANN\n(a warn, not an error) when no `RERANK_API_KEY` is configured. Default\n`false`. Independent of `diverse`; if both set, rerank runs on the\ndiverse selection's output.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "rerank_pool_factor": {
+      "description": "Pool-widening multiplier for `rerank`. Final pool = `limit *\nrerank_pool_factor`, clamped to `[limit, 200]`. Default 5. Ignored when\n`rerank=false`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "siblings_limit": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "since": {
+      "description": "Optional RFC3339 creation-time window. When set, the candidate pool on\nEVERY retrieval surface — flat ANN, the diverse/theme pipeline, and\ngraph expansion — is narrowed to claims with\n`created_at >= since`, in SQL, before each surface's `LIMIT`, so no\nhit older than `since` can reach the caller on any path.\n\n**Completeness caveat on `diverse=true`.** The theme *shortlist* is\nchosen by centroid similarity before the window is applied, so a theme\nholding only pre-window claims still consumes one of `max_themes`\nslots and the page can come back SHORT of `limit`. Nothing pre-window\nleaks; the result may just be less complete than an unwindowed diverse\ncall would suggest. Set `diverse=false` for a windowed query that must\nbe exhaustive.\n\n**Boundary: the window constrains top-level HITS, not their CONTEXT.**\n`atoms`, `siblings`, `corroborates`, `epistemic_edges`,\n`neighbor_paragraphs`, `section` and `paper` are deliberately NOT\nfiltered. A two-year-old supporting paragraph is legitimate evidence\nfor a claim created yesterday; dropping it would remove the caller's\nability to see *why* a recent hit is believed, which is the opposite of\nwhat this parameter is for.\n\"What changed since T\" is a question about hits; the reasons a hit is\nbelieved are older than the change by construction.\n\nFilters on creation time, never `updated_at` — belief recomputation\nrewrites `updated_at` without changing content. Default: no window,\nand no window is ever applied implicitly.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "default": null
+    }
+  },
+  "required": [
+    "query"
+  ]
+}
