@@ -236,3 +236,84 @@ async fn symmetric_twin_in_the_reverse_direction_blocks_the_move(pool: PgPool) {
          A -elaborates-> C moves (C -elaborates-> A2 is not its twin)"
     );
 }
+
+/// A claim-to-claim edge declared private to `group` (`visibility = 'group'`):
+/// the tenancy trigger keeps a declared narrowing on two public endpoints.
+async fn private_edge(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+    group: Uuid,
+) -> Uuid {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id) \
+         VALUES ($1, 'claim', $2, 'claim', $3, 'group', $4) RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("seed private {relationship} edge: {e}"));
+    let stored: (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM edges WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read the seeded edge");
+    assert_eq!(
+        stored,
+        ("group".to_string(), group),
+        "fixture: the edge is private"
+    );
+    id
+}
+
+/// The twin check runs on the maintenance connection, which sees every group's
+/// edges; `link_epistemic`'s probe runs on the caller's stamped transaction and
+/// sees only what the caller may read. A twin only some of the moving edge's
+/// readers can see does not state the fact to the others, so it must not keep
+/// the edge on the retired claim: `A -qualifies-> B` (public) still moves past a
+/// `A2 -qualifies-> B` private to an unrelated group. A twin with the moving
+/// edge's own tenancy does block it: `A -refines-> B` and `A2 -refines-> B`,
+/// both private to that group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_twin_the_moving_edges_readers_cannot_see_does_not_block_the_move(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "c7b9-ten").await;
+    let (_, other) = fixture::seed_agent_with_group(&pool, "c7b9-ten-other").await;
+    let a = claim_of(&pool, author, group, "A").await;
+    let b = claim_of(&pool, author, group, "B").await;
+    let public_qualifies = edge(&pool, a, b, "qualifies").await;
+    let private_refines = private_edge(&pool, a, b, "refines", other).await;
+
+    let a2 = supersede_act(&pool, author, group, a).await;
+    let hidden_twin = private_edge(&pool, a2, b, "qualifies", other).await;
+    let same_tenancy_twin = private_edge(&pool, a2, b, "refines", other).await;
+    cascade(&pool, a, a2).await;
+
+    assert_eq!(
+        ends(&pool, &[public_qualifies, hidden_twin]).await,
+        vec![(a2, b), (a2, b)],
+        "the public A -qualifies-> B moves: its readers outside the other group \
+         cannot see the private twin on A2; the twin is untouched"
+    );
+    let public_on_a2: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'qualifies' AND visibility::text = 'public' AND valid_to IS NULL",
+    )
+    .bind(a2)
+    .bind(b)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(public_on_a2, 1, "public readers still see the fact on A2");
+    assert_eq!(
+        ends(&pool, &[private_refines, same_tenancy_twin]).await,
+        vec![(a, b), (a2, b)],
+        "a twin with the moving edge's own tenancy is the same fact to the same \
+         readers: the private A -refines-> B stays on A"
+    );
+}

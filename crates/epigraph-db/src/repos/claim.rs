@@ -2053,7 +2053,19 @@ async fn lock_repoint_destination(
 /// case-folded relationships in `$folded` match their lower- and upper-case
 /// spellings, every other relationship byte-exact), and the existing edge in
 /// force. A symmetric relationship (`$symmetric`) also matches the reverse
-/// pair, as `create_symmetric_if_absent` does.
+/// pair, as `link_epistemic`'s symmetric probe
+/// (`EdgeRepository::create_symmetric_if_absent_oriented_signed_conn`, which
+/// also counts only an edge in force) does.
+///
+/// The probe runs on the caller's stamped transaction, where RLS hides every
+/// edge the caller may not read; this check runs on the maintenance
+/// connection, which sees every group's edges. So the twin must also be one
+/// every reader of the moved row can see: a PUBLIC edge, or one with the moved
+/// row's own `visibility`, `owner_group_id` and `co_owner_group_id`
+/// (`edges_tenancy` decides readability from exactly those columns). A twin
+/// private to another group states the fact to that group only: counting it
+/// would strip the fact from the head for every other reader, and the edge left
+/// behind would tell them the hidden twin exists.
 fn live_duplicate_on_destination_sql(
     kept: &str,
     incoming: bool,
@@ -2080,7 +2092,11 @@ fn live_duplicate_on_destination_sql(
                              AND d.relationship IN (lower(edges.relationship), \
                                                     upper(edges.relationship)))) \
                     AND (({same}) \
-                         OR (lower(edges.relationship) = ANY({symmetric}) AND {reverse})))"
+                         OR (lower(edges.relationship) = ANY({symmetric}) AND {reverse})) \
+                    AND (d.visibility = 'public' \
+                         OR (d.visibility = edges.visibility \
+                             AND d.owner_group_id IS NOT DISTINCT FROM edges.owner_group_id \
+                             AND d.co_owner_group_id IS NOT DISTINCT FROM edges.co_owner_group_id)))"
     )
 }
 
@@ -2120,10 +2136,11 @@ fn live_duplicate_on_destination_sql(
 /// execution ran against that version (backlog 4cca5b35).
 ///
 /// Neither direction moves an edge onto the replacement when a live edge
-/// there already states the same `(source, target, relationship)` fact
-/// ([`live_duplicate_on_destination_sql`], `link_epistemic`'s idempotency
-/// rule; backlog c7b9d39f): it stays on the retired claim, as history, instead
-/// of becoming a second copy of the fact on the head.
+/// there already states the same `(source, target, relationship)` fact to
+/// every reader of the moved edge ([`live_duplicate_on_destination_sql`],
+/// `link_epistemic`'s idempotency rule as the moved edge's own tenancy would
+/// see it; backlog c7b9d39f): it stays on the retired claim, as history,
+/// instead of becoming a second copy of the fact on the head.
 ///
 /// Neither direction moves a RETRACTED edge (`valid_to` set): it is history
 /// about the retired claim, as the dedup and merge cascades already treat
