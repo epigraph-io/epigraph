@@ -2737,6 +2737,12 @@ pub struct IngestDocumentParams {
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
+    )]
+    #[serde(default)]
+    pub refuse_other_scope_copy: Option<bool>,
 }
 
 /// Inline counterpart to `IngestDocumentParams`. Where `ingest_document`
@@ -2776,6 +2782,12 @@ pub struct IngestDocumentInlineParams {
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
+    )]
+    #[serde(default)]
+    pub refuse_other_scope_copy: Option<bool>,
 }
 
 /// Parameters for the `ingest_document_spine` MCP tool. Phase 1 of the
@@ -2807,6 +2819,12 @@ pub struct IngestDocumentSpineParams {
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
+    )]
+    #[serde(default)]
+    pub refuse_other_scope_copy: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2859,6 +2877,12 @@ pub struct IngestDocumentSpineResponse {
     /// converged on is another group's root.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_root_attach: Vec<RefusedRootAttach>,
+    /// See `IngestDocumentResponse::other_scope_copies`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_scope_copies: Vec<DocumentCopy>,
+    /// See `IngestDocumentResponse::other_scope_warning`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_scope_warning: Option<String>,
 }
 
 /// A Tier-1 ingest whose `source_text` digests differently from the digest
@@ -3426,6 +3450,15 @@ pub struct IngestDocumentResponse {
     /// per refused edge (target `tenancy.scoped_write`) instead.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_root_attach: Vec<RefusedRootAttach>,
+    /// Readable `papers` rows of the same document in a scope other than
+    /// this ingest's (backlog 1b1e16a5): this ingest did not write to them,
+    /// so the document now has several copies. Each names its `paper_id` and
+    /// `visibility`, never its owning group. Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_scope_copies: Vec<DocumentCopy>,
+    /// The warning for `other_scope_copies`; absent when it is empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_scope_warning: Option<String>,
 }
 
 /// One plan `decomposes_to` edge a document ingest skipped because the
@@ -3442,7 +3475,9 @@ pub struct RefusedRootAttach {
 // `check_already_ingested`'s parameters and answer: defined in the service
 // crate with the core both its MCP tool and its HTTP twin run (backlog
 // 22c9321e).
-pub use epigraph_service::ingest::{CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse};
+pub use epigraph_service::ingest::{
+    CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, DocumentCopy,
+};
 
 /// `query_paper`'s answer: the paper, and ONE ingest's own listing of it.
 ///
@@ -3501,6 +3536,13 @@ pub struct PaperResponse {
     /// `"blake3"` (plain, unkeyed BLAKE3 over the text's bytes) when
     /// `source_digest` is set, else `null`.
     pub source_digest_alg: Option<&'static str>,
+    /// The listed row's id and scope; `null` for an unknown document.
+    pub paper_id: Option<String>,
+    pub visibility: Option<String>,
+    /// Every `papers` row of the document the caller reads, the listed one
+    /// first (backlog 1b1e16a5): ingests in different scopes write separate
+    /// rows. Never names an owning group.
+    pub copies: Vec<DocumentCopy>,
 }
 
 /// One claim of one ingest's listing of a paper.

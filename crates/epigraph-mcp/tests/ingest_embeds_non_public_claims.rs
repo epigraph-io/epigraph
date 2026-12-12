@@ -169,6 +169,7 @@ async fn a_private_spine_ingest_is_embedded(pool: PgPool) {
             visibility: Some("private".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )

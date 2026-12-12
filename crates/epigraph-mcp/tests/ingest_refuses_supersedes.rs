@@ -165,6 +165,7 @@ async fn an_inline_ingest_relationship_of_supersedes_is_refused_before_the_paper
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -198,6 +199,7 @@ async fn an_inline_ingest_relationship_of_supersedes_is_refused_before_the_paper
                 visibility: Some("public".to_string()),
                 group_id: None,
                 workflow_id: None,
+                refuse_other_scope_copy: None,
             },
             None,
         )
@@ -235,6 +237,7 @@ impl CwdFixture {
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         }
     }
 }

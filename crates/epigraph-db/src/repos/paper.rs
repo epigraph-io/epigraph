@@ -21,6 +21,19 @@ pub struct PaperRow {
     pub journal: Option<String>,
 }
 
+/// One readable `papers` row of a document with the scope it was written in:
+/// [`PaperRepository::visible_copies_by_document_key`]. `visibility` is the
+/// row's own (`public` or `group`); the owning group is deliberately not read,
+/// so no caller can be shown another group's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaperCopy {
+    pub id: Uuid,
+    pub doi: String,
+    pub title: Option<String>,
+    pub journal: Option<String>,
+    pub visibility: String,
+}
+
 /// One claim a paper asserts, as [`PaperRepository::asserted_claims_conn`]
 /// reads it: the claim id and, when the session reads the claim row, its
 /// stored `content_hash`.
@@ -414,9 +427,32 @@ impl PaperRepository {
         viewer: &crate::visibility::Viewer,
         raw: &str,
     ) -> Result<Vec<PaperRow>, DbError> {
+        Ok(Self::visible_copies_by_document_key(conn, viewer, raw)
+            .await?
+            .into_iter()
+            .map(|c| PaperRow {
+                id: c.id,
+                doi: c.doi,
+                title: c.title,
+                journal: c.journal,
+            })
+            .collect())
+    }
+
+    /// [`Self::visible_by_document_key`], each row with its `visibility`
+    /// (backlog 1b1e16a5): the same rows in the same order, so a caller can
+    /// tell a document's copies in different scopes apart.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the query fails.
+    pub async fn visible_copies_by_document_key(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        raw: &str,
+    ) -> Result<Vec<PaperCopy>, DbError> {
         let sql = viewer.splice(
             &format!(
-                "SELECT p.id, p.doi, p.title, p.journal FROM ({rows}) AS p \
+                "SELECT p.id, p.doi, p.title, p.journal, p.visibility FROM ({rows}) AS p \
                   WHERE TRUE /* {{VISIBILITY:p}} */ \
                   ORDER BY array_position($1::text[], p.doi), (p.visibility = 'group') DESC, \
                            p.created_at, p.id",
@@ -424,19 +460,21 @@ impl PaperRepository {
             ),
             2,
         );
-        let mut q = sqlx::query_as::<_, (Uuid, String, Option<String>, Option<String>)>(&sql)
-            .bind(document_key_spellings(raw));
+        let mut q =
+            sqlx::query_as::<_, (Uuid, String, Option<String>, Option<String>, String)>(&sql)
+                .bind(document_key_spellings(raw));
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
         Ok(q.fetch_all(&mut *conn)
             .await?
             .into_iter()
-            .map(|(id, doi, title, journal)| PaperRow {
+            .map(|(id, doi, title, journal, visibility)| PaperCopy {
                 id,
                 doi,
                 title,
                 journal,
+                visibility,
             })
             .collect())
     }

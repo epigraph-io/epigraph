@@ -493,6 +493,7 @@ async fn ingest_document_inline_refuses_a_paragraph_confidence_outside_the_unit_
                 visibility: Some("public".to_string()),
                 group_id: None,
                 workflow_id: None,
+                refuse_other_scope_copy: None,
             },
             None,
         )
@@ -569,6 +570,7 @@ async fn ingest_document_spine_refuses_a_paragraph_confidence_outside_the_unit_i
                 visibility: Some("public".to_string()),
                 group_id: None,
                 workflow_id: None,
+                refuse_other_scope_copy: None,
             },
             None,
         )

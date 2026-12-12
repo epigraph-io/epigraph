@@ -203,6 +203,7 @@ async fn revoked_personal_membership_is_refused_by_the_preflight(pool: PgPool) {
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )

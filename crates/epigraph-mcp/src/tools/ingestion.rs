@@ -28,7 +28,10 @@ use epigraph_ingest::document::schema::{DocumentExtraction, DocumentSource};
 pub use epigraph_service::ingest::{
     check_already_ingested_on, refuse_placeholder_document_key, structure_source_extraction,
 };
-use epigraph_service::ingest::{paper_already_ingested_on, PIPELINE_VERSION_BASE};
+use epigraph_service::ingest::{
+    other_scope_copies_on, other_scope_copy_warning, paper_already_ingested_on,
+    refuse_other_scope_copy, DocumentCopy, PIPELINE_VERSION_BASE,
+};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -145,7 +148,8 @@ pub async fn ingest_document(
         )
     })?;
 
-    let paper = preflight_write_authority(
+    let strict = params.refuse_other_scope_copy.unwrap_or(false);
+    let (paper, copies) = preflight_write_authority(
         server,
         &viewer,
         "ingest_document",
@@ -153,6 +157,7 @@ pub async fn ingest_document(
         &extraction.source,
         &doi,
         choice,
+        strict,
     )
     .await?;
     preflight_workflow(server, &viewer, "ingest_document", workflow_id).await?;
@@ -170,6 +175,7 @@ pub async fn ingest_document(
             &doi,
             choice,
             workflow_id,
+            strict,
         )
         .await
         .map(|r| with_atomicity(r, atomicity));
@@ -207,6 +213,7 @@ pub async fn ingest_document(
                 choice,
                 Some(paper_id),
                 workflow_id,
+                strict,
             ),
         )
         .await
@@ -224,6 +231,7 @@ pub async fn ingest_document(
         paper.title.as_deref().unwrap_or(&title),
         paper_id,
         atomicity,
+        &copies,
     ))
 }
 
@@ -257,6 +265,13 @@ pub async fn ingest_document(
 /// specific to the document's content (a constraint on one of its rows, a
 /// converged atom owned by another group). Those still surface only in the
 /// server log and as the ABSENCE of the paper's `processed_by` edge.
+///
+/// It also returns the document's readable rows in OTHER scopes
+/// ([`other_scope_copies_on`], backlog 1b1e16a5) for the queued answer's
+/// warning, and with `strict` (`refuse_other_scope_copy`) refuses an ingest
+/// that would create its scope's row beside one.
+// Eight arguments: each is one input of the preflight the walk repeats.
+#[allow(clippy::too_many_arguments)]
 async fn preflight_write_authority(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -265,7 +280,8 @@ async fn preflight_write_authority(
     source: &epigraph_ingest::document::schema::DocumentSource,
     doi: &str,
     choice: epigraph_core::VisibilityChoice,
-) -> Result<epigraph_db::repos::paper::PlannedPaper, McpError> {
+    strict: bool,
+) -> Result<(epigraph_db::repos::paper::PlannedPaper, Vec<DocumentCopy>), McpError> {
     let author = server.write_identity(auth, viewer).await?;
     let agent_id = author.agent_id();
     // The visibility too: a refused team is reported here, not after `queued`.
@@ -294,6 +310,13 @@ async fn preflight_write_authority(
     let paper = PaperRepository::planned(&mut *tx, doi, Some(&source.title), decl)
         .await
         .map_err(internal_error)?;
+    // The document's OTHER readable rows, as the caller reads them.
+    let copies = other_scope_copies_on(&mut tx, viewer, doi, paper.exists.then_some(paper.id))
+        .await
+        .map_err(from_service)?;
+    if strict {
+        refuse_other_scope_copy(doi, &copies, !paper.exists).map_err(from_service)?;
+    }
     crate::tools::ingest_authors::preflight_document_authors(
         &mut tx,
         viewer,
@@ -305,7 +328,7 @@ async fn preflight_write_authority(
     .await?;
     // Nothing is kept from it; dropping it rolls back (the retractions too).
     drop(tx);
-    Ok(paper)
+    Ok((paper, copies))
 }
 
 /// Inline (typed-param) counterpart to [`ingest_document`]. Takes a
@@ -321,6 +344,7 @@ pub async fn ingest_document_inline(
 ) -> Result<CallToolResult, McpError> {
     // Defaults to TRUE, as in `ingest_document` above (backlog 81d8afe0).
     let wait = params.wait.unwrap_or(true);
+    let strict = params.refuse_other_scope_copy.unwrap_or(false);
     let choice = parse_ingest_visibility(params.visibility.as_deref(), params.group_id.as_deref())?;
     let workflow_id = parse_ingest_workflow(params.workflow_id.as_deref())?;
     let extraction = params.extraction;
@@ -344,7 +368,7 @@ pub async fn ingest_document_inline(
         )
     })?;
 
-    let paper = preflight_write_authority(
+    let (paper, copies) = preflight_write_authority(
         server,
         &viewer,
         "ingest_document_inline",
@@ -352,6 +376,7 @@ pub async fn ingest_document_inline(
         &extraction.source,
         &doi,
         choice,
+        strict,
     )
     .await?;
     preflight_workflow(server, &viewer, "ingest_document_inline", workflow_id).await?;
@@ -366,6 +391,7 @@ pub async fn ingest_document_inline(
             &doi,
             choice,
             workflow_id,
+            strict,
         )
         .await
         .map(|r| with_atomicity(r, atomicity));
@@ -394,6 +420,7 @@ pub async fn ingest_document_inline(
                 choice,
                 Some(paper_id),
                 workflow_id,
+                strict,
             ),
         )
         .await
@@ -411,6 +438,7 @@ pub async fn ingest_document_inline(
         paper.title.as_deref().unwrap_or(&title),
         paper_id,
         atomicity,
+        &copies,
     ))
 }
 
@@ -430,6 +458,7 @@ pub async fn ingest_document_inline(
 /// `do_ingest_document` gets-or-creates the `papers` row on the walk's own
 /// transaction, after its verbatim and axis guards, so a walk that fails at
 /// any point leaves no `papers` row, and the error says so.
+#[allow(clippy::too_many_arguments)]
 async fn ingest_in_request(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -438,10 +467,20 @@ async fn ingest_in_request(
     doi: &str,
     choice: epigraph_core::VisibilityChoice,
     workflow_id: Option<Uuid>,
+    strict: bool,
 ) -> Result<CallToolResult, McpError> {
     crate::errors::with_correlation_id(
         "ingest_document",
-        ingest_document_walk(server, viewer, extraction, auth, choice, None, workflow_id),
+        ingest_document_walk(
+            server,
+            viewer,
+            extraction,
+            auth,
+            choice,
+            None,
+            workflow_id,
+            strict,
+        ),
     )
     .await
     .map_err(|e| McpError {
@@ -596,6 +635,7 @@ fn queued_response(
     title: &str,
     paper_id: Uuid,
     atomicity: Option<serde_json::Value>,
+    copies: &[DocumentCopy],
 ) -> serde_json::Value {
     let mut note = String::from(
         "wait=false: DB writes are running as a detached background task, as ONE transaction \
@@ -628,6 +668,12 @@ fn queued_response(
     });
     if let (Some(a), Some(map)) = (atomicity, body.as_object_mut()) {
         map.insert("atomicity".to_string(), a);
+    }
+    if let (Some(warning), Some(map)) =
+        (other_scope_copy_warning(doi, copies), body.as_object_mut())
+    {
+        map.insert("other_scope_copies".to_string(), serde_json::json!(copies));
+        map.insert("other_scope_warning".to_string(), warning.into());
     }
     body
 }
@@ -713,6 +759,7 @@ pub async fn ingest_document_spine(
             auth,
             choice,
             workflow_id,
+            params.refuse_other_scope_copy.unwrap_or(false),
         ),
     )
     .await
@@ -1514,7 +1561,8 @@ pub async fn do_ingest_document_reporting(
     auth: Option<&epigraph_auth::AuthContext>,
     choice: epigraph_core::VisibilityChoice,
 ) -> Result<(CallToolResult, IngestTenancy), McpError> {
-    ingest_document_walk_reporting(server, viewer, extraction, auth, choice, None, None).await
+    ingest_document_walk_reporting(server, viewer, extraction, auth, choice, None, None, false)
+        .await
 }
 
 /// [`do_ingest_document`] for an ingest that follows the ingest workflow
@@ -1541,6 +1589,7 @@ pub async fn do_ingest_document_in_workflow(
         choice,
         None,
         Some(workflow_id),
+        false,
     )
     .await
 }
@@ -1549,7 +1598,9 @@ pub async fn do_ingest_document_in_workflow(
 /// the paper under `group_copy_id` (the detached handlers pass the random id
 /// [`PaperRepository::planned`] chose and the queued answer announced; a
 /// public row's id is derived from its key either way), and recording
-/// `workflow_id` on the paper's ingest entry.
+/// `workflow_id` on the paper's ingest entry. `strict` is the caller's
+/// `refuse_other_scope_copy`.
+#[allow(clippy::too_many_arguments)]
 async fn ingest_document_walk(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1558,6 +1609,7 @@ async fn ingest_document_walk(
     choice: epigraph_core::VisibilityChoice,
     group_copy_id: Option<Uuid>,
     workflow_id: Option<Uuid>,
+    strict: bool,
 ) -> Result<CallToolResult, McpError> {
     ingest_document_walk_reporting(
         server,
@@ -1567,6 +1619,7 @@ async fn ingest_document_walk(
         choice,
         group_copy_id,
         workflow_id,
+        strict,
     )
     .await
     .map(|(result, _)| result)
@@ -1576,6 +1629,7 @@ async fn ingest_document_walk(
 /// [`ingest_document_walk`]: `group_copy_id` is the id a NEW group copy of the
 /// paper is inserted under (`None`: a fresh random one), and `workflow_id`
 /// the ingest workflow recorded on the paper's ingest entry.
+#[allow(clippy::too_many_arguments)]
 async fn ingest_document_walk_reporting(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1584,6 +1638,7 @@ async fn ingest_document_walk_reporting(
     choice: epigraph_core::VisibilityChoice,
     group_copy_id: Option<Uuid>,
     workflow_id: Option<Uuid>,
+    strict: bool,
 ) -> Result<(CallToolResult, IngestTenancy), McpError> {
     let walk = walk_document(
         server,
@@ -1594,6 +1649,7 @@ async fn ingest_document_walk_reporting(
         group_copy_id,
         workflow_id,
         IngestLevels::Full,
+        strict,
     )
     .await?;
     let tenancy = IngestTenancy {
@@ -1626,6 +1682,8 @@ async fn ingest_document_walk_reporting(
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
         refused_root_attach: walk.refused_root_attach,
+        other_scope_copies: walk.other_scope_copies,
+        other_scope_warning: walk.other_scope_warning,
     })?;
     Ok((result, tenancy))
 }
@@ -1669,6 +1727,9 @@ impl IngestLevels {
 /// What one [`walk_document`] run did, for the response its caller builds.
 struct DocumentWalk {
     paper_id: Uuid,
+    /// The document's readable rows in other scopes, and their warning.
+    other_scope_copies: Vec<DocumentCopy>,
+    other_scope_warning: Option<String>,
     stored_title: String,
     doi: String,
     author_responses: Vec<IngestAuthorReport>,
@@ -1762,8 +1823,9 @@ async fn record_source_digest(
 /// The document walk, at `levels`. `group_copy_id` is the id a NEW group copy
 /// of the paper is inserted under (`None`: a fresh random one); `workflow_id`
 /// is the ingest workflow the paper's ingest entry records (`None`: none).
-// Eight arguments: the two optional ids are independent inputs of one walk,
-// and every caller is in this file.
+/// `refuse_other_scope` is the caller's `refuse_other_scope_copy`.
+// Nine arguments: the two optional ids and the flag are independent inputs of
+// one walk, and every caller is in this file.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn walk_document(
     server: &EpiGraphMcpFull,
@@ -1774,6 +1836,7 @@ async fn walk_document(
     group_copy_id: Option<Uuid>,
     workflow_id: Option<Uuid>,
     levels: IngestLevels,
+    refuse_other_scope: bool,
 ) -> Result<DocumentWalk, McpError> {
     let tool_name = levels.tool_name();
     // D9 writer-side verbatim re-verification: when the extraction carries
@@ -1878,6 +1941,22 @@ async fn walk_document(
             return Err(unreadable_workflow(workflow_id));
         }
     }
+    // The document's readable rows in OTHER scopes (backlog 1b1e16a5), read
+    // as the caller before the paper row is written: this ingest writes only
+    // its own scope's row, so a reader of the key may be shown another copy.
+    // Warned on every path; refused, with nothing written, only when the
+    // caller opted in AND this ingest would create its scope's row.
+    let own_row = PaperRepository::find_in_scope(&mut *tx, &doi, decl)
+        .await
+        .map_err(internal_error)?;
+    let other_scope_copies = other_scope_copies_on(&mut tx, viewer, &doi, own_row)
+        .await
+        .map_err(from_service)?;
+    if refuse_other_scope {
+        refuse_other_scope_copy(&doi, &other_scope_copies, own_row.is_none())
+            .map_err(from_service)?;
+    }
+    let other_scope_warning = other_scope_copy_warning(&doi, &other_scope_copies);
     // ── 2. Get-or-create the paper node, in the declared scope ──
     let paper = PaperRepository::get_or_create_stored(
         &mut tx,
@@ -2636,6 +2715,8 @@ async fn walk_document(
 
     Ok(DocumentWalk {
         paper_id,
+        other_scope_copies,
+        other_scope_warning,
         stored_title,
         doi,
         author_responses,
@@ -3226,7 +3307,7 @@ pub async fn do_ingest_document_spine(
     auth: Option<&epigraph_auth::AuthContext>,
     choice: epigraph_core::VisibilityChoice,
 ) -> Result<CallToolResult, McpError> {
-    spine_walk(server, viewer, extraction, auth, choice, None).await
+    spine_walk(server, viewer, extraction, auth, choice, None, false).await
 }
 
 /// [`do_ingest_document_spine`], recording `workflow_id` on the paper's
@@ -3238,6 +3319,7 @@ async fn spine_walk(
     auth: Option<&epigraph_auth::AuthContext>,
     choice: epigraph_core::VisibilityChoice,
     workflow_id: Option<Uuid>,
+    strict: bool,
 ) -> Result<CallToolResult, McpError> {
     let walk = walk_document(
         server,
@@ -3248,6 +3330,7 @@ async fn spine_walk(
         None,
         workflow_id,
         IngestLevels::Spine,
+        strict,
     )
     .await?;
     success_json(&IngestDocumentSpineResponse {
@@ -3267,6 +3350,8 @@ async fn spine_walk(
         already_ingested: walk.paragraphs_new == 0 && walk.paragraphs_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
         refused_root_attach: walk.refused_root_attach,
+        other_scope_copies: walk.other_scope_copies,
+        other_scope_warning: walk.other_scope_warning,
     })
 }
 
@@ -3883,10 +3968,11 @@ mod tests {
             "t",
             Uuid::nil(),
             Some(serde_json::json!({"compound_atoms": 1})),
+            &[],
         );
         assert_eq!(body["atomicity"]["compound_atoms"], 1);
         assert_eq!(body["status"], "queued");
-        assert!(queued_response("10.1/b42", "t", Uuid::nil(), None)
+        assert!(queued_response("10.1/b42", "t", Uuid::nil(), None, &[])
             .get("atomicity")
             .is_none());
 

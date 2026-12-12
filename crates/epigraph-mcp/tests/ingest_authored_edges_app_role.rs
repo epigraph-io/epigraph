@@ -308,6 +308,7 @@ async fn ingest_document_inline_wait_authors_every_claim_it_creates(pool: PgPool
             visibility: Some("private".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         Some(&caller_token(caller)),
     )
