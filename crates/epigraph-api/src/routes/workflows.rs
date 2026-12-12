@@ -195,6 +195,14 @@ pub struct ReportOutcomeRequest {
     /// and `idempotent_replay: true`. The flat route refuses it (400).
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Hierarchical route only: optional per-run numeric metrics, a flat
+    /// object of at most 16 non-negative finite numbers (at most 1e12) keyed
+    /// by `^[a-z][a-z0-9_]{0,47}$`, e.g. `{"weighted_tokens": 81234,
+    /// "wall_s": 412.5}`. Stored on the report's row with its tenancy
+    /// (migration 418); `{}` is stored as no metrics. The flat route refuses
+    /// it (400).
+    #[serde(default)]
+    pub metrics: Option<std::collections::BTreeMap<String, f64>>,
 }
 
 #[cfg(feature = "db")]
@@ -1154,6 +1162,16 @@ pub async fn report_outcome(
                 .into(),
         });
     }
+    // Per-run metrics live on the hierarchical report row (migration 418);
+    // the flat route writes no such row, so it refuses them rather than drop
+    // them (backlog 4a338576).
+    if request.metrics.is_some() {
+        return Err(ApiError::BadRequest {
+            message: "`metrics` is supported on \
+                      POST /api/v1/workflows/hierarchical/:id/outcome only"
+                .into(),
+        });
+    }
 
     // ── The target, read through the CALLER's viewer ──
     //
@@ -1695,6 +1713,12 @@ pub async fn report_hierarchical_outcome(
         epigraph_db::repos::validate_outcome_idempotency_key(key)
             .map_err(|message| ApiError::BadRequest { message })?;
     }
+    // Migration 418's metrics, bounded exactly as the MCP tool bounds them
+    // (backlog 4a338576).
+    if let Some(metrics) = request.metrics.as_ref() {
+        epigraph_db::repos::validate_outcome_metrics(metrics)
+            .map_err(|message| ApiError::BadRequest { message })?;
+    }
     if request.outcome_details.len() > epigraph_db::repos::workflow::OUTCOME_DETAILS_MAX_BYTES {
         return Err(ApiError::BadRequest {
             message: format!(
@@ -1881,6 +1905,7 @@ pub async fn report_hierarchical_outcome(
             outcome_details: &request.outcome_details,
             result: &result,
             standing,
+            metrics: request.metrics.as_ref(),
         },
     )
     .await
@@ -5881,6 +5906,49 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["idempotent_replay"], serde_json::json!(true), "{json}");
         assert_eq!(audits().await, 1, "a replay writes no second audit row");
+    }
+
+    /// Backlog 4a338576, HTTP twin: a report's `metrics` are stored on its
+    /// row (migration 418); a metrics object the shared bounds refuse is 400
+    /// before anything is written. On the old code the field was ignored:
+    /// the row read NULL and the refused shapes counted a run.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn report_hierarchical_outcome_stores_metrics_and_refuses_malformed_ones(pool: PgPool) {
+        let (app, workflow_id) = outcome_fixture(&pool, "outcome-metrics-http").await;
+        for bad in [
+            serde_json::json!({ "Bad-Key": 1 }),
+            serde_json::json!({ "tokens": -1 }),
+            serde_json::json!({ "tokens": 2e12 }),
+        ] {
+            let mut body = two_step_body(None);
+            body["metrics"] = bad.clone();
+            assert_eq!(
+                post_outcome(app.clone(), workflow_id, body).await,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+        let (metadata, rows) = outcome_counters_and_rows(&pool, workflow_id).await;
+        assert!(metadata.get("use_count").is_none(), "{metadata}");
+        assert_eq!(rows, 0);
+
+        let mut body = two_step_body(None);
+        body["metrics"] = serde_json::json!({ "weighted_tokens": 81234, "wall_s": 412.5 });
+        assert_eq!(post_outcome(app, workflow_id, body).await, StatusCode::OK);
+        let stored: Vec<Option<serde_json::Value>> = sqlx::query_scalar(
+            "SELECT metrics FROM workflow_outcome_reports WHERE workflow_id = $1",
+        )
+        .bind(workflow_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        let m = stored[0]
+            .as_ref()
+            .and_then(|m| m.as_object())
+            .expect("stored");
+        assert_eq!(m["weighted_tokens"].as_f64(), Some(81_234.0), "{m:?}");
+        assert_eq!(m["wall_s"].as_f64(), Some(412.5), "{m:?}");
     }
 
     /// A blank key is refused 400 before anything is written.

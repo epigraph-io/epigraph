@@ -58,9 +58,7 @@ async fn insert(pool: &PgPool, workflow: Uuid, metrics: Option<&str>) -> Result<
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_418_check_refuses_every_shape_but_a_flat_object_of_non_negative_numbers(
-    pool: PgPool,
-) {
+async fn the_418_check_refuses_every_shape_but_a_flat_object_of_non_negative_numbers(pool: PgPool) {
     let wf = workflow(&pool).await;
 
     for ok in [
@@ -79,7 +77,10 @@ async fn the_418_check_refuses_every_shape_but_a_flat_object_of_non_negative_num
             .collect::<Vec<_>>()
             .join(",")
     );
-    assert!(too_long.len() > 4096, "PREMISE: the long object is over 4096 bytes");
+    assert!(
+        too_long.len() > 4096,
+        "PREMISE: the long object is over 4096 bytes"
+    );
     for refused in [
         "[]",
         "[1]",

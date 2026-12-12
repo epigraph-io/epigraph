@@ -1361,6 +1361,7 @@ pub async fn report_workflow_outcome(
             crate::tools::workflow_hierarchical::OutcomeReportMeta {
                 outcome_details: &params.outcome_details,
                 idempotency_key: params.idempotency_key.as_deref(),
+                metrics: None,
             },
         )
         .await;

@@ -2209,6 +2209,7 @@ async fn mcp_reports(
             outcome_details: "probe".to_string(),
             quality: Some(0.9),
             run_label: None,
+            metrics: None,
             goal_text: None,
         },
         None,

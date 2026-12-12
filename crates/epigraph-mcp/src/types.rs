@@ -1642,6 +1642,12 @@ pub struct ReportHierarchicalOutcomeParams {
     pub run_label: Option<String>,
 
     #[schemars(
+        description = "Optional per-run numeric metrics, a flat object of at most 16 non-negative finite numbers (at most 1e12) keyed by ^[a-z][a-z0-9_]{0,47}$, e.g. {\"weighted_tokens\": 81234, \"wall_s\": 412.5, \"turns\": 37}. Stored on the report's row with its tenancy; get_workflow_executions (group_by_run_label) and compare_workflow_cohorts compare them per run_label. Lower is read as cheaper."
+    )]
+    #[serde(default)]
+    pub metrics: Option<std::collections::BTreeMap<String, f64>>,
+
+    #[schemars(
         description = "Your specific goal for this run, stored on each behavioral_executions row (default 'hierarchical'). A non-blank goal is embedded onto every step row (best-effort), so the run feeds find_workflow's behavioral affinity for this workflow; the 'hierarchical' default is not embedded."
     )]
     pub goal_text: Option<String>,

@@ -131,6 +131,7 @@ async fn report(
             outcome_details: details.to_string(),
             quality: Some(1.0),
             run_label: None,
+            metrics: None,
             goal_text: Some(details.to_string()),
         },
         Some(auth),

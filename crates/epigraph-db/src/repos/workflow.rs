@@ -335,6 +335,59 @@ pub fn validate_outcome_idempotency_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Most keys a report's `metrics` object may carry (backlog 4a338576).
+pub const OUTCOME_METRICS_MAX_KEYS: usize = 16;
+
+/// Largest value a report's metric may take (backlog 4a338576). Migration
+/// 418's CHECK refuses negatives and non-numbers; this ceiling keeps a typo'd
+/// exponent out of every mean a cohort comparison takes.
+pub const OUTCOME_METRICS_MAX_VALUE: f64 = 1e12;
+
+/// Longest metric name, in bytes.
+pub const OUTCOME_METRIC_NAME_MAX_BYTES: usize = 48;
+
+/// Is `name` a metric name a report may carry: `^[a-z][a-z0-9_]{0,47}$`.
+#[must_use]
+pub fn is_outcome_metric_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z'))
+        && name.len() <= OUTCOME_METRIC_NAME_MAX_BYTES
+        && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+/// Refuse a `metrics` object the report row must not carry (backlog
+/// 4a338576): more than [`OUTCOME_METRICS_MAX_KEYS`] keys, a key that is not
+/// [`is_outcome_metric_name`], or a value that is not finite, is negative, or
+/// exceeds [`OUTCOME_METRICS_MAX_VALUE`]. Both transports call it before
+/// anything is written; migration 418's CHECK is the backstop for any other
+/// writer. An empty object is accepted (the transports store it as NULL).
+///
+/// # Errors
+/// The reason the object is refused.
+pub fn validate_outcome_metrics(
+    metrics: &std::collections::BTreeMap<String, f64>,
+) -> Result<(), String> {
+    if metrics.len() > OUTCOME_METRICS_MAX_KEYS {
+        return Err(format!(
+            "`metrics` has {} keys; the limit is {OUTCOME_METRICS_MAX_KEYS}",
+            metrics.len()
+        ));
+    }
+    for (k, v) in metrics {
+        if !is_outcome_metric_name(k) {
+            return Err(format!(
+                "`metrics` key {k:?} must match ^[a-z][a-z0-9_]{{0,47}}$"
+            ));
+        }
+        if !(v.is_finite() && (0.0..=OUTCOME_METRICS_MAX_VALUE).contains(v)) {
+            return Err(format!(
+                "`metrics.{k}` must be a finite number in [0, {OUTCOME_METRICS_MAX_VALUE:e}]; got {v}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What one hierarchical outcome report produced, transport-neutral: the
 /// counters after it, its own variance, and what happened to its step rows.
 /// Stored on the report's `workflow_outcome_reports` row (migration 221) so a
@@ -429,6 +482,10 @@ pub struct NewHierarchicalOutcomeReport<'a> {
     pub run_label: Option<&'a str>,
     pub outcome_details: &'a str,
     pub result: &'a HierarchicalOutcomeResult,
+    /// Optional per-run numeric metrics (migration 418), already validated
+    /// by [`validate_outcome_metrics`]. `None` (or an empty object) stores
+    /// NULL.
+    pub metrics: Option<&'a std::collections::BTreeMap<String, f64>>,
     /// Decides the row's tenancy and whether it counts toward promotion
     /// (migration 363).
     pub standing: ReporterStanding,
@@ -1970,12 +2027,21 @@ impl WorkflowRepository {
         let sql = viewer.splice(
             "INSERT INTO workflow_outcome_reports \
                  (workflow_id, reporter_id, idempotency_key, success, quality, run_label, \
-                  outcome_details, result, reporter_owned, counts_for_promotion) \
-             SELECT w.id, $2, $3, $4, $5, $6, $7, $8, $9, $10 FROM workflows w \
+                  outcome_details, result, reporter_owned, counts_for_promotion, metrics) \
+             SELECT w.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 FROM workflows w \
              WHERE w.id = $1 /* {VISIBILITY:w} */ \
              RETURNING id",
-            11,
+            12,
         );
+        // An empty object says nothing: stored as NULL, like no object.
+        let metrics = report
+            .metrics
+            .filter(|m| !m.is_empty())
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| DbError::InvalidData {
+                reason: format!("hierarchical outcome metrics do not encode: {e}"),
+            })?;
         let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
             .bind(report.workflow_id)
             .bind(viewer.principal())
@@ -1986,7 +2052,8 @@ impl WorkflowRepository {
             .bind(report.outcome_details)
             .bind(result)
             .bind(report.standing.reporter_owned())
-            .bind(report.standing.counts_for_promotion());
+            .bind(report.standing.counts_for_promotion())
+            .bind(metrics);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
