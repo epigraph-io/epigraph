@@ -2989,7 +2989,7 @@ pub struct PatchEdgeParams {
 }
 
 /// Response for the `patch_edge` MCP tool — the edge row as it stands after
-/// the merge, plus `retired` (true when this call set `valid_to`).
+/// the merge, plus `retired`.
 #[derive(Debug, Serialize)]
 pub struct PatchEdgeResponse {
     pub edge_id: String,
@@ -3001,6 +3001,11 @@ pub struct PatchEdgeResponse {
     pub properties: serde_json::Value,
     pub valid_from: Option<String>,
     pub valid_to: Option<String>,
+    /// Whether the edge, as it stands after the patch, is out of force: its
+    /// `valid_to` is at or before the database clock. Read from the row, not
+    /// the request: a properties-only patch of an edge retired earlier reports
+    /// `true`, and a `valid_to` in the future (a scheduled retirement) reports
+    /// `false`.
     pub retired: bool,
     /// When this patch took the edge out of force (`valid_to <= now()`), the
     /// edge-keyed BBA cleanup that ran in the same transaction (migration 120):

@@ -300,6 +300,15 @@ pub async fn do_patch_edge(
         )
         .await;
     }
+    // `retired` reports the ROW, not the request: a properties-only patch of
+    // an edge retired earlier is still retired, and a `valid_to` in the future
+    // schedules a retirement without taking the edge out of force yet. Judged
+    // on the database clock, the one `EDGE_IN_FORCE` and the BBA withdrawal
+    // above read.
+    let now = EdgeRepository::db_now(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    let retired = updated.retired_at(now);
     tx.commit().await.map_err(internal_error)?;
 
     success_json(&PatchEdgeResponse {
@@ -312,7 +321,7 @@ pub async fn do_patch_edge(
         properties: updated.properties,
         valid_from: updated.valid_from.map(|t| t.to_rfc3339()),
         valid_to: updated.valid_to.map(|t| t.to_rfc3339()),
-        retired: valid_to.is_some(),
+        retired,
         bba_cleanup,
     })
 }
