@@ -801,15 +801,19 @@ mod tests {
         }
     }
 
-    /// The tool's epistemic set is the relation registry's belief movers
-    /// (backlog 0bd0d926), so the registry, not this list, says which
-    /// relations move belief.
+    /// Every relation the tool writes as epistemic is a belief mover in the
+    /// relation registry (backlog 0bd0d926). A subset, not equality: the
+    /// registry also moves belief over `informs` and `frame_validates`,
+    /// which other writers create.
     #[test]
-    fn the_epistemic_set_is_the_registrys_belief_movers() {
-        use std::collections::BTreeSet;
-        let tool: BTreeSet<&str> = EPISTEMIC_RELATIONSHIPS.iter().copied().collect();
-        let registry: BTreeSet<&str> = epigraph_core::relation_registry::belief_moving().collect();
-        assert_eq!(tool, registry);
+    fn every_epistemic_relation_is_a_registered_belief_mover() {
+        let movers: Vec<&str> = epigraph_core::relation_registry::belief_moving().collect();
+        for rel in EPISTEMIC_RELATIONSHIPS {
+            assert!(
+                movers.contains(rel),
+                "'{rel}' is written as epistemic but the registry does not move belief over it"
+            );
+        }
     }
 
     /// The mirror of the guard above, for the whole structural set:

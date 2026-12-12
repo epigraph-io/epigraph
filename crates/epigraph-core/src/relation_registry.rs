@@ -10,8 +10,11 @@
 //!
 //! Relations are registered progressively. Today:
 //!
-//! * the epistemic set (the seven relations `link_epistemic` writes). They
-//!   move belief. Their endpoint types are NOT yet constrained
+//! * the nine relations that move belief: the seven `link_epistemic` writes,
+//!   plus `informs` and `frame_validates` (the other non-Neutral arms of
+//!   `epigraph_engine::sheaf::restriction_kind_with_profile` and of 386's
+//!   `epigraph_relationship_moves_belief`). Their endpoint types are NOT yet
+//!   constrained
 //!   ([`Endpoint::Any`]): evidence-to-claim `supports` and evidence-to-evidence
 //!   `corroborates` are written alongside the claim-to-claim forms, and which
 //!   shapes are live has not been measured;
@@ -140,6 +143,11 @@ pub const REGISTRY: &[RelationSpec] = &[
         name: "elaborates",
         ..EPISTEMIC
     },
+    // Frame evidence: moves belief through the sheaf's frame-evidence arm.
+    RelationSpec {
+        name: "frame_validates",
+        ..EPISTEMIC
+    },
     RelationSpec {
         name: "generalizes",
         ..EPISTEMIC
@@ -157,6 +165,10 @@ pub const REGISTRY: &[RelationSpec] = &[
         prov_term: Some("prov:wasGeneratedBy"),
         verb_event: true,
         enforced_on_write: false,
+    },
+    RelationSpec {
+        name: "informs",
+        ..EPISTEMIC
     },
     RelationSpec {
         name: "refutes",
@@ -262,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn the_belief_movers_are_the_epistemic_set() {
+    fn the_belief_movers_are_the_sheafs_non_neutral_relations() {
         let mut movers: Vec<_> = belief_moving().collect();
         movers.sort_unstable();
         assert_eq!(
@@ -271,7 +283,9 @@ mod tests {
                 "contradicts",
                 "corroborates",
                 "elaborates",
+                "frame_validates",
                 "generalizes",
+                "informs",
                 "refutes",
                 "specializes",
                 "supports"

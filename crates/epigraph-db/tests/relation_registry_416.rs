@@ -5,7 +5,8 @@
 //! * Every endpoint type it names is an `entity_types.type_name`.
 //! * Its `moves_belief` agrees with the two SQL belief paths: 386's
 //!   recompute-queue predicate and the factor mapping (`edge_to_factor_type`);
-//!   a relation registered as belief-neutral mints no factor.
+//!   a relation registered as belief-neutral mints no factor, and every
+//!   relationship 386 moves belief over is a registered mover.
 //! * Its CHECKs refuse a belief-moving verb and an enforced relation with an
 //!   unconstrained end.
 //! * The application role reads it and writes none of it.
@@ -90,6 +91,45 @@ async fn moves_belief_agrees_with_the_sql_belief_paths(pool: PgPool) {
             );
         }
     }
+}
+
+/// The reverse direction: every relationship 386's predicate names as moving
+/// belief is a registered belief mover, so a mover the registry omits fails
+/// here rather than passing the forward check unseen.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_sql_belief_mover_is_a_registered_mover(pool: PgPool) {
+    let named: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT m[1] \
+           FROM regexp_matches( \
+                    pg_get_functiondef( \
+                        'public.epigraph_relationship_moves_belief(text)'::regprocedure), \
+                    '''([a-z_]+)''', 'g') AS m \
+          ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read 386's predicate body");
+    let mut movers = Vec::new();
+    for name in &named {
+        let moves: bool =
+            sqlx::query_scalar("SELECT public.epigraph_relationship_moves_belief($1)")
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .expect("call the predicate");
+        if moves {
+            movers.push(name.as_str());
+        }
+    }
+    assert!(movers.contains(&"supports"), "extraction found {named:?}");
+    let unregistered: Vec<&str> = movers
+        .into_iter()
+        .filter(|m| !REGISTRY.iter().any(|s| s.name == *m && s.moves_belief))
+        .collect();
+    assert!(
+        unregistered.is_empty(),
+        "386 moves belief over relations the registry does not register as movers: {unregistered:?}"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
