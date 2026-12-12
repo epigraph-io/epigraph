@@ -2040,6 +2040,50 @@ async fn lock_repoint_destination(
     crate::repos::workflow::WorkflowRepository::lock_step_lineage_shared(conn, destination).await
 }
 
+/// SQL: a live edge other than the row being moved already states, on the
+/// destination `$1`, the fact the moved row would state once it is moved
+/// (backlog c7b9d39f).
+///
+/// `kept` is the column of the moved row's other endpoint (`source_id` for an
+/// incoming re-point, `target_id` for an outgoing one); `incoming` says which
+/// end `$1` takes. The match is `link_epistemic`'s idempotency probe
+/// (`EdgeRepository::create_if_absent_conn`, `DedupProbe::InForce`): same ids,
+/// a relationship in the same spelling set
+/// (`epigraph_core::edge::relationships::relationship_spellings`: the
+/// case-folded relationships in `$folded` match their lower- and upper-case
+/// spellings, every other relationship byte-exact), and the existing edge in
+/// force. A symmetric relationship (`$symmetric`) also matches the reverse
+/// pair, as `create_symmetric_if_absent` does.
+fn live_duplicate_on_destination_sql(
+    kept: &str,
+    incoming: bool,
+    folded: &str,
+    symmetric: &str,
+) -> String {
+    let (same, reverse) = if incoming {
+        (
+            format!("d.source_id = edges.{kept} AND d.target_id = $1"),
+            format!("d.source_id = $1 AND d.target_id = edges.{kept}"),
+        )
+    } else {
+        (
+            format!("d.source_id = $1 AND d.target_id = edges.{kept}"),
+            format!("d.source_id = edges.{kept} AND d.target_id = $1"),
+        )
+    };
+    format!(
+        "EXISTS (SELECT 1 FROM edges d \
+                  WHERE d.id <> edges.id \
+                    AND (d.valid_to IS NULL OR d.valid_to > now()) \
+                    AND (d.relationship = edges.relationship \
+                         OR (lower(edges.relationship) = ANY({folded}) \
+                             AND d.relationship IN (lower(edges.relationship), \
+                                                    upper(edges.relationship)))) \
+                    AND (({same}) \
+                         OR (lower(edges.relationship) = ANY({symmetric}) AND {reverse})))"
+    )
+}
+
 /// The two edge-migration statements of a supersession, unchecked: the
 /// callers ([`ClaimRepository::supersede_conn`],
 /// [`ClaimRepository::migrate_superseded_edges_conn`]) establish the privilege
@@ -2074,6 +2118,12 @@ async fn lock_repoint_destination(
 /// ([`EXECUTION_RECORD_ENDPOINT_TYPES`]: `activity`, `span`,
 /// `experiment_result`) on the retired claim, in either direction: the
 /// execution ran against that version (backlog 4cca5b35).
+///
+/// Neither direction moves an edge onto the replacement when a live edge
+/// there already states the same `(source, target, relationship)` fact
+/// ([`live_duplicate_on_destination_sql`], `link_epistemic`'s idempotency
+/// rule; backlog c7b9d39f): it stays on the retired claim, as history, instead
+/// of becoming a second copy of the fact on the head.
 ///
 /// Neither direction moves a RETRACTED edge (`valid_to` set): it is history
 /// about the retired claim, as the dedup and merge cascades already treat
@@ -2176,7 +2226,15 @@ async fn migrate_superseded_edges(
     // mark_duplicate's self-loop guard, carried over so the two replacement
     // paths share one rule (over the whole chain: see the doc comment); see
     // the doc comment for the one shape that reaches it here.
-    let retargeted: Vec<Uuid> = sqlx::query_scalar(
+    let folded: Vec<String> = epigraph_core::edge::relationships::CASE_FOLDED_RELATIONSHIPS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let symmetric: Vec<String> = epigraph_core::edge::relationships::SYMMETRIC_CLAIM_RELATIONSHIPS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let retarget_sql = format!(
         "UPDATE edges SET target_id = $1 \
          WHERE target_id = $2 AND target_type = 'claim' \
            AND valid_to IS NULL \
@@ -2189,24 +2247,29 @@ async fn migrate_superseded_edges(
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
            AND NOT (properties ? $8 OR labels @> ARRAY[$9]::text[]) \
            AND NOT (source_type = ANY($11)) \
+           AND NOT {} \
          RETURNING id",
-    )
-    .bind(onto)
-    .bind(old_uuid)
-    .bind(&weakening)
-    .bind(&frozen)
-    .bind(&agent_authorship)
-    .bind(&act_tools)
-    .bind(SUPERSEDE_ACT_PROPERTY)
-    .bind(INGEST_WRITTEN_FROZEN)
-    .bind(INGEST_WRITTEN_FROZEN_LABEL)
-    .bind(chain)
-    .bind(&execution_records)
-    .fetch_all(&mut *conn)
-    .await?;
+        live_duplicate_on_destination_sql("source_id", true, "$12", "$13"),
+    );
+    let retargeted: Vec<Uuid> = sqlx::query_scalar(&retarget_sql)
+        .bind(onto)
+        .bind(old_uuid)
+        .bind(&weakening)
+        .bind(&frozen)
+        .bind(&agent_authorship)
+        .bind(&act_tools)
+        .bind(SUPERSEDE_ACT_PROPERTY)
+        .bind(INGEST_WRITTEN_FROZEN)
+        .bind(INGEST_WRITTEN_FROZEN_LABEL)
+        .bind(chain)
+        .bind(&execution_records)
+        .bind(&folded)
+        .bind(&symmetric)
+        .fetch_all(&mut *conn)
+        .await?;
 
     // Migrate outgoing edges: redirect edges FROM old claim to come from new claim
-    let resourced: Vec<Uuid> = sqlx::query_scalar(
+    let resource_sql = format!(
         "UPDATE edges SET source_id = $1 \
          WHERE source_id = $2 AND source_type = 'claim' \
            AND valid_to IS NULL \
@@ -2216,16 +2279,21 @@ async fn migrate_superseded_edges(
            AND NOT (target_type = 'claim' AND target_id = ANY($5)) \
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
            AND NOT (target_type = ANY($6)) \
+           AND NOT {} \
          RETURNING id",
-    )
-    .bind(onto)
-    .bind(old_uuid)
-    .bind(&weakening)
-    .bind(&frozen)
-    .bind(chain)
-    .bind(&execution_records)
-    .fetch_all(&mut *conn)
-    .await?;
+        live_duplicate_on_destination_sql("target_id", false, "$7", "$8"),
+    );
+    let resourced: Vec<Uuid> = sqlx::query_scalar(&resource_sql)
+        .bind(onto)
+        .bind(old_uuid)
+        .bind(&weakening)
+        .bind(&frozen)
+        .bind(chain)
+        .bind(&execution_records)
+        .bind(&folded)
+        .bind(&symmetric)
+        .fetch_all(&mut *conn)
+        .await?;
 
     Ok(SupersedeEdgeMigration {
         retargeted,
