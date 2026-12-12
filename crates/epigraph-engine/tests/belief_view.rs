@@ -1316,6 +1316,113 @@ async fn own_rows_refute_the_whole_by_key_by_alpha_and_per_viewer(pool: PgPool) 
     );
 }
 
+// ── candidates (backlog d24e7189, migration 417) ────────────────────────────
+
+/// A public claim staged as a CANDIDATE (inserted so; CND01 allows it).
+async fn candidate_claim(pool: &PgPool, author: Uuid, what: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, candidate_state) \
+         VALUES ($1, sha256($1::bytea), 0.5, $2, true, 'public', $3, 'candidate') \
+         RETURNING id",
+    )
+    .bind(format!("bv {what} {}", Uuid::new_v4()))
+    .bind(author)
+    .bind(fixture::world_group(pool).await)
+    .fetch_one(pool)
+    .await
+    .expect("candidate claim")
+}
+
+/// A claim-to-claim edge staged as a CANDIDATE.
+async fn candidate_edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            candidate_state) \
+         VALUES ($1, 'claim', $2, 'claim', $3, 'candidate') RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .expect("candidate edge")
+}
+
+/// K = two independent .8 leaves, each supported.
+async fn supported_pair(pool: &PgPool, author: Uuid, what: &str) -> (Uuid, Vec<Uuid>) {
+    let (k, leaves) = compound_of(pool, author, what, 2).await;
+    for &l in &leaves {
+        support(pool, l, 0.8).await;
+    }
+    (k, leaves)
+}
+
+/// A candidate row moves no compound's belief (backlog d24e7189): a
+/// compound derived over its leaves reads only COMMITTED refuting edges,
+/// sources, decompositions and leaves, so each staged shape below derives
+/// exactly the unrefuted K = a1 ∧ a2 of two .8 leaves (Bel .64, Pl 1), where
+/// the same shape committed refutes it (plan test (6): Bel .332).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_candidate_edge_source_or_leaf_moves_no_compound_belief(pool: PgPool) {
+    let author = agent(&pool).await;
+    let x = claim(&pool, author, "X").await;
+    support(&pool, x, 0.8).await;
+    let unrefuted = |what: &str, v: &BeliefView| {
+        let d = v.derived.as_ref().expect("derived");
+        assert!(
+            near(v.bel, 0.64, 1e-9) && near(v.pl, 1.0, 1e-9),
+            "{what}: a candidate moves nothing, so Bel .64 Pl 1; got Bel {} Pl {}",
+            v.bel,
+            v.pl
+        );
+        assert_eq!(d.not_all.sources, 0, "{what}: no not_all source");
+        assert!(!d.internally_contested, "{what}: not contested");
+    };
+
+    // PREMISE: the committed shape refutes the whole.
+    let (k0, _) = supported_pair(&pool, author, "K0 committed").await;
+    edge(&pool, x, k0, "contradicts").await;
+    let v0 = derive(&pool, k0).await;
+    assert!(
+        near(v0.bel, 0.332, 5e-4),
+        "PREMISE: a committed refutation bites, Bel .332; got {}",
+        v0.bel
+    );
+
+    // A candidate refuting edge into the compound.
+    let (ka, _) = supported_pair(&pool, author, "Ka").await;
+    candidate_edge(&pool, x, ka, "contradicts").await;
+    unrefuted("a candidate contradicts edge", &derive(&pool, ka).await);
+
+    // A committed refuting edge out of a candidate claim.
+    let xc = candidate_claim(&pool, author, "X candidate").await;
+    support(&pool, xc, 0.8).await;
+    let (kb, _) = supported_pair(&pool, author, "Kb").await;
+    edge(&pool, xc, kb, "refutes").await;
+    unrefuted("an edge out of a candidate claim", &derive(&pool, kb).await);
+
+    // A committed decomposition into a candidate leaf it refutes to ~0.
+    let (kc, _) = supported_pair(&pool, author, "Kc").await;
+    let staged_leaf = candidate_claim(&pool, author, "staged leaf").await;
+    refute(&pool, staged_leaf, 0.9).await;
+    decompose(&pool, kc, staged_leaf).await;
+    unrefuted("a candidate leaf", &derive(&pool, kc).await);
+
+    // A candidate decomposition into a committed leaf refuted to ~0.
+    let (kd, _) = supported_pair(&pool, author, "Kd").await;
+    let refuted_leaf = claim(&pool, author, "refuted leaf").await;
+    refute(&pool, refuted_leaf, 0.9).await;
+    candidate_edge(&pool, kd, refuted_leaf, "decomposes_to").await;
+    unrefuted("a candidate decomposition", &derive(&pool, kd).await);
+
+    // Candidate negative siblings between the leaves: no envelope.
+    let (ke, leaves) = supported_pair(&pool, author, "Ke").await;
+    candidate_edge(&pool, leaves[0], leaves[1], "contradicts").await;
+    candidate_edge(&pool, leaves[1], leaves[0], "refutes").await;
+    unrefuted("candidate negative siblings", &derive(&pool, ke).await);
+}
+
 // ── negative siblings ───────────────────────────────────────────────────────
 
 /// One negative sibling edge, and the design note's negative-edge
