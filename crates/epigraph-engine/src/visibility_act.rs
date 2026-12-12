@@ -122,10 +122,13 @@
 //!   leaves it, unchanged, unless it is a non-procedural compound whose cache
 //!   could have folded an input the new audience may not read: that cache
 //!   (which `update_with_evidence` writes as a fold of the compound's own
-//!   BBAs) is refolded on the frame it records from the admissible inputs, or
-//!   vacated, and `truth_value` follows it (backlog 0d9dfd24,
-//!   `edge_factor::recompute_widened_claim_cached_belief`). A template-only
-//!   claim has no combine input, so neither value is a fold of one.
+//!   BBAs) is vacated to the explicit vacuous value, and `truth_value`
+//!   follows it to 0.5 (backlog 0d9dfd24,
+//!   `edge_factor::recompute_widened_claim_cached_belief`). It is not refolded:
+//!   SPEC §4.2 writes nothing to a compound's cache (its belief is a query
+//!   over its leaves), and the vacate is the one write a compound's cache
+//!   already takes (the retraction cascade's unbacked arm). A template-only
+//!   claim has no combine input, so its cache is no fold of one.
 //! * A claim whose owner frame has only inadmissible rows while ANOTHER frame
 //!   still has an admissible one is vacated, not refolded from that other
 //!   frame: the act keeps the recorded owner
@@ -138,8 +141,9 @@
 //!   template-only claim's), or a compound copy whose cache was written before
 //!   every inadmissible input was first stored, so it cannot carry one. A
 //!   value some other writer put there without writing the cache (a
-//!   propagation) is not told apart and is kept. A claim at the deprecation
-//!   marker keeps it (see "`truth_value`").
+//!   propagation, `batch_update_truth_values`, which folds neighbours'
+//!   influence in whatever the cache holds) is not told apart and is kept. A
+//!   claim at the deprecation marker keeps it (see "`truth_value`").
 //! * Claims moved by 206 before this ran keep the value folded then. Claims
 //!   moved before the Beta-track rebuild existed keep the track they carried
 //!   (see "The Beta track") until an operator runs the one-off

@@ -1262,13 +1262,31 @@ async fn decompose(pool: &PgPool, parent: Uuid, child: Uuid) {
     .expect("decomposes_to");
 }
 
+/// The premise of the compound tests: `update_with_evidence` wrote the
+/// compound's cache as a fold that took in the refuting BBA, and copied it
+/// into `truth_value`, so neither is full ignorance.
+fn assert_compound_premise(stale: (f64, Option<f64>)) {
+    let (t0, p0) = stale;
+    assert!(
+        p0.is_some_and(|p| (t0 - p).abs() < 1e-12),
+        "PREMISE: update_with_evidence persisted the compound's truth_value as a copy of its \
+         fold ({t0} vs {p0:?})"
+    );
+    assert!(
+        (t0 - 0.5).abs() > 0.05,
+        "PREMISE: the fold took in the refuting BBA ({t0}), so it is not full ignorance"
+    );
+}
+
 /// Publicize a non-procedural compound (no cache-owner frame), whose cache
 /// and `truth_value` `update_with_evidence` wrote as a fold that took in a
 /// BBA citing evidence pinned in the team. After the act a stranger is served
-/// the value of a public control claim that never had that BBA, in both, not
-/// the team's fold.
+/// the vacated cache (full ignorance) and a `truth_value` of 0.5, not the
+/// team's fold: SPEC §4.2 writes no fold to a compound's cache.
 #[sqlx::test(migrations = "../../migrations")]
-async fn publicize_replaces_a_compounds_truth_value_copied_from_evidence_left_behind(pool: PgPool) {
+async fn publicize_vacates_a_compounds_cache_and_truth_value_folded_from_evidence_left_behind(
+    pool: PgPool,
+) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let (eve, _) = fixture::seed_agent_with_group(&pool, "cmp-admin").await;
@@ -1285,37 +1303,34 @@ async fn publicize_replaces_a_compounds_truth_value_copied_from_evidence_left_be
     .await;
     let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
     decompose(&pool, c, part).await;
-    let control = write(&pool, &s, eve, "the same compound, public", "public", None).await;
     let hidden = refute_through_mcp(&pool, &s, eve, c).await;
     pin(&pool, hidden, eve).await;
-    refold(&pool, &s, eve, control).await;
-    let expected = cache(&pool, control)
-        .await
-        .0
-        .expect("PREMISE: the control has a cache");
     let stale = truth(&pool, c).await;
-    assert_truth_premise(stale, expected);
+    assert_compound_premise(stale);
 
     publicize(&pool, &s, eve, &[c]).await.expect("publicized");
 
     assert_eq!(tenancy(&pool, "evidence", hidden).await, group(t), "pinned");
-    let (served, betp) = served_truth(&pool, &s, carol, c).await;
+    let served = served_cache(&pool, &s, carol, c).await;
     assert!(
-        (served - expected).abs() < 1e-9,
-        "a stranger is served the compound's truth_value {served}, which must be the public \
-         value {expected} (the control's), not the team's copy {}",
-        stale.0
+        vacuous(&served),
+        "a stranger is served the compound's vacated cache, not the team's fold; read {served:?}"
     );
+    let (truth_served, _) = served_truth(&pool, &s, carol, c).await;
     assert!(
-        betp.is_some_and(|p| (p - served).abs() < 1e-12),
-        "the compound's cache {betp:?} is refolded too, not the old audience's fold"
+        (truth_served - 0.5).abs() < 1e-12,
+        "a stranger is served the compound's truth_value {truth_served}, which must be 0.5, \
+         not the team's copy {}",
+        stale.0
     );
 }
 
 /// Share a non-procedural compound: as the publicize case, with the
 /// refuting evidence pinned at home and a teammate as the new reader.
 #[sqlx::test(migrations = "../../migrations")]
-async fn share_replaces_a_compounds_truth_value_copied_from_evidence_left_at_home(pool: PgPool) {
+async fn share_vacates_a_compounds_cache_and_truth_value_folded_from_evidence_left_at_home(
+    pool: PgPool,
+) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let (alice, home) = fixture::seed_agent_with_group(&pool, "cmp-alice").await;
@@ -1333,16 +1348,10 @@ async fn share_replaces_a_compounds_truth_value_copied_from_evidence_left_at_hom
     .await;
     let part = write(&pool, &s, alice, "one part of it", "private", None).await;
     decompose(&pool, c, part).await;
-    let control = write(&pool, &s, alice, "the same compound, team", "team", Some(t)).await;
     let hidden = refute_through_mcp(&pool, &s, alice, c).await;
     pin(&pool, hidden, alice).await;
-    refold(&pool, &s, alice, control).await;
-    let expected = cache(&pool, control)
-        .await
-        .0
-        .expect("PREMISE: the control has a cache");
     let stale = truth(&pool, c).await;
-    assert_truth_premise(stale, expected);
+    assert_compound_premise(stale);
 
     share(&pool, &s, alice, &[c], t).await.expect("shared");
 
@@ -1351,16 +1360,71 @@ async fn share_replaces_a_compounds_truth_value_copied_from_evidence_left_at_hom
         group(home),
         "pinned"
     );
-    let (served, betp) = served_truth(&pool, &s, bob, c).await;
+    let served = served_cache(&pool, &s, bob, c).await;
     assert!(
-        (served - expected).abs() < 1e-9,
-        "the teammate is served the compound's truth_value {served}, which must be the \
-         team-readable value {expected} (the control's), not the home copy {}",
+        vacuous(&served),
+        "the teammate is served the compound's vacated cache, not the home fold; read {served:?}"
+    );
+    let (truth_served, _) = served_truth(&pool, &s, bob, c).await;
+    assert!(
+        (truth_served - 0.5).abs() < 1e-12,
+        "the teammate is served the compound's truth_value {truth_served}, which must be 0.5, \
+         not the home copy {}",
         stale.0
     );
+}
+
+/// The vacate's guard: a compound whose cache was folded BEFORE its one
+/// inadmissible input was stored cannot carry that input, so publicizing it
+/// keeps the cache and `truth_value` (a fold of evidence that goes public with
+/// it). Without the guard the act would erase an admissible value.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_keeps_a_compounds_cache_folded_before_its_hidden_input_was_stored(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (binary, _) = frames(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_agent_with_group(&pool, "cmp-keep-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-keep-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(
+        &pool,
+        &s,
+        eve,
+        "a team compound, refuted in the open",
+        "team",
+        Some(t),
+    )
+    .await;
+    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(&pool, c, part).await;
+    let open = refute_through_mcp(&pool, &s, eve, c).await;
+    let before = truth(&pool, c).await;
+    assert_compound_premise(before);
+    let folded = cache(&pool, c).await;
+    let late = fixture::seed_evidence(&pool, c, "reference").await;
+    pin(&pool, late, eve).await;
+    bba_on(&pool, c, binary, eve, late, 0.9).await;
+    assert_eq!(
+        cache(&pool, c).await,
+        folded,
+        "PREMISE: storing the late BBA did not refold the compound's cache"
+    );
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_eq!(tenancy(&pool, "evidence", open).await.0, "public", "moved");
+    assert_eq!(tenancy(&pool, "evidence", late).await, group(t), "pinned");
+    let served = served_cache(&pool, &s, carol, c).await;
     assert!(
-        betp.is_some_and(|p| (p - served).abs() < 1e-12),
-        "the compound's cache {betp:?} is refolded too, not the old audience's fold"
+        same(&served, &folded),
+        "the compound's cache, folded before the pinned BBA existed, is kept {folded:?}; \
+         read {served:?}"
+    );
+    let (truth_served, _) = served_truth(&pool, &s, carol, c).await;
+    assert!(
+        (truth_served - before.0).abs() < 1e-12,
+        "the compound's truth_value is kept at {}; read {truth_served}",
+        before.0
     );
 }
 

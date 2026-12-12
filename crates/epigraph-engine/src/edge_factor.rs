@@ -1914,10 +1914,6 @@ enum VacateGate {
     /// frame holds. An input first stored after the cache was written is not
     /// in it, so it does not vacate it (backlog d96bf019).
     OwnerFrame,
-    /// The caller has already decided the cache may carry an input the scope
-    /// rule does not admit (a widened compound's recorded frame,
-    /// `recompute_widened_compound_cache`): an emptied fold vacates.
-    Decided,
 }
 
 impl VacateGate {
@@ -1943,7 +1939,6 @@ impl VacateGate {
                 )
                 .await
             }
-            Self::Decided => Ok(true),
         }
         .map_err(|e| format!("derivation scope read: {e}"))
     }
@@ -2169,8 +2164,7 @@ pub async fn recompute_claim_cached_belief(
 /// and a claim with no owner frame (template-only rows) is left as it was.
 ///
 /// **A compound** (no owner frame either) whose cache could have folded an
-/// input the new audience may not read is refolded on the frame its cache
-/// records, from the inputs the rule admits, or vacated
+/// input the new audience may not read is vacated
 /// (`recompute_widened_compound_cache`, backlog 0d9dfd24).
 ///
 /// Returns whether the cache was written (as [`recompute_claim_cached_belief`]).
@@ -2217,13 +2211,20 @@ pub async fn recompute_widened_claim_cached_belief(
 /// So when the claim has a combine input the derivation scope rule does not
 /// admit for its new audience, and it is a compound whose cache could have
 /// folded one of those inputs
-/// (`DerivationScopeRepository::compound_cache_frame_that_could_have_folded`),
-/// the cache is refolded on the frame it records from the inputs the rule
-/// admits, or set to full ignorance when it admits none there. Otherwise
-/// (no inadmissible input, a cache written before every such input, no
-/// cache, a template-only claim) nothing is written, as before.
+/// (`DerivationScopeRepository::compound_cache_could_have_folded`), the
+/// cache is VACATED ([`write_vacuous_cache`]: Bel 0, Pl 1, BetP .5), not
+/// refolded: SPEC §4.2 writes nothing to a compound's cache (its belief is a
+/// query over its leaves), and the vacate is the one write a compound's cache
+/// already takes (the retraction cascade's unbacked arm). It needs no frame,
+/// so no frame the caller cannot read can stop the act. Otherwise (no
+/// inadmissible input, a cache written before every such input, no cache, a
+/// template-only claim) nothing is written, as before.
 ///
-/// Returns whether the cache was written.
+/// Returns whether the cache was written (`true` whenever it vacates).
+///
+/// # Errors
+/// A database read or write, and a vacate the database declined: a cache
+/// that may carry a hidden input must not survive the act.
 async fn recompute_widened_compound_cache(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -2247,30 +2248,22 @@ async fn recompute_widened_compound_cache(
     if hidden.is_empty() {
         return Ok(false);
     }
-    let Some(frame_id) = DerivationScopeRepository::compound_cache_frame_that_could_have_folded(
+    let could_have_folded = DerivationScopeRepository::compound_cache_could_have_folded(
         &mut *conn, viewer, claim_id, &hidden,
     )
     .await
-    .map_err(|e| format!("derivation scope read: {e}"))?
-    else {
+    .map_err(|e| format!("derivation scope read: {e}"))?;
+    if !could_have_folded {
         return Ok(false);
-    };
-    let row = FrameRepository::get_by_id(&mut *conn, viewer, frame_id)
-        .await
-        .map_err(|e| format!("frame get_by_id: {e}"))?
-        .ok_or_else(|| format!("frame {frame_id} not found"))?;
-    let frame = FrameOfDiscernment::new(row.name.clone(), row.hypotheses.clone())
-        .map_err(|e| format!("build frame {}: {e}", row.name))?;
-    recompute_combined_belief(
-        &mut *conn,
-        viewer,
-        claim_id,
-        frame_id,
-        &frame,
-        crate::belief_profile::overrides_in(&row.properties),
-        VacateGate::Decided,
-    )
-    .await
+    }
+    if write_vacuous_cache(&mut *conn, viewer, claim_id).await? {
+        Ok(true)
+    } else {
+        Err(format!(
+            "the cache of compound {claim_id} may carry an input the new audience may not \
+             read, and the database declined to vacate it"
+        ))
+    }
 }
 
 /// Why the single atom-cache writer is called (SPEC §4.2, "Empty fold").
