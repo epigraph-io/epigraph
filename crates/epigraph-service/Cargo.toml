@@ -20,7 +20,7 @@ epigraph-db = { workspace = true }
 epigraph-ds = { workspace = true }  # ds_auto: frames, mass functions, combination
 epigraph-engine = { workspace = true }  # dedup_sweep: the administrative cascade (admin_cascade); ds_auto: belief profiles, calibration, edge factors
 epigraph-ingest = { workspace = true }  # ds_auto: document axis declarations; ingest: the structurer and the document schema
-schemars = { workspace = true }  # ingest, claims_read, alternative_sets: the MCP tools' parameter schemas
+schemars = { workspace = true, features = ["chrono04"] }  # ingest, claims_read, alternative_sets, recall: the MCP tools' parameter schemas (recall's `since` is a timestamp)
 serde = { workspace = true }  # dedup_sweep: the report both front ends print as JSON; ingest, claims_read, alternative_sets: the twins' parameters and answers
 serde_json = { workspace = true }  # ds_auto: stored BBA masses; claims: a verb-edge's properties; llm: request and response bodies
 sqlx = { workspace = true }

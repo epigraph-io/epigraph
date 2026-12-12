@@ -30,6 +30,25 @@ const CLAIMS_READ_AND_ALTERNATIVE_SETS: &[(&str, &str)] = &[
     ("scan_suggestions", "alternative_sets.rs"),
 ];
 
+/// As [`INGEST`], for the `recall` core (backlog 6c79d2df): the pipeline
+/// after the query embedding, its scope filters and post-passes, and the
+/// audit write both MCP recall surfaces and the HTTP route share.
+const RECALL: &[(&str, &str)] = &[
+    ("recall_post_embed", "recall.rs"),
+    ("parse_agent_filter", "recall.rs"),
+    ("refuse_unscoped_theme_route", "recall.rs"),
+    ("fuse_theme_leg", "recall.rs"),
+    ("shifted_pairs_degrading", "recall.rs"),
+    ("derank_below_successors", "recall.rs"),
+    ("merge_historical", "recall.rs"),
+    ("cap_historical", "recall.rs"),
+    ("retention_diagnostics", "recall.rs"),
+    ("split_epistemic", "recall.rs"),
+    ("greedy_diversity_keep", "recall.rs"),
+    ("recall_audit_owner_group", "recall.rs"),
+    ("write_recall_audit", "recall.rs"),
+];
+
 /// The HTTP twins of the MCP read tools.
 const TWINS: &str = "epigraph-api/src/routes/mcp_twins.rs";
 
@@ -147,6 +166,14 @@ fn the_claims_read_and_alternative_set_twin_cores_live_in_the_service_crate() {
         mentions.is_empty(),
         "{TWINS} names the MCP crate:\n{mentions:?}"
     );
+}
+
+/// Backlog 6c79d2df: the `recall` core lives in `epigraph_service::recall`.
+/// The MCP tool embeds the query and calls it; it defines none of it.
+#[test]
+fn the_recall_core_lives_in_the_service_crate() {
+    let problems = misplaced(RECALL);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 #[test]

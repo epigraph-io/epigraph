@@ -66,6 +66,11 @@
 //!   ([`SCOPE_MAP`](catalog::SCOPE_MAP), [`required_scope`](catalog::required_scope))
 //!   and the listing rule a caller's tool catalog is filtered by
 //!   ([`catalog_for`](catalog::catalog_for)), over a tool list the caller supplies.
+//! * [`recall`]: the `recall` core with its parameter and answer types, the
+//!   theme, lens, partition and diversity post-passes and the audit write,
+//!   run by the MCP tool and by `POST /api/v1/recall` (backlog 6c79d2df),
+//!   with the read-lens ([`lens`]) and theme-selector ([`themes`]) checks it
+//!   shares with other read tools.
 //! * [`llm`] (feature `llm`): the LLM client factory (`create_llm_client`)
 //!   and the built-in providers, which the API's `genai` route and the
 //!   operator CLI share (backlog 365f85a4).
@@ -100,9 +105,12 @@ pub mod ds_auto;
 pub mod errors;
 pub mod ingest;
 pub mod key_binding;
+pub mod lens;
 #[cfg(feature = "llm")]
 pub mod llm;
 pub mod operator_link;
+pub mod recall;
+pub mod themes;
 pub mod workflow_outcome;
 pub mod write_identity;
 

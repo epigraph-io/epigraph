@@ -287,163 +287,9 @@ pub struct RecallWithContextParams {
     pub group_by_parent: bool,
 }
 
-/// Why a recall audit row has no owner — and therefore must not be written.
-///
-/// **Every variant is a DROP, and that is the whole point of the type.** It has
-/// no shape meaning "write it instance-wide", so the widening is unreachable
-/// from a caller that handles the failure sloppily. The earlier spelling —
-/// `Result<Option<Uuid>, DbError>` — did have such a shape: `Ok(None)` selected
-/// `TenancyDecl::instance_wide()`, and a caller that reached it through an
-/// `.ok()` on a fallible identity lookup turned a transient failure into a
-/// world-readable row carrying the querying agent's raw query text. The `Err`
-/// arm failed closed and the `None` arm failed open; only the type can keep
-/// those from drifting apart again.
-///
-/// A retrieval that is not audited is recoverable from the request log; a
-/// disclosure is not.
-///
-/// Shared by both MCP recall surfaces so the rule has one spelling.
-#[derive(Debug)]
-pub(crate) enum AuditOwnerUnresolved {
-    /// The surface produced no principal at all. On the MCP transports this is
-    /// a bypass viewer, which `request_viewer` never returns — so it is a
-    /// defensive arm, and it drops rather than widening for the same reason the
-    /// lookup failure does.
-    NoPrincipal,
-    /// The process built no `ScopedPool`, so there is no connection on which
-    /// the principal's own rows are visible. Reading on the unstamped pool
-    /// instead is the defect this helper was rewritten for (#493), so it drops.
-    NoScopedPool,
-    /// The principal holds no LIVE membership of its personal group: never
-    /// provisioned, or revoked. Either way this read path does not provision it
-    /// — see [`recall_audit_owner_group`].
-    NoLivePersonalGroup,
-    /// There IS a principal and the read itself failed.
-    Lookup(epigraph_db::DbError),
-}
-
-impl std::fmt::Display for AuditOwnerUnresolved {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoPrincipal => f.write_str("the call carried no principal"),
-            Self::NoScopedPool => {
-                f.write_str("the process has no ScopedPool to read the principal's group on")
-            }
-            Self::NoLivePersonalGroup => f.write_str(
-                "the principal holds no live membership of its personal group (never \
-                 provisioned, or revoked); a recall does not provision one",
-            ),
-            Self::Lookup(e) => write!(f, "the principal's personal group could not be read: {e}"),
-        }
-    }
-}
-
-/// The group that will own a recall audit row: **the request principal's**
-/// personal group — READ, never minted.
-///
-/// `principal` is [`Viewer::principal`](epigraph_db::Viewer::principal), not
-/// `EpiGraphMcpFull::agent_id`, and the distinction is the security property.
-/// `agent_id` resolves the agent for the *signer's public key* — one agent per
-/// process — while `get_recall_events` filters with the viewer built from the
-/// *per-request* `AuthContext`. On stdio the two are the same value. On the
-/// HTTP transport they are not, and owning the row from the process identity
-/// would both misattribute it and suppress it from the agent that authored it.
-///
-/// # Why it no longer calls `personal_group_of_pool` (#493)
-///
-/// That helper is read-first-then-MINT, and its read ran on the UNSTAMPED pool,
-/// where `groups_tenancy` hides every group from an `epigraph_app` connection.
-/// So on every recall the read reported "no group", and the mint —
-/// `epigraph_ensure_personal_group`, whose migration-077 body is `ON CONFLICT
-/// … DO UPDATE SET revoked_at = NULL, role = 'admin'` — revived a revoked
-/// principal's personal membership as admin. A recall is a read; it has no
-/// standing to change anyone's membership, so it now never provisions at all.
-///
-/// The read runs on a transaction stamped from the principal's OWN viewer (the
-/// `system_agent_write_authority` pattern), where the personal group is visible
-/// iff the principal holds a live membership of it. Liveness is then checked a
-/// second time against the viewer's group set, which `Viewer::resolve` read
-/// through the `epigraph_live_memberships` definer. The second check is what
-/// makes the answer independent of the connection's role: on a BYPASSRLS
-/// connection the group row reads back whether or not the membership is live,
-/// and "visible" alone would own a revoked principal's audit row by the group
-/// it was revoked from.
-///
-/// # Errors
-/// [`AuditOwnerUnresolved`] — see that type: every variant means drop the row.
-///
-/// # Returns the stamped transaction too
-///
-/// Alongside the group, the open transaction the read ran on, stamped from the
-/// principal's own viewer, so that [`write_recall_audit`] inserts the audit row
-/// on it (see that function for why the insert cannot run on the pool). A
-/// caller that only wants the group drops it, which rolls the read back.
-pub(crate) async fn recall_audit_owner_group(
-    scoped: Option<&epigraph_db::ScopedPool>,
-    principal: Option<Uuid>,
-) -> Result<(Uuid, epigraph_db::ScopedTx<'_>), AuditOwnerUnresolved> {
-    let principal = principal.ok_or(AuditOwnerUnresolved::NoPrincipal)?;
-    let scoped = scoped.ok_or(AuditOwnerUnresolved::NoScopedPool)?;
-    let viewer = epigraph_db::Viewer::resolve(scoped.inner(), principal)
-        .await
-        .map_err(AuditOwnerUnresolved::Lookup)?;
-    let mut tx = scoped
-        .begin_as(&viewer)
-        .await
-        .map_err(AuditOwnerUnresolved::Lookup)?;
-    let group =
-        epigraph_db::GroupMembershipRepository::visible_personal_group_conn(&mut tx, principal)
-            .await
-            .map_err(AuditOwnerUnresolved::Lookup)?;
-    match group {
-        Some(g) if viewer.group_bind().is_some_and(|live| live.contains(&g)) => Ok((g, tx)),
-        _ => Err(AuditOwnerUnresolved::NoLivePersonalGroup),
-    }
-}
-
-/// Why a recall audit row was not written. Either way the recall is served.
-#[derive(Debug)]
-pub(crate) enum RecallAuditNotWritten {
-    /// No owner could be resolved: the row is DROPPED, never widened.
-    Unresolved(AuditOwnerUnresolved),
-    /// The owner resolved and the insert (or its commit) failed.
-    Write(epigraph_db::DbError),
-}
-
-/// Write one recall audit row: resolve the owner group AND insert the row on
-/// ONE transaction stamped from the request principal's own viewer, then
-/// commit. Shared by both MCP recall surfaces.
-///
-/// # Why on the stamped transaction (batch F review)
-///
-/// The insert used to run on the UNSTAMPED pool
-/// (`RecallEventRepository::log(&pool, …)`), and `recall_events_tenancy`'s
-/// WITH CHECK is `epigraph_bypass() OR epigraph_definer_bypass() OR
-/// (epigraph_principal_id() IS NOT NULL AND agent_id =
-/// epigraph_principal_id())`. As `epigraph_app` that is false on an unstamped
-/// connection, so EVERY audit row was refused. The review measured this on the
-/// e2e harness, configs A and B: the server log showed "new row violates
-/// row-level security policy for table \"recall_events\"", and the
-/// `recall_events` count was 0. The owner is already resolved on a
-/// transaction stamped with principal = the row's `agent_id`. Writing there
-/// satisfies the policy by construction, and the owner decision and the write
-/// see one snapshot.
-///
-/// `build` receives the resolved owner group and returns the event.
-pub(crate) async fn write_recall_audit(
-    scoped: Option<&epigraph_db::ScopedPool>,
-    principal: Option<Uuid>,
-    build: impl FnOnce(Uuid) -> epigraph_db::NewRecallEvent,
-) -> Result<Uuid, RecallAuditNotWritten> {
-    let (group, mut tx) = recall_audit_owner_group(scoped, principal)
-        .await
-        .map_err(RecallAuditNotWritten::Unresolved)?;
-    let id = epigraph_db::RecallEventRepository::log(&mut *tx, build(group))
-        .await
-        .map_err(RecallAuditNotWritten::Write)?;
-    tx.commit().await.map_err(RecallAuditNotWritten::Write)?;
-    Ok(id)
-}
+// The audit write moved with the recall core (backlog 6c79d2df); both recall
+// surfaces still write through the one helper.
+use epigraph_service::recall::{write_recall_audit, RecallAuditNotWritten};
 
 /// Spawn the fire-and-forget recall audit write (backlog 8cbffa0e).
 ///
@@ -3078,8 +2924,8 @@ pub mod __test_only {
 /// attribute out — a mention inside a doc comment IS the first match.
 #[cfg(test)]
 mod tests {
-    use super::{recall_audit_owner_group, AuditOwnerUnresolved};
     use epigraph_db::{AgentRepository, GroupMembershipRepository, GroupRepository, ScopedPool};
+    use epigraph_service::recall::{recall_audit_owner_group, AuditOwnerUnresolved};
     use sqlx::PgPool;
     use uuid::Uuid;
 

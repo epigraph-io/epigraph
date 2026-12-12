@@ -396,13 +396,18 @@ struct ViewerFn {
 // `ingest.rs`: `tools::ingestion`'s twin cores (backlog 22c9321e);
 // `claims_read.rs` and `key_binding.rs`: `tools::claims`' twin cores and the
 // signature binder `verify_claim_report` runs, and `alternative_sets.rs`:
-// `tools::alternative_sets`' core (backlog 36c354e5).
+// `tools::alternative_sets`' core (backlog 36c354e5); `recall.rs`, `lens.rs`
+// and `themes.rs`: `tools::memory`'s recall core with the audit write, the
+// read-lens checks and the theme selector it runs (backlog 6c79d2df).
 const MOVED_TOOL_MODULES: &[&str] = &[
     "ds_auto.rs",
     "ingest.rs",
     "claims_read.rs",
     "key_binding.rs",
     "alternative_sets.rs",
+    "recall.rs",
+    "lens.rs",
+    "themes.rs",
 ];
 
 fn moved_tool_files() -> Vec<(String, String)> {
@@ -1629,14 +1634,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::resolve_claim_visibility",
         ],
     ),
-    // audit: `recall::write_recall_audit`, handed `server.scoped`: the
-    // caller's own recall event, written on a transaction stamped as the
-    // caller (`principal`), which resolves only the caller's owner group.
-    (
-        "memory.rs",
-        "recall_post_embed",
-        &["recall::write_recall_audit"],
-    ),
+    // (`recall_post_embed` moved to `epigraph_service::recall` (6c79d2df);
+    // its audit write, `write_recall_audit`, is now handed the host's
+    // `audit_scoped()` handle rather than `server.scoped`, and is reviewed
+    // under `recall_audit_owner_group` below.)
     // write: `EvidenceRepository::create_with_source_url` (the caller's corroborating evidence
     // on the matched claim), `claim_helper::emit_verb_edge_best_effort` (its AUTHORED edge), both
     // on the author-stamped transaction, after the claim's tenancy was read through the viewer
@@ -1705,7 +1706,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // stamped: `GroupMembershipRepository::visible_personal_group_conn`; resolves:
     // `Viewer::resolve`.
     (
-        "recall.rs",
+        "epigraph-service/src/recall.rs",
         "recall_audit_owner_group",
         &[
             "GroupMembershipRepository::visible_personal_group_conn",
@@ -2326,7 +2327,7 @@ fn the_per_call_scanner_sees_the_whole_tool_viewer_surface() {
         // The ten-statement enrichment read this file was written for.
         ("recall.rs", "fetch_batched_context"),
         // A viewer resolved in the body (`Viewer::resolve`), not a parameter.
-        ("recall.rs", "recall_audit_owner_group"),
+        ("epigraph-service/src/recall.rs", "recall_audit_owner_group"),
         ("workflow_authority.rs", "stdio_workflow_authority"),
         // A viewer destructured from a struct (`let UnitContext { server,
         // viewer, .. } = *ctx;`), not a parameter.
