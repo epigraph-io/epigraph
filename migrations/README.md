@@ -6907,6 +6907,21 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/415-undo.sql` (roll the binary back first: it reads both columns).
   **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the triggers).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **416**: `relation_registry` (backlog 0bd0d926, partial). Adds `public.relation_registry`, the SQL
+  mirror of `epigraph_core::relation_registry::REGISTRY`: per edge relationship, its endpoint entity
+  types (`domain_types`, `range_types`; NULL = not yet constrained), `moves_belief`, `prov_term`,
+  `verb_event` and `enforced_on_write`. Seeded with 12 rows: the seven epistemic relations (move
+  belief, unconstrained endpoints) and the structural verbs `generated`, `used`, `based_on`,
+  `associated_with` and `tests_hypothesis` (belief-neutral; `used` and `based_on` are enforced on
+  write by `POST /api/v1/edges`). Two CHECKs: a verb never moves belief, and an enforced relation
+  names both endpoint sets. The application role has SELECT only (077's default DML is revoked);
+  the table has no tenancy columns and is outside 069's coverage. No function, trigger or policy.
+  Pinned by `epigraph-db/tests/relation_registry_416.rs` (the table equals the Rust registry, every
+  named type is in `entity_types`, `moves_belief` agrees with 386's
+  `epigraph_relationship_moves_belief`, no belief-neutral relation mints a factor in
+  `edge_to_factor_type`, the app role's privileges) and `app_role_table_lockdown.rs` (`NO_WRITE`).
+  Undo: `docs/runbooks/416-undo.sql` (no binary reads the table; drop it in any order).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
