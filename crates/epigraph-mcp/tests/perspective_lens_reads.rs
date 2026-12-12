@@ -293,6 +293,7 @@ async fn get_claim_lens_diverges_by_perspective_and_is_absent_without_lens(pool:
             claim_id: fx.claim_id.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await
@@ -311,6 +312,7 @@ async fn get_claim_lens_diverges_by_perspective_and_is_absent_without_lens(pool:
             claim_id: fx.claim_id.to_string(),
             frame_id: Some(fx.frame_id.to_string()),
             perspective_id: Some(fx.skeptic_id.to_string()),
+            viewer_lens: None,
         },
     )
     .await
@@ -335,6 +337,7 @@ async fn get_claim_lens_diverges_by_perspective_and_is_absent_without_lens(pool:
             claim_id: fx.claim_id.to_string(),
             frame_id: Some(fx.frame_id.to_string()),
             perspective_id: Some(fx.believer_id.to_string()),
+            viewer_lens: None,
         },
     )
     .await
@@ -373,6 +376,7 @@ async fn get_belief_lens_diverges_and_preserves_global(pool: PgPool) {
             claim_id: fx.claim_id.to_string(),
             frame_id: Some(fx.frame_id.to_string()),
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await
@@ -392,6 +396,7 @@ async fn get_belief_lens_diverges_and_preserves_global(pool: PgPool) {
             claim_id: fx.claim_id.to_string(),
             frame_id: Some(fx.frame_id.to_string()),
             perspective_id: Some(fx.skeptic_id.to_string()),
+            viewer_lens: None,
         },
     )
     .await
@@ -418,6 +423,7 @@ async fn get_belief_lens_diverges_and_preserves_global(pool: PgPool) {
             claim_id: fx.claim_id.to_string(),
             frame_id: Some(fx.frame_id.to_string()),
             perspective_id: Some(fx.believer_id.to_string()),
+            viewer_lens: None,
         },
     )
     .await
@@ -530,6 +536,7 @@ async fn unmapped_perspective_lens_equals_global(pool: PgPool) {
                 claim_id: fx.claim_id.to_string(),
                 frame_id: Some(fx.frame_id.to_string()),
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
         .await
@@ -546,6 +553,7 @@ async fn unmapped_perspective_lens_equals_global(pool: PgPool) {
                 claim_id: fx.claim_id.to_string(),
                 frame_id: Some(fx.frame_id.to_string()),
                 perspective_id: Some(plain_persp.id.to_string()),
+                viewer_lens: None,
             },
         )
         .await
@@ -576,6 +584,7 @@ async fn lens_validation_rejects_only_one_of_and_unknown_ids(pool: PgPool) {
             claim_id: fx.claim_id.to_string(),
             frame_id: Some(fx.frame_id.to_string()),
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await;
@@ -589,6 +598,7 @@ async fn lens_validation_rejects_only_one_of_and_unknown_ids(pool: PgPool) {
             claim_id: fx.claim_id.to_string(),
             frame_id: None,
             perspective_id: Some(fx.skeptic_id.to_string()),
+            viewer_lens: None,
         },
     )
     .await;
@@ -603,6 +613,7 @@ async fn lens_validation_rejects_only_one_of_and_unknown_ids(pool: PgPool) {
             claim_id: fx.claim_id.to_string(),
             frame_id: Some(fx.frame_id.to_string()),
             perspective_id: Some(Uuid::new_v4().to_string()),
+            viewer_lens: None,
         },
     )
     .await;
@@ -619,6 +630,7 @@ async fn lens_validation_rejects_only_one_of_and_unknown_ids(pool: PgPool) {
             claim_id: fx.claim_id.to_string(),
             frame_id: Some(Uuid::new_v4().to_string()),
             perspective_id: Some(fx.skeptic_id.to_string()),
+            viewer_lens: None,
         },
     )
     .await;
@@ -632,6 +644,7 @@ async fn lens_validation_rejects_only_one_of_and_unknown_ids(pool: PgPool) {
             claim_id: fx.claim_id.to_string(),
             frame_id: None,
             perspective_id: Some(fx.skeptic_id.to_string()),
+            viewer_lens: None,
         },
     )
     .await;

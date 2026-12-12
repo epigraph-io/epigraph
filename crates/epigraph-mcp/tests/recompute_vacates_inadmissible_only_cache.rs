@@ -386,6 +386,7 @@ async fn recompute_beliefs_vacates_a_claim_whose_every_bba_is_inadmissible(pool:
                 claim_id: claim.to_string(),
                 frame_id: None,
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
         .await
@@ -414,6 +415,7 @@ async fn recompute_beliefs_vacates_a_claim_whose_every_bba_is_inadmissible(pool:
                 claim_id: claim.to_string(),
                 frame_id: None,
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
         .await
@@ -602,6 +604,7 @@ async fn recompute_beliefs_drops_the_hidden_folds_verdict_when_the_cache_moves(p
                 claim_id: claim.to_string(),
                 frame_id: None,
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
         .await

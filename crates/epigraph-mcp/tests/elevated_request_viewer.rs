@@ -362,6 +362,7 @@ async fn an_elevated_read_is_served_and_its_recall_audit_lands(pool: PgPool) {
             claim_id: mine.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await
@@ -425,6 +426,7 @@ async fn mcp_reads_are_widened_by_the_arms_once_they_are_stamped(pool: PgPool) {
                 claim_id: id.to_string(),
                 frame_id: None,
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
     };
@@ -448,6 +450,7 @@ async fn mcp_reads_are_widened_by_the_arms_once_they_are_stamped(pool: PgPool) {
             claim_id: theirs.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await;

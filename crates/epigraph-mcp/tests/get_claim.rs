@@ -37,6 +37,7 @@ async fn get_claim_returns_labels_and_retirement_state(pool: PgPool) {
             claim_id: open_id.as_uuid().to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await
@@ -65,6 +66,7 @@ async fn get_claim_returns_labels_and_retirement_state(pool: PgPool) {
             claim_id: superseded_id.as_uuid().to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await
@@ -122,6 +124,7 @@ async fn get_claim_hides_private_content_from_strangers(pool: PgPool) {
                 claim_id: claim_id.as_uuid().to_string(),
                 frame_id: None,
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
         .await
@@ -161,6 +164,7 @@ async fn get_claim_hides_private_content_from_strangers(pool: PgPool) {
             claim_id: claim_id.as_uuid().to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await;

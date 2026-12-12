@@ -227,6 +227,7 @@ async fn authored_by_block(server: &EpiGraphMcpFull, pool: &PgPool, claim: Uuid)
             claim_id: claim.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await

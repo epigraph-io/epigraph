@@ -1273,6 +1273,10 @@ pub async fn get_claim(
         params.frame_id.as_deref(),
         params.perspective_id.as_deref(),
     )?;
+    let viewer_lens = crate::tools::lens::wants_viewer_lens(
+        params.viewer_lens,
+        params.perspective_id.as_deref(),
+    )?;
     // The claim's own reads on ONE connection stamped with the caller's
     // viewer: on the plain pool row security admits public rows only, so a
     // member's own group-private claim would read as not found.
@@ -1367,6 +1371,11 @@ pub async fn get_claim(
                 perspective_id,
                 &interval,
             ))
+        }
+        // The caller's viewer lens (backlog c08ba5fa), on the same stamped
+        // read: folded for this caller, never stored.
+        None if viewer_lens => {
+            crate::tools::lens::viewer_lensed_belief(&mut read, viewer, id).await?
         }
         None => None,
     };

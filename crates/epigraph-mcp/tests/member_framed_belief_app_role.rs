@@ -89,6 +89,7 @@ async fn framed(
             claim_id: claim.to_string(),
             frame_id: Some(frame.to_string()),
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await

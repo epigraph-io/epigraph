@@ -148,6 +148,7 @@ async fn get_claim(
             claim_id: claim.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await
@@ -230,6 +231,7 @@ async fn a_framed_belief_reads_the_members_private_frame_and_bba(pool: PgPool) {
         claim_id: claim.to_string(),
         frame_id: Some(w.private_frame.to_string()),
         perspective_id: None,
+        viewer_lens: None,
     };
 
     let mine = tools::ds::get_belief(&server, &w.member, params(w.private_claim))
@@ -266,6 +268,7 @@ async fn a_framed_belief_reads_the_members_private_frame_and_bba(pool: PgPool) {
                 claim_id: w.public_claim.to_string(),
                 frame_id: None,
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
         .await

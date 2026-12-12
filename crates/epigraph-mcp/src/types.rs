@@ -483,9 +483,17 @@ pub struct GetClaimParams {
     )]
     #[serde(default)]
     pub perspective_id: Option<String>,
+
+    #[schemars(
+        description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
+                       including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
+                       Never stored. Cannot be combined with perspective_id."
+    )]
+    #[serde(default)]
+    pub viewer_lens: Option<bool>,
 }
 
-/// Additive per-claim belief computed under a `(frame, perspective)` lens.
+/// Additive per-claim belief computed under a read lens.
 ///
 /// Attached as an `Option<LensedBelief>` on the four context-delivery read
 /// tools (`recall`, `recall_with_context`, `get_claim`, `get_belief`) ONLY when
@@ -493,15 +501,28 @@ pub struct GetClaimParams {
 /// `#[serde(skip_serializing_if = "Option::is_none")]` on the field so a
 /// lens-free call is byte-identical to today (the key is omitted, never `null`).
 ///
-/// Source: `epigraph_engine::belief_query::get_perspective_belief` —
-/// recomputes the claim's belief on-read, re-discounting every stored BBA by
-/// the perspective's reliability maps. Order claims by `pignistic_prob` (BetP).
+/// `kind` names the lens:
+/// * `"perspective"`: `epigraph_engine::belief_query::get_perspective_belief`
+///   recomputes the claim's belief on-read, re-discounting every stored BBA
+///   by the perspective's reliability maps;
+/// * `"viewer"` (`get_claim` and `get_belief` with `viewer_lens`; backlog
+///   c08ba5fa): `epigraph_engine::belief_query::viewer_lensed_belief_conn`
+///   folds on read every input the CALLER may read, on the frame the shared
+///   cache folds, including an input narrower than the claim (a co-owned
+///   edge) that the shared belief never folds. Never stored; no
+///   `perspective_id`.
+///
+/// Order claims by `pignistic_prob` (BetP).
 #[derive(Debug, Clone, Serialize)]
 pub struct LensedBelief {
-    /// Echoes the lens frame UUID.
+    /// Which lens computed this value: `"perspective"` or `"viewer"`.
+    pub kind: &'static str,
+    /// Echoes the lens frame UUID (for a viewer lens, the frame the shared
+    /// cache folds).
     pub frame_id: String,
-    /// Echoes the lens perspective UUID.
-    pub perspective_id: String,
+    /// Echoes the lens perspective UUID; absent for a viewer lens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perspective_id: Option<String>,
     /// Dempster-Shafer belief (lower probability bound) under the lens.
     pub belief: f64,
     /// Dempster-Shafer plausibility (upper probability bound) under the lens.
@@ -511,9 +532,14 @@ pub struct LensedBelief {
 }
 
 impl LensedBelief {
-    /// Build from a computed `BeliefInterval`, carrying only the three lens
-    /// fields (spec §5 names exactly frame_id, perspective_id, belief,
-    /// plausibility, pignistic_prob — not mass/source/framed).
+    /// The `kind` of a `(frame, perspective)` lens.
+    pub const PERSPECTIVE: &'static str = "perspective";
+    /// The `kind` of the caller's viewer lens.
+    pub const VIEWER: &'static str = "viewer";
+
+    /// Build a perspective lens from a computed `BeliefInterval`, carrying
+    /// only the lens fields (spec §5 names exactly frame_id, perspective_id,
+    /// belief, plausibility, pignistic_prob — not mass/source/framed).
     #[must_use]
     pub fn from_interval(
         frame_id: uuid::Uuid,
@@ -521,8 +547,20 @@ impl LensedBelief {
         interval: &epigraph_engine::BeliefInterval,
     ) -> Self {
         Self {
+            kind: Self::PERSPECTIVE,
+            perspective_id: Some(perspective_id.to_string()),
+            ..Self::viewer(frame_id, interval)
+        }
+    }
+
+    /// Build the caller's viewer lens: `interval` folded on `frame_id` (the
+    /// shared cache's frame) from the inputs the caller may read.
+    #[must_use]
+    pub fn viewer(frame_id: uuid::Uuid, interval: &epigraph_engine::BeliefInterval) -> Self {
+        Self {
+            kind: Self::VIEWER,
             frame_id: frame_id.to_string(),
-            perspective_id: perspective_id.to_string(),
+            perspective_id: None,
             belief: interval.belief,
             plausibility: interval.plausibility,
             pignistic_prob: interval.pignistic_prob,
@@ -1832,6 +1870,14 @@ pub struct GetBeliefParams {
     )]
     #[serde(default)]
     pub perspective_id: Option<String>,
+
+    #[schemars(
+        description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
+                       including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
+                       Never stored. Cannot be combined with perspective_id."
+    )]
+    #[serde(default)]
+    pub viewer_lens: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
