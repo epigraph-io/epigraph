@@ -11,7 +11,8 @@
 //! * a sealed or non-current claim takes no row (the guard), and a claim
 //!   retired or sealed with rows still present is refused at COMMIT;
 //! * the guard's claim lock makes a concurrent retirement wait for an
-//!   in-flight INSERT, so neither side commits blind;
+//!   in-flight INSERT, so neither side commits blind, and two re-embeds of one
+//!   (claim, space) beside an UPDATE of the claim queue instead of deadlocking;
 //! * a row carries its claim's tenancy, follows a re-own, and is hidden from a
 //!   session outside the owning group.
 //!
@@ -352,12 +353,125 @@ async fn an_in_flight_insert_makes_a_retirement_wait(pool: PgPool) {
         .bind(claim)
         .execute(&mut *retire)
         .await;
-    // Without the guard's share lock the retirement would proceed (the foreign
+    // Without the guard's claim lock the retirement would proceed (the foreign
     // key's KEY SHARE does not block it), and both transactions would commit
     // a retired claim with a vector.
     assert_eq!(sqlstate(&r).as_deref(), Some("55P03"), "{r:?}");
     retire.rollback().await.expect("rollback");
     writer.commit().await.expect("writer commits");
+}
+
+const UPSERT: &str = "INSERT INTO claim_embeddings (claim_id, space_id, vector) \
+                      VALUES ($1, $2, $3::vector) \
+                      ON CONFLICT (claim_id, space_id) DO UPDATE SET vector = EXCLUDED.vector";
+
+/// Two re-embeds of one (claim, space), the first of which then UPDATEs the
+/// claim row (a dual-write of `claims.embedding`). With a claim lock both
+/// writers can hold (FOR SHARE), B holds it while it waits on A's uncommitted
+/// primary-key entry, and A's UPDATE then waits on B: a deadlock (40P01).
+/// FOR NO KEY UPDATE (227's choice for the same shape) makes B wait in the
+/// guard until A commits, and B's upsert then replaces A's vector.
+/// Mutation: the claim lock back to FOR SHARE -> 40P01.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_re_embeds_beside_a_claim_update_queue_and_do_not_deadlock(pool: PgPool) {
+    use sqlx::Executor;
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "emb-dl").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "emb deadlock claim").await;
+
+    let mut a = pool.acquire().await.expect("acquire A");
+    a.execute("BEGIN").await.expect("begin A");
+    a.execute("SET LOCAL lock_timeout = '30s'")
+        .await
+        .expect("A lock_timeout");
+    sqlx::query(UPSERT)
+        .bind(claim)
+        .bind(SMALL)
+        .bind(vector(1536, 0.25))
+        .execute(&mut *a)
+        .await
+        .expect("A: the first re-embed");
+
+    let mut b = pool.acquire().await.expect("acquire B");
+    let b_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *b)
+        .await
+        .expect("B's pid");
+    let task = tokio::spawn(async move {
+        let run = async {
+            b.execute("BEGIN").await?;
+            b.execute("SET LOCAL lock_timeout = '30s'").await?;
+            sqlx::query(UPSERT)
+                .bind(claim)
+                .bind(SMALL)
+                .bind(vector(1536, 0.75))
+                .execute(&mut *b)
+                .await?;
+            b.execute("COMMIT").await?;
+            Ok::<(), sqlx::Error>(())
+        };
+        let out = run.await.map_err(|e| e.to_string());
+        if out.is_err() {
+            let _ = b.execute("ROLLBACK").await;
+        }
+        out
+    });
+
+    let mut waited = false;
+    for _ in 0..500 {
+        if task.is_finished() {
+            break;
+        }
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE pid = $1 AND wait_event_type = 'Lock')",
+        )
+        .bind(b_pid)
+        .fetch_one(&pool)
+        .await
+        .expect("read pg_stat_activity");
+        if blocked {
+            waited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        waited,
+        "CALIBRATION: the second re-embed waited on the first"
+    );
+
+    let first = async {
+        sqlx::query("UPDATE claims SET is_current = is_current WHERE id = $1")
+            .bind(claim)
+            .execute(&mut *a)
+            .await?;
+        a.execute("COMMIT").await?;
+        Ok::<(), sqlx::Error>(())
+    }
+    .await
+    .map_err(|e| e.to_string());
+    if first.is_err() {
+        let _ = a.execute("ROLLBACK").await;
+    }
+    let second = task.await.expect("B's task");
+    assert!(first.is_ok(), "A's claim UPDATE commits: {first:?}");
+    assert!(second.is_ok(), "B's re-embed commits: {second:?}");
+
+    assert_eq!(
+        rows_for(&pool, claim).await,
+        1,
+        "one row per (claim, space)"
+    );
+    let latest: bool = sqlx::query_scalar(
+        "SELECT vector = $2::vector FROM claim_embeddings WHERE claim_id = $1 AND space_id = $3",
+    )
+    .bind(claim)
+    .bind(vector(1536, 0.75))
+    .bind(SMALL)
+    .fetch_one(&pool)
+    .await
+    .expect("read the vector");
+    assert!(latest, "B's upsert, which committed second, holds the row");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

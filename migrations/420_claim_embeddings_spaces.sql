@@ -71,14 +71,32 @@
 -- An UPDATE that names none of the three columns (the tenancy triggers'
 -- re-own) does not fire the guard.
 --
--- The claim row and the space row are each locked FOR SHARE before they are
--- read. Without it a retirement or a seal that commits while this INSERT is
--- in flight is invisible to both sides: the INSERT read the claim as current,
--- and the retiring transaction's COMMIT-time check (section 4) cannot see the
--- uncommitted vector row. The share lock conflicts with the retiring or
--- sealing UPDATE of the claim row (the seal nulls the claim's vectors in the
--- same transaction), so whichever comes second waits for the first and then
--- reads its committed result. The same holds for retiring a space.
+-- LOCKS. The claim row is locked FOR NO KEY UPDATE, and the space row FOR
+-- SHARE, before they are read. Without a lock a retirement or a seal that
+-- commits while this INSERT is in flight is invisible to both sides: the
+-- INSERT read the claim as current, and the retiring transaction's
+-- COMMIT-time check (section 4) cannot see the uncommitted vector row. Both
+-- locks conflict with the retiring or sealing UPDATE of the row (the seal
+-- writes the claim row in the same transaction), so whichever comes second
+-- waits for the first and then reads its committed result.
+--
+-- WHY NOT FOR SHARE ON THE CLAIM (227's reason). Two writers of the SAME
+-- (claim, space) could both hold FOR SHARE: the second then waits on the
+-- first's uncommitted primary-key entry (a re-embed's `ON CONFLICT ... DO
+-- UPDATE`), and if the first then UPDATEs the claim row (a dual-write of
+-- `claims.embedding`), it waits on the second's share lock: a deadlock.
+-- FOR NO KEY UPDATE is the lock that UPDATE takes anyway, so the second
+-- writer waits in this guard until the first commits. It still does not
+-- conflict with the KEY SHARE a foreign-key check takes. The cost: writers
+-- of one claim serialize, and a writer that locks several claims in one
+-- transaction must take them in `claim_id` order, as the privatization seal
+-- does, or two such writers can deadlock each other.
+--
+-- WHY FOR SHARE ON THE SPACE. Every vector of a space locks the same space
+-- row, so FOR NO KEY UPDATE there would serialize every writer of the space,
+-- across all claims. Only a retirement UPDATEs a space row (a maintenance
+-- act, never inside a writer's transaction), so the share lock cannot build
+-- the cycle above.
 --
 -- SECURITY DEFINER for 212's reason: `claim_encryption` and `claims` are
 -- FORCEd, and an INVOKER body would read them through the writing session's
@@ -289,7 +307,7 @@ DECLARE cur boolean; dim integer; retired timestamptz;
 BEGIN
     SELECT c.is_current INTO cur
       FROM public.claims c WHERE c.id = NEW.claim_id
-       FOR SHARE;
+       FOR NO KEY UPDATE;
     IF FOUND THEN
         IF EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = NEW.claim_id) THEN
             RAISE EXCEPTION 'epigraph embeddings: claim % is SEALED and cannot carry an '

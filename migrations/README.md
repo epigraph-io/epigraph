@@ -6919,7 +6919,9 @@ the commit that closes it. No block is open.
   (`(vector::vector(1536)) vector_cosine_ops WHERE space_id = <its id>`: a reader repeats the cast
   and predicate). A row guard (`epigraph_claim_embedding_guard`, definer) refuses a row for a
   sealed claim (42501), a non-current claim, a retired space or a vector of another dimension
-  (23514), and holds the claim row `FOR SHARE` so a concurrent retirement waits. Two DEFERRABLE
+  (23514), and holds the claim row `FOR NO KEY UPDATE` (227's lock: a concurrent retirement waits,
+  and two re-embeds of one claim beside an UPDATE of it queue instead of deadlocking; a writer
+  that locks several claims takes them in `claim_id` order) and the space row `FOR SHARE`. Two DEFERRABLE
   INITIALLY DEFERRED constraint triggers refuse a COMMIT that retires (`claims.is_current` to
   false) or seals (`claim_encryption` insert) a claim that still has rows: fail-closed until the
   retirement and seal paths delete them. Tier-A tenancy: the claim's tenancy is stamped on insert
