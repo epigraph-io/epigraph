@@ -124,10 +124,12 @@ pub struct EpiGraphMcpFull {
     /// behind a short cache (elevation plan EL-10); shared by every session
     /// the factory clones. [`Self::admin_scope_posture`].
     pub(crate) admin_scope_arming: Arc<epigraph_db::AdminScopeArmingCache>,
-    /// The public origin the elevation ceremony page is served at (the API's
-    /// `EPIGRAPH_PUBLIC_BASE_URL`), for the URL `sudo` returns (elevation
-    /// plan EL-11). `None` in every constructor and unless `main` reads it:
-    /// with none, `sudo` refuses (it cannot name a page).
+    /// The deployment's public origin (the API's `EPIGRAPH_PUBLIC_BASE_URL`).
+    /// Two readers: the URL `sudo` returns for the elevation ceremony page
+    /// (elevation plan EL-11), and the base `export_provenance_prov_o` mints
+    /// its record IRIs under (`<base>/r/<kind>/<uuid>`). `None` in every
+    /// constructor and unless `main` reads it: with none, both refuse (they
+    /// cannot name a page or a record).
     pub(crate) public_base_url: Option<String>,
     /// The label-dedup tools' profile root, stdio pin and `max_claims` cap,
     /// read once at startup ([`Self::with_label_dedup_config`]). The default

@@ -53,7 +53,7 @@ pub const RECORD_KINDS: [&str; 3] = ["claim", "edge", "agent"];
 
 /// The deployment's public origin, under which an export mints its record
 /// IRIs (`<base>/r/<kind>/<uuid>`): an absolute `http(s)` URL with a host,
-/// no query and no fragment; a trailing `/` is dropped.
+/// no userinfo, no query and no fragment; a trailing `/` is dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordIriBase(String);
 
@@ -63,12 +63,20 @@ impl RecordIriBase {
     /// # Errors
     /// A message naming the value when it is not an absolute `http(s)` URL
     /// with a host, or carries a query, a fragment or a character an IRI
-    /// may not hold.
+    /// may not hold. A base with userinfo (`https://user:pass@host`) is
+    /// refused without naming the value: the base is minted into every
+    /// exported IRI, so a credential in it would ship in every export.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let base = raw.trim().trim_end_matches('/');
         let rest = base
             .strip_prefix("https://")
             .or_else(|| base.strip_prefix("http://"));
+        if rest.is_some_and(|r| r.split('/').next().is_some_and(|auth| auth.contains('@'))) {
+            return Err(
+                "a record IRI base must not carry userinfo (user:password@) in its authority"
+                    .to_string(),
+            );
+        }
         let well_formed = rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
             && !base.chars().any(|c| {
                 c.is_whitespace()
@@ -626,6 +634,24 @@ mod tests {
         ] {
             assert!(RecordIriBase::parse(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    /// The base is minted into every exported IRI, so userinfo in it would
+    /// ship a credential in every export; the refusal does not echo it.
+    #[test]
+    fn record_iri_base_rejects_userinfo_without_echoing_it() {
+        let pw = "not-a-real-pw";
+        for bad in [
+            format!("https://user:{pw}@graph.example"),
+            "http://user@graph.example:8080/epi".to_string(),
+            "https://@graph.example".to_string(),
+        ] {
+            let err = RecordIriBase::parse(&bad).expect_err(&bad);
+            assert!(err.contains("userinfo"), "{bad:?}: {err}");
+            assert!(!err.contains(pw), "{bad:?}: the refusal echoes it: {err}");
+        }
+        // An `@` after the authority is a path character, not userinfo.
+        assert!(RecordIriBase::parse("https://graph.example/@epi").is_ok());
     }
 
     /// The context is inline (a string `@context` is a remote load) and

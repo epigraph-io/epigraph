@@ -10,7 +10,7 @@
 
 use rmcp::model::*;
 
-use crate::errors::{internal_error, internal_error_text, invalid_params, parse_uuid, McpError};
+use crate::errors::{internal_error, internal_error_logged, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::ExportProvenanceProvOParams;
 
@@ -77,10 +77,14 @@ fn record_iri_base(server: &EpiGraphMcpFull) -> Result<RecordIriBase, McpError> 
             None,
         ));
     };
+    // The configured value stays in the server log: it is operator
+    // configuration, not the caller's to read.
     RecordIriBase::parse(base).map_err(|e| {
-        internal_error_text(format!(
-            "export_provenance_prov_o: EPIGRAPH_PUBLIC_BASE_URL is not a usable IRI base: {e}"
-        ))
+        internal_error_logged(
+            "export_provenance_prov_o: this server's EPIGRAPH_PUBLIC_BASE_URL is not a usable \
+             IRI base; the detail is in the server log",
+            e,
+        )
     })
 }
 
