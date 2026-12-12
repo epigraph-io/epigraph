@@ -5,8 +5,11 @@
 //! the recompute enqueue skip it in the database, and
 //! [`auto_wire_ds_for_edge_with`](crate::edge_factor::auto_wire_ds_for_edge_with)
 //! stores no edge-slot BBA for a candidate edge or for an edge out of a
-//! candidate claim. The verbs here are the ONE way a candidate joins the
-//! graph:
+//! candidate claim. The verbs here are the way a candidate should join the
+//! graph, because only they also wire it (the database does not enforce
+//! that: a writer that sets `candidate_state = 'committed'` with a plain
+//! UPDATE gets the factor and the recompute from 417's triggers but no
+//! edge-slot BBA, until a factor backfill rewire wires it):
 //!
 //! * [`commit_edges`]: the edges' state goes to `committed` (stamped with who
 //!   and when by the database), their factors are minted by 417's commit
@@ -23,6 +26,9 @@
 //! the decision and its wiring land together or not at all. Only rows the
 //! viewer may WRITE are decided (the repo spends the write marker); an id that
 //! is not a candidate the viewer can write is left alone and not reported.
+//! [`commit_claims`] wires only the out-edges the reviewer can READ: an
+//! out-edge in a group the reviewer cannot see is committed with its claim
+//! (it gets its factor) but is not wired until a factor backfill rewire.
 
 use std::collections::BTreeSet;
 
