@@ -63,7 +63,7 @@
 --       source claim, whose wiring stores edge-slot BBAs) queues the target
 --       then, through the UPDATE arm (`candidate_state` joins its change
 --       list) or 386's mass_functions trigger.
---     * 262's factor mint moves, verbatim, into
+--     * 262's factor mint moves (its code verbatim) into
 --       `epigraph_mint_edge_factor(public.edges)` plus one skip: the edge
 --       and both its claim endpoints must be committed.
 --       `auto_create_factor_from_edge()` keeps its FCT01 guard and calls it.
@@ -337,8 +337,8 @@ REVOKE EXECUTE ON FUNCTION public.epigraph_enqueue_belief_recompute_edges() FROM
 -- ===================================================================
 -- 4. NO FACTOR FROM A NON-COMMITTED EDGE OR ENDPOINT (262 moved)
 -- ===================================================================
--- 262's body, verbatim from the claim-type test down, with NEW read as
--- p_edge, plus the 417 skip. Callable only by its maintenance-owned callers.
+-- 262's code, verbatim from the claim-type test down, with NEW read as
+-- p_edge, plus the 417 skip; its one spec citation is stated as the rule. Callable only by its maintenance-owned callers.
 CREATE FUNCTION public.epigraph_mint_edge_factor(p_edge public.edges)
 RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER
@@ -355,9 +355,9 @@ BEGIN
         RETURN;
     END IF;
 
-    -- 262: a decomposition is not a BP coupling (atom-level belief SPEC
-    -- §6.2, D3): a compound is a query over its atoms, so no factor is
-    -- minted for a `decomposes_to` edge, in any spelling.
+    -- 262: a decomposition is not a BP coupling: a compound's belief is a
+    -- query over its atoms' beliefs, never a factor between them, so no
+    -- factor is minted for a `decomposes_to` edge, in any spelling.
     IF pg_catalog.lower(p_edge.relationship) = 'decomposes_to' THEN
         RETURN;
     END IF;
