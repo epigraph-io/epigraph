@@ -6907,6 +6907,33 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/415-undo.sql` (roll the binary back first: it reads both columns).
   **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the triggers).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **420**: `claim_embeddings_spaces` (backlog 19eebcc5, step 2 of the per-space vector store in
+  `docs/architecture/embedding-spaces.md`, option (a) of a5589fe9). Adds the registry
+  `embedding_spaces` (id, unique name, provider `openai|jina|local`, model, dimension,
+  `weights_hash` required exactly for a local provider, `retired_at`), seeded with the two spaces
+  the existing columns hold (`openai-3-small-1536` for `claims.embedding`, `openai-3-large-3072`
+  for `claims.embedding_3072`). A space is immutable except for one retirement (a BEFORE UPDATE
+  trigger, 55000); the application role reads it and cannot change it. Adds the store
+  `claim_embeddings(claim_id, space_id, vector)` (untyped `vector`, PK `(claim_id, space_id)`,
+  claim FK `ON DELETE CASCADE`, space FK `RESTRICT`) with a partial HNSW index for the 1536 space
+  (`(vector::vector(1536)) vector_cosine_ops WHERE space_id = <its id>`: a reader repeats the cast
+  and predicate). A row guard (`epigraph_claim_embedding_guard`, definer) refuses a row for a
+  sealed claim (42501), a non-current claim, a retired space or a vector of another dimension
+  (23514), and holds the claim row `FOR SHARE` so a concurrent retirement waits. Two DEFERRABLE
+  INITIALLY DEFERRED constraint triggers refuse a COMMIT that retires (`claims.is_current` to
+  false) or seals (`claim_encryption` insert) a claim that still has rows: fail-closed until the
+  retirement and seal paths delete them. Tier-A tenancy: the claim's tenancy is stamped on insert
+  (070's require/inherit triggers, owner-immutable, role-agent check), RLS ENABLEd and FORCEd with
+  the tenancy, owner-delete and 126 elevated-arm policies, a `tenancy_backfill_progress` row, and
+  405's `epigraph_propagate_tenancy()` re-stated with `claim_embeddings` in its derived list (a
+  re-own carries the rows). The API's boot check requires the two tenancy triggers once the row
+  guard exists. No writer or reader uses the store yet; the copy of the existing vectors,
+  dual-write and the readers are later steps. Pinned by
+  `epigraph-db/tests/claim_embeddings_migration_420.rs` and
+  `epigraph-api/tests/tenancy_trigger_boot_refusal.rs`. Undo: `docs/runbooks/420-undo.sql` (roll
+  the binary back first; refuses unless propagation holds 420's or 405's body; loses the store's
+  rows). **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT
+  to any deployed database.**
 
 ## `-- no-transaction` migrations
 

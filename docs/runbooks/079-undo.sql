@@ -168,7 +168,10 @@ DECLARE t text;
           'agent_identity_links',
           -- ---- packet-submit idempotency records (380) ------------------
           -- FORCEd by 380 at creation, same precedent and reason.
-          'submit_idempotency_records'];
+          'submit_idempotency_records',
+          -- ---- per-space claim vectors (420) -----------------------------
+          -- FORCEd by 420 at creation, same precedent and reason.
+          'claim_embeddings'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

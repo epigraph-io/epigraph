@@ -1983,13 +1983,20 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
     // 25 SINCE MIGRATION 368 (backlog 67befd57), arm (c)'s set unmoved:
     // `workflows_edges_inherit_tenancy` re-meets a workflow row's own edges
     // when the row changes its pair, by arm (d)'s edge rule.
+    // 26 SINCE MIGRATION 420 (backlog 19eebcc5): arm (c)'s set MOVED, by one
+    // new claim-derived table. `claim_embeddings_inherit_tenancy` stamps a
+    // claim's per-space vector row with the claim's pair at INSERT, and 420
+    // adds the table to arm (d)'s derived list, so a re-own carries the rows.
+    // The decision is D1's direction: the rows are the claim's own data and
+    // can only ever carry the claim's pair.
     assert_eq!(
         rows.len(),
-        25,
-        "expected 25 tenancy triggers — 3 named (claims_require_tenancy, \
+        26,
+        "expected 26 tenancy triggers — 3 named (claims_require_tenancy, \
          edges_tenancy, claims_propagate_tenancy) plus one \
          *_inherit_tenancy per claim-derived tier-A table (16 since migration 354 \
-         dropped the harvester tables, and 089's and 173's stamps with them), plus \
+         dropped the harvester tables, and 089's and 173's stamps with them; 17 \
+         since migration 420 added claim_embeddings), plus \
          migration 240's behavioral_executions_inherit_tenancy, \
          workflows_behavioral_executions_inherit_tenancy and \
          claims_behavioral_executions_inherit_tenancy, plus migration 363's \
@@ -2032,10 +2039,12 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
     // 32 -> 28 (backlog a6e3dba2): migration 354 drops the four harvester
     // tables that carried one (a claim-derived table, 074's fragments root,
     // 173's and 347's roots).
+    // 28 -> 29 (backlog 19eebcc5): migration 420's
+    // `claim_embeddings_require_tenancy`, a seventeenth claim-derived table.
     assert_eq!(
         pr16.len(),
-        28,
-        "expected 28: after migration 074, *_require_tenancy on claims, the 16 \
+        29,
+        "expected 29: after migration 074, *_require_tenancy on claims, the 17 \
          claim-derived tables and the 5 parentless roots migration 354 leaves, plus \
          claims_block_widening; migration 183 workflows_require_tenancy, migration \
          210 the three atlas_map_* triggers and migration 246 papers_require_tenancy. \
@@ -2373,6 +2382,7 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     "claim_cluster_membership",
     "claim_neighborhood_membership",
     "claim_signature_revocations",
+    "claim_embeddings",
     "frames",
     "contexts",
     "perspectives",
@@ -2626,12 +2636,15 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
     // tables (two of 062's, 173's two and 347's one).
     // 29 -> 30 (backlog 1b2a760b): migration 363 gives
     // `workflow_outcome_reports` (FORCEd since 221) both tenancy columns.
+    // 30 -> 31 (backlog 19eebcc5): migration 420 creates `claim_embeddings`
+    // with both tenancy columns and FORCEs it.
     assert_eq!(
         tier_a.len(),
-        30,
+        31,
         "migration 062's tier_a is 25 relations less the two harvester tables 354 drops, \
          183 adds workflows, 210 the three atlas_map_* tables, 240 \
-         behavioral_executions, 246 papers and 363 workflow_outcome_reports; got {}: \
+         behavioral_executions, 246 papers, 363 workflow_outcome_reports and 420 \
+         claim_embeddings; got {}: \
          {tier_a:?}",
         tier_a.len()
     );

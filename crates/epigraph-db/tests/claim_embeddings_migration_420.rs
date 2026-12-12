@@ -1,0 +1,496 @@
+//! Migration 420: the per-space vector store (backlog 19eebcc5; design note
+//! `docs/architecture/embedding-spaces.md`, backlog a5589fe9, option (a)).
+//!
+//! `embedding_spaces` registers a provider's model at one dimension, and
+//! `claim_embeddings` holds one vector per (claim, space). These tests pin the
+//! rules the vector columns keep today, carried over per space:
+//!
+//! * the two spaces today's columns hold are registered, with their dimensions;
+//! * a space is immutable except a one-time retirement;
+//! * a vector has its space's dimension, and a retired space takes none;
+//! * a sealed or non-current claim takes no row (the guard), and a claim
+//!   retired or sealed with rows still present is refused at COMMIT;
+//! * the guard's claim lock makes a concurrent retirement wait for an
+//!   in-flight INSERT, so neither side commits blind;
+//! * a row carries its claim's tenancy, follows a re-own, and is hidden from a
+//!   session outside the owning group.
+//!
+//! Every write runs on the harness superuser, which bypasses row security, so
+//! the triggers are the only thing that can refuse it. Each refusal is
+//! calibrated by an admitted sibling statement.
+//!
+//! Uses the non-macro `sqlx::query` forms so the offline `.sqlx/` cache is not
+//! extended.
+
+mod viewer_fixture;
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const SMALL: Uuid = uuid::uuid!("0d01ec9b-2228-46e1-a944-7325d8df81e0");
+const LARGE: Uuid = uuid::uuid!("3735b46e-f842-40d4-812a-5d3608054344");
+
+/// A pgvector literal of `dim` components, each `x`.
+fn vector(dim: usize, x: f32) -> String {
+    format!("[{}]", vec![x.to_string(); dim].join(","))
+}
+
+fn sqlstate<T: std::fmt::Debug>(r: &Result<T, sqlx::Error>) -> Option<String> {
+    match r {
+        Err(sqlx::Error::Database(e)) => e.code().map(|c| c.to_string()),
+        _ => None,
+    }
+}
+
+const INSERT: &str = "INSERT INTO claim_embeddings (claim_id, space_id, vector) \
+                      VALUES ($1, $2, $3::vector)";
+
+async fn embed<'e, E: sqlx::PgExecutor<'e>>(
+    ex: E,
+    claim: Uuid,
+    space: Uuid,
+    dim: usize,
+) -> Result<u64, sqlx::Error> {
+    sqlx::query(INSERT)
+        .bind(claim)
+        .bind(space)
+        .bind(vector(dim, 0.5))
+        .execute(ex)
+        .await
+        .map(|r| r.rows_affected())
+}
+
+async fn rows_for(pool: &PgPool, claim: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM claim_embeddings WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("count rows")
+}
+
+async fn seal(ex: &mut sqlx::PgConnection, claim: Uuid, group: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(&mut *ex)
+    .await?;
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, \
+                                       encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(&mut *ex)
+    .await
+    .map(|_| ())
+}
+
+async fn register_space(pool: &PgPool, name: &str, dim: i32) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash) \
+         VALUES (gen_random_uuid(), $1, 'local', 'test-model', $2, 'sha256:00') RETURNING id",
+    )
+    .bind(name)
+    .bind(dim)
+    .fetch_one(pool)
+    .await
+    .expect("register a space")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_existing_columns_are_registered_as_two_spaces(pool: PgPool) {
+    let spaces: Vec<(Uuid, String, String, String, i32, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, provider, model, dimension, weights_hash \
+           FROM embedding_spaces WHERE retired_at IS NULL ORDER BY dimension",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the registry");
+    assert_eq!(
+        spaces,
+        vec![
+            (
+                SMALL,
+                "openai-3-small-1536".into(),
+                "openai".into(),
+                "text-embedding-3-small".into(),
+                1536,
+                None
+            ),
+            (
+                LARGE,
+                "openai-3-large-3072".into(),
+                "openai".into(),
+                "text-embedding-3-large".into(),
+                3072,
+                None
+            ),
+        ]
+    );
+
+    // A local space without a weights hash, and an API space with one, are
+    // both refused: the hash is what makes a local space reproducible.
+    for (provider, hash) in [("local", None), ("openai", Some("sha256:00"))] {
+        let r = sqlx::query(
+            "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash) \
+             VALUES (gen_random_uuid(), $1, $2, 'm', 8, $3)",
+        )
+        .bind(format!("bad-{provider}"))
+        .bind(provider)
+        .bind(hash)
+        .execute(&pool)
+        .await;
+        assert_eq!(sqlstate(&r).as_deref(), Some("23514"), "{provider}: {r:?}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_space_is_immutable_except_a_one_time_retirement(pool: PgPool) {
+    let space = register_space(&pool, "local-immutable", 8).await;
+    for set in [
+        "dimension = 16",
+        "model = 'other-model'",
+        "weights_hash = 'sha256:ff'",
+        "name = 'renamed'",
+    ] {
+        let r = sqlx::query(&format!("UPDATE embedding_spaces SET {set} WHERE id = $1"))
+            .bind(space)
+            .execute(&pool)
+            .await;
+        assert_eq!(sqlstate(&r).as_deref(), Some("55000"), "{set}: {r:?}");
+    }
+    // CALIBRATION: retiring is the one admitted change.
+    sqlx::query("UPDATE embedding_spaces SET retired_at = now() WHERE id = $1")
+        .bind(space)
+        .execute(&pool)
+        .await
+        .expect("retire the space");
+    let r = sqlx::query("UPDATE embedding_spaces SET retired_at = NULL WHERE id = $1")
+        .bind(space)
+        .execute(&pool)
+        .await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("55000"), "un-retire: {r:?}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_vector_has_its_spaces_dimension(pool: PgPool) {
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "emb-dim").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "emb dim claim").await;
+
+    // The 3072 space first: it has no index, so only the guard can refuse a
+    // wrong dimension there. (In the 1536 space the partial index's cast would
+    // also refuse one, with pgvector's 22000; the guard answers first.)
+    let r = embed(&pool, claim, LARGE, 1536).await;
+    assert_eq!(
+        sqlstate(&r).as_deref(),
+        Some("23514"),
+        "1536 into 3072: {r:?}"
+    );
+    let r = embed(&pool, claim, SMALL, 3072).await;
+    assert_eq!(
+        sqlstate(&r).as_deref(),
+        Some("23514"),
+        "3072 into 1536: {r:?}"
+    );
+    // CALIBRATION: each space takes its own dimension.
+    assert_eq!(embed(&pool, claim, SMALL, 1536).await.expect("1536"), 1);
+    assert_eq!(embed(&pool, claim, LARGE, 3072).await.expect("3072"), 1);
+
+    // An UPDATE that swaps in a wrong-dimension vector is refused too.
+    let r = sqlx::query(
+        "UPDATE claim_embeddings SET vector = $3::vector WHERE claim_id = $1 AND space_id = $2",
+    )
+    .bind(claim)
+    .bind(SMALL)
+    .bind(vector(8, 0.5))
+    .execute(&pool)
+    .await;
+    assert_eq!(
+        sqlstate(&r).as_deref(),
+        Some("23514"),
+        "update to 8-d: {r:?}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_space_takes_no_new_vector(pool: PgPool) {
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "emb-ret-space").await;
+    let a = viewer_fixture::seed_public_claim(&pool, agent, "emb retired space a").await;
+    let b = viewer_fixture::seed_public_claim(&pool, agent, "emb retired space b").await;
+    let space = register_space(&pool, "local-retiring", 8).await;
+    assert_eq!(embed(&pool, a, space, 8).await.expect("live space"), 1);
+    sqlx::query("UPDATE embedding_spaces SET retired_at = now() WHERE id = $1")
+        .bind(space)
+        .execute(&pool)
+        .await
+        .expect("retire the space");
+    let r = embed(&pool, b, space, 8).await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("23514"), "{r:?}");
+    assert_eq!(rows_for(&pool, b).await, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_or_non_current_claim_takes_no_row(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-guard").await;
+    let open = viewer_fixture::seed_group_claim(&pool, agent, group, "emb open").await;
+    let sealed = viewer_fixture::seed_group_claim(&pool, agent, group, "emb sealed").await;
+    let retired = viewer_fixture::seed_group_claim(&pool, agent, group, "emb retired").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    seal(&mut conn, sealed, group).await.expect("seal");
+    drop(conn);
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(retired)
+        .execute(&pool)
+        .await
+        .expect("retire");
+
+    // CALIBRATION: the same statement lands on the open sibling.
+    assert_eq!(embed(&pool, open, SMALL, 1536).await.expect("open"), 1);
+    let r = embed(&pool, sealed, SMALL, 1536).await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("42501"), "sealed: {r:?}");
+    let r = embed(&pool, retired, SMALL, 1536).await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("23514"), "non-current: {r:?}");
+
+    // Moving an existing row onto a sealed claim is refused the same way.
+    let r = sqlx::query("UPDATE claim_embeddings SET claim_id = $2 WHERE claim_id = $1")
+        .bind(open)
+        .bind(sealed)
+        .execute(&pool)
+        .await;
+    assert_eq!(
+        sqlstate(&r).as_deref(),
+        Some("42501"),
+        "move to sealed: {r:?}"
+    );
+    assert_eq!(
+        rows_for(&pool, sealed).await + rows_for(&pool, retired).await,
+        0
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn retiring_a_claim_is_refused_at_commit_until_its_rows_are_deleted(pool: PgPool) {
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "emb-retire").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "emb retire claim").await;
+    embed(&pool, claim, SMALL, 1536).await.expect("embed");
+
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(claim)
+        .execute(&mut *tx)
+        .await
+        .expect("the statement itself is admitted; the check is deferred");
+    let r = tx.commit().await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("23514"), "{r:?}");
+    let current: bool = sqlx::query_scalar("SELECT is_current FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("read claim");
+    assert!(current, "the refused retirement rolled back");
+
+    // CALIBRATION: deleting the rows in the retiring transaction commits.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("DELETE FROM claim_embeddings WHERE claim_id = $1")
+        .bind(claim)
+        .execute(&mut *tx)
+        .await
+        .expect("delete rows");
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(claim)
+        .execute(&mut *tx)
+        .await
+        .expect("retire");
+    tx.commit()
+        .await
+        .expect("a retirement with no rows left commits");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sealing_a_claim_is_refused_at_commit_until_its_rows_are_deleted(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-seal").await;
+    let claim = viewer_fixture::seed_group_claim(&pool, agent, group, "emb seal claim").await;
+    embed(&pool, claim, SMALL, 1536).await.expect("embed");
+
+    let mut tx = pool.begin().await.expect("begin");
+    seal(&mut tx, claim, group)
+        .await
+        .expect("the INSERT is admitted; the check is deferred");
+    let r = tx.commit().await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("42501"), "{r:?}");
+
+    // CALIBRATION: deleting the rows in the sealing transaction commits.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("DELETE FROM claim_embeddings WHERE claim_id = $1")
+        .bind(claim)
+        .execute(&mut *tx)
+        .await
+        .expect("delete rows");
+    seal(&mut tx, claim, group).await.expect("seal");
+    tx.commit().await.expect("a seal with no rows left commits");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_in_flight_insert_makes_a_retirement_wait(pool: PgPool) {
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "emb-race").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "emb race claim").await;
+
+    let mut writer = pool.begin().await.expect("begin writer");
+    embed(&mut *writer, claim, SMALL, 1536)
+        .await
+        .expect("insert, uncommitted");
+
+    let mut retire = pool.begin().await.expect("begin retirement");
+    sqlx::query("SET LOCAL lock_timeout = '300ms'")
+        .execute(&mut *retire)
+        .await
+        .expect("lock_timeout");
+    let r = sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(claim)
+        .execute(&mut *retire)
+        .await;
+    // Without the guard's share lock the retirement would proceed (the foreign
+    // key's KEY SHARE does not block it), and both transactions would commit
+    // a retired claim with a vector.
+    assert_eq!(sqlstate(&r).as_deref(), Some("55P03"), "{r:?}");
+    retire.rollback().await.expect("rollback");
+    writer.commit().await.expect("writer commits");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_carries_its_claims_tenancy_and_follows_a_reown(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-ten").await;
+    let (_, other) = viewer_fixture::seed_agent_with_group(&pool, "emb-ten-other").await;
+    let private = viewer_fixture::seed_group_claim(&pool, agent, group, "emb ten group").await;
+    let public = viewer_fixture::seed_public_claim(&pool, agent, "emb ten public").await;
+    let world = viewer_fixture::world_group(&pool).await;
+
+    // Declared as public/world; the claim's pair wins.
+    sqlx::query(
+        "INSERT INTO claim_embeddings (claim_id, space_id, vector, owner_group_id, visibility) \
+         VALUES ($1, $2, $3::vector, $4, 'public')",
+    )
+    .bind(private)
+    .bind(SMALL)
+    .bind(vector(1536, 0.5))
+    .bind(world)
+    .execute(&pool)
+    .await
+    .expect("insert a declared row");
+    embed(&pool, public, SMALL, 1536).await.expect("public row");
+
+    let tenancy = |claim: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Uuid, String)>(
+                "SELECT owner_group_id, visibility::text FROM claim_embeddings \
+                  WHERE claim_id = $1",
+            )
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("read tenancy")
+        }
+    };
+    assert_eq!(tenancy(private).await, (group, "group".to_string()));
+
+    // A session in no group sees the public row and not the group one.
+    let app = viewer_fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let seen: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT claim_id FROM claim_embeddings WHERE claim_id = ANY($1) ORDER BY claim_id",
+    )
+    .bind(vec![private, public])
+    .fetch_all(&app)
+    .await
+    .expect("read as the app role");
+    assert_eq!(seen, vec![public], "an outsider sees only the public row");
+
+    sqlx::query("UPDATE claims SET owner_group_id = $1 WHERE id = $2")
+        .bind(other)
+        .bind(private)
+        .execute(&pool)
+        .await
+        .expect("re-own the claim");
+    assert_eq!(tenancy(private).await, (other, "group".to_string()));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_app_role_reads_the_registry_and_cannot_change_it(pool: PgPool) {
+    let app = viewer_fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM embedding_spaces")
+        .fetch_one(&app)
+        .await
+        .expect("the app role reads the registry");
+    assert_eq!(n, 2);
+    for sql in [
+        "INSERT INTO embedding_spaces (id, name, provider, model, dimension) \
+         VALUES (gen_random_uuid(), 'app-space', 'openai', 'm', 8)",
+        "UPDATE embedding_spaces SET retired_at = now()",
+        "DELETE FROM embedding_spaces",
+    ] {
+        let r = sqlx::query(sql).execute(&app).await;
+        assert_eq!(sqlstate(&r).as_deref(), Some("42501"), "{sql}: {r:?}");
+    }
+}
+
+/// `docs/runbooks/420-undo.sql` takes everything 420 added back out, puts
+/// 405's propagation body back byte for byte, and a second run changes
+/// nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_undo_runbook_takes_420_back_out(pool: PgPool) {
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/420-undo.sql"),
+    )
+    .expect("420-undo.sql");
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "emb-undo").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "emb undo claim").await;
+    embed(&pool, claim, SMALL, 1536)
+        .await
+        .expect("a row to lose");
+
+    for run in 1..=2 {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("undo run {run}: {e}"));
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM pg_class \
+                      WHERE relname IN ('claim_embeddings', 'embedding_spaces') \
+                        AND relnamespace = 'public'::regnamespace) \
+                  + (SELECT count(*) FROM pg_proc \
+                      WHERE proname IN ('epigraph_claim_embedding_guard', \
+                                        'epigraph_retired_claim_has_no_embeddings', \
+                                        'epigraph_sealed_claim_has_no_embeddings', \
+                                        'epigraph_embedding_space_immutable')) \
+                  + (SELECT count(*) FROM pg_trigger \
+                      WHERE tgname IN ('claims_retire_needs_no_embeddings', \
+                                       'claim_encryption_seal_needs_no_embeddings')) \
+                  + (SELECT count(*) FROM tenancy_backfill_progress \
+                      WHERE entity = 'claim_embeddings')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count what 420 added");
+        assert_eq!(left, 0, "run {run}: 420's objects remain");
+        let prop: String = sqlx::query_scalar(
+            "SELECT md5(prosrc) FROM pg_proc \
+              WHERE oid = 'public.epigraph_propagate_tenancy()'::regprocedure",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("propagation body");
+        assert_eq!(
+            prop, "b9fb73c524f1b5f8a0618b6ed70a96e3",
+            "run {run}: 405's body"
+        );
+    }
+    // The claim still retires: the propagation and its callers work below 420.
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(claim)
+        .execute(&pool)
+        .await
+        .expect("retire below 420");
+}
