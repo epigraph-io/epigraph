@@ -11,6 +11,19 @@
 //! | `POST /api/v1/admin/agents/:id/identity-links` (in `routes::agents`) | `link_agent_identity` |
 //! | `DELETE /api/v1/admin/agents/:id/identity-links/:link_id` (in `routes::agents`) | `unlink_agent_identity` |
 //! | `GET /api/v1/claims/:id/compare-methods?frame_id=&hypothesis_index=&perspective_id=` | `compare_methods` |
+//! | `POST /api/v1/recall` | `recall` |
+//!
+//! # `/api/v1/recall` is not `/search/semantic`
+//!
+//! `POST /api/v1/recall` is the agent-parity surface: it takes the tool's
+//! `RecallParams` and returns the tool's envelope, computed by the one core
+//! both call (`epigraph_service::recall::recall_post_embed`, backlog
+//! 6c79d2df, 371a91aa). `POST /api/v1/search/semantic` is a DIFFERENT
+//! operation (the Explorer spec, section 8.3): vector-distance filtering and
+//! theme-diverse retrieval, with no belief threshold and no perspective lens.
+//! Neither is a skin of the other, and neither should be "fixed" to look like
+//! the other; a client that wants what an agent gets from MCP `recall` calls
+//! `/api/v1/recall`.
 //!
 //! # One implementation, two surfaces
 //!
@@ -50,6 +63,15 @@
 //! both cases. So does `compare_methods` (its engine error
 //! `CompareRulesError::ClaimNotFound`).
 //!
+//! `recall` is the one twin whose core takes no connection: it opens its own
+//! stamped read, and writes its audit row detached, through the
+//! [`RecallHost`] this module implements for [`AppState`]
+//! (`routes::open_scoped_read`, the state's `ScopedPool`, `tokio::spawn`).
+//! Its query embedding is the route's: the configured embedding service's
+//! `generate_query`, at 1536 dimensions only, and no dense leg at all (never
+//! the mock vector) when there is no such service or it fails, as the tool
+//! degrades to its lexical leg when its embedder fails.
+//!
 //! The module is `#[cfg(feature = "db")]` as a whole and registered only in
 //! the db router, so it needs no `cfg(not(db))` stub.
 
@@ -75,6 +97,7 @@ use epigraph_service::errors::{HttpClass, ServiceError};
 use epigraph_service::ingest::{
     CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, StructureSourceParams,
 };
+use epigraph_service::recall::{RecallEnvelope, RecallHost, RecallParams};
 
 /// Every twin here: its route, and the MCP tool it answers for. Each tool's
 /// `scope_map` entry must be the scope its route checks: `claims:read`
@@ -110,6 +133,8 @@ pub const TWINS: &[(&str, &str)] = &[
     // Backlog 171acd37: the combination-rule comparison, on the engine
     // function the tool calls.
     ("GET /api/v1/claims/:id/compare-methods", "compare_methods"),
+    // Backlog 371a91aa: recall, on the core the tool calls (6c79d2df).
+    ("POST /api/v1/recall", "recall"),
 ];
 
 /// The scope every twin requires: its tool's
@@ -310,6 +335,92 @@ pub async fn compare_methods(
     .map_err(from_compare)?;
     super::finish_scoped_read(read, "compare_methods").await?;
     Ok(Json(comparison))
+}
+
+/// What the HTTP front end lends the recall core: the viewer-stamped read
+/// every twin uses, the state's `ScopedPool` for the audit row, and a plain
+/// detached task for that write (the request server has no tracked task set;
+/// a row lost to a shutdown is the best-effort audit's documented loss).
+impl RecallHost for AppState {
+    async fn read_as<'a>(
+        &'a self,
+        viewer: &'a epigraph_db::visibility::Viewer,
+        tool: &'static str,
+    ) -> Result<epigraph_db::ScopedRead<'a>, ServiceError> {
+        // `open_scoped_read` has already logged the cause under the handler's
+        // name; a 500's body is opaque whatever its text.
+        super::open_scoped_read(self, viewer, tool)
+            .await
+            .map_err(|e| ServiceError::Internal(e.to_string()))
+    }
+
+    fn audit_scoped(&self) -> Option<epigraph_db::ScopedPool> {
+        self.scoped.clone()
+    }
+
+    fn spawn_detached<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(future);
+    }
+}
+
+/// The dimension of the `claims.embedding` column recall's dense leg ranks.
+const RECALL_EMBEDDING_DIM: usize = 1536;
+
+/// The query embedding for `POST /api/v1/recall`, as the pgvector literal the
+/// core takes; `None` runs the lexical leg only.
+///
+/// Unlike `/search/semantic`, never the mock vector: a mock query vector
+/// would rank the dense leg by an order unrelated to the query, where the
+/// tool's answer without an embedder is the lexical leg alone.
+async fn recall_query_embedding(state: &AppState, query: &str) -> Option<String> {
+    let service = state.embedding_service()?;
+    if service.dimension() != RECALL_EMBEDDING_DIM {
+        tracing::warn!(
+            service_dim = service.dimension(),
+            target_dim = RECALL_EMBEDDING_DIM,
+            "recall: the embedding service's dimension is not the claims column's; lexical leg only"
+        );
+        return None;
+    }
+    match service.generate_query(query).await {
+        Ok(v) => Some(epigraph_db::pgvector_literal(&v)),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "recall: embedding service failed; lexical leg only"
+            );
+            None
+        }
+    }
+}
+
+/// `POST /api/v1/recall`: MCP `recall`. The body is the tool's
+/// `RecallParams`, the answer the tool's envelope, both from the core they
+/// share (`epigraph_service::recall::recall_post_embed`).
+///
+/// Errors map as every twin's do ([`from_service`]): the tool's
+/// `invalid_params` (a bad `since`, an unknown lens or theme, ...) is a 400
+/// with its text, anything else a 500 whose detail is logged.
+///
+/// One difference from the tool, the same as `structure_source`'s: a token
+/// carrying an elevation claim is refused 403 by the elevated-access layer,
+/// which refuses every non-GET route outside `ELEVATED_NON_GET_ALLOWLIST`.
+/// Recall reads, so the route is not on that list.
+pub async fn recall(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Json(params): Json<RecallParams>,
+) -> Result<Json<RecallEnvelope>, ApiError> {
+    require_claims_read(auth_ctx, "recall")?;
+    let pgvec = recall_query_embedding(&state, &params.query).await;
+    epigraph_service::recall::recall_post_embed(&state, &viewer, params, pgvec)
+        .await
+        .map(Json)
+        .map_err(from_service)
 }
 
 #[cfg(test)]

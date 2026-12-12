@@ -292,7 +292,7 @@ caller's viewer-stamped read, under the tool's `scope_map` scope; see
 | `verify_claim` | Routed: `GET /api/v1/claims/:id/verify` (an unreadable or missing claim is a 404) |
 | `suggest_alternative_sets` | Routed: `GET /api/v1/alternative-sets/suggestions` |
 | `get_provenance_chain` | Routed earlier: `GET /api/v1/claims/:id/provenance-chain` |
-| `recall` | Not here: tracked by its own backlog item (`a601168e`) |
+| `recall` | Routed: `POST /api/v1/recall` (backlog 371a91aa), on the core the tool calls (`epigraph_service::recall`, backlog 6c79d2df): the tool's parameters in, the tool's envelope out. It is the agent-parity surface and is NOT `/search/semantic` (section 8.3). As with `structure_source`, a token carrying an elevation claim is refused 403 by the elevated-access layer; recall reads, so the route is not on the write allowlist. The query embedding is the API's embedding service; with none (or on its failure) the route runs the lexical leg only, as the tool does without its embedder |
 | `get_recall_events` | Routed: `GET /api/v1/recall-events`, the caller's own rows only, no agent parameter (section 10) |
 | `memorize`, `update_with_evidence`, `consolidate_claims`, `ingest_document_inline`, `ingest_document_spine`, `resolve_backlog_item` | Open. These WRITE: the MCP tools sign with the MCP server's `AgentSigner` and resolve the author through `write_identity`, while `AppState` holds only the edge signer. Which key signs a claim authored over HTTP is a decision to take before they are routed |
 | `ingest_document` | Proposed: do not expose. It reads `file_path` from the serving process's own filesystem (under its working directory); over HTTP that is a read of the server's disk. `ingest_document_inline` is the HTTP-shaped form |
@@ -316,6 +316,12 @@ built on the API gets theme-diverse retrieval and no lenses. Same corpus, same
 pgvector index, two divergent retrieval features — and the divergence is
 invisible until someone tries to build both surfaces at once, which is what this
 spec does.
+
+Resolution (backlog 371a91aa): the two stay distinct operations. `/search/semantic`
+keeps its diversity semantics; the agent's operation is served to HTTP clients as
+`POST /api/v1/recall`, which calls the same service core as the MCP tool, so a
+client that wants what an agent gets uses that route, not a reshaped
+`/search/semantic`.
 
 `query_paper` is the same story in miniature: MCP returns the paper *with* its
 claims and a deliberate asserted-vs-labelled discrepancy probe that catches

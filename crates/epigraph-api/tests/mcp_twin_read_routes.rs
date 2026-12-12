@@ -1,7 +1,7 @@
 #![cfg(feature = "db")]
-//! The HTTP twins of six MCP read tools (backlog fff61b9e, Explorer spec
-//! 2026-09-15 section 8.2) answer exactly what the tool answers, for the same
-//! application-role viewer, and refuse what it refuses.
+//! The HTTP twins of seven MCP read tools (backlog fff61b9e, 371a91aa;
+//! Explorer spec 2026-09-15 section 8.2) answer exactly what the tool
+//! answers, for the same application-role viewer, and refuse what it refuses.
 //!
 //! | route | MCP tool |
 //! |---|---|
@@ -11,6 +11,7 @@
 //! | `GET /api/v1/claims/:id/verify` | `verify_claim` |
 //! | `GET /api/v1/alternative-sets/suggestions` | `suggest_alternative_sets` |
 //! | `GET /api/v1/claims/:id/compare-methods` | `compare_methods` |
+//! | `POST /api/v1/recall` | `recall` (backlog 371a91aa) |
 //!
 //! Both surfaces run on ONE `epigraph_app` `ScopedPool` (`SET SESSION
 //! AUTHORIZATION epigraph_app`, so row security is live) against the same
@@ -980,7 +981,12 @@ async fn every_twin_refuses_a_token_without_the_tools_scope(pool: PgPool) {
         "source": { "title": "Doc" },
         "format": "markdown",
     });
-    let routes: [(Method, String, Option<Value>); 6] = [
+    let routes: [(Method, String, Option<Value>); 7] = [
+        (
+            Method::POST,
+            "/api/v1/recall".to_string(),
+            Some(json!({ "query": "anything" })),
+        ),
         (
             Method::POST,
             "/api/v1/ingest/structure-source".to_string(),
@@ -1017,4 +1023,118 @@ async fn every_twin_refuses_a_token_without_the_tools_scope(pool: PgPool) {
         let (status, resp) = call(&router, method.clone(), &path, None, body).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}: {resp}");
     }
+}
+
+// ── recall ─────────────────────────────────────────────────────────────────
+
+/// The `(claim_id, belief_score)` of each recall hit, in rank order.
+fn recall_hits(who: &str, surface: &str, envelope: &Value) -> Vec<(String, Value)> {
+    envelope["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{who}/{surface}: a results array: {envelope}"))
+        .iter()
+        .map(|r| {
+            (
+                r["claim_id"].as_str().expect("claim_id").to_string(),
+                r["belief_score"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// Backlog 371a91aa: `POST /api/v1/recall` answers what MCP `recall` answers,
+/// for a member of the group that owns one private claim and a member of the
+/// group that owns another. Neither surface has a usable query embedder here,
+/// so both run the lexical leg; the comparison is the hit list (ids, rank
+/// order, belief scores and every other per-hit field), not the envelope,
+/// whose `recall_event_id` is fresh per call.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_twin_returns_the_tool_hits_and_hides_another_groups_claim(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (g_member, g) = fixture::seed_agent_with_group(&pool, "recall-g").await;
+    let (h_member, h) = fixture::seed_agent_with_group(&pool, "recall-h").await;
+    let public =
+        fixture::seed_public_claim(&pool, g_member, "quorvalium lattice, the public note").await;
+    let g_claim =
+        fixture::seed_group_claim(&pool, g_member, g, "quorvalium lattice, group G's note").await;
+    let h_claim =
+        fixture::seed_group_claim(&pool, h_member, h, "quorvalium lattice, group H's note").await;
+    let params = json!({ "query": "quorvalium lattice", "min_truth": 0.0, "limit": 10 });
+
+    for (who, agent, sees_g, sees_h) in [
+        ("G member", g_member, true, false),
+        ("H member (not in G)", h_member, false, true),
+    ] {
+        let viewer = mcp_viewer(&server, agent).await;
+        let tool = tools::memory::recall(
+            &server,
+            &viewer,
+            serde_json::from_value(params.clone()).unwrap(),
+        )
+        .await
+        .expect("recall");
+        let tool = tool_json(&tool);
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/api/v1/recall",
+            Some(&bearer(agent, &["claims:read"])),
+            Some(params.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{who}: {body}");
+
+        let route_hits = recall_hits(who, "route", &body);
+        assert_eq!(
+            route_hits,
+            recall_hits(who, "tool", &tool),
+            "{who}: the route and the tool return different ids or belief scores"
+        );
+        assert_eq!(
+            body["results"], tool["results"],
+            "{who}: the route and the tool disagree on a hit"
+        );
+
+        let ids: Vec<&str> = route_hits.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(
+            ids.contains(&public.to_string().as_str()),
+            "{who}: the public claim is recalled: {body}"
+        );
+        assert_eq!(
+            ids.contains(&g_claim.to_string().as_str()),
+            sees_g,
+            "{who}: G's private claim is recalled only for G: {body}"
+        );
+        assert_eq!(
+            ids.contains(&h_claim.to_string().as_str()),
+            sees_h,
+            "{who}: H's private claim is recalled only for H: {body}"
+        );
+    }
+}
+
+/// The tool's `invalid_params` is the route's 400, with the same text.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_twin_answers_the_tools_invalid_params_as_a_400(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "recall-bad").await;
+    let params = json!({ "query": "anything", "offset": 5, "include_workflows": true });
+
+    let viewer = mcp_viewer(&server, agent).await;
+    let err = tools::memory::recall(
+        &server,
+        &viewer,
+        serde_json::from_value(params.clone()).unwrap(),
+    )
+    .await
+    .expect_err("offset with include_workflows is refused");
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/api/v1/recall",
+        Some(&bearer(agent, &["claims:read"])),
+        Some(params),
+    )
+    .await;
+    assert_eq!(bad_request_message(status, &body), err.message);
 }
