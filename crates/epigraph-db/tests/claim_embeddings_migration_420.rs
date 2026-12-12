@@ -14,11 +14,14 @@
 //!   in-flight INSERT, so neither side commits blind, and two re-embeds of one
 //!   (claim, space) beside an UPDATE of the claim queue instead of deadlocking;
 //! * a row carries its claim's tenancy, follows a re-own, and is hidden from a
-//!   session outside the owning group.
+//!   session outside the owning group;
+//! * a writer outside the claim's owning group places no row, whatever owner
+//!   it declares, and gets one refusal whatever the claim's state.
 //!
-//! Every write runs on the harness superuser, which bypasses row security, so
-//! the triggers are the only thing that can refuse it. Each refusal is
-//! calibrated by an admitted sibling statement.
+//! Most writes run on the harness superuser, which bypasses row security, so
+//! the triggers are the only thing that can refuse them; the two owner tests
+//! write as the application role. Each refusal is calibrated by an admitted
+//! sibling statement.
 //!
 //! Uses the non-macro `sqlx::query` forms so the offline `.sqlx/` cache is not
 //! extended.
@@ -529,6 +532,149 @@ async fn a_row_carries_its_claims_tenancy_and_follows_a_reown(pool: PgPool) {
         .await
         .expect("re-own the claim");
     assert_eq!(tenancy(private).await, (other, "group".to_string()));
+}
+
+/// One INSERT as the application role, inside a transaction whose session
+/// variables say `principal` reads and writes `writes`. `declared` names the
+/// tenancy pair the writer puts on the row, if any. Returns the statement's
+/// result; the transaction commits when it succeeds.
+async fn app_embed(
+    pool: &PgPool,
+    principal: Uuid,
+    writes: Uuid,
+    claim: Uuid,
+    declared: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    use sqlx::Executor;
+    viewer_fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        let run = async {
+            conn.execute("BEGIN").await?;
+            sqlx::query(
+                "SELECT set_config('epigraph.principal_id', $1, true), \
+                        set_config('epigraph.group_ids', $2, true), \
+                        set_config('epigraph.writable_group_ids', $2, true)",
+            )
+            .bind(principal.to_string())
+            .bind(writes.to_string())
+            .execute(&mut *conn)
+            .await?;
+            let n = match declared {
+                Some(owner) => sqlx::query(
+                    "INSERT INTO claim_embeddings \
+                         (claim_id, space_id, vector, owner_group_id, visibility) \
+                     VALUES ($1, $2, $3::vector, $4, 'public')",
+                )
+                .bind(claim)
+                .bind(SMALL)
+                .bind(vector(1536, 0.5))
+                .bind(owner)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected(),
+                None => embed(&mut *conn, claim, SMALL, 1536).await?,
+            };
+            conn.execute("COMMIT").await?;
+            Ok::<u64, sqlx::Error>(n)
+        };
+        let out = run.await;
+        if out.is_err() {
+            let _ = conn.execute("ROLLBACK").await;
+        }
+        (conn, out)
+    })
+    .await
+}
+
+/// The row-security check judges the DECLARED owner, and 070's statement
+/// trigger then re-stamps the row to the claim's group. The guard closes that
+/// gap: a writer outside the claim's owning group places no vector on it,
+/// whatever pair it declares.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_outside_the_claims_group_cannot_place_a_vector_on_it(pool: PgPool) {
+    viewer_fixture::grant_app_privileges(&pool, "epigraph_app").await;
+    let (outsider, g) = viewer_fixture::seed_agent_with_group(&pool, "emb-out-g").await;
+    let (member, h) = viewer_fixture::seed_agent_with_group(&pool, "emb-out-h").await;
+    let claim = viewer_fixture::seed_group_claim(&pool, member, h, "emb out h").await;
+
+    // A G writer declaring its own group (and 'public') on H's claim.
+    let r = app_embed(&pool, outsider, g, claim, Some(g)).await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("42501"), "outsider: {r:?}");
+    assert_eq!(
+        rows_for(&pool, claim).await,
+        0,
+        "the outsider wrote nothing"
+    );
+
+    // CALIBRATION: the same statement from an H writer lands, owned by H.
+    assert_eq!(
+        app_embed(&pool, member, h, claim, None)
+            .await
+            .expect("member"),
+        1
+    );
+    let owner: Uuid =
+        sqlx::query_scalar("SELECT owner_group_id FROM claim_embeddings WHERE claim_id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("read owner");
+    assert_eq!(owner, h);
+
+    // With H's row present the outsider is still refused by the owner check,
+    // not by the primary key (which would tell it a row exists).
+    let r = app_embed(&pool, outsider, g, claim, Some(g)).await;
+    assert_eq!(
+        sqlstate(&r).as_deref(),
+        Some("42501"),
+        "outsider retry: {r:?}"
+    );
+    assert_eq!(rows_for(&pool, claim).await, 1);
+}
+
+/// A writer outside a claim's group gets one refusal whatever the claim's
+/// state, so the guard's sealed and non-current refusals are not an oracle on
+/// another group's claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_guard_tells_an_outsider_nothing_about_a_claims_state(pool: PgPool) {
+    viewer_fixture::grant_app_privileges(&pool, "epigraph_app").await;
+    let (outsider, g) = viewer_fixture::seed_agent_with_group(&pool, "emb-orc-g").await;
+    let (member, h) = viewer_fixture::seed_agent_with_group(&pool, "emb-orc-h").await;
+    let plain = viewer_fixture::seed_group_claim(&pool, member, h, "emb orc plain").await;
+    let sealed = viewer_fixture::seed_group_claim(&pool, member, h, "emb orc sealed").await;
+    let retired = viewer_fixture::seed_group_claim(&pool, member, h, "emb orc retired").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    seal(&mut conn, sealed, h).await.expect("seal");
+    drop(conn);
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(retired)
+        .execute(&pool)
+        .await
+        .expect("retire");
+
+    // CALIBRATION: the states are real; a maintenance session is told them.
+    let r = embed(&pool, sealed, SMALL, 1536).await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("42501"), "sealed: {r:?}");
+    assert!(format!("{r:?}").contains("SEALED"), "sealed: {r:?}");
+    let r = embed(&pool, retired, SMALL, 1536).await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("23514"), "non-current: {r:?}");
+
+    let mut seen = Vec::new();
+    for claim in [plain, sealed, retired] {
+        let r = app_embed(&pool, outsider, g, claim, None).await;
+        let message = match &r {
+            Err(sqlx::Error::Database(e)) => e.message().replace(&claim.to_string(), "<claim>"),
+            other => panic!("the outsider was admitted on {claim}: {other:?}"),
+        };
+        seen.push((sqlstate(&r), message));
+    }
+    assert_eq!(seen[0].0.as_deref(), Some("42501"), "{seen:?}");
+    assert!(
+        seen.iter().all(|s| *s == seen[0]),
+        "one refusal for every state: {seen:?}"
+    );
+    for claim in [plain, sealed, retired] {
+        assert_eq!(rows_for(&pool, claim).await, 0);
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -57,7 +57,29 @@
 -- 3. THE ROW GUARD (BEFORE INSERT OR UPDATE OF claim_id, space_id, vector)
 -- ===================================================================
 --
--- The per-space form of the rules the vector columns keep today:
+-- FIRST, WHO MAY WRITE. A row is refused, 42501, unless the session is a
+-- maintenance session (`epigraph_bypass()`, by `session_user`) or the claim's
+-- owner group is in the session's writable set. That is the rule
+-- `claims_tenancy`'s WITH CHECK holds an application session's
+-- `UPDATE claims SET embedding` to today (392's operator-team arm does not
+-- admit a vector change: its claims guard refuses any column outside its
+-- list). The table's own WITH CHECK is not enough: it judges the DECLARED
+-- `owner_group_id`, which 074's arm keeps when both columns are given, and
+-- 070's statement arm then re-stamps the row to the claim's real group, so a
+-- writer in group G declaring G could otherwise place a vector on group H's
+-- claim. This check runs before the state checks below, and its refusal
+-- names no state, so a writer learns nothing about a claim it may not write
+-- beyond what the foreign key already says (that it exists). Row security's
+-- WITH CHECK runs only after every BEFORE trigger, so a policy alone could
+-- not keep the state refusals below from answering first.
+-- `epigraph_definer_bypass()` is NOT consulted: inside this definer
+-- `current_user` is the owner, so it would always be true. A SECURITY
+-- DEFINER writer is therefore held to its calling session's writable set,
+-- which is stricter than the column (a definer's `UPDATE claims` passes
+-- `claims_tenancy`); a writer acting for a group it does not write runs as
+-- a maintenance session.
+--
+-- Then the per-space form of the rules the vector columns keep today:
 --
 --   * a SEALED claim carries no vector (212): refused, 42501, when the claim
 --     has a `claim_encryption` row;
@@ -303,12 +325,30 @@ CREATE FUNCTION public.epigraph_claim_embedding_guard()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE cur boolean; dim integer; retired timestamptz;
+DECLARE cur boolean; v_owner uuid; dim integer; retired timestamptz;
 BEGIN
-    SELECT c.is_current INTO cur
+    -- Who may write, before any lock: a session that may not write the claim
+    -- takes no lock on it either.
+    SELECT c.owner_group_id INTO v_owner
+      FROM public.claims c WHERE c.id = NEW.claim_id;
+    IF FOUND AND (public.epigraph_bypass()
+                  OR v_owner = ANY (public.epigraph_writable_groups())) IS NOT TRUE THEN
+        RAISE EXCEPTION 'epigraph embeddings: claim % is not owned by a group this session '
+                        'writes; nothing was written', NEW.claim_id
+            USING ERRCODE = '42501';
+    END IF;
+
+    SELECT c.is_current, c.owner_group_id INTO cur, v_owner
       FROM public.claims c WHERE c.id = NEW.claim_id
        FOR NO KEY UPDATE;
     IF FOUND THEN
+        -- Re-checked under the lock: a re-own may have committed in between.
+        IF (public.epigraph_bypass()
+            OR v_owner = ANY (public.epigraph_writable_groups())) IS NOT TRUE THEN
+            RAISE EXCEPTION 'epigraph embeddings: claim % is not owned by a group this session '
+                            'writes; nothing was written', NEW.claim_id
+                USING ERRCODE = '42501';
+        END IF;
         IF EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = NEW.claim_id) THEN
             RAISE EXCEPTION 'epigraph embeddings: claim % is SEALED and cannot carry an '
                             'embedding; nothing was written', NEW.claim_id

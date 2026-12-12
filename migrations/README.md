@@ -6917,8 +6917,10 @@ the commit that closes it. No block is open.
   `claim_embeddings(claim_id, space_id, vector)` (untyped `vector`, PK `(claim_id, space_id)`,
   claim FK `ON DELETE CASCADE`, space FK `RESTRICT`) with a partial HNSW index for the 1536 space
   (`(vector::vector(1536)) vector_cosine_ops WHERE space_id = <its id>`: a reader repeats the cast
-  and predicate). A row guard (`epigraph_claim_embedding_guard`, definer) refuses a row for a
-  sealed claim (42501), a non-current claim, a retired space or a vector of another dimension
+  and predicate). A row guard (`epigraph_claim_embedding_guard`, definer) first refuses (42501,
+  naming no state) a writer that is neither a maintenance session nor writes the claim's owner
+  group (the rule `UPDATE claims SET embedding` keeps; the table's WITH CHECK judges the declared
+  owner, which 070 then re-stamps), then refuses a row for a sealed claim (42501), a non-current claim, a retired space or a vector of another dimension
   (23514), and holds the claim row `FOR NO KEY UPDATE` (227's lock: a concurrent retirement waits,
   and two re-embeds of one claim beside an UPDATE of it queue instead of deadlocking; a writer
   that locks several claims takes them in `claim_id` order) and the space row `FOR SHARE`. Two DEFERRABLE
