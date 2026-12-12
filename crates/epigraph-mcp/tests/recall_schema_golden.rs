@@ -26,8 +26,8 @@ fn check(name: &str, schema: schemars::Schema) {
         std::fs::write(&path, &rendered).expect("write golden");
         return;
     }
-    let golden = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let golden =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     assert!(
         rendered == golden,
         "the advertised schema of {name} changed; diff it against {}:\n{rendered}",
