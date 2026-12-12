@@ -2279,7 +2279,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "List a workflow's most recent behavioral executions, newest first: per-run success, quality, tool_pattern, deviation_count and step_beliefs (per-step deviation_reason), plus a window success-rate. With group_by_run_label, also each run_label's success rate and metric mean/p50/p90 and cost per success (self-reported, advisory). Read-only telemetry for analysing or evolving a workflow. A workflow you cannot read returns no executions, exactly like an unknown id."
+        description = "List a workflow's recent behavioral executions (step rows), newest first: success, quality, tool_pattern, deviation_count and step_beliefs (per-step deviation_reason), plus their success-rate. group_by_run_label adds a run_label_summary of outcome reports (one per run): success rate, metric mean/p50/p90, cost per success. Read-only, advisory telemetry for analysing or evolving a workflow. A workflow you cannot read returns no executions, like an unknown id."
     )]
     async fn get_workflow_executions(
         &self,

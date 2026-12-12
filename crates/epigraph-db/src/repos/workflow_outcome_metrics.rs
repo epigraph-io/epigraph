@@ -33,9 +33,11 @@ pub struct MetricDistribution {
     pub mean: f64,
     pub p50: f64,
     pub p90: f64,
-    /// The metric's total over every report of the label (successful or
-    /// not) divided by the label's successful runs: what one success cost.
-    /// `None` when the label has no successful run.
+    /// The metric's total over the label's reports that carried it
+    /// (successful or not) divided by ALL the label's successful runs: what
+    /// one success cost. Understates the cost when some runs did not report
+    /// the metric (compare `n` with the label's `runs`). `None` when the
+    /// label has no successful run.
     pub per_successful_run: Option<f64>,
 }
 

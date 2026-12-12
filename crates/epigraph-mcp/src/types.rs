@@ -1409,7 +1409,7 @@ pub struct GetWorkflowExecutionsParams {
     pub window_days: Option<i32>,
 
     #[schemars(
-        description = "Also return `run_label_summary`: this workflow's hierarchical outcome reports over the last `window_days` days grouped by run_label (most-run first, at most 50), each with runs, successes, success_rate, counted_runs and, per reported metric, n, mean, p50, p90 and per_successful_run (the metric's total over the label's successful runs). Self-reported and advisory. Default false."
+        description = "Also return `run_label_summary`: this workflow's hierarchical outcome reports over the last `window_days` days grouped by run_label (most-run first, at most 50), each with runs, successes, success_rate, counted_runs and, per reported metric, n, mean, p50, p90 and per_successful_run (the metric's total over the label's runs that reported it, divided by the label's successes; it understates cost when n < runs). Counts outcome reports, one per run, unlike `executions`, which are step rows. Self-reported and advisory. Default false."
     )]
     #[serde(default)]
     pub group_by_run_label: Option<bool>,
