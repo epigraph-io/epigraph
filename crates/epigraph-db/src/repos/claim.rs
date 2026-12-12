@@ -1828,6 +1828,31 @@ pub struct SupersedeEdgeMigration {
 pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
     &["executes", "step_follows", "phase_follows", "revises"];
 
+/// Entity types whose edges to or from a claim record an EXECUTION of that
+/// claim (a run, a task, a traced span, a measured result): every supersession
+/// ([`migrate_superseded_edges`]) leaves such an edge on the retired claim, in
+/// either direction, whatever its relationship (backlog
+/// 4cca5b35).
+///
+/// An execution happened against the claim version that existed when it ran.
+/// Re-pointed onto the replacement, the record would say a step version ran
+/// that never ran, and a later method-change invalidation (which finds the
+/// runs of a faulted step by these edges) would miss the runs of the retired
+/// version and blame the head's. The rule is the edge's endpoint type, read
+/// from the row, so the plain `supersede_claim`, `evolve_step(supersedes)` and
+/// the deferred replay all apply it, and it needs no step lineage: a plain
+/// supersede of a step writes a successor with none.
+///
+/// `activity` and `span` are the PROV activity and the traced agent span that
+/// generated or used the claim; `experiment_result` is a measured result. The
+/// set is closed: `task`, `event`, `experiment` and `analysis` nodes are
+/// plans, announcements or interpretations, not records of one execution, and
+/// keep moving with the head until a decision names them. An execution record
+/// stored as a CLAIM (an actual, an observation) carries no row marker this
+/// rule can read; it is not covered here.
+pub(crate) const EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] =
+    &["activity", "span", "experiment_result"];
+
 /// Relationships every replacement of a NON-PUBLIC claim leaves on the retired
 /// claim, in either direction: a supersession ([`migrate_superseded_edges`]),
 /// a dedup ([`repair_marked_duplicate`]) and a merge
@@ -2045,6 +2070,11 @@ async fn lock_repoint_destination(
 /// EVERY supersession leaves the document ingest's own edges on the retired
 /// claim ([`INGEST_WRITTEN_FROZEN`]).
 ///
+/// EVERY supersession leaves an edge to or from an execution record
+/// ([`EXECUTION_RECORD_ENDPOINT_TYPES`]: `activity`, `span`,
+/// `experiment_result`) on the retired claim, in either direction: the
+/// execution ran against that version (backlog 4cca5b35).
+///
 /// Neither direction moves a RETRACTED edge (`valid_to` set): it is history
 /// about the retired claim, as the dedup and merge cascades already treat
 /// it. Nor a lineage edge in either spelling: `lower(relationship) <>
@@ -2134,6 +2164,12 @@ async fn migrate_superseded_edges(
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    // An execution record stays on the claim version it executed, in every
+    // supersession (see the constant's doc).
+    let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
 
     // Migrate incoming edges: redirect edges pointing TO old claim to point
     // to new claim. `NOT (source_type = 'claim' AND source_id = ANY($10))` is
@@ -2152,6 +2188,7 @@ async fn migrate_superseded_edges(
            AND NOT (source_type = 'claim' AND source_id = ANY($10)) \
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
            AND NOT (properties ? $8 OR labels @> ARRAY[$9]::text[]) \
+           AND NOT (source_type = ANY($11)) \
          RETURNING id",
     )
     .bind(onto)
@@ -2164,6 +2201,7 @@ async fn migrate_superseded_edges(
     .bind(INGEST_WRITTEN_FROZEN)
     .bind(INGEST_WRITTEN_FROZEN_LABEL)
     .bind(chain)
+    .bind(&execution_records)
     .fetch_all(&mut *conn)
     .await?;
 
@@ -2177,6 +2215,7 @@ async fn migrate_superseded_edges(
            AND NOT (relationship = ANY($4)) \
            AND NOT (target_type = 'claim' AND target_id = ANY($5)) \
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
+           AND NOT (target_type = ANY($6)) \
          RETURNING id",
     )
     .bind(onto)
@@ -2184,6 +2223,7 @@ async fn migrate_superseded_edges(
     .bind(&weakening)
     .bind(&frozen)
     .bind(chain)
+    .bind(&execution_records)
     .fetch_all(&mut *conn)
     .await?;
 
