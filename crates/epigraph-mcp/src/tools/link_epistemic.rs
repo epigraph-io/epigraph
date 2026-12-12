@@ -801,6 +801,18 @@ mod tests {
         }
     }
 
+    /// The tool's epistemic set is the relation registry's belief movers
+    /// (backlog 0bd0d926), so the registry, not this list, says which
+    /// relations move belief.
+    #[test]
+    fn the_epistemic_set_is_the_registrys_belief_movers() {
+        use std::collections::BTreeSet;
+        let tool: BTreeSet<&str> = EPISTEMIC_RELATIONSHIPS.iter().copied().collect();
+        let registry: BTreeSet<&str> =
+            epigraph_core::relation_registry::belief_moving().collect();
+        assert_eq!(tool, registry);
+    }
+
     /// The mirror of the guard above, for the whole structural set:
     /// `link_epistemic` advertises every `STRUCTURAL_RELATIONSHIPS` member as
     /// moving no belief, and `auto_wire_edge_if_epistemic` only no-ops on
