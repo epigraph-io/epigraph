@@ -7,7 +7,17 @@
 //!   successful run. An outsider's report (migration 363: private to the
 //!   outsider, not counted) is in the outsider's own roll-up only.
 //!
+//! * `compare_workflow_cohorts` compares two labels' counted runs: a
+//!   candidate as successful and cheaper than the baseline is
+//!   `prefer_candidate`, whatever an outsider reported under its label; a
+//!   stranger to a workflow narrowed to its group gets two empty cohorts
+//!   (`insufficient_data`); malformed parameters are refused.
+//!
 //! # Verified to fail
+//!
+//! On the old code the tool did not exist. With the cohorts read without the
+//! `counts_for_promotion` filter, the outsider's failed runs join the
+//! candidate cohort and the comparison is no longer `prefer_candidate`.
 //!
 //! On the old code the parameter did not exist and no report carried
 //! metrics. Measured by mutating the repository: with the cost per
@@ -29,7 +39,8 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::types::{
-    GetWorkflowExecutionsParams, HierarchicalStepExecution, ReportHierarchicalOutcomeParams,
+    CompareWorkflowCohortsParams, GetWorkflowExecutionsParams, HierarchicalStepExecution,
+    ReportHierarchicalOutcomeParams,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -279,4 +290,159 @@ async fn group_by_run_label_rolls_up_reports_with_metric_distributions(pool: PgP
     assert_eq!(base["runs"], 5, "{base}");
     assert_eq!(base["counted_runs"], 4, "{base}");
     assert_eq!(base["metrics"]["weighted_tokens"]["n"], 5, "{base}");
+}
+
+fn compare_params(wf: Uuid, baseline: &str, candidate: &str) -> CompareWorkflowCohortsParams {
+    CompareWorkflowCohortsParams {
+        workflow_id: wf.to_string(),
+        baseline_run_label: baseline.to_string(),
+        candidate_run_label: candidate.to_string(),
+        metric: Some("weighted_tokens".to_string()),
+        margin: Some(0.2),
+        window: None,
+        bootstrap_iterations: None,
+        seed: None,
+    }
+}
+
+async fn compare(
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    params: CompareWorkflowCohortsParams,
+) -> Result<serde_json::Value, String> {
+    epigraph_mcp::tools::workflows::compare_workflow_cohorts(server, viewer, params)
+        .await
+        .map(|out| first_text(&out))
+        .map_err(|e| e.message.to_string())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn compare_workflow_cohorts_judges_the_counted_runs_of_two_labels(pool: PgPool) {
+    let scopes = ["claims:read", "claims:write"];
+    let (submitter, s_auth, s_view) = seed_caller(&pool, &scopes).await;
+    let (_outsider, o_auth, o_view) = seed_caller(&pool, &scopes).await;
+    let (_stranger, _x_auth, x_view) = seed_caller(&pool, &scopes).await;
+    let group = personal_group_of(&pool, submitter).await;
+    let wf = plan(&pool, submitter, group).await;
+    let server = app_role_server(&pool).await;
+
+    // Baseline: 11 of 12 succeed at about 1000 tokens; candidate: 12 of 12
+    // at about 400.
+    for i in 0..12_u32 {
+        let jitter = f64::from(i) * 10.0;
+        report(
+            &server,
+            &s_view,
+            &s_auth,
+            wf,
+            Some("base"),
+            i != 0,
+            Some(950.0 + jitter),
+        )
+        .await;
+        report(
+            &server,
+            &s_view,
+            &s_auth,
+            wf,
+            Some("cand"),
+            true,
+            Some(350.0 + jitter),
+        )
+        .await;
+    }
+    // An outsider's failed, costly runs under the candidate's label: private
+    // to the outsider and not counted (363), so in neither cohort.
+    for _ in 0..12 {
+        report(
+            &server,
+            &o_view,
+            &o_auth,
+            wf,
+            Some("cand"),
+            false,
+            Some(50_000.0),
+        )
+        .await;
+    }
+
+    for viewer in [&s_view, &o_view, &x_view] {
+        let json = compare(&server, viewer, compare_params(wf, "base", "cand"))
+            .await
+            .expect("compare_workflow_cohorts");
+        assert_eq!(json["promotion_basis"], "self_reported", "{json}");
+        let c = &json["comparison"];
+        assert_eq!(c["baseline"]["runs"], 12, "{json}");
+        assert_eq!(c["baseline"]["successes"], 11, "{json}");
+        assert_eq!(
+            c["candidate"]["runs"], 12,
+            "the outsider's runs are in no cohort: {json}"
+        );
+        assert_eq!(c["candidate"]["successes"], 12, "{json}");
+        assert_eq!(c["success_verdict"], "non_inferior", "{json}");
+        assert_eq!(c["cost_verdict"], "cheaper", "{json}");
+        assert!(close(&c["cost"]["mean_difference"], -600.0), "{json}");
+        assert!(
+            c["cost"]["ci_high"].as_f64().is_some_and(|h| h < 0.0),
+            "{json}"
+        );
+        assert_eq!(c["recommendation"], "prefer_candidate", "{json}");
+    }
+
+    // The same inputs and seed answer the same interval.
+    let a = compare(&server, &x_view, compare_params(wf, "base", "cand"))
+        .await
+        .expect("first");
+    let b = compare(&server, &x_view, compare_params(wf, "base", "cand"))
+        .await
+        .expect("second");
+    assert_eq!(a["comparison"]["cost"], b["comparison"]["cost"]);
+
+    // Narrowed to its group, the workflow is the stranger's no longer.
+    sqlx::query("UPDATE workflows SET visibility = 'group' WHERE id = $1")
+        .bind(wf)
+        .execute(&pool)
+        .await
+        .expect("narrow the workflow");
+    let hidden = compare(&server, &x_view, compare_params(wf, "base", "cand"))
+        .await
+        .expect("a hidden workflow is not an error");
+    assert_eq!(hidden["comparison"]["baseline"]["runs"], 0, "{hidden}");
+    assert_eq!(hidden["comparison"]["candidate"]["runs"], 0, "{hidden}");
+    assert_eq!(
+        hidden["comparison"]["success_verdict"], "insufficient_data",
+        "{hidden}"
+    );
+    assert_eq!(hidden["comparison"]["recommendation"], "inconclusive");
+
+    for (params, needle) in [
+        (compare_params(wf, "base", "base"), "must differ"),
+        (compare_params(wf, "", "cand"), "baseline_run_label"),
+        (
+            CompareWorkflowCohortsParams {
+                metric: Some("Weighted Tokens".to_string()),
+                ..compare_params(wf, "base", "cand")
+            },
+            "metric",
+        ),
+        (
+            CompareWorkflowCohortsParams {
+                margin: Some(0.0),
+                ..compare_params(wf, "base", "cand")
+            },
+            "margin",
+        ),
+        (
+            CompareWorkflowCohortsParams {
+                margin: Some(0.6),
+                ..compare_params(wf, "base", "cand")
+            },
+            "margin",
+        ),
+    ] {
+        let err = compare(&server, &s_view, params)
+            .await
+            .expect_err("a malformed parameter is refused");
+        assert!(err.contains(needle), "{needle:?} in {err}");
+    }
 }

@@ -155,6 +155,109 @@ pub async fn evaluate_workflow_promotion(
     success_json(&assessment.to_json())
 }
 
+/// The longest run label `compare_workflow_cohorts` accepts, in bytes.
+const COHORT_RUN_LABEL_MAX_BYTES: usize = 1024;
+
+/// Compare two run_label cohorts of one hierarchical workflow (backlog
+/// 4a338576): is the candidate's success rate non-inferior to the
+/// baseline's (Wilson bounds against a margin), and, with `metric`, is its
+/// mean cost lower (a seeded bootstrap CI of the mean difference). See
+/// `epigraph_engine::workflow_cohort` for the rules.
+///
+/// Each cohort is its `window` most recent reports that COUNT TOWARD
+/// PROMOTION (migration 363): an outsider's runs are in neither cohort.
+/// Both reads run as the CALLER on one stamped read, so a workflow the caller
+/// cannot read yields two empty cohorts, exactly like an unknown id.
+/// Advisory: it returns a verdict and changes nothing.
+pub async fn compare_workflow_cohorts(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: CompareWorkflowCohortsParams,
+) -> Result<CallToolResult, McpError> {
+    use epigraph_engine::workflow_cohort::{
+        compare_cohorts, CohortConfig, CohortRun, DEFAULT_COHORT_SEED,
+    };
+
+    let workflow_id = parse_uuid(params.workflow_id.trim())?;
+    let baseline = params.baseline_run_label.as_str();
+    let candidate = params.candidate_run_label.as_str();
+    for (field, label) in [
+        ("baseline_run_label", baseline),
+        ("candidate_run_label", candidate),
+    ] {
+        if label.trim().is_empty() || label.len() > COHORT_RUN_LABEL_MAX_BYTES {
+            return Err(invalid_params(format!(
+                "{field} must be a non-empty run_label of at most \
+                 {COHORT_RUN_LABEL_MAX_BYTES} bytes"
+            )));
+        }
+    }
+    if baseline == candidate {
+        return Err(invalid_params(
+            "baseline_run_label and candidate_run_label must differ",
+        ));
+    }
+    let metric = params.metric.as_deref();
+    if let Some(m) = metric {
+        if !epigraph_db::repos::workflow::is_outcome_metric_name(m) {
+            return Err(invalid_params(
+                "metric must match ^[a-z][a-z0-9_]{0,47}$, as in report_hierarchical_outcome's metrics",
+            ));
+        }
+    }
+    let margin = params.margin.unwrap_or(0.05);
+    if !(margin.is_finite() && margin > 0.0 && margin <= 0.5) {
+        return Err(invalid_params("margin must be in (0, 0.5]"));
+    }
+    let window = params.window.unwrap_or(50).clamp(1, 500);
+    let iterations = params
+        .bootstrap_iterations
+        .unwrap_or(2000)
+        .clamp(200, 10_000);
+    let seed = params.seed.unwrap_or(DEFAULT_COHORT_SEED);
+
+    let mut read = server.read_as(viewer, "compare_workflow_cohorts").await?;
+    let mut cohorts = Vec::with_capacity(2);
+    for label in [baseline, candidate] {
+        let rows =
+            WorkflowRepository::cohort_runs(&mut *read, viewer, workflow_id, label, metric, window)
+                .await
+                .map_err(internal_error)?;
+        cohorts.push(
+            rows.into_iter()
+                .map(|r| CohortRun {
+                    success: r.success,
+                    metric: r.metric,
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    read.commit().await.map_err(internal_error)?;
+
+    let config = CohortConfig {
+        margin,
+        // Clamped to 200..=10_000 above, so the conversion cannot fail.
+        bootstrap_iterations: usize::try_from(iterations).unwrap_or(2000),
+        seed,
+        ..CohortConfig::default()
+    };
+    let comparison = compare_cohorts(&cohorts[0], &cohorts[1], metric.is_some(), &config);
+    success_json(&serde_json::json!({
+        "workflow_id": workflow_id,
+        "baseline_run_label": baseline,
+        "candidate_run_label": candidate,
+        "metric": metric,
+        "window": window,
+        "margin": margin,
+        "min_runs": config.min_runs,
+        "bootstrap_iterations": config.bootstrap_iterations,
+        "seed": seed,
+        "cohort_source": "workflow_outcome_reports (counts_for_promotion)",
+        "promotion_basis": PROMOTION_BASIS,
+        "comparison": comparison,
+    }))
+}
+
 /// One workflow variant's promotion assessment: its parent (if any), both
 /// sides' counts over the same window, and the gate verdict. Shared by the
 /// read-only `evaluate_workflow_promotion` tool and the write-side

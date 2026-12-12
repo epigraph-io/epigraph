@@ -1,16 +1,20 @@
-//! `WorkflowRepository::run_label_summary` (backlog 4a338576) filters the
-//! report rows and the workflow by the viewer itself, measured on the harness
-//! superuser, where row security does not apply, so the statement's own
-//! filters are the only fence.
+//! `WorkflowRepository::run_label_summary` and `cohort_runs` (backlog
+//! 4a338576) filter the report rows and the workflow by the viewer
+//! themselves, measured on the harness superuser, where row security does
+//! not apply, so the statements' own filters are the only fence.
 //!
 //! * A report narrowed to its group on a public workflow is in the member's
-//!   roll-up and not in a stranger's.
-//! * A group workflow's reports are in no stranger's roll-up.
+//!   roll-up and cohort and not in a stranger's.
+//! * A group workflow's reports are in no stranger's roll-up or cohort.
+//! * A cohort holds only the runs that count toward promotion, newest first,
+//!   at most `window` of them, each with the requested metric's value.
 //!
 //! # Verified to fail
 //!
-//! With the `{VISIBILITY:r}` markers removed from both statements, the
-//! stranger's roll-up of the public workflow counts the narrowed report.
+//! With the `{VISIBILITY:r}` markers removed from the statements, the
+//! stranger's roll-up and cohort of the public workflow hold the narrowed
+//! report; with `counts_for_promotion IS TRUE` dropped from `cohort_runs`,
+//! the uncounted run is in the cohort.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -92,6 +96,110 @@ async fn the_summary_filters_reports_and_workflow_by_the_viewer(pool: PgPool) {
     assert_eq!(
         runs_of_a(&pool, &stranger, private).await,
         None,
+        "a hidden workflow answers like an unknown one"
+    );
+}
+
+/// A report labelled `label` with `{"turns": turns}`, counting toward
+/// promotion when `counted`, created `seconds` later than the first.
+async fn cohort_report(
+    pool: &PgPool,
+    workflow: Uuid,
+    label: &str,
+    success: bool,
+    turns: f64,
+    counted: bool,
+    seconds: i64,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO workflow_outcome_reports \
+             (workflow_id, success, result, run_label, metrics, counts_for_promotion, created_at) \
+         VALUES ($1, $2, '{}'::jsonb, $3, jsonb_build_object('turns', $4::float8), $5, \
+                 now() - make_interval(secs => 1000 - $6::float8)) \
+         RETURNING id",
+    )
+    .bind(workflow)
+    .bind(success)
+    .bind(label)
+    .bind(turns)
+    .bind(counted)
+    .bind(seconds as f64)
+    .fetch_one(pool)
+    .await
+    .expect("seed cohort report")
+}
+
+async fn cohort(
+    pool: &PgPool,
+    viewer: &Viewer,
+    workflow: Uuid,
+    metric: Option<&str>,
+    window: i64,
+) -> Vec<(bool, Option<f64>)> {
+    WorkflowRepository::cohort_runs(pool, viewer, workflow, "c", metric, window)
+        .await
+        .expect("cohort_runs")
+        .into_iter()
+        .map(|r| (r.success, r.metric))
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cohort_holds_the_viewers_counted_runs_newest_first(pool: PgPool) {
+    let (m, g) = fixture::seed_agent_with_group(&pool, "cohort-member").await;
+    let (s, _) = fixture::seed_agent_with_group(&pool, "cohort-stranger").await;
+    let member = Viewer::resolve(&pool, m).await.expect("member viewer");
+    let stranger = Viewer::resolve(&pool, s).await.expect("stranger viewer");
+
+    let public = workflow(&pool, "public", g).await;
+    cohort_report(&pool, public, "c", true, 1.0, true, 1).await;
+    cohort_report(&pool, public, "c", false, 2.0, true, 2).await;
+    cohort_report(&pool, public, "c", true, 99.0, false, 3).await;
+    cohort_report(&pool, public, "other", true, 98.0, true, 4).await;
+    let narrowed = cohort_report(&pool, public, "c", true, 3.0, true, 5).await;
+    sqlx::query("UPDATE workflow_outcome_reports SET visibility = 'group' WHERE id = $1")
+        .bind(narrowed)
+        .execute(&pool)
+        .await
+        .expect("narrow one report to its group");
+
+    assert_eq!(
+        cohort(&pool, &member, public, Some("turns"), 10).await,
+        vec![(true, Some(3.0)), (false, Some(2.0)), (true, Some(1.0))],
+        "counted runs of the label only, newest first"
+    );
+    assert_eq!(
+        cohort(&pool, &member, public, Some("turns"), 2).await,
+        vec![(true, Some(3.0)), (false, Some(2.0))],
+        "at most window runs"
+    );
+    assert_eq!(
+        cohort(&pool, &member, public, None, 10).await,
+        vec![(true, None), (false, None), (true, None)],
+        "no metric requested"
+    );
+    assert_eq!(
+        cohort(&pool, &member, public, Some("wall_s"), 10).await,
+        vec![(true, None), (false, None), (true, None)],
+        "a metric the runs did not report"
+    );
+    assert_eq!(
+        cohort(&pool, &stranger, public, Some("turns"), 10).await,
+        vec![(false, Some(2.0)), (true, Some(1.0))],
+        "the narrowed report is not the stranger's"
+    );
+
+    let private = workflow(&pool, "group", g).await;
+    let hidden = cohort_report(&pool, private, "c", true, 5.0, true, 6).await;
+    // The report itself is public, so only the workflow filter hides it.
+    sqlx::query("UPDATE workflow_outcome_reports SET visibility = 'public' WHERE id = $1")
+        .bind(hidden)
+        .execute(&pool)
+        .await
+        .expect("widen the report");
+    assert_eq!(cohort(&pool, &member, private, None, 10).await.len(), 1);
+    assert!(
+        cohort(&pool, &stranger, private, None, 10).await.is_empty(),
         "a hidden workflow answers like an unknown one"
     );
 }

@@ -1428,6 +1428,41 @@ pub struct EvaluateWorkflowPromotionParams {
     pub window: Option<i64>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CompareWorkflowCohortsParams {
+    #[schemars(description = "UUID of the hierarchical workflow (workflows-table id)")]
+    pub workflow_id: String,
+
+    #[schemars(
+        description = "run_label of the baseline cohort, as passed to report_hierarchical_outcome"
+    )]
+    pub baseline_run_label: String,
+
+    #[schemars(description = "run_label of the candidate cohort; must differ from the baseline")]
+    pub candidate_run_label: String,
+
+    #[schemars(
+        description = "Optional metric name (as reported in metrics, e.g. weighted_tokens) whose mean is compared with a bootstrap CI; lower is cheaper. Omit to compare success only."
+    )]
+    pub metric: Option<String>,
+
+    #[schemars(
+        description = "Non-inferiority margin on the success rate (default 0.05, in (0, 0.5])"
+    )]
+    pub margin: Option<f64>,
+
+    #[schemars(description = "Most recent counted runs per cohort (default 50, max 500)")]
+    pub window: Option<i64>,
+
+    #[schemars(description = "Bootstrap resamples for the cost CI (default 2000, 200..10000)")]
+    pub bootstrap_iterations: Option<i64>,
+
+    #[schemars(
+        description = "Bootstrap seed; the same inputs and seed give the same interval (default fixed)"
+    )]
+    pub seed: Option<u64>,
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct StepExecution {
     #[schemars(
