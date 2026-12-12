@@ -57,7 +57,8 @@ pub fn relationship_to_prov_predicate(relationship: &str) -> Option<&'static str
         }
         "associated_with" => Some("prov:wasAssociatedWith"),
         "generated" => Some("prov:wasGeneratedBy"),
-        "uses_evidence" => Some("prov:used"),
+        "uses_evidence" | "used" => Some("prov:used"),
+        "based_on" => Some("prov:wasDerivedFrom"),
         _ => None,
     }
 }
@@ -357,10 +358,18 @@ pub async fn export_provenance_prov_o(
         claim_edges.extend(outgoing);
 
         for edge in claim_edges {
+            // A relation the registry types (backlog 0bd0d926) is read only
+            // between the entity types it names: a stored claim -> claim
+            // `associated_with` is not an activity's association with an agent.
             if edge.source_type != "claim"
                 || edge.target_type != "claim"
                 || !readable_ids.contains(&edge.source_id)
                 || !readable_ids.contains(&edge.target_id)
+                || !epigraph_core::relation_registry::admits(
+                    &edge.relationship,
+                    &edge.source_type,
+                    &edge.target_type,
+                )
             {
                 continue;
             }
