@@ -6907,6 +6907,33 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/415-undo.sql` (roll the binary back first: it reads both columns).
   **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the triggers).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **417**: `candidate_state` (backlog d24e7189, part 1: claims and edges). Every claim and edge
+  write was live at once (edge-slot BBA, factor mint, recompute enqueue), so nothing could be
+  staged for review. Adds the enum `epigraph_candidate_state` (`candidate`, `committed`,
+  `rejected`) and `candidate_state` (NOT NULL DEFAULT `committed`, catalog-only: every existing
+  row and every writer stays committed), `candidate_decided_by`, `candidate_decided_at` and
+  `candidate_reason` on `claims` and `edges`. `epigraph_candidate_state_guard()` (SECURITY
+  INVOKER, BEFORE INSERT / UPDATE OF the four columns) is the state machine: an insert is
+  committed or candidate with no decision or reason (`CND01`; a transaction that armed
+  `epigraph.candidate_writes = 'on'` inserts candidates instead), the stamp is never written by
+  hand and the reason only with a decision (`CND02`), a candidate is committed or rejected once
+  (`CND03`), a decision needs a principal (`CND04`) and a rejection a reason (`CND05`); who and
+  when are stamped from `epigraph_principal_id()` and `clock_timestamp()`. 386's
+  `epigraph_enqueue_belief_recompute_edges()` is re-stated to count an edge only while it and its
+  claim source are committed (`candidate_state` joins the UPDATE arm, so a commit queues the
+  target). 262's mint moves verbatim into the definer `epigraph_mint_edge_factor(edges)` with a
+  skip for a non-committed edge or claim endpoint; `auto_create_factor_from_edge()` keeps FCT01 and
+  calls it, and `epigraph_mint_factors_on_candidate_commit()` (AFTER UPDATE WHEN candidate ->
+  committed, on both tables) mints what the insert skipped. The engine's edge wire stores no BBA
+  for a non-committed edge or source (`EdgeFactorOutcome::Candidate`); the review verbs are
+  `epigraph_engine::candidate_review` (bulk commit / reject; a commit wires and refolds as the
+  normal write does). Both preconditions pin the re-stated bodies by md5. No queue index (needs
+  its own `-- no-transaction` file); observations, K4 requests and bundle members get the state
+  when they land. Pinned by `epigraph-engine/tests/candidate_state_d24e7189.rs`.
+  Undo: `docs/runbooks/417-undo.sql` (roll the binary back first: it reads `candidate_state` on
+  every edge wire; the undo refuses while any candidate is staged).
+  **Deploy order:** migrate, then the binary (an older binary writes committed rows only).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -16195,7 +16195,9 @@ async fn reverse_marked_duplicate(
 /// with the trigger's). Like the trigger since 262 it mints no factor for a
 /// `decomposes_to` edge (atom-level belief SPEC §6.2, D3: a decomposition is
 /// not a BP coupling), so a mark or a supersession that moves a decomposition
-/// does not put one back. A dedup identity edge is skipped (the act writes it after retiring
+/// does not put one back. Like the mint since 417 it mints none for an edge
+/// that is not committed or whose endpoint is not (backlog d24e7189): a
+/// candidate couples nothing until it is committed. A dedup identity edge is skipped (the act writes it after retiring
 /// the duplicate, so it never had one). One factor per `(factor_type, pair)`,
 /// from the earliest edge, and an existing one is kept
 /// (`idx_factors_type_vars_frame`), as the trigger's `ON CONFLICT DO NOTHING`.
@@ -16253,6 +16255,10 @@ const REGENERATE_EDGE_FACTORS_SQL: &str = r#"-- VISIBILITY-EXEMPT: WRITE path, o
                 -- 262's trigger skip: no factor for a decomposition.
                 AND lower(e.relationship) <> 'decomposes_to'
                 AND COALESCE(s.is_current, true) AND COALESCE(t.is_current, true)
+                -- 417's trigger skip: no factor for a candidate or rejected
+                -- edge or endpoint (backlog d24e7189).
+                AND e.candidate_state = 'committed'
+                AND s.candidate_state = 'committed' AND t.candidate_state = 'committed'
                 AND m.ft IS NOT NULL
            ) x
           WHERE x.on_dup
