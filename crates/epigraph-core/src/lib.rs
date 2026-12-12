@@ -61,6 +61,7 @@ pub mod errors;
 pub mod extensions;
 pub mod labels;
 pub mod projection;
+pub mod relation_registry;
 pub mod prov;
 pub mod tenancy;
 pub mod traits;
