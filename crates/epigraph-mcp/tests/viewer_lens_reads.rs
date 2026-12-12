@@ -6,7 +6,7 @@
 //! groups, so the shared belief never folds it. A caller inside both groups
 //! is served the fold of that input; a caller inside one is served the
 //! vacuous value; without the flag the key is absent; the flag and a
-//! perspective lens together are refused.
+//! perspective lens (or a `frame_id`) together are refused.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -168,7 +168,7 @@ async fn the_viewer_lens_folds_what_the_caller_reads(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_viewer_lens_and_a_perspective_are_exclusive(pool: PgPool) {
+async fn the_viewer_lens_excludes_a_perspective_and_a_frame(pool: PgPool) {
     let f = co_owned_input(&pool).await;
     let server = build_test_server(pool.clone());
     let perspective = Some(Uuid::new_v4().to_string());
@@ -200,4 +200,23 @@ async fn the_viewer_lens_and_a_perspective_are_exclusive(pool: PgPool) {
     .expect_err("get_belief refuses both lenses");
     assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
     assert!(err.message.contains("viewer_lens"), "{}", err.message);
+
+    // The viewer lens folds on the shared cache's frame, so a caller's own
+    // frame_id beside it would frame the main value and the lens apart.
+    let err = get_belief(
+        &server,
+        &f.both,
+        GetBeliefParams {
+            frame_id: Some(Uuid::new_v4().to_string()),
+            ..belief_params(f.target, Some(true))
+        },
+    )
+    .await
+    .expect_err("get_belief refuses frame_id beside the viewer lens");
+    assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+    assert!(
+        err.message.contains("viewer_lens") && err.message.contains("frame_id"),
+        "{}",
+        err.message
+    );
 }

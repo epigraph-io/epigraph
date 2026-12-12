@@ -1081,6 +1081,7 @@ pub async fn get_belief_in_mode(
     )?;
     let viewer_lens = crate::tools::lens::wants_viewer_lens(
         params.viewer_lens,
+        params.frame_id.as_deref(),
         params.perspective_id.as_deref(),
     )?;
     // Every read of the call (lens existence, the belief, the lensed belief,
@@ -1141,7 +1142,8 @@ pub async fn get_belief_in_mode(
             ))
         }
         // The caller's viewer lens (backlog c08ba5fa): folded on the frame
-        // the shared cache folds whatever `frame_id` says, never stored.
+        // the shared cache folds (`frame_id` is refused with it), never
+        // stored.
         None if viewer_lens => {
             crate::tools::lens::viewer_lensed_belief(&mut read, viewer, claim_id).await?
         }

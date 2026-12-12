@@ -1275,6 +1275,7 @@ pub async fn get_claim(
     )?;
     let viewer_lens = crate::tools::lens::wants_viewer_lens(
         params.viewer_lens,
+        params.frame_id.as_deref(),
         params.perspective_id.as_deref(),
     )?;
     // The claim's own reads on ONE connection stamped with the caller's

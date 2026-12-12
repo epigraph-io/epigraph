@@ -84,19 +84,29 @@ pub fn resolve_lens_get_belief(
 
 /// Whether the caller asked for its viewer lens (`viewer_lens: true`; backlog
 /// c08ba5fa). A response carries one `lensed_belief`, so the viewer lens and
-/// a perspective lens are exclusive.
+/// a perspective lens are exclusive. The viewer lens folds on the frame the
+/// shared cache folds, not on a caller's `frame_id`, so the two are
+/// exclusive too: `get_belief` would otherwise frame its main value on
+/// `frame_id` and the lens on another frame, and a caller comparing them
+/// would compare two frames.
 ///
 /// # Errors
-/// `INVALID_PARAMS` when `viewer_lens` is true and `perspective_id` is given.
+/// `INVALID_PARAMS` when `viewer_lens` is true and `frame_id` or
+/// `perspective_id` is given.
 pub fn wants_viewer_lens(
     viewer_lens: Option<bool>,
+    frame_id: Option<&str>,
     perspective_id: Option<&str>,
 ) -> Result<bool, McpError> {
-    match (viewer_lens.unwrap_or(false), perspective_id) {
-        (true, Some(_)) => Err(invalid_params(
+    match (viewer_lens.unwrap_or(false), frame_id, perspective_id) {
+        (true, _, Some(_)) => Err(invalid_params(
             "viewer_lens and perspective_id each select the lensed_belief; pass one",
         )),
-        (wanted, _) => Ok(wanted),
+        (true, Some(_), None) => Err(invalid_params(
+            "viewer_lens folds on the frame the shared belief folds (echoed as \
+             lensed_belief.frame_id); drop frame_id",
+        )),
+        (wanted, _, _) => Ok(wanted),
     }
 }
 

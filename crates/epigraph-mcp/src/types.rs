@@ -487,7 +487,7 @@ pub struct GetClaimParams {
     #[schemars(
         description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
                        including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
-                       Never stored. Cannot be combined with perspective_id."
+                       Never stored. Cannot be combined with frame_id or perspective_id."
     )]
     #[serde(default)]
     pub viewer_lens: Option<bool>,
@@ -1874,7 +1874,7 @@ pub struct GetBeliefParams {
     #[schemars(
         description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
                        including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
-                       Never stored. Cannot be combined with perspective_id."
+                       Never stored. Cannot be combined with frame_id or perspective_id."
     )]
     #[serde(default)]
     pub viewer_lens: Option<bool>,
