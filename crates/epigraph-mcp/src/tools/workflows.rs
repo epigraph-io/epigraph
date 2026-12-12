@@ -72,6 +72,22 @@ pub async fn get_workflow_executions(
     } else {
         None
     };
+    // Backlog 4a338576: the hierarchical outcome reports rolled up by
+    // run_label, with each label's metric distributions, on the same read.
+    let run_label_summary = if params.group_by_run_label.unwrap_or(false) {
+        Some(
+            epigraph_db::WorkflowRepository::run_label_summary(
+                &mut read,
+                viewer,
+                workflow_id,
+                window_days,
+            )
+            .await
+            .map_err(internal_error)?,
+        )
+    } else {
+        None
+    };
     read.commit().await.map_err(internal_error)?;
 
     let returned = rows.len();
@@ -109,6 +125,14 @@ pub async fn get_workflow_executions(
         response["deviation_summary"] = serde_json::json!({
             "window_days": window_days,
             "reasons": summary,
+        });
+    }
+    if let Some(labels) = run_label_summary {
+        response["run_label_summary"] = serde_json::json!({
+            "window_days": window_days,
+            "source": "workflow_outcome_reports",
+            "promotion_basis": PROMOTION_BASIS,
+            "labels": labels,
         });
     }
     success_json(&response)

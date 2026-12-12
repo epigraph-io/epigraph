@@ -120,6 +120,7 @@ pub(crate) mod vector_scan;
 pub mod webhook;
 pub mod workflow;
 pub mod workflow_execution;
+pub mod workflow_outcome_metrics;
 
 // Re-export all repositories for convenience
 pub use activity::ActivityRepository;

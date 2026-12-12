@@ -95,6 +95,7 @@ async fn get_workflow_executions_returns_recent_rows(pool: PgPool) {
         GetWorkflowExecutionsParams {
             include_deviation_summary: None,
             window_days: None,
+            group_by_run_label: None,
             workflow_id: wf.to_string(),
             limit: Some(10),
         },
@@ -122,6 +123,7 @@ async fn get_workflow_executions_returns_recent_rows(pool: PgPool) {
         GetWorkflowExecutionsParams {
             include_deviation_summary: None,
             window_days: None,
+            group_by_run_label: None,
             workflow_id: "not-a-uuid".into(),
             limit: None,
         },
@@ -195,6 +197,7 @@ async fn summary(
                 limit: Some(5),
                 include_deviation_summary: Some(true),
                 window_days,
+                group_by_run_label: None,
             },
         )
         .await
@@ -284,6 +287,7 @@ async fn the_deviation_summary_groups_recurring_reasons_by_step_lineage(pool: Pg
                 limit: Some(5),
                 include_deviation_summary: None,
                 window_days: None,
+                group_by_run_label: None,
             },
         )
         .await

@@ -183,6 +183,7 @@ async fn executions_seen(server: &EpiGraphMcpFull, viewer: &Viewer, wf: Uuid) ->
         GetWorkflowExecutionsParams {
             include_deviation_summary: None,
             window_days: None,
+            group_by_run_label: None,
             workflow_id: wf.to_string(),
             limit: Some(100),
         },

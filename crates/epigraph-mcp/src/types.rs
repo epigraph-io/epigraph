@@ -1403,10 +1403,16 @@ pub struct GetWorkflowExecutionsParams {
     pub include_deviation_summary: Option<bool>,
 
     #[schemars(
-        description = "Window for deviation_summary, in days back from now (default 30, clamped to 1-365)."
+        description = "Window for deviation_summary and run_label_summary, in days back from now (default 30, clamped to 1-365)."
     )]
     #[serde(default)]
     pub window_days: Option<i32>,
+
+    #[schemars(
+        description = "Also return `run_label_summary`: this workflow's hierarchical outcome reports over the last `window_days` days grouped by run_label (most-run first, at most 50), each with runs, successes, success_rate, counted_runs and, per reported metric, n, mean, p50, p90 and per_successful_run (the metric's total over the label's successful runs). Self-reported and advisory. Default false."
+    )]
+    #[serde(default)]
+    pub group_by_run_label: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
