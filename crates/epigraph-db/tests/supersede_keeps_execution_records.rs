@@ -18,6 +18,11 @@
 //! cascade, and the deferred replay's entry point that follows the
 //! replacement's chain to the current head.
 //!
+//! The plain test's claim carries no step marker (no `step_lineage_id`, no
+//! `executes` edge): the rule covers EVERY claim, as a span closed by
+//! `PUT /api/v1/spans/:id/close` (`span -generated->` / `-uses_evidence->` any claim)
+//! records the version it ran against whether or not that claim is a step.
+//!
 //! Verified to fail with the `source_type = ANY($11)` / `target_type =
 //! ANY($6)` conjuncts removed from `migrate_superseded_edges`.
 
@@ -211,7 +216,7 @@ fn assert_records_stay(before: &[(Uuid, Uuid)], after: &[(Uuid, Uuid)], step: Uu
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn plain_supersede_leaves_execution_records_on_the_retired_step(pool: PgPool) {
-    let (author, group) = fixture::seed_agent_with_group(&pool, "or2-plain").await;
+    let (author, group) = fixture::seed_agent_with_group(&pool, "exec-plain").await;
     let step = claim_of(&pool, author, group, "S1: measure the yield").await;
     let s = seed_execution_records(&pool, author, group, step).await;
     let before = ends(&pool, &s.records).await;
@@ -230,7 +235,7 @@ async fn plain_supersede_leaves_execution_records_on_the_retired_step(pool: PgPo
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn evolve_step_leaves_execution_records_on_the_frozen_step(pool: PgPool) {
-    let (author, group) = fixture::seed_agent_with_group(&pool, "or2-evolve").await;
+    let (author, group) = fixture::seed_agent_with_group(&pool, "exec-evolve").await;
     let step = claim_of(&pool, author, group, "S1: measure the yield").await;
     let s = seed_execution_records(&pool, author, group, step).await;
     let before = ends(&pool, &s.records).await;
@@ -262,7 +267,7 @@ async fn evolve_step_leaves_execution_records_on_the_frozen_step(pool: PgPool) {
 /// replay ran); the records still stay on the step that ran.
 #[sqlx::test(migrations = "../../migrations")]
 async fn replay_to_the_head_leaves_execution_records_on_the_retired_step(pool: PgPool) {
-    let (author, group) = fixture::seed_agent_with_group(&pool, "or2-replay").await;
+    let (author, group) = fixture::seed_agent_with_group(&pool, "exec-replay").await;
     let step = claim_of(&pool, author, group, "S1: measure the yield").await;
     let s = seed_execution_records(&pool, author, group, step).await;
     let before = ends(&pool, &s.records).await;

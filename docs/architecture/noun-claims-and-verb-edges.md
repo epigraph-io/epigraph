@@ -139,7 +139,7 @@ When a claim is replaced (`supersede_claim`, or `evolve_step` with `supersedes`)
 
 Everything else moves with the head: `decomposes_to` in both directions, `continues_argument`, `section_follows`, `alternative_of`, and strengthening edges such as `supports`. The rule is derived from the rows, so the deferred replay applies it without knowing the original caller (backlog 8d3b4527).
 
-**Execution records stay on the step that ran (backlog 4cca5b35).** Superseding a step must never move the record of an execution that used it. EVERY supersession (a plain `supersede_claim`, `evolve_step(supersedes)`, and the deferred replay onto the current head) leaves on the retired claim, in either direction and whatever the relationship, every edge whose other endpoint is an execution record: an `activity`, a `span` or an `experiment_result` (`claim.rs::EXECUTION_RECORD_ENDPOINT_TYPES`). The rule reads the edge's endpoint type from the row, so it needs no step lineage (a plain supersede of a step writes a successor with none). `add_step` and `delete_step` never run the cascade, so they move nothing.
+**Execution records stay on the step that ran (backlog 4cca5b35).** Superseding a step must never move the record of an execution that used it. EVERY supersession (a plain `supersede_claim`, `evolve_step(supersedes)`, and the deferred replay onto the current head) leaves on the retired claim, in either direction and whatever the relationship, every edge whose other endpoint is an execution record: an `activity`, a `span` or an `experiment_result` (`claim.rs::EXECUTION_RECORD_ENDPOINT_TYPES`). The rule reads the edge's endpoint type from the row, so it needs no step lineage (a plain supersede of a step writes a successor with none), and it covers every claim, not only steps: a span closed by `PUT /api/v1/spans/:id/close` (`span -generated->` / `-uses_evidence->` a claim) stays on the version it ran against, so an edge read of the head no longer lists that span; the head reaches it by following `supersedes`. `add_step` and `delete_step` never run the cascade, so they move nothing.
 
 What ties an execution to a step today, and what the cascade does to it:
 
@@ -148,7 +148,7 @@ What ties an execution to a step today, and what the cascade does to it:
 | a workflow's membership of its steps | `executes` edge, workflow → step | kept on a step-lineage supersession and on a non-public claim; moved by a plain supersede of a public step (unchanged) |
 | an outcome report's per-step row | `behavioral_executions.step_claim_id` | never: the cascade rewrites `edges` only, and no code path updates the column |
 | an outcome report | `workflow_outcome_reports` | never: it names the workflow, not a step |
-| a run, task or traced span that used or generated the step, a measured result | edge to or from an `activity`, `span` or `experiment_result` node | kept (this rule) |
+| a run or traced span that used or generated the step, a measured result | edge to or from an `activity`, `span` or `experiment_result` node | kept (this rule) |
 | an `actual` or observation stored as a CLAIM, a `deviates_from` edge | claim → step edge | moved: a claim-typed execution record carries no row marker the cascade can read; observations and `deviates_from` are not built yet |
 | `task`, `event`, `experiment`, `analysis` nodes | edges to the step | moved: plans, announcements or interpretations, not a record of one execution; awaiting a decision |
 
