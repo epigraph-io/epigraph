@@ -238,7 +238,12 @@ mod tests {
     #[test]
     fn the_registry_is_sorted_and_unique() {
         for pair in REGISTRY.windows(2) {
-            assert!(pair[0].name < pair[1].name, "{} / {}", pair[0].name, pair[1].name);
+            assert!(
+                pair[0].name < pair[1].name,
+                "{} / {}",
+                pair[0].name,
+                pair[1].name
+            );
         }
     }
 
@@ -296,7 +301,10 @@ mod tests {
         assert!(write_refusal("used", "experiment", "source_artifact").is_none());
         assert!(write_refusal("used", "activity", "agent").is_none());
         let wrong = write_refusal("used", "claim", "claim").expect("claim -> claim refused");
-        assert!(wrong.contains("source") && wrong.contains("'claim'"), "{wrong}");
+        assert!(
+            wrong.contains("source") && wrong.contains("'claim'"),
+            "{wrong}"
+        );
         let wrong = write_refusal("used", "experiment", "claim").expect("-> claim refused");
         assert!(wrong.contains("target"), "{wrong}");
     }

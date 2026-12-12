@@ -3976,7 +3976,11 @@ mod db_tests {
         for (source, target, relationship) in [
             ((activity, "activity"), (input, "source_artifact"), "used"),
             ((activity, "activity"), (agent_id, "agent"), "used"),
-            ((derived, "source_artifact"), (input, "source_artifact"), "based_on"),
+            (
+                (derived, "source_artifact"),
+                (input, "source_artifact"),
+                "based_on",
+            ),
         ] {
             let (status, body) =
                 post_edge(&router, typed_edge_body(source, target, relationship)).await;
@@ -4011,8 +4015,18 @@ mod db_tests {
         for (source, target, relationship, wrong_end) in [
             ((a, "claim"), (b, "claim"), "used", "source"),
             ((activity, "activity"), (a, "claim"), "used", "target"),
-            ((a, "claim"), (artifact, "source_artifact"), "based_on", "source"),
-            ((artifact, "source_artifact"), (a, "claim"), "based_on", "target"),
+            (
+                (a, "claim"),
+                (artifact, "source_artifact"),
+                "based_on",
+                "source",
+            ),
+            (
+                (artifact, "source_artifact"),
+                (a, "claim"),
+                "based_on",
+                "target",
+            ),
         ] {
             let (status, body) =
                 post_edge(&router, typed_edge_body(source, target, relationship)).await;

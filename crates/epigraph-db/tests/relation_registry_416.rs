@@ -83,15 +83,17 @@ async fn moves_belief_agrees_with_the_sql_belief_paths(pool: PgPool) {
             spec.name
         );
         if !spec.moves_belief {
-            assert_eq!(factors, 0, "{} is belief-neutral but mints a factor", spec.name);
+            assert_eq!(
+                factors, 0,
+                "{} is belief-neutral but mints a factor",
+                spec.name
+            );
         }
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_checks_refuse_a_belief_moving_verb_and_an_untyped_enforced_relation(
-    pool: PgPool,
-) {
+async fn the_checks_refuse_a_belief_moving_verb_and_an_untyped_enforced_relation(pool: PgPool) {
     let verb = sqlx::query(
         "INSERT INTO public.relation_registry VALUES \
          ('x_verb', NULL, NULL, true, NULL, true, false)",
@@ -100,7 +102,8 @@ async fn the_checks_refuse_a_belief_moving_verb_and_an_untyped_enforced_relation
     .await
     .expect_err("a verb that moves belief");
     assert!(
-        verb.to_string().contains("relation_registry_verb_is_belief_neutral"),
+        verb.to_string()
+            .contains("relation_registry_verb_is_belief_neutral"),
         "{verb}"
     );
     let untyped = sqlx::query(
@@ -111,7 +114,9 @@ async fn the_checks_refuse_a_belief_moving_verb_and_an_untyped_enforced_relation
     .await
     .expect_err("an enforced relation with an unconstrained end");
     assert!(
-        untyped.to_string().contains("relation_registry_enforced_is_typed"),
+        untyped
+            .to_string()
+            .contains("relation_registry_enforced_is_typed"),
         "{untyped}"
     );
 }
@@ -171,7 +176,10 @@ async fn the_416_undo_drops_the_table_and_416_re_applies(pool: PgPool) {
             .execute(&pool)
             .await
             .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
-        assert!(!registry_exists(&pool).await, "the {run} run leaves the table");
+        assert!(
+            !registry_exists(&pool).await,
+            "the {run} run leaves the table"
+        );
     }
     sqlx::raw_sql(&repo_file("migrations/416_relation_registry.sql"))
         .execute(&pool)

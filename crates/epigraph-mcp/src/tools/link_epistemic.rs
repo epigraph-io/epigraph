@@ -808,8 +808,7 @@ mod tests {
     fn the_epistemic_set_is_the_registrys_belief_movers() {
         use std::collections::BTreeSet;
         let tool: BTreeSet<&str> = EPISTEMIC_RELATIONSHIPS.iter().copied().collect();
-        let registry: BTreeSet<&str> =
-            epigraph_core::relation_registry::belief_moving().collect();
+        let registry: BTreeSet<&str> = epigraph_core::relation_registry::belief_moving().collect();
         assert_eq!(tool, registry);
     }
 
