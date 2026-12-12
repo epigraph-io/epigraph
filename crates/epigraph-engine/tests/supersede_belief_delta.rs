@@ -346,6 +346,46 @@ async fn world_with(pool: &PgPool, private: bool) -> World {
             .await
             .expect("count");
     assert_eq!(e4_factors, 0, "PREMISE: the withdrawn edge is factorless");
+    // NOT selected by R-131 either (backlog d24e7189, migration 417): a
+    // CANDIDATE corroborates edge between current committed claims, and a
+    // committed refutes edge out of a CANDIDATE claim. Both are factorless by
+    // design until committed, so neither is a missing factor.
+    let c7 = fixture::seed_public_claim(pool, agent, "k0 c7").await;
+    let c8 = fixture::seed_public_claim(pool, agent, "k0 c8").await;
+    let candidate_edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            candidate_state) \
+         VALUES ($1, 'claim', $2, 'claim', 'corroborates', 'candidate') RETURNING id",
+    )
+    .bind(c7)
+    .bind(c8)
+    .fetch_one(pool)
+    .await
+    .expect("stage a candidate edge");
+    let c9: Uuid = sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, candidate_state) \
+         VALUES ($1, sha256($1::bytea), 0.8, $2, true, 'public', $3, 'candidate') \
+         RETURNING id",
+    )
+    .bind(format!("k0 c9 candidate {}", Uuid::new_v4()))
+    .bind(agent)
+    .bind(fixture::world_group(pool).await)
+    .fetch_one(pool)
+    .await
+    .expect("stage a candidate claim");
+    let from_candidate = edge(pool, c9, c8, "refutes").await;
+    let staged_factors: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM factors WHERE properties->>'source_edge_id' = ANY($1::text[])",
+    )
+    .bind(vec![candidate_edge.to_string(), from_candidate.to_string()])
+    .fetch_one(pool)
+    .await
+    .expect("count");
+    assert_eq!(
+        staged_factors, 0,
+        "PREMISE: 417's mint skips both staged edges"
+    );
 
     World {
         _scoped: scoped,
@@ -495,8 +535,8 @@ async fn the_delta_predicts_what_the_real_cascade_then_writes(pool: PgPool) {
     assert_eq!(
         (r131.edges, r131.slots_minted, r131.edges_on_held_slots),
         (3, 2, 0),
-        "three factorless edges in force (not the withdrawn one), two slots (the symmetric pair \
-         shares one): {r131:?}"
+        "three factorless edges in force (not the withdrawn one, nor the candidate edge or the \
+         edge out of a candidate claim), two slots (the symmetric pair shares one): {r131:?}"
     );
 
     let combined = report.combined.as_ref().expect("combined block");

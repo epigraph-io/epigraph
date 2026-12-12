@@ -63,7 +63,9 @@ SELECT mf.id, mf.claim_id, e.id, e.source_id, lower(e.relationship),
  ORDER BY e.id, mf.claim_id, mf.id"#;
 
 /// In-force claim-to-claim `corroborates` / `refutes` edges (either spelling)
-/// between two current claims, with no BP factor keyed on them, and the
+/// between two current COMMITTED claims, the edge itself committed (a
+/// candidate or rejected edge, or one touching such a claim, has no factor by
+/// design, migration 417), with no BP factor keyed on them, and the
 /// factor slot each would mint: the mapping of `edge_to_factor_type`, the
 /// function the INSERT trigger and `REGENERATE_EDGE_FACTORS_SQL` both use, and
 /// whether a factor already holds that `(type, pair)` slot (in which case the
@@ -89,6 +91,8 @@ SELECT e.id, e.source_id, e.target_id, lower(e.relationship), ft.factor_type::te
  WHERE e.source_type = 'claim' AND e.target_type = 'claim'
    AND (e.valid_to IS NULL OR e.valid_to > now())
    AND COALESCE(s.is_current, true) AND COALESCE(t.is_current, true)
+   AND e.candidate_state = 'committed'
+   AND s.candidate_state = 'committed' AND t.candidate_state = 'committed'
    AND lower(e.relationship) IN ('corroborates', 'refutes')
    AND NOT EXISTS (SELECT 1 FROM factors f WHERE f.properties->>'source_edge_id' = e.id::text)
  ORDER BY e.id"#;
