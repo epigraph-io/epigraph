@@ -14,7 +14,12 @@
 //! With the `{VISIBILITY:r}` markers removed from the statements, the
 //! stranger's roll-up and cohort of the public workflow hold the narrowed
 //! report; with `counts_for_promotion IS TRUE` dropped from `cohort_runs`,
-//! the uncounted run is in the cohort.
+//! the uncounted run is in the cohort; with the `{VISIBILITY:w}` marker
+//! removed from the roll-up's label statement or from `cohort_runs`, the
+//! stranger sees the widened report on the group workflow. (The roll-up's
+//! metric statement keeps its own `{VISIBILITY:w}` as a second fence: its
+//! rows are only attached to labels the label statement returned, so no
+//! test can observe that marker alone.)
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -64,7 +69,7 @@ async fn runs_of_a(pool: &PgPool, viewer: &Viewer, workflow: Uuid) -> Option<(i6
     labels
         .iter()
         .find(|l| l.run_label.as_deref() == Some("a"))
-        .map(|l| (l.runs, l.metrics["turns"].n))
+        .map(|l| (l.runs, l.metrics.get("turns").map_or(0, |d| d.n)))
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -91,7 +96,15 @@ async fn the_summary_filters_reports_and_workflow_by_the_viewer(pool: PgPool) {
     );
 
     let private = workflow(&pool, "group", g).await;
-    report(&pool, private, 5.0).await;
+    let hidden = report(&pool, private, 5.0).await;
+    // The report itself is public, so only the workflow filter hides it
+    // (under 363 an outsider's report on a workflow it later loses keeps its
+    // own tenancy; review finding on D1212haa-05).
+    sqlx::query("UPDATE workflow_outcome_reports SET visibility = 'public' WHERE id = $1")
+        .bind(hidden)
+        .execute(&pool)
+        .await
+        .expect("widen the report");
     assert_eq!(runs_of_a(&pool, &member, private).await, Some((1, 1)));
     assert_eq!(
         runs_of_a(&pool, &stranger, private).await,
