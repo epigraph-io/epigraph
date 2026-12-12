@@ -1666,6 +1666,15 @@ pub struct GetNeighborhoodParams {
 
     #[schemars(description = "Maximum number of edges to return (default 50)")]
     pub limit: Option<i64>,
+
+    #[schemars(
+        description = "Also return RETIRED edges: those whose valid_to has passed (retracted with \
+                       patch_edge valid_to, or retired by a cascade). Default false: only edges \
+                       in force are returned, and retired_omitted counts the retired edges left \
+                       out. Every returned edge carries valid_to and retired either way."
+    )]
+    #[serde(default)]
+    pub include_retired: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3738,6 +3747,13 @@ pub struct NeighborhoodEdge {
     pub target_id: String,
     pub target_type: String,
     pub relationship: String,
+    /// The end of the edge's validity window (RFC3339), `None` while it is
+    /// open. A future `valid_to` is a scheduled retirement.
+    pub valid_to: Option<String>,
+    /// Whether the edge is out of force: `valid_to` set and not after the
+    /// database clock at read time (backlog c7b9d39f). Only
+    /// `include_retired: true` returns such an edge.
+    pub retired: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -3749,6 +3765,9 @@ pub struct NeighborhoodResponse {
     pub node_types: Vec<String>,
     pub edge_count: usize,
     pub edges: Vec<NeighborhoodEdge>,
+    /// Retired edges that matched the filters but were left out because
+    /// `include_retired` was not set. 0 when it was.
+    pub retired_omitted: usize,
 }
 
 #[derive(Debug, Serialize)]
