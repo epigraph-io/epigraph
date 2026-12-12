@@ -1488,7 +1488,7 @@ pub async fn report_workflow_outcome(
             crate::tools::workflow_hierarchical::OutcomeReportMeta {
                 outcome_details: &params.outcome_details,
                 idempotency_key: params.idempotency_key.as_deref(),
-                metrics: None,
+                metrics: params.metrics.as_ref(),
             },
         )
         .await;
@@ -1501,6 +1501,15 @@ pub async fn report_workflow_outcome(
         return Err(invalid_params(format!(
             "workflow {workflow_id} is not a workflows-table id you can read; \
              `idempotency_key` is supported for workflows-table ids only"
+        )));
+    }
+    // Per-run metrics live on the hierarchical report row (migration 418); a
+    // flat claim has none, so refuse them rather than drop them (backlog
+    // 4a338576). Before any write, like the key refusal above.
+    if params.metrics.is_some() {
+        return Err(invalid_params(format!(
+            "workflow {workflow_id} is not a workflows-table id you can read; \
+             `metrics` is supported for workflows-table ids only"
         )));
     }
 

@@ -194,6 +194,7 @@ async fn report(
         server,
         viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: workflow_id.to_string(),
             success: true,
@@ -1439,6 +1440,7 @@ async fn refusals(
         server,
         viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: workflow_id.to_string(),
             success: true,

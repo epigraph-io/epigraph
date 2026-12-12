@@ -1510,6 +1510,12 @@ pub struct ReportWorkflowOutcomeParams {
     pub idempotency_key: Option<String>,
 
     #[schemars(
+        description = "Optional per-run numeric metrics, for a workflows-table id only, bounded as on report_hierarchical_outcome (e.g. {\"weighted_tokens\": 81234, \"wall_s\": 412.5}). Refused for a legacy flat workflow claim, which has no report row to store them on."
+    )]
+    #[serde(default)]
+    pub metrics: Option<std::collections::BTreeMap<String, f64>>,
+
+    #[schemars(
         description = "Execution quality 0.0-1.0 (default: 1.0 if success, 0.0 if failure)"
     )]
     pub quality: Option<f64>,

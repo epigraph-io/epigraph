@@ -2219,6 +2219,7 @@ async fn mcp_reports(
         &w.c_server,
         &viewer,
         epigraph_mcp::types::ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: workflow_id.to_string(),
             success: true,

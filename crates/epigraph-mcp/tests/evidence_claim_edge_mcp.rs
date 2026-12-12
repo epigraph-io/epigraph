@@ -287,6 +287,7 @@ async fn report_workflow_outcome_stores_the_outcomes_direction(pool: PgPool) {
             &server,
             &viewer,
             ReportWorkflowOutcomeParams {
+                metrics: None,
                 workflow_id: wf.to_string(),
                 success,
                 execution_log: vec![StepExecution {

@@ -215,6 +215,7 @@ async fn report_workflow_outcome_weights_its_quality_from_the_served_calibration
         &server,
         &viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: claim_id.to_string(),
             success: true,

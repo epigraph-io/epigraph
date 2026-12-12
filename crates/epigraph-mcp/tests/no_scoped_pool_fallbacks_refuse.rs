@@ -252,6 +252,7 @@ async fn improve_workflow_hierarchy_without_a_scoped_pool_is_refused(pool: PgPoo
 
 fn outcome(workflow_id: Uuid, key: Option<&str>) -> ReportWorkflowOutcomeParams {
     ReportWorkflowOutcomeParams {
+        metrics: None,
         workflow_id: workflow_id.to_string(),
         success: true,
         execution_log: vec![StepExecution {

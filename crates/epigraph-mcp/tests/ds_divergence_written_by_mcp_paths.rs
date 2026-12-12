@@ -966,6 +966,7 @@ async fn report_workflow_outcome_counts_its_outcome_bba(pool: PgPool) {
         .expect("re-own the workflow claim into the server agent's group");
 
     let report = |success: bool, details: &str| epigraph_mcp::types::ReportWorkflowOutcomeParams {
+        metrics: None,
         idempotency_key: None,
         workflow_id: wf.to_string(),
         success,
