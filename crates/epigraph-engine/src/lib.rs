@@ -141,6 +141,7 @@ pub mod triple_extractor;
 pub mod uncertainty;
 pub mod visibility_act;
 pub mod voi;
+pub mod workflow_cohort;
 pub mod workflow_promotion;
 
 #[allow(deprecated)]
