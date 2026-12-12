@@ -114,6 +114,24 @@ async fn report(
     key: Option<&str>,
     details: &str,
 ) -> serde_json::Value {
+    report_steps(server, viewer, auth, workflow_id, success, key, details, 1).await
+}
+
+/// [`report`] with `steps` step executions. The plan has one step, so every
+/// index past 0 is written as an unresolved step row: the run still writes
+/// `steps` `behavioral_executions` rows, which is what the promotion tests
+/// below need.
+#[allow(clippy::too_many_arguments)]
+async fn report_steps(
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    auth: &epigraph_auth::AuthContext,
+    workflow_id: Uuid,
+    success: bool,
+    key: Option<&str>,
+    details: &str,
+    steps: usize,
+) -> serde_json::Value {
     let out = epigraph_mcp::tools::workflow_hierarchical::report_hierarchical_outcome(
         server,
         viewer,
@@ -121,13 +139,15 @@ async fn report(
             idempotency_key: key.map(str::to_string),
             workflow_id: workflow_id.to_string(),
             success,
-            step_executions: vec![HierarchicalStepExecution {
-                step_index: 0,
-                planned: "the step".to_string(),
-                actual: "done".to_string(),
-                deviated: false,
-                deviation_reason: Some(details.to_string()),
-            }],
+            step_executions: (0..steps)
+                .map(|step_index| HierarchicalStepExecution {
+                    step_index,
+                    planned: "the step".to_string(),
+                    actual: "done".to_string(),
+                    deviated: false,
+                    deviation_reason: Some(details.to_string()),
+                })
+                .collect(),
             outcome_details: details.to_string(),
             quality: Some(1.0),
             run_label: None,
@@ -141,12 +161,23 @@ async fn report(
 }
 
 async fn variant_sample(server: &EpiGraphMcpFull, viewer: &Viewer, variant: Uuid) -> (i64, i64) {
+    variant_sample_in(server, viewer, variant, 50).await
+}
+
+/// `evaluate_workflow_promotion`'s variant `(successes, total)` over the
+/// newest `window` runs.
+async fn variant_sample_in(
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    variant: Uuid,
+    window: i64,
+) -> (i64, i64) {
     let out = epigraph_mcp::tools::workflows::evaluate_workflow_promotion(
         server,
         viewer,
         EvaluateWorkflowPromotionParams {
             workflow_id: variant.to_string(),
-            window: Some(50),
+            window: Some(window),
         },
     )
     .await
@@ -372,4 +403,64 @@ async fn the_writer_arm_does_not_count_and_the_admin_arm_counts_audited(pool: Pg
     .await;
     assert_eq!(again["idempotent_replay"], true, "{again}");
     assert_eq!(audits().await, 1, "a replay writes no second audit row");
+}
+
+/// Backlog 2e84b19b: a hierarchical report writes one `behavioral_executions`
+/// row per step, each carrying the run's `success`. The promotion sample
+/// counted those rows, so ONE eighteen-step run from the submitter was
+/// eighteen trials and alone cleared `min_executions` (10). It is one trial.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_many_step_run_is_one_promotion_trial(pool: PgPool) {
+    let scopes = ["claims:read", "claims:write"];
+    let (submitter, s_auth, s_view) = seed_caller(&pool, &scopes).await;
+    let (_stranger, _x_auth, x_view) = seed_caller(&pool, &scopes).await;
+    let group = personal_group_of(&pool, submitter).await;
+    let parent = plan(&pool, submitter, group).await;
+    let wf = plan(&pool, submitter, group).await;
+    insert_claim_edge(&pool, wf, parent, "variant_of").await;
+    let (server, scoped) = app_role_server(&pool).await;
+
+    report_steps(&server, &s_view, &s_auth, wf, true, None, "long run", 18).await;
+    assert_eq!(
+        readable(&scoped, &x_view, "long run").await,
+        (1, 18),
+        "the run is one report with eighteen step rows"
+    );
+    assert_eq!(
+        variant_sample(&server, &x_view, wf).await,
+        (1, 1),
+        "one eighteen-step run is one promotion trial, not eighteen"
+    );
+
+    report_steps(&server, &s_view, &s_auth, wf, false, None, "failed run", 18).await;
+    assert_eq!(
+        variant_sample(&server, &x_view, wf).await,
+        (1, 2),
+        "a second (failed) run is the second trial"
+    );
+    assert_eq!(use_count(&pool, wf).await, 2);
+}
+
+/// Backlog 2e84b19b: the promotion window is the newest `window` RUNS. On
+/// rows, a window of 2 held only the two step rows of the newest run, so the
+/// older failure fell out of the sample.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_promotion_window_counts_runs_not_step_rows(pool: PgPool) {
+    let scopes = ["claims:read", "claims:write"];
+    let (submitter, s_auth, s_view) = seed_caller(&pool, &scopes).await;
+    let group = personal_group_of(&pool, submitter).await;
+    let parent = plan(&pool, submitter, group).await;
+    let wf = plan(&pool, submitter, group).await;
+    insert_claim_edge(&pool, wf, parent, "variant_of").await;
+    let (server, _scoped) = app_role_server(&pool).await;
+
+    for (success, details) in [(true, "oldest"), (false, "middle"), (true, "newest")] {
+        report_steps(&server, &s_view, &s_auth, wf, success, None, details, 2).await;
+    }
+    assert_eq!(
+        variant_sample_in(&server, &s_view, wf, 2).await,
+        (1, 2),
+        "the newest two runs are a success and a failure"
+    );
+    assert_eq!(variant_sample_in(&server, &s_view, wf, 50).await, (2, 3));
 }
