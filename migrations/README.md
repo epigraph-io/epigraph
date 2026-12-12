@@ -6908,6 +6908,24 @@ the commit that closes it. No block is open.
   **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the triggers).
   **Applied to throwaway databases only, NOT to any deployed database.**
 
+- **418**: `workflow_outcome_report_metrics` (backlog 4a338576). A hierarchical outcome report
+  recorded whether a run succeeded and what it said, but not what it cost, so two run cohorts of
+  one workflow could not be compared on cost. Adds `workflow_outcome_reports.metrics jsonb NULL`
+  (catalog-only, no rewrite) with the CHECK `workflow_outcome_reports_metrics_shape`: NULL or a
+  flat object of non-negative numbers at most 4096 bytes long; a non-object, a non-number value
+  (string, null, object, array) or a negative value is refused 23514 whatever the writer. The
+  jsonpath is `strict` (lax mode unwraps `{"a":[1]}` to the `1`) and is evaluated only for an
+  object (a strict wildcard on a non-object raises instead of answering false). A drift guard
+  refuses a pre-existing `metrics` column. No grant or policy change: 221's SELECT, INSERT grant
+  covers the column and row security is per row, so a report's metrics carry the report's
+  tenancy (363); the application role has no UPDATE, so metrics are immutable. The transports
+  (MCP `report_hierarchical_outcome`, REST hierarchical outcome) also bound key names
+  (`^[a-z][a-z0-9_]{0,47}$`), at most 16 keys and values at most 1e12, and store `{}` as NULL.
+  Pinned by `epigraph-db/tests/workflow_outcome_report_metrics_418.rs`.
+  Undo: `docs/runbooks/418-undo.sql` (roll the binary back first: it writes and reads the column).
+  **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the column).
+  **Applied to throwaway databases only, NOT to any deployed database.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
