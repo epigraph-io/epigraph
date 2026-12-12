@@ -26,10 +26,19 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_engine::export::prov::{export_provenance_prov_o, ProvExportLimits};
+use epigraph_engine::export::prov::{
+    export_provenance_prov_o, ProvExportLimits, RecordIriBase, PROV_NAMESPACE,
+};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use uuid::Uuid;
+
+/// The public base every export in this file mints its record IRIs under.
+const TEST_BASE: &str = "https://test.example";
+
+fn test_base() -> RecordIriBase {
+    RecordIriBase::parse(TEST_BASE).expect("test base")
+}
 
 async fn try_test_pool() -> Option<PgPool> {
     let url = std::env::var("DATABASE_URL").ok()?;
@@ -119,6 +128,7 @@ async fn export_maps_predicates_and_leaves_edges_relationship_column_unchanged()
         child_claim,
         Some(5),
         ProvExportLimits::default(),
+        &test_base(),
     )
     .await
     .expect("export should succeed");
@@ -230,6 +240,7 @@ async fn export_as(
             max_nodes,
             max_content_chars: None,
         },
+        &test_base(),
     )
     .await
     .expect("export")
@@ -439,4 +450,175 @@ async fn a_hidden_ancestor_past_the_depth_sets_no_flag(pool: PgPool) {
         "the flag must not reveal a hidden ancestor past the cut: {doc}"
     );
     assert_eq!(doc["depth_truncated"], false, "{doc}");
+}
+
+// ---------------------------------------------------------------------------
+// Record IRIs under a declared context (backlog fd501d58)
+// ---------------------------------------------------------------------------
+
+/// IRI expansion as a JSON-LD 1.1 processor performs it (JSON-LD 1.1 API,
+/// "IRI Expansion"), over the one inline context an export carries. It
+/// REFUSES a non-object `@context`: a string context is a remote document a
+/// processor must fetch, and the PROV namespace is not one, so under it
+/// nothing in the export is declared.
+struct InlineContext(serde_json::Map<String, serde_json::Value>);
+
+impl InlineContext {
+    fn of(doc: &serde_json::Value) -> Self {
+        match &doc["@context"] {
+            serde_json::Value::Object(ctx) => Self(ctx.clone()),
+            other => panic!(
+                "the export's @context must be an inline object declaring its prefixes; \
+                 {other} is a remote context load that declares nothing"
+            ),
+        }
+    }
+
+    /// Expand `value`; `vocab` for keys, `@type` values and `@vocab`-coerced
+    /// values, otherwise document-relative (an `@id`).
+    fn expand(&self, value: &str, vocab: bool) -> String {
+        if value.starts_with('@') || value.starts_with("_:") {
+            return value.to_string();
+        }
+        if vocab {
+            match self.0.get(value) {
+                Some(serde_json::Value::String(iri)) => return iri.clone(),
+                Some(serde_json::Value::Object(def)) => {
+                    if let Some(serde_json::Value::String(iri)) = def.get("@id") {
+                        return iri.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((prefix, suffix)) = value.split_once(':') {
+            if !suffix.starts_with("//") {
+                if let Some(serde_json::Value::String(ns)) = self.0.get(prefix) {
+                    return format!("{ns}{suffix}");
+                }
+            }
+            // Not a declared prefix: the value IS an IRI, of scheme `prefix`.
+            return value.to_string();
+        }
+        if vocab {
+            let Some(serde_json::Value::String(ns)) = self.0.get("@vocab") else {
+                panic!("{value:?} is an undefined term: a processor drops it on expansion");
+            };
+            return format!("{ns}{value}");
+        }
+        value.to_string()
+    }
+
+    fn coercion(&self, key: &str) -> Option<&str> {
+        self.0.get(key)?.get("@type")?.as_str()
+    }
+
+    /// An `@id`-coerced reference held under `key`, expanded.
+    fn reference(&self, node: &serde_json::Value, key: &str) -> String {
+        assert_eq!(
+            self.coercion(key),
+            Some("@id"),
+            "{key} holds a node reference, so the context must coerce it to @id"
+        );
+        self.expand(node[key].as_str().expect("a reference string"), false)
+    }
+}
+
+/// Backlog fd501d58: every id and reference of an export expands, under its
+/// own context, to an absolute record IRI `<base>/r/<kind>/<uuid>`; every key
+/// expands rather than being dropped; the PROV terms land in the PROV
+/// namespace. Under the bare-string context the export used to carry, the
+/// first assertion fails: nothing is declared.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_id_expands_to_an_absolute_record_iri(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "prov-iri").await;
+    let root = fixture::seed_public_claim(&pool, agent, "iri root").await;
+    let anc = fixture::seed_public_claim(&pool, agent, "iri ancestor").await;
+    let prior = fixture::seed_public_claim(&pool, agent, "iri prior").await;
+    let derived = public_edge(&pool, anc, root, "derived_from").await;
+    let revised = public_edge(&pool, root, prior, "supersedes").await;
+
+    let viewer = fixture::public_viewer(&pool).await;
+    let doc = export_as(&pool, &viewer, root, 5, None).await;
+    let ctx = InlineContext::of(&doc);
+    let prov = |term: &str| format!("{PROV_NAMESPACE}{term}");
+    let record = |kind: &str, id: Uuid| format!("{TEST_BASE}/r/{kind}/{id}");
+
+    assert_eq!(ctx.reference(&doc, "root_claim"), record("claim", root));
+    for key in doc.as_object().expect("document").keys() {
+        let expanded = ctx.expand(key, true);
+        if ["entities", "agents", "relations"].contains(&key.as_str()) {
+            assert_eq!(expanded, "@included", "{key} lists nodes of the graph");
+        }
+    }
+
+    let entities: std::collections::BTreeSet<String> = doc["entities"]
+        .as_array()
+        .expect("entities")
+        .iter()
+        .map(|e| {
+            assert_eq!(
+                ctx.expand(e["@type"].as_str().unwrap(), true),
+                prov("Entity")
+            );
+            for key in e.as_object().unwrap().keys() {
+                ctx.expand(key, true);
+            }
+            ctx.expand(e["@id"].as_str().unwrap(), false)
+        })
+        .collect();
+    let want: std::collections::BTreeSet<String> = [root, anc, prior]
+        .iter()
+        .map(|id| record("claim", *id))
+        .collect();
+    assert_eq!(entities, want, "{doc}");
+
+    for a in doc["agents"].as_array().expect("agents") {
+        assert_eq!(
+            ctx.expand(a["@type"].as_str().unwrap(), true),
+            prov("Agent")
+        );
+        assert_eq!(
+            ctx.expand(a["@id"].as_str().unwrap(), false),
+            record("agent", agent)
+        );
+    }
+
+    let relations = doc["relations"].as_array().expect("relations");
+    let mut attributions = 0;
+    let mut edges = std::collections::BTreeSet::new();
+    for r in relations {
+        for key in r.as_object().unwrap().keys() {
+            ctx.expand(key, true);
+        }
+        assert_eq!(ctx.coercion("predicate"), Some("@vocab"));
+        let predicate = ctx.expand(r["predicate"].as_str().unwrap(), true);
+        assert!(predicate.starts_with(PROV_NAMESPACE), "{predicate}");
+        let id = ctx.expand(r["@id"].as_str().unwrap(), false);
+        match ctx.expand(r["@type"].as_str().unwrap(), true).as_str() {
+            t if t == prov("Attribution") => {
+                attributions += 1;
+                assert!(id.starts_with("_:"), "an attribution has no row: {id}");
+                assert!(want.contains(&ctx.reference(r, "prov:entity")), "{r}");
+                assert_eq!(ctx.reference(r, "prov:agent"), record("agent", agent));
+            }
+            t if t == prov("Relation") => {
+                assert!(
+                    want.contains(&ctx.reference(r, "prov:generatedEntity")),
+                    "{r}"
+                );
+                assert!(want.contains(&ctx.reference(r, "prov:usedEntity")), "{r}");
+                edges.insert(id);
+            }
+            other => panic!("unexpected relation type {other}"),
+        }
+    }
+    assert_eq!(attributions, 3, "one attribution per entity: {doc}");
+    assert_eq!(
+        edges,
+        [record("edge", derived), record("edge", revised)]
+            .into_iter()
+            .collect(),
+        "{doc}"
+    );
 }

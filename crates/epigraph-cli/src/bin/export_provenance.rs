@@ -12,6 +12,14 @@
 //!     epigraph-export-provenance --claim-id <uuid> --max-nodes 2000
 //!     epigraph-export-provenance --claim-id <uuid> --unbounded
 //!
+//! # Record IRIs
+//!
+//! The document's inline `@context` maps its `claim:`, `edge:` and `agent:`
+//! ids to `<base>/r/<kind>/`, so they expand to absolute record IRIs of the
+//! instance that issued them (backlog fd501d58). The base is `--iri-base`, or
+//! `EPIGRAPH_PUBLIC_BASE_URL` when the flag is absent; there is no default,
+//! since an export under a made-up origin names records no instance serves.
+//!
 //! # Bounded by default
 //!
 //! The export has no row cap of its own: every kept claim costs about two
@@ -31,7 +39,7 @@
 //! documented follow-up, not implemented here.
 
 use clap::Parser;
-use epigraph_engine::export::prov::ProvExportLimits;
+use epigraph_engine::export::prov::{ProvExportLimits, RecordIriBase};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -75,6 +83,11 @@ struct Cli {
     /// Write the JSON-LD document to this file instead of stdout.
     #[arg(long)]
     output: Option<PathBuf>,
+
+    /// Public base URL of this instance; record IRIs are
+    /// `<base>/r/<kind>/<uuid>`.
+    #[arg(long, env = "EPIGRAPH_PUBLIC_BASE_URL", value_parser = RecordIriBase::parse)]
+    iri_base: RecordIriBase,
 }
 
 /// A limit of 0 would export a document with no root entity (or no content),
@@ -146,6 +159,7 @@ async fn run(
         cli.claim_id,
         cli.max_depth,
         limits,
+        &cli.iri_base,
     )
     .await?;
     if document["truncated"] == true {
@@ -173,10 +187,16 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        parse_with_base("https://graph.example/", args)
+    }
+
+    fn parse_with_base(base: &str, args: &[&str]) -> Result<Cli, clap::Error> {
         let mut argv = vec![
             "export_provenance",
             "--claim-id",
             "00000000-0000-0000-0000-000000000001",
+            "--iri-base",
+            base,
         ];
         argv.extend_from_slice(args);
         Cli::try_parse_from(argv)
@@ -203,6 +223,14 @@ mod tests {
         assert!(parse(&["--max-content-chars", "0"]).is_err());
         let l = limits(&parse(&["--max-nodes", "1", "--max-content-chars", "1"]).expect("parse"));
         assert_eq!((l.max_nodes, l.max_content_chars), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn the_iri_base_is_parsed_and_validated() {
+        let cli = parse(&[]).expect("parse");
+        assert_eq!(cli.iri_base.as_str(), "https://graph.example");
+        assert!(parse_with_base("graph.example", &[]).is_err());
+        assert!(parse_with_base("https://graph.example/?q", &[]).is_err());
     }
 
     #[test]

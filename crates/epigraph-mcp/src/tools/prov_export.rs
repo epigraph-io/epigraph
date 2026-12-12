@@ -10,13 +10,13 @@
 
 use rmcp::model::*;
 
-use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
+use crate::errors::{internal_error, internal_error_text, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::ExportProvenanceProvOParams;
 
 use epigraph_core::ClaimId;
 use epigraph_db::ClaimRepository;
-use epigraph_engine::export::prov::ProvExportLimits;
+use epigraph_engine::export::prov::{ProvExportLimits, RecordIriBase};
 
 /// Default ancestor depth: `get_provenance`'s, so the two provenance reads
 /// walk the same distance unless asked otherwise.
@@ -64,6 +64,26 @@ fn effective_limits(params: &ExportProvenanceProvOParams) -> ProvExportLimits {
     }
 }
 
+/// The origin the export's record IRIs are minted under (backlog fd501d58):
+/// the server's public base URL. Without one there is no origin to name the
+/// records by, and an export under a made-up origin would name records no
+/// instance serves, so the call is refused rather than answered.
+fn record_iri_base(server: &EpiGraphMcpFull) -> Result<RecordIriBase, McpError> {
+    let Some(base) = server.public_base_url.as_deref() else {
+        return Err(McpError::invalid_request(
+            "export_provenance_prov_o: this server has no public base URL configured \
+             (EPIGRAPH_PUBLIC_BASE_URL), so it cannot name its records by IRI"
+                .to_string(),
+            None,
+        ));
+    };
+    RecordIriBase::parse(base).map_err(|e| {
+        internal_error_text(format!(
+            "export_provenance_prov_o: EPIGRAPH_PUBLIC_BASE_URL is not a usable IRI base: {e}"
+        ))
+    })
+}
+
 pub async fn export_provenance_prov_o(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -72,6 +92,7 @@ pub async fn export_provenance_prov_o(
     let id = parse_uuid(&params.claim_id)?;
     let depth = effective_depth(params.max_depth);
     let limits = effective_limits(&params);
+    let iri_base = record_iri_base(server)?;
 
     let mut read = server.read_as(viewer, "export_provenance_prov_o").await?;
     // The root first, with `get_claim`'s refusal: a claim this caller cannot
@@ -90,6 +111,7 @@ pub async fn export_provenance_prov_o(
         id,
         Some(depth),
         limits,
+        &iri_base,
     )
     .await
     .map_err(internal_error)?;
