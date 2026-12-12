@@ -59,10 +59,12 @@
 //! `ds_bayesian_divergence` rows as folded for the old audience. The act then
 //! writes the claim's `ds_combined_beliefs` rows afresh, at the keys it had
 //! before the act and for the new audience
-//! ([`crate::scoped_belief::refresh_scoped_beliefs`]: `global` and
-//! `perspective` scopes, each best-effort under its own savepoint as the REST
-//! route writes them), so a scoped read right after the act finds a value
-//! (backlog 4d8df0cf). A key with nothing admissible left gets no row.
+//! ([`crate::scoped_belief::refresh_scoped_beliefs`]: `global`,
+//! `perspective` and `community` scopes, each best-effort under its own
+//! savepoint as the REST route writes them), so a scoped read right after the
+//! act finds a value (backlog 4d8df0cf). A key with nothing admissible left
+//! gets no row. A community row is the fold of its member perspectives'
+//! admissible BBAs, the members read on the act's own transaction.
 //!
 //! # The Beta track
 //!
@@ -139,9 +141,12 @@
 //!   audience. The cache refold has the same window. The next act on the
 //!   claim, or [`rebuild_moved_beta_tracks`] (which locks `FOR UPDATE`),
 //!   clears it.
-//! * A `community` scoped row is not written afresh: its fold reads the
-//!   community's members and mass override on the raw pool. It stays absent
-//!   until the next computation that stores it.
+//! * A `community` scoped row of a community with a mass override on the
+//!   row's frame, or of one the caller does not read, is not written afresh:
+//!   the REST route stores the override there, the community's own frame-wide
+//!   masses rather than a fold of the claim's evidence, and the act does not
+//!   carry it to the new audience. It stays absent until the next computation
+//!   that stores it.
 //! * `ds_bayesian_divergence` rows are not written afresh. A row records one
 //!   evidence write (the BetP after it against the posterior after it), and
 //!   the act is not one; the claim's next live evidence write records its row

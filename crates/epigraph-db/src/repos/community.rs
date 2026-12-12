@@ -565,13 +565,15 @@ impl CommunityRepository {
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
-    /// Get all member perspective IDs for a community
+    /// Get all member perspective IDs for a community, on any executor: the
+    /// REST evidence route reads them on the pool, a widening act
+    /// (`epigraph_engine::visibility_act`) on its own stamped transaction.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool))]
-    pub async fn member_perspective_ids(
-        pool: &PgPool,
+    #[instrument(skip(executor))]
+    pub async fn member_perspective_ids<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         community_id: Uuid,
     ) -> Result<Vec<Uuid>, DbError> {
         let rows: Vec<(Uuid,)> = sqlx::query_as(
@@ -581,7 +583,7 @@ impl CommunityRepository {
             "#,
         )
         .bind(community_id)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await?;
 
         Ok(rows.into_iter().map(|(id,)| id).collect())
