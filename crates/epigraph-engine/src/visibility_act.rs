@@ -64,7 +64,12 @@
 //! savepoint as the REST route writes them), so a scoped read right after the
 //! act finds a value (backlog 4d8df0cf). A key with nothing admissible left
 //! gets no row. A community row is the fold of its member perspectives'
-//! admissible BBAs, the members read on the act's own transaction.
+//! admissible BBAs, the members read on the act's own transaction. A
+//! `perspective` or `community` row is written only when its scope is at
+//! least as widely readable as the claim after the act (public, or owned by
+//! a non-public claim's new owner group): the row takes the claim's tenancy,
+//! so a row keyed by a private scope would show the new audience that scope,
+//! its id and its fold.
 //!
 //! # The Beta track
 //!
@@ -153,7 +158,8 @@
 //!   the REST route stores the override there, the community's own frame-wide
 //!   masses rather than a fold of the claim's evidence, and the act does not
 //!   carry it to the new audience. It stays absent until the next computation
-//!   that stores it.
+//!   that stores it. Neither is a `perspective` or `community` row whose
+//!   scope the claim's new readers may not read (see "Scoped beliefs").
 //! * `ds_bayesian_divergence` rows are not written afresh. A row records one
 //!   evidence write (the BetP after it against the posterior after it), and
 //!   the act is not one; the claim's next live evidence write records its row

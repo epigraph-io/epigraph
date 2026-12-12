@@ -19,6 +19,7 @@
 //! as widely readable as the claim), read against the claim's tenancy at the
 //! time of the fold.
 
+use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{CommunityRepository, FrameRepository, MassFunctionRepository, MassFunctionRow};
 use epigraph_ds::{FrameOfDiscernment, MassFunction};
@@ -187,8 +188,9 @@ pub struct ScopedRefresh {
     pub written: usize,
     /// Keys with nothing admissible to fold: no row.
     pub empty: usize,
-    /// Keys not recomputed here (a community with a mass override on the
-    /// frame or that the caller does not read, an unknown scope type),
+    /// Keys not recomputed here (a perspective or community the claim's
+    /// readers may not read, a community with a mass override on the frame or
+    /// that the caller does not read, an unknown scope type),
     /// or whose fold or write failed (logged): no row until the next
     /// computation that stores one.
     pub skipped: usize,
@@ -208,6 +210,12 @@ pub struct ScopedRefresh {
 /// counted as skipped: the REST route stores the override itself there, the
 /// community's own frame-wide masses rather than a fold of the claim's
 /// evidence, and a widening act does not carry it to the new audience.
+///
+/// Neither is a `perspective` or `community` key whose scope is less widely
+/// readable than the claim is now (not public, and not owned by a non-public
+/// claim's owner group): the row takes the claim's tenancy, so it would show
+/// the claim's readers a scope they may not read, its id, that it scopes the
+/// claim, and its fold (backlog 4d8df0cf).
 ///
 /// # Errors
 /// Only when a savepoint cannot be opened or closed (the connection is then
@@ -266,6 +274,24 @@ async fn frame_and_hypothesis(
     Ok((ds_frame, h_idx))
 }
 
+/// Whether the scope row `scope_id` is at least as widely readable as the
+/// claim, read against the claim's tenancy as it is now (after the act):
+/// [`DerivationScopeRepository::scope_reaches_claim_audience`]. A row keyed by
+/// a scope the claim's readers may not read is not written (backlog 4d8df0cf).
+async fn scope_reaches_audience(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    claim_id: Uuid,
+    scope_type: &str,
+    scope_id: Uuid,
+) -> Result<bool, String> {
+    DerivationScopeRepository::scope_reaches_claim_audience(
+        &mut *conn, viewer, claim_id, scope_type, scope_id,
+    )
+    .await
+    .map_err(|e| format!("scope_reaches_claim_audience: {e}"))
+}
+
 /// Whether a community's `mass_override` holds masses for `frame_id` (the
 /// override is keyed by the frame id's string form).
 fn overrides_frame(mass_override: Option<&serde_json::Value>, frame_id: Uuid) -> bool {
@@ -287,6 +313,11 @@ async fn refresh_one(
     let fold = match (scope_type, scope_id) {
         ("global", None) => global_fold(&mut *conn, viewer, claim_id, frame_id).await?,
         ("perspective", Some(perspective_id)) => {
+            if !scope_reaches_audience(&mut *conn, viewer, claim_id, "perspective", perspective_id)
+                .await?
+            {
+                return Ok(None);
+            }
             let (ds_frame, h_idx) =
                 frame_and_hypothesis(&mut *conn, viewer, claim_id, frame_id).await?;
             let rows = MassFunctionRepository::get_for_claim_frame_perspective(
@@ -314,7 +345,14 @@ async fn refresh_one(
             // the claim's evidence. It is not rewritten onto a claim whose
             // audience has just widened (the override may be one the new
             // audience may not read), and neither is a community the caller
-            // does not read (whether it has an override is unknown).
+            // does not read (whether it has an override is unknown). Nor is a
+            // community the claim's new readers may not read: the row takes
+            // the claim's tenancy, so it would show them the community.
+            if !scope_reaches_audience(&mut *conn, viewer, claim_id, "community", community_id)
+                .await?
+            {
+                return Ok(None);
+            }
             let Some(community) = CommunityRepository::get_by_id(&mut *conn, viewer, community_id)
                 .await
                 .map_err(|e| format!("community get_by_id: {e}"))?

@@ -1752,6 +1752,118 @@ async fn publicize_writes_a_community_row_from_the_members_public_bbas_alone(poo
     );
 }
 
+/// Make scope `id` of `table` (`communities` or `perspectives`) readable by
+/// its owner group alone.
+async fn make_group_private(pool: &PgPool, table: &str, id: Uuid) {
+    assert!(matches!(table, "communities" | "perspectives"), "{table}");
+    sqlx::query(&format!(
+        "UPDATE {table} SET visibility = 'group' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("make {table} {id} group-private: {e}"));
+}
+
+/// Publicize a team claim whose evidence all goes public with it, under a
+/// public perspective, with a community and a perspective that stay readable
+/// by the team alone. A scoped row takes the claim's tenancy, so a row for
+/// either would hand the public a fold under a scope it may not read: the act
+/// writes neither, and the stale rows the act deleted stay gone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_writes_no_row_for_a_scope_the_public_may_not_read(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (binary, _) = frames(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_agent_with_group(&pool, "scope-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "scope-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = fixture::seed_group_claim(&pool, eve, t, "a team finding, team-only scopes").await;
+    let open = fixture::seed_evidence(&pool, c, "observation").await;
+    let also = fixture::seed_evidence(&pool, c, "observation").await;
+    let open_lens = lens(&pool, "open", eve).await;
+    let team_lens = lens(&pool, "team-only", eve).await;
+    sqlx::query("UPDATE perspectives SET owner_group_id = $2 WHERE id = $1")
+        .bind(team_lens)
+        .bind(t)
+        .execute(&pool)
+        .await
+        .expect("team-owned perspective");
+    make_group_private(&pool, "perspectives", team_lens).await;
+    bba_under_lens(&pool, c, binary, eve, open_lens, open, 0.7).await;
+    bba_under_lens(&pool, c, binary, eve, team_lens, also, 0.7).await;
+    let k = community_of(&pool, t, &[open_lens], None).await;
+    make_group_private(&pool, "communities", k).await;
+    refold(&pool, &s, eve, c).await;
+    stale_scoped_row(&pool, c, binary, "community", Some(k)).await;
+    stale_scoped_row(&pool, c, binary, "perspective", Some(team_lens)).await;
+    stale_scoped_row(&pool, c, binary, "perspective", Some(open_lens)).await;
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_eq!(tenancy(&pool, "claims", c).await.0, "public", "moved");
+    let open_only: Cache = (Some(0.85), Some(0.7), Some(1.0));
+    let persp = served_scoped(&pool, &s, carol, c, "perspective", Some(open_lens)).await;
+    assert!(
+        persp.as_ref().is_some_and(|p| same(p, &open_only)),
+        "PREMISE: the act still writes the public perspective's row {open_only:?}; \
+         read {persp:?}"
+    );
+    assert_eq!(
+        rows_at_scope(&pool, c, k).await,
+        0,
+        "no row for a community the public may not read; a stranger is served {:?}",
+        served_scoped(&pool, &s, carol, c, "community", Some(k)).await
+    );
+    assert_eq!(
+        rows_at_scope(&pool, c, team_lens).await,
+        0,
+        "no row for a perspective the public may not read; a stranger is served {:?}",
+        served_scoped(&pool, &s, carol, c, "perspective", Some(team_lens)).await
+    );
+}
+
+/// Share a home claim to the team, with two group-private communities over
+/// its public perspective: one the home group owns, one the team owns. The
+/// teammate may read the team's community, so its row is written afresh; the
+/// home community it may not read gets no row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_writes_a_community_row_only_where_the_team_may_read_the_community(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (binary, _) = frames(&pool).await;
+    let t = team(&pool, "team").await;
+    let (alice, home) = fixture::seed_agent_with_group(&pool, "scope-alice").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "scope-bob").await;
+    add_member(&pool, t, alice, "writer").await;
+    add_member(&pool, t, bob, "reader").await;
+    let c = fixture::seed_group_claim(&pool, alice, home, "a home finding, two communities").await;
+    let open = fixture::seed_evidence(&pool, c, "observation").await;
+    let open_lens = lens(&pool, "open", alice).await;
+    bba_under_lens(&pool, c, binary, alice, open_lens, open, 0.7).await;
+    let at_home = community_of(&pool, home, &[open_lens], None).await;
+    make_group_private(&pool, "communities", at_home).await;
+    let in_team = community_of(&pool, t, &[open_lens], None).await;
+    make_group_private(&pool, "communities", in_team).await;
+    refold(&pool, &s, alice, c).await;
+    stale_scoped_row(&pool, c, binary, "community", Some(at_home)).await;
+    stale_scoped_row(&pool, c, binary, "community", Some(in_team)).await;
+
+    share(&pool, &s, alice, &[c], t).await.expect("shared");
+
+    let open_only: Cache = (Some(0.85), Some(0.7), Some(1.0));
+    let team_row = served_scoped(&pool, &s, bob, c, "community", Some(in_team)).await;
+    assert!(
+        team_row.as_ref().is_some_and(|p| same(p, &open_only)),
+        "the teammate reads the team community's row {open_only:?}; read {team_row:?}"
+    );
+    assert_eq!(
+        rows_at_scope(&pool, c, at_home).await,
+        0,
+        "no row for a home community the team may not read; the teammate is served {:?}",
+        served_scoped(&pool, &s, bob, c, "community", Some(at_home)).await
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 6e4ff46e: the Beta track follows the act
 // ─────────────────────────────────────────────────────────────────────────────

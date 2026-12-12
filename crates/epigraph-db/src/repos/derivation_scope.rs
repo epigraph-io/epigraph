@@ -428,4 +428,51 @@ impl DerivationScopeRepository {
         }
         Ok(q.fetch_optional(executor).await?)
     }
+
+    /// Whether the scope row `scope_id` of `scope_type` (`community` or
+    /// `perspective`) is at least as widely readable as the claim `claim_id`,
+    /// both as `viewer` reads them: the scope is public, or the claim is not
+    /// public and the scope belongs to the claim's own owner group (the rule
+    /// of [`cache_admissible_predicate`], applied to the scope row). Any other
+    /// scope type, a scope or claim the viewer cannot read: `false`.
+    ///
+    /// A `ds_combined_beliefs` row takes its claim's tenancy (migrations 168
+    /// and 218), so a row keyed by a scope its claim's readers may not read
+    /// tells them the scope's id, that it scopes the claim, and its fold. A
+    /// widening act asks this, against the claim's tenancy after the act,
+    /// before it writes such a row afresh (backlog 4d8df0cf).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn scope_reaches_claim_audience<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_id: Uuid,
+        scope_type: &str,
+        scope_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let template = match scope_type {
+            "community" => {
+                "SELECT EXISTS (SELECT 1 FROM claims c, communities k \
+                   WHERE c.id = $1 AND k.id = $2 \
+                     AND (k.visibility = 'public' \
+                          OR (c.visibility <> 'public' AND k.owner_group_id = c.owner_group_id)) \
+                     /* {VISIBILITY:c} */ /* {VISIBILITY:k} */)"
+            }
+            "perspective" => {
+                "SELECT EXISTS (SELECT 1 FROM claims c, perspectives k \
+                   WHERE c.id = $1 AND k.id = $2 \
+                     AND (k.visibility = 'public' \
+                          OR (c.visibility <> 'public' AND k.owner_group_id = c.owner_group_id)) \
+                     /* {VISIBILITY:c} */ /* {VISIBILITY:k} */)"
+            }
+            _ => return Ok(false),
+        };
+        let sql = viewer.splice(template, 3);
+        let mut q = sqlx::query_scalar(&sql).bind(claim_id).bind(scope_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
 }
