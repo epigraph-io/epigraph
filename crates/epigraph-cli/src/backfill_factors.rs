@@ -762,6 +762,12 @@ async fn rewire_one(
         EdgeFactorOutcome::NonEpistemic => {
             return Ok(EdgeResult::only(EdgeRewrite::SkippedNonEpistemic));
         }
+        // A candidate or rejected edge, or one from such a claim (migration
+        // 417): it moves no belief and never had a row; roll back and keep
+        // whatever there is, as for a structural edge.
+        EdgeFactorOutcome::Candidate => {
+            return Ok(EdgeResult::only(EdgeRewrite::SkippedNonEpistemic));
+        }
     };
     tx.commit().await.map_err(|e| format!("commit: {e}"))?;
     Ok(EdgeResult {

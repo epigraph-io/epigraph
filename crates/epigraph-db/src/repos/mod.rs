@@ -32,6 +32,7 @@ pub mod authorize_session;
 pub mod behavioral_execution;
 pub mod belief_recompute_queue;
 pub mod bug_report;
+pub mod candidate_state;
 pub mod challenge;
 pub mod claim;
 pub mod claim_context;
@@ -180,6 +181,9 @@ pub use authored_by::{
     AgentAuthorship, AuthorRef, AuthoredBy, AuthoredByRepository, Corroboration, Filer, Ingester,
     LiteratureAuthorship, PaperAuthor, PaperAuthorship, PaperIngest, PaperRef, PromptSnapshotAt,
     PromptSnapshotAudience, PROMPT_SNAPSHOT_AUDIENCE,
+};
+pub use candidate_state::{
+    CandidateDecision, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
 };
 pub use challenge::{ChallengeRepository, ChallengeRow, GapChallengeRow};
 pub use claim::{

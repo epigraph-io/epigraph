@@ -126,6 +126,9 @@ pub use repos::{
     PaperIngest, PaperRef, PromptSnapshotAt, PromptSnapshotAudience, PROMPT_SNAPSHOT_AUDIENCE,
 };
 pub use repos::{
+    candidate_state, CandidateDecision, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
+};
+pub use repos::{
     carries_dedup_identity_key, is_telemetry_shaped, reserved_edge_property_refusal,
     workflow_source_edge_refusal, ActivityRepository, AdminClaimAction, AdminClaimWrite,
     AdminToken, AgentKeyRepository, AgentKeyRow, AgentPublicProfile, AgentRepository,
