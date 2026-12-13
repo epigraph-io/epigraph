@@ -50,7 +50,9 @@
 //!
 //! [`edge::relationships`] names the relationships edges are stored under,
 //! and decides which spelling a writer stores and which spellings a reader
-//! matches. Downstream crates import it by that path.
+//! matches. Downstream crates import it by that path. [`relation_registry`]
+//! says, per relationship, which entity types it connects, whether it moves
+//! belief and its PROV-O term ([`relation_registry::REGISTRY`]).
 
 pub mod atomicity;
 pub mod canonical_scopes;
