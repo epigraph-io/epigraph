@@ -767,6 +767,15 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "candidate_state.rs",
+        "arm_candidate_writes",
+        "No table read or write: one `set_config` of the transaction-local \
+         `epigraph.candidate_writes` setting (migration 417, backlog d24e7189), which makes \
+         the transaction's later claim and edge INSERTs candidates. It returns no row, and \
+         it only weakens a write the caller's own viewer already bounds, so there is no \
+         audience for a viewer to bound.",
+    ),
+    (
         "edge.rs",
         "reaches_in_force_conn",
         "READ of `edges` only, returning one boolean: whether one node reaches another along \

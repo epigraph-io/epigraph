@@ -65,6 +65,10 @@ pub enum EdgeFactorOutcome {
     /// row cannot be in the cache, so the wire refolds nothing (backlog
     /// d96bf019).
     Wired,
+    /// The edge, or its source claim, is a candidate or rejected row
+    /// (migration 417, backlog d24e7189): nothing was stored. Committing it
+    /// (`candidate_review`) wires it then.
+    Candidate,
 }
 
 /// Auto-wire DS for an **epistemic edge** treated as a factor on the target claim.
@@ -153,6 +157,18 @@ pub async fn auto_wire_ds_for_edge_with(
         restriction_kind_with_profile(relationship, &RestrictionProfile::scientific());
     if matches!(restriction, RestrictionKind::Neutral) {
         return Ok(EdgeWire::done(EdgeFactorOutcome::NonEpistemic));
+    }
+    // A candidate (or rejected) edge, or an edge out of a candidate (or
+    // rejected) claim, contributes no mass until it is committed (migration
+    // 417, backlog d24e7189). Checked here, in the one function every
+    // edge-slot wire goes through, so no caller can forget it.
+    if epigraph_db::CandidateStateRepository::edge_wire_blocked(
+        &mut *conn, viewer, edge_id, source_id,
+    )
+    .await
+    .map_err(|e| format!("candidate state check: {e}"))?
+    {
+        return Ok(EdgeWire::done(EdgeFactorOutcome::Candidate));
     }
 
     let source_row =

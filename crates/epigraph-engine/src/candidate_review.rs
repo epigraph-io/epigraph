@@ -1,0 +1,241 @@
+//! Committing and rejecting candidate claims and edges (migration 417,
+//! backlog d24e7189).
+//!
+//! A candidate row is stored but moves no belief: the edge factor mint and
+//! the recompute enqueue skip it in the database, and
+//! [`auto_wire_ds_for_edge_with`](crate::edge_factor::auto_wire_ds_for_edge_with)
+//! stores no edge-slot BBA for a candidate edge or for an edge out of a
+//! candidate claim. The verbs here are the way a candidate should join the
+//! graph, because only they also wire it (the database does not enforce
+//! that: a writer that sets `candidate_state = 'committed'` with a plain
+//! UPDATE gets the factor and the recompute from 417's triggers but no
+//! edge-slot BBA, until a factor backfill rewire wires it):
+//!
+//! * [`commit_edges`]: the edges' state goes to `committed` (stamped with who
+//!   and when by the database), their factors are minted by 417's commit
+//!   trigger, and each is wired as the normal write would have wired it: an
+//!   edge-slot BBA from its source's belief, attributed to the source's
+//!   author, then one refold per target;
+//! * [`commit_claims`]: the claims go to `committed`, and every committed
+//!   in-force edge OUT of each (skipped while it was a candidate) is wired the
+//!   same way;
+//! * [`reject_edges`] / [`reject_claims`]: the rows go to `rejected` with the
+//!   reason, and stay; nothing is wired, ever.
+//!
+//! Every verb is bulk and runs on the caller's connection: in one transaction
+//! the decision and its wiring land together or not at all. Only rows the
+//! viewer may WRITE are decided (the repo spends the write marker); an id that
+//! is not a candidate the viewer can write is left alone and not reported.
+//! [`commit_claims`] wires only the out-edges the reviewer can READ: an
+//! out-edge in a group the reviewer cannot see is committed with its claim
+//! (it gets its factor) but is not wired until a factor backfill rewire.
+
+use std::collections::BTreeSet;
+
+use epigraph_db::{CandidateDecision, CandidateStateRepository, DbError, DecidedEdge};
+use uuid::Uuid;
+
+use crate::edge_factor::{
+    auto_wire_edge_if_epistemic_with, refold_target_after_edge_wires, EdgeFactorOutcome,
+    TargetRefold,
+};
+
+/// What a review verb did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewOutcome {
+    /// The rows the decision moved out of `candidate`.
+    pub decided: Vec<Uuid>,
+    /// The edges a commit wired (an edge-slot BBA stored).
+    pub wired_edges: Vec<Uuid>,
+    /// The targets whose cache was refolded after the wires.
+    pub refolded_targets: Vec<Uuid>,
+}
+
+/// Why a review verb failed. Nothing of it committed if the caller rolls
+/// back.
+#[derive(Debug)]
+pub enum ReviewError {
+    /// The decision was refused or failed in the database (a 417 guard code,
+    /// `CND04` / `CND05`, or a query failure).
+    Db(DbError),
+    /// A target's refold failed after the wires.
+    Refold(String),
+}
+
+impl std::fmt::Display for ReviewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Db(e) => write!(f, "{e}"),
+            Self::Refold(e) => write!(f, "refold after commit: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReviewError {}
+
+impl From<DbError> for ReviewError {
+    fn from(e: DbError) -> Self {
+        Self::Db(e)
+    }
+}
+
+/// Commit the candidate edges among `ids` the viewer may write, and wire each.
+///
+/// # Errors
+/// [`ReviewError::Db`] if the decision is refused; [`ReviewError::Refold`] if
+/// a refold fails. The caller rolls back.
+pub async fn commit_edges(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    ids: &[Uuid],
+    reason: Option<&str>,
+) -> Result<ReviewOutcome, ReviewError> {
+    let decided = CandidateStateRepository::decide_edges(
+        &mut *conn,
+        viewer,
+        ids,
+        CandidateDecision::Commit,
+        reason,
+    )
+    .await?;
+    let mut out = ReviewOutcome {
+        decided: decided.iter().map(|e| e.id).collect(),
+        ..ReviewOutcome::default()
+    };
+    wire_and_refold(conn, viewer, &decided, &mut out).await?;
+    Ok(out)
+}
+
+/// Commit the candidate claims among `ids` the viewer may write, and wire the
+/// committed edges out of each.
+///
+/// # Errors
+/// As [`commit_edges`].
+pub async fn commit_claims(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    ids: &[Uuid],
+    reason: Option<&str>,
+) -> Result<ReviewOutcome, ReviewError> {
+    let decided = CandidateStateRepository::decide_claims(
+        &mut *conn,
+        viewer,
+        ids,
+        CandidateDecision::Commit,
+        reason,
+    )
+    .await?;
+    let mut edges = Vec::new();
+    for claim_id in &decided {
+        edges.extend(
+            CandidateStateRepository::committed_out_edges(&mut *conn, viewer, *claim_id).await?,
+        );
+    }
+    let mut out = ReviewOutcome {
+        decided,
+        ..ReviewOutcome::default()
+    };
+    wire_and_refold(conn, viewer, &edges, &mut out).await?;
+    Ok(out)
+}
+
+/// Reject the candidate edges among `ids` the viewer may write, with
+/// `reason` (required; the database refuses a blank one, `CND05`).
+///
+/// # Errors
+/// [`ReviewError::Db`] if the decision is refused.
+pub async fn reject_edges(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    ids: &[Uuid],
+    reason: &str,
+) -> Result<ReviewOutcome, ReviewError> {
+    let decided = CandidateStateRepository::decide_edges(
+        &mut *conn,
+        viewer,
+        ids,
+        CandidateDecision::Reject,
+        Some(reason),
+    )
+    .await?;
+    Ok(ReviewOutcome {
+        decided: decided.iter().map(|e| e.id).collect(),
+        ..ReviewOutcome::default()
+    })
+}
+
+/// Reject the candidate claims among `ids` the viewer may write, with
+/// `reason` (required, `CND05`).
+///
+/// # Errors
+/// [`ReviewError::Db`] if the decision is refused.
+pub async fn reject_claims(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    ids: &[Uuid],
+    reason: &str,
+) -> Result<ReviewOutcome, ReviewError> {
+    let decided = CandidateStateRepository::decide_claims(
+        &mut *conn,
+        viewer,
+        ids,
+        CandidateDecision::Reject,
+        Some(reason),
+    )
+    .await?;
+    Ok(ReviewOutcome {
+        decided,
+        ..ReviewOutcome::default()
+    })
+}
+
+/// Wire each edge as the normal write does (`was_created = false`: an edge
+/// that already carries a BBA is not re-wired), deferring the refolds, then
+/// refold each target that is owed one, once.
+async fn wire_and_refold(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    edges: &[DecidedEdge],
+    out: &mut ReviewOutcome,
+) -> Result<(), ReviewError> {
+    let mut due = BTreeSet::new();
+    for edge in edges {
+        // The BBA's `source_agent_id` is the source claim's author, as the
+        // edge routes attribute it; an unreadable or non-claim source wires
+        // nothing.
+        let Some(agent_id) = edge.source_agent_id else {
+            continue;
+        };
+        let wire = auto_wire_edge_if_epistemic_with(
+            &mut *conn,
+            viewer,
+            false,
+            edge.id,
+            edge.source_id,
+            &edge.source_type,
+            edge.target_id,
+            &edge.target_type,
+            &edge.relationship,
+            agent_id,
+            TargetRefold::Deferred,
+        )
+        .await;
+        if let Some(w) = wire {
+            if w.outcome == EdgeFactorOutcome::Wired {
+                out.wired_edges.push(edge.id);
+            }
+            if w.refold_due {
+                due.insert(edge.target_id);
+            }
+        }
+    }
+    for target in due {
+        if refold_target_after_edge_wires(&mut *conn, viewer, target)
+            .await
+            .map_err(ReviewError::Refold)?
+        {
+            out.refolded_targets.push(target);
+        }
+    }
+    Ok(())
+}

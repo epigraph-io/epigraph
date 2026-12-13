@@ -390,7 +390,11 @@ impl ClaimRole {
 /// `tests/visibility_lint.rs` reads its marker.
 ///
 /// * Only in-force `decomposes_to` edges between claims, to current claims,
-///   that the viewer can read (edge AND target claim).
+///   that the viewer can read (edge AND target claim), and only COMMITTED
+///   ones (edge AND target claim, migration 417): a candidate or rejected
+///   decomposition or leaf moves no belief, so the walk treats it exactly as
+///   a row the viewer cannot read. The role ([`CLAIM_ROLE_SQL`]) is structure
+///   and still counts it.
 /// * The walk terminates by the depth cap, not by a visited set: the
 ///   recursive `UNION` over `(root, node, depth)` drops a row only when the
 ///   same node is reached again at the SAME depth, so a cycle is re-expanded
@@ -418,6 +422,8 @@ macro_rules! leaf_walk_ctes {
                     AND role_d.target_type = 'claim' \
                     AND (role_d.valid_to IS NULL OR role_d.valid_to > now()) \
                     AND COALESCE(role_c.is_current, true) \
+                    AND role_d.candidate_state = 'committed' \
+                    AND role_c.candidate_state = 'committed' \
                     AND role_w.depth < ",
             role_max_depth!(),
             " /* {EDGE_VISIBILITY:role_d} */ /* {VISIBILITY:role_c} */ \
@@ -435,6 +441,8 @@ macro_rules! leaf_walk_ctes {
                            AND role_x.target_type = 'claim' \
                            AND (role_x.valid_to IS NULL OR role_x.valid_to > now()) \
                            AND COALESCE(role_xc.is_current, true) \
+                           AND role_x.candidate_state = 'committed' \
+                           AND role_xc.candidate_state = 'committed' \
                            /* {EDGE_VISIBILITY:role_x} */ /* {VISIBILITY:role_xc} */) \
              ) "
         )

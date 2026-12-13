@@ -204,7 +204,9 @@ pub struct RefutingEdge {
 
 /// Every in-force `contradicts` / `refutes` edge (matched in any case) from a
 /// current claim into one of `target_ids`, as `viewer` sees it: the edge and
-/// its source claim must both be visible. Ordered by edge id.
+/// its source claim must both be visible, and both COMMITTED (migration 417:
+/// a candidate or rejected edge, or an edge out of such a claim, refutes
+/// nothing). Ordered by edge id.
 ///
 /// # Errors
 /// Returns [`DbError::QueryFailed`] if the query fails.
@@ -231,6 +233,8 @@ pub async fn refuting_edges_into<'e, E: sqlx::PgExecutor<'e>>(
                 AND ",
             EDGE_IN_FORCE,
             " AND COALESCE(s.is_current, true) \
+                AND e.candidate_state = 'committed' \
+                AND s.candidate_state = 'committed' \
                 /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:s} */ \
               ORDER BY e.id",
         ]

@@ -97,6 +97,7 @@ pub mod belief_query;
 pub mod belief_view;
 pub mod bp;
 pub mod calibration;
+pub mod candidate_review;
 pub mod cdst_bp;
 pub mod cdst_sheaf;
 pub mod classifier;
