@@ -251,6 +251,19 @@ pub struct EdgeRow {
     pub valid_to: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+impl EdgeRow {
+    /// Whether the edge is out of force at `now`: its window is closed and
+    /// the close is not in the future. The negation of [`EDGE_IN_FORCE`]
+    /// evaluated in Rust, so a reader that already holds the row reports the
+    /// same answer an in-force read would. Pass the database clock
+    /// ([`EdgeRepository::db_now`]), as `EDGE_IN_FORCE` reads `now()`; a
+    /// `valid_to` in the future is scheduled, not retired.
+    #[must_use]
+    pub fn retired_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.valid_to.is_some_and(|t| t <= now)
+    }
+}
+
 /// Why a session that can READ an edge was refused a patch, retract or delete
 /// of it (migrations 115/117/120: edge writes are owner / co-owner scoped).
 ///
@@ -438,6 +451,21 @@ async fn lock_executes_target(
 }
 
 impl EdgeRepository {
+    /// The database clock: `now()` on `executor`, the clock [`EDGE_IN_FORCE`]
+    /// and every retirement check in SQL compare `valid_to` against. Inside a
+    /// transaction it is the transaction's start time, as `now()` is there.
+    /// Reads no table.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    pub async fn db_now<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+    ) -> Result<chrono::DateTime<chrono::Utc>, DbError> {
+        Ok(sqlx::query_scalar("SELECT now()")
+            .fetch_one(executor)
+            .await?)
+    }
+
     /// Create a new edge relationship
     ///
     /// # Arguments

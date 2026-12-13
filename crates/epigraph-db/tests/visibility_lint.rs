@@ -4321,6 +4321,16 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "create_with_source_url",
         "INSERT INTO `evidence`: the body of `evidence.rs::create` above, moved verbatim (the `query!` text is unchanged; only the `source_url` bind is now a parameter) so a caller can store a URL the evidence type has no slot for (MCP `empirical`, backlog 43ab8c73) and the combine step can key same-source re-observations on it (backlog 4c42c0bf). `create` delegates to it. Same argument as `create`: a write authorized by the table's `WITH CHECK` on the stamped connection, not an in-query predicate.",
     ),
+    // Backlog c7b9d39f / 74c48eb9: the edge reads that report `retired` judge
+    // `valid_to` on the database clock, as `EDGE_IN_FORCE` does.
+    (
+        "edge.rs",
+        "db_now",
+        "ONE statement, `SELECT now()`: it reads NO table, so there is no tenancy to filter. It \
+         returns the database clock so `get_neighborhood` and `patch_edge` judge an edge's \
+         `valid_to` against the same clock `EDGE_IN_FORCE` and the BBA withdrawal compare it \
+         with, on the read connection or the patch's own transaction.",
+    ),
     (
         "edge.rs",
         "create",
