@@ -101,6 +101,7 @@ fn params(id: Uuid) -> GetBeliefParams {
         claim_id: id.to_string(),
         frame_id: None,
         perspective_id: None,
+        viewer_lens: None,
     }
 }
 
@@ -231,6 +232,7 @@ async fn the_shadow_stays_global_beside_a_lensed_belief(pool: PgPool) {
                 claim_id: atom.to_string(),
                 frame_id: Some(frame.to_string()),
                 perspective_id: Some(lens.id.to_string()),
+                viewer_lens: None,
             },
             CompoundBeliefMode::Shadow,
         )

@@ -124,10 +124,12 @@ pub struct EpiGraphMcpFull {
     /// behind a short cache (elevation plan EL-10); shared by every session
     /// the factory clones. [`Self::admin_scope_posture`].
     pub(crate) admin_scope_arming: Arc<epigraph_db::AdminScopeArmingCache>,
-    /// The public origin the elevation ceremony page is served at (the API's
-    /// `EPIGRAPH_PUBLIC_BASE_URL`), for the URL `sudo` returns (elevation
-    /// plan EL-11). `None` in every constructor and unless `main` reads it:
-    /// with none, `sudo` refuses (it cannot name a page).
+    /// The deployment's public origin (the API's `EPIGRAPH_PUBLIC_BASE_URL`).
+    /// Two readers: the URL `sudo` returns for the elevation ceremony page
+    /// (elevation plan EL-11), and the base `export_provenance_prov_o` mints
+    /// its record IRIs under (`<base>/r/<kind>/<uuid>`). `None` in every
+    /// constructor and unless `main` reads it: with none, both refuse (they
+    /// cannot name a page or a record).
     pub(crate) public_base_url: Option<String>,
     /// The label-dedup tools' profile root, stdio pin and `max_claims` cap,
     /// read once at startup ([`Self::with_label_dedup_config`]). The default
@@ -1185,9 +1187,10 @@ impl EpiGraphMcpFull {
     /// connection may run a plain transaction on it instead. `reason` is
     /// required and is logged by the paths that honour it.
     ///
-    /// Honoured today ONLY by the document ingest walk
-    /// (`tools::ingestion::do_ingest_document` / `_spine`), which the operator
-    /// `ingest-document` CLI drives on `MaintenancePool`. Every other write path
+    /// Honoured today ONLY by the document ingest walk on this server's `Ctx`
+    /// (`epigraph_service::ingest`, reached through the thin
+    /// `tools::ingestion::do_ingest_document` / `_spine` wrappers), which the
+    /// operator `ingest-document` CLI drives on `MaintenancePool`. Every other write path
     /// still requires [`Self::with_scoped_pool`] and fails closed without it.
     #[must_use]
     pub fn on_a_privileged_pool(mut self, reason: &'static str) -> Self {
@@ -2279,7 +2282,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "List a workflow's most recent behavioral executions, newest first: per-run success, quality, tool_pattern, deviation_count and step_beliefs (per-step deviation_reason), plus a window success-rate. Read-only telemetry for analysing or evolving a workflow. A workflow you cannot read returns no executions, exactly like an unknown id."
+        description = "List a workflow's recent behavioral executions (step rows), newest first: success, quality, tool_pattern, deviation_count and step_beliefs (per-step deviation_reason), plus their success-rate. group_by_run_label adds a run_label_summary of outcome reports (one per run): success rate, metric mean/p50/p90, cost per success. Read-only, advisory telemetry for analysing or evolving a workflow. A workflow you cannot read returns no executions, like an unknown id."
     )]
     async fn get_workflow_executions(
         &self,
@@ -2302,6 +2305,19 @@ impl EpiGraphMcpFull {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::workflows::evaluate_workflow_promotion(self, viewer, params).await
+    }
+
+    #[tool(
+        description = "Compare two run_label cohorts of a hierarchical workflow: is the candidate's success non-inferior (Wilson lower bound at least the baseline rate minus margin) and, with metric, its mean cost lower (seeded bootstrap 95% CI)? Returns both verdicts and a recommendation; under 10 runs a cohort is insufficient_data. Read-only and advisory; promotion_basis self_reported: outcome reports callers submitted (counted runs only)."
+    )]
+    async fn compare_workflow_cohorts(
+        &self,
+        Parameters(params): Parameters<CompareWorkflowCohortsParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::workflows::compare_workflow_cohorts(self, viewer, params).await
     }
 
     #[tool(
@@ -2447,7 +2463,7 @@ impl EpiGraphMcpFull {
     // ── Graph (2 tools) ──
 
     #[tool(
-        description = "Get the immediate graph neighborhood of any node (a claim, paper, workflow, agent, or any other entity type) — all connected edges you can see, with optional relationship and direction filters. The node's type is read from its visible edges and returned as node_types; edges are read under each of those types, so a paper's asserts edges or a workflow's executes edges are returned, not only a claim's."
+        description = "Get the immediate graph neighborhood of any node (a claim, paper, workflow, agent, or any other entity type) — the connected edges you can see that are in force (include_retired adds the retired ones; every edge carries valid_to and retired), with optional relationship and direction filters. The node's type is read from its visible edges and returned as node_types; edges are read under each of those types, so a paper's asserts edges or a workflow's executes edges are returned, not only a claim's."
     )]
     async fn get_neighborhood(
         &self,

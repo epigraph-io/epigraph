@@ -2209,6 +2209,7 @@ async fn mcp_reports(
             outcome_details: "probe".to_string(),
             quality: Some(0.9),
             run_label: None,
+            metrics: None,
             goal_text: None,
         },
         None,
@@ -2218,6 +2219,7 @@ async fn mcp_reports(
         &w.c_server,
         &viewer,
         epigraph_mcp::types::ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: workflow_id.to_string(),
             success: true,

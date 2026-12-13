@@ -317,6 +317,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "MassFunctionRepository::update_claim_classification",
         ],
     ),
+    // narrows: the cache admissibility of the combine inputs the fn read
+    // through its viewer (`combine_input_ids_for_claim`), on a widening act.
+    (
+        "edge_factor.rs",
+        "recompute_widened_compound_cache",
+        &["DerivationScopeRepository::cache_admissible"],
+    ),
     // write
     (
         "edge_factor.rs",
@@ -407,11 +414,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "global_fold",
         &["derivation_scope::retain_for_cache"],
     ),
-    // write
+    // write + keyed: the member perspective ids of a community the fn has
+    // just read through its viewer (`CommunityRepository::get_by_id`); the ids
+    // only select the BBAs it then reads through the viewer
+    // (`get_for_claim_frame_perspectives`).
     (
         "scoped_belief.rs",
         "refresh_one",
-        &["ScopedBeliefRepository::upsert"],
+        &[
+            "CommunityRepository::member_perspective_ids",
+            "ScopedBeliefRepository::upsert",
+        ],
     ),
     // untenanted: the same-human binding.
     (

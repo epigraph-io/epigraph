@@ -32,6 +32,7 @@ pub mod authorize_session;
 pub mod behavioral_execution;
 pub mod belief_recompute_queue;
 pub mod bug_report;
+pub mod candidate_state;
 pub mod challenge;
 pub mod claim;
 pub mod claim_context;
@@ -120,6 +121,7 @@ pub(crate) mod vector_scan;
 pub mod webhook;
 pub mod workflow;
 pub mod workflow_execution;
+pub mod workflow_outcome_metrics;
 
 // Re-export all repositories for convenience
 pub use activity::ActivityRepository;
@@ -180,6 +182,9 @@ pub use authored_by::{
     AgentAuthorship, AuthorRef, AuthoredBy, AuthoredByRepository, Corroboration, Filer, Ingester,
     LiteratureAuthorship, PaperAuthor, PaperAuthorship, PaperIngest, PaperRef, PromptSnapshotAt,
     PromptSnapshotAudience, PROMPT_SNAPSHOT_AUDIENCE,
+};
+pub use candidate_state::{
+    CandidateDecision, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
 };
 pub use challenge::{ChallengeRepository, ChallengeRow, GapChallengeRow};
 pub use claim::{
@@ -321,8 +326,8 @@ pub use trace::{ReasoningTraceRepository, TraceProvenanceStep};
 pub use triple::{IndexCounts, MentionRow, TripleRepository, TripleRow};
 pub use webhook::{WebhookSubscriptionRepository, WebhookSubscriptionRow};
 pub use workflow::{
-    hierarchical_outcome_variance, validate_outcome_idempotency_key, ExecutedClaim,
-    FlatWorkflowClaim, FrozenPlanEdgeRow, FrozenPlanRead, FrozenPlanRow,
+    hierarchical_outcome_variance, validate_outcome_idempotency_key, validate_outcome_metrics,
+    ExecutedClaim, FlatWorkflowClaim, FrozenPlanEdgeRow, FrozenPlanRead, FrozenPlanRow,
     HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
     HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, ReporterStanding, ResolvedStep,
     ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow, WorkflowRecallResult,

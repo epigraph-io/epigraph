@@ -194,6 +194,7 @@ async fn report(
         server,
         viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: workflow_id.to_string(),
             success: true,
@@ -470,6 +471,7 @@ async fn a_member_resolves_the_appended_step_after_the_plan(pool: PgPool) {
             outcome_details: "mixed-plan probe".to_string(),
             quality: Some(0.8),
             run_label: None,
+            metrics: None,
             goal_text: None,
         },
         None,
@@ -1428,6 +1430,7 @@ async fn refusals(
             outcome_details: "unreadable-plan probe".to_string(),
             quality: Some(0.9),
             run_label: None,
+            metrics: None,
             goal_text: None,
         },
         None,
@@ -1437,6 +1440,7 @@ async fn refusals(
         server,
         viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: workflow_id.to_string(),
             success: true,

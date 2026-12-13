@@ -19,8 +19,9 @@
 //! as widely readable as the claim), read against the claim's tenancy at the
 //! time of the fold.
 
+use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{FrameRepository, MassFunctionRepository, MassFunctionRow};
+use epigraph_db::{CommunityRepository, FrameRepository, MassFunctionRepository, MassFunctionRow};
 use epigraph_ds::{FrameOfDiscernment, MassFunction};
 use sqlx::Acquire as _;
 use uuid::Uuid;
@@ -187,7 +188,9 @@ pub struct ScopedRefresh {
     pub written: usize,
     /// Keys with nothing admissible to fold: no row.
     pub empty: usize,
-    /// Keys not recomputed here (a `community` scope, an unknown scope type),
+    /// Keys not recomputed here (a perspective or community the claim's
+    /// readers may not read, a community with a mass override on the frame or
+    /// that the caller does not read, an unknown scope type),
     /// or whose fold or write failed (logged): no row until the next
     /// computation that stores one.
     pub skipped: usize,
@@ -199,10 +202,20 @@ pub struct ScopedRefresh {
 /// refused or failed key is logged and skipped without aborting the caller's
 /// transaction, as the REST route writes these derived rows best-effort.
 ///
-/// `global` keys take [`global_fold`] and `perspective` keys
-/// [`fold_scope_rows`] over the perspective's BBAs. A `community` key is NOT
-/// recomputed: its fold depends on the community's member list and mass
-/// override, which are read on the raw pool, and is counted as skipped.
+/// `global` keys take [`global_fold`], `perspective` keys [`fold_scope_rows`]
+/// over the perspective's BBAs, and `community` keys [`fold_scope_rows`] over
+/// the BBAs of the community's member perspectives, as the REST route folds
+/// them, with the members read on `conn`. A community with a mass override on
+/// the key's frame, or one the caller does not read, is NOT rewritten and is
+/// counted as skipped: the REST route stores the override itself there, the
+/// community's own frame-wide masses rather than a fold of the claim's
+/// evidence, and a widening act does not carry it to the new audience.
+///
+/// Neither is a `perspective` or `community` key whose scope is less widely
+/// readable than the claim is now (not public, and not owned by a non-public
+/// claim's owner group): the row takes the claim's tenancy, so it would show
+/// the claim's readers a scope they may not read, its id, that it scopes the
+/// claim, and its fold (backlog 4d8df0cf).
 ///
 /// # Errors
 /// Only when a savepoint cannot be opened or closed (the connection is then
@@ -241,6 +254,52 @@ pub async fn refresh_scoped_beliefs(
     Ok(report)
 }
 
+/// The frame of `frame_id` and the claim's hypothesis index on it.
+async fn frame_and_hypothesis(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    claim_id: Uuid,
+    frame_id: Uuid,
+) -> Result<(FrameOfDiscernment, Option<i32>), String> {
+    let row = FrameRepository::get_by_id(&mut *conn, viewer, frame_id)
+        .await
+        .map_err(|e| format!("frame get_by_id: {e}"))?
+        .ok_or_else(|| format!("frame {frame_id} not found"))?;
+    let ds_frame = FrameOfDiscernment::new(row.name.clone(), row.hypotheses.clone())
+        .map_err(|e| format!("build frame {}: {e}", row.name))?;
+    let h_idx = FrameRepository::get_claim_assignment(&mut *conn, viewer, claim_id, frame_id)
+        .await
+        .map_err(|e| format!("get_claim_assignment: {e}"))?
+        .and_then(|a| a.hypothesis_index);
+    Ok((ds_frame, h_idx))
+}
+
+/// Whether the scope row `scope_id` is at least as widely readable as the
+/// claim, read against the claim's tenancy as it is now (after the act):
+/// [`DerivationScopeRepository::scope_reaches_claim_audience`]. A row keyed by
+/// a scope the claim's readers may not read is not written (backlog 4d8df0cf).
+async fn scope_reaches_audience(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    claim_id: Uuid,
+    scope_type: &str,
+    scope_id: Uuid,
+) -> Result<bool, String> {
+    DerivationScopeRepository::scope_reaches_claim_audience(
+        &mut *conn, viewer, claim_id, scope_type, scope_id,
+    )
+    .await
+    .map_err(|e| format!("scope_reaches_claim_audience: {e}"))
+}
+
+/// Whether a community's `mass_override` holds masses for `frame_id` (the
+/// override is keyed by the frame id's string form).
+fn overrides_frame(mass_override: Option<&serde_json::Value>, frame_id: Uuid) -> bool {
+    mass_override
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|o| o.contains_key(&frame_id.to_string()))
+}
+
 /// One key: `Some(true)` written, `Some(false)` nothing admissible, `None`
 /// not a scope recomputed here.
 async fn refresh_one(
@@ -254,17 +313,13 @@ async fn refresh_one(
     let fold = match (scope_type, scope_id) {
         ("global", None) => global_fold(&mut *conn, viewer, claim_id, frame_id).await?,
         ("perspective", Some(perspective_id)) => {
-            let row = FrameRepository::get_by_id(&mut *conn, viewer, frame_id)
-                .await
-                .map_err(|e| format!("frame get_by_id: {e}"))?
-                .ok_or_else(|| format!("frame {frame_id} not found"))?;
-            let ds_frame = FrameOfDiscernment::new(row.name.clone(), row.hypotheses.clone())
-                .map_err(|e| format!("build frame {}: {e}", row.name))?;
-            let h_idx =
-                FrameRepository::get_claim_assignment(&mut *conn, viewer, claim_id, frame_id)
-                    .await
-                    .map_err(|e| format!("get_claim_assignment: {e}"))?
-                    .and_then(|a| a.hypothesis_index);
+            if !scope_reaches_audience(&mut *conn, viewer, claim_id, "perspective", perspective_id)
+                .await?
+            {
+                return Ok(None);
+            }
+            let (ds_frame, h_idx) =
+                frame_and_hypothesis(&mut *conn, viewer, claim_id, frame_id).await?;
             let rows = MassFunctionRepository::get_for_claim_frame_perspective(
                 &mut *conn,
                 viewer,
@@ -274,6 +329,49 @@ async fn refresh_one(
             )
             .await
             .map_err(|e| format!("get_for_claim_frame_perspective: {e}"))?;
+            fold_scope_rows(
+                &mut *conn,
+                viewer,
+                &ds_frame,
+                h_idx,
+                rows,
+                DEFAULT_CONFLICT_THRESHOLD,
+            )
+            .await?
+        }
+        ("community", Some(community_id)) => {
+            // A community with a mass override on this frame stores the
+            // override, the community's own frame-wide masses, not a fold of
+            // the claim's evidence. It is not rewritten onto a claim whose
+            // audience has just widened (the override may be one the new
+            // audience may not read), and neither is a community the caller
+            // does not read (whether it has an override is unknown). Nor is a
+            // community the claim's new readers may not read: the row takes
+            // the claim's tenancy, so it would show them the community.
+            if !scope_reaches_audience(&mut *conn, viewer, claim_id, "community", community_id)
+                .await?
+            {
+                return Ok(None);
+            }
+            let Some(community) = CommunityRepository::get_by_id(&mut *conn, viewer, community_id)
+                .await
+                .map_err(|e| format!("community get_by_id: {e}"))?
+            else {
+                return Ok(None);
+            };
+            if overrides_frame(community.mass_override.as_ref(), frame_id) {
+                return Ok(None);
+            }
+            let (ds_frame, h_idx) =
+                frame_and_hypothesis(&mut *conn, viewer, claim_id, frame_id).await?;
+            let members = CommunityRepository::member_perspective_ids(&mut *conn, community_id)
+                .await
+                .map_err(|e| format!("member_perspective_ids: {e}"))?;
+            let rows = MassFunctionRepository::get_for_claim_frame_perspectives(
+                &mut *conn, viewer, claim_id, frame_id, &members,
+            )
+            .await
+            .map_err(|e| format!("get_for_claim_frame_perspectives: {e}"))?;
             fold_scope_rows(
                 &mut *conn,
                 viewer,

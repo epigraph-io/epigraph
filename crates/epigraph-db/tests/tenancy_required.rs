@@ -131,13 +131,15 @@ async fn a1_no_tier_a_tenancy_column_has_a_default_or_is_nullable(pool: PgPool) 
     // 34 -> 29 (backlog a6e3dba2): migration 354 drops the five harvester tables
     // (two of 062's tier A, 173's two, 347's one).
     // 29 -> 30 (backlog 1b2a760b): migration 363's `workflow_outcome_reports`.
+    // 30 -> 31 (backlog 19eebcc5): migration 420's `claim_embeddings`.
     assert_eq!(
-        covered, 30,
+        covered, 31,
         "expected the 25 tier-A tables from migration 062's tier_a array less the two \
          harvester tables migration 354 drops, plus migration 183's workflows (ruling \
          R-74), migration 210's three atlas_map_* tables, migration 240's \
-         behavioral_executions, migration 246's papers and migration 363's \
-         workflow_outcome_reports, to carry owner_group_id; \
+         behavioral_executions, migration 246's papers, migration 363's \
+         workflow_outcome_reports and migration 420's claim_embeddings, to carry \
+         owner_group_id; \
          found {covered}. A different number means the tier-A set \
          moved, which is a D1 change and needs a decision, not a silent edit — and \
          it means A1 above was measured over the wrong population."
@@ -304,11 +306,14 @@ async fn a5_every_tenancy_trigger_is_enabled(pool: PgPool) {
     // 31 -> 27 (backlog a6e3dba2): migration 354 drops the four harvester
     // tables that carried one (the provenance table, a claim-derived one; the
     // fragments, 074's root; 173's sources and 347's concepts).
+    // 27 -> 28 (backlog 19eebcc5): migration 420's
+    // `claim_embeddings_require_tenancy`, a claim-derived table.
     assert_eq!(
         require.len(),
-        27,
-        "expected 27 *_require_tenancy triggers: after migration 074, claims (from \
-         070) plus the 16 claim-derived tables plus the 5 parentless roots that \
+        28,
+        "expected 28 *_require_tenancy triggers: after migration 074, claims (from \
+         070) plus the 17 claim-derived tables (420's claim_embeddings among them) \
+         plus the 5 parentless roots that \
          migration 354 leaves, migration 183's workflows_require_tenancy, migration \
          210's three atlas_map_*_require_tenancy and migration 246's \
          papers_require_tenancy. Found \

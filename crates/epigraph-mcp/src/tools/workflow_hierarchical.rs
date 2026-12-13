@@ -413,6 +413,7 @@ pub async fn report_hierarchical_outcome(
         OutcomeReportMeta {
             outcome_details: &params.outcome_details,
             idempotency_key: params.idempotency_key.as_deref(),
+            metrics: params.metrics.as_ref(),
         },
     )
     .await
@@ -429,13 +430,22 @@ pub struct OutcomeReportMeta<'a> {
     /// workflow, writes nothing and is answered with the first report's
     /// result (`idempotent_replay: true`).
     pub idempotency_key: Option<&'a str>,
+    /// Optional per-run numeric metrics (migration 418, backlog 4a338576),
+    /// stored on the report row; an empty object is stored as NULL. A replay
+    /// answers from the stored row and ignores these (first write wins).
+    pub metrics: Option<&'a std::collections::BTreeMap<String, f64>>,
 }
 
-/// Refuse a key or a details text migration 221 would refuse, before anything
-/// is embedded or written.
+/// Refuse a key or a details text migration 221 would refuse, or a metrics
+/// object migration 418 (or the shared key and ceiling rules) would refuse,
+/// before anything is embedded or written.
 fn validate_report_meta(meta: OutcomeReportMeta<'_>) -> Result<(), McpError> {
     if let Some(key) = meta.idempotency_key {
         epigraph_db::repos::validate_outcome_idempotency_key(key)
+            .map_err(crate::errors::invalid_params)?;
+    }
+    if let Some(metrics) = meta.metrics {
+        epigraph_db::repos::validate_outcome_metrics(metrics)
             .map_err(crate::errors::invalid_params)?;
     }
     let n = meta.outcome_details.len();
@@ -812,6 +822,7 @@ pub async fn do_report_hierarchical_outcome_as(
             run_label,
             outcome_details: meta.outcome_details,
             result: &result,
+            metrics: meta.metrics,
             standing,
         },
     )
@@ -1553,6 +1564,7 @@ mod tests {
         let meta = OutcomeReportMeta {
             outcome_details: "first attempt: all checks passed",
             idempotency_key: Some("run-7f3a"),
+            metrics: None,
         };
         let first = report_with_meta(&pool, workflow_id, true, meta)
             .await
@@ -1569,6 +1581,7 @@ mod tests {
             OutcomeReportMeta {
                 outcome_details: "retry",
                 idempotency_key: Some("run-7f3a"),
+                metrics: None,
             },
         )
         .await
@@ -1604,6 +1617,7 @@ mod tests {
             OutcomeReportMeta {
                 outcome_details: "second run",
                 idempotency_key: Some("run-8b21"),
+                metrics: None,
             },
         )
         .await
@@ -1631,6 +1645,7 @@ mod tests {
             OutcomeReportMeta {
                 outcome_details: "gate 3 failed: lint ratchet",
                 idempotency_key: None,
+                metrics: None,
             },
         )
         .await
@@ -1663,6 +1678,7 @@ mod tests {
                     OutcomeReportMeta {
                         outcome_details: "raced",
                         idempotency_key: Some("race-key"),
+                        metrics: None,
                     },
                 )
                 .await
@@ -1720,20 +1736,145 @@ mod tests {
             OutcomeReportMeta {
                 outcome_details: "",
                 idempotency_key: Some("   "),
+                metrics: None,
             },
             OutcomeReportMeta {
                 outcome_details: "",
                 idempotency_key: Some(&long_key),
+                metrics: None,
             },
             OutcomeReportMeta {
                 outcome_details: &long_details,
                 idempotency_key: None,
+                metrics: None,
             },
         ] {
             let err = report_with_meta(&pool, workflow_id, true, meta)
                 .await
                 .expect_err("refused");
             assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{err:?}");
+        }
+        let (metadata, rows) = counters_and_rows(&pool, workflow_id).await;
+        assert!(metadata.get("use_count").is_none(), "{metadata}");
+        assert_eq!(rows, 0);
+        assert!(report_rows(&pool, workflow_id).await.is_empty());
+    }
+
+    /// The run's `metrics` of `workflow_id`'s report rows, oldest first.
+    async fn report_metrics(
+        pool: &sqlx::PgPool,
+        workflow_id: Uuid,
+    ) -> Vec<Option<serde_json::Value>> {
+        sqlx::query_scalar(
+            "SELECT metrics FROM workflow_outcome_reports \
+             WHERE workflow_id = $1 ORDER BY created_at, id",
+        )
+        .bind(workflow_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Backlog 4a338576: a report's per-run metrics are stored on its row
+    /// (migration 418), an empty object as NULL, and the bounds are
+    /// inclusive (16 keys, a 48-byte name, a value of exactly 1e12). On the
+    /// old code the tool had no `metrics` and every row read NULL.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_reports_metrics_are_stored_on_its_row_and_an_empty_object_as_null(
+        pool: sqlx::PgPool,
+    ) {
+        let workflow_id = ingest_fixture(&pool, "test-outcome-metrics").await;
+        let run: std::collections::BTreeMap<String, f64> = [
+            ("weighted_tokens".to_string(), 81_234.0),
+            ("wall_s".to_string(), 412.5),
+        ]
+        .into_iter()
+        .collect();
+        let empty = std::collections::BTreeMap::new();
+        let mut at_bounds: std::collections::BTreeMap<String, f64> =
+            (0..15).map(|i| (format!("k{i:02}"), 1e12)).collect();
+        at_bounds.insert(format!("m{}", "x".repeat(47)), 0.0);
+        for metrics in [Some(&run), Some(&empty), None, Some(&at_bounds)] {
+            report_with_meta(
+                &pool,
+                workflow_id,
+                true,
+                OutcomeReportMeta {
+                    outcome_details: "",
+                    idempotency_key: None,
+                    metrics,
+                },
+            )
+            .await
+            .expect("accepted");
+        }
+        let stored = report_metrics(&pool, workflow_id).await;
+        assert_eq!(stored.len(), 4, "{stored:?}");
+        let first = stored[0]
+            .as_ref()
+            .and_then(|m| m.as_object())
+            .expect("stored");
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert_eq!(
+            first["weighted_tokens"].as_f64(),
+            Some(81_234.0),
+            "{first:?}"
+        );
+        assert_eq!(first["wall_s"].as_f64(), Some(412.5), "{first:?}");
+        assert_eq!(stored[1], None, "an empty object is stored as NULL");
+        assert_eq!(stored[2], None);
+        assert_eq!(
+            stored[3]
+                .as_ref()
+                .and_then(|m| m.as_object())
+                .map(|m| m.len()),
+            Some(16),
+            "{:?}",
+            stored[3]
+        );
+    }
+
+    /// Backlog 4a338576: a metrics object the shared bounds refuse is
+    /// INVALID_PARAMS before anything is written (not a database error after
+    /// the counters moved). NaN and infinity are refused here because JSON
+    /// cannot carry them (serde writes NaN as null, which 418 refuses late).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn malformed_metrics_are_refused_without_side_effects(pool: sqlx::PgPool) {
+        let workflow_id = ingest_fixture(&pool, "test-outcome-metrics-refusals").await;
+        let one = |k: &str, v: f64| -> std::collections::BTreeMap<String, f64> {
+            [(k.to_string(), v)].into_iter().collect()
+        };
+        let seventeen: std::collections::BTreeMap<String, f64> =
+            (0..17).map(|i| (format!("k{i:02}"), 1.0)).collect();
+        let refused = [
+            seventeen,
+            one("Bad-Key", 1.0),
+            one("", 1.0),
+            one("9lives", 1.0),
+            one(&format!("m{}", "x".repeat(48)), 1.0),
+            one("tokens", f64::NAN),
+            one("tokens", f64::INFINITY),
+            one("tokens", -1.0),
+            one("tokens", 2e12),
+        ];
+        for metrics in &refused {
+            let err = report_with_meta(
+                &pool,
+                workflow_id,
+                true,
+                OutcomeReportMeta {
+                    outcome_details: "",
+                    idempotency_key: None,
+                    metrics: Some(metrics),
+                },
+            )
+            .await
+            .expect_err("refused");
+            assert_eq!(
+                err.code,
+                rmcp::model::ErrorCode::INVALID_PARAMS,
+                "{metrics:?}: {err:?}"
+            );
         }
         let (metadata, rows) = counters_and_rows(&pool, workflow_id).await;
         assert!(metadata.get("use_count").is_none(), "{metadata}");

@@ -300,6 +300,39 @@ async fn the_flat_outcome_route_refuses_an_idempotency_key(pool: PgPool) {
     assert_eq!(w.footprint().await.2, before.2 + 1, "one use counted");
 }
 
+/// Backlog 4a338576: per-run `metrics` live on the hierarchical report row
+/// (migration 418); the flat route writes no such row, so it REFUSES them
+/// (400, naming the route that stores them) rather than accept and drop
+/// them. The refusal moves nothing. On the old code the field was ignored
+/// and the report counted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_flat_outcome_route_refuses_metrics(pool: PgPool) {
+    let w = world(pool, "flat-outcome-metrics").await;
+    let uri = format!("/api/v1/workflows/{}/outcome", w.workflow);
+    let body = json!({
+        "success": true,
+        "outcome_details": "measured run",
+        "quality": 1.0,
+        "metrics": { "weighted_tokens": 81234 },
+    });
+    let before = w.footprint().await;
+    let (status, out) = w
+        .call(Method::POST, &uri, w.owner, READ_WRITE, Some(&body))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
+    assert!(
+        out.to_string().contains(
+            "`metrics` is supported on POST /api/v1/workflows/hierarchical/:id/outcome only"
+        ),
+        "the refusal names the route that stores metrics: {out}"
+    );
+    assert_eq!(
+        w.footprint().await,
+        before,
+        "a refused report moves nothing"
+    );
+}
+
 /// `DELETE /api/v1/workflows/:id` retires the workflow; a read-only token
 /// leaves it current.
 #[sqlx::test(migrations = "../../migrations")]

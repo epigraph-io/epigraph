@@ -1036,9 +1036,13 @@ async fn every_tenancy_trigger_is_enabled(pool: PgPool) {
     // 25 SINCE MIGRATION 368 (backlog 67befd57): `workflows_edges_inherit_
     // tenancy` re-meets a workflow row's own edges when the row changes its
     // pair.
+    //
+    // 26 SINCE MIGRATION 420 (backlog 19eebcc5): arm (c)'s set MOVED by one
+    // new claim-derived table; `claim_embeddings_inherit_tenancy` stamps a
+    // claim's per-space vector row with the claim's pair at INSERT.
     assert_eq!(
-        armed, 25,
-        "expected 25 tenancy triggers (3 named + 16 claim-derived inheritors + \
+        armed, 26,
+        "expected 26 tenancy triggers (3 named + 17 claim-derived inheritors + \
          migration 240's three workflow→run inheritors + migration 363's two \
          workflow→report inheritors + migration 368's workflow→edge re-meet); \
          found {armed}. A changed count means arm (c)'s table set moved, or a \

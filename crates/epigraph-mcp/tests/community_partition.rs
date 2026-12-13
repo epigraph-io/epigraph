@@ -572,6 +572,7 @@ async fn get_claim_as(
             claim_id: claim_id.as_uuid().to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await
@@ -599,6 +600,7 @@ async fn assert_claim_absent_for(
             claim_id: claim_id.as_uuid().to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await;

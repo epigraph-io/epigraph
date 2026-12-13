@@ -115,7 +115,9 @@ const DROPPED_INDEX_MIGRATIONS: &[&str] = &[
 ];
 
 /// The tier-A set migration 062 widens, less the two harvester tables
-/// migration 354 drops with their backfill ledger rows. Duplicated here on purpose: a test that re-derived the list from the
+/// migration 354 drops with their backfill ledger rows, plus migration 420's
+/// `claim_embeddings` (claim-derived, created in 062's shape with its own
+/// ledger row). Duplicated here on purpose: a test that re-derived the list from the
 /// migration file would pass whatever the migration did.
 const TIER_A: &[&str] = &[
     "claims",
@@ -136,6 +138,7 @@ const TIER_A: &[&str] = &[
     "claim_cluster_membership",
     "claim_neighborhood_membership",
     "claim_signature_revocations",
+    "claim_embeddings",
     "frames",
     "contexts",
     "perspectives",
@@ -910,6 +913,16 @@ async fn no_public_hnsw_index_exists(pool: PgPool) {
 /// that after the undos of the later re-statements, newest first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_062_is_idempotent(pool: PgPool) {
+    // 420 re-states 405's propagation (the vector store in its derived
+    // list), whose body 405's undo checks, so its undo runs first.
+    let undo_420 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/420-undo.sql"),
+    )
+    .expect("420-undo.sql");
+    sqlx::raw_sql(&undo_420)
+        .execute(&pool)
+        .await
+        .expect("the 420 undo applies at head");
     // 413 re-states publicize again (the source-owned edge rule) and is the
     // newest, so its undo runs before 406's.
     let undo_413 = std::fs::read_to_string(

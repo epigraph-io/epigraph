@@ -72,6 +72,7 @@ async fn reads(server: &EpiGraphMcpFull, caller: Uuid, claim: Uuid) -> bool {
             claim_id: claim.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await

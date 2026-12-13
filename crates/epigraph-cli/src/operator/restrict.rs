@@ -188,6 +188,7 @@ pub const TABLE_ROLES: &[(&str, Role)] = &[
     ("triples", Role::Dependent),
     ("experiment_triples", Role::Dependent),
     ("claim_signature_revocations", Role::Dependent),
+    ("claim_embeddings", Role::Dependent),
     ("entity_mentions", Role::Link),
     ("experiment_entity_mentions", Role::Link),
     ("claim_frames", Role::Link),

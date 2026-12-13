@@ -563,6 +563,7 @@ pub(crate) async fn wire_link_belief(
         Some(EdgeFactorOutcome::SourceFactorless) => Some("source_has_no_belief"),
         Some(EdgeFactorOutcome::NonEpistemic) => Some("structural_relationship"),
         Some(EdgeFactorOutcome::Vacuous) => Some("vacuous_source_mass"),
+        Some(EdgeFactorOutcome::Candidate) => Some("candidate_not_committed"),
         None if in_force == Some(false) => Some("edge_retracted"),
         None if already_wired == Some(true) => Some("already_wired"),
         None => Some("refused_or_failed"),
@@ -797,6 +798,21 @@ mod tests {
                 "epistemic relationship '{rel}' maps to RestrictionKind::Neutral \
                  (inert) — it would not move belief; remove it from \
                  EPISTEMIC_RELATIONSHIPS or fix the engine mapping. Got: {kind:?}"
+            );
+        }
+    }
+
+    /// Every relation the tool writes as epistemic is a belief mover in the
+    /// relation registry (backlog 0bd0d926). A subset, not equality: the
+    /// registry also moves belief over `informs` and `frame_validates`,
+    /// which other writers create.
+    #[test]
+    fn every_epistemic_relation_is_a_registered_belief_mover() {
+        let movers: Vec<&str> = epigraph_core::relation_registry::belief_moving().collect();
+        for rel in EPISTEMIC_RELATIONSHIPS {
+            assert!(
+                movers.contains(rel),
+                "'{rel}' is written as epistemic but the registry does not move belief over it"
             );
         }
     }

@@ -117,6 +117,7 @@ fn get_claim_params(claim_id: Uuid) -> epigraph_mcp::types::GetClaimParams {
         claim_id: claim_id.to_string(),
         frame_id: None,
         perspective_id: None,
+        viewer_lens: None,
     }
 }
 
@@ -201,6 +202,7 @@ async fn a_dataset_submission_round_trips_through_a_signed_write(pool: PgPool) {
                 claim_id: claim_id.to_string(),
                 frame_id: None,
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
         .await
@@ -405,6 +407,7 @@ async fn get_claim_answers_an_empty_datasets_list_without_one(pool: PgPool) {
                 claim_id: claim_id.to_string(),
                 frame_id: None,
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
         .await

@@ -59,6 +59,8 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("check_sheaf_consistency", "claims:read"),
     ("claim_context", "claims:read"),
     ("compare_methods", "claims:read"),
+    // Backlog 4a338576: two SELECTs on the caller's stamped read; advisory.
+    ("compare_workflow_cohorts", "claims:read"),
     ("embedding_neighborhood_density", "claims:read"),
     ("evaluate_workflow_promotion", "claims:read"),
     // PROV-O JSON-LD export (backlog 4ba388eb): SELECTs only, on the caller's

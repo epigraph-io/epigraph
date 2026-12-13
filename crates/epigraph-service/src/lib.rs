@@ -66,6 +66,15 @@
 //!   ([`SCOPE_MAP`](catalog::SCOPE_MAP), [`required_scope`](catalog::required_scope))
 //!   and the listing rule a caller's tool catalog is filtered by
 //!   ([`catalog_for`](catalog::catalog_for)), over a tool list the caller supplies.
+//! * [`recall`]: the `recall` core with its parameter and answer types, the
+//!   theme, lens, partition and diversity post-passes and the audit write,
+//!   run by the MCP tool and by `POST /api/v1/recall` (backlog 6c79d2df),
+//!   with the read-lens ([`lens`]) and theme-selector ([`themes`]) checks it
+//!   shares with other read tools.
+//! * [`recall_context`]: the `recall_with_context` core, its batched structural
+//!   context and its parameter and answer types, run by the MCP
+//!   `recall_with_context` and `claim_context` tools and by
+//!   `POST /api/v1/recall/context` (backlog e4437f4d).
 //! * [`llm`] (feature `llm`): the LLM client factory (`create_llm_client`)
 //!   and the built-in providers, which the API's `genai` route and the
 //!   operator CLI share (backlog 365f85a4).
@@ -78,9 +87,9 @@
 //! * **Document ingest orchestration belongs HERE.** The walk that executes a
 //!   document plan (full and spine levels) and the DS auto-wiring it runs
 //!   ([`ds_auto`], already here) are shared by the MCP tools and the operator
-//!   CLI. The walk itself is still in `epigraph-mcp`'s `tools::ingestion`
-//!   until it moves here on [`Ctx`] (backlog 15f37caf); a change to it should
-//!   not deepen its dependence on the MCP server object.
+//!   CLI. The walk itself is [`ingest`]'s, on [`Ctx`] (backlog 15f37caf):
+//!   its host ([`ingest::IngestHost`]) supplies only the embedder and the
+//!   background tasks, and the MCP tools and the CLI are thin wrappers over it.
 //! * **Workflow plans belong to `epigraph-ingest-executor`**, which owns
 //!   their persistence (`execute_workflow_ingest_plan`, `add_step`,
 //!   `delete_step`). This crate does not re-implement it.
@@ -100,9 +109,13 @@ pub mod ds_auto;
 pub mod errors;
 pub mod ingest;
 pub mod key_binding;
+pub mod lens;
 #[cfg(feature = "llm")]
 pub mod llm;
 pub mod operator_link;
+pub mod recall;
+pub mod recall_context;
+pub mod themes;
 pub mod workflow_outcome;
 pub mod write_identity;
 

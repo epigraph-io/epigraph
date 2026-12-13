@@ -796,6 +796,7 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     "claim_cluster_membership",
     "claim_neighborhood_membership",
     "claim_signature_revocations",
+    "claim_embeddings",
     "frames",
     "contexts",
     "perspectives",
@@ -1363,6 +1364,26 @@ const TENANCY_TRIGGERS_368: &[(&str, &str)] = &[("workflows", "workflows_edges_i
 /// documented undo (`docs/runbooks/368-undo.sql`) drops it with the trigger.
 #[cfg(feature = "db")]
 const MIGRATION_368_MARKERS: &[&str] = &["epigraph_workflow_edges_follow"];
+
+/// The tenancy triggers **migration 420** (backlog 19eebcc5) adds to the
+/// per-space vector store, as `(relation, trigger)`: the refusal of a row
+/// that declares no tenancy, and the stamp of the claim's tenancy onto every
+/// inserted row. A dropped inherit trigger is the silent case: a vector row
+/// keeps the tenancy its writer declared rather than its claim's, and nothing
+/// errors.
+///
+/// Required **only when [`MIGRATION_420_MARKERS`] exists**, for the reasons
+/// [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_420: &[(&str, &str)] = &[
+    ("claim_embeddings", "claim_embeddings_inherit_tenancy"),
+    ("claim_embeddings", "claim_embeddings_require_tenancy"),
+];
+
+/// The marker that migration 420 has run: the row guard of its store. Its
+/// documented undo (`docs/runbooks/420-undo.sql`) drops it with the table.
+#[cfg(feature = "db")]
+const MIGRATION_420_MARKERS: &[&str] = &["epigraph_claim_embedding_guard"];
 
 impl AppState {
     /// Create new application state with the given configuration (no database)
@@ -2234,6 +2255,9 @@ impl AppState {
     ///     — is present.
     ///   * [`TENANCY_TRIGGERS_368`] is required only once
     ///     [`MIGRATION_368_MARKERS`] — 368's edge re-meet function — is present.
+    ///   * [`TENANCY_TRIGGERS_420`] is required only once
+    ///     [`MIGRATION_420_MARKERS`] — 420's vector-store row guard — is
+    ///     present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2285,6 +2309,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_240.iter())
                 .chain(TENANCY_TRIGGERS_363.iter())
                 .chain(TENANCY_TRIGGERS_368.iter())
+                .chain(TENANCY_TRIGGERS_420.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
         )
@@ -2299,8 +2324,8 @@ impl AppState {
         // can never fire. `pg_proc`, not `_sqlx_migrations`: the catalog is what
         // the trigger actually lives in, and a hand-edited migrations table
         // would otherwise decide a safety check.
-        // One read for every marker-gated tier (210's, 240's, 363's and
-        // 368's), so the boot check keeps a single catalog probe.
+        // One read for every marker-gated tier (210's, 240's, 363's, 368's
+        // and 420's), so the boot check keeps a single catalog probe.
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.proname::text FROM pg_proc p \
                JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -2313,6 +2338,7 @@ impl AppState {
                 .chain(MIGRATION_240_MARKERS.iter().copied())
                 .chain(MIGRATION_363_MARKERS.iter().copied())
                 .chain(MIGRATION_368_MARKERS.iter().copied())
+                .chain(MIGRATION_420_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         )
@@ -2330,6 +2356,9 @@ impl AppState {
         let migration_368_applied = markers
             .iter()
             .any(|m| MIGRATION_368_MARKERS.contains(&m.as_str()));
+        let migration_420_applied = markers
+            .iter()
+            .any(|m| MIGRATION_420_MARKERS.contains(&m.as_str()));
 
         // 074 ran iff `claims_block_widening` is installed. It is created in
         // section 4, ahead of section 5's `DROP DEFAULT`, so this marker cannot
@@ -2351,6 +2380,9 @@ impl AppState {
         }
         if migration_368_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_368);
+        }
+        if migration_420_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_420);
         }
 
         let mut missing: Vec<String> = Vec::new();

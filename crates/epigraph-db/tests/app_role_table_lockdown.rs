@@ -191,6 +191,9 @@ const NO_WRITE: &[&str] = &[
     // Migration 213: written only through its definer; the application role
     // holds SELECT only.
     "oauth_assertion_nonces",
+    // Migration 416: the SQL mirror of the Rust relation registry, written
+    // only by migration; the application role holds SELECT only.
+    "relation_registry",
     "source_artifacts",
 ];
 

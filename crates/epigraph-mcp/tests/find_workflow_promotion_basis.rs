@@ -107,6 +107,7 @@ fn the_promotion_tools_describe_the_flag_as_advisory_and_self_reported() {
         "find_workflow",
         "evaluate_workflow_promotion",
         "refresh_workflow_promotion",
+        "compare_workflow_cohorts",
     ] {
         let d = tools
             .as_array()

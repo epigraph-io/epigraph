@@ -74,6 +74,10 @@ async fn report_outcome_dispatches_to_hierarchical_when_id_is_a_workflows_row(po
         &server,
         &viewer,
         ReportWorkflowOutcomeParams {
+            metrics: Some(std::collections::BTreeMap::from([
+                ("weighted_tokens".to_string(), 81_234.0),
+                ("wall_s".to_string(), 412.5),
+            ])),
             idempotency_key: None,
             workflow_id: workflow_id.to_string(),
             success: true,
@@ -129,6 +133,24 @@ async fn report_outcome_dispatches_to_hierarchical_when_id_is_a_workflows_row(po
     // not the legacy flat shape (truth_before / truth_after / evidence_id).
     let report_json = first_text(&report_result);
     assert_eq!(report_json["use_count"].as_i64(), Some(1));
+
+    // Backlog 4a338576: the run's metrics reach the report row through this
+    // tool too, not only through report_hierarchical_outcome. On the old code
+    // the field did not exist and the row read NULL.
+    let stored: Vec<Option<serde_json::Value>> =
+        sqlx::query_scalar("SELECT metrics FROM workflow_outcome_reports WHERE workflow_id = $1")
+            .bind(workflow_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.len(), 1, "one report row: {stored:?}");
+    let m = stored[0]
+        .as_ref()
+        .and_then(|m| m.as_object())
+        .expect("the report row carries the run's metrics");
+    assert_eq!(m.len(), 2, "{m:?}");
+    assert_eq!(m["weighted_tokens"].as_f64(), Some(81_234.0), "{m:?}");
+    assert_eq!(m["wall_s"].as_f64(), Some(412.5), "{m:?}");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -162,6 +184,7 @@ async fn report_outcome_still_handles_legacy_flat_workflow_claim_id(pool: PgPool
         &server,
         &viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: Some("flat-key".to_string()),
             workflow_id: claim_id.to_string(),
             success: true,
@@ -180,6 +203,42 @@ async fn report_outcome_still_handles_legacy_flat_workflow_claim_id(pool: PgPool
         "{refused:?}"
     );
 
+    // Per-run metrics likewise (backlog 4a338576): a flat claim has no report
+    // row to store them on, so they are refused before anything is written
+    // instead of accepted and dropped. The Evidence and execution counts
+    // below (one each) also prove the refused call wrote nothing.
+    let refused = epigraph_mcp::tools::workflows::report_workflow_outcome(
+        &server,
+        &viewer,
+        ReportWorkflowOutcomeParams {
+            metrics: Some(std::collections::BTreeMap::from([(
+                "tokens".to_string(),
+                1200.0,
+            )])),
+            idempotency_key: None,
+            workflow_id: claim_id.to_string(),
+            success: true,
+            execution_log: vec![],
+            outcome_details: "flat report with metrics".to_string(),
+            quality: Some(0.8),
+            goal_text: None,
+        },
+        None,
+    )
+    .await
+    .expect_err("metrics on a flat workflow claim must be refused");
+    assert_eq!(
+        refused.code,
+        rmcp::model::ErrorCode::INVALID_PARAMS,
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .message
+            .contains("`metrics` is supported for workflows-table ids only"),
+        "{refused:?}"
+    );
+
     // Must succeed via the legacy claims-table path. Pre-fix this also worked;
     // the test exists to catch a regression where the new dispatch
     // accidentally drops the fallback.
@@ -187,6 +246,7 @@ async fn report_outcome_still_handles_legacy_flat_workflow_claim_id(pool: PgPool
         &server,
         &viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: claim_id.to_string(),
             success: true,
@@ -241,6 +301,7 @@ async fn report_outcome_404s_for_truly_unknown_id(pool: PgPool) {
         &server,
         &viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: bogus.to_string(),
             success: true,

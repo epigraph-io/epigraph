@@ -245,7 +245,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
          Definer answer on whatever connection its caller passes.",
     ),
     (
-        "epigraph-mcp/src/tools/ingestion.rs",
+        "epigraph-service/src/ingest_walk.rs",
         "default_decl_for_author",
         1,
         "`IngestTx::owner_decl`'s PRIVILEGED arm only (operator `ingest-document` CLI on \

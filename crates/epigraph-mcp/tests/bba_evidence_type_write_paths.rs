@@ -229,6 +229,7 @@ async fn report_workflow_outcome_weights_its_quality_as_an_agent_assessment(pool
         &server,
         &viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: claim_id.to_string(),
             success: true,

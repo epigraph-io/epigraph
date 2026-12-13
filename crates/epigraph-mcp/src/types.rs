@@ -483,52 +483,18 @@ pub struct GetClaimParams {
     )]
     #[serde(default)]
     pub perspective_id: Option<String>,
+
+    #[schemars(
+        description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
+                       including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
+                       Never stored. Cannot be combined with frame_id or perspective_id."
+    )]
+    #[serde(default)]
+    pub viewer_lens: Option<bool>,
 }
 
-/// Additive per-claim belief computed under a `(frame, perspective)` lens.
-///
-/// Attached as an `Option<LensedBelief>` on the four context-delivery read
-/// tools (`recall`, `recall_with_context`, `get_claim`, `get_belief`) ONLY when
-/// a valid lens is supplied. Serialize-only with
-/// `#[serde(skip_serializing_if = "Option::is_none")]` on the field so a
-/// lens-free call is byte-identical to today (the key is omitted, never `null`).
-///
-/// Source: `epigraph_engine::belief_query::get_perspective_belief` —
-/// recomputes the claim's belief on-read, re-discounting every stored BBA by
-/// the perspective's reliability maps. Order claims by `pignistic_prob` (BetP).
-#[derive(Debug, Clone, Serialize)]
-pub struct LensedBelief {
-    /// Echoes the lens frame UUID.
-    pub frame_id: String,
-    /// Echoes the lens perspective UUID.
-    pub perspective_id: String,
-    /// Dempster-Shafer belief (lower probability bound) under the lens.
-    pub belief: f64,
-    /// Dempster-Shafer plausibility (upper probability bound) under the lens.
-    pub plausibility: f64,
-    /// Pignistic probability (BetP) under the lens — use for ordering.
-    pub pignistic_prob: f64,
-}
-
-impl LensedBelief {
-    /// Build from a computed `BeliefInterval`, carrying only the three lens
-    /// fields (spec §5 names exactly frame_id, perspective_id, belief,
-    /// plausibility, pignistic_prob — not mass/source/framed).
-    #[must_use]
-    pub fn from_interval(
-        frame_id: uuid::Uuid,
-        perspective_id: uuid::Uuid,
-        interval: &epigraph_engine::BeliefInterval,
-    ) -> Self {
-        Self {
-            frame_id: frame_id.to_string(),
-            perspective_id: perspective_id.to_string(),
-            belief: interval.belief,
-            plausibility: interval.plausibility,
-            pignistic_prob: interval.pignistic_prob,
-        }
-    }
-}
+/// Defined beside the lens checks in the service crate (the recall core attaches it).
+pub use epigraph_service::lens::LensedBelief;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VerifyClaimParams {
@@ -934,289 +900,10 @@ pub struct MemorizeParams {
     pub group_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct RecallParams {
-    #[schemars(description = "What you want to remember — describe the topic or question")]
-    pub query: String,
-
-    #[schemars(description = "Minimum truth value for returned memories (0.0-1.0, default 0.3)")]
-    pub min_truth: Option<f64>,
-
-    #[schemars(description = "Maximum number of memories to return (default 10)")]
-    pub limit: Option<i64>,
-
-    #[schemars(
-        description = "Restrict recall to claims carrying ALL these labels/tags (array containment). Default: no tag filter."
-    )]
-    #[serde(default)]
-    pub tags: Vec<String>,
-
-    #[schemars(
-        description = "Restrict recall to claims authored by this agent UUID. Default: any agent. An invalid UUID is rejected, not silently ignored."
-    )]
-    #[serde(default)]
-    pub agent_id: Option<String>,
-
-    #[schemars(
-        description = "Optional lens frame UUID (from list_frames). Must be paired with perspective_id. \
-                       When both are set, each returned claim carries an additive lensed_belief computed under that (frame, perspective) lens. Ranking stays on the global truth_value; min_truth gates on the UNFRAMED DS pignistic probability (falling back to truth_value for a claim with no DS cache), so it is not the lensed value and not the authored scalar."
-    )]
-    #[serde(default)]
-    pub frame_id: Option<String>,
-
-    #[schemars(
-        description = "Optional lens perspective UUID (from list_perspectives). Must be paired with frame_id. \
-                       The perspective's source/locality reliability re-weights each claim's BBAs on-read."
-    )]
-    #[serde(default)]
-    pub perspective_id: Option<String>,
-
-    #[schemars(
-        description = "When true, also search workflows.goal_embedding and RRF-merge workflow hits \
-                       into the results (tagged result_type=\"workflow\"). Default false: recall \
-                       searches claims only, byte-identical to pre-existing behavior."
-    )]
-    #[serde(default)]
-    pub include_workflows: bool,
-
-    #[schemars(
-        description = "When true, drop claims that are actively contested (any is_current claim \
-                       contradicts/refutes them) from the results. Applied AFTER ranking, so a \
-                       page may come back short rather than back-filling with worse-ranked hits. \
-                       Default false: contested claims are returned, annotated with dispute_count \
-                       / is_contested / contesting_claim_ids."
-    )]
-    #[serde(default)]
-    pub exclude_contested: bool,
-
-    #[schemars(
-        description = "Optional RFC3339 timestamp. When set, the CANDIDATE POOL is narrowed to \
-                       claims (and, with include_workflows, workflows) whose created_at is at or \
-                       after this instant — enabling \"what changed since T?\" semantic queries. \
-                       Filters on creation time, NOT last-update time: a belief recomputation \
-                       bumps updated_at without changing content, so an updated_at window would \
-                       report the whole recomputed corpus as new. Default: no window, byte-\
-                       identical to omitting the parameter. No default window is ever applied — \
-                       every hit carries created_at, so a caller who wants a different temporal \
-                       policy can apply it themselves."
-    )]
-    #[serde(default)]
-    pub since: Option<chrono::DateTime<chrono::Utc>>,
-
-    #[schemars(
-        description = "Optional theme UUID (from list_themes / get_theme). When set, the CANDIDATE \
-                       POOL of every claims retrieval surface — the hybrid dense leg, the hybrid \
-                       lexical leg, and the embedder-down lexical fallback — is narrowed in SQL to \
-                       that theme's members BEFORE each leg's LIMIT, so no off-theme claim can \
-                       reach the caller and no off-theme claim consumes pool budget. Distinct from \
-                       recall_with_context's diverse=true, which picks themes internally by \
-                       centroid similarity and lets you pin none of them. Mutually exclusive with \
-                       theme_label. A malformed UUID or an unknown theme is REJECTED, never \
-                       silently ignored — a dropped scope filter would widen recall to the whole \
-                       corpus while you believe it is scoped."
-    )]
-    #[serde(default)]
-    pub theme_id: Option<String>,
-
-    #[schemars(
-        description = "Optional exact theme label, resolved to a theme UUID. Mutually exclusive \
-                       with theme_id. Rejected when it matches zero themes, and rejected (listing \
-                       the candidates) when it matches more than one — claim_themes has no \
-                       UNIQUE(label) constraint, so 'the first match' could be any of several \
-                       distinct themes."
-    )]
-    #[serde(default)]
-    pub theme_label: Option<String>,
-
-    #[schemars(
-        description = "Skip the first N ranked claims (default 0). Combine with limit to walk a \
-                       theme to exhaustion; the response carries next_offset and more_available. \
-                       Applied in SQL on the fused ranking, whose ORDER BY carries a claim_id \
-                       tiebreaker so a page boundary cannot show one claim twice and another \
-                       never. CAVEAT: min_truth and exclude_contested are applied in Rust AFTER \
-                       the SQL page, so a page can come back SHORTER than limit while more pages \
-                       remain — use more_available, not an empty page, as the stop condition. \
-                       Rejected together with include_workflows=true: workflows are a separate \
-                       id-space with no ranking continuity across claim pages, so paging them \
-                       alongside claims would re-serve the same workflows on every page."
-    )]
-    #[serde(default)]
-    pub offset: Option<i64>,
-
-    #[schemars(
-        description = "SHAPE-CHANGING OPT-IN. When true, REPLACE the flat `results` array with an `epistemic_partition` \
-                       object grouping the same hits into `confirmed` (belief_score at or above the \
-                       served belief profile's gates.confirmed_score, default 0.75, and \
-                       not contested), `open_question` (is_contested — any live \
-                       contradicts/refutes), and `uncertain` (everything else). The score is \
-                       each hit's `belief_score`, the same value `min_truth` gates on, not its \
-                       authored `truth_value`. Contest is \
-                       checked FIRST, so a high-scoring claim carrying a live refutation is \
-                       reported as an open question rather than as confirmed. Ranking is \
-                       UNCHANGED: each bucket keeps the RRF order the flat list would have had, \
-                       and the union of the three buckets is exactly the flat list — this \
-                       regroups the page, it does not filter or re-rank it. `results` is OMITTED \
-                       when this is true, so a caller opts into the new shape explicitly. \
-                       Default false: output is byte-identical to recall without this parameter."
-    )]
-    #[serde(default)]
-    pub epistemic_partition: bool,
-
-    #[schemars(
-        description = "Optional intra-result diversity constraint, as a COSINE DISTANCE in \
-                       (0.0, 2.0] over claims.embedding. When set, a greedy MMR pass walks the \
-                       ranked page top-down and DROPS any hit sitting closer than this to a hit \
-                       already kept above it, so a query cannot come back as ten paraphrases of \
-                       one fact. 0.15 is a reasonable starting value; larger = more aggressive \
-                       de-duplication. SHRINKS the page rather than back-filling — the SQL page \
-                       is already truncated to limit, so there is nothing below to promote, and \
-                       this matches how min_truth and exclude_contested already behave. Use \
-                       paging.more_available, not a short page, as the stop condition. Hits \
-                       whose distance cannot be MEASURED are always KEPT, never dropped: that \
-                       covers workflow hits (include_workflows=true — they are not claims rows) \
-                       and any claim with no embedding, as on the embedder-down lexical \
-                       fallback, where this parameter therefore does nothing. A value outside \
-                       the range is REJECTED, not clamped. Default: no diversity filtering."
-    )]
-    #[serde(default)]
-    pub diversity_radius: Option<f64>,
-
-    #[schemars(
-        description = "Retrieval route. \"similarity\" (the default) is the hybrid dense + lexical \
-                       page alone. \"auto\" adds a theme leg only when that page is SPARSE: fewer \
-                       than min(5, limit) hits, or a best dense similarity below 0.4. The theme \
-                       leg takes the query's 3 nearest themes by centroid and their current \
-                       members you may read, nearest first, and merges them into the page by \
-                       reciprocal rank (k = 60) before min_truth and limit apply, so a claim \
-                       whose theme is near the query can surface although the claim itself is \
-                       not. \"hierarchical\" serves the theme leg ALONE (theme members only; no \
-                       coverage fields, since no hybrid pool ran). A theme hit carries \"theme\" \
-                       in matched_via, and on a page the theme leg touched rrf_score is the \
-                       merged score. When route is given the response carries route_used: the \
-                       route that actually produced the page, so \"similarity\" when auto found \
-                       the page full and strong, when the embedder was down, or when the theme \
-                       read failed; and, when the theme leg ran, theme_leg {themes: [{theme_id, \
-                       label}], added: the returned claims that only the theme leg supplied}. \
-                       auto and hierarchical are REJECTED with tags, agent_id, offset, \
-                       theme_id or theme_label, which the theme leg cannot honour, and \
-                       hierarchical also with include_workflows=true; since is honoured. \
-                       Themes are only those with at least one current member you may read. Unknown values are rejected. Omitted: byte-identical to recall \
-                       before this parameter existed."
-    )]
-    #[serde(default)]
-    pub route: Option<RecallRouteParam>,
-
-    #[schemars(
-        description = "When true, also return `historical`: up to 10 RETIRED claims \
-                       (superseded, merged or withdrawn) you may read, each {claim_id, content, \
-                       retired: true, successor_id (when a readable claim replaced it), leg: \
-                       \"lineage\" (a predecessor of a claim on this page) or \"lexical\" (its \
-                       own text matches the query, within tags/agent_id/since/theme scope), \
-                       score}. Every historical score is below the lowest score in `results`, \
-                       which still holds current claims only. Not gated by min_truth. Default \
-                       false: no `historical` key, byte-identical to recall without it."
-    )]
-    #[serde(default)]
-    pub include_superseded: Option<bool>,
-
-    #[schemars(
-        description = "Opt-in recency preference in [0, 1] (default 0: off). Each fused score is \
-                       multiplied by (1 - w) + w * 0.5^(age_days / half_life_days), age from \
-                       created_at, AFTER the RRF fusion and BEFORE the cut to limit, over a \
-                       candidate window of at least 50, so a newer claim below the page can enter \
-                       it. rrf_score is reported undecayed. Rejected with offset > 0 when \
-                       positive, so paging.more_available is false. Echoed as recency \
-                       {recency_weight, half_life_days} when either is passed. Out of range is \
-                       rejected, not clamped."
-    )]
-    #[serde(default)]
-    pub recency_weight: Option<f64>,
-
-    #[schemars(
-        description = "Half-life of recency_weight's decay, in days (default 365, must be > 0)."
-    )]
-    #[serde(default)]
-    pub half_life_days: Option<f64>,
-
-    #[schemars(
-        description = "When true, also return retention_diagnostics {n_evicted_relevant, \
-                       estimated_retention_ceiling, top_evicted_ids, saturated}: how many RETIRED \
-                       claims you may read are relevant (a predecessor of a claim on this page, or \
-                       own text matching the query within tags/agent_id/since/theme scope: the \
-                       include_superseded legs), up to 5 of their ids, and current / (current + \
-                       evicted), where current is n_total_candidates, or the page's claims on the \
-                       lexical fallback (1.0 when both are 0). The count is a lower bound; \
-                       saturated=true when a count hit a cap (a leg's fetch cap, a saturated \
-                       pool, or a full or offset fallback page). Changes neither results nor \
-                       historical. Default false: no key."
-    )]
-    #[serde(default)]
-    pub retention_diagnostics: Option<bool>,
-}
-
-/// `recall`'s default `half_life_days` (backlog 86516894).
-pub const DEFAULT_RECENCY_HALF_LIFE_DAYS: f64 = 365.0;
-
-/// Validate `recall`'s `recency_weight` and `half_life_days` and fill their
-/// defaults, returning `(weight, half_life_days)`.
-///
-/// Rejects rather than clamps, as [`validate_diversity_radius`] does: both
-/// change which claims come back, so a silently clamped value serves a page
-/// the caller did not ask for.
-///
-/// # Errors
-/// Returns the caller-facing message when the weight is not finite or not in
-/// `[0, 1]`, or the half-life is not finite or not positive.
-pub(crate) fn validate_recency(
-    weight: Option<f64>,
-    half_life_days: Option<f64>,
-) -> Result<(f64, f64), String> {
-    let w = weight.unwrap_or(0.0);
-    if !w.is_finite() || !(0.0..=1.0).contains(&w) {
-        return Err(format!(
-            "recency_weight must be a finite value in [0.0, 1.0]; got {w}. Omit it (or pass 0) \
-             for no recency preference."
-        ));
-    }
-    let h = half_life_days.unwrap_or(DEFAULT_RECENCY_HALF_LIFE_DAYS);
-    if !h.is_finite() || h <= 0.0 {
-        return Err(format!(
-            "half_life_days must be a finite value above 0; got {h}. Default \
-             {DEFAULT_RECENCY_HALF_LIFE_DAYS}."
-        ));
-    }
-    Ok((w, h))
-}
-
-/// The share of its fused score a hit `age_days` old keeps under recency
-/// weight `w` and half-life `h`: `(1 - w) + w * 0.5^(age_days / h)`. A
-/// negative age (a clock skew, a future `created_at`) counts as zero, so no
-/// hit is lifted above its fused score. `1.0` at every age when `w = 0`.
-pub(crate) fn recency_factor(w: f64, h: f64, age_days: f64) -> f64 {
-    (1.0 - w) + w * 0.5f64.powf(age_days.max(0.0) / h)
-}
-
-/// The spelling of `recall`'s `route` parameter (backlog a47df8ed); see
-/// [`RecallParams::route`]. Mapped onto the engine's
-/// [`epigraph_engine::recall::RecallRoute`], whose `as_str` is also the audit
-/// spelling, so the parameter and the audit row cannot disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum RecallRouteParam {
-    Similarity,
-    Auto,
-    Hierarchical,
-}
-
-impl From<RecallRouteParam> for epigraph_engine::recall::RecallRoute {
-    fn from(p: RecallRouteParam) -> Self {
-        match p {
-            RecallRouteParam::Similarity => Self::Similarity,
-            RecallRouteParam::Auto => Self::Auto,
-            RecallRouteParam::Hierarchical => Self::Hierarchical,
-        }
-    }
-}
+pub use epigraph_service::recall::{
+    recency_factor, validate_recency, RecallParams, RecallRouteParam,
+    DEFAULT_RECENCY_HALF_LIFE_DAYS,
+};
 
 // ── Ingestion ──
 
@@ -1403,10 +1090,16 @@ pub struct GetWorkflowExecutionsParams {
     pub include_deviation_summary: Option<bool>,
 
     #[schemars(
-        description = "Window for deviation_summary, in days back from now (default 30, clamped to 1-365)."
+        description = "Window for deviation_summary and run_label_summary, in days back from now (default 30, clamped to 1-365)."
     )]
     #[serde(default)]
     pub window_days: Option<i32>,
+
+    #[schemars(
+        description = "Also return `run_label_summary`: this workflow's hierarchical outcome reports over the last `window_days` days grouped by run_label (most-run first, at most 50), each with runs, successes, success_rate, counted_runs and, per reported metric, n, mean, p50, p90 and per_successful_run (the metric's total over the label's runs that reported it, divided by the label's successes; it understates cost when n < runs). Counts outcome reports, one per run, unlike `executions`, which are step rows. Self-reported and advisory. Default false."
+    )]
+    #[serde(default)]
+    pub group_by_run_label: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1417,9 +1110,44 @@ pub struct EvaluateWorkflowPromotionParams {
     pub workflow_id: String,
 
     #[schemars(
-        description = "Execution window compared on each side, newest first (default 50, max 500)"
+        description = "Run window compared on each side, newest first: the last N counted runs, one per outcome report, so a hierarchical report's per-step rows are one run (default 50, max 500)"
     )]
     pub window: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CompareWorkflowCohortsParams {
+    #[schemars(description = "UUID of the hierarchical workflow (workflows-table id)")]
+    pub workflow_id: String,
+
+    #[schemars(
+        description = "run_label of the baseline cohort, as passed to report_hierarchical_outcome"
+    )]
+    pub baseline_run_label: String,
+
+    #[schemars(description = "run_label of the candidate cohort; must differ from the baseline")]
+    pub candidate_run_label: String,
+
+    #[schemars(
+        description = "Optional metric name (as reported in metrics, e.g. weighted_tokens) whose mean is compared with a bootstrap CI; lower is cheaper. Omit to compare success only."
+    )]
+    pub metric: Option<String>,
+
+    #[schemars(
+        description = "Non-inferiority margin on the success rate (default 0.05, in (0, 0.5])"
+    )]
+    pub margin: Option<f64>,
+
+    #[schemars(description = "Most recent counted runs per cohort (default 50, max 500)")]
+    pub window: Option<i64>,
+
+    #[schemars(description = "Bootstrap resamples for the cost CI (default 2000, 200..10000)")]
+    pub bootstrap_iterations: Option<i64>,
+
+    #[schemars(
+        description = "Bootstrap seed; the same inputs and seed give the same interval (default fixed)"
+    )]
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -1467,6 +1195,12 @@ pub struct ReportWorkflowOutcomeParams {
     )]
     #[serde(default)]
     pub idempotency_key: Option<String>,
+
+    #[schemars(
+        description = "Optional per-run numeric metrics, for a workflows-table id only, bounded as on report_hierarchical_outcome (e.g. {\"weighted_tokens\": 81234, \"wall_s\": 412.5}). Refused for a legacy flat workflow claim, which has no report row to store them on."
+    )]
+    #[serde(default)]
+    pub metrics: Option<std::collections::BTreeMap<String, f64>>,
 
     #[schemars(
         description = "Execution quality 0.0-1.0 (default: 1.0 if success, 0.0 if failure)"
@@ -1642,6 +1376,12 @@ pub struct ReportHierarchicalOutcomeParams {
     pub run_label: Option<String>,
 
     #[schemars(
+        description = "Optional per-run numeric metrics, a flat object of at most 16 non-negative finite numbers (at most 1e12) keyed by ^[a-z][a-z0-9_]{0,47}$, e.g. {\"weighted_tokens\": 81234, \"wall_s\": 412.5, \"turns\": 37}. Stored on the report's row with its tenancy; get_workflow_executions (group_by_run_label) and compare_workflow_cohorts compare them per run_label. Lower is read as cheaper."
+    )]
+    #[serde(default)]
+    pub metrics: Option<std::collections::BTreeMap<String, f64>>,
+
+    #[schemars(
         description = "Your specific goal for this run, stored on each behavioral_executions row (default 'hierarchical'). A non-blank goal is embedded onto every step row (best-effort), so the run feeds find_workflow's behavioral affinity for this workflow; the 'hierarchical' default is not embedded."
     )]
     pub goal_text: Option<String>,
@@ -1666,6 +1406,15 @@ pub struct GetNeighborhoodParams {
 
     #[schemars(description = "Maximum number of edges to return (default 50)")]
     pub limit: Option<i64>,
+
+    #[schemars(
+        description = "Also return RETIRED edges: those whose valid_to has passed (retracted with \
+                       patch_edge valid_to, or retired by a cascade). Default false: only edges \
+                       in force are returned, and retired_omitted counts the retired edges left \
+                       out. Every returned edge carries valid_to and retired either way."
+    )]
+    #[serde(default)]
+    pub include_retired: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1832,6 +1581,14 @@ pub struct GetBeliefParams {
     )]
     #[serde(default)]
     pub perspective_id: Option<String>,
+
+    #[schemars(
+        description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
+                       including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
+                       Never stored. Cannot be combined with frame_id or perspective_id."
+    )]
+    #[serde(default)]
+    pub viewer_lens: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2272,318 +2029,11 @@ pub struct MemorizeResponse {
     pub corroboration: Option<Corroboration>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct RecallResult {
-    pub claim_id: String,
-    pub content: String,
-    /// The claim's independently authored `claims.truth_value`, reported
-    /// unchanged. NOT what `min_truth` gates on — see `belief_score`.
-    pub truth_value: f64,
-    /// The scalar `min_truth` was actually compared against (backlog
-    /// `14b98adc`): the Dempster–Shafer pignistic probability when the claim
-    /// carries a DS cache, and `truth_value` when it does not.
-    ///
-    /// `belief_score == truth_value` means the claim has no DS state and the
-    /// gate fell back; a divergence means epistemic edges have moved the claim
-    /// away from its authored value, which no DS write path copies back into
-    /// `truth_value`.
-    ///
-    /// Workflow-origin hits (`result_type == "workflow"`) are not claims and
-    /// carry no DS cache, so their `belief_score` always equals their
-    /// `truth_value`.
-    pub belief_score: f64,
-    /// Dense cosine similarity in `[0,1]`; `0.0` for a lexical-only hit.
-    pub similarity: f64,
-    /// Reciprocal Rank Fusion score (primary ordering).
-    pub rrf_score: f64,
-    /// Which legs matched: subset of `["dense","lexical","theme"]`. `"theme"`
-    /// appears only when `recall`'s `route` ran the theme leg (backlog
-    /// a47df8ed) and that leg ranked this claim.
-    pub matched_via: Vec<String>,
-    /// Per-claim belief under the requested `(frame, perspective)` lens.
-    /// Present only when a lens was supplied; omitted (not null) otherwise, so
-    /// a lens-free recall is byte-identical to today.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lensed_belief: Option<LensedBelief>,
-
-    /// `Some("workflow")` for a hit sourced from `workflows.goal_embedding`
-    /// (only possible when `include_workflows=true`); omitted (not `null`)
-    /// for ordinary claim hits, so `include_workflows`-unset recall stays
-    /// byte-identical to pre-existing output.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result_type: Option<String>,
-
-    /// Number of `is_current` claims contesting this one via
-    /// `contradicts`/`refutes` (backlog 34d3400d). `0` when uncontested.
-    /// Uncapped, unlike `contesting_claim_ids` — `30` and `3` are
-    /// distinguishable.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub dispute_count: u32,
-
-    /// `true` iff `dispute_count > 0`. Surfaced alongside `truth_value`, never
-    /// instead of it: a contested claim is not necessarily false, it is
-    /// claim the caller should not treat as settled.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub is_contested: bool,
-
-    /// The three strongest contesters (by their own `truth_value`), so a
-    /// caller can surface the counter-evidence without a second round-trip.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub contesting_claim_ids: Vec<uuid::Uuid>,
-
-    /// `true` when `recall` moved this hit below a candidate for the same page
-    /// that replaced its value: it is the source of an in-force `shifted_to`
-    /// edge to that current claim (backlog 3e52ecff). The move runs before
-    /// `min_truth`, `exclude_contested` and `diversity_radius`, so one of those
-    /// can still drop the successor from `results`. The hit keeps its own
-    /// `rrf_score`, so on a page with a moved hit the order is not the score
-    /// order. Omitted (not `false`) when unmoved, so a page with no succession
-    /// edge is byte-identical to before. Always omitted on workflow hits.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub deranked_by_shift: bool,
-
-    /// When this result was created — `claims.created_at` for a claim hit,
-    /// `workflows.created_at` for a workflow hit. Never `updated_at`, never
-    /// the request time.
-    ///
-    /// `Option` + `skip_serializing_if` (the same pattern as `result_type` /
-    /// `lensed_belief` above) so a row whose creation time is genuinely
-    /// unknown OMITS the key rather than reporting a fabricated one. A
-    /// caller can then tell "unknown" from a value; `Utc::now()` or the Unix
-    /// epoch would be indistinguishable from a real timestamp while being a
-    /// lie about provenance.
-    ///
-    /// Surfaced on every hit, windowed or not: temporal arbitration between
-    /// a stale and a current memory is the caller's decision, and this is the
-    /// signal it needs to make it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-/// `skip_serializing_if` helper: keeps an uncontested hit byte-identical to
-/// pre-F3 recall output (the field is omitted, not emitted as `0`).
-///
-/// Shared with `tools::recall`'s `RecallHit` so both dispute-annotated
-/// surfaces omit-on-default identically.
-pub(crate) fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-/// `skip_serializing_if` helper — see [`is_zero_u32`].
-pub(crate) fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-/// Score at or above which a NON-contested result is reported as `confirmed`
-/// by [`EpistemicPartition`] (backlog e7736ff6).
-///
-/// One parameter, shared by `recall` and `recall_with_context`, so "confirmed"
-/// cannot come to mean two different things on the two recall surfaces. It is
-/// the served belief profile's `gates.confirmed_score` (built-in default 0.75,
-/// overridable in `calibration.toml`'s `[belief_profiles.<name>]`).
-pub(crate) fn confirmed_score() -> f64 {
-    epigraph_engine::belief_profile::BeliefProfile::served()
-        .gates
-        .confirmed_score
-}
-
-/// A post-RRF recall page grouped by the epistemic status of each hit, rather
-/// than returned as one flat ranked list (backlog e7736ff6).
-///
-/// The three buckets are exhaustive and mutually exclusive, and the rule is
-/// deliberately contest-first:
-///
-/// * `open_question` — `is_contested` (any live `contradicts`/`refutes`).
-///   Checked FIRST, so a high-scoring claim that is actively disputed is
-///   reported as unsettled rather than as `confirmed`. Score and dispute are
-///   independent signals; a corpus can hold a 0.9 claim and a live refutation
-///   of it at the same time, and that pair is precisely what the caller must
-///   not be told is settled.
-/// * `confirmed` — not contested AND gated score `>= `[`confirmed_score`].
-/// * `uncertain` — everything else.
-///
-/// The score is the GATED score: the value `min_truth` compared against
-/// (`RecallGatedSignals::gated_score`), never the authored `truth_value`.
-/// The two differ whenever evidence has moved a claim's DS cache away from
-/// what its author asserted, and a partition that read the authored value
-/// would call a claim `confirmed` that the gate rates 0.4, or `uncertain` a
-/// claim the gate admitted at 0.9.
-///
-/// Within each bucket the caller's ranking order is PRESERVED (items are
-/// pushed in the order they were given), so bucketing re-groups the page
-/// without re-ranking it.
-///
-/// # The partition never changes which hits are returned
-///
-/// It is a regrouping of a list already fully filtered by `min_truth`,
-/// `exclude_contested` and every other post-filter. That is why `recall`'s
-/// audit row does not record the flag: the returned SET is identical with and
-/// without it, and only the JSON shape differs.
-#[derive(Debug, Clone, Serialize)]
-pub struct EpistemicPartition<T> {
-    /// Uncontested, with a gated score at or above [`confirmed_score`].
-    pub confirmed: Vec<T>,
-    /// Neither confirmed nor contested — believed, but not settled.
-    pub uncertain: Vec<T>,
-    /// Actively contested: `dispute_count >= 1`.
-    pub open_question: Vec<T>,
-}
-
-/// The two signals [`EpistemicPartition`] buckets a recall hit by.
-///
-/// A trait rather than a caller-supplied closure: the
-/// closure let each call site choose which number to partition on, and both
-/// sites chose the authored `truth_value` while their `min_truth` gate read
-/// `belief_score`. Implementing this on the hit type puts the choice in ONE
-/// place per type, next to the field the gate writes.
-pub(crate) trait RecallGatedSignals {
-    /// The score `min_truth` was compared against for this hit: the DS
-    /// pignistic probability when the claim carries a DS cache, else the
-    /// authored `truth_value` (a hit with no DS state falls back exactly as
-    /// the gate does).
-    fn gated_score(&self) -> f64;
-    /// Whether the dispute post-pass found a live `contradicts`/`refutes`.
-    fn is_contested(&self) -> bool;
-}
-
-impl RecallGatedSignals for RecallResult {
-    fn gated_score(&self) -> f64 {
-        self.belief_score
-    }
-    fn is_contested(&self) -> bool {
-        self.is_contested
-    }
-}
-
-impl<T> EpistemicPartition<T> {
-    /// Bucket `items` by their gated score and contest flag.
-    pub(crate) fn from_ranked<I>(items: I) -> Self
-    where
-        I: IntoIterator<Item = T>,
-        T: RecallGatedSignals,
-    {
-        let mut out = Self {
-            confirmed: Vec::new(),
-            uncertain: Vec::new(),
-            open_question: Vec::new(),
-        };
-        let confirmed = confirmed_score();
-        for item in items {
-            let (score, is_contested) = (item.gated_score(), item.is_contested());
-            if is_contested {
-                out.open_question.push(item);
-            } else if score >= confirmed {
-                out.confirmed.push(item);
-            } else {
-                out.uncertain.push(item);
-            }
-        }
-        out
-    }
-}
-
-/// Widest cosine distance `diversity_radius` will accept.
-///
-/// pgvector's `<=>` is cosine distance on `[0, 2]`, so 2.0 is "drop everything
-/// not diametrically opposed to an already-selected hit" — already absurd, and
-/// the ceiling past which the value cannot mean anything at all.
-pub(crate) const MAX_DIVERSITY_RADIUS: f64 = 2.0;
-
-/// Validate a caller-supplied `diversity_radius`.
-///
-/// REJECTS rather than clamps. A silently clamped radius produces a page that
-/// looks filtered and is not, and this parameter's whole job is to change which
-/// hits come back — the one class of mistake a caller most needs told. `0.0` is
-/// rejected too: nothing is ever strictly nearer than zero, so it is a no-op
-/// spelled like a setting, and `None` is the way to say "off".
-///
-/// # Errors
-/// Returns the caller-facing message when the value is not finite, or is
-/// outside `(0.0, 2.0]`.
-pub(crate) fn validate_diversity_radius(radius: f64) -> Result<f64, String> {
-    if !radius.is_finite() || radius <= 0.0 || radius > MAX_DIVERSITY_RADIUS {
-        return Err(format!(
-            "diversity_radius must be a finite value in (0.0, {MAX_DIVERSITY_RADIUS}] — \
-             cosine distance is bounded on [0, 2], and 0.0 would drop nothing. \
-             Got {radius}. Omit the parameter to disable diversity filtering."
-        ));
-    }
-    Ok(radius)
-}
-
-/// Greedy maximal-marginal-relevance pass over a ranked page (backlog
-/// a9397e8a): walk the page in rank order and drop any hit that sits within
-/// `diversity_radius` cosine distance of a hit ALREADY selected above it.
-///
-/// `too_similar` is the set of unordered id pairs the DB measured as closer
-/// than the radius — i.e. `ClaimRepository::pairwise_cosine_distance_at_dim`'s
-/// output, which already applies the `< max_distance` cut in SQL.
-///
-/// Returns the ids to KEEP, in the input order.
-///
-/// # A pair that is not in `too_similar` is KEPT
-///
-/// This is the load-bearing default, and it is the opposite of the one that
-/// looks natural. A pair is missing from the measured set for two very
-/// different reasons — it is genuinely far apart, OR it could not be measured
-/// at all (an unembedded hit from the embedder-down lexical leg, a workflow hit
-/// whose id is not in `claims`, a row the viewer cannot see). Defaulting an
-/// unmeasurable pair to "distance 0" would make every such hit a duplicate of
-/// everything and silently empty the page down to one row. Keeping is the
-/// honest reading: not known to be near.
-///
-/// # Shrink-only, never back-fill
-///
-/// The candidate list this runs on has already been truncated to `limit` by
-/// SQL, so dropping a redundant hit returns a SHORTER page rather than pulling
-/// a more diverse hit up from below. That matches `min_truth` and
-/// `exclude_contested`, which are documented on both recall surfaces as
-/// returning a short page rather than back-filling with worse-ranked material,
-/// and it leaves `paging.more_available` — derived from the SQL page size, not
-/// from `results.len()` — correct without modification.
-pub(crate) fn greedy_diversity_keep(
-    ranked_ids: &[uuid::Uuid],
-    too_similar: &std::collections::HashSet<(uuid::Uuid, uuid::Uuid)>,
-) -> Vec<uuid::Uuid> {
-    let mut kept: Vec<uuid::Uuid> = Vec::with_capacity(ranked_ids.len());
-    for &candidate in ranked_ids {
-        let redundant = kept
-            .iter()
-            .any(|&selected| too_similar.contains(&unordered_pair(selected, candidate)));
-        if !redundant {
-            kept.push(candidate);
-        }
-    }
-    kept
-}
-
-/// Normalise an unordered id pair so lookups cannot miss by argument order.
-pub(crate) fn unordered_pair(a: uuid::Uuid, b: uuid::Uuid) -> (uuid::Uuid, uuid::Uuid) {
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
-/// Split a ranked page into the two mutually-exclusive response shapes the
-/// `epistemic_partition` flag selects between.
-///
-/// Returns `(flat, partitioned)` where exactly one side is `Some`. Both
-/// envelope fields carry `skip_serializing_if = "Option::is_none"`, so with
-/// the flag off the response is byte-identical to what it was before this
-/// parameter existed — `Some(vec![])` still serializes as `"results": []`,
-/// which an empty-page caller relies on.
-pub(crate) fn split_epistemic<T: RecallGatedSignals>(
-    items: Vec<T>,
-    partition: bool,
-) -> (Option<Vec<T>>, Option<EpistemicPartition<T>>) {
-    if partition {
-        (None, Some(EpistemicPartition::from_ranked(items)))
-    } else {
-        (Some(items), None)
-    }
-}
+pub use epigraph_service::recall::{
+    greedy_diversity_keep, is_false, is_zero_u32, split_epistemic, unordered_pair,
+    validate_diversity_radius, EpistemicPartition, RecallGatedSignals, RecallResult,
+    MAX_DIVERSITY_RADIUS,
+};
 
 /// One author of a paper as `query_paper` lists it for ONE ingest: only
 /// that ingest's authorships in force, in the extraction's order
@@ -2601,109 +2051,6 @@ pub struct AuthorResponse {
     /// On a pending authorship, the agent that ingested the document and
     /// named this author; `null` otherwise.
     pub ingested_by: Option<String>,
-}
-
-/// One author of an ingested document, as the walk resolved it (backlog
-/// 94cc12db): the ingest responses' `authors[]`. `agent_id` and `name` are
-/// the two fields those entries always had; the rest say how the node was
-/// chosen and what was written for it.
-#[derive(Debug, Serialize)]
-pub struct IngestAuthorReport {
-    /// The agent the `authored` edge comes from (and the `asserts` edges,
-    /// when `asserts_claims` is true).
-    pub agent_id: String,
-    /// The name as the extraction spelled it.
-    pub name: String,
-    /// The author's index in `source.authors` (gaps where a placeholder or a
-    /// system identity was skipped).
-    pub position: usize,
-    /// `explicit` (an `agent_id`: given now, or kept from an earlier ingest of
-    /// this document), `matched` (the name-derived node existed and no other
-    /// agent has this name), `created` (it did not, and none does), or
-    /// `ambiguous` (other agents have this name: see `candidates`; the ingest
-    /// attached the name-derived node, never one of them).
-    pub status: &'static str,
-    /// What the walk did: `attached_given` (this call's `agent_id`),
-    /// `kept_attached` (no `agent_id` now, but this ingester attached one for
-    /// this spelling on an earlier run, and it stays the author),
-    /// `retracted_name_key` (the name-derived author was removed from this
-    /// paper by an operator replacement: nothing is written for it and it
-    /// asserts nothing; the replacing agent is in `also_at_position`),
-    /// `reused_name_key` or
-    /// `created_name_key`.
-    pub action: &'static str,
-    /// Who vouches for THIS ingester's attribution (each ingest principal
-    /// keeps an `authored` row of its own): `name_derived` (the name path),
-    /// `caller` (the agent is the ingester), `operated_by_caller` (the
-    /// ingester is the human the agent acts for), `confirmed` (this
-    /// ingester's own earlier non-pending attachment, re-named now that it no
-    /// longer speaks for the agent: it stays as written and adds no
-    /// `asserts`), or `pending_countersign` (the authorship is this
-    /// ingester's word, see `pending_ingested_by`; the agent is listed as a
-    /// pending author in this ingester's listing of the paper and asserts
-    /// none of its claims; the named agent, or its live operator, confirms
-    /// or declines it with `countersign_authorship`). Another ingester's
-    /// row, pending or not,
-    /// never decides this one.
-    pub attribution: &'static str,
-    /// True when this agent's `asserts` edges onto the document's claims were
-    /// written by this call: only when this ingester speaks for the agent
-    /// (`caller` / `operated_by_caller`) and its authorship is not pending.
-    pub asserts_claims: bool,
-    /// On a `pending_countersign` author, the ingester recorded on this
-    /// ingester's own stored authorship: always this call's ingester.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending_ingested_by: Option<String>,
-    /// The attached agent's own `display_name`, on an `explicit` author.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    /// The name-derived author an earlier ingest attached for this entry's
-    /// spelling, which this call's `agent_id` replaced: its `authored` edge on
-    /// this paper and its `asserts` edges onto this paper's claims were
-    /// retracted (a claim another of its papers also asserts keeps its edge).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub replaced: Option<ReplacedAuthor>,
-    /// Other agents the document already lists as an author at this same
-    /// `position`, left in place: an earlier ingest with a different spelling
-    /// or order (replacement follows this entry's own spelling: an
-    /// `agent_id` given with a different spelling than the name-derived
-    /// author's is ADDED here, beside it), or another ingester's explicit
-    /// attachment by this spelling (pending or not, at any position) that a
-    /// name-only entry does not keep. This call did not change them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub also_at_position: Vec<String>,
-    /// Other agents whose case- and accent-folded name equals this author's
-    /// (public fields only; `get_agent` gives the card). To make one of them
-    /// the author instead, re-ingest with `agent_id` (and this entry's same
-    /// spelling) through the operator `ingest-document` CLI: the name-derived
-    /// node is then replaced (`replaced`), never kept beside it. Its edges are
-    /// administrative, so an MCP server refuses that replacement and writes
-    /// nothing.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub candidates: Vec<AuthorCandidate>,
-    /// True when more candidates exist than are listed.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub candidates_truncated: bool,
-}
-
-/// The name-derived author an explicit `agent_id` replaced on a re-ingest.
-#[derive(Debug, Serialize)]
-pub struct ReplacedAuthor {
-    pub agent_id: String,
-    /// Its `authored` edges into this paper retracted (0 or 1).
-    pub authored_edges_retracted: u64,
-    /// Its `asserts` edges onto this paper's claims retracted.
-    pub asserts_edges_retracted: u64,
-}
-
-/// An existing agent an absent-`agent_id` author's name also matches.
-#[derive(Debug, Serialize)]
-pub struct AuthorCandidate {
-    pub agent_id: String,
-    pub display_name: Option<String>,
-    /// Always `exact` (folded name equality).
-    pub tier: epigraph_db::MatchTier,
-    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2737,6 +2084,12 @@ pub struct IngestDocumentParams {
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
+    )]
+    #[serde(default)]
+    pub refuse_other_scope_copy: Option<bool>,
 }
 
 /// Inline counterpart to `IngestDocumentParams`. Where `ingest_document`
@@ -2776,6 +2129,12 @@ pub struct IngestDocumentInlineParams {
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
+    )]
+    #[serde(default)]
+    pub refuse_other_scope_copy: Option<bool>,
 }
 
 /// Parameters for the `ingest_document_spine` MCP tool. Phase 1 of the
@@ -2807,71 +2166,20 @@ pub struct IngestDocumentSpineParams {
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
+    )]
+    #[serde(default)]
+    pub refuse_other_scope_copy: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct IngestDocumentSpineResponse {
-    pub paper_id: String,
-    pub paper_title: String,
-    pub doi: String,
-    /// `true` when `doi` is a `urn:epigraph:doc:*` key synthesized because the
-    /// document carries no DOI — it is this document's identity, not a real DOI
-    /// (issue #356). Poll and label with it exactly as returned.
-    pub synthesized_key: bool,
-    /// The document's authors, as resolved (see each one's `attribution`).
-    pub authors: Vec<IngestAuthorReport>,
-    /// The agent that ingested the document (this call's write identity),
-    /// shown apart from the authors: it authors the claim rows, and it is
-    /// the `ingested_by` of every `pending_countersign` authorship THIS call
-    /// wrote (an earlier ingester's pending authorship keeps its own: see
-    /// `authors[].pending_ingested_by`).
-    pub ingested_by: String,
-    pub paragraphs_new: usize,
-    pub paragraphs_deduped: usize,
-    /// How many of the nodes this call created had their embedding QUEUED, to
-    /// be stored after this response, best-effort: 0 when this server has no
-    /// embedding provider. Not a count of stored vectors, which this response
-    /// cannot know (backlog fdacc14f).
-    pub paragraphs_embedding_queued: usize,
-    /// DEPRECATED alias of `paragraphs_embedding_queued`, kept for existing
-    /// readers. Despite its name it was never a count of stored vectors.
-    pub paragraphs_embedded: usize,
-    /// Paragraph paths (e.g. `"sections[0].paragraphs[1]"`) that were written
-    /// as new in this ingest. Atomize exactly these paragraphs, then call
-    /// `ingest_document_inline` with atoms filled for those paths only.
-    pub new_paragraph_paths: Vec<String>,
-    /// Spine nodes this ingest resolved to that belong to a group the ingesting
-    /// agent cannot write, so the document's labels (`doi:` and any caller
-    /// `labels`) were not added to them.
-    /// See `IngestDocumentResponse::converged_claims_unlabelled`.
-    pub converged_claims_unlabelled: usize,
-    /// Spine nodes this ingest resolved to that ANOTHER agent authored: they got
-    /// the document's `doi:` label but not the caller's `labels`.
-    /// See `IngestDocumentResponse::converged_claims_caller_labels_withheld`.
-    pub converged_claims_caller_labels_withheld: usize,
-    /// `true` when every paragraph in the extraction already existed; nothing new was written.
-    pub already_ingested: bool,
-    /// See `IngestDocumentResponse::source_digest_mismatch`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_digest_mismatch: Option<SourceDigestMismatch>,
-    /// See `IngestDocumentResponse::refused_root_attach`: a spine walk writes
-    /// only structural edges, so this is empty unless a structural node it
-    /// converged on is another group's root.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub refused_root_attach: Vec<RefusedRootAttach>,
-}
-
-/// A Tier-1 ingest whose `source_text` digests differently from the digest
-/// the paper row already records (migration 377's set-once
-/// `papers.source_digest`). The ingest completed; the row keeps `stored`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SourceDigestMismatch {
-    /// The digest the paper records: the BLAKE3 (unkeyed, lowercase hex) of
-    /// the exact UTF-8 `source_text` of the first Tier-1 ingest that set it.
-    pub stored: String,
-    /// The BLAKE3 of THIS ingest's `source_text`.
-    pub computed: String,
-}
+// The document walk's answers: defined in the service crate with the walk
+// (backlog 15f37caf).
+pub use epigraph_service::ingest::{
+    AuthorCandidate, IngestAuthorReport, IngestDocumentResponse, IngestDocumentSpineResponse,
+    RefusedRootAttach, ReplacedAuthor, SourceDigestMismatch,
+};
 
 // `structure_source`'s parameters: defined in the service crate with the core
 // both its MCP tool and its HTTP twin run (backlog 22c9321e).
@@ -2980,7 +2288,7 @@ pub struct PatchEdgeParams {
 }
 
 /// Response for the `patch_edge` MCP tool — the edge row as it stands after
-/// the merge, plus `retired` (true when this call set `valid_to`).
+/// the merge, plus `retired`.
 #[derive(Debug, Serialize)]
 pub struct PatchEdgeResponse {
     pub edge_id: String,
@@ -2992,6 +2300,11 @@ pub struct PatchEdgeResponse {
     pub properties: serde_json::Value,
     pub valid_from: Option<String>,
     pub valid_to: Option<String>,
+    /// Whether the edge, as it stands after the patch, is out of force: its
+    /// `valid_to` is at or before the database clock. Read from the row, not
+    /// the request: a properties-only patch of an edge retired earlier reports
+    /// `true`, and a `valid_to` in the future (a scheduled retirement) reports
+    /// `false`.
     pub retired: bool,
     /// When this patch took the edge out of force (`valid_to <= now()`), the
     /// edge-keyed BBA cleanup that ran in the same transaction (migration 120):
@@ -3326,123 +2639,12 @@ pub struct BatchLinkEpistemicResponse {
     pub targets: Vec<BatchLinkEpistemicTarget>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct IngestDocumentResponse {
-    pub paper_id: String,
-    pub paper_title: String,
-    pub doi: String,
-    /// `true` when `doi` is a `urn:epigraph:doc:*` key synthesized because the
-    /// document carries no DOI — it is this document's identity, not a real DOI
-    /// (issue #356). Poll and label with it exactly as returned.
-    pub synthesized_key: bool,
-    /// The document's authors, as resolved (see each one's `attribution`).
-    pub authors: Vec<IngestAuthorReport>,
-    /// The agent that ingested the document (this call's write identity),
-    /// shown apart from the authors: it authors the claim rows, and it is
-    /// the `ingested_by` of every `pending_countersign` authorship THIS call
-    /// wrote (an earlier ingester's pending authorship keeps its own: see
-    /// `authors[].pending_ingested_by`).
-    pub ingested_by: String,
-    pub claims_ingested: usize,
-    /// How many of the claims this call created had their embedding QUEUED, to
-    /// be stored after this response, best-effort: 0 when this server has no
-    /// embedding provider. Not a count of stored vectors, which this response
-    /// cannot know (backlog fdacc14f).
-    pub claims_embedding_queued: usize,
-    /// DEPRECATED alias of `claims_embedding_queued`, kept for existing
-    /// readers. Despite its name it was never a count of stored vectors.
-    pub claims_embedded: usize,
-    pub claims_skipped_dedup: usize,
-    pub relationships_created: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub claims_ds_wired: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ds_frame_id: Option<String>,
-    /// Atoms this ingest queued for a BBA of their own (the atoms it created,
-    /// and those counted in `atom_bbas_backfilled`) that still carry none
-    /// after it: 0 when every one was wired. Non-zero when the post-commit DS
-    /// half failed for some or all of them; a re-ingest of the same document
-    /// by the same agent, into the same scope, wires them. It counts atom BBAs
-    /// only: an epistemic edge factor whose source atom had no belief when
-    /// the edge was wired is not counted, and a re-ingest does not rewire it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub claims_missing_bba: Option<usize>,
-    /// Atoms this ingest converged on that carried no BBA of their own,
-    /// typically because an earlier ingest's DS half was lost, and that this
-    /// ingest queued for one. No ingest gives another agent's atom one. A
-    /// private or team ingest gives one only to the agent's non-public atoms
-    /// in the ingest's own group, never to a public atom. Such a retry still
-    /// reports `already_ingested`.
-    pub atom_bbas_backfilled: usize,
-    /// Claims this ingest RESOLVED TO (content-addressed convergence onto a row
-    /// that already existed) but could not tag with the document's labels (its
-    /// `doi:` label and any caller `labels`), because they belong to a group the
-    /// ingesting agent cannot write. The paper still `asserts` each of them; only
-    /// the labels are missing. Disclosed rather
-    /// than swallowed, so a caller counting a paper's claim set by label can
-    /// see the gap.
-    ///
-    /// **Who actually sees it.** This response reaches the operator
-    /// `ingest-document` CLI, which calls `do_ingest_document` synchronously,
-    /// and the MCP tools `ingest_document` and `ingest_document_inline` in
-    /// their default (`wait` omitted or true) mode (`ingest_document_spine`
-    /// returns its own response type with the same field). With an explicit
-    /// `wait: false` those two tools answer `queued` and run the walk in a
-    /// spawned task whose response is dropped — then the count reaches only
-    /// the server log (one WARN per unlabelled claim, target
-    /// `tenancy.scoped_write`), and a caller that needs the gap must compare
-    /// the paper's `asserts` edges against its `doi:` label set itself.
-    pub converged_claims_unlabelled: usize,
-    /// Claims this ingest RESOLVED TO that another agent authored, which got the
-    /// document's `doi:` label but NOT the caller's `labels`: caller vocabulary
-    /// (a `resolved`, a `policy:` tag) is never written onto someone else's
-    /// claim by an ingest, even one the ingesting agent's group membership lets
-    /// it write. Disjoint from `converged_claims_unlabelled` (which counts rows
-    /// that got no label at all) and always 0 when the extraction carries no
-    /// `labels`. Reaches callers exactly as `converged_claims_unlabelled` does;
-    /// a `wait: false` (detached) walk logs one WARN per claim (target
-    /// `tenancy.scoped_write`).
-    pub converged_claims_caller_labels_withheld: usize,
-    pub already_ingested: bool,
-    /// Present only for a Tier-1 ingest (the extraction carries
-    /// `source_text`) of a paper whose recorded `source_digest` differs from
-    /// the BLAKE3 of this ingest's text: the paper keeps the first digest
-    /// (set once) and the ingest completed as usual. Absent for a Tier-2
-    /// ingest, for a paper this ingest gave its first digest, for one that
-    /// already recorded the same digest, and for a chunked ingest
-    /// (`source.metadata.chapter_index`), whose text is one chunk of the
-    /// document and is not recorded. A `wait: false` walk logs it instead.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_digest_mismatch: Option<SourceDigestMismatch>,
-    /// Plan `decomposes_to` edges this ingest did NOT write because the
-    /// database refused them (`DCR01`, migration 407): the target is a claim
-    /// this ingest converged on that is the ROOT of a tree (no public parent)
-    /// in a group the ingesting agent does not write, typically a claim
-    /// someone filed on its own that the document repeats. The paper still
-    /// `asserts` that claim and records this ingest of it; only the edge
-    /// placing it under the document's node is missing, and the claim stays
-    /// the root it was. Everything else the document holds was written.
-    /// Absent when nothing was refused. A `wait: false` walk logs one WARN
-    /// per refused edge (target `tenancy.scoped_write`) instead.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub refused_root_attach: Vec<RefusedRootAttach>,
-}
-
-/// One plan `decomposes_to` edge a document ingest skipped because the
-/// database refused it as an attach above another group's root claim
-/// (`DCR01`; see [`IngestDocumentResponse::refused_root_attach`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RefusedRootAttach {
-    /// The document's node the edge would have come from.
-    pub source_id: String,
-    /// The existing claim it would have attached above.
-    pub target_id: String,
-}
-
 // `check_already_ingested`'s parameters and answer: defined in the service
 // crate with the core both its MCP tool and its HTTP twin run (backlog
 // 22c9321e).
-pub use epigraph_service::ingest::{CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse};
+pub use epigraph_service::ingest::{
+    CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, DocumentCopy,
+};
 
 /// `query_paper`'s answer: the paper, and ONE ingest's own listing of it.
 ///
@@ -3501,6 +2703,13 @@ pub struct PaperResponse {
     /// `"blake3"` (plain, unkeyed BLAKE3 over the text's bytes) when
     /// `source_digest` is set, else `null`.
     pub source_digest_alg: Option<&'static str>,
+    /// The listed row's id and scope; `null` for an unknown document.
+    pub paper_id: Option<String>,
+    pub visibility: Option<String>,
+    /// Every `papers` row of the document the caller reads, the listed one
+    /// first (backlog 1b1e16a5): ingests in different scopes write separate
+    /// rows. Never names an owning group.
+    pub copies: Vec<DocumentCopy>,
 }
 
 /// One claim of one ingest's listing of a paper.
@@ -3738,6 +2947,13 @@ pub struct NeighborhoodEdge {
     pub target_id: String,
     pub target_type: String,
     pub relationship: String,
+    /// The end of the edge's validity window (RFC3339), `None` while it is
+    /// open. A future `valid_to` is a scheduled retirement.
+    pub valid_to: Option<String>,
+    /// Whether the edge is out of force: `valid_to` set and not after the
+    /// database clock at read time (backlog c7b9d39f). Only
+    /// `include_retired: true` returns such an edge.
+    pub retired: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -3749,6 +2965,9 @@ pub struct NeighborhoodResponse {
     pub node_types: Vec<String>,
     pub edge_count: usize,
     pub edges: Vec<NeighborhoodEdge>,
+    /// Retired edges that matched the filters but were left out because
+    /// `include_retired` was not set. 0 when it was.
+    pub retired_omitted: usize,
 }
 
 #[derive(Debug, Serialize)]

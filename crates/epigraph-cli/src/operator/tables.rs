@@ -57,6 +57,7 @@ pub const WRITER_COLUMNS: &[(&str, Option<&str>)] = &[
     ("claim_cluster_membership", None),
     ("claim_neighborhood_membership", None),
     ("claim_signature_revocations", Some("revoked_by")),
+    ("claim_embeddings", None),
 ];
 
 /// The writer of an edge (alias `e`), as this tool's `--derived keep-writer`

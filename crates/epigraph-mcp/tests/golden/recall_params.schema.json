@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RecallParams",
+  "type": "object",
+  "properties": {
+    "agent_id": {
+      "description": "Restrict recall to claims authored by this agent UUID. Default: any agent. An invalid UUID is rejected, not silently ignored.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "diversity_radius": {
+      "description": "Optional intra-result diversity constraint, as a COSINE DISTANCE in (0.0, 2.0] over claims.embedding. When set, a greedy MMR pass walks the ranked page top-down and DROPS any hit sitting closer than this to a hit already kept above it, so a query cannot come back as ten paraphrases of one fact. 0.15 is a reasonable starting value; larger = more aggressive de-duplication. SHRINKS the page rather than back-filling — the SQL page is already truncated to limit, so there is nothing below to promote, and this matches how min_truth and exclude_contested already behave. Use paging.more_available, not a short page, as the stop condition. Hits whose distance cannot be MEASURED are always KEPT, never dropped: that covers workflow hits (include_workflows=true — they are not claims rows) and any claim with no embedding, as on the embedder-down lexical fallback, where this parameter therefore does nothing. A value outside the range is REJECTED, not clamped. Default: no diversity filtering.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double",
+      "default": null
+    },
+    "epistemic_partition": {
+      "description": "SHAPE-CHANGING OPT-IN. When true, REPLACE the flat `results` array with an `epistemic_partition` object grouping the same hits into `confirmed` (belief_score at or above the served belief profile's gates.confirmed_score, default 0.75, and not contested), `open_question` (is_contested — any live contradicts/refutes), and `uncertain` (everything else). The score is each hit's `belief_score`, the same value `min_truth` gates on, not its authored `truth_value`. Contest is checked FIRST, so a high-scoring claim carrying a live refutation is reported as an open question rather than as confirmed. Ranking is UNCHANGED: each bucket keeps the RRF order the flat list would have had, and the union of the three buckets is exactly the flat list — this regroups the page, it does not filter or re-rank it. `results` is OMITTED when this is true, so a caller opts into the new shape explicitly. Default false: output is byte-identical to recall without this parameter.",
+      "type": "boolean",
+      "default": false
+    },
+    "exclude_contested": {
+      "description": "When true, drop claims that are actively contested (any is_current claim contradicts/refutes them) from the results. Applied AFTER ranking, so a page may come back short rather than back-filling with worse-ranked hits. Default false: contested claims are returned, annotated with dispute_count / is_contested / contesting_claim_ids.",
+      "type": "boolean",
+      "default": false
+    },
+    "frame_id": {
+      "description": "Optional lens frame UUID (from list_frames). Must be paired with perspective_id. When both are set, each returned claim carries an additive lensed_belief computed under that (frame, perspective) lens. Ranking stays on the global truth_value; min_truth gates on the UNFRAMED DS pignistic probability (falling back to truth_value for a claim with no DS cache), so it is not the lensed value and not the authored scalar.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "half_life_days": {
+      "description": "Half-life of recency_weight's decay, in days (default 365, must be > 0).",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double",
+      "default": null
+    },
+    "include_superseded": {
+      "description": "When true, also return `historical`: up to 10 RETIRED claims (superseded, merged or withdrawn) you may read, each {claim_id, content, retired: true, successor_id (when a readable claim replaced it), leg: \"lineage\" (a predecessor of a claim on this page) or \"lexical\" (its own text matches the query, within tags/agent_id/since/theme scope), score}. Every historical score is below the lowest score in `results`, which still holds current claims only. Not gated by min_truth. Default false: no `historical` key, byte-identical to recall without it.",
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "default": null
+    },
+    "include_workflows": {
+      "description": "When true, also search workflows.goal_embedding and RRF-merge workflow hits into the results (tagged result_type=\"workflow\"). Default false: recall searches claims only, byte-identical to pre-existing behavior.",
+      "type": "boolean",
+      "default": false
+    },
+    "limit": {
+      "description": "Maximum number of memories to return (default 10)",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64"
+    },
+    "min_truth": {
+      "description": "Minimum truth value for returned memories (0.0-1.0, default 0.3)",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "offset": {
+      "description": "Skip the first N ranked claims (default 0). Combine with limit to walk a theme to exhaustion; the response carries next_offset and more_available. Applied in SQL on the fused ranking, whose ORDER BY carries a claim_id tiebreaker so a page boundary cannot show one claim twice and another never. CAVEAT: min_truth and exclude_contested are applied in Rust AFTER the SQL page, so a page can come back SHORTER than limit while more pages remain — use more_available, not an empty page, as the stop condition. Rejected together with include_workflows=true: workflows are a separate id-space with no ranking continuity across claim pages, so paging them alongside claims would re-serve the same workflows on every page.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "default": null
+    },
+    "perspective_id": {
+      "description": "Optional lens perspective UUID (from list_perspectives). Must be paired with frame_id. The perspective's source/locality reliability re-weights each claim's BBAs on-read.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "query": {
+      "description": "What you want to remember — describe the topic or question",
+      "type": "string"
+    },
+    "recency_weight": {
+      "description": "Opt-in recency preference in [0, 1] (default 0: off). Each fused score is multiplied by (1 - w) + w * 0.5^(age_days / half_life_days), age from created_at, AFTER the RRF fusion and BEFORE the cut to limit, over a candidate window of at least 50, so a newer claim below the page can enter it. rrf_score is reported undecayed. Rejected with offset > 0 when positive, so paging.more_available is false. Echoed as recency {recency_weight, half_life_days} when either is passed. Out of range is rejected, not clamped.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double",
+      "default": null
+    },
+    "retention_diagnostics": {
+      "description": "When true, also return retention_diagnostics {n_evicted_relevant, estimated_retention_ceiling, top_evicted_ids, saturated}: how many RETIRED claims you may read are relevant (a predecessor of a claim on this page, or own text matching the query within tags/agent_id/since/theme scope: the include_superseded legs), up to 5 of their ids, and current / (current + evicted), where current is n_total_candidates, or the page's claims on the lexical fallback (1.0 when both are 0). The count is a lower bound; saturated=true when a count hit a cap (a leg's fetch cap, a saturated pool, or a full or offset fallback page). Changes neither results nor historical. Default false: no key.",
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "default": null
+    },
+    "route": {
+      "description": "Retrieval route. \"similarity\" (the default) is the hybrid dense + lexical page alone. \"auto\" adds a theme leg only when that page is SPARSE: fewer than min(5, limit) hits, or a best dense similarity below 0.4. The theme leg takes the query's 3 nearest themes by centroid and their current members you may read, nearest first, and merges them into the page by reciprocal rank (k = 60) before min_truth and limit apply, so a claim whose theme is near the query can surface although the claim itself is not. \"hierarchical\" serves the theme leg ALONE (theme members only; no coverage fields, since no hybrid pool ran). A theme hit carries \"theme\" in matched_via, and on a page the theme leg touched rrf_score is the merged score. When route is given the response carries route_used: the route that actually produced the page, so \"similarity\" when auto found the page full and strong, when the embedder was down, or when the theme read failed; and, when the theme leg ran, theme_leg {themes: [{theme_id, label}], added: the returned claims that only the theme leg supplied}. auto and hierarchical are REJECTED with tags, agent_id, offset, theme_id or theme_label, which the theme leg cannot honour, and hierarchical also with include_workflows=true; since is honoured. Themes are only those with at least one current member you may read. Unknown values are rejected. Omitted: byte-identical to recall before this parameter existed.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RecallRouteParam"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "since": {
+      "description": "Optional RFC3339 timestamp. When set, the CANDIDATE POOL is narrowed to claims (and, with include_workflows, workflows) whose created_at is at or after this instant — enabling \"what changed since T?\" semantic queries. Filters on creation time, NOT last-update time: a belief recomputation bumps updated_at without changing content, so an updated_at window would report the whole recomputed corpus as new. Default: no window, byte-identical to omitting the parameter. No default window is ever applied — every hit carries created_at, so a caller who wants a different temporal policy can apply it themselves.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "default": null
+    },
+    "tags": {
+      "description": "Restrict recall to claims carrying ALL these labels/tags (array containment). Default: no tag filter.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "theme_id": {
+      "description": "Optional theme UUID (from list_themes / get_theme). When set, the CANDIDATE POOL of every claims retrieval surface — the hybrid dense leg, the hybrid lexical leg, and the embedder-down lexical fallback — is narrowed in SQL to that theme's members BEFORE each leg's LIMIT, so no off-theme claim can reach the caller and no off-theme claim consumes pool budget. Distinct from recall_with_context's diverse=true, which picks themes internally by centroid similarity and lets you pin none of them. Mutually exclusive with theme_label. A malformed UUID or an unknown theme is REJECTED, never silently ignored — a dropped scope filter would widen recall to the whole corpus while you believe it is scoped.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "theme_label": {
+      "description": "Optional exact theme label, resolved to a theme UUID. Mutually exclusive with theme_id. Rejected when it matches zero themes, and rejected (listing the candidates) when it matches more than one — claim_themes has no UNIQUE(label) constraint, so 'the first match' could be any of several distinct themes.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "$defs": {
+    "RecallRouteParam": {
+      "description": "The spelling of `recall`'s `route` parameter (backlog a47df8ed); see\n[`RecallParams::route`]. Mapped onto the engine's\n[`epigraph_engine::recall::RecallRoute`], whose `as_str` is also the audit\nspelling, so the parameter and the audit row cannot disagree.",
+      "type": "string",
+      "enum": [
+        "similarity",
+        "auto",
+        "hierarchical"
+      ]
+    }
+  }
+}

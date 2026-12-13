@@ -35,14 +35,34 @@ pub async fn get_neighborhood(
         .await
         .map_err(internal_error)?;
 
+    // Retirement is judged on the database clock, the one `valid_to` is
+    // compared against by every in-force read (`EDGE_IN_FORCE`). The repo
+    // reads return every edge regardless of `valid_to`; this tool returned
+    // them all as if live, with nothing marking the retired ones (backlog
+    // c7b9d39f). They are now left out unless `include_retired` is set, and
+    // filtered BEFORE the cut to `limit`, so retired edges cannot crowd live
+    // ones off the page.
+    let now = EdgeRepository::db_now(&mut *read)
+        .await
+        .map_err(internal_error)?;
+    let include_retired = params.include_retired.unwrap_or(false);
+    let mut retired_omitted = 0usize;
+
     let mut edges = Vec::new();
     // A filter on a case-folded relationship (`supports`, `contradicts`,
     // `corroborates`, `refutes`) matches every stored spelling of it: legacy
     // upper-case rows and canonical lower-case ones (backlog 3ce5e00c). Any
     // other relationship is still matched exactly (`REFINES` != `refines`).
-    let keep = |rel: &str| match params.relationship.as_deref() {
-        Some(filter) => same_relationship(filter, rel),
-        None => true,
+    let mut keep = |e: &epigraph_db::EdgeRow| {
+        let matches = match params.relationship.as_deref() {
+            Some(filter) => same_relationship(filter, &e.relationship),
+            None => true,
+        };
+        if matches && !include_retired && e.retired_at(now) {
+            retired_omitted += 1;
+            return false;
+        }
+        matches
     };
 
     if direction == "outgoing" || direction == "both" {
@@ -53,8 +73,8 @@ pub async fn get_neighborhood(
             edges.extend(
                 outgoing
                     .into_iter()
-                    .filter(|e| keep(&e.relationship))
-                    .map(neighborhood_edge),
+                    .filter(|e| keep(e))
+                    .map(|e| neighborhood_edge(e, now)),
             );
         }
     }
@@ -67,8 +87,8 @@ pub async fn get_neighborhood(
             edges.extend(
                 incoming
                     .into_iter()
-                    .filter(|e| keep(&e.relationship))
-                    .map(neighborhood_edge),
+                    .filter(|e| keep(e))
+                    .map(|e| neighborhood_edge(e, now)),
             );
         }
     }
@@ -80,6 +100,7 @@ pub async fn get_neighborhood(
         node_types,
         edge_count: edges.len(),
         edges,
+        retired_omitted,
     })
 }
 
@@ -92,7 +113,11 @@ fn same_relationship(filter: &str, relationship: &str) -> bool {
     canonical_relationship(filter) == canonical_relationship(relationship)
 }
 
-fn neighborhood_edge(e: epigraph_db::EdgeRow) -> NeighborhoodEdge {
+fn neighborhood_edge(
+    e: epigraph_db::EdgeRow,
+    now: chrono::DateTime<chrono::Utc>,
+) -> NeighborhoodEdge {
+    let retired = e.retired_at(now);
     NeighborhoodEdge {
         edge_id: e.id.to_string(),
         source_id: e.source_id.to_string(),
@@ -100,6 +125,8 @@ fn neighborhood_edge(e: epigraph_db::EdgeRow) -> NeighborhoodEdge {
         target_id: e.target_id.to_string(),
         target_type: e.target_type,
         relationship: e.relationship,
+        valid_to: e.valid_to.map(|t| t.to_rfc3339()),
+        retired,
     }
 }
 

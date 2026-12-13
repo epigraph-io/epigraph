@@ -11,6 +11,20 @@
 //! | `POST /api/v1/admin/agents/:id/identity-links` (in `routes::agents`) | `link_agent_identity` |
 //! | `DELETE /api/v1/admin/agents/:id/identity-links/:link_id` (in `routes::agents`) | `unlink_agent_identity` |
 //! | `GET /api/v1/claims/:id/compare-methods?frame_id=&hypothesis_index=&perspective_id=` | `compare_methods` |
+//! | `POST /api/v1/recall` | `recall` |
+//! | `POST /api/v1/recall/context` | `recall_with_context` |
+//!
+//! # `/api/v1/recall` is not `/search/semantic`
+//!
+//! `POST /api/v1/recall` is the agent-parity surface: it takes the tool's
+//! `RecallParams` and returns the tool's envelope, computed by the one core
+//! both call (`epigraph_service::recall::recall_post_embed`, backlog
+//! 6c79d2df, 371a91aa). `POST /api/v1/search/semantic` is a DIFFERENT
+//! operation (the Explorer spec, section 8.3): vector-distance filtering and
+//! theme-diverse retrieval, with no belief threshold and no perspective lens.
+//! Neither is a skin of the other, and neither should be "fixed" to look like
+//! the other; a client that wants what an agent gets from MCP `recall` calls
+//! `/api/v1/recall`.
 //!
 //! # One implementation, two surfaces
 //!
@@ -50,6 +64,22 @@
 //! both cases. So does `compare_methods` (its engine error
 //! `CompareRulesError::ClaimNotFound`).
 //!
+//! `recall` is the one twin whose core takes no connection: it opens its own
+//! stamped read, and writes its audit row detached, through the
+//! [`RecallHost`] this module implements for [`AppState`]
+//! (`routes::open_scoped_read`, the state's `ScopedPool`, `tokio::spawn`).
+//! Its query embedding is the route's: the configured embedding service's
+//! `generate_query`, at 1536 dimensions only, and no dense leg at all (never
+//! the mock vector) when there is no such service or it fails, as the tool
+//! degrades to its lexical leg when its embedder fails.
+//!
+//! `recall_with_context` runs the same way, on the core its tool calls
+//! (`epigraph_service::recall_context::recall_with_context_post_embed`,
+//! backlog e4437f4d), with one difference in the embedding: that tool has no
+//! lexical leg and fails when its embedder does, so the route answers a
+//! missing, mis-sized or failing embedding service with the tool's
+//! "could not embed the query" 500, again never the mock vector.
+//!
 //! The module is `#[cfg(feature = "db")]` as a whole and registered only in
 //! the db router, so it needs no `cfg(not(db))` stub.
 
@@ -75,6 +105,8 @@ use epigraph_service::errors::{HttpClass, ServiceError};
 use epigraph_service::ingest::{
     CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, StructureSourceParams,
 };
+use epigraph_service::recall::{RecallEnvelope, RecallHost, RecallParams};
+use epigraph_service::recall_context::{RecallWithContextParams, RecallWithContextResponse};
 
 /// Every twin here: its route, and the MCP tool it answers for. Each tool's
 /// `scope_map` entry must be the scope its route checks: `claims:read`
@@ -110,6 +142,10 @@ pub const TWINS: &[(&str, &str)] = &[
     // Backlog 171acd37: the combination-rule comparison, on the engine
     // function the tool calls.
     ("GET /api/v1/claims/:id/compare-methods", "compare_methods"),
+    // Backlog 371a91aa: recall, on the core the tool calls (6c79d2df).
+    ("POST /api/v1/recall", "recall"),
+    // Backlog e4437f4d: recall_with_context, on the core the tool calls.
+    ("POST /api/v1/recall/context", "recall_with_context"),
 ];
 
 /// The scope every twin requires: its tool's
@@ -310,6 +346,182 @@ pub async fn compare_methods(
     .map_err(from_compare)?;
     super::finish_scoped_read(read, "compare_methods").await?;
     Ok(Json(comparison))
+}
+
+/// What the HTTP front end lends the recall core: the viewer-stamped read
+/// every twin uses, the state's `ScopedPool` for the audit row, and a plain
+/// detached task for that write (the request server has no tracked task set;
+/// a row lost to a shutdown is the best-effort audit's documented loss).
+impl RecallHost for AppState {
+    async fn read_as<'a>(
+        &'a self,
+        viewer: &'a epigraph_db::visibility::Viewer,
+        tool: &'static str,
+    ) -> Result<epigraph_db::ScopedRead<'a>, ServiceError> {
+        // `open_scoped_read` has already logged the cause under the handler's
+        // name; a 500's body is opaque whatever its text.
+        super::open_scoped_read(self, viewer, tool)
+            .await
+            .map_err(|e| ServiceError::Internal(e.to_string()))
+    }
+
+    fn audit_scoped(&self) -> Option<epigraph_db::ScopedPool> {
+        self.scoped.clone()
+    }
+
+    fn spawn_detached<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(future);
+    }
+}
+
+/// The dimension of the `claims.embedding` column recall's dense leg ranks.
+const RECALL_EMBEDDING_DIM: usize = 1536;
+
+/// The embedding service whose query vectors may rank `claims.embedding`, or
+/// why there is none.
+///
+/// `embedding_service_from_env` always installs a service: OpenAI, else Jina,
+/// else a deterministic 1536-d mock. Only OpenAI's vectors are in the space the
+/// stored column holds, which is the rule
+/// [`AppState::may_store_embeddings`] states for writes (backlog 211bd623). A
+/// query vector ranks against that same column, so the rule is the read's
+/// too: a mock or Jina query vector passes the dimension check and ranks the
+/// dense leg by nothing the query means. MCP's embedder is OpenAI's only, so
+/// without this the twins would rank where the tools degrade or refuse.
+fn claims_space_embedding_service(
+    state: &AppState,
+) -> Result<&crate::state::SharedEmbeddingService, &'static str> {
+    if !state.may_store_embeddings() {
+        return Err("the embedding provider does not own the claims vector space");
+    }
+    state
+        .embedding_service()
+        .ok_or("no embedding service is configured")
+}
+
+/// The query embedding for `POST /api/v1/recall`, as the pgvector literal the
+/// core takes; `None` runs the lexical leg only.
+///
+/// Unlike `/search/semantic`, never a mock or Jina vector: the tool's
+/// embedder is OpenAI's only, and a query vector from any other provider
+/// would rank the dense leg by an order unrelated to the stored vectors (see
+/// [`claims_space_embedding_service`]), where the tool's answer without an
+/// embedder is the lexical leg alone.
+async fn recall_query_embedding(state: &AppState, query: &str) -> Option<String> {
+    let service = match claims_space_embedding_service(state) {
+        Ok(service) => service,
+        Err(why) => {
+            tracing::warn!(reason = why, "recall: no query embedding; lexical leg only");
+            return None;
+        }
+    };
+    if service.dimension() != RECALL_EMBEDDING_DIM {
+        tracing::warn!(
+            service_dim = service.dimension(),
+            target_dim = RECALL_EMBEDDING_DIM,
+            "recall: the embedding service's dimension is not the claims column's; lexical leg only"
+        );
+        return None;
+    }
+    match service.generate_query(query).await {
+        Ok(v) => Some(epigraph_db::pgvector_literal(&v)),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "recall: embedding service failed; lexical leg only"
+            );
+            None
+        }
+    }
+}
+
+/// `POST /api/v1/recall`: MCP `recall`. The body is the tool's
+/// `RecallParams`, the answer the tool's envelope, both from the core they
+/// share (`epigraph_service::recall::recall_post_embed`).
+///
+/// Errors map as every twin's do ([`from_service`]): the tool's
+/// `invalid_params` (a bad `since`, an unknown lens or theme, ...) is a 400
+/// with its text, anything else a 500 whose detail is logged.
+///
+/// One difference from the tool, the same as `structure_source`'s: a token
+/// carrying an elevation claim is refused 403 by the elevated-access layer,
+/// which refuses every non-GET route outside `ELEVATED_NON_GET_ALLOWLIST`.
+/// Recall reads, so the route is not on that list.
+pub async fn recall(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Json(params): Json<RecallParams>,
+) -> Result<Json<RecallEnvelope>, ApiError> {
+    require_claims_read(auth_ctx, "recall")?;
+    let pgvec = recall_query_embedding(&state, &params.query).await;
+    epigraph_service::recall::recall_post_embed(&state, &viewer, params, pgvec)
+        .await
+        .map(Json)
+        .map_err(from_service)
+}
+
+/// The query embedding for `POST /api/v1/recall/context`, as the pgvector
+/// literal the core takes. Unlike [`recall_query_embedding`] there is no
+/// lexical fallback to degrade to: MCP `recall_with_context` fails with
+/// `recall_fault("could not embed the query", ..)` when its embedder does, and
+/// so does this. Never a mock or Jina vector, for the reason `recall`'s
+/// gives.
+async fn recall_with_context_query_embedding(
+    state: &AppState,
+    query: &str,
+) -> Result<String, ServiceError> {
+    use epigraph_service::recall_context::recall_fault;
+    const STEP: &str = "could not embed the query";
+    let service = claims_space_embedding_service(state).map_err(|why| recall_fault(STEP, why))?;
+    if service.dimension() != RECALL_EMBEDDING_DIM {
+        return Err(recall_fault(
+            STEP,
+            format!(
+                "the embedding service's dimension is {}, not the claims column's {RECALL_EMBEDDING_DIM}",
+                service.dimension()
+            ),
+        ));
+    }
+    service
+        .generate_query(query)
+        .await
+        .map(|v| epigraph_db::pgvector_literal(&v))
+        .map_err(|e| recall_fault(STEP, e))
+}
+
+/// `POST /api/v1/recall/context`: MCP `recall_with_context`. The body is the
+/// tool's `RecallWithContextParams`, the answer the tool's response, both from
+/// the core they share (`epigraph_service::recall_context`, backlog e4437f4d).
+/// The refusals the tool makes before it embeds (`diverse` beside
+/// `paper_doi_filter`, a `centroid_dim` other than 1536) are made here before
+/// the embedding too, so a refused request costs no embedding call.
+///
+/// Errors map as every twin's do ([`from_service`]): the tool's
+/// `invalid_params` is a 400 with its text, anything else (a failed
+/// embedding included) a 500 whose detail is logged. A token carrying an
+/// elevation claim is refused 403 by the elevated-access layer, as for
+/// [`recall`].
+pub async fn recall_with_context(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Json(params): Json<RecallWithContextParams>,
+) -> Result<Json<RecallWithContextResponse>, ApiError> {
+    use epigraph_service::recall_context as core;
+    require_claims_read(auth_ctx, "recall_with_context")?;
+    core::reject_diverse_with_paper_doi_filter(&params).map_err(from_service)?;
+    let centroid_dim = core::resolve_centroid_dim(&params).map_err(from_service)?;
+    let pgvec = recall_with_context_query_embedding(&state, &params.query)
+        .await
+        .map_err(from_service)?;
+    core::recall_with_context_post_embed(&state, &viewer, &params, centroid_dim, &pgvec)
+        .await
+        .map(Json)
+        .map_err(from_service)
 }
 
 #[cfg(test)]

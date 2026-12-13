@@ -395,6 +395,16 @@ pub const REGISTRY: &[RefusalCode] = &[
     // The generic edge route's refusal of a workflow source (ruling
     // 2026-12-07, option a), raised by the repo layer: an authority refusal.
     prefix(WORKFLOW_SOURCE_EDGE_REFUSED, AUTHORITY),
+    // Migration 417: the candidate-state guard on claims and edges (backlog
+    // d24e7189), a trigger any write of the row can reach. CND01 an insert
+    // already decided, CND02 a decision's stamp written by hand, CND03 a
+    // decision on a row that is not a candidate, CND04 a decision with no
+    // principal, CND05 a rejection without a reason.
+    prefix("CND01", Answer::Guard(RefusalKind::Input)),
+    prefix("CND02", Answer::Guard(RefusalKind::Input)),
+    prefix("CND03", Answer::Guard(RefusalKind::State)),
+    prefix("CND04", Answer::Guard(RefusalKind::Authority)),
+    prefix("CND05", Answer::Guard(RefusalKind::Input)),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and

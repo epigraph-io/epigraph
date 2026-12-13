@@ -461,6 +461,7 @@ const SNAP_TABLES: &[&str] = &[
     "claim_cluster_membership",
     "claim_neighborhood_membership",
     "claim_signature_revocations",
+    "claim_embeddings",
     "edges",
     "factors",
     "recall_events",

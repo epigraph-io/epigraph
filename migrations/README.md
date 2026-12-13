@@ -6907,6 +6907,97 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/415-undo.sql` (roll the binary back first: it reads both columns).
   **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the triggers).
   **Applied to throwaway databases only, NOT to any deployed database.**
+- **416**: `relation_registry` (backlog 0bd0d926, partial). Adds `public.relation_registry`, the SQL
+  mirror of `epigraph_core::relation_registry::REGISTRY`: per edge relationship, its endpoint entity
+  types (`domain_types`, `range_types`; NULL = not yet constrained), `moves_belief`, `prov_term`,
+  `verb_event` and `enforced_on_write`. Seeded with 14 rows: the nine relations that move belief
+  (the seven epistemic ones plus `informs` and `frame_validates`; unconstrained endpoints) and the structural verbs `generated`, `used`, `based_on`,
+  `associated_with` and `tests_hypothesis` (belief-neutral; `used` and `based_on` are enforced on
+  write by `POST /api/v1/edges` only, their one writer; no SQL reads the table yet). Two CHECKs: a verb never moves belief, and an enforced relation
+  names both endpoint sets. The application role has SELECT only (077's default DML is revoked);
+  the table has no tenancy columns and is outside 069's coverage. No function, trigger or policy.
+  Pinned by `epigraph-db/tests/relation_registry_416.rs` (the table equals the Rust registry, every
+  named type is in `entity_types`, `moves_belief` agrees with 386's
+  `epigraph_relationship_moves_belief` in both directions, no belief-neutral relation mints a factor in
+  `edge_to_factor_type`, the app role's privileges) and `app_role_table_lockdown.rs` (`NO_WRITE`).
+  Undo: `docs/runbooks/416-undo.sql` (no binary reads the table; drop it in any order).
+  **Applied to throwaway databases only, NOT to any deployed database.**
+
+- **417**: `candidate_state` (backlog d24e7189, part 1: claims and edges). Every claim and edge
+  write was live at once (edge-slot BBA, factor mint, recompute enqueue), so nothing could be
+  staged for review. Adds the enum `epigraph_candidate_state` (`candidate`, `committed`,
+  `rejected`) and `candidate_state` (NOT NULL DEFAULT `committed`, catalog-only: every existing
+  row and every writer stays committed), `candidate_decided_by`, `candidate_decided_at` and
+  `candidate_reason` on `claims` and `edges`. `epigraph_candidate_state_guard()` (SECURITY
+  INVOKER, BEFORE INSERT / UPDATE OF the four columns) is the state machine: an insert is
+  committed or candidate with no decision or reason (`CND01`; a transaction that armed
+  `epigraph.candidate_writes = 'on'` inserts candidates instead), the stamp is never written by
+  hand and the reason only with a decision (`CND02`), a candidate is committed or rejected once
+  (`CND03`), a decision needs a principal (`CND04`) and a rejection a reason (`CND05`); who and
+  when are stamped from `epigraph_principal_id()` and `clock_timestamp()`. 386's
+  `epigraph_enqueue_belief_recompute_edges()` is re-stated to count an edge only while it and its
+  claim source are committed (`candidate_state` joins the UPDATE arm, so a commit queues the
+  target). 262's mint moves verbatim into the definer `epigraph_mint_edge_factor(edges)` with a
+  skip for a non-committed edge or claim endpoint; `auto_create_factor_from_edge()` keeps FCT01 and
+  calls it, and `epigraph_mint_factors_on_candidate_commit()` (AFTER UPDATE WHEN candidate ->
+  committed, on both tables) mints what the insert skipped. The engine's edge wire stores no BBA
+  for a non-committed edge or source (`EdgeFactorOutcome::Candidate`); the review verbs are
+  `epigraph_engine::candidate_review` (bulk commit / reject; a commit wires and refolds as the
+  normal write does). Both preconditions pin the re-stated bodies by md5. No queue index (needs
+  its own `-- no-transaction` file); observations, K4 requests and bundle members get the state
+  when they land. Pinned by `epigraph-engine/tests/candidate_state_d24e7189.rs`.
+  Undo: `docs/runbooks/417-undo.sql` (roll the binary back first: it reads `candidate_state` on
+  every edge wire; the undo refuses while any candidate is staged).
+  **Deploy order:** migrate, then the binary (an older binary writes committed rows only).
+  **Applied to throwaway databases only, NOT to any deployed database.**
+- **418**: `workflow_outcome_report_metrics` (backlog 4a338576). A hierarchical outcome report
+  recorded whether a run succeeded and what it said, but not what it cost, so two run cohorts of
+  one workflow could not be compared on cost. Adds `workflow_outcome_reports.metrics jsonb NULL`
+  (catalog-only, no rewrite) with the CHECK `workflow_outcome_reports_metrics_shape`: NULL or a
+  flat object of non-negative numbers at most 4096 bytes long; a non-object, a non-number value
+  (string, null, object, array) or a negative value is refused 23514 whatever the writer. The
+  jsonpath is `strict` (lax mode unwraps `{"a":[1]}` to the `1`) and is evaluated only for an
+  object (a strict wildcard on a non-object raises instead of answering false). A drift guard
+  refuses a pre-existing `metrics` column. No grant or policy change: 221's SELECT, INSERT grant
+  covers the column and row security is per row, so a report's metrics carry the report's
+  tenancy (363); the application role has no UPDATE, so metrics are immutable. The transports
+  (MCP `report_hierarchical_outcome`, REST hierarchical outcome) also bound key names
+  (`^[a-z][a-z0-9_]{0,47}$`), at most 16 keys and values at most 1e12, and store `{}` as NULL.
+  Pinned by `epigraph-db/tests/workflow_outcome_report_metrics_418.rs`.
+  Undo: `docs/runbooks/418-undo.sql` (roll the binary back first: it writes and reads the column).
+  **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the column).
+  **Applied to throwaway databases only, NOT to any deployed database.**
+- **420**: `claim_embeddings_spaces` (backlog 19eebcc5, step 2 of the per-space vector store in
+  `docs/architecture/embedding-spaces.md`, option (a) of a5589fe9). Adds the registry
+  `embedding_spaces` (id, unique name, provider `openai|jina|local`, model, dimension,
+  `weights_hash` required exactly for a local provider, `retired_at`), seeded with the two spaces
+  the existing columns hold (`openai-3-small-1536` for `claims.embedding`, `openai-3-large-3072`
+  for `claims.embedding_3072`). A space is immutable except for one retirement (a BEFORE UPDATE
+  trigger, 55000); the application role reads it and cannot change it. Adds the store
+  `claim_embeddings(claim_id, space_id, vector)` (untyped `vector`, PK `(claim_id, space_id)`,
+  claim FK `ON DELETE CASCADE`, space FK `RESTRICT`) with a partial HNSW index for the 1536 space
+  (`(vector::vector(1536)) vector_cosine_ops WHERE space_id = <its id>`: a reader repeats the cast
+  and predicate). A row guard (`epigraph_claim_embedding_guard`, definer) first refuses (42501,
+  naming no state) a writer that is neither a maintenance session nor writes the claim's owner
+  group (the rule `UPDATE claims SET embedding` keeps; the table's WITH CHECK judges the declared
+  owner, which 070 then re-stamps), then refuses a row for a sealed claim (42501), a non-current claim, a retired space or a vector of another dimension
+  (23514), and holds the claim row `FOR NO KEY UPDATE` (227's lock: a concurrent retirement waits,
+  and two re-embeds of one claim beside an UPDATE of it queue instead of deadlocking; a writer
+  that locks several claims takes them in `claim_id` order) and the space row `FOR SHARE`. Two DEFERRABLE
+  INITIALLY DEFERRED constraint triggers refuse a COMMIT that retires (`claims.is_current` to
+  false) or seals (`claim_encryption` insert) a claim that still has rows: fail-closed until the
+  retirement and seal paths delete them. Tier-A tenancy: the claim's tenancy is stamped on insert
+  (070's require/inherit triggers, owner-immutable, role-agent check), RLS ENABLEd and FORCEd with
+  the tenancy, owner-delete and 126 elevated-arm policies, a `tenancy_backfill_progress` row, and
+  405's `epigraph_propagate_tenancy()` re-stated with `claim_embeddings` in its derived list (a
+  re-own carries the rows). The API's boot check requires the two tenancy triggers once the row
+  guard exists. No writer or reader uses the store yet; the copy of the existing vectors,
+  dual-write and the readers are later steps. Pinned by
+  `epigraph-db/tests/claim_embeddings_migration_420.rs` and
+  `epigraph-api/tests/tenancy_trigger_boot_refusal.rs`. Undo: `docs/runbooks/420-undo.sql` (roll
+  the binary back first; refuses unless propagation holds 420's or 405's body; loses the store's
+  rows). **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT
+  to any deployed database.**
 
 ## `-- no-transaction` migrations
 

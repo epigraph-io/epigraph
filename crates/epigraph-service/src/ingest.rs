@@ -6,8 +6,11 @@
 //! `tools::ingestion` and `types`, which re-export them, so the two surfaces
 //! share one implementation and the API reaches it without the MCP crate.
 //!
-//! The document walkers (`ingest_document`, `ingest_document_inline`, the
-//! spine) stay in the MCP crate.
+//! The document walk behind `ingest_document`, `ingest_document_inline`, the
+//! spine and the operator `ingest-document` CLI moved here too (backlog
+//! 15f37caf): `ingest_walk.rs`, with the author resolution it runs in
+//! `ingest_authors.rs`. A front end runs it on a [`crate::Ctx`] through an
+//! [`IngestHost`]; the MCP crate keeps thin wrappers that answer as tool results.
 
 use epigraph_db::PaperRepository;
 use epigraph_ingest::document::schema::{
@@ -21,6 +24,22 @@ use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::errors::{db_fault, ServiceError};
+
+#[path = "ingest_authors.rs"]
+pub(crate) mod authors;
+#[path = "ingest_walk.rs"]
+mod walk;
+
+pub use walk::{
+    do_ingest_document, do_ingest_document_in_workflow, do_ingest_document_reporting,
+    do_ingest_document_spine, ingest_claim_labels, ingest_document_walk, is_synthetic_key,
+    literature_evidence_body, preflight_write_authority, refuse_bad_author_ids,
+    refuse_lineage_relationships, refuse_out_of_range_confidences,
+    refuse_unresolved_relationship_paths, resolve_doi, spine_walk, unreadable_workflow,
+    AuthorCandidate, IngestAuthorReport, IngestDocumentResponse, IngestDocumentSpineResponse,
+    IngestHost, IngestLevels, IngestTenancy, RefusedRootAttach, ReplacedAuthor,
+    SourceDigestMismatch,
+};
 
 // ────────────────────────────────────────────────────────────────────────────
 // structure_source: raw markdown/plaintext to a verbatim DocumentExtraction
@@ -244,6 +263,96 @@ pub async fn paper_already_ingested_on(
         }
     }
     Ok(None)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Copies of one document in several scopes (backlog 1b1e16a5)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// One readable `papers` row of a document: its id and the scope it was
+/// written in (`public` or `group`). Never the owning group's id: a caller
+/// may read a group's row without being told which group holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DocumentCopy {
+    pub paper_id: String,
+    pub visibility: String,
+}
+
+impl From<epigraph_db::repos::paper::PaperCopy> for DocumentCopy {
+    fn from(c: epigraph_db::repos::paper::PaperCopy) -> Self {
+        Self {
+            paper_id: c.id.to_string(),
+            visibility: c.visibility,
+        }
+    }
+}
+
+/// Every row of `doi` that `viewer` reads on `conn`, except `own` (the row of
+/// the ingest's declared scope, `None` when that scope has none yet): the
+/// copies an ingest into its own scope does NOT write to. Read as the caller
+/// (the viewer's predicate and `conn`'s row security), so a copy the caller
+/// cannot read is never reported.
+///
+/// # Errors
+/// [`ServiceError::Fault`] when the read fails.
+pub async fn other_scope_copies_on(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    doi: &str,
+    own: Option<Uuid>,
+) -> Result<Vec<DocumentCopy>, ServiceError> {
+    Ok(
+        PaperRepository::visible_copies_by_document_key(conn, viewer, doi)
+            .await
+            .map_err(db_fault)?
+            .into_iter()
+            .filter(|c| Some(c.id) != own)
+            .map(DocumentCopy::from)
+            .collect(),
+    )
+}
+
+/// The warning an ingest answers when `copies` (from
+/// [`other_scope_copies_on`]) is not empty: the document now has a row in
+/// the ingest's scope AND readable rows elsewhere, and a reader of the key
+/// may be shown either.
+#[must_use]
+pub fn other_scope_copy_warning(doi: &str, copies: &[DocumentCopy]) -> Option<String> {
+    let first = copies.first()?;
+    Some(format!(
+        "document_key {doi:?} also has {n} readable papers row(s) in another scope (first: \
+         paper_id {id}, visibility {vis}; all in other_scope_copies). This ingest wrote its \
+         own scope's row, not those. To add to an existing copy, ingest with its scope; \
+         query_paper lists every copy.",
+        n = copies.len(),
+        id = first.paper_id,
+        vis = first.visibility,
+    ))
+}
+
+/// The opt-in strict mode (`refuse_other_scope_copy`): refuse, before any
+/// write, an ingest that would CREATE its scope's row of `doi` while `copies`
+/// lists a readable row elsewhere. A re-ingest into the scope's existing row
+/// (`creating` false) is never refused; it only warns.
+///
+/// # Errors
+/// [`ServiceError::InvalidParams`] naming the first other copy.
+pub fn refuse_other_scope_copy(
+    doi: &str,
+    copies: &[DocumentCopy],
+    creating: bool,
+) -> Result<(), ServiceError> {
+    match copies.first() {
+        Some(first) if creating => Err(ServiceError::InvalidParams(format!(
+            "refuse_other_scope_copy: document_key {doi:?} already has a readable papers row \
+             in another scope (paper_id {id}, visibility {vis}), and this ingest would create \
+             a second row in its own scope. Nothing was written. Ingest with that row's \
+             visibility, or omit refuse_other_scope_copy to create the copy.",
+            id = first.paper_id,
+            vis = first.visibility,
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// A placeholder is not an identity. Answering the gate for `doi: "unknown"`

@@ -233,6 +233,7 @@ async fn inline(server: &EpiGraphMcpFull, doi: &str) -> Result<serde_json::Value
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -312,6 +313,7 @@ async fn inline_wait_ingest_by_a_linked_agent_lands_in_its_operators_group(pool:
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -420,6 +422,7 @@ async fn spine_by_a_linked_agent_lands_in_its_operators_group(pool: PgPool) {
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -669,6 +672,7 @@ async fn an_allowlist_only_author_is_refused_opl02_synchronously(pool: PgPool) {
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         Some(&auth),
     )
@@ -704,6 +708,7 @@ async fn an_allowlist_only_author_is_refused_opl02_in_wait_mode(pool: PgPool) {
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         Some(&auth),
     )

@@ -12,14 +12,14 @@ in `docs/tenancy.md`. Written against the snapshot at `4ea9de5ea`
 ## 1. Database roles (`role |`, `member |`)
 
 No role the migrations create is a superuser or has `BYPASSRLS`. Row security
-is ON and FORCED on 65 tables (`table |` rows, `force_rls=true`), so a
+is ON and FORCED on 66 tables (`table |` rows, `force_rls=true`), so a
 privileged role's reach comes from policy ARMS (section 3), not an attribute.
 
 | Role | What it is for |
 |---|---|
 | the migrating login (`<migrator>`) | Provisioned by the deployment, not by a migration. Owns most tables and the invoker helpers. |
 | `epigraph_app` | The application DSN (`epigraph-api`, `epigraph-mcp`). Meets every policy, including the elevation arms (section 6). |
-| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 323 of the 329 SECURITY DEFINER functions. |
+| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 328 of the 334 SECURITY DEFINER functions. |
 | `epigraph_seed` | Test and seeding harnesses only. An explicit member (a superuser alone does not count, migration 216) may insert an undeclared row, which the require-tenancy triggers then stamp into the seed group instead of refusing; `epigraph_session_is_seed()` is the check. |
 | `epigraph_identity_attestor` | The host's agent-identity registrar (161). Its one privilege is EXECUTE on `epigraph_register_agent_identity`. |
 | `epigraph_bba_guard_owner` | Owns only `epigraph_mf_guard_grant`, `epigraph_mf_guard_consume` and `epigraph_mf_purge_granted` (251), so no maintenance login can forge the retracted-BBA purge ledger. |
@@ -75,15 +75,14 @@ or a `BYPASSRLS` login for the triggers that must also recognise one.
 
 ## 4. Which definers bypass row security, and why
 
-A maintenance-owned SECURITY DEFINER runs with `epigraph_definer_bypass()`
-true, so inside it every policy admits every row. That is deliberate: each is
-a narrow verb that makes its own check on the stamped principal before it acts
-(`epigraph_accept_group_invitation`, `epigraph_team_group_add_member`,
-`epigraph_share_claims_with_team`, `epigraph_publicize_claims`), a trigger that
-must see rows the session cannot (`epigraph_propagate_tenancy`,
-`epigraph_edges_tenancy`, `epigraph_cascade_delete_node_edges`,
-`auto_create_factor_from_edge`), or a registry guard and its audit writer.
-What keeps that safe, all visible in the snapshot:
+A maintenance-owned SECURITY DEFINER runs with `epigraph_definer_bypass()` true, so inside it every
+policy admits every row. That is deliberate: each is a narrow verb that makes its own check on the
+stamped principal before it acts (`epigraph_accept_group_invitation`,
+`epigraph_team_group_add_member`, `epigraph_share_claims_with_team`, `epigraph_publicize_claims`), a
+trigger that must see rows the session cannot (`epigraph_propagate_tenancy`,
+`epigraph_edges_tenancy`, `epigraph_cascade_delete_node_edges`, `auto_create_factor_from_edge` and
+its mint `epigraph_mint_edge_factor`, shared with `epigraph_mint_factors_on_candidate_commit`), or a
+registry guard and its audit writer. What keeps that safe, all visible in the snapshot:
 
 * no SECURITY DEFINER is executable by PUBLIC (`public_execute=false` on every
   definer row); each is granted by name (`grant | function |`);
@@ -123,6 +122,7 @@ A claim INSERT passes every one of these; none widens another.
    human holds the role (`ROL01`).
 
 `claims_block_widening` refuses a group-to-public widening without `epigraph.allow_declassify`.
+`epigraph_candidate_state_guard` (417): a stamped principal decides a candidate once (`CND04`).
 Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end edge
 (`epigraph_edge_source_owned`, 413) is its SOURCE end's group's, an epistemic one its writer's. A
 non-writer of a public plan's group adds its executes edge via `epigraph_add_plan_member` (414).
@@ -165,9 +165,9 @@ path is `epigraph_create_elevation_ticket`,
 passkey ceremony; it opens the session) and `epigraph_redeem_elevation_ticket`
 (the token exchange); `epigraph_end_elevation` and the
 `epigraph_end_elevations_on_*` triggers end it. Elevation is READ
-only: it opens a PERMISSIVE `<table>_elevated_read` for `epigraph_app` on 25
+only: it opens a PERMISSIVE `<table>_elevated_read` for `epigraph_app` on 26
 tables (`claims_elevated_read`, ...), and RESTRICTIVE `_no_insert`,
-`_no_update` and `_no_delete` arms refuse an elevated write on 36 tables
+`_no_update` and `_no_delete` arms refuse an elevated write on 37 tables
 (`claims_elevated_no_insert`, ...). The 2 tables with the read arm and no
 write arms, `privatization_audit` and `security_events`, need none:
 `epigraph_app` holds only INSERT and SELECT there, and their append policies

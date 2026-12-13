@@ -22,9 +22,10 @@
 //!   (`ds_combined_beliefs`, `ds_bayesian_divergence`) are deleted as stale,
 //!   and another claim's are kept.
 //! * backlog 4d8df0cf: the moved claim's `ds_combined_beliefs` rows are then
-//!   written afresh at the keys it had, for the new audience (`global` and
-//!   `perspective` scopes); a scope with nothing admissible gets no row, and
-//!   the divergence row stays deleted.
+//!   written afresh at the keys it had, for the new audience (`global`,
+//!   `perspective` and `community` scopes, on both acts); a scope with nothing
+//!   admissible gets no row, a community with a mass override on the frame
+//!   gets none, and the divergence row stays deleted.
 //! * backlog 31285392, the cache-owner frame: a claim whose `binary_truth`
 //!   (the frame that owns its cache) holds only inputs the new audience may
 //!   not read, while its `claim_validity` keeps an admissible one, is served
@@ -46,8 +47,11 @@
 //!   behind (pinned), is replaced by the refolded value: the new audience is
 //!   served the truth value of a control claim that never had that BBA. The
 //!   same holds for a flat workflow claim whose copy `report_workflow_outcome`
-//!   wrote, and for a vacated cache (`truth_value` 0.5). A current claim at
-//!   the deprecation marker (a step's soft delete) keeps 0.05.
+//!   wrote, for a vacated cache (`truth_value` 0.5), and for a
+//!   non-procedural compound, which has no cache-owner frame but whose cache
+//!   `update_with_evidence` folded from its own BBAs (cache and copy both
+//!   refolded, on both acts). A current claim at the deprecation marker (a
+//!   step's soft delete) keeps 0.05.
 //! * backlog 6e4ff46e: the claim's Beta track (`beta_alpha` / `beta_beta`),
 //!   which `update_with_evidence` moved with a BBA on evidence that stays
 //!   behind (pinned), is rebuilt from the evidence the new audience may read:
@@ -1242,6 +1246,188 @@ async fn publicize_replaces_a_truth_value_copied_from_a_fold_of_evidence_left_be
     );
 }
 
+/// An in-force `parent -decomposes_to-> child` edge: `parent` becomes a
+/// non-procedural compound, which has no cache-owner frame.
+async fn decompose(pool: &PgPool, parent: Uuid, child: Uuid) {
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, \
+                            valid_from) \
+         VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', 'decomposes_to', \
+                 now() - interval '1 day')",
+    )
+    .bind(parent)
+    .bind(child)
+    .execute(pool)
+    .await
+    .expect("decomposes_to");
+}
+
+/// The premise of the compound tests: `update_with_evidence` wrote the
+/// compound's cache as a fold that took in the refuting BBA, and copied it
+/// into `truth_value`, so neither is full ignorance.
+fn assert_compound_premise(stale: (f64, Option<f64>)) {
+    let (t0, p0) = stale;
+    assert!(
+        p0.is_some_and(|p| (t0 - p).abs() < 1e-12),
+        "PREMISE: update_with_evidence persisted the compound's truth_value as a copy of its \
+         fold ({t0} vs {p0:?})"
+    );
+    assert!(
+        (t0 - 0.5).abs() > 0.05,
+        "PREMISE: the fold took in the refuting BBA ({t0}), so it is not full ignorance"
+    );
+}
+
+/// Publicize a non-procedural compound (no cache-owner frame), whose cache
+/// and `truth_value` `update_with_evidence` wrote as a fold that took in a
+/// BBA citing evidence pinned in the team. After the act a stranger is served
+/// the vacated cache (full ignorance) and a `truth_value` of 0.5, not the
+/// team's fold: no fold is written to a compound's cache.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_compounds_cache_and_truth_value_folded_from_evidence_left_behind(
+    pool: PgPool,
+) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_agent_with_group(&pool, "cmp-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(
+        &pool,
+        &s,
+        eve,
+        "a team compound, refuted in the team",
+        "team",
+        Some(t),
+    )
+    .await;
+    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(&pool, c, part).await;
+    let hidden = refute_through_mcp(&pool, &s, eve, c).await;
+    pin(&pool, hidden, eve).await;
+    let stale = truth(&pool, c).await;
+    assert_compound_premise(stale);
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_eq!(tenancy(&pool, "evidence", hidden).await, group(t), "pinned");
+    let served = served_cache(&pool, &s, carol, c).await;
+    assert!(
+        vacuous(&served),
+        "a stranger is served the compound's vacated cache, not the team's fold; read {served:?}"
+    );
+    let (truth_served, _) = served_truth(&pool, &s, carol, c).await;
+    assert!(
+        (truth_served - 0.5).abs() < 1e-12,
+        "a stranger is served the compound's truth_value {truth_served}, which must be 0.5, \
+         not the team's copy {}",
+        stale.0
+    );
+}
+
+/// Share a non-procedural compound: as the publicize case, with the
+/// refuting evidence pinned at home and a teammate as the new reader.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_vacates_a_compounds_cache_and_truth_value_folded_from_evidence_left_at_home(
+    pool: PgPool,
+) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (alice, home) = fixture::seed_agent_with_group(&pool, "cmp-alice").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "cmp-bob").await;
+    add_member(&pool, t, alice, "writer").await;
+    add_member(&pool, t, bob, "reader").await;
+    let c = write(
+        &pool,
+        &s,
+        alice,
+        "a private compound, refuted at home",
+        "private",
+        None,
+    )
+    .await;
+    let part = write(&pool, &s, alice, "one part of it", "private", None).await;
+    decompose(&pool, c, part).await;
+    let hidden = refute_through_mcp(&pool, &s, alice, c).await;
+    pin(&pool, hidden, alice).await;
+    let stale = truth(&pool, c).await;
+    assert_compound_premise(stale);
+
+    share(&pool, &s, alice, &[c], t).await.expect("shared");
+
+    assert_eq!(
+        tenancy(&pool, "evidence", hidden).await,
+        group(home),
+        "pinned"
+    );
+    let served = served_cache(&pool, &s, bob, c).await;
+    assert!(
+        vacuous(&served),
+        "the teammate is served the compound's vacated cache, not the home fold; read {served:?}"
+    );
+    let (truth_served, _) = served_truth(&pool, &s, bob, c).await;
+    assert!(
+        (truth_served - 0.5).abs() < 1e-12,
+        "the teammate is served the compound's truth_value {truth_served}, which must be 0.5, \
+         not the home copy {}",
+        stale.0
+    );
+}
+
+/// The vacate's guard: a compound whose cache was folded BEFORE its one
+/// inadmissible input was stored cannot carry that input, so publicizing it
+/// keeps the cache and `truth_value` (a fold of evidence that goes public with
+/// it). Without the guard the act would erase an admissible value.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_keeps_a_compounds_cache_folded_before_its_hidden_input_was_stored(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (binary, _) = frames(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_agent_with_group(&pool, "cmp-keep-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-keep-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(
+        &pool,
+        &s,
+        eve,
+        "a team compound, refuted in the open",
+        "team",
+        Some(t),
+    )
+    .await;
+    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(&pool, c, part).await;
+    let open = refute_through_mcp(&pool, &s, eve, c).await;
+    let before = truth(&pool, c).await;
+    assert_compound_premise(before);
+    let folded = cache(&pool, c).await;
+    let late = fixture::seed_evidence(&pool, c, "reference").await;
+    pin(&pool, late, eve).await;
+    bba_on(&pool, c, binary, eve, late, 0.9).await;
+    assert_eq!(
+        cache(&pool, c).await,
+        folded,
+        "PREMISE: storing the late BBA did not refold the compound's cache"
+    );
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_eq!(tenancy(&pool, "evidence", open).await.0, "public", "moved");
+    assert_eq!(tenancy(&pool, "evidence", late).await, group(t), "pinned");
+    let served = served_cache(&pool, &s, carol, c).await;
+    assert!(
+        same(&served, &folded),
+        "the compound's cache, folded before the pinned BBA existed, is kept {folded:?}; \
+         read {served:?}"
+    );
+    let (truth_served, _) = served_truth(&pool, &s, carol, c).await;
+    assert!(
+        (truth_served - before.0).abs() < 1e-12,
+        "the compound's truth_value is kept at {}; read {truth_served}",
+        before.0
+    );
+}
+
 /// Set `truth_value` to the claim's cached BetP, as the mirroring writers
 /// (`submit_claim`, `update_with_evidence`) persist it.
 async fn copy_cache_into_truth(pool: &PgPool, claim: Uuid) {
@@ -1296,6 +1482,7 @@ async fn publicize_replaces_a_workflow_truth_value_copied_from_an_outcome_left_b
         &s.server,
         &viewer(&pool, eve).await,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             workflow_id: c.to_string(),
             success: false,
             execution_log: vec![StepExecution {
@@ -1475,6 +1662,270 @@ async fn publicize_writes_the_moved_claims_scoped_rows_afresh_for_the_public(poo
     assert_eq!(
         n_hidden, 0,
         "the pinned perspective has nothing admissible: no row"
+    );
+}
+
+/// A public community owned by `owner_group`, holding the perspectives
+/// `members`, with `mass_override` as given.
+async fn community_of(
+    pool: &PgPool,
+    owner_group: Uuid,
+    members: &[Uuid],
+    mass_override: Option<serde_json::Value>,
+) -> Uuid {
+    let community: Uuid = sqlx::query_scalar(
+        "INSERT INTO communities (name, visibility, owner_group_id, mass_override) \
+         VALUES ($1, 'public', $2, $3) RETURNING id",
+    )
+    .bind(format!("community-{}", Uuid::new_v4()))
+    .bind(owner_group)
+    .bind(mass_override)
+    .fetch_one(pool)
+    .await
+    .expect("seed community");
+    for m in members {
+        sqlx::query("INSERT INTO community_members (community_id, perspective_id) VALUES ($1, $2)")
+            .bind(community)
+            .bind(m)
+            .execute(pool)
+            .await
+            .expect("seed community membership");
+    }
+    community
+}
+
+async fn rows_at_scope(pool: &PgPool, claim: Uuid, scope_id: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM ds_combined_beliefs WHERE claim_id = $1 AND scope_id = $2",
+    )
+    .bind(claim)
+    .bind(scope_id)
+    .fetch_one(pool)
+    .await
+    .expect("count")
+}
+
+/// Share: the home claim's `binary_truth` holds a BBA on evidence that moves
+/// with it (perspective `open`) and one on evidence pinned at home
+/// (perspective `hidden`); a community holds both perspectives. Right after
+/// the act the teammate reads the `open` perspective row and the community
+/// row, both folded from the moved BBA alone, and no `hidden` row.
+///
+/// The oracle is the same arithmetic as the publicize test above: Bel 0.7,
+/// Pl 1, BetP 0.85. A community row that took in the pinned BBA (0.9 on the
+/// same hypothesis) would be a two-BBA fold, well above that.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_writes_the_moved_claims_perspective_and_community_rows_afresh(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (binary, _) = frames(&pool).await;
+    let t = team(&pool, "team").await;
+    let (alice, home) = fixture::seed_agent_with_group(&pool, "comm-alice").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "comm-bob").await;
+    add_member(&pool, t, alice, "writer").await;
+    add_member(&pool, t, bob, "reader").await;
+    let c = fixture::seed_group_claim(&pool, alice, home, "a home finding, a community").await;
+    let open = fixture::seed_evidence(&pool, c, "observation").await;
+    let hidden = fixture::seed_evidence(&pool, c, "reference").await;
+    pin(&pool, hidden, alice).await;
+    let (open_lens, hidden_lens) = (
+        lens(&pool, "open", alice).await,
+        lens(&pool, "hidden", alice).await,
+    );
+    bba_under_lens(&pool, c, binary, alice, open_lens, open, 0.7).await;
+    bba_under_lens(&pool, c, binary, alice, hidden_lens, hidden, 0.9).await;
+    let k = community_of(&pool, home, &[open_lens, hidden_lens], None).await;
+    refold(&pool, &s, alice, c).await;
+    stale_scoped_row(&pool, c, binary, "perspective", Some(open_lens)).await;
+    stale_scoped_row(&pool, c, binary, "perspective", Some(hidden_lens)).await;
+    stale_scoped_row(&pool, c, binary, "community", Some(k)).await;
+
+    share(&pool, &s, alice, &[c], t).await.expect("shared");
+
+    assert_eq!(
+        tenancy(&pool, "evidence", hidden).await,
+        group(home),
+        "pinned"
+    );
+    let open_only: Cache = (Some(0.85), Some(0.7), Some(1.0));
+    let persp = served_scoped(&pool, &s, bob, c, "perspective", Some(open_lens)).await;
+    assert!(
+        persp.as_ref().is_some_and(|p| same(p, &open_only)),
+        "the teammate reads the moved perspective's row {open_only:?}; read {persp:?}"
+    );
+    assert_eq!(
+        rows_at_scope(&pool, c, hidden_lens).await,
+        0,
+        "the pinned perspective has nothing admissible: no row"
+    );
+    let comm = served_scoped(&pool, &s, bob, c, "community", Some(k)).await;
+    assert!(
+        comm.as_ref().is_some_and(|p| same(p, &open_only)),
+        "the teammate reads the community row folded from the member BBA the team may read \
+         {open_only:?}, not nothing and not a fold with the pinned BBA; read {comm:?}"
+    );
+}
+
+/// Publicize: a community over the claim's two perspectives gets its row
+/// written afresh from the public BBA alone. A community with a mass override
+/// on the frame gets no row: the override is the community's own frame-wide
+/// masses, not the claim's evidence, and the act does not carry it onto a
+/// claim the public now reads.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_writes_a_community_row_from_the_members_public_bbas_alone(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (binary, _) = frames(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_agent_with_group(&pool, "comm-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "comm-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = fixture::seed_group_claim(&pool, eve, t, "a team finding, a community").await;
+    let open = fixture::seed_evidence(&pool, c, "observation").await;
+    let hidden = fixture::seed_evidence(&pool, c, "reference").await;
+    pin(&pool, hidden, eve).await;
+    let (open_lens, hidden_lens) = (
+        lens(&pool, "open", eve).await,
+        lens(&pool, "hidden", eve).await,
+    );
+    bba_under_lens(&pool, c, binary, eve, open_lens, open, 0.7).await;
+    bba_under_lens(&pool, c, binary, eve, hidden_lens, hidden, 0.9).await;
+    let k = community_of(&pool, t, &[open_lens, hidden_lens], None).await;
+    let overridden = community_of(
+        &pool,
+        t,
+        &[open_lens],
+        Some(serde_json::json!({ binary.to_string(): { "0": 0.99, "0,1": 0.01 } })),
+    )
+    .await;
+    refold(&pool, &s, eve, c).await;
+    stale_scoped_row(&pool, c, binary, "community", Some(k)).await;
+    stale_scoped_row(&pool, c, binary, "community", Some(overridden)).await;
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_eq!(tenancy(&pool, "evidence", hidden).await, group(t), "pinned");
+    let open_only: Cache = (Some(0.85), Some(0.7), Some(1.0));
+    let comm = served_scoped(&pool, &s, carol, c, "community", Some(k)).await;
+    assert!(
+        comm.as_ref().is_some_and(|p| same(p, &open_only)),
+        "the stranger reads the community row folded from the public BBA alone \
+         {open_only:?}; read {comm:?}"
+    );
+    assert_eq!(
+        rows_at_scope(&pool, c, overridden).await,
+        0,
+        "an overridden community's row is not rewritten onto the public claim"
+    );
+}
+
+/// Make scope `id` of `table` (`communities` or `perspectives`) readable by
+/// its owner group alone.
+async fn make_group_private(pool: &PgPool, table: &str, id: Uuid) {
+    assert!(matches!(table, "communities" | "perspectives"), "{table}");
+    sqlx::query(&format!(
+        "UPDATE {table} SET visibility = 'group' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("make {table} {id} group-private: {e}"));
+}
+
+/// Publicize a team claim whose evidence all goes public with it, under a
+/// public perspective, with a community and a perspective that stay readable
+/// by the team alone. A scoped row takes the claim's tenancy, so a row for
+/// either would hand the public a fold under a scope it may not read: the act
+/// writes neither, and the stale rows the act deleted stay gone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_writes_no_row_for_a_scope_the_public_may_not_read(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (binary, _) = frames(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_agent_with_group(&pool, "scope-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "scope-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = fixture::seed_group_claim(&pool, eve, t, "a team finding, team-only scopes").await;
+    let open = fixture::seed_evidence(&pool, c, "observation").await;
+    let also = fixture::seed_evidence(&pool, c, "observation").await;
+    let open_lens = lens(&pool, "open", eve).await;
+    let team_lens = lens(&pool, "team-only", eve).await;
+    sqlx::query("UPDATE perspectives SET owner_group_id = $2 WHERE id = $1")
+        .bind(team_lens)
+        .bind(t)
+        .execute(&pool)
+        .await
+        .expect("team-owned perspective");
+    make_group_private(&pool, "perspectives", team_lens).await;
+    bba_under_lens(&pool, c, binary, eve, open_lens, open, 0.7).await;
+    bba_under_lens(&pool, c, binary, eve, team_lens, also, 0.7).await;
+    let k = community_of(&pool, t, &[open_lens], None).await;
+    make_group_private(&pool, "communities", k).await;
+    refold(&pool, &s, eve, c).await;
+    stale_scoped_row(&pool, c, binary, "community", Some(k)).await;
+    stale_scoped_row(&pool, c, binary, "perspective", Some(team_lens)).await;
+    stale_scoped_row(&pool, c, binary, "perspective", Some(open_lens)).await;
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_eq!(tenancy(&pool, "claims", c).await.0, "public", "moved");
+    let open_only: Cache = (Some(0.85), Some(0.7), Some(1.0));
+    let persp = served_scoped(&pool, &s, carol, c, "perspective", Some(open_lens)).await;
+    assert!(
+        persp.as_ref().is_some_and(|p| same(p, &open_only)),
+        "PREMISE: the act still writes the public perspective's row {open_only:?}; \
+         read {persp:?}"
+    );
+    assert_eq!(
+        rows_at_scope(&pool, c, k).await,
+        0,
+        "no row for a community the public may not read; a stranger is served {:?}",
+        served_scoped(&pool, &s, carol, c, "community", Some(k)).await
+    );
+    assert_eq!(
+        rows_at_scope(&pool, c, team_lens).await,
+        0,
+        "no row for a perspective the public may not read; a stranger is served {:?}",
+        served_scoped(&pool, &s, carol, c, "perspective", Some(team_lens)).await
+    );
+}
+
+/// Share a home claim to the team, with two group-private communities over
+/// its public perspective: one the home group owns, one the team owns. The
+/// teammate may read the team's community, so its row is written afresh; the
+/// home community it may not read gets no row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_writes_a_community_row_only_where_the_team_may_read_the_community(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (binary, _) = frames(&pool).await;
+    let t = team(&pool, "team").await;
+    let (alice, home) = fixture::seed_agent_with_group(&pool, "scope-alice").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "scope-bob").await;
+    add_member(&pool, t, alice, "writer").await;
+    add_member(&pool, t, bob, "reader").await;
+    let c = fixture::seed_group_claim(&pool, alice, home, "a home finding, two communities").await;
+    let open = fixture::seed_evidence(&pool, c, "observation").await;
+    let open_lens = lens(&pool, "open", alice).await;
+    bba_under_lens(&pool, c, binary, alice, open_lens, open, 0.7).await;
+    let at_home = community_of(&pool, home, &[open_lens], None).await;
+    make_group_private(&pool, "communities", at_home).await;
+    let in_team = community_of(&pool, t, &[open_lens], None).await;
+    make_group_private(&pool, "communities", in_team).await;
+    refold(&pool, &s, alice, c).await;
+    stale_scoped_row(&pool, c, binary, "community", Some(at_home)).await;
+    stale_scoped_row(&pool, c, binary, "community", Some(in_team)).await;
+
+    share(&pool, &s, alice, &[c], t).await.expect("shared");
+
+    let open_only: Cache = (Some(0.85), Some(0.7), Some(1.0));
+    let team_row = served_scoped(&pool, &s, bob, c, "community", Some(in_team)).await;
+    assert!(
+        team_row.as_ref().is_some_and(|p| same(p, &open_only)),
+        "the teammate reads the team community's row {open_only:?}; read {team_row:?}"
+    );
+    assert_eq!(
+        rows_at_scope(&pool, c, at_home).await,
+        0,
+        "no row for a home community the team may not read; the teammate is served {:?}",
+        served_scoped(&pool, &s, bob, c, "community", Some(at_home)).await
     );
 }
 

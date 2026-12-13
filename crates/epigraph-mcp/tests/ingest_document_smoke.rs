@@ -964,6 +964,7 @@ async fn inline_param_ingests_full_hierarchy(pool: PgPool) {
         visibility: Some("public".to_string()),
         group_id: None,
         workflow_id: None,
+        refuse_other_scope_copy: None,
     };
 
     let result = ingest_document_inline(&server, &viewer, params, None)
@@ -1142,6 +1143,7 @@ async fn inline_wait_mode_returns_the_walk_error_and_writes_no_claims(pool: PgPo
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -1175,6 +1177,7 @@ async fn file_path_wait_mode_returns_the_walk_error_and_writes_no_claims(pool: P
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -1228,6 +1231,7 @@ async fn inline_wait_mode_guard_refusal_leaves_no_paper_row(pool: PgPool) {
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -1273,6 +1277,7 @@ async fn inline_wait_mode_returns_the_walk_result(pool: PgPool) {
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -1346,6 +1351,7 @@ async fn file_path_omitted_wait_returns_the_walk_result(pool: PgPool) {
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -1407,6 +1413,7 @@ async fn inline_omitted_wait_returns_the_walk_error_and_leaves_no_paper_row(pool
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -2030,6 +2037,7 @@ fn inline_params(wait: Option<bool>) -> IngestDocumentInlineParams {
         visibility: Some("public".to_string()),
         group_id: None,
         workflow_id: None,
+        refuse_other_scope_copy: None,
     }
 }
 
@@ -2210,6 +2218,7 @@ async fn spine_response_reports_the_stored_title_and_a_null_title_is_filled(pool
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )

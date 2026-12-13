@@ -1017,6 +1017,7 @@ async fn a_fresh_ingest_is_listed_as_recorded_and_an_old_one_as_derived(pool: Pg
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: Some(open_flow.to_string()),
+            refuse_other_scope_copy: None,
         },
         Some(&token),
     )
@@ -1045,6 +1046,7 @@ async fn a_fresh_ingest_is_listed_as_recorded_and_an_old_one_as_derived(pool: Pg
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: Some(strangers_flow.to_string()),
+            refuse_other_scope_copy: None,
         },
         Some(&token),
     )
@@ -1074,6 +1076,7 @@ async fn a_fresh_ingest_is_listed_as_recorded_and_an_old_one_as_derived(pool: Pg
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: Some(strangers_flow.to_string()),
+            refuse_other_scope_copy: None,
         },
         Some(&token),
     )

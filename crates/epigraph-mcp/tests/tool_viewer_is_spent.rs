@@ -396,13 +396,25 @@ struct ViewerFn {
 // `ingest.rs`: `tools::ingestion`'s twin cores (backlog 22c9321e);
 // `claims_read.rs` and `key_binding.rs`: `tools::claims`' twin cores and the
 // signature binder `verify_claim_report` runs, and `alternative_sets.rs`:
-// `tools::alternative_sets`' core (backlog 36c354e5).
+// `tools::alternative_sets`' core (backlog 36c354e5); `recall.rs`, `lens.rs`
+// and `themes.rs`: `tools::memory`'s recall core with the audit write, the
+// read-lens checks and the theme selector it runs (backlog 6c79d2df);
+// `recall_context.rs`: `tools::recall`'s `recall_with_context` core with its
+// batched context read (backlog e4437f4d); `ingest_walk.rs` and
+// `ingest_authors.rs`: `tools::ingestion`'s document walk and its author
+// resolution (backlog 15f37caf).
 const MOVED_TOOL_MODULES: &[&str] = &[
     "ds_auto.rs",
     "ingest.rs",
     "claims_read.rs",
     "key_binding.rs",
     "alternative_sets.rs",
+    "recall.rs",
+    "lens.rs",
+    "themes.rs",
+    "recall_context.rs",
+    "ingest_walk.rs",
+    "ingest_authors.rs",
 ];
 
 fn moved_tool_files() -> Vec<(String, String)> {
@@ -503,8 +515,9 @@ fn the_scanner_finds_the_tool_surface_rather_than_passing_vacuously() {
     // the scan is finding the wrong things.
     assert!(
         fns.iter()
-            .any(|f| f.file == "recall.rs" && f.name == "fetch_batched_context"),
-        "`recall.rs::fetch_batched_context` — the ten-statement enrichment read \
+            .any(|f| f.file == "epigraph-service/src/recall_context.rs"
+                && f.name == "fetch_batched_context"),
+        "`recall_context.rs::fetch_batched_context` — the ten-statement enrichment read \
          this lint exists to watch — is not in the scanned set"
     );
 }
@@ -740,13 +753,21 @@ use viewer_calls::{Measured, Population, Surface};
 
 /// The MCP tools' database handles, for the per-call scanner.
 const TOOLS: Surface = Surface {
-    state_types: &["EpiGraphMcpFull"],
+    // `RecallHost`: the front-end handle the moved recall cores take
+    // (`host: &impl RecallHost`, `epigraph-service/src/recall.rs`), which
+    // lends them the viewer-stamped read and the audit pool. `Ctx` and an
+    // `IngestHost`: the service context the moved modules run on, and the
+    // document walk's host (backlog 15f37caf), which hand the pools on as
+    // the server does.
+    state_types: &["EpiGraphMcpFull", "RecallHost", "Ctx", "IngestHost"],
     // `scoped` is the server's `ScopedPool`: it runs nothing without a viewer
     // or a maintenance lease, but a helper handed it can resolve another
     // principal's viewer (`write_recall_audit`), so a call handed it is a
     // database call like one handed `pool`.
     pool_fields: &["pool", "scoped"],
-    state_db_methods: &["read_as"],
+    // `audit_scoped`: `RecallHost`'s accessor for that same `ScopedPool`, the
+    // one `write_recall_audit` is handed.
+    state_db_methods: &["read_as", "audit_scoped"],
     viewer_ctors: &[
         "request_viewer(",
         "caller_viewer(",
@@ -1190,11 +1211,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `EdgeRepository::update_valid_to_and_properties`,
     // `EdgeRepository::withdraw_edge_bbas_conn`; opener:
-    // `claim_helper::begin_author_stamped_tx`; audit: `EventRepository::publish_or_log_conn`.
+    // `claim_helper::begin_author_stamped_tx`; audit: `EventRepository::publish_or_log_conn`;
+    // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the database clock a
+    // `valid_to: "now"` resolves to; it reads no row).
     (
         "edge_mutation.rs",
         "do_patch_edge",
         &[
+            "EdgeRepository::db_now",
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
             "EventRepository::publish_or_log_conn",
@@ -1267,7 +1291,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // authority: `check_explicit_author_ids`.
     (
-        "ingest_authors.rs",
+        "epigraph-service/src/ingest_authors.rs",
         "preflight_document_authors",
         &["check_explicit_author_ids"],
     ),
@@ -1284,7 +1308,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // walk's stamped transaction since 405; the public node by key, a group's by its
     // scoped key, or the public node a pre-405 non-public ingest of this paper credits).
     (
-        "ingest_authors.rs",
+        "epigraph-service/src/ingest_authors.rs",
         "resolve_document_authors",
         &[
             "AgentDisclosureRepository::disclosure",
@@ -1300,7 +1324,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // stamped: `paper_name_node` (as in `resolve_document_authors`).
     (
-        "ingest_authors.rs",
+        "epigraph-service/src/ingest_authors.rs",
         "retract_replaced_name_nodes",
         &["paper_name_node"],
     ),
@@ -1317,7 +1341,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `epigraph_db::create_ingest_written_edge_if_absent_conn`, `label_resolved_claim`,
     // `persist_planned_claim`; opener: `begin_ingest_tx`; authority:
     // `resolve_ingest_visibility`; stamped: `PaperRepository::licence`, read by the id the
-    // write returned on the same stamped transaction; no SQL: `spawn_ingest_embeds`. Since
+    // write returned on the same stamped transaction. Since
     // migration 246 `PaperRepository::get_or_create_stored` writes `papers` in the ingest's declared
     // scope on that stamped transaction (`begin_ingest_tx`), not on `server.pool`; since
     // backlog b995f117 it is the only write of that row on the detached path too. The one
@@ -1350,8 +1374,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `decomposes_to` edge, between ids this walk wrote or converged on, on the same stamped
     // transaction under a savepoint, so migration 407's root-attach refusal (DCR01) skips that
     // one edge; it returns the edge row it wrote or found, or `None` when refused.
+    //
+    // stamped: `PaperRepository::find_in_scope` (backlog 1b1e16a5): the `papers` row of the
+    // ingest's own declared scope, on the walk's stamped transaction before the row is written,
+    // so the viewer-threaded other-scope copy read can leave it out; it returns an id, no row.
     (
-        "ingestion.rs",
+        "epigraph-service/src/ingest_walk.rs",
         "walk_document",
         &[
             "AuthoredByRepository::record_paper_ingest",
@@ -1364,6 +1392,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
             "EdgeRepository::create_processed_by_stamp_if_absent_signed_conn",
             "EvidenceRepository::create",
+            "PaperRepository::find_in_scope",
             "PaperRepository::get_or_create_stored",
             "PaperRepository::licence",
             "ReasoningTraceRepository::create",
@@ -1380,9 +1409,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "persist_planned_claim",
             "record_source_digest",
             "resolve_ingest_visibility",
-            "spawn_ingest_embeds",
             "write_decomposition_edge",
         ],
+    ),
+    // no SQL: `spawn_ingest_embeds` queues the walk's embeddings on the host's
+    // background tasks after `walk_document` returned (backlog 15f37caf split the
+    // walk on `&Ctx` from this host-generic shell); it returns a count.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "walk_document_and_embed",
+        &["spawn_ingest_embeds"],
     ),
     // opener: `begin_ingest_tx`; authority: `resolve_ingest_visibility`; stamped:
     // `PaperRepository::planned`, the `papers` row of the ingest's own declared scope on its
@@ -1390,7 +1426,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // would reuse, never another scope's row, or the id a new row is to take (derived for a public
     // row, random for a group's copy), read-only.
     (
-        "ingestion.rs",
+        "epigraph-service/src/ingest_walk.rs",
         "preflight_write_authority",
         &[
             "PaperRepository::planned",
@@ -1398,6 +1434,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "resolve_ingest_visibility",
         ],
     ),
+    // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the clock the
+    // neighbourhood's live-edge cut is taken at; it reads no row).
+    ("graph.rs", "get_neighborhood", &["EdgeRepository::db_now"]),
     // The viewer arrives inside `UnitContext` and is destructured. write:
     // `ClaimRepository::mark_duplicate_act_attributed_conn`, on the
     // author-stamped transaction, after `cross_owner`, `member_not_owned` and
@@ -1629,13 +1668,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::resolve_claim_visibility",
         ],
     ),
-    // audit: `recall::write_recall_audit`, handed `server.scoped`: the
-    // caller's own recall event, written on a transaction stamped as the
-    // caller (`principal`), which resolves only the caller's owner group.
+    // audit: `host.audit_scoped`, the `ScopedPool` handed (inside the detached
+    // write) to `recall::write_recall_audit`: the caller's own recall event,
+    // written on a transaction stamped as the caller (`principal`), which
+    // resolves only the caller's owner group (`recall_audit_owner_group`
+    // below). Moved from `memory.rs`, where it was `server.scoped` (6c79d2df).
     (
-        "memory.rs",
+        "epigraph-service/src/recall.rs",
         "recall_post_embed",
-        &["recall::write_recall_audit"],
+        &["host.audit_scoped"],
     ),
     // write: `EvidenceRepository::create_with_source_url` (the caller's corroborating evidence
     // on the matched claim), `claim_helper::emit_verb_edge_best_effort` (its AUTHORED edge), both
@@ -1684,6 +1725,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "must_own",
         ],
     ),
+    // no SQL: `record_iri_base` reads the server's configured public base URL
+    // (the origin the export's record IRIs are minted under).
+    (
+        "prov_export.rs",
+        "export_provenance_prov_o",
+        &["record_iri_base"],
+    ),
     // untenanted: `EntityRepository::find_by_name_and_type`, `EntityRepository::get`.
     (
         "rdf.rs",
@@ -1705,16 +1753,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // stamped: `GroupMembershipRepository::visible_personal_group_conn`; resolves:
     // `Viewer::resolve`.
     (
-        "recall.rs",
+        "epigraph-service/src/recall.rs",
         "recall_audit_owner_group",
         &[
             "GroupMembershipRepository::visible_personal_group_conn",
             "Viewer::resolve",
         ],
     ),
-    // audit: `spawn_recall_audit`.
+    // audit: `spawn_recall_audit`, handed the host for its `audit_scoped()`
+    // pool and its detached runner: the caller's own recall event, written as
+    // `recall`'s is. Moved from `recall.rs` (e4437f4d).
     (
-        "recall.rs",
+        "epigraph-service/src/recall_context.rs",
         "recall_with_context_core",
         &["spawn_recall_audit", "spawn_recall_audit"],
     ),
@@ -2324,9 +2374,12 @@ fn the_per_call_scanner_sees_the_whole_tool_viewer_surface() {
     );
     for (file, f) in [
         // The ten-statement enrichment read this file was written for.
-        ("recall.rs", "fetch_batched_context"),
+        (
+            "epigraph-service/src/recall_context.rs",
+            "fetch_batched_context",
+        ),
         // A viewer resolved in the body (`Viewer::resolve`), not a parameter.
-        ("recall.rs", "recall_audit_owner_group"),
+        ("epigraph-service/src/recall.rs", "recall_audit_owner_group"),
         ("workflow_authority.rs", "stdio_workflow_authority"),
         // A viewer destructured from a struct (`let UnitContext { server,
         // viewer, .. } = *ctx;`), not a parameter.

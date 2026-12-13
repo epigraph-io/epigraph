@@ -339,6 +339,49 @@ pub async fn get_framed_belief_conn_under(
     framed_belief(conn, viewer, claim_id, frame_id, modes).await
 }
 
+/// The **viewer lens** of a claim (backlog c08ba5fa): its belief folded on
+/// read from the inputs `viewer` may read, on the frame the shared cache
+/// folds. Returns that frame and the interval; `None` when the claim has no
+/// cache-owner frame `viewer` can see (a compound, or no input but the
+/// ingest template), where the lens has nothing to fold.
+///
+/// The shared cache (`claims.belief`, `ds_combined_beliefs`) holds the fold
+/// of the inputs EVERY reader of the claim may read, so an input narrower
+/// than the claim (a co-owned edge, which a reader sees only from inside
+/// both of its groups) never reaches it. A reader inside that input's
+/// audience is owed the fold that includes it; this is that fold, computed
+/// for `viewer` and never stored:
+///
+/// * the frame is the cache's: [`MassFunctionRepository::cache_owner_frame_keeping_recorded`]
+///   resolved under `viewer`, so the recorded owner while it still holds an
+///   input, else the owner the next recompute would elect;
+/// * the fold is the framed read of [`get_framed_belief_conn_under`] on that
+///   frame with no perspective, which keeps exactly the rows whose
+///   derivation sources `viewer` can read. A viewer who reads only the
+///   inputs every reader reads folds the cache's input set (the empty frame
+///   when that set is empty), so the lens tells it nothing the shared value
+///   does not;
+/// * nothing is written: every statement is a `SELECT` on `conn`, which the
+///   caller stamps for `viewer`.
+///
+/// # Errors
+/// As [`get_framed_belief_conn_under`].
+pub async fn viewer_lensed_belief_conn(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+    modes: &BeliefModes,
+) -> Result<Option<(Uuid, BeliefInterval)>, BeliefQueryError> {
+    let Some(frame_id) =
+        MassFunctionRepository::cache_owner_frame_keeping_recorded(&mut *conn, viewer, claim_id)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let interval = framed_belief(conn, viewer, claim_id, frame_id, modes).await?;
+    Ok(Some((frame_id, interval)))
+}
+
 /// The framed path of [`get_belief_conn`]: live recomputation from stored
 /// BBAs (see [`get_framed_belief_conn_under`] for the fold it runs).
 async fn framed_belief(

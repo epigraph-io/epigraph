@@ -8,7 +8,7 @@
 //!   under another key), although the binary now resolves it once per distinct
 //!   author of a batch. The batch size is 3 so the walk spans many batches and
 //!   authors straddle batch boundaries.
-//! * the 16 claim-derived tables (17 before migration 354; a row seeded in EVERY one, each asserted
+//! * the 17 claim-derived tables (16 from migration 354 until 420; a row seeded in EVERY one, each asserted
 //!   present before the comparison): every row takes its claim's tenancy, except a
 //!   WRITER-OWNED row (kept, the claim being public) and a PINNED evidence row
 //!   (owner kept, visibility `group`): 110/114's rules, unchanged.
@@ -192,7 +192,7 @@ async fn the_set_based_backfill_matches_the_per_row_definitions(pool: PgPool) {
     .expect("pin");
     fixture::seed_reasoning_trace(&pool, claims[3], "deductive").await;
     // Two more derived tables with rows (review C8: the comparison below spans
-    // all 16, and a table with no rows proves nothing about its arm).
+    // all 17, and a table with no rows proves nothing about its arm).
     exec(
         &pool,
         &format!(
@@ -211,7 +211,7 @@ async fn the_set_based_backfill_matches_the_per_row_definitions(pool: PgPool) {
         ),
     )
     .await;
-    // Delta review DIS-D9: a row in EVERY one of the 16 derived tables, so each
+    // Delta review DIS-D9: a row in EVERY one of the 17 derived tables, so each
     // arm of 122 section 8's `derived` array is compared on at least one row
     // (a fresh database had no frame, so the mass_functions seed below used to
     // insert nothing, and 13 of the 17 tables were compared empty). Owner and
@@ -308,6 +308,10 @@ async fn the_set_based_backfill_matches_the_per_row_definitions(pool: PgPool) {
         "INSERT INTO claim_signature_revocations (claim_id, previous_signature, \
                                                   previous_content_hash, revoked_by, reason) \
          VALUES ($1, $10, $11, $12, 'equivalence probe')",
+        // Migration 420's store, in its seeded 1536 space.
+        "INSERT INTO claim_embeddings (claim_id, space_id, vector) \
+         VALUES ($1, '0d01ec9b-2228-46e1-a944-7325d8df81e0', \
+                 array_fill(0.1::real, ARRAY[1536])::vector)",
     ]
     .iter()
     .enumerate()
@@ -476,7 +480,7 @@ async fn the_set_based_backfill_matches_the_per_row_definitions(pool: PgPool) {
     assert_eq!(owner_of(live).await, human_group);
     assert_eq!(owner_of(retired).await, human_group);
 
-    // ---- derived rows: the trigger's rules, over ALL 16 claim-derived tables
+    // ---- derived rows: the trigger's rules, over ALL 17 claim-derived tables
     // (review C8: this compared three while the doc said seventeen). A
     // writer-owned row (114) and a pinned evidence row (110) are the stated
     // exceptions, checked by name below.
@@ -501,6 +505,7 @@ async fn the_set_based_backfill_matches_the_per_row_definitions(pool: PgPool) {
         ("claim_cluster_membership", "TRUE"),
         ("claim_neighborhood_membership", "TRUE"),
         ("claim_signature_revocations", "TRUE"),
+        ("claim_embeddings", "TRUE"),
     ];
     let union = DERIVED
         .iter()

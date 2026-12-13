@@ -767,6 +767,15 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "candidate_state.rs",
+        "arm_candidate_writes",
+        "No table read or write: one `set_config` of the transaction-local \
+         `epigraph.candidate_writes` setting (migration 417, backlog d24e7189), which makes \
+         the transaction's later claim and edge INSERTs candidates. It returns no row, and \
+         it only weakens a write the caller's own viewer already bounds, so there is no \
+         audience for a viewer to bound.",
+    ),
+    (
         "edge.rs",
         "reaches_in_force_conn",
         "READ of `edges` only, returning one boolean: whether one node reaches another along \
@@ -4321,6 +4330,16 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "create_with_source_url",
         "INSERT INTO `evidence`: the body of `evidence.rs::create` above, moved verbatim (the `query!` text is unchanged; only the `source_url` bind is now a parameter) so a caller can store a URL the evidence type has no slot for (MCP `empirical`, backlog 43ab8c73) and the combine step can key same-source re-observations on it (backlog 4c42c0bf). `create` delegates to it. Same argument as `create`: a write authorized by the table's `WITH CHECK` on the stamped connection, not an in-query predicate.",
     ),
+    // Backlog c7b9d39f / 74c48eb9: the edge reads that report `retired` judge
+    // `valid_to` on the database clock, as `EDGE_IN_FORCE` does.
+    (
+        "edge.rs",
+        "db_now",
+        "ONE statement, `SELECT now()`: it reads NO table, so there is no tenancy to filter. It \
+         returns the database clock so `get_neighborhood` and `patch_edge` judge an edge's \
+         `valid_to` against the same clock `EDGE_IN_FORCE` and the BBA withdrawal compare it \
+         with, on the read connection or the patch's own transaction.",
+    ),
     (
         "edge.rs",
         "create",
@@ -4350,6 +4369,17 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          live admin evicts, never the last admin) runs under the roster lock inside the definer, \
          and `community_members` carries no RLS and no tenancy columns to filter. Pinned as \
          `epigraph_app` by `community_membership_integrity.rs`.",
+    ),
+    (
+        "community.rs",
+        "member_perspective_ids",
+        "ONE statement, `SELECT perspective_id FROM community_members WHERE community_id = $1`. \
+         `community_members` carries no RLS and no tenancy columns to filter (see `remove_member` \
+         above), and the ids returned are keys only: the one claim-data read they feed, \
+         `MassFunctionRepository::get_for_claim_frame_perspectives`, takes the viewer and \
+         splices it. Generic so a widening act (`epigraph_engine::scoped_belief`, backlog \
+         4d8df0cf) reads the members on its own stamped transaction, after \
+         `CommunityRepository::get_by_id` has gated the community on the caller's viewer.",
     ),
     (
         "recall_event.rs",

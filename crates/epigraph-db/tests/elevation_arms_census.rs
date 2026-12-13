@@ -30,6 +30,9 @@ const ARMED_READ_WRITE: &[(&str, &str)] = &[
     ("agents", "T-AGENT"),
     ("challenges", "T-DER"),
     ("claim_cluster_membership", "T-DER"),
+    // T-DER (migration 420, backlog 19eebcc5): a claim's per-space vectors
+    // carry its tenancy, with 126's T-DER policy block.
+    ("claim_embeddings", "T-DER"),
     ("claim_clusters", "T-DER"),
     ("claim_frames", "T-DER"),
     ("claim_neighborhood_membership", "T-DER"),
@@ -103,6 +106,7 @@ const ARMED_AFTER_126: &[&str] = &[
     "behavioral_executions",
     "papers",
     "submit_idempotency_records",
+    "claim_embeddings",
 ];
 
 /// No elevated policy, each for a reason. None grants the application a write
@@ -719,6 +723,16 @@ async fn disarm(conn: &mut sqlx::PgConnection) {
 /// 370 re-states two of 354's bodies, so its undo runs first; the later
 /// re-statements' undos run before that, newest first.
 async fn restore_126_tables(pool: &PgPool) {
+    // 420 re-states 405's propagation (the vector store in its derived
+    // list), whose body 405's undo checks, so its undo runs first.
+    let undo_420 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/420-undo.sql"),
+    )
+    .expect("420-undo.sql");
+    sqlx::raw_sql(&undo_420)
+        .execute(pool)
+        .await
+        .expect("the 420 undo applies at head");
     // 413 re-states publicize again (the source-owned edge rule) and is the
     // newest, so its undo runs before 406's.
     let undo_413 = std::fs::read_to_string(
@@ -795,11 +809,13 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
         .into_iter()
         .filter(|(t, _)| !t.starts_with("harvester_"))
         .collect();
+    // `restore_126_tables` runs 420's undo first, which drops
+    // `claim_embeddings` with its policies; the rest of head's census holds.
     assert_eq!(
         before,
         expected()
             .into_iter()
-            .filter(|(_, s)| !s.is_empty())
+            .filter(|(t, s)| !s.is_empty() && t != "claim_embeddings")
             .collect()
     );
 }

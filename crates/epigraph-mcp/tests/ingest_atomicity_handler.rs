@@ -98,6 +98,7 @@ async fn inline(
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -182,6 +183,7 @@ async fn both_ingest_handlers_return_the_atomicity_warning(pool: PgPool) {
                 visibility: Some("public".to_string()),
                 group_id: None,
                 workflow_id: None,
+                refuse_other_scope_copy: None,
             },
             None,
         )

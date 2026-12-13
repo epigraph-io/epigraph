@@ -32,6 +32,7 @@ fn unit_pgvec_1536() -> String {
 
 fn report(workflow_id: Uuid, success: bool) -> ReportWorkflowOutcomeParams {
     ReportWorkflowOutcomeParams {
+        metrics: None,
         idempotency_key: None,
         workflow_id: workflow_id.to_string(),
         success,

@@ -358,6 +358,22 @@ impl Ctx {
         self.agent_id().await
     }
 
+    /// The key a write path signs its edges with: this context's signer and
+    /// the agent it signs as ([`Self::signer_agent_id`]), which the edge
+    /// writer stamps on every row it signs.
+    ///
+    /// # Errors
+    ///
+    /// Propagates whatever [`Self::signer_agent_id`] returns.
+    pub async fn edge_signing_key(
+        &self,
+    ) -> Result<epigraph_db::repos::EdgeSigningKey<'_>, ServiceError> {
+        Ok(epigraph_db::repos::EdgeSigningKey {
+            signer: &self.signer,
+            signer_id: self.signer_agent_id().await?,
+        })
+    }
+
     /// Ensure agent exists in DB, return cached ID.
     ///
     /// # Tenancy (PR-09)
@@ -593,9 +609,9 @@ impl Ctx {
 ///
 /// Because the MCP server's `McpEmbedder` is the third caller and is not the
 /// server: it holds its own `ScopedPool` (declared via
-/// `McpEmbedder::with_scoped_pool`) and is cloned into detached background tasks
-/// where no server reference survives — `tools/ingestion.rs`'s embed queue is
-/// `tokio::spawn`ed with `Arc::clone(&server.embedder)` alone. Parameterising
+/// `McpEmbedder::with_scoped_pool`) and stores from detached background tasks —
+/// the document walk's embed queue ([`crate::ingest`]) runs on a clone of its
+/// host, and the MCP server's host answers it from that embedder. Parameterising
 /// here is what lets all three write paths share ONE refusal triple instead of a
 /// second copy that resolved a viewer and skipped the empty-writable check.
 ///

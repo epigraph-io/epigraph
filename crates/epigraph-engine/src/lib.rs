@@ -97,6 +97,7 @@ pub mod belief_query;
 pub mod belief_view;
 pub mod bp;
 pub mod calibration;
+pub mod candidate_review;
 pub mod cdst_bp;
 pub mod cdst_sheaf;
 pub mod classifier;
@@ -141,6 +142,7 @@ pub mod triple_extractor;
 pub mod uncertainty;
 pub mod visibility_act;
 pub mod voi;
+pub mod workflow_cohort;
 pub mod workflow_promotion;
 
 #[allow(deprecated)]

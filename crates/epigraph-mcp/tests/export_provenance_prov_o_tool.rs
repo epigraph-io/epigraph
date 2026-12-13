@@ -22,7 +22,16 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// The public base the test server mints record IRIs under.
+const BASE: &str = "https://graph.test.example";
+
 async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    app_role_server_without_base(pool)
+        .await
+        .with_public_base_url(Some(format!("{BASE}/")))
+}
+
+async fn app_role_server_without_base(pool: &PgPool) -> EpiGraphMcpFull {
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -301,4 +310,37 @@ async fn content_is_clipped_per_entity_and_flagged(pool: PgPool) {
     let doc = export(&server, &pool, member, root).await.expect("export");
     assert_eq!(doc["entities"][0]["content"], long);
     assert!(doc["entities"][0].get("content_truncated").is_none());
+}
+
+/// Backlog fd501d58: the export's context declares its record prefixes under
+/// the server's public base, so `claim:<uuid>` names `<base>/r/claim/<uuid>`;
+/// a server with no public base refuses rather than inventing an origin.
+#[sqlx::test(migrations = "../../migrations")]
+async fn record_iris_are_minted_under_the_public_base(pool: PgPool) {
+    let g = seed(&pool).await;
+
+    let doc = export(&app_role_server(&pool).await, &pool, g.member, g.root)
+        .await
+        .expect("the member exports");
+    let ctx = doc["@context"]
+        .as_object()
+        .unwrap_or_else(|| panic!("an inline context, not a remote load: {}", doc["@context"]));
+    assert_eq!(ctx["claim"], format!("{BASE}/r/claim/"));
+    assert_eq!(ctx["edge"], format!("{BASE}/r/edge/"));
+    assert_eq!(ctx["agent"], format!("{BASE}/r/agent/"));
+    assert_eq!(ctx["prov"], "http://www.w3.org/ns/prov#");
+    assert_eq!(doc["root_claim"], format!("claim:{}", g.root));
+
+    let err = export(
+        &app_role_server_without_base(&pool).await,
+        &pool,
+        g.member,
+        g.root,
+    )
+    .await
+    .expect_err("no public base, no record IRIs");
+    assert!(
+        err.message.contains("EPIGRAPH_PUBLIC_BASE_URL"),
+        "the refusal names the missing setting: {err:?}"
+    );
 }
