@@ -396,13 +396,17 @@ struct ViewerFn {
 // `ingest.rs`: `tools::ingestion`'s twin cores (backlog 22c9321e);
 // `claims_read.rs` and `key_binding.rs`: `tools::claims`' twin cores and the
 // signature binder `verify_claim_report` runs, and `alternative_sets.rs`:
-// `tools::alternative_sets`' core (backlog 36c354e5).
+// `tools::alternative_sets`' core (backlog 36c354e5); `ingest_walk.rs` and
+// `ingest_authors.rs`: `tools::ingestion`'s document walk and its author
+// resolution (backlog 15f37caf).
 const MOVED_TOOL_MODULES: &[&str] = &[
     "ds_auto.rs",
     "ingest.rs",
     "claims_read.rs",
     "key_binding.rs",
     "alternative_sets.rs",
+    "ingest_walk.rs",
+    "ingest_authors.rs",
 ];
 
 fn moved_tool_files() -> Vec<(String, String)> {
@@ -740,7 +744,10 @@ use viewer_calls::{Measured, Population, Surface};
 
 /// The MCP tools' database handles, for the per-call scanner.
 const TOOLS: Surface = Surface {
-    state_types: &["EpiGraphMcpFull"],
+    // `Ctx` and an `IngestHost`: the service context the moved modules run
+    // on, and the document walk's host (backlog 15f37caf), which hand the
+    // pools on as the server does.
+    state_types: &["EpiGraphMcpFull", "Ctx", "IngestHost"],
     // `scoped` is the server's `ScopedPool`: it runs nothing without a viewer
     // or a maintenance lease, but a helper handed it can resolve another
     // principal's viewer (`write_recall_audit`), so a call handed it is a
@@ -1267,7 +1274,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // authority: `check_explicit_author_ids`.
     (
-        "ingest_authors.rs",
+        "epigraph-service/src/ingest_authors.rs",
         "preflight_document_authors",
         &["check_explicit_author_ids"],
     ),
@@ -1284,7 +1291,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // walk's stamped transaction since 405; the public node by key, a group's by its
     // scoped key, or the public node a pre-405 non-public ingest of this paper credits).
     (
-        "ingest_authors.rs",
+        "epigraph-service/src/ingest_authors.rs",
         "resolve_document_authors",
         &[
             "AgentDisclosureRepository::disclosure",
@@ -1300,7 +1307,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // stamped: `paper_name_node` (as in `resolve_document_authors`).
     (
-        "ingest_authors.rs",
+        "epigraph-service/src/ingest_authors.rs",
         "retract_replaced_name_nodes",
         &["paper_name_node"],
     ),
@@ -1317,7 +1324,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `epigraph_db::create_ingest_written_edge_if_absent_conn`, `label_resolved_claim`,
     // `persist_planned_claim`; opener: `begin_ingest_tx`; authority:
     // `resolve_ingest_visibility`; stamped: `PaperRepository::licence`, read by the id the
-    // write returned on the same stamped transaction; no SQL: `spawn_ingest_embeds`. Since
+    // write returned on the same stamped transaction. Since
     // migration 246 `PaperRepository::get_or_create_stored` writes `papers` in the ingest's declared
     // scope on that stamped transaction (`begin_ingest_tx`), not on `server.pool`; since
     // backlog b995f117 it is the only write of that row on the detached path too. The one
@@ -1355,7 +1362,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // ingest's own declared scope, on the walk's stamped transaction before the row is written,
     // so the viewer-threaded other-scope copy read can leave it out; it returns an id, no row.
     (
-        "ingestion.rs",
+        "epigraph-service/src/ingest_walk.rs",
         "walk_document",
         &[
             "AuthoredByRepository::record_paper_ingest",
@@ -1385,9 +1392,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "persist_planned_claim",
             "record_source_digest",
             "resolve_ingest_visibility",
-            "spawn_ingest_embeds",
             "write_decomposition_edge",
         ],
+    ),
+    // no SQL: `spawn_ingest_embeds` queues the walk's embeddings on the host's
+    // background tasks after `walk_document` returned (backlog 15f37caf split the
+    // walk on `&Ctx` from this host-generic shell); it returns a count.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "walk_document_and_embed",
+        &["spawn_ingest_embeds"],
     ),
     // opener: `begin_ingest_tx`; authority: `resolve_ingest_visibility`; stamped:
     // `PaperRepository::planned`, the `papers` row of the ingest's own declared scope on its
@@ -1395,7 +1409,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // would reuse, never another scope's row, or the id a new row is to take (derived for a public
     // row, random for a group's copy), read-only.
     (
-        "ingestion.rs",
+        "epigraph-service/src/ingest_walk.rs",
         "preflight_write_authority",
         &[
             "PaperRepository::planned",

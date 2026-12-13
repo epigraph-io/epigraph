@@ -725,12 +725,12 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     // The one document walk (the full and the spine ingests, backlog
-    // 3716a30b): its two unmarked edge writes (an unmapped plan edge and the
+    // 3716a30b; in the service crate since 15f37caf): its two unmarked edge writes (an unmapped plan edge and the
     // processed_by stamp), plus the ingest record after the paper's asserts
     // edge on the created and on the converged branch. The marked edges go
     // through `create_ingest_written_edge_if_absent_conn`.
     site(
-        "crates/epigraph-mcp/src/tools/ingestion.rs",
+        "crates/epigraph-service/src/ingest_walk.rs",
         "walk_document",
         4,
         Signed,
@@ -739,7 +739,7 @@ const REGISTER: &[Site] = &[
     // savepoint so a root-attach refusal (DCR01) skips that one edge; signed
     // with the walk's key at INSERT.
     site(
-        "crates/epigraph-mcp/src/tools/ingestion.rs",
+        "crates/epigraph-service/src/ingest_walk.rs",
         "write_decomposition_edge",
         1,
         Signed,

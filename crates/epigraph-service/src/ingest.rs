@@ -6,8 +6,11 @@
 //! `tools::ingestion` and `types`, which re-export them, so the two surfaces
 //! share one implementation and the API reaches it without the MCP crate.
 //!
-//! The document walkers (`ingest_document`, `ingest_document_inline`, the
-//! spine) stay in the MCP crate.
+//! The document walk behind `ingest_document`, `ingest_document_inline`, the
+//! spine and the operator `ingest-document` CLI moved here too (backlog
+//! 15f37caf): `ingest_walk.rs`, with the author resolution it runs in
+//! `ingest_authors.rs`. A front end runs it on a [`crate::Ctx`] through an
+//! [`IngestHost`]; the MCP crate keeps thin wrappers that answer as tool results.
 
 use epigraph_db::PaperRepository;
 use epigraph_ingest::document::schema::{
@@ -21,6 +24,22 @@ use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::errors::{db_fault, ServiceError};
+
+#[path = "ingest_authors.rs"]
+pub mod authors;
+#[path = "ingest_walk.rs"]
+mod walk;
+
+pub use walk::{
+    do_ingest_document, do_ingest_document_in_workflow, do_ingest_document_reporting,
+    do_ingest_document_spine, ingest_claim_labels, ingest_document_walk, is_synthetic_key,
+    literature_evidence_body, preflight_write_authority, refuse_bad_author_ids,
+    refuse_lineage_relationships, refuse_out_of_range_confidences,
+    refuse_unresolved_relationship_paths, resolve_doi, spine_walk, unreadable_workflow,
+    AuthorCandidate, IngestAuthorReport, IngestDocumentResponse, IngestDocumentSpineResponse,
+    IngestHost, IngestLevels, IngestTenancy, RefusedRootAttach, ReplacedAuthor,
+    SourceDigestMismatch,
+};
 
 // ────────────────────────────────────────────────────────────────────────────
 // structure_source: raw markdown/plaintext to a verbatim DocumentExtraction

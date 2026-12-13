@@ -78,9 +78,9 @@
 //! * **Document ingest orchestration belongs HERE.** The walk that executes a
 //!   document plan (full and spine levels) and the DS auto-wiring it runs
 //!   ([`ds_auto`], already here) are shared by the MCP tools and the operator
-//!   CLI. The walk itself is still in `epigraph-mcp`'s `tools::ingestion`
-//!   until it moves here on [`Ctx`] (backlog 15f37caf); a change to it should
-//!   not deepen its dependence on the MCP server object.
+//!   CLI. The walk itself is [`ingest`]'s, on [`Ctx`] (backlog 15f37caf):
+//!   its host ([`ingest::IngestHost`]) supplies only the embedder and the
+//!   background tasks, and the MCP tools and the CLI are thin wrappers over it.
 //! * **Workflow plans belong to `epigraph-ingest-executor`**, which owns
 //!   their persistence (`execute_workflow_ingest_plan`, `add_step`,
 //!   `delete_step`). This crate does not re-implement it.

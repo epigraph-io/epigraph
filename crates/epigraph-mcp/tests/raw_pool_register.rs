@@ -363,7 +363,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ),
     // ── epigraph-mcp: tables without row security ────────────────────────
     (
-        "epigraph-mcp/src/tools/ingestion.rs",
+        "epigraph-service/src/ingest_walk.rs",
         "resolve_ingest_visibility",
         1,
         DEFINER_RESOLUTION,
@@ -400,7 +400,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         REGISTERED_WRITE,
     ),
     (
-        "epigraph-mcp/src/tools/ingestion.rs",
+        "epigraph-service/src/ingest_walk.rs",
         "begin_ingest_tx",
         1,
         REGISTERED_WRITE,

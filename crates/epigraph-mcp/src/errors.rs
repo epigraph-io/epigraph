@@ -213,7 +213,7 @@ pub fn unit_interval(name: &str, v: f64) -> Result<f64, McpError> {
 
 /// The message every redacted [`internal_error`] carries in place of the
 /// error it was given.
-pub const INTERNAL_ERROR_MESSAGE: &str = "internal error; the detail is in the server log";
+pub const INTERNAL_ERROR_MESSAGE: &str = epigraph_service::errors::INTERNAL_ERROR_MESSAGE;
 
 /// A server fault whose detail stays on the server.
 ///
@@ -843,6 +843,8 @@ pub fn to_service(e: &McpError) -> ServiceError {
 ///   by [`crate::claim_helper::visibility_caller_error`] (a repository refusal
 ///   keeps its text and class, a row the caller cannot see answers as missing,
 ///   and everything else takes [`db_caller_error`]).
+/// * [`ServiceError::Write`]: [`db_caller_error`], as when the call site
+///   mapped the write's error itself.
 /// * [`ServiceError::Fault`]: [`internal_error`] on the typed cause, so a coded
 ///   refusal is forwarded as written and anything else is redacted, exactly
 ///   as when the call site mapped the error itself.
@@ -858,6 +860,7 @@ pub fn from_service(e: ServiceError) -> McpError {
         ServiceError::Internal(m) => internal_error_text(m),
         ServiceError::InternalLogged { message, cause } => internal_error_logged(message, cause),
         ServiceError::Repository(e) => crate::claim_helper::visibility_caller_error(e),
+        ServiceError::Write(e) => db_caller_error(e),
         ServiceError::Fault(epigraph_service::errors::Fault::Db(e)) => internal_error(e),
         ServiceError::Fault(epigraph_service::errors::Fault::Sqlx(e)) => internal_error(e),
     }
