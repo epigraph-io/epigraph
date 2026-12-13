@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::errors::{db_fault, ServiceError};
 
 #[path = "ingest_authors.rs"]
-pub mod authors;
+pub(crate) mod authors;
 #[path = "ingest_walk.rs"]
 mod walk;
 
