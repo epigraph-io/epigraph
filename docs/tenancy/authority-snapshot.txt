@@ -552,6 +552,7 @@ table | provenance_log | owner=<migrator> | rls=false | force_rls=false
 table | reasoning_traces | owner=<migrator> | rls=true | force_rls=true
 table | recall_events | owner=<migrator> | rls=true | force_rls=true
 table | refresh_tokens | owner=<migrator> | rls=false | force_rls=false
+table | relation_registry | owner=<migrator> | rls=false | force_rls=false
 table | revoked_access_tokens | owner=<migrator> | rls=false | force_rls=false
 table | rls_canary | owner=<migrator> | rls=true | force_rls=true
 table | role_agents | owner=<migrator> | rls=true | force_rls=true
@@ -1724,6 +1725,7 @@ grant | table | recall_events | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | recall_events | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | refresh_tokens | epigraph_app | INSERT
 grant | table | refresh_tokens | epigraph_maintenance | INSERT,SELECT,UPDATE
+grant | table | relation_registry | epigraph_app | SELECT
 grant | table | revoked_access_tokens | epigraph_app | SELECT
 grant | table | revoked_access_tokens | epigraph_maintenance | DELETE,INSERT,SELECT
 grant | table | rls_canary | epigraph_app | DELETE,INSERT,SELECT,UPDATE
