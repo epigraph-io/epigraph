@@ -112,6 +112,11 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
         "src/bin/experiment.rs",
     ),
     (
+        "export_provenance",
+        Some(env!("CARGO_BIN_EXE_export_provenance")),
+        "src/bin/export_provenance.rs",
+    ),
+    (
         "hypothesis",
         Some(env!("CARGO_BIN_EXE_hypothesis")),
         "src/bin/hypothesis.rs",

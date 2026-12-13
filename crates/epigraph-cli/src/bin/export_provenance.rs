@@ -86,7 +86,12 @@ struct Cli {
 
     /// Public base URL of this instance; record IRIs are
     /// `<base>/r/<kind>/<uuid>`.
-    #[arg(long, env = "EPIGRAPH_PUBLIC_BASE_URL", value_parser = RecordIriBase::parse)]
+    #[arg(
+        long,
+        env = "EPIGRAPH_PUBLIC_BASE_URL",
+        hide_env_values = true,
+        value_parser = RecordIriBase::parse
+    )]
     iri_base: RecordIriBase,
 }
 
