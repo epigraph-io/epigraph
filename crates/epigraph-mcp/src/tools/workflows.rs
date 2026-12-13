@@ -72,6 +72,22 @@ pub async fn get_workflow_executions(
     } else {
         None
     };
+    // Backlog 4a338576: the hierarchical outcome reports rolled up by
+    // run_label, with each label's metric distributions, on the same read.
+    let run_label_summary = if params.group_by_run_label.unwrap_or(false) {
+        Some(
+            epigraph_db::WorkflowRepository::run_label_summary(
+                &mut read,
+                viewer,
+                workflow_id,
+                window_days,
+            )
+            .await
+            .map_err(internal_error)?,
+        )
+    } else {
+        None
+    };
     read.commit().await.map_err(internal_error)?;
 
     let returned = rows.len();
@@ -111,6 +127,14 @@ pub async fn get_workflow_executions(
             "reasons": summary,
         });
     }
+    if let Some(labels) = run_label_summary {
+        response["run_label_summary"] = serde_json::json!({
+            "window_days": window_days,
+            "source": "workflow_outcome_reports",
+            "promotion_basis": PROMOTION_BASIS,
+            "labels": labels,
+        });
+    }
     success_json(&response)
 }
 
@@ -129,6 +153,109 @@ pub async fn evaluate_workflow_promotion(
     let window = params.window.unwrap_or(50).clamp(1, 500);
     let assessment = assess_workflow_promotion(server, viewer, variant_id, window).await?;
     success_json(&assessment.to_json())
+}
+
+/// The longest run label `compare_workflow_cohorts` accepts, in bytes.
+const COHORT_RUN_LABEL_MAX_BYTES: usize = 1024;
+
+/// Compare two run_label cohorts of one hierarchical workflow (backlog
+/// 4a338576): is the candidate's success rate non-inferior to the
+/// baseline's (Wilson bounds against a margin), and, with `metric`, is its
+/// mean cost lower (a seeded bootstrap CI of the mean difference). See
+/// `epigraph_engine::workflow_cohort` for the rules.
+///
+/// Each cohort is its `window` most recent reports that COUNT TOWARD
+/// PROMOTION (migration 363): an outsider's runs are in neither cohort.
+/// Both reads run as the CALLER on one stamped read, so a workflow the caller
+/// cannot read yields two empty cohorts, exactly like an unknown id.
+/// Advisory: it returns a verdict and changes nothing.
+pub async fn compare_workflow_cohorts(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: CompareWorkflowCohortsParams,
+) -> Result<CallToolResult, McpError> {
+    use epigraph_engine::workflow_cohort::{
+        compare_cohorts, CohortConfig, CohortRun, DEFAULT_COHORT_SEED,
+    };
+
+    let workflow_id = parse_uuid(params.workflow_id.trim())?;
+    let baseline = params.baseline_run_label.as_str();
+    let candidate = params.candidate_run_label.as_str();
+    for (field, label) in [
+        ("baseline_run_label", baseline),
+        ("candidate_run_label", candidate),
+    ] {
+        if label.trim().is_empty() || label.len() > COHORT_RUN_LABEL_MAX_BYTES {
+            return Err(invalid_params(format!(
+                "{field} must be a non-empty run_label of at most \
+                 {COHORT_RUN_LABEL_MAX_BYTES} bytes"
+            )));
+        }
+    }
+    if baseline == candidate {
+        return Err(invalid_params(
+            "baseline_run_label and candidate_run_label must differ",
+        ));
+    }
+    let metric = params.metric.as_deref();
+    if let Some(m) = metric {
+        if !epigraph_db::repos::workflow::is_outcome_metric_name(m) {
+            return Err(invalid_params(
+                "metric must match ^[a-z][a-z0-9_]{0,47}$, as in report_hierarchical_outcome's metrics",
+            ));
+        }
+    }
+    let margin = params.margin.unwrap_or(0.05);
+    if !(margin.is_finite() && margin > 0.0 && margin <= 0.5) {
+        return Err(invalid_params("margin must be in (0, 0.5]"));
+    }
+    let window = params.window.unwrap_or(50).clamp(1, 500);
+    let iterations = params
+        .bootstrap_iterations
+        .unwrap_or(2000)
+        .clamp(200, 10_000);
+    let seed = params.seed.unwrap_or(DEFAULT_COHORT_SEED);
+
+    let mut read = server.read_as(viewer, "compare_workflow_cohorts").await?;
+    let mut cohorts = Vec::with_capacity(2);
+    for label in [baseline, candidate] {
+        let rows =
+            WorkflowRepository::cohort_runs(&mut *read, viewer, workflow_id, label, metric, window)
+                .await
+                .map_err(internal_error)?;
+        cohorts.push(
+            rows.into_iter()
+                .map(|r| CohortRun {
+                    success: r.success,
+                    metric: r.metric,
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    read.commit().await.map_err(internal_error)?;
+
+    let config = CohortConfig {
+        margin,
+        // Clamped to 200..=10_000 above, so the conversion cannot fail.
+        bootstrap_iterations: usize::try_from(iterations).unwrap_or(2000),
+        seed,
+        ..CohortConfig::default()
+    };
+    let comparison = compare_cohorts(&cohorts[0], &cohorts[1], metric.is_some(), &config);
+    success_json(&serde_json::json!({
+        "workflow_id": workflow_id,
+        "baseline_run_label": baseline,
+        "candidate_run_label": candidate,
+        "metric": metric,
+        "window": window,
+        "margin": margin,
+        "min_runs": config.min_runs,
+        "bootstrap_iterations": config.bootstrap_iterations,
+        "seed": seed,
+        "cohort_source": "workflow_outcome_reports (counts_for_promotion)",
+        "promotion_basis": PROMOTION_BASIS,
+        "comparison": comparison,
+    }))
 }
 
 /// One workflow variant's promotion assessment: its parent (if any), both
@@ -1361,6 +1488,7 @@ pub async fn report_workflow_outcome(
             crate::tools::workflow_hierarchical::OutcomeReportMeta {
                 outcome_details: &params.outcome_details,
                 idempotency_key: params.idempotency_key.as_deref(),
+                metrics: params.metrics.as_ref(),
             },
         )
         .await;
@@ -1373,6 +1501,15 @@ pub async fn report_workflow_outcome(
         return Err(invalid_params(format!(
             "workflow {workflow_id} is not a workflows-table id you can read; \
              `idempotency_key` is supported for workflows-table ids only"
+        )));
+    }
+    // Per-run metrics live on the hierarchical report row (migration 418); a
+    // flat claim has none, so refuse them rather than drop them (backlog
+    // 4a338576). Before any write, like the key refusal above.
+    if params.metrics.is_some() {
+        return Err(invalid_params(format!(
+            "workflow {workflow_id} is not a workflows-table id you can read; \
+             `metrics` is supported for workflows-table ids only"
         )));
     }
 

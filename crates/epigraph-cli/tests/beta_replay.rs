@@ -463,6 +463,7 @@ async fn workflow_outcome_rows_are_reported_and_excludable_apart(pool: PgPool) {
         &server,
         &viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             workflow_id: claim.to_string(),
             success: true,
             execution_log: vec![StepExecution {

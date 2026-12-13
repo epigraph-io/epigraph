@@ -78,7 +78,7 @@ use std::path::{Path, PathBuf};
 ///   `workflows.rs` — 5 production).** Each re-reads a scalar of a row the
 ///   caller just wrote, or probes existence by id. Not content reads.
 /// * **Test modules (`workflow_ingest.rs` 11, `novelty_gate.rs` 2,
-///   `workflow_hierarchical.rs` 17).** Fixture assertions inside
+///   `workflow_hierarchical.rs` 18).** Fixture assertions inside
 ///   `#[cfg(test)] mod tests`. Counted so the total means something.
 const EXPECTED_INLINE_SQL: &[(&str, usize, usize)] = &[
     ("ds.rs", 1, 0),
@@ -118,7 +118,9 @@ const EXPECTED_INLINE_SQL: &[(&str, usize, usize)] = &[
     // moved to `WorkflowRepository::record_hierarchical_outcome`.
     // Test sites 14 -> 17 (backlog 9928b61f): the report-row read-back, and
     // the idempotency race test's holder lock and lock-wait poll. Fixture SQL.
-    ("workflow_hierarchical.rs", 0, 17),
+    // 17 -> 18 (backlog 4a338576): the read-back of a report's stored
+    // `metrics`. Fixture SQL.
+    ("workflow_hierarchical.rs", 0, 18),
     // 10 -> 11 (backlog 4cbd4192, merged by the 2026-11-27 staging run): the
     // test module gained one fixture read-back, `goal_embedding IS NOT NULL`,
     // asserting that a server with no `ScopedPool` stores no goal embedding.

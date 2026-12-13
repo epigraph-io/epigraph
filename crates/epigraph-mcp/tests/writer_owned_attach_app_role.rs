@@ -546,6 +546,7 @@ async fn report_workflow_outcome_on_a_world_workflow_claim_leaves_its_truth_alon
         &server,
         &viewer,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             idempotency_key: None,
             workflow_id: wf.to_string(),
             success: true,
@@ -583,6 +584,7 @@ async fn report_workflow_outcome_on_a_world_workflow_claim_leaves_its_truth_alon
 /// A clean successful outcome report, as the two seed cases below send it.
 fn clean_outcome(wf: Uuid) -> ReportWorkflowOutcomeParams {
     ReportWorkflowOutcomeParams {
+        metrics: None,
         idempotency_key: None,
         workflow_id: wf.to_string(),
         success: true,

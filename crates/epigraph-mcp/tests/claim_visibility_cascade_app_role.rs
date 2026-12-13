@@ -1482,6 +1482,7 @@ async fn publicize_replaces_a_workflow_truth_value_copied_from_an_outcome_left_b
         &s.server,
         &viewer(&pool, eve).await,
         ReportWorkflowOutcomeParams {
+            metrics: None,
             workflow_id: c.to_string(),
             success: false,
             execution_log: vec![StepExecution {

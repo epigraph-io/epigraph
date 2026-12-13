@@ -1403,10 +1403,16 @@ pub struct GetWorkflowExecutionsParams {
     pub include_deviation_summary: Option<bool>,
 
     #[schemars(
-        description = "Window for deviation_summary, in days back from now (default 30, clamped to 1-365)."
+        description = "Window for deviation_summary and run_label_summary, in days back from now (default 30, clamped to 1-365)."
     )]
     #[serde(default)]
     pub window_days: Option<i32>,
+
+    #[schemars(
+        description = "Also return `run_label_summary`: this workflow's hierarchical outcome reports over the last `window_days` days grouped by run_label (most-run first, at most 50), each with runs, successes, success_rate, counted_runs and, per reported metric, n, mean, p50, p90 and per_successful_run (the metric's total over the label's runs that reported it, divided by the label's successes; it understates cost when n < runs). Counts outcome reports, one per run, unlike `executions`, which are step rows. Self-reported and advisory. Default false."
+    )]
+    #[serde(default)]
+    pub group_by_run_label: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1420,6 +1426,41 @@ pub struct EvaluateWorkflowPromotionParams {
         description = "Execution window compared on each side, newest first (default 50, max 500)"
     )]
     pub window: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CompareWorkflowCohortsParams {
+    #[schemars(description = "UUID of the hierarchical workflow (workflows-table id)")]
+    pub workflow_id: String,
+
+    #[schemars(
+        description = "run_label of the baseline cohort, as passed to report_hierarchical_outcome"
+    )]
+    pub baseline_run_label: String,
+
+    #[schemars(description = "run_label of the candidate cohort; must differ from the baseline")]
+    pub candidate_run_label: String,
+
+    #[schemars(
+        description = "Optional metric name (as reported in metrics, e.g. weighted_tokens) whose mean is compared with a bootstrap CI; lower is cheaper. Omit to compare success only."
+    )]
+    pub metric: Option<String>,
+
+    #[schemars(
+        description = "Non-inferiority margin on the success rate (default 0.05, in (0, 0.5])"
+    )]
+    pub margin: Option<f64>,
+
+    #[schemars(description = "Most recent counted runs per cohort (default 50, max 500)")]
+    pub window: Option<i64>,
+
+    #[schemars(description = "Bootstrap resamples for the cost CI (default 2000, 200..10000)")]
+    pub bootstrap_iterations: Option<i64>,
+
+    #[schemars(
+        description = "Bootstrap seed; the same inputs and seed give the same interval (default fixed)"
+    )]
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -1467,6 +1508,12 @@ pub struct ReportWorkflowOutcomeParams {
     )]
     #[serde(default)]
     pub idempotency_key: Option<String>,
+
+    #[schemars(
+        description = "Optional per-run numeric metrics, for a workflows-table id only, bounded as on report_hierarchical_outcome (e.g. {\"weighted_tokens\": 81234, \"wall_s\": 412.5}). Refused for a legacy flat workflow claim, which has no report row to store them on."
+    )]
+    #[serde(default)]
+    pub metrics: Option<std::collections::BTreeMap<String, f64>>,
 
     #[schemars(
         description = "Execution quality 0.0-1.0 (default: 1.0 if success, 0.0 if failure)"
@@ -1640,6 +1687,12 @@ pub struct ReportHierarchicalOutcomeParams {
     )]
     #[serde(default)]
     pub run_label: Option<String>,
+
+    #[schemars(
+        description = "Optional per-run numeric metrics, a flat object of at most 16 non-negative finite numbers (at most 1e12) keyed by ^[a-z][a-z0-9_]{0,47}$, e.g. {\"weighted_tokens\": 81234, \"wall_s\": 412.5, \"turns\": 37}. Stored on the report's row with its tenancy; get_workflow_executions (group_by_run_label) and compare_workflow_cohorts compare them per run_label. Lower is read as cheaper."
+    )]
+    #[serde(default)]
+    pub metrics: Option<std::collections::BTreeMap<String, f64>>,
 
     #[schemars(
         description = "Your specific goal for this run, stored on each behavioral_executions row (default 'hierarchical'). A non-blank goal is embedded onto every step row (best-effort), so the run feeds find_workflow's behavioral affinity for this workflow; the 'hierarchical' default is not embedded."

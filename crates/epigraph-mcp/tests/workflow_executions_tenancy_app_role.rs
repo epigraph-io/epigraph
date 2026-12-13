@@ -170,6 +170,7 @@ async fn executions(server: &EpiGraphMcpFull, viewer: &Viewer, wf: Uuid) -> serd
             GetWorkflowExecutionsParams {
                 include_deviation_summary: None,
                 window_days: None,
+                group_by_run_label: None,
                 workflow_id: wf.to_string(),
                 limit: Some(100),
             },
@@ -484,6 +485,7 @@ async fn the_deviation_summary_is_read_as_the_caller(pool: PgPool) {
                 GetWorkflowExecutionsParams {
                     include_deviation_summary: Some(true),
                     window_days: None,
+                    group_by_run_label: None,
                     workflow_id: plan.to_string(),
                     limit: Some(5),
                 },
@@ -499,6 +501,7 @@ async fn the_deviation_summary_is_read_as_the_caller(pool: PgPool) {
                 GetWorkflowExecutionsParams {
                     include_deviation_summary: Some(true),
                     window_days: None,
+                    group_by_run_label: None,
                     workflow_id: plan.to_string(),
                     limit: Some(5),
                 },
@@ -574,6 +577,7 @@ async fn the_deviation_summary_of_a_private_plan_with_a_public_step_stays_privat
                     GetWorkflowExecutionsParams {
                         include_deviation_summary: Some(true),
                         window_days: None,
+                        group_by_run_label: None,
                         workflow_id: plan.to_string(),
                         limit: Some(5),
                     },

@@ -131,6 +131,7 @@ async fn report(
             outcome_details: details.to_string(),
             quality: Some(1.0),
             run_label: None,
+            metrics: None,
             goal_text: Some(details.to_string()),
         },
         Some(auth),
@@ -182,6 +183,7 @@ async fn executions_seen(server: &EpiGraphMcpFull, viewer: &Viewer, wf: Uuid) ->
         GetWorkflowExecutionsParams {
             include_deviation_summary: None,
             window_days: None,
+            group_by_run_label: None,
             workflow_id: wf.to_string(),
             limit: Some(100),
         },

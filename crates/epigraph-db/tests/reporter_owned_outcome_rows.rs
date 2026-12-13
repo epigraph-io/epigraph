@@ -189,6 +189,7 @@ async fn report(
             run_label: None,
             outcome_details: details,
             result: &result,
+            metrics: None,
             standing,
         },
     )
