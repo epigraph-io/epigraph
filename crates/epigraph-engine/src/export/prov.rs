@@ -39,6 +39,120 @@
 //! nodes (as `get_provenance` already does) is a natural follow-up once
 //! there's a concrete consumer that needs the activity-level detail.
 
+/// The PROV-O namespace (W3C PROV-O section 4; `http`, not `https`).
+pub const PROV_NAMESPACE: &str = "http://www.w3.org/ns/prov#";
+
+/// EpiGraph's record vocabulary: every key of an export that is neither a
+/// JSON-LD keyword nor a `prov:` term expands into it.
+pub const EPIGRAPH_RR_VOCAB: &str = "https://w3id.org/epigraph/ns/rr#";
+
+/// The record kinds an export names by compact IRI (`claim:<uuid>`, ...).
+/// [`prov_context`] declares each as the prefix `<base>/r/<kind>/`, so the
+/// ids expand to the issuing instance's record IRIs.
+pub const RECORD_KINDS: [&str; 3] = ["claim", "edge", "agent"];
+
+/// The deployment's public origin, under which an export mints its record
+/// IRIs (`<base>/r/<kind>/<uuid>`): an absolute `http(s)` URL with a host,
+/// no userinfo, no query and no fragment; a trailing `/` is dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordIriBase(String);
+
+impl RecordIriBase {
+    /// Parse a configured base (e.g. `EPIGRAPH_PUBLIC_BASE_URL`).
+    ///
+    /// # Errors
+    /// A message naming the value when it is not an absolute `http(s)` URL
+    /// with a host, or carries a query, a fragment or a character an IRI
+    /// may not hold. A base with userinfo (`https://user:pass@host`) is
+    /// refused without naming the value: the base is minted into every
+    /// exported IRI, so a credential in it would ship in every export.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let base = raw.trim().trim_end_matches('/');
+        let rest = base
+            .strip_prefix("https://")
+            .or_else(|| base.strip_prefix("http://"));
+        if rest.is_some_and(|r| r.split('/').next().is_some_and(|auth| auth.contains('@'))) {
+            return Err(
+                "a record IRI base must not carry userinfo (user:password@) in its authority"
+                    .to_string(),
+            );
+        }
+        let well_formed = rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
+            && !base.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '?' | '#' | '"' | '<' | '>' | '\\' | '{' | '}' | '|' | '^' | '`'
+                    )
+            });
+        if well_formed {
+            Ok(Self(base.to_string()))
+        } else {
+            Err(format!(
+                "a record IRI base must be an absolute http(s) URL with a host and no query \
+                 or fragment, got {raw:?}"
+            ))
+        }
+    }
+
+    /// The base, without a trailing `/`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The namespace of one record kind: `<base>/r/<kind>/`.
+    #[must_use]
+    pub fn kind_namespace(&self, kind: &str) -> String {
+        format!("{}/r/{kind}/", self.0)
+    }
+}
+
+/// The inline JSON-LD 1.1 `@context` of an export (backlog fd501d58).
+///
+/// A string `@context` is a REMOTE context a processor must fetch, and the
+/// PROV namespace is not a context document, so a bare
+/// `"@context": "https://www.w3.org/ns/prov#"` declares nothing: `prov:`
+/// and the `claim:`/`edge:`/`agent:` ids read as IRIs of unknown schemes,
+/// identical in every instance's export. This context declares:
+///
+/// * `prov` as [`PROV_NAMESPACE`];
+/// * each of [`RECORD_KINDS`] as `<base>/r/<kind>/`, so `claim:<uuid>`
+///   expands to the issuing instance's record IRI;
+/// * `@vocab` as [`EPIGRAPH_RR_VOCAB`], so the plain keys (`content`,
+///   `truncated`, ...) are properties rather than dropped on expansion;
+/// * `entities`, `agents` and `relations` as aliases of `@included`, so the
+///   node objects they list are nodes of the graph;
+/// * `@id` coercion on the keys whose values are node references
+///   (`root_claim`, `prov:entity`, `prov:agent`, `prov:generatedEntity`,
+///   `prov:usedEntity`) and `@vocab` coercion on `predicate`, whose value is
+///   a `prov:` term.
+#[must_use]
+pub fn prov_context(base: &RecordIriBase) -> serde_json::Value {
+    let mut ctx = serde_json::Map::new();
+    ctx.insert("@version".into(), serde_json::json!(1.1));
+    ctx.insert("@vocab".into(), EPIGRAPH_RR_VOCAB.into());
+    ctx.insert("prov".into(), PROV_NAMESPACE.into());
+    for kind in RECORD_KINDS {
+        ctx.insert(kind.into(), base.kind_namespace(kind).into());
+    }
+    for list in ["entities", "agents", "relations"] {
+        ctx.insert(list.into(), "@included".into());
+    }
+    for reference in [
+        "root_claim",
+        "prov:entity",
+        "prov:agent",
+        "prov:generatedEntity",
+        "prov:usedEntity",
+    ] {
+        ctx.insert(reference.into(), serde_json::json!({"@type": "@id"}));
+    }
+    ctx.insert("predicate".into(), serde_json::json!({"@type": "@vocab"}));
+    serde_json::Value::Object(ctx)
+}
+
 /// Map an internal `edges.relationship` value to its PROV-O predicate,
 /// for use in exported JSON-LD only. Returns `None` for relationship types
 /// that have no natural PROV-O analogue (the caller should fall back to a
@@ -186,6 +300,13 @@ fn clip_content(content: String, max: Option<usize>) -> (String, Option<usize>) 
 /// `evidence.evidence_type = 'computation'`) are simply one shape of input;
 /// the exporter does not special-case them.
 ///
+/// # Record IRIs
+///
+/// Ids stay compact (`claim:<uuid>`, `edge:<uuid>`, `agent:<uuid>`), and the
+/// inline [`prov_context`] maps each kind to `<iri_base>/r/<kind>/`, so a
+/// JSON-LD processor expands them to absolute record IRIs of the issuing
+/// instance. An attribution has no row of its own, so it is a blank node.
+///
 /// # The caller's connection
 ///
 /// Every statement runs on `conn`, which the caller stamps for `viewer`
@@ -220,6 +341,7 @@ pub async fn export_provenance_prov_o(
     root_claim_id: uuid::Uuid,
     max_depth: Option<i32>,
     limits: ProvExportLimits,
+    iri_base: &RecordIriBase,
 ) -> Result<serde_json::Value, epigraph_db::DbError> {
     use epigraph_db::{ClaimRepository, EdgeRepository, LineageRepository};
     use std::collections::{HashMap, HashSet};
@@ -336,7 +458,7 @@ pub async fn export_provenance_prov_o(
             }
         }
         relations.push(serde_json::json!({
-            "@id": format!("relation:attribution:{claim_id}"),
+            "@id": format!("_:attribution-{claim_id}"),
             "@type": "prov:Attribution",
             "prov:entity": format!("claim:{claim_id}"),
             "prov:agent": format!("agent:{agent_uuid}"),
@@ -396,7 +518,7 @@ pub async fn export_provenance_prov_o(
     }
 
     Ok(serde_json::json!({
-        "@context": "https://www.w3.org/ns/prov#",
+        "@context": prov_context(iri_base),
         "root_claim": format!("claim:{root_claim_id}"),
         "truncated": truncated,
         "depth_truncated": depth_truncated,
@@ -503,5 +625,75 @@ mod tests {
     #[test]
     fn unknown_relationship_maps_to_none() {
         assert_eq!(relationship_to_prov_predicate("relates_to"), None);
+    }
+
+    #[test]
+    fn record_iri_base_accepts_an_http_origin_and_drops_the_trailing_slash() {
+        let base = RecordIriBase::parse(" https://graph.example/ ").unwrap();
+        assert_eq!(base.as_str(), "https://graph.example");
+        assert_eq!(
+            base.kind_namespace("claim"),
+            "https://graph.example/r/claim/"
+        );
+        let mounted = RecordIriBase::parse("http://graph.example:8080/epi").unwrap();
+        assert_eq!(
+            mounted.kind_namespace("edge"),
+            "http://graph.example:8080/epi/r/edge/"
+        );
+    }
+
+    #[test]
+    fn record_iri_base_rejects_what_cannot_prefix_an_iri() {
+        for bad in [
+            "",
+            "graph.example",
+            "ftp://graph.example",
+            "https://",
+            "https:///path",
+            "https://graph.example/?q=1",
+            "https://graph.example/#frag",
+            "https://graph example",
+            "https://graph.example/<x>",
+        ] {
+            assert!(RecordIriBase::parse(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    /// The base is minted into every exported IRI, so userinfo in it would
+    /// ship a credential in every export; the refusal does not echo it.
+    #[test]
+    fn record_iri_base_rejects_userinfo_without_echoing_it() {
+        let pw = "not-a-real-pw";
+        for bad in [
+            format!("https://user:{pw}@graph.example"),
+            "http://user@graph.example:8080/epi".to_string(),
+            "https://@graph.example".to_string(),
+        ] {
+            let err = RecordIriBase::parse(&bad).expect_err(&bad);
+            assert!(err.contains("userinfo"), "{bad:?}: {err}");
+            assert!(!err.contains(pw), "{bad:?}: the refusal echoes it: {err}");
+        }
+        // An `@` after the authority is a path character, not userinfo.
+        assert!(RecordIriBase::parse("https://graph.example/@epi").is_ok());
+    }
+
+    /// The context is inline (a string `@context` is a remote load) and
+    /// declares every prefix an export uses.
+    #[test]
+    fn the_context_is_inline_and_declares_every_prefix_the_export_uses() {
+        let base = RecordIriBase::parse("https://graph.example").unwrap();
+        let ctx = prov_context(&base);
+        let ctx = ctx.as_object().expect("an inline context object");
+        assert_eq!(ctx["prov"], PROV_NAMESPACE);
+        assert_eq!(ctx["claim"], "https://graph.example/r/claim/");
+        assert_eq!(ctx["edge"], "https://graph.example/r/edge/");
+        assert_eq!(ctx["agent"], "https://graph.example/r/agent/");
+        assert_eq!(ctx["@version"], serde_json::json!(1.1));
+        for list in ["entities", "agents", "relations"] {
+            assert_eq!(ctx[list], "@included", "{list}");
+        }
+        for reference in ["root_claim", "prov:entity", "prov:agent"] {
+            assert_eq!(ctx[reference]["@type"], "@id", "{reference}");
+        }
     }
 }

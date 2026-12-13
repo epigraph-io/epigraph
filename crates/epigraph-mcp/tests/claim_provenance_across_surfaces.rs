@@ -158,6 +158,7 @@ async fn get_claim_as(server: &EpiGraphMcpFull, pool: &PgPool, caller: Uuid, cla
             claim_id: claim.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await

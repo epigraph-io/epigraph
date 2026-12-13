@@ -63,6 +63,7 @@ async fn read(server: &EpiGraphMcpFull, pool: &PgPool, caller: Uuid, claim: Uuid
             claim_id: claim.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await

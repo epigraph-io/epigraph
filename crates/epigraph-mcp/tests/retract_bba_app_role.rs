@@ -226,6 +226,7 @@ async fn belief(
             claim_id: claim.to_string(),
             frame_id: frame.map(|f| f.to_string()),
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await

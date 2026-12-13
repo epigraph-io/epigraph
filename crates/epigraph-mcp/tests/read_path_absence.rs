@@ -318,6 +318,7 @@ async fn get_claim_with(
             claim_id: claim_id.as_uuid().to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await
@@ -353,6 +354,7 @@ async fn assert_claim_absent_with(
             claim_id: claim_id.as_uuid().to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await;
@@ -380,6 +382,7 @@ async fn assert_claim_absent_with(
             claim_id: absent.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await

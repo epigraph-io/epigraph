@@ -96,6 +96,7 @@ async fn get_claim_json(
                 claim_id: claim_id.to_string(),
                 frame_id: None,
                 perspective_id: None,
+                viewer_lens: None,
             },
         )
         .await

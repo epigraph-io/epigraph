@@ -17,6 +17,7 @@ use epigraph_db::{FrameRepository, PerspectiveRepository};
 use uuid::Uuid;
 
 use crate::errors::{internal_error, invalid_params, McpError};
+use crate::types::LensedBelief;
 
 /// Parse one optional lens UUID, naming the field on failure (spec §8 wants the
 /// error to say *which* id was malformed).
@@ -79,6 +80,64 @@ pub fn resolve_lens_get_belief(
             Ok(Some((frame, perspective)))
         }
     }
+}
+
+/// Whether the caller asked for its viewer lens (`viewer_lens: true`; backlog
+/// c08ba5fa). A response carries one `lensed_belief`, so the viewer lens and
+/// a perspective lens are exclusive. The viewer lens folds on the frame the
+/// shared cache folds, not on a caller's `frame_id`, so the two are
+/// exclusive too: `get_belief` would otherwise frame its main value on
+/// `frame_id` and the lens on another frame, and a caller comparing them
+/// would compare two frames.
+///
+/// # Errors
+/// `INVALID_PARAMS` when `viewer_lens` is true and `frame_id` or
+/// `perspective_id` is given.
+pub fn wants_viewer_lens(
+    viewer_lens: Option<bool>,
+    frame_id: Option<&str>,
+    perspective_id: Option<&str>,
+) -> Result<bool, McpError> {
+    match (viewer_lens.unwrap_or(false), frame_id, perspective_id) {
+        (true, _, Some(_)) => Err(invalid_params(
+            "viewer_lens and perspective_id each select the lensed_belief; pass one",
+        )),
+        (true, Some(_), None) => Err(invalid_params(
+            "viewer_lens folds on the frame the shared belief folds (echoed as \
+             lensed_belief.frame_id); drop frame_id",
+        )),
+        (wanted, _, _) => Ok(wanted),
+    }
+}
+
+/// The caller's viewer lens of `claim_id`
+/// ([`epigraph_engine::belief_query::viewer_lensed_belief_conn`]): the
+/// claim's belief folded on read from every input `viewer` may read, on the
+/// frame the shared cache folds. `None` when the claim has no such frame (a
+/// compound, or no input), so there is nothing to fold. Writes nothing.
+///
+/// # Errors
+/// `INVALID_PARAMS` for a stored mass function that does not parse;
+/// `INTERNAL_ERROR` on any other failure.
+pub async fn viewer_lensed_belief(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+) -> Result<Option<LensedBelief>, McpError> {
+    let lensed = epigraph_engine::belief_query::viewer_lensed_belief_conn(
+        conn,
+        viewer,
+        claim_id,
+        epigraph_engine::atom_items::modes(),
+    )
+    .await
+    .map_err(|e| match e {
+        epigraph_engine::BeliefQueryError::ParseMasses(msg) => {
+            invalid_params(format!("invalid mass function: {msg}"))
+        }
+        other => internal_error(other),
+    })?;
+    Ok(lensed.map(|(frame_id, interval)| LensedBelief::viewer(frame_id, &interval)))
 }
 
 /// Verify both the frame and perspective exist BEFORE any belief compute, so a

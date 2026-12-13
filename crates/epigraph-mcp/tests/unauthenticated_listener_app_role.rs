@@ -248,6 +248,7 @@ async fn on_the_app_role_the_unauthenticated_listener_reads_public_rows_and_writ
             claim_id: private.to_string(),
             frame_id: None,
             perspective_id: None,
+            viewer_lens: None,
         },
     )
     .await
