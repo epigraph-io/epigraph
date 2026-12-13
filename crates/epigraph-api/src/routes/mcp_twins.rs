@@ -12,6 +12,7 @@
 //! | `DELETE /api/v1/admin/agents/:id/identity-links/:link_id` (in `routes::agents`) | `unlink_agent_identity` |
 //! | `GET /api/v1/claims/:id/compare-methods?frame_id=&hypothesis_index=&perspective_id=` | `compare_methods` |
 //! | `POST /api/v1/recall` | `recall` |
+//! | `POST /api/v1/recall/context` | `recall_with_context` |
 //!
 //! # `/api/v1/recall` is not `/search/semantic`
 //!
@@ -72,6 +73,13 @@
 //! the mock vector) when there is no such service or it fails, as the tool
 //! degrades to its lexical leg when its embedder fails.
 //!
+//! `recall_with_context` runs the same way, on the core its tool calls
+//! (`epigraph_service::recall_context::recall_with_context_post_embed`,
+//! backlog e4437f4d), with one difference in the embedding: that tool has no
+//! lexical leg and fails when its embedder does, so the route answers a
+//! missing, mis-sized or failing embedding service with the tool's
+//! "could not embed the query" 500, again never the mock vector.
+//!
 //! The module is `#[cfg(feature = "db")]` as a whole and registered only in
 //! the db router, so it needs no `cfg(not(db))` stub.
 
@@ -98,6 +106,7 @@ use epigraph_service::ingest::{
     CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, StructureSourceParams,
 };
 use epigraph_service::recall::{RecallEnvelope, RecallHost, RecallParams};
+use epigraph_service::recall_context::{RecallWithContextParams, RecallWithContextResponse};
 
 /// Every twin here: its route, and the MCP tool it answers for. Each tool's
 /// `scope_map` entry must be the scope its route checks: `claims:read`
@@ -135,6 +144,8 @@ pub const TWINS: &[(&str, &str)] = &[
     ("GET /api/v1/claims/:id/compare-methods", "compare_methods"),
     // Backlog 371a91aa: recall, on the core the tool calls (6c79d2df).
     ("POST /api/v1/recall", "recall"),
+    // Backlog e4437f4d: recall_with_context, on the core the tool calls.
+    ("POST /api/v1/recall/context", "recall_with_context"),
 ];
 
 /// The scope every twin requires: its tool's
@@ -418,6 +429,67 @@ pub async fn recall(
     require_claims_read(auth_ctx, "recall")?;
     let pgvec = recall_query_embedding(&state, &params.query).await;
     epigraph_service::recall::recall_post_embed(&state, &viewer, params, pgvec)
+        .await
+        .map(Json)
+        .map_err(from_service)
+}
+
+/// The query embedding for `POST /api/v1/recall/context`, as the pgvector
+/// literal the core takes. Unlike [`recall_query_embedding`] there is no
+/// lexical fallback to degrade to: MCP `recall_with_context` fails with
+/// `recall_fault("could not embed the query", ..)` when its embedder does, and
+/// so does this. Never the mock vector, for the reason `recall`'s gives.
+async fn recall_with_context_query_embedding(
+    state: &AppState,
+    query: &str,
+) -> Result<String, ServiceError> {
+    use epigraph_service::recall_context::recall_fault;
+    const STEP: &str = "could not embed the query";
+    let service = state
+        .embedding_service()
+        .ok_or_else(|| recall_fault(STEP, "no embedding service is configured"))?;
+    if service.dimension() != RECALL_EMBEDDING_DIM {
+        return Err(recall_fault(
+            STEP,
+            format!(
+                "the embedding service's dimension is {}, not the claims column's {RECALL_EMBEDDING_DIM}",
+                service.dimension()
+            ),
+        ));
+    }
+    service
+        .generate_query(query)
+        .await
+        .map(|v| epigraph_db::pgvector_literal(&v))
+        .map_err(|e| recall_fault(STEP, e))
+}
+
+/// `POST /api/v1/recall/context`: MCP `recall_with_context`. The body is the
+/// tool's `RecallWithContextParams`, the answer the tool's response, both from
+/// the core they share (`epigraph_service::recall_context`, backlog e4437f4d).
+/// The refusals the tool makes before it embeds (`diverse` beside
+/// `paper_doi_filter`, a `centroid_dim` other than 1536) are made here before
+/// the embedding too, so a refused request costs no embedding call.
+///
+/// Errors map as every twin's do ([`from_service`]): the tool's
+/// `invalid_params` is a 400 with its text, anything else (a failed
+/// embedding included) a 500 whose detail is logged. A token carrying an
+/// elevation claim is refused 403 by the elevated-access layer, as for
+/// [`recall`].
+pub async fn recall_with_context(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Json(params): Json<RecallWithContextParams>,
+) -> Result<Json<RecallWithContextResponse>, ApiError> {
+    use epigraph_service::recall_context as core;
+    require_claims_read(auth_ctx, "recall_with_context")?;
+    core::reject_diverse_with_paper_doi_filter(&params).map_err(from_service)?;
+    let centroid_dim = core::resolve_centroid_dim(&params).map_err(from_service)?;
+    let pgvec = recall_with_context_query_embedding(&state, &params.query)
+        .await
+        .map_err(from_service)?;
+    core::recall_with_context_post_embed(&state, &viewer, &params, centroid_dim, &pgvec)
         .await
         .map(Json)
         .map_err(from_service)

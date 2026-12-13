@@ -1,5 +1,5 @@
 #![cfg(feature = "db")]
-//! The HTTP twins of seven MCP read tools (backlog fff61b9e, 371a91aa;
+//! The HTTP twins of eight MCP read tools (backlog fff61b9e, 371a91aa, e4437f4d;
 //! Explorer spec 2026-09-15 section 8.2) answer exactly what the tool
 //! answers, for the same application-role viewer, and refuse what it refuses.
 //!
@@ -12,6 +12,7 @@
 //! | `GET /api/v1/alternative-sets/suggestions` | `suggest_alternative_sets` |
 //! | `GET /api/v1/claims/:id/compare-methods` | `compare_methods` |
 //! | `POST /api/v1/recall` | `recall` (backlog 371a91aa) |
+//! | `POST /api/v1/recall/context` | `recall_with_context` (backlog e4437f4d) |
 //!
 //! Both surfaces run on ONE `epigraph_app` `ScopedPool` (`SET SESSION
 //! AUTHORIZATION epigraph_app`, so row security is live) against the same
@@ -42,6 +43,15 @@ use uuid::Uuid;
 
 /// The router and the MCP server, both over one app-role `ScopedPool`.
 async fn surfaces(pool: &PgPool) -> (Router, EpiGraphMcpFull) {
+    surfaces_with(pool, None).await
+}
+
+/// [`surfaces`], the router's state carrying `embedding` as its embedding
+/// service.
+async fn surfaces_with(
+    pool: &PgPool,
+    embedding: Option<epigraph_api::state::SharedEmbeddingService>,
+) -> (Router, EpiGraphMcpFull) {
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -50,6 +60,9 @@ async fn surfaces(pool: &PgPool) -> (Router, EpiGraphMcpFull) {
     let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
     let mut state = AppState::with_db(raw.clone(), ApiConfig::default());
     state.scoped = Some(scoped.clone());
+    if let Some(service) = embedding {
+        state = state.with_embedding_service(service);
+    }
     let router = create_router(state);
 
     let signer = epigraph_crypto::AgentSigner::from_bytes(&[0x5Bu8; 32]).expect("signer");
@@ -981,10 +994,15 @@ async fn every_twin_refuses_a_token_without_the_tools_scope(pool: PgPool) {
         "source": { "title": "Doc" },
         "format": "markdown",
     });
-    let routes: [(Method, String, Option<Value>); 7] = [
+    let routes: [(Method, String, Option<Value>); 8] = [
         (
             Method::POST,
             "/api/v1/recall".to_string(),
+            Some(json!({ "query": "anything" })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/recall/context".to_string(),
             Some(json!({ "query": "anything" })),
         ),
         (
@@ -1137,4 +1155,183 @@ async fn recall_twin_answers_the_tools_invalid_params_as_a_400(pool: PgPool) {
     )
     .await;
     assert_eq!(bad_request_message(status, &body), err.message);
+}
+
+// ── recall_with_context ────────────────────────────────────────────────────
+
+const DIM: usize = 1536;
+
+/// A 1536-d vector: 1.0 on axis 0, `tilt` on axis `axis`.
+fn tilted(axis: usize, tilt: f32) -> Vec<f32> {
+    let mut v = vec![0.0f32; DIM];
+    v[0] = 1.0;
+    v[axis] = tilt;
+    v
+}
+
+/// The router's embedding service: every query embeds to axis 0, so the
+/// route's query vector is a known literal the tool's test entry point can be
+/// handed too.
+struct AxisZeroEmbedder;
+
+#[async_trait::async_trait]
+impl epigraph_embeddings::EmbeddingService for AxisZeroEmbedder {
+    async fn generate(&self, _text: &str) -> Result<Vec<f32>, epigraph_embeddings::EmbeddingError> {
+        Ok(tilted(1, 0.0))
+    }
+    async fn batch_generate(
+        &self,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>, epigraph_embeddings::EmbeddingError> {
+        Ok(texts.iter().map(|_| tilted(1, 0.0)).collect())
+    }
+    fn dimension(&self) -> usize {
+        DIM
+    }
+    fn token_usage(&self) -> epigraph_embeddings::TokenUsage {
+        epigraph_embeddings::TokenUsage::default()
+    }
+    fn reset_token_usage(&self) {}
+    async fn health_check(&self) -> Result<(), epigraph_embeddings::EmbeddingError> {
+        Ok(())
+    }
+}
+
+/// A `recall_with_context` answer without its `recall_event_id`, which is
+/// minted fresh per call.
+fn without_event_id(mut v: Value) -> Value {
+    if let Some(map) = v.as_object_mut() {
+        map.remove("recall_event_id");
+    }
+    v
+}
+
+/// Backlog e4437f4d: `POST /api/v1/recall/context` answers what MCP
+/// `recall_with_context` answers, for a member of the group that owns one
+/// private claim and a member of the group that owns another. The route
+/// embeds the query with its embedding service ([`AxisZeroEmbedder`]); the
+/// tool is handed the same query vector through its test entry point, which
+/// runs everything the tool runs after `embedder.generate`. The comparison is
+/// the whole answer but its per-call `recall_event_id`: every hit and all its
+/// context, and the caller's corpus scope.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_with_context_twin_returns_the_tool_answer_and_hides_another_groups_claim(
+    pool: PgPool,
+) {
+    let (router, server) = surfaces_with(&pool, Some(std::sync::Arc::new(AxisZeroEmbedder))).await;
+    let (g_member, g) = fixture::seed_agent_with_group(&pool, "rwc-g").await;
+    let (h_member, h) = fixture::seed_agent_with_group(&pool, "rwc-h").await;
+    let public = fixture::seed_public_claim(&pool, g_member, "the public note").await;
+    let g_claim = fixture::seed_group_claim(&pool, g_member, g, "group G's note").await;
+    let h_claim = fixture::seed_group_claim(&pool, h_member, h, "group H's note").await;
+    // Distinct distances from the query, so the rank order is fixed.
+    for (claim, axis, tilt) in [(public, 1, 0.1), (g_claim, 2, 0.2), (h_claim, 3, 0.3)] {
+        fixture::set_claim_embedding(
+            &pool,
+            claim,
+            &epigraph_db::pgvector_literal(&tilted(axis, tilt)),
+        )
+        .await;
+    }
+    let query = epigraph_db::pgvector_literal(&tilted(1, 0.0));
+    let params = json!({ "query": "which note", "min_truth": 0.0, "limit": 10 });
+
+    for (who, agent, sees_g, sees_h) in [
+        ("G member", g_member, true, false),
+        ("H member (not in G)", h_member, false, true),
+    ] {
+        let viewer = mcp_viewer(&server, agent).await;
+        let tool = tools::recall::__test_only::recall_with_context_with_pgvec(
+            &server,
+            &viewer,
+            serde_json::from_value(params.clone()).unwrap(),
+            1536,
+            &query,
+        )
+        .await
+        .expect("recall_with_context");
+        let tool = tool_json(&tool);
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/api/v1/recall/context",
+            Some(&bearer(agent, &["claims:read"])),
+            Some(params.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{who}: {body}");
+        assert_eq!(
+            without_event_id(body.clone()),
+            without_event_id(tool),
+            "{who}: the route and the tool answer differently"
+        );
+
+        let ids: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{who}: a results array: {body}"))
+            .iter()
+            .map(|r| r["paragraph_id"].as_str().expect("paragraph_id"))
+            .collect();
+        assert!(
+            ids.contains(&public.to_string().as_str()),
+            "{who}: the public claim is recalled: {body}"
+        );
+        assert_eq!(
+            ids.contains(&g_claim.to_string().as_str()),
+            sees_g,
+            "{who}: G's private claim is recalled only for G: {body}"
+        );
+        assert_eq!(
+            ids.contains(&h_claim.to_string().as_str()),
+            sees_h,
+            "{who}: H's private claim is recalled only for H: {body}"
+        );
+    }
+}
+
+/// The tool's `invalid_params` is the route's 400, with the same text, and is
+/// answered before the query is embedded (this router has no embedding
+/// service, which would otherwise be a 500). With nothing to refuse, the
+/// missing service is the tool's "could not embed the query" fault: a 500,
+/// never a ranking by some stand-in vector.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_with_context_twin_refuses_as_the_tool_and_never_ranks_without_an_embedding(
+    pool: PgPool,
+) {
+    let (router, server) = surfaces(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "rwc-bad").await;
+    let token = bearer(agent, &["claims:read"]);
+    let viewer = mcp_viewer(&server, agent).await;
+
+    for params in [
+        json!({ "query": "anything", "centroid_dim": 3072 }),
+        json!({ "query": "anything", "diverse": true, "paper_doi_filter": "10.5555/x" }),
+    ] {
+        let err = tools::recall::recall_with_context(
+            &server,
+            &viewer,
+            serde_json::from_value(params.clone()).unwrap(),
+        )
+        .await
+        .expect_err("refused");
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/api/v1/recall/context",
+            Some(&token),
+            Some(params),
+        )
+        .await;
+        assert_eq!(bad_request_message(status, &body), err.message);
+    }
+
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/api/v1/recall/context",
+        Some(&token),
+        Some(json!({ "query": "anything" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
 }

@@ -243,6 +243,11 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
         "mcp_twins::recall",
         Via("claims:read", "require_claims_read"),
     ),
+    // MCP `recall_with_context`'s HTTP twin (backlog e4437f4d), likewise.
+    (
+        "mcp_twins::recall_with_context",
+        Via("claims:read", "require_claims_read"),
+    ),
     (
         "mcp_twins::structure_source",
         Via("claims:read", "require_claims_read"),
