@@ -125,7 +125,7 @@
 //!   BBAs) is vacated to the explicit vacuous value, and `truth_value`
 //!   follows it to 0.5 (backlog 0d9dfd24,
 //!   `edge_factor::recompute_widened_claim_cached_belief`). It is not refolded:
-//!   SPEC §4.2 writes nothing to a compound's cache (its belief is a query
+//!   no fold writes a compound's cache (its belief is a query
 //!   over its leaves), and the vacate is the one write a compound's cache
 //!   already takes (the retraction cascade's unbacked arm). A template-only
 //!   claim has no combine input, so its cache is no fold of one.

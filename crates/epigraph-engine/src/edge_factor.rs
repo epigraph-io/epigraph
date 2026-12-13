@@ -2229,7 +2229,7 @@ pub async fn recompute_widened_claim_cached_belief(
 /// folded one of those inputs
 /// (`DerivationScopeRepository::compound_cache_could_have_folded`), the
 /// cache is VACATED ([`write_vacuous_cache`]: Bel 0, Pl 1, BetP .5), not
-/// refolded: SPEC §4.2 writes nothing to a compound's cache (its belief is a
+/// refolded: no fold writes a compound's cache (its belief is a
 /// query over its leaves), and the vacate is the one write a compound's cache
 /// already takes (the retraction cascade's unbacked arm). It needs no frame,
 /// so no frame the caller cannot read can stop the act. Otherwise (no

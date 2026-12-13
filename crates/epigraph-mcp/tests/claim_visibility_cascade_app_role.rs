@@ -1282,7 +1282,7 @@ fn assert_compound_premise(stale: (f64, Option<f64>)) {
 /// and `truth_value` `update_with_evidence` wrote as a fold that took in a
 /// BBA citing evidence pinned in the team. After the act a stranger is served
 /// the vacated cache (full ignorance) and a `truth_value` of 0.5, not the
-/// team's fold: SPEC §4.2 writes no fold to a compound's cache.
+/// team's fold: no fold is written to a compound's cache.
 #[sqlx::test(migrations = "../../migrations")]
 async fn publicize_vacates_a_compounds_cache_and_truth_value_folded_from_evidence_left_behind(
     pool: PgPool,
