@@ -17,10 +17,10 @@
 //!   A front end that ingests a workflow builds the plan and calls this crate;
 //!   it does not write a workflow's rows itself.
 //! * **Document plans: not this crate.** The document walk (full and spine
-//!   levels) is still in `epigraph-mcp` (`tools::ingestion`), and the operator
-//!   CLI reaches it through that crate. Its target home is `epigraph-service`
-//!   (backlog 15f37caf), next to the DS auto-wiring
-//!   (`epigraph_service::ds_auto`) every document ingest runs, so do not move
+//!   levels) lives in `epigraph-service` (`epigraph_service::ingest`, backlog
+//!   15f37caf), on a `Ctx`, next to the DS auto-wiring
+//!   (`epigraph_service::ds_auto`) every document ingest runs. The MCP
+//!   ingest tools and the operator CLI are thin callers of it, so do not move
 //!   it here.
 //! * **Other shared logic: `epigraph-service`.** An operation more than one
 //!   front end needs, that is not workflow-plan persistence, goes into the
