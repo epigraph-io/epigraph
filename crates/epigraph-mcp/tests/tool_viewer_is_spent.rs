@@ -1211,11 +1211,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `EdgeRepository::update_valid_to_and_properties`,
     // `EdgeRepository::withdraw_edge_bbas_conn`; opener:
-    // `claim_helper::begin_author_stamped_tx`; audit: `EventRepository::publish_or_log_conn`.
+    // `claim_helper::begin_author_stamped_tx`; audit: `EventRepository::publish_or_log_conn`;
+    // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the database clock a
+    // `valid_to: "now"` resolves to; it reads no row).
     (
         "edge_mutation.rs",
         "do_patch_edge",
         &[
+            "EdgeRepository::db_now",
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
             "EventRepository::publish_or_log_conn",
@@ -1431,6 +1434,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "resolve_ingest_visibility",
         ],
     ),
+    // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the clock the
+    // neighbourhood's live-edge cut is taken at; it reads no row).
+    ("graph.rs", "get_neighborhood", &["EdgeRepository::db_now"]),
     // The viewer arrives inside `UnitContext` and is destructured. write:
     // `ClaimRepository::mark_duplicate_act_attributed_conn`, on the
     // author-stamped transaction, after `cross_owner`, `member_not_owned` and
@@ -1718,6 +1724,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
             "must_own",
         ],
+    ),
+    // no SQL: `record_iri_base` reads the server's configured public base URL
+    // (the origin the export's record IRIs are minted under).
+    (
+        "prov_export.rs",
+        "export_provenance_prov_o",
+        &["record_iri_base"],
     ),
     // untenanted: `EntityRepository::find_by_name_and_type`, `EntityRepository::get`.
     (
