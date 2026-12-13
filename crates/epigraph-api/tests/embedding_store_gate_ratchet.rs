@@ -40,6 +40,11 @@ const QUERY_ONLY: &[(&str, usize, &str)] = &[
         "the similar-claims and method-search query vectors",
     ),
     ("routes/gaps.rs", 1, "the gap-analysis search vector"),
+    (
+        "routes/mcp_twins.rs",
+        1,
+        "the recall and recall_with_context query vectors (claims-space provider only)",
+    ),
     ("routes/rag.rs", 1, "the RAG retrieval query vector"),
     (
         "routes/search.rs",
