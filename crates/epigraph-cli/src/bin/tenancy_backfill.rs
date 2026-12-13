@@ -3128,6 +3128,19 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // and `edges` are RLS-filtered: it refuses (PTM05) or leaves edges
     // unmoved, counted in its report (loud).
     ("epigraph_revert_paper_merge", 406),
+    // 417 (backlog d24e7189), the factor mint 217's edge trigger now calls
+    // and the trigger that mints a factor when a candidate edge or endpoint is
+    // committed. Both write `factors`, on which the application role holds no
+    // INSERT, as their owner, and read the FORCEd `edges` and `claims`. Under
+    // a non-member owner without the `factors` grant the mint fails LOUD
+    // (every claim-claim edge INSERT, and every candidate commit with a live
+    // edge, refused 42501, as 217's entry says of the mint it moved here);
+    // under one that holds the grant its `claims` and `edges` reads are
+    // RLS-filtered, so a commit misses an edge or an endpoint the owner cannot
+    // see and its factor is never minted: fail OPEN on belief propagation
+    // (quiet), which only this entry reports.
+    ("epigraph_mint_edge_factor", 417),
+    ("epigraph_mint_factors_on_candidate_commit", 417),
     // 420 (backlog 19eebcc5), the per-space vector store's row guard and its
     // two commit-time checks. Each reads the FORCEd `claims`,
     // `claim_encryption` and `claim_embeddings` through
@@ -4913,6 +4926,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_custodial_delete_frames",
         "public.epigraph_custodial_delete_frames(uuid, uuid[], text, jsonb)",
+        false,
+    ),
+    // 417: the factor mint, called only from 217's edge trigger and 417's
+    // candidate-commit trigger (EXECUTE revoked from PUBLIC); an app grant
+    // would let the request DSN mint a factor for any edge row it can name.
+    (
+        "epigraph_mint_edge_factor",
+        "public.epigraph_mint_edge_factor(public.edges)",
         false,
     ),
 ];
@@ -6847,6 +6868,8 @@ mod definer_register_tests {
         "epigraph_person_authenticators_guard_insert_pending",
         // 406: a paper row's edges re-met on its re-tenant.
         "epigraph_paper_edges_follow",
+        // 417: the trigger that mints a committed candidate's factors.
+        "epigraph_mint_factors_on_candidate_commit",
         // 420: the per-space vector guard and the two deferred checks that a
         // retired or sealed claim keeps no row in claim_embeddings.
         "epigraph_claim_embedding_guard",
