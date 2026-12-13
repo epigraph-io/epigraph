@@ -62,6 +62,7 @@ pub mod extensions;
 pub mod labels;
 pub mod projection;
 pub mod prov;
+pub mod relation_registry;
 pub mod tenancy;
 pub mod traits;
 pub mod truth;

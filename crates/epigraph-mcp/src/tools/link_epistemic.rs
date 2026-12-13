@@ -801,6 +801,21 @@ mod tests {
         }
     }
 
+    /// Every relation the tool writes as epistemic is a belief mover in the
+    /// relation registry (backlog 0bd0d926). A subset, not equality: the
+    /// registry also moves belief over `informs` and `frame_validates`,
+    /// which other writers create.
+    #[test]
+    fn every_epistemic_relation_is_a_registered_belief_mover() {
+        let movers: Vec<&str> = epigraph_core::relation_registry::belief_moving().collect();
+        for rel in EPISTEMIC_RELATIONSHIPS {
+            assert!(
+                movers.contains(rel),
+                "'{rel}' is written as epistemic but the registry does not move belief over it"
+            );
+        }
+    }
+
     /// The mirror of the guard above, for the whole structural set:
     /// `link_epistemic` advertises every `STRUCTURAL_RELATIONSHIPS` member as
     /// moving no belief, and `auto_wire_edge_if_epistemic` only no-ops on

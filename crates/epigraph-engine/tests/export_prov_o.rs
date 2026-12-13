@@ -440,3 +440,32 @@ async fn a_hidden_ancestor_past_the_depth_sets_no_flag(pool: PgPool) {
     );
     assert_eq!(doc["depth_truncated"], false, "{doc}");
 }
+
+/// A relation the registry types (backlog 0bd0d926) is exported only between
+/// the entity types it names. `associated_with` runs from an activity to an
+/// agent, so a claim -> claim row of it is not a `prov:wasAssociatedWith`
+/// between two claims; the derivation fact beside it still is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_wrong_typed_registered_relation_is_not_exported(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "prov-typed").await;
+    let root = fixture::seed_public_claim(&pool, agent, "typed root").await;
+    let anc = fixture::seed_public_claim(&pool, agent, "typed ancestor").await;
+    public_edge(&pool, anc, root, "derived_from").await;
+    let wrong = public_edge(&pool, anc, root, "associated_with").await;
+
+    let viewer = fixture::public_viewer(&pool).await;
+    let doc = export_as(&pool, &viewer, root, 5, None).await;
+    let predicates: Vec<&str> = doc["relations"]
+        .as_array()
+        .expect("relations")
+        .iter()
+        .map(|r| r["predicate"].as_str().expect("predicate"))
+        .collect();
+    let count = |p: &str| predicates.iter().filter(|q| **q == p).count();
+    assert_eq!(count("prov:wasDerivedFrom"), 1, "{doc}");
+    assert_eq!(count("prov:wasAssociatedWith"), 0, "{doc}");
+    assert!(
+        !doc.to_string().contains(&format!("edge:{wrong}")),
+        "the claim -> claim associated_with row is exported: {doc}"
+    );
+}

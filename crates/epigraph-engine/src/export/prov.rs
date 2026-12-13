@@ -57,7 +57,8 @@ pub fn relationship_to_prov_predicate(relationship: &str) -> Option<&'static str
         }
         "associated_with" => Some("prov:wasAssociatedWith"),
         "generated" => Some("prov:wasGeneratedBy"),
-        "uses_evidence" => Some("prov:used"),
+        "uses_evidence" | "used" => Some("prov:used"),
+        "based_on" => Some("prov:wasDerivedFrom"),
         _ => None,
     }
 }
@@ -70,7 +71,8 @@ pub fn relationship_to_prov_predicate(relationship: &str) -> Option<&'static str
 /// opposite: both production write paths
 /// (`ClaimRepository::supersede` and `ClaimRepository::evolve_step`) insert
 /// it as `source_id` = the *new* claim, `target_id` = the claim being
-/// superseded. This helper returns, for a mapped relationship, which edge
+/// superseded. `based_on` is too: the relation registry writes it derived ->
+/// original, so its source is the `prov:wasDerivedFrom` subject. This helper returns, for a mapped relationship, which edge
 /// endpoint is the PROV-O "generated" (newer) entity and which is the
 /// "used" (older/source) entity — so callers don't have to hardcode the
 /// direction per relationship type at each call site.
@@ -79,8 +81,10 @@ fn prov_relation_endpoints(
     source_id: uuid::Uuid,
     target_id: uuid::Uuid,
 ) -> (uuid::Uuid, uuid::Uuid) {
-    if relationship == "supersedes" {
-        // source = new claim (generated), target = old claim (used).
+    if matches!(relationship, "supersedes" | "based_on") {
+        // supersedes: source = new claim (generated), target = old claim
+        // (used). based_on (relation registry, backlog 0bd0d926): source =
+        // the derived entity, target = the one it was derived from.
         (source_id, target_id)
     } else {
         // derived_from / derives_from / generated / uses_evidence:
@@ -357,10 +361,18 @@ pub async fn export_provenance_prov_o(
         claim_edges.extend(outgoing);
 
         for edge in claim_edges {
+            // A relation the registry types (backlog 0bd0d926) is read only
+            // between the entity types it names: a stored claim -> claim
+            // `associated_with` is not an activity's association with an agent.
             if edge.source_type != "claim"
                 || edge.target_type != "claim"
                 || !readable_ids.contains(&edge.source_id)
                 || !readable_ids.contains(&edge.target_id)
+                || !epigraph_core::relation_registry::admits(
+                    &edge.relationship,
+                    &edge.source_type,
+                    &edge.target_type,
+                )
             {
                 continue;
             }
@@ -397,6 +409,17 @@ pub async fn export_provenance_prov_o(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `based_on` is written derived -> original, so the derived entity (the
+    /// `prov:wasDerivedFrom` subject) is the edge's source, as for
+    /// `supersedes`; `derived_from` runs ancestor -> descendant.
+    #[test]
+    fn based_on_derives_its_source_from_its_target() {
+        let (s, t) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert_eq!(prov_relation_endpoints("based_on", s, t), (s, t));
+        assert_eq!(prov_relation_endpoints("supersedes", s, t), (s, t));
+        assert_eq!(prov_relation_endpoints("derived_from", s, t), (t, s));
+    }
 
     #[test]
     fn maps_derived_from_to_prov_was_derived_from() {
