@@ -44,6 +44,16 @@ async fn a_database_at_head_boots(pool: PgPool) {
 /// database below 354 that holds harvester rows, see 354's header.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_below_354_boots(pool: PgPool) {
+    // 420 re-states 405's propagation (the vector store in its derived
+    // list), whose body 405's undo checks, so its undo runs first.
+    let undo_420 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/420-undo.sql"),
+    )
+    .expect("420-undo.sql");
+    sqlx::raw_sql(&undo_420)
+        .execute(&pool)
+        .await
+        .expect("the 420 undo applies at head");
     // 370 re-states two of 354's bodies, so its undo runs first. 413
     // re-states publicize again (the source-owned edge rule) and is the newest,
     // so its undo runs before 406's.
@@ -326,5 +336,48 @@ async fn a_database_with_368_undone_still_boots(pool: PgPool) {
     assert!(
         state.assert_tenancy_triggers_armed().await.is_ok(),
         "368's trigger must be required only where 368's function says 368 ran"
+    );
+}
+
+// ── migration 420: the per-space vector store's tenancy triggers ──────────
+//
+// A dropped inherit trigger errors nowhere: a vector row keeps the tenancy its
+// writer declared instead of its claim's.
+
+/// Dropped, with 420's row guard still installed: refused, and named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dropped_420_trigger_is_refused(pool: PgPool) {
+    sqlx::query("DROP TRIGGER claim_embeddings_inherit_tenancy ON public.claim_embeddings")
+        .execute(&pool)
+        .await
+        .expect("drop the 420 inherit trigger");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    let msg = state
+        .assert_tenancy_triggers_armed()
+        .await
+        .expect_err("a database at 420 without its inherit trigger must not serve")
+        .to_string();
+    assert!(
+        msg.contains("claim_embeddings.claim_embeddings_inherit_tenancy"),
+        "the refusal must name claim_embeddings.claim_embeddings_inherit_tenancy; got: {msg}"
+    );
+}
+
+/// The discriminator: a database with 420 undone by its documented runbook is
+/// behind, not broken, and boots.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_database_with_420_undone_still_boots(pool: PgPool) {
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/420-undo.sql"),
+    )
+    .expect("420-undo.sql");
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("run 420's undo");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    assert!(
+        state.assert_tenancy_triggers_armed().await.is_ok(),
+        "420's triggers must be required only where 420's guard says 420 ran"
     );
 }

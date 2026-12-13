@@ -311,7 +311,8 @@ fn owner_sql(mode: LegacyOwner, agent_expr: &str) -> String {
 
 /// The 25 tier-A entities, exactly as `migrations/062_tenancy_columns.sql`
 /// seeds them into `tenancy_backfill_progress`, less the two harvester tables
-/// migration 354 dropped (with their progress rows): 23.
+/// migration 354 dropped (with their progress rows), plus `claim_embeddings`,
+/// which migration 420 added and seeds a progress row for: 24.
 ///
 /// **25, not 24.** `docs/tenancy/HANDOFF.md` §4 M4 says "row counts across the
 /// 24 tier-A tables"; 062's array and the seeded table both say 25 (verified:
@@ -337,6 +338,7 @@ const TIER_A: &[&str] = &[
     "claim_cluster_membership",
     "claim_neighborhood_membership",
     "claim_signature_revocations",
+    "claim_embeddings",
     "frames",
     "contexts",
     "perspectives",
@@ -345,8 +347,8 @@ const TIER_A: &[&str] = &[
 ];
 
 /// The 17 tables 070 arm (c)/(d) stamp from their parent claim, less the
-/// provenance table migration 354 dropped: 16. This binary never writes them
-/// directly; it only checks the residual.
+/// provenance table migration 354 dropped, plus `claim_embeddings` (420): 17.
+/// This binary never writes them directly; it only checks the residual.
 const CLAIM_DERIVED: &[&str] = &[
     "evidence",
     "triples",
@@ -364,7 +366,30 @@ const CLAIM_DERIVED: &[&str] = &[
     "claim_cluster_membership",
     "claim_neighborhood_membership",
     "claim_signature_revocations",
+    "claim_embeddings",
 ];
+
+/// The [`TIER_A`] and [`CLAIM_DERIVED`] tables a migration later than this
+/// binary's own added, with the migration that creates each. The deploy
+/// pre-flight (plan 9.2 step 11c) runs `verify` BEFORE a release's
+/// migrations, so on a database below that migration the table does not exist
+/// yet. It is skipped with a NOTE (UNCHECKED, not passing), as the deferred
+/// definer functions are, instead of failing a correctly sequenced deploy on
+/// `relation does not exist`.
+const LATE_TABLES: &[(&str, i64)] = &[("claim_embeddings", 420)];
+
+/// `Some(version)` when `table` is a [`LATE_TABLES`] table that does not exist
+/// on this database, `version` being the migration that creates it.
+async fn late_table_absent(pool: &PgPool, table: &str) -> anyhow::Result<Option<i64>> {
+    let Some(&(_, version)) = LATE_TABLES.iter().find(|(t, _)| *t == table) else {
+        return Ok(None);
+    };
+    let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(format!("public.{table}"))
+        .fetch_one(pool)
+        .await?;
+    Ok((!present).then_some(version))
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -1603,6 +1628,14 @@ async fn settle_remaining(pool: &PgPool, mode: LegacyOwner) -> anyhow::Result<()
         .chain(std::iter::once(&"edges"))
         .chain(INSTANCE_WIDE_REGISTRIES.iter())
     {
+        if let Some(version) = late_table_absent(pool, t).await? {
+            tracing::info!(
+                table = t,
+                migration = version,
+                "skipped: the migration that creates this table has not been applied"
+            );
+            continue;
+        }
         let n = residual_for(pool, t, Some(mode)).await?;
         // `rows_done` means ROWS DECLARED, not table size. An earlier revision
         // stored `count(*)`, so an operator reading this table to judge
@@ -3095,6 +3128,18 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // and `edges` are RLS-filtered: it refuses (PTM05) or leaves edges
     // unmoved, counted in its report (loud).
     ("epigraph_revert_paper_merge", 406),
+    // 420 (backlog 19eebcc5), the per-space vector store's row guard and its
+    // two commit-time checks. Each reads the FORCEd `claims`,
+    // `claim_encryption` and `claim_embeddings` through
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner the
+    // guard does not find a claim the writing session cannot read and admits
+    // its vector unchecked (a sealed or retired claim gains a vector), and the
+    // two checks see only the rows the retiring or sealing session reads, so a
+    // retirement or a seal commits with another group's vector row left
+    // behind: fail OPEN (quiet), which only this entry reports.
+    ("epigraph_claim_embedding_guard", 420),
+    ("epigraph_retired_claim_has_no_embeddings", 420),
+    ("epigraph_sealed_claim_has_no_embeddings", 420),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5455,6 +5500,14 @@ async fn verify(pool: &PgPool, mode: Option<LegacyOwner>) -> anyhow::Result<usiz
         if INSTANCE_WIDE_REGISTRIES.contains(t) || matches!(*t, "edges" | "claims" | "evidence") {
             continue;
         }
+        if let Some(version) = late_table_absent(pool, t).await? {
+            eprintln!(
+                "NOTE: skipping the residual check for {t}: migration {version}, which creates \
+                 it, has not been applied. Re-run verify after {version} applies; until then \
+                 {t} is UNCHECKED, not passing."
+            );
+            continue;
+        }
         let n = residual_for(pool, t, mode).await?;
         if n > 0 {
             failures += 1;
@@ -6794,6 +6847,11 @@ mod definer_register_tests {
         "epigraph_person_authenticators_guard_insert_pending",
         // 406: a paper row's edges re-met on its re-tenant.
         "epigraph_paper_edges_follow",
+        // 420: the per-space vector guard and the two deferred checks that a
+        // retired or sealed claim keeps no row in claim_embeddings.
+        "epigraph_claim_embedding_guard",
+        "epigraph_retired_claim_has_no_embeddings",
+        "epigraph_sealed_claim_has_no_embeddings",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

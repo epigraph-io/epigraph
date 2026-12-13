@@ -909,6 +909,9 @@ async fn every_readable_owner_group_table_is_attributed(pool: PgPool) {
     /// they hang off, which ARE attributed.
     const KEYED_BY_PARENT: &[&str] = &[
         "claim_cluster_membership",
+        // 420 (backlog 19eebcc5): keyed (claim_id, space_id); a vector row is
+        // reached through its claim, which the recorder attributes.
+        "claim_embeddings",
         "claim_frames",
         "claim_neighborhood_membership",
     ];

@@ -1619,13 +1619,14 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// recreates empty); 370 re-states 354's publicize and share; 405 re-states
 /// 258's oracle and 354's propagation (the agent arm); 406 re-states 370's
 /// publicize and share (the paper step); 413 re-states publicize again (the
-/// source-owned edge rule).
+/// source-owned edge rule); 420 re-states 405's propagation (the vector store).
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
 /// a literal path to the file it names, and a bare directory literal would
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/420-undo.sql",
         "../../docs/runbooks/413-undo.sql",
         "../../docs/runbooks/406-undo.sql",
         "../../docs/runbooks/405-undo.sql",
@@ -1683,6 +1684,14 @@ async fn verify_skips_the_registry_edge_check_before_migration_258(pool: PgPool)
     assert!(
         stderr.contains("skipping the registry-edge check"),
         "and it must SAY it skipped; stderr:\n{stderr}"
+    );
+    // The undo chain starts with 420's runbook, which drops `claim_embeddings`:
+    // a table later than the pre-flight is skipped and SAID to be, never read
+    // (a read fails the pre-flight on `relation does not exist`).
+    assert!(
+        stderr.contains("skipping the residual check for claim_embeddings"),
+        "a tier-A table a later migration creates must be skipped, and say so; \
+         stderr:\n{stderr}"
     );
 }
 
