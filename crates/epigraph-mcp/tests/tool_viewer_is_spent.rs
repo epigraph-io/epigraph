@@ -1350,6 +1350,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `decomposes_to` edge, between ids this walk wrote or converged on, on the same stamped
     // transaction under a savepoint, so migration 407's root-attach refusal (DCR01) skips that
     // one edge; it returns the edge row it wrote or found, or `None` when refused.
+    //
+    // stamped: `PaperRepository::find_in_scope` (backlog 1b1e16a5): the `papers` row of the
+    // ingest's own declared scope, on the walk's stamped transaction before the row is written,
+    // so the viewer-threaded other-scope copy read can leave it out; it returns an id, no row.
     (
         "ingestion.rs",
         "walk_document",
@@ -1364,6 +1368,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
             "EdgeRepository::create_processed_by_stamp_if_absent_signed_conn",
             "EvidenceRepository::create",
+            "PaperRepository::find_in_scope",
             "PaperRepository::get_or_create_stored",
             "PaperRepository::licence",
             "ReasoningTraceRepository::create",
