@@ -177,7 +177,7 @@ const RESIDUAL_UNSTAMPED_WRITES: &[(&str, &str, usize, &str)] = &[
          connection would change nothing the definers check.",
     ),
     (
-        "tools/ingestion.rs",
+        "epigraph-service/ingest_walk.rs",
         "server.pool.acquire",
         1,
         "`resolve_ingest_visibility`, the ingest tools' twin of `claim_helper.rs`'s \
@@ -225,11 +225,11 @@ const RESIDUAL_UNSTAMPED_WRITES: &[(&str, &str, usize, &str)] = &[
          the inherited inventory listed it and a reader deserves to know why it is not a defect.",
     ),
     (
-        "tools/ingestion.rs",
+        "epigraph-service/ingest_walk.rs",
         "server.pool.begin",
         1,
         "`begin_ingest_tx`'s PRIVILEGED arm: a plain transaction, taken ONLY when the server has \
-         no `ScopedPool` AND was built with `EpiGraphMcpFull::on_a_privileged_pool(reason)`. Its \
+         no `ScopedPool` AND was built with `Ctx::on_a_privileged_pool(reason)`. Its \
          one caller is the operator `ingest-document` CLI, which runs on `MaintenancePool` \
          (BYPASSRLS) where there is no tenancy context to stamp. A server on an ordinary pool \
          with neither never reaches it — it gets `begin_author_stamped_tx`'s refusal.",
@@ -789,7 +789,7 @@ fn the_scanner_is_not_vacuous() {
     // registered method-call site left: `begin_ingest_tx`'s privileged arm.
     assert!(
         measured.contains_key(&(
-            "tools/ingestion.rs".to_string(),
+            "epigraph-service/ingest_walk.rs".to_string(),
             "server.pool.begin".to_string()
         )),
         "`begin_ingest_tx`'s privileged `server.pool.begin()` is the remaining method-call site \

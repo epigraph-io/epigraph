@@ -1187,9 +1187,10 @@ impl EpiGraphMcpFull {
     /// connection may run a plain transaction on it instead. `reason` is
     /// required and is logged by the paths that honour it.
     ///
-    /// Honoured today ONLY by the document ingest walk
-    /// (`tools::ingestion::do_ingest_document` / `_spine`), which the operator
-    /// `ingest-document` CLI drives on `MaintenancePool`. Every other write path
+    /// Honoured today ONLY by the document ingest walk on this server's `Ctx`
+    /// (`epigraph_service::ingest`, reached through the thin
+    /// `tools::ingestion::do_ingest_document` / `_spine` wrappers), which the
+    /// operator `ingest-document` CLI drives on `MaintenancePool`. Every other write path
     /// still requires [`Self::with_scoped_pool`] and fails closed without it.
     #[must_use]
     pub fn on_a_privileged_pool(mut self, reason: &'static str) -> Self {

@@ -2053,109 +2053,6 @@ pub struct AuthorResponse {
     pub ingested_by: Option<String>,
 }
 
-/// One author of an ingested document, as the walk resolved it (backlog
-/// 94cc12db): the ingest responses' `authors[]`. `agent_id` and `name` are
-/// the two fields those entries always had; the rest say how the node was
-/// chosen and what was written for it.
-#[derive(Debug, Serialize)]
-pub struct IngestAuthorReport {
-    /// The agent the `authored` edge comes from (and the `asserts` edges,
-    /// when `asserts_claims` is true).
-    pub agent_id: String,
-    /// The name as the extraction spelled it.
-    pub name: String,
-    /// The author's index in `source.authors` (gaps where a placeholder or a
-    /// system identity was skipped).
-    pub position: usize,
-    /// `explicit` (an `agent_id`: given now, or kept from an earlier ingest of
-    /// this document), `matched` (the name-derived node existed and no other
-    /// agent has this name), `created` (it did not, and none does), or
-    /// `ambiguous` (other agents have this name: see `candidates`; the ingest
-    /// attached the name-derived node, never one of them).
-    pub status: &'static str,
-    /// What the walk did: `attached_given` (this call's `agent_id`),
-    /// `kept_attached` (no `agent_id` now, but this ingester attached one for
-    /// this spelling on an earlier run, and it stays the author),
-    /// `retracted_name_key` (the name-derived author was removed from this
-    /// paper by an operator replacement: nothing is written for it and it
-    /// asserts nothing; the replacing agent is in `also_at_position`),
-    /// `reused_name_key` or
-    /// `created_name_key`.
-    pub action: &'static str,
-    /// Who vouches for THIS ingester's attribution (each ingest principal
-    /// keeps an `authored` row of its own): `name_derived` (the name path),
-    /// `caller` (the agent is the ingester), `operated_by_caller` (the
-    /// ingester is the human the agent acts for), `confirmed` (this
-    /// ingester's own earlier non-pending attachment, re-named now that it no
-    /// longer speaks for the agent: it stays as written and adds no
-    /// `asserts`), or `pending_countersign` (the authorship is this
-    /// ingester's word, see `pending_ingested_by`; the agent is listed as a
-    /// pending author in this ingester's listing of the paper and asserts
-    /// none of its claims; the named agent, or its live operator, confirms
-    /// or declines it with `countersign_authorship`). Another ingester's
-    /// row, pending or not,
-    /// never decides this one.
-    pub attribution: &'static str,
-    /// True when this agent's `asserts` edges onto the document's claims were
-    /// written by this call: only when this ingester speaks for the agent
-    /// (`caller` / `operated_by_caller`) and its authorship is not pending.
-    pub asserts_claims: bool,
-    /// On a `pending_countersign` author, the ingester recorded on this
-    /// ingester's own stored authorship: always this call's ingester.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending_ingested_by: Option<String>,
-    /// The attached agent's own `display_name`, on an `explicit` author.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    /// The name-derived author an earlier ingest attached for this entry's
-    /// spelling, which this call's `agent_id` replaced: its `authored` edge on
-    /// this paper and its `asserts` edges onto this paper's claims were
-    /// retracted (a claim another of its papers also asserts keeps its edge).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub replaced: Option<ReplacedAuthor>,
-    /// Other agents the document already lists as an author at this same
-    /// `position`, left in place: an earlier ingest with a different spelling
-    /// or order (replacement follows this entry's own spelling: an
-    /// `agent_id` given with a different spelling than the name-derived
-    /// author's is ADDED here, beside it), or another ingester's explicit
-    /// attachment by this spelling (pending or not, at any position) that a
-    /// name-only entry does not keep. This call did not change them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub also_at_position: Vec<String>,
-    /// Other agents whose case- and accent-folded name equals this author's
-    /// (public fields only; `get_agent` gives the card). To make one of them
-    /// the author instead, re-ingest with `agent_id` (and this entry's same
-    /// spelling) through the operator `ingest-document` CLI: the name-derived
-    /// node is then replaced (`replaced`), never kept beside it. Its edges are
-    /// administrative, so an MCP server refuses that replacement and writes
-    /// nothing.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub candidates: Vec<AuthorCandidate>,
-    /// True when more candidates exist than are listed.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub candidates_truncated: bool,
-}
-
-/// The name-derived author an explicit `agent_id` replaced on a re-ingest.
-#[derive(Debug, Serialize)]
-pub struct ReplacedAuthor {
-    pub agent_id: String,
-    /// Its `authored` edges into this paper retracted (0 or 1).
-    pub authored_edges_retracted: u64,
-    /// Its `asserts` edges onto this paper's claims retracted.
-    pub asserts_edges_retracted: u64,
-}
-
-/// An existing agent an absent-`agent_id` author's name also matches.
-#[derive(Debug, Serialize)]
-pub struct AuthorCandidate {
-    pub agent_id: String,
-    pub display_name: Option<String>,
-    /// Always `exact` (folded name equality).
-    pub tier: epigraph_db::MatchTier,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct IngestDocumentParams {
     #[schemars(
@@ -2187,6 +2084,12 @@ pub struct IngestDocumentParams {
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
+    )]
+    #[serde(default)]
+    pub refuse_other_scope_copy: Option<bool>,
 }
 
 /// Inline counterpart to `IngestDocumentParams`. Where `ingest_document`
@@ -2226,6 +2129,12 @@ pub struct IngestDocumentInlineParams {
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
+    )]
+    #[serde(default)]
+    pub refuse_other_scope_copy: Option<bool>,
 }
 
 /// Parameters for the `ingest_document_spine` MCP tool. Phase 1 of the
@@ -2257,71 +2166,20 @@ pub struct IngestDocumentSpineParams {
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
+    )]
+    #[serde(default)]
+    pub refuse_other_scope_copy: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct IngestDocumentSpineResponse {
-    pub paper_id: String,
-    pub paper_title: String,
-    pub doi: String,
-    /// `true` when `doi` is a `urn:epigraph:doc:*` key synthesized because the
-    /// document carries no DOI — it is this document's identity, not a real DOI
-    /// (issue #356). Poll and label with it exactly as returned.
-    pub synthesized_key: bool,
-    /// The document's authors, as resolved (see each one's `attribution`).
-    pub authors: Vec<IngestAuthorReport>,
-    /// The agent that ingested the document (this call's write identity),
-    /// shown apart from the authors: it authors the claim rows, and it is
-    /// the `ingested_by` of every `pending_countersign` authorship THIS call
-    /// wrote (an earlier ingester's pending authorship keeps its own: see
-    /// `authors[].pending_ingested_by`).
-    pub ingested_by: String,
-    pub paragraphs_new: usize,
-    pub paragraphs_deduped: usize,
-    /// How many of the nodes this call created had their embedding QUEUED, to
-    /// be stored after this response, best-effort: 0 when this server has no
-    /// embedding provider. Not a count of stored vectors, which this response
-    /// cannot know (backlog fdacc14f).
-    pub paragraphs_embedding_queued: usize,
-    /// DEPRECATED alias of `paragraphs_embedding_queued`, kept for existing
-    /// readers. Despite its name it was never a count of stored vectors.
-    pub paragraphs_embedded: usize,
-    /// Paragraph paths (e.g. `"sections[0].paragraphs[1]"`) that were written
-    /// as new in this ingest. Atomize exactly these paragraphs, then call
-    /// `ingest_document_inline` with atoms filled for those paths only.
-    pub new_paragraph_paths: Vec<String>,
-    /// Spine nodes this ingest resolved to that belong to a group the ingesting
-    /// agent cannot write, so the document's labels (`doi:` and any caller
-    /// `labels`) were not added to them.
-    /// See `IngestDocumentResponse::converged_claims_unlabelled`.
-    pub converged_claims_unlabelled: usize,
-    /// Spine nodes this ingest resolved to that ANOTHER agent authored: they got
-    /// the document's `doi:` label but not the caller's `labels`.
-    /// See `IngestDocumentResponse::converged_claims_caller_labels_withheld`.
-    pub converged_claims_caller_labels_withheld: usize,
-    /// `true` when every paragraph in the extraction already existed; nothing new was written.
-    pub already_ingested: bool,
-    /// See `IngestDocumentResponse::source_digest_mismatch`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_digest_mismatch: Option<SourceDigestMismatch>,
-    /// See `IngestDocumentResponse::refused_root_attach`: a spine walk writes
-    /// only structural edges, so this is empty unless a structural node it
-    /// converged on is another group's root.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub refused_root_attach: Vec<RefusedRootAttach>,
-}
-
-/// A Tier-1 ingest whose `source_text` digests differently from the digest
-/// the paper row already records (migration 377's set-once
-/// `papers.source_digest`). The ingest completed; the row keeps `stored`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SourceDigestMismatch {
-    /// The digest the paper records: the BLAKE3 (unkeyed, lowercase hex) of
-    /// the exact UTF-8 `source_text` of the first Tier-1 ingest that set it.
-    pub stored: String,
-    /// The BLAKE3 of THIS ingest's `source_text`.
-    pub computed: String,
-}
+// The document walk's answers: defined in the service crate with the walk
+// (backlog 15f37caf).
+pub use epigraph_service::ingest::{
+    AuthorCandidate, IngestAuthorReport, IngestDocumentResponse, IngestDocumentSpineResponse,
+    RefusedRootAttach, ReplacedAuthor, SourceDigestMismatch,
+};
 
 // `structure_source`'s parameters: defined in the service crate with the core
 // both its MCP tool and its HTTP twin run (backlog 22c9321e).
@@ -2781,123 +2639,12 @@ pub struct BatchLinkEpistemicResponse {
     pub targets: Vec<BatchLinkEpistemicTarget>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct IngestDocumentResponse {
-    pub paper_id: String,
-    pub paper_title: String,
-    pub doi: String,
-    /// `true` when `doi` is a `urn:epigraph:doc:*` key synthesized because the
-    /// document carries no DOI — it is this document's identity, not a real DOI
-    /// (issue #356). Poll and label with it exactly as returned.
-    pub synthesized_key: bool,
-    /// The document's authors, as resolved (see each one's `attribution`).
-    pub authors: Vec<IngestAuthorReport>,
-    /// The agent that ingested the document (this call's write identity),
-    /// shown apart from the authors: it authors the claim rows, and it is
-    /// the `ingested_by` of every `pending_countersign` authorship THIS call
-    /// wrote (an earlier ingester's pending authorship keeps its own: see
-    /// `authors[].pending_ingested_by`).
-    pub ingested_by: String,
-    pub claims_ingested: usize,
-    /// How many of the claims this call created had their embedding QUEUED, to
-    /// be stored after this response, best-effort: 0 when this server has no
-    /// embedding provider. Not a count of stored vectors, which this response
-    /// cannot know (backlog fdacc14f).
-    pub claims_embedding_queued: usize,
-    /// DEPRECATED alias of `claims_embedding_queued`, kept for existing
-    /// readers. Despite its name it was never a count of stored vectors.
-    pub claims_embedded: usize,
-    pub claims_skipped_dedup: usize,
-    pub relationships_created: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub claims_ds_wired: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ds_frame_id: Option<String>,
-    /// Atoms this ingest queued for a BBA of their own (the atoms it created,
-    /// and those counted in `atom_bbas_backfilled`) that still carry none
-    /// after it: 0 when every one was wired. Non-zero when the post-commit DS
-    /// half failed for some or all of them; a re-ingest of the same document
-    /// by the same agent, into the same scope, wires them. It counts atom BBAs
-    /// only: an epistemic edge factor whose source atom had no belief when
-    /// the edge was wired is not counted, and a re-ingest does not rewire it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub claims_missing_bba: Option<usize>,
-    /// Atoms this ingest converged on that carried no BBA of their own,
-    /// typically because an earlier ingest's DS half was lost, and that this
-    /// ingest queued for one. No ingest gives another agent's atom one. A
-    /// private or team ingest gives one only to the agent's non-public atoms
-    /// in the ingest's own group, never to a public atom. Such a retry still
-    /// reports `already_ingested`.
-    pub atom_bbas_backfilled: usize,
-    /// Claims this ingest RESOLVED TO (content-addressed convergence onto a row
-    /// that already existed) but could not tag with the document's labels (its
-    /// `doi:` label and any caller `labels`), because they belong to a group the
-    /// ingesting agent cannot write. The paper still `asserts` each of them; only
-    /// the labels are missing. Disclosed rather
-    /// than swallowed, so a caller counting a paper's claim set by label can
-    /// see the gap.
-    ///
-    /// **Who actually sees it.** This response reaches the operator
-    /// `ingest-document` CLI, which calls `do_ingest_document` synchronously,
-    /// and the MCP tools `ingest_document` and `ingest_document_inline` in
-    /// their default (`wait` omitted or true) mode (`ingest_document_spine`
-    /// returns its own response type with the same field). With an explicit
-    /// `wait: false` those two tools answer `queued` and run the walk in a
-    /// spawned task whose response is dropped — then the count reaches only
-    /// the server log (one WARN per unlabelled claim, target
-    /// `tenancy.scoped_write`), and a caller that needs the gap must compare
-    /// the paper's `asserts` edges against its `doi:` label set itself.
-    pub converged_claims_unlabelled: usize,
-    /// Claims this ingest RESOLVED TO that another agent authored, which got the
-    /// document's `doi:` label but NOT the caller's `labels`: caller vocabulary
-    /// (a `resolved`, a `policy:` tag) is never written onto someone else's
-    /// claim by an ingest, even one the ingesting agent's group membership lets
-    /// it write. Disjoint from `converged_claims_unlabelled` (which counts rows
-    /// that got no label at all) and always 0 when the extraction carries no
-    /// `labels`. Reaches callers exactly as `converged_claims_unlabelled` does;
-    /// a `wait: false` (detached) walk logs one WARN per claim (target
-    /// `tenancy.scoped_write`).
-    pub converged_claims_caller_labels_withheld: usize,
-    pub already_ingested: bool,
-    /// Present only for a Tier-1 ingest (the extraction carries
-    /// `source_text`) of a paper whose recorded `source_digest` differs from
-    /// the BLAKE3 of this ingest's text: the paper keeps the first digest
-    /// (set once) and the ingest completed as usual. Absent for a Tier-2
-    /// ingest, for a paper this ingest gave its first digest, for one that
-    /// already recorded the same digest, and for a chunked ingest
-    /// (`source.metadata.chapter_index`), whose text is one chunk of the
-    /// document and is not recorded. A `wait: false` walk logs it instead.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_digest_mismatch: Option<SourceDigestMismatch>,
-    /// Plan `decomposes_to` edges this ingest did NOT write because the
-    /// database refused them (`DCR01`, migration 407): the target is a claim
-    /// this ingest converged on that is the ROOT of a tree (no public parent)
-    /// in a group the ingesting agent does not write, typically a claim
-    /// someone filed on its own that the document repeats. The paper still
-    /// `asserts` that claim and records this ingest of it; only the edge
-    /// placing it under the document's node is missing, and the claim stays
-    /// the root it was. Everything else the document holds was written.
-    /// Absent when nothing was refused. A `wait: false` walk logs one WARN
-    /// per refused edge (target `tenancy.scoped_write`) instead.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub refused_root_attach: Vec<RefusedRootAttach>,
-}
-
-/// One plan `decomposes_to` edge a document ingest skipped because the
-/// database refused it as an attach above another group's root claim
-/// (`DCR01`; see [`IngestDocumentResponse::refused_root_attach`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RefusedRootAttach {
-    /// The document's node the edge would have come from.
-    pub source_id: String,
-    /// The existing claim it would have attached above.
-    pub target_id: String,
-}
-
 // `check_already_ingested`'s parameters and answer: defined in the service
 // crate with the core both its MCP tool and its HTTP twin run (backlog
 // 22c9321e).
-pub use epigraph_service::ingest::{CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse};
+pub use epigraph_service::ingest::{
+    CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, DocumentCopy,
+};
 
 /// `query_paper`'s answer: the paper, and ONE ingest's own listing of it.
 ///
@@ -2956,6 +2703,13 @@ pub struct PaperResponse {
     /// `"blake3"` (plain, unkeyed BLAKE3 over the text's bytes) when
     /// `source_digest` is set, else `null`.
     pub source_digest_alg: Option<&'static str>,
+    /// The listed row's id and scope; `null` for an unknown document.
+    pub paper_id: Option<String>,
+    pub visibility: Option<String>,
+    /// Every `papers` row of the document the caller reads, the listed one
+    /// first (backlog 1b1e16a5): ingests in different scopes write separate
+    /// rows. Never names an owning group.
+    pub copies: Vec<DocumentCopy>,
 }
 
 /// One claim of one ingest's listing of a paper.

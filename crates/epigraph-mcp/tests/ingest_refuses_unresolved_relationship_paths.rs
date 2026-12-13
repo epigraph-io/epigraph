@@ -200,6 +200,7 @@ async fn a_detached_inline_ingest_refuses_unresolved_paths_before_queueing(pool:
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )

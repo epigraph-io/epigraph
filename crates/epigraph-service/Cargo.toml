@@ -13,12 +13,14 @@ repository.workspace = true
 # here to any of the three.
 [dependencies]
 epigraph-auth = { workspace = true }  # AuthContext: the write-identity resolver reads the caller's token
+blake3 = { workspace = true }  # ingest walk: the source digest a paper row records
 chrono = { workspace = true }  # dedup_sweep: a candidate's creation time breaks survivor ties
 epigraph-core = { workspace = true }
 epigraph-crypto = { workspace = true }  # AgentSigner
 epigraph-db = { workspace = true }
 epigraph-ds = { workspace = true }  # ds_auto: frames, mass functions, combination
 epigraph-engine = { workspace = true }  # dedup_sweep: the administrative cascade (admin_cascade); ds_auto: belief profiles, calibration, edge factors
+epigraph-ingest-executor = { workspace = true }  # ingest walk: caller authorship and the system agent's write authority
 epigraph-ingest = { workspace = true }  # ds_auto: document axis declarations; ingest: the structurer and the document schema
 epigraph-interfaces = { workspace = true }  # LlmProvider, LlmError, the provider registry; recall_context: the groundedness gate's provider
 schemars = { workspace = true, features = ["chrono04"] }  # ingest, claims_read, alternative_sets, recall: the MCP tools' parameter schemas (recall's `since` is a timestamp)

@@ -118,6 +118,7 @@ async fn ingest_wait(server: &EpiGraphMcpFull, pool: &PgPool, extraction: Docume
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -374,6 +375,7 @@ async fn spine_wait(server: &EpiGraphMcpFull, pool: &PgPool, extraction: Documen
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -713,6 +715,7 @@ async fn a_document_repeating_another_groups_root_claim_is_ingested_without_atta
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )

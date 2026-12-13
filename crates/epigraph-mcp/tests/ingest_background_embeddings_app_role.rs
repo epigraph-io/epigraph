@@ -111,6 +111,7 @@ fn params(
         visibility: visibility.map(str::to_string),
         group_id: group.map(|g| g.to_string()),
         workflow_id: None,
+        refuse_other_scope_copy: None,
     }
 }
 
@@ -339,6 +340,7 @@ async fn a_default_spine_ingest_into_the_authors_team_is_embedded(pool: PgPool) 
             visibility: None,
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )
@@ -462,6 +464,7 @@ async fn a_server_with_no_embedding_provider_reports_nothing_queued(pool: PgPool
             visibility: Some("public".to_string()),
             group_id: None,
             workflow_id: None,
+            refuse_other_scope_copy: None,
         },
         None,
     )

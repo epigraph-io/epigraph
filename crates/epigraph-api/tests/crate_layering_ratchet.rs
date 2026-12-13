@@ -110,7 +110,11 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     // (routes/mcp_twins.rs: 17 -> 14 -> 0, entry deleted. Backlog 22c9321e and
     // 36c354e5 moved the MCP read twins' cores to
     // `epigraph_service::{ingest, claims_read, alternative_sets}`.)
-    ("crates/epigraph-cli/src/bin/ingest_document.rs", 5),
+    // 5 -> 3: the walk and its tenancy come from `epigraph_service::ingest`
+    // and the drain bound from `epigraph_service::background` (backlog
+    // eab51ec4); the server object (the walk's host), its embedder and the
+    // MCP error text a failure prints stay.
+    ("crates/epigraph-cli/src/bin/ingest_document.rs", 3),
     ("crates/epigraph-cli/src/bin/ingest_git/tests.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_literature.rs", 1),
     ("crates/epigraph-cli/src/bin/privatize.rs", 1),

@@ -1,6 +1,6 @@
 //! Deterministic document-ingest authors (backlog 94cc12db).
 //!
-//! Called by the one document walk (`tools::ingestion::walk_document`), at
+//! Called by the one document walk (`super::walk`'s `walk_document`), at
 //! both of its levels: the full ingest (`do_ingest_document`, behind
 //! `ingest_document` / `ingest_document_inline` and the CLI bin) and the spine
 //! (`do_ingest_document_spine`). The two walks used to carry two copies of the
@@ -91,8 +91,8 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::errors::{internal_error, invalid_params, McpError};
-use crate::types::{AuthorCandidate, IngestAuthorReport, ReplacedAuthor};
+use super::{AuthorCandidate, IngestAuthorReport, ReplacedAuthor};
+use crate::errors::{internal_error, invalid_params, ServiceError};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     AgentLookupRepository, AgentRepository, AuthorNode, DbError, PaperAuthorEdge, PaperRepository,
@@ -119,7 +119,7 @@ pub const ATTRIBUTION_CONFIRMED: &str = "confirmed";
 
 /// An explicit `agent_id` that passed every check, and whether the ingester
 /// speaks for it.
-pub(crate) struct ExplicitAuthor {
+pub struct ExplicitAuthor {
     pub node: AuthorNode,
     /// [`ATTRIBUTION_CALLER`], [`ATTRIBUTION_OPERATED`] or
     /// [`ATTRIBUTION_PENDING`].
@@ -128,7 +128,7 @@ pub(crate) struct ExplicitAuthor {
 
 /// One author the walk will attach: its original index, the agent, what to
 /// write, and the report entry.
-pub(crate) struct ResolvedAuthor {
+pub struct ResolvedAuthor {
     pub idx: usize,
     pub agent_id: Uuid,
     /// Write this agent's `asserts` edges onto the document's claims.
@@ -141,7 +141,7 @@ pub(crate) struct ResolvedAuthor {
 }
 
 /// The `authored` edge properties for one resolved author.
-pub(crate) fn authored_edge_properties(
+pub fn authored_edge_properties(
     resolved: &ResolvedAuthor,
     author: &AuthorEntry,
     ingester: Uuid,
@@ -182,9 +182,9 @@ pub(crate) fn authored_edge_properties(
 
 /// The caller-payload half of the check, before any database access: each
 /// `agent_id` parses, is not on a placeholder name, and is not repeated.
-pub(crate) fn parse_explicit_author_ids(
+pub fn parse_explicit_author_ids(
     authors: &[AuthorEntry],
-) -> Result<Vec<Option<Uuid>>, McpError> {
+) -> Result<Vec<Option<Uuid>>, ServiceError> {
     epigraph_ingest::common::schema::parse_author_agent_ids(authors).map_err(invalid_params)
 }
 
@@ -204,7 +204,7 @@ fn name_key(name: &str) -> [u8; 32] {
 /// # Errors
 /// `internal_error` for an undeclared tenancy, which the walk never passes
 /// (its plan refuses it first).
-pub(crate) fn author_scope(decl: epigraph_core::TenancyDecl) -> Result<Option<Uuid>, McpError> {
+pub fn author_scope(decl: epigraph_core::TenancyDecl) -> Result<Option<Uuid>, ServiceError> {
     match decl {
         epigraph_core::TenancyDecl::Declared {
             visibility: epigraph_core::Visibility::Public,
@@ -233,7 +233,7 @@ async fn paper_name_node(
     key: &[u8; 32],
     edges: &[PaperAuthorEdge],
     removed: &HashSet<Uuid>,
-) -> Result<Option<Uuid>, McpError> {
+) -> Result<Option<Uuid>, ServiceError> {
     if scope.is_some() && (!removed.is_empty() || edges.iter().any(|e| !e.explicit)) {
         if let Some(public) = name_node(&mut *conn, None, key).await? {
             if removed.contains(&public)
@@ -252,7 +252,7 @@ async fn name_node(
     conn: &mut sqlx::PgConnection,
     scope: Option<Uuid>,
     key: &[u8; 32],
-) -> Result<Option<Uuid>, McpError> {
+) -> Result<Option<Uuid>, ServiceError> {
     match scope {
         None => Ok(AgentRepository::get_by_public_key(&mut *conn, key)
             .await
@@ -272,7 +272,7 @@ async fn attributions(
     conn: &mut sqlx::PgConnection,
     writer: Uuid,
     agents: &[Uuid],
-) -> Result<HashMap<Uuid, &'static str>, McpError> {
+) -> Result<HashMap<Uuid, &'static str>, ServiceError> {
     let how = AgentRepository::speaks_for(&mut *conn, writer, agents)
         .await
         .map_err(internal_error)?;
@@ -328,11 +328,11 @@ fn effective_attribution(
 /// Runs on the connection the caller holds: the handlers' synchronous
 /// preflight (so the queued path refuses before it answers `queued`) and
 /// the walk's own transaction, so both decide the same way.
-pub(crate) async fn check_explicit_author_ids(
+pub async fn check_explicit_author_ids(
     conn: &mut sqlx::PgConnection,
     authors: &[AuthorEntry],
     writer: Uuid,
-) -> Result<HashMap<usize, ExplicitAuthor>, McpError> {
+) -> Result<HashMap<usize, ExplicitAuthor>, ServiceError> {
     let ids = parse_explicit_author_ids(authors)?;
     let given: Vec<(usize, Uuid)> = ids
         .iter()
@@ -420,7 +420,7 @@ async fn retract_replaced_name_nodes(
     authors: &[AuthorEntry],
     explicit: &HashMap<usize, ExplicitAuthor>,
     edges: &[PaperAuthorEdge],
-) -> Result<HashMap<usize, ReplacedAuthor>, McpError> {
+) -> Result<HashMap<usize, ReplacedAuthor>, ServiceError> {
     let mut out = HashMap::new();
     if explicit.is_empty() || edges.is_empty() {
         return Ok(out);
@@ -488,14 +488,14 @@ async fn retract_replaced_name_nodes(
 /// when the document's `papers` row already exists, the replacement
 /// [`resolve_document_authors`] will make, so an author whose name-derived
 /// node this caller cannot retract is refused before anything is queued.
-pub(crate) async fn preflight_document_authors(
+pub async fn preflight_document_authors(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
     scope: Option<Uuid>,
     authors: &[AuthorEntry],
     writer: Uuid,
     paper_id: Option<Uuid>,
-) -> Result<(), McpError> {
+) -> Result<(), ServiceError> {
     let explicit = check_explicit_author_ids(conn, authors, writer).await?;
     if let (Some(paper_id), false) = (paper_id, explicit.is_empty()) {
         let edges = PaperRepository::author_edges_conn(conn, viewer, paper_id)
@@ -514,7 +514,7 @@ pub(crate) async fn preflight_document_authors(
 /// identity; `paper_id` the document's `papers` row.
 // `scope` is the eighth: the walk's tenancy decides which node a name is.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_document_authors(
+pub async fn resolve_document_authors(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
     scope: Option<Uuid>,
@@ -523,7 +523,7 @@ pub(crate) async fn resolve_document_authors(
     paper_id: Uuid,
     tool_name: &'static str,
     paper_title: &str,
-) -> Result<Vec<ResolvedAuthor>, McpError> {
+) -> Result<Vec<ResolvedAuthor>, ServiceError> {
     let explicit = check_explicit_author_ids(conn, authors, writer).await?;
     // The document's authors as earlier ingests left them.
     let edges = if authors.is_empty() {

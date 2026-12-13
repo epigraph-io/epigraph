@@ -1,9 +1,11 @@
 //! Operator CLI for the canonical hierarchical `ingest_document` pipeline.
 //!
 //! This is intentionally a thin wrapper around
-//! `epigraph_mcp::tools::ingestion::do_ingest_document`: it gives operators a
+//! `epigraph_service::ingest::do_ingest_document_reporting`, the document walk
+//! the MCP tools also run (backlog eab51ec4): it gives operators a
 //! per-invocation database target without forking the ingestion logic away from
-//! the MCP tool.
+//! the MCP tool. The MCP server object is still the walk's host here, for its
+//! embedder and background tasks.
 //!
 //! It signs every claim it writes, so it needs a real key: `--agent-key-file`,
 //! `EPIGRAPH_INGEST_AGENT_KEY` or `--agent-key` (backlog bfc2eff8). There is
@@ -27,8 +29,8 @@ use clap::Parser;
 use epigraph_crypto::AgentSigner;
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::embed::McpEmbedder;
-use epigraph_mcp::tools::ingestion::{do_ingest_document_reporting, IngestTenancy};
 use epigraph_mcp::EpiGraphMcpFull;
+use epigraph_service::ingest::{do_ingest_document_reporting, IngestTenancy};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -167,14 +169,14 @@ async fn run(
     let (result, tenancy) =
         do_ingest_document_reporting(&server, viewer, &extraction, None, choice)
             .await
-            .map_err(|e| anyhow!("ingest_document failed: {}", e.message))?;
+            .map_err(|e| anyhow!("ingest_document failed: {}", ingest_error_text(e)))?;
     // The walk returns once its transaction commits, with its embedding loop
     // still running on the server's `BackgroundTasks`. Exiting here would drop
     // that loop and leave the new claims with no vector, so wait for it, with
     // the stdio server's bound (`EPIGRAPH_MCP_STDIO_DRAIN_SECS`).
     let background = server.background_tasks();
     if background.active() > 0 {
-        let limit = epigraph_mcp::background::exit_drain_timeout();
+        let limit = epigraph_service::background::exit_drain_timeout();
         if !background.wait_idle(limit).await {
             eprintln!(
                 "ingest-document: the embedding loop did not finish within {} s; claims it had \
@@ -184,12 +186,7 @@ async fn run(
             );
         }
     }
-    let text = result
-        .content
-        .first()
-        .and_then(|c| c.as_text())
-        .map(|t| t.text.as_str())
-        .ok_or_else(|| anyhow!("ingest_document returned no text content"))?;
+    let text = serde_json::to_string_pretty(&result).context("serialize the ingest's answer")?;
 
     // stdout stays the ingest's JSON; where the claims landed goes to stderr,
     // because a default ingest by a teamless agent (a fresh key with no team)
@@ -197,6 +194,13 @@ async fn run(
     eprintln!("{}", tenancy_line(&tenancy));
     println!("{text}");
     Ok(())
+}
+
+/// What a failed ingest prints: the text the MCP tool would answer with
+/// (the MCP server's `from_service`), so a fault is redacted, and a refusal
+/// is worded, exactly as before the walk moved to the service crate.
+fn ingest_error_text(e: epigraph_service::ServiceError) -> String {
+    epigraph_mcp::errors::from_service(e).message.to_string()
 }
 
 /// The one stderr line that says where this run's new claims landed.

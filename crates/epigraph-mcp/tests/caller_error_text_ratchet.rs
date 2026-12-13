@@ -425,12 +425,17 @@ fn no_caller_facing_internal_error_carries_an_error() {
 /// `tools/viewer.rs` and `claim_helper.rs` there, into `Ctx`): a
 /// `ServiceError` whose message the MCP server sends as written
 /// (`InvalidParams`, `Denied`, `Internal`, and `InternalLogged`'s `message`
-/// field). Its `cause` field is the logged side and is not scanned.
+/// field). Its `cause` field is the logged side and is not scanned. The bare
+/// `internal_error_text(` and `internal_error_logged(` are the service's
+/// spellings of the MCP crate's [`CONSTRUCTORS`] (`errors.rs`), which the
+/// document walk kept when it moved here (backlog 15f37caf).
 const SERVICE_CONSTRUCTORS: &[&str] = &[
     "ServiceError::Internal(",
     "ServiceError::Denied(",
     "ServiceError::InvalidParams(",
     "message: ",
+    "internal_error_text(",
+    "internal_error_logged(",
 ];
 
 /// Service-crate files where the bare `message: ` spelling is NOT a

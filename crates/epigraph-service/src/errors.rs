@@ -10,6 +10,7 @@
 //! | [`Denied`](ServiceError::Denied)     | `INVALID_REQUEST`   | 403                  |
 //! | [`Internal`](ServiceError::Internal), [`InternalLogged`](ServiceError::InternalLogged), [`Fault`](ServiceError::Fault) | `INTERNAL_ERROR` | 500 |
 //! | [`Repository`](ServiceError::Repository) | by the repository error | by [`repository_class`] |
+//! | [`Write`](ServiceError::Write)    | by the write's error (`db_caller_error`) | by [`write_class`] |
 //!
 //! The mapping was the MCP crate's `errors::http_class` (backlog fff61b9e), which
 //! classified a JSON-RPC error by its code so the MCP tools and their HTTP
@@ -65,6 +66,18 @@ pub enum ServiceError {
     /// front end from its type; [`repository_class`] is the HTTP class.
     #[error(transparent)]
     Repository(epigraph_db::DbError),
+    /// A repository error from a write the caller asked for, classified as
+    /// the MCP server's `db_caller_error` classifies one (the document walk
+    /// moved here with backlog 15f37caf, its call sites unchanged): a refusal
+    /// of the writer's authority, a write row security refused, an elevated
+    /// request's write, a coded supersede refusal and migration 370's `AGS01`
+    /// are denials, invalid data is the caller's input, and anything else is
+    /// a server fault whose coded refusal, if any, is forwarded as written.
+    /// Unlike [`Repository`](Self::Repository), a repository refusal and a
+    /// missing row are NOT the caller's input here: the write paths that map
+    /// with it answered them as faults before the move, and still do.
+    #[error(transparent)]
+    Write(epigraph_db::DbError),
     /// A repository or driver fault. The front end keeps its detail in the
     /// server log and answers a server fault, except for a refusal the
     /// codebase itself authored, which it may forward as written.
@@ -92,7 +105,7 @@ impl ServiceError {
         match self {
             Self::InvalidParams(m) | Self::Denied(m) | Self::Internal(m) => Some(m),
             Self::InternalLogged { message, .. } => Some(message),
-            Self::Repository(_) | Self::Fault(_) => None,
+            Self::Repository(_) | Self::Write(_) | Self::Fault(_) => None,
         }
     }
 
@@ -104,6 +117,7 @@ impl ServiceError {
             Self::Denied(_) => HttpClass::Forbidden,
             Self::Internal(_) | Self::InternalLogged { .. } | Self::Fault(_) => HttpClass::Internal,
             Self::Repository(e) => repository_class(e),
+            Self::Write(e) => write_class(e),
         }
     }
 }
@@ -150,6 +164,26 @@ pub fn repository_class(e: &epigraph_db::DbError) -> HttpClass {
     }
 }
 
+/// The [`HttpClass`] of a write's repository error ([`ServiceError::Write`]):
+/// the class the MCP server's `db_caller_error` answers it with, by JSON-RPC
+/// code. A refusal of the writer's authority, a write row security refused,
+/// a coded supersede refusal and an agent-scope refusal (`AGS01`) are a 403;
+/// invalid data a 400; everything else, a repository refusal and a missing
+/// row included, a 500.
+#[must_use]
+pub fn write_class(e: &epigraph_db::DbError) -> HttpClass {
+    use epigraph_db::DbError;
+    match e {
+        DbError::InvalidData { .. } => HttpClass::BadRequest,
+        DbError::WriteRefused { .. } | DbError::ElevatedReadOnly => HttpClass::Forbidden,
+        e if e.is_write_authority_refusal() || e.is_agent_scope_refusal() => HttpClass::Forbidden,
+        DbError::QueryFailed {
+            source: sqlx::Error::Database(db),
+        } if epigraph_db::supersede_refusal_code(db.message()).is_some() => HttpClass::Forbidden,
+        _ => HttpClass::Internal,
+    }
+}
+
 /// How an HTTP front end answers a [`ServiceError`] (and, through
 /// the MCP crate's `errors::http_class`, an MCP tool's error in an HTTP twin).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +211,75 @@ pub fn http_class(e: &ServiceError) -> HttpClass {
 #[must_use]
 pub fn db_fault(e: epigraph_db::DbError) -> ServiceError {
     ServiceError::Fault(Fault::Db(e))
+}
+
+/// The message every redacted fault carries in place of the error it was
+/// given: the MCP server's `errors::INTERNAL_ERROR_MESSAGE`, which is this.
+pub const INTERNAL_ERROR_MESSAGE: &str = "internal error; the detail is in the server log";
+
+/// A server fault whose detail stays on the server: the service twin of the
+/// MCP server's `errors::internal_error`, for the code that moved here from
+/// its tools with its call sites unchanged (the document walk, backlog
+/// 15f37caf).
+///
+/// A repository or driver error is handed over by type
+/// ([`ServiceError::Fault`]), so the front end forwards a refusal the codebase
+/// authored and redacts anything else, exactly as when the call site mapped
+/// it itself. Any other error becomes [`ServiceError::InternalLogged`]: the
+/// caller reads [`INTERNAL_ERROR_MESSAGE`], and the error goes to the server
+/// log only.
+#[must_use]
+pub fn internal_error<E: std::fmt::Display + 'static>(e: E) -> ServiceError {
+    let mut slot = Some(e);
+    let any = &mut slot as &mut dyn std::any::Any;
+    if let Some(db) = any.downcast_mut::<Option<epigraph_db::DbError>>() {
+        if let Some(db) = db.take() {
+            return ServiceError::Fault(Fault::Db(db));
+        }
+    }
+    if let Some(sql) = any.downcast_mut::<Option<sqlx::Error>>() {
+        if let Some(sql) = sql.take() {
+            return ServiceError::Fault(Fault::Sqlx(sql));
+        }
+    }
+    ServiceError::InternalLogged {
+        message: INTERNAL_ERROR_MESSAGE.to_string(),
+        cause: slot.map_or_else(String::new, |e| e.to_string()),
+    }
+}
+
+/// A server fault whose `message` is designed text the caller reads
+/// ([`ServiceError::Internal`]); never an error's `Display`.
+#[must_use]
+pub fn internal_error_text(message: impl Into<String>) -> ServiceError {
+    ServiceError::Internal(message.into())
+}
+
+/// [`internal_error_text`] for a site that also holds the error that caused
+/// it: `message` (designed text, no error interpolated) goes to the caller,
+/// `cause` to the server log ([`ServiceError::InternalLogged`]).
+#[must_use]
+pub fn internal_error_logged(
+    message: impl Into<String>,
+    cause: impl std::fmt::Display,
+) -> ServiceError {
+    ServiceError::InternalLogged {
+        message: message.into(),
+        cause: cause.to_string(),
+    }
+}
+
+/// The caller's input is wrong ([`ServiceError::InvalidParams`]).
+#[must_use]
+pub fn invalid_params(message: impl Into<String>) -> ServiceError {
+    ServiceError::InvalidParams(message.into())
+}
+
+/// A write's repository error, classified by the front end as the MCP
+/// server's `db_caller_error` classifies it ([`ServiceError::Write`]).
+#[must_use]
+pub fn db_caller_error(e: epigraph_db::DbError) -> ServiceError {
+    ServiceError::Write(e)
 }
 
 /// Parse a caller-supplied UUID; a malformed one is the caller's input,

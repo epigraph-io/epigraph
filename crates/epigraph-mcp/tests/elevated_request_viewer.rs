@@ -509,6 +509,7 @@ fn inline_doc(doi: &str) -> epigraph_mcp::types::IngestDocumentInlineParams {
         visibility: Some("public".to_string()),
         group_id: None,
         workflow_id: None,
+        refuse_other_scope_copy: None,
     }
 }
 

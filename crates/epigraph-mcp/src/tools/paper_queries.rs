@@ -165,13 +165,16 @@ pub async fn query_paper(
     // so the lookup runs on the caller's stamped read like every claim-derived
     // read below: a document another group ingested privately answers exactly
     // as an unknown one (no existence oracle). Of several readable rows (the
-    // caller's group's copy and the public one) the group's own comes first.
+    // caller's group's copy and the public one) the group's own comes first,
+    // and every one is listed in `copies` with its scope (backlog 1b1e16a5):
+    // an ingest in another scope writes another row, which the answer would
+    // otherwise hide.
     let mut read = server.read_as(viewer, "query_paper").await?;
-    let paper = PaperRepository::visible_by_document_key(&mut read, viewer, &params.doi)
+    let rows = PaperRepository::visible_copies_by_document_key(&mut read, viewer, &params.doi)
         .await
-        .map_err(internal_error)?
-        .into_iter()
-        .next();
+        .map_err(internal_error)?;
+    let copies: Vec<DocumentCopy> = rows.iter().cloned().map(DocumentCopy::from).collect();
+    let paper = rows.into_iter().next();
 
     let Some(paper) = paper else {
         return success_json(&PaperResponse {
@@ -191,6 +194,9 @@ pub async fn query_paper(
             ingests_truncated: false,
             source_digest: None,
             source_digest_alg: None,
+            paper_id: None,
+            visibility: None,
+            copies,
         });
     };
 
@@ -332,6 +338,9 @@ pub async fn query_paper(
         ingests_truncated,
         source_digest_alg: source_digest.as_ref().map(|_| SOURCE_DIGEST_ALG),
         source_digest,
+        paper_id: Some(paper.id.to_string()),
+        visibility: Some(paper.visibility),
+        copies,
     })
 }
 
