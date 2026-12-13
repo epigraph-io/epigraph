@@ -377,6 +377,18 @@ async fn the_262_undo_restores_217s_mint(pool: PgPool) {
         at_head, "b98f7326df4cc26924091dc61a8289f3",
         "calibration: at head the body is 262's, not 217's"
     );
+    // 417 re-states 262's mint (its body moves into
+    // `epigraph_mint_edge_factor`), and 262's undo checks that body, so 417's
+    // undo runs first and puts 262's body back.
+    let undo_417 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/417-undo.sql"
+    ))
+    .expect("read the 417 undo");
+    sqlx::raw_sql(&undo_417)
+        .execute(&pool)
+        .await
+        .expect("the 417 undo applies at head");
     let undo = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/262-undo.sql"
