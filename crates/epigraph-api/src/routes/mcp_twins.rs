@@ -380,14 +380,44 @@ impl RecallHost for AppState {
 /// The dimension of the `claims.embedding` column recall's dense leg ranks.
 const RECALL_EMBEDDING_DIM: usize = 1536;
 
+/// The embedding service whose query vectors may rank `claims.embedding`, or
+/// why there is none.
+///
+/// `embedding_service_from_env` always installs a service: OpenAI, else Jina,
+/// else a deterministic 1536-d mock. Only OpenAI's vectors are in the space the
+/// stored column holds, which is the rule
+/// [`AppState::may_store_embeddings`] states for writes (backlog 211bd623). A
+/// query vector ranks against that same column, so the rule is the read's
+/// too: a mock or Jina query vector passes the dimension check and ranks the
+/// dense leg by nothing the query means. MCP's embedder is OpenAI's only, so
+/// without this the twins would rank where the tools degrade or refuse.
+fn claims_space_embedding_service(
+    state: &AppState,
+) -> Result<&crate::state::SharedEmbeddingService, &'static str> {
+    if !state.may_store_embeddings() {
+        return Err("the embedding provider does not own the claims vector space");
+    }
+    state
+        .embedding_service()
+        .ok_or("no embedding service is configured")
+}
+
 /// The query embedding for `POST /api/v1/recall`, as the pgvector literal the
 /// core takes; `None` runs the lexical leg only.
 ///
-/// Unlike `/search/semantic`, never the mock vector: a mock query vector
-/// would rank the dense leg by an order unrelated to the query, where the
-/// tool's answer without an embedder is the lexical leg alone.
+/// Unlike `/search/semantic`, never a mock or Jina vector: the tool's
+/// embedder is OpenAI's only, and a query vector from any other provider
+/// would rank the dense leg by an order unrelated to the stored vectors (see
+/// [`claims_space_embedding_service`]), where the tool's answer without an
+/// embedder is the lexical leg alone.
 async fn recall_query_embedding(state: &AppState, query: &str) -> Option<String> {
-    let service = state.embedding_service()?;
+    let service = match claims_space_embedding_service(state) {
+        Ok(service) => service,
+        Err(why) => {
+            tracing::warn!(reason = why, "recall: no query embedding; lexical leg only");
+            return None;
+        }
+    };
     if service.dimension() != RECALL_EMBEDDING_DIM {
         tracing::warn!(
             service_dim = service.dimension(),
@@ -438,16 +468,15 @@ pub async fn recall(
 /// literal the core takes. Unlike [`recall_query_embedding`] there is no
 /// lexical fallback to degrade to: MCP `recall_with_context` fails with
 /// `recall_fault("could not embed the query", ..)` when its embedder does, and
-/// so does this. Never the mock vector, for the reason `recall`'s gives.
+/// so does this. Never a mock or Jina vector, for the reason `recall`'s
+/// gives.
 async fn recall_with_context_query_embedding(
     state: &AppState,
     query: &str,
 ) -> Result<String, ServiceError> {
     use epigraph_service::recall_context::recall_fault;
     const STEP: &str = "could not embed the query";
-    let service = state
-        .embedding_service()
-        .ok_or_else(|| recall_fault(STEP, "no embedding service is configured"))?;
+    let service = claims_space_embedding_service(state).map_err(|why| recall_fault(STEP, why))?;
     if service.dimension() != RECALL_EMBEDDING_DIM {
         return Err(recall_fault(
             STEP,

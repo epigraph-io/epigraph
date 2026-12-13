@@ -30,6 +30,7 @@ mod fixture;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
+use epigraph_api::embedding_restore::EmbeddingProviderKind;
 use epigraph_api::{create_router, ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
@@ -43,14 +44,16 @@ use uuid::Uuid;
 
 /// The router and the MCP server, both over one app-role `ScopedPool`.
 async fn surfaces(pool: &PgPool) -> (Router, EpiGraphMcpFull) {
-    surfaces_with(pool, None).await
+    surfaces_with(pool, None, None).await
 }
 
 /// [`surfaces`], the router's state carrying `embedding` as its embedding
-/// service.
+/// service and `provider` as the provider it declares (as `bin/server.rs`
+/// declares the one `embedding_service_from_env` found).
 async fn surfaces_with(
     pool: &PgPool,
     embedding: Option<epigraph_api::state::SharedEmbeddingService>,
+    provider: Option<EmbeddingProviderKind>,
 ) -> (Router, EpiGraphMcpFull) {
     let url = fixture::database_url_for(pool).await;
     let scoped =
@@ -62,6 +65,9 @@ async fn surfaces_with(
     state.scoped = Some(scoped.clone());
     if let Some(service) = embedding {
         state = state.with_embedding_service(service);
+    }
+    if let Some(provider) = provider {
+        state = state.with_embedding_provider(provider);
     }
     let router = create_router(state);
 
@@ -1157,6 +1163,103 @@ async fn recall_twin_answers_the_tools_invalid_params_as_a_400(pool: PgPool) {
     assert_eq!(bad_request_message(status, &body), err.message);
 }
 
+/// The route ranks its dense leg by a query vector only when the process's
+/// embedding provider owns `claims.embedding` (OpenAI), as the tool's
+/// OpenAI-only embedder does. `embedding_service_from_env` falls through to
+/// Jina or a 1536-d mock, both of which pass the dimension check; their query
+/// vectors would rank the dense leg by nothing the query means, where the
+/// tool, unable to embed, serves the lexical leg alone.
+///
+/// One fixture, three providers. With OpenAI the route equals the tool handed
+/// the same query vector (dense-leg parity), and the dense leg visibly adds a
+/// claim with no lexical match; with the mock or Jina the route equals the
+/// tool's lexical answer, which has no such claim. A G member and a
+/// non-member are driven each time: G's private claim, reachable only through
+/// the dense leg, is recalled only for G and only when the dense leg runs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_twin_ranks_by_a_query_vector_only_from_the_provider_that_owns_the_claims_column(
+    pool: PgPool,
+) {
+    let (g_member, g) = fixture::seed_agent_with_group(&pool, "recall-dense-g").await;
+    let (h_member, _) = fixture::seed_agent_with_group(&pool, "recall-dense-h").await;
+    let lexical =
+        fixture::seed_public_claim(&pool, g_member, "quorvalium lattice, the public note").await;
+    let dense_only =
+        fixture::seed_public_claim(&pool, g_member, "an unrelated note on tidal mills").await;
+    let g_dense =
+        fixture::seed_group_claim(&pool, g_member, g, "group G's note on windmills").await;
+    for (claim, axis, tilt) in [(dense_only, 2, 0.1), (g_dense, 3, 0.2)] {
+        fixture::set_claim_embedding(
+            &pool,
+            claim,
+            &epigraph_db::pgvector_literal(&tilted(axis, tilt)),
+        )
+        .await;
+    }
+    let query = epigraph_db::pgvector_literal(&tilted(1, 0.0));
+    let params = json!({ "query": "quorvalium lattice", "min_truth": 0.0, "limit": 10 });
+
+    for (provider, ranks) in [
+        (EmbeddingProviderKind::OpenAi, true),
+        (EmbeddingProviderKind::Mock, false),
+        (EmbeddingProviderKind::Jina, false),
+    ] {
+        let (router, server) = surfaces_with(
+            &pool,
+            Some(std::sync::Arc::new(AxisZeroEmbedder)),
+            Some(provider),
+        )
+        .await;
+        for (who, agent, sees_g) in [
+            ("G member", g_member, true),
+            ("H member (not in G)", h_member, false),
+        ] {
+            let who = format!("{provider:?}/{who}");
+            let viewer = mcp_viewer(&server, agent).await;
+            let tool = tools::memory::__test_only::recall_with_pgvec(
+                &server,
+                &viewer,
+                serde_json::from_value(params.clone()).unwrap(),
+                ranks.then(|| query.clone()),
+            )
+            .await
+            .expect("recall");
+            let tool = tool_json(&tool);
+            let (status, body) = call(
+                &router,
+                Method::POST,
+                "/api/v1/recall",
+                Some(&bearer(agent, &["claims:read"])),
+                Some(params.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{who}: {body}");
+            assert_eq!(
+                body["results"], tool["results"],
+                "{who}: the route and the tool disagree on a hit"
+            );
+
+            let hits = recall_hits(&who, "route", &body);
+            let ids: Vec<&str> = hits.iter().map(|(id, _)| id.as_str()).collect();
+            assert!(
+                ids.contains(&lexical.to_string().as_str()),
+                "{who}: the lexical match is recalled: {body}"
+            );
+            assert_eq!(
+                ids.contains(&dense_only.to_string().as_str()),
+                ranks,
+                "{who}: the claim with no lexical match is recalled only by a dense leg \
+                 the provider may rank: {body}"
+            );
+            assert_eq!(
+                ids.contains(&g_dense.to_string().as_str()),
+                ranks && sees_g,
+                "{who}: G's private claim is recalled only for G, and only by the dense leg: {body}"
+            );
+        }
+    }
+}
+
 // ── recall_with_context ────────────────────────────────────────────────────
 
 const DIM: usize = 1536;
@@ -1218,7 +1321,12 @@ fn without_event_id(mut v: Value) -> Value {
 async fn recall_with_context_twin_returns_the_tool_answer_and_hides_another_groups_claim(
     pool: PgPool,
 ) {
-    let (router, server) = surfaces_with(&pool, Some(std::sync::Arc::new(AxisZeroEmbedder))).await;
+    let (router, server) = surfaces_with(
+        &pool,
+        Some(std::sync::Arc::new(AxisZeroEmbedder)),
+        Some(EmbeddingProviderKind::OpenAi),
+    )
+    .await;
     let (g_member, g) = fixture::seed_agent_with_group(&pool, "rwc-g").await;
     let (h_member, h) = fixture::seed_agent_with_group(&pool, "rwc-h").await;
     let public = fixture::seed_public_claim(&pool, g_member, "the public note").await;
@@ -1334,4 +1442,68 @@ async fn recall_with_context_twin_refuses_as_the_tool_and_never_ranks_without_an
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}
+
+/// `POST /api/v1/recall/context` has no lexical leg to fall back to, so a
+/// provider that does not own `claims.embedding` (the mock or Jina, both 1536-d
+/// here) is the tool's "could not embed the query" fault: a 500, never a
+/// ranking by that provider's vector. OpenAI's ranks, as the control. The
+/// tool itself, with no OpenAI embedder, refuses the same request.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_with_context_twin_never_ranks_by_a_provider_that_does_not_own_the_claims_column(
+    pool: PgPool,
+) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "rwc-provider").await;
+    let public = fixture::seed_public_claim(&pool, agent, "the public note").await;
+    fixture::set_claim_embedding(
+        &pool,
+        public,
+        &epigraph_db::pgvector_literal(&tilted(1, 0.1)),
+    )
+    .await;
+    let params = json!({ "query": "which note", "min_truth": 0.0, "limit": 10 });
+
+    for (provider, ranks) in [
+        (EmbeddingProviderKind::OpenAi, true),
+        (EmbeddingProviderKind::Mock, false),
+        (EmbeddingProviderKind::Jina, false),
+    ] {
+        let (router, server) = surfaces_with(
+            &pool,
+            Some(std::sync::Arc::new(AxisZeroEmbedder)),
+            Some(provider),
+        )
+        .await;
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/api/v1/recall/context",
+            Some(&bearer(agent, &["claims:read"])),
+            Some(params.clone()),
+        )
+        .await;
+        if ranks {
+            assert_eq!(status, StatusCode::OK, "{provider:?}: {body}");
+            assert!(
+                body["results"].as_array().is_some_and(|r| r
+                    .iter()
+                    .any(|h| h["paragraph_id"] == json!(public.to_string()))),
+                "{provider:?}: the embedded claim is ranked: {body}"
+            );
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{provider:?}: ranked by a vector outside the claims space: {body}"
+            );
+            let viewer = mcp_viewer(&server, agent).await;
+            tools::recall::recall_with_context(
+                &server,
+                &viewer,
+                serde_json::from_value(params.clone()).unwrap(),
+            )
+            .await
+            .expect_err("the tool cannot embed without OpenAI");
+        }
+    }
 }
