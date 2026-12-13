@@ -59,10 +59,17 @@
 //! `ds_bayesian_divergence` rows as folded for the old audience. The act then
 //! writes the claim's `ds_combined_beliefs` rows afresh, at the keys it had
 //! before the act and for the new audience
-//! ([`crate::scoped_belief::refresh_scoped_beliefs`]: `global` and
-//! `perspective` scopes, each best-effort under its own savepoint as the REST
-//! route writes them), so a scoped read right after the act finds a value
-//! (backlog 4d8df0cf). A key with nothing admissible left gets no row.
+//! ([`crate::scoped_belief::refresh_scoped_beliefs`]: `global`,
+//! `perspective` and `community` scopes, each best-effort under its own
+//! savepoint as the REST route writes them), so a scoped read right after the
+//! act finds a value (backlog 4d8df0cf). A key with nothing admissible left
+//! gets no row. A community row is the fold of its member perspectives'
+//! admissible BBAs, the members read on the act's own transaction. A
+//! `perspective` or `community` row is written only when its scope is at
+//! least as widely readable as the claim after the act (public, or owned by
+//! a non-public claim's new owner group): the row takes the claim's tenancy,
+//! so a row keyed by a private scope would show the new audience that scope,
+//! its id and its fold.
 //!
 //! # The Beta track
 //!
@@ -111,9 +118,17 @@
 //!
 //! # What is not refolded here (residuals)
 //!
-//! * A claim with no cache-owner frame (only ingest template rows, or a
-//!   non-procedural compound) is left as `recompute_claim_cached_belief` leaves
-//!   it: unchanged.
+//! * A claim with no cache-owner frame is left as `recompute_claim_cached_belief`
+//!   leaves it, unchanged, unless it is a non-procedural compound whose cache
+//!   could have folded an input the new audience may not read: that cache
+//!   (which `update_with_evidence` writes as a fold of the compound's own
+//!   BBAs) is vacated to the explicit vacuous value, and `truth_value`
+//!   follows it to 0.5 (backlog 0d9dfd24,
+//!   `edge_factor::recompute_widened_claim_cached_belief`). It is not refolded:
+//!   SPEC §4.2 writes nothing to a compound's cache (its belief is a query
+//!   over its leaves), and the vacate is the one write a compound's cache
+//!   already takes (the retraction cascade's unbacked arm). A template-only
+//!   claim has no combine input, so its cache is no fold of one.
 //! * A claim whose owner frame has only inadmissible rows while ANOTHER frame
 //!   still has an admissible one is vacated, not refolded from that other
 //!   frame: the act keeps the recorded owner
@@ -121,11 +136,14 @@
 //!   claim's next ordinary recompute hands the cache to that other frame
 //!   (the admissible-first owner rule, backlog 8d720490 (1)).
 //! * `claims.truth_value` follows the refold only where the cache was
-//!   written. A claim the refold leaves unchanged (the first item: a
-//!   template-only claim, a non-procedural compound) keeps its `truth_value`,
-//!   which can still carry an input the new audience cannot read (a value a
-//!   propagation wrote); there is no admissible fold to replace it with here.
-//!   A claim at the deprecation marker keeps it (see "`truth_value`").
+//!   written. A claim the refold leaves unchanged (the first item) keeps its
+//!   `truth_value`: a value no fold of a combine input wrote (authored, or a
+//!   template-only claim's), or a compound copy whose cache was written before
+//!   every inadmissible input was first stored, so it cannot carry one. A
+//!   value some other writer put there without writing the cache (a
+//!   propagation, `batch_update_truth_values`, which folds neighbours'
+//!   influence in whatever the cache holds) is not told apart and is kept. A
+//!   claim at the deprecation marker keeps it (see "`truth_value`").
 //! * Claims moved by 206 before this ran keep the value folded then. Claims
 //!   moved before the Beta-track rebuild existed keep the track they carried
 //!   (see "The Beta track") until an operator runs the one-off
@@ -139,9 +157,13 @@
 //!   audience. The cache refold has the same window. The next act on the
 //!   claim, or [`rebuild_moved_beta_tracks`] (which locks `FOR UPDATE`),
 //!   clears it.
-//! * A `community` scoped row is not written afresh: its fold reads the
-//!   community's members and mass override on the raw pool. It stays absent
-//!   until the next computation that stores it.
+//! * A `community` scoped row of a community with a mass override on the
+//!   row's frame, or of one the caller does not read, is not written afresh:
+//!   the REST route stores the override there, the community's own frame-wide
+//!   masses rather than a fold of the claim's evidence, and the act does not
+//!   carry it to the new audience. It stays absent until the next computation
+//!   that stores it. Neither is a `perspective` or `community` row whose
+//!   scope the claim's new readers may not read (see "Scoped beliefs").
 //! * `ds_bayesian_divergence` rows are not written afresh. A row records one
 //!   evidence write (the BetP after it against the posterior after it), and
 //!   the act is not one; the claim's next live evidence write records its row

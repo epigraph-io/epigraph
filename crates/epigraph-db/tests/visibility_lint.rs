@@ -4362,6 +4362,17 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `epigraph_app` by `community_membership_integrity.rs`.",
     ),
     (
+        "community.rs",
+        "member_perspective_ids",
+        "ONE statement, `SELECT perspective_id FROM community_members WHERE community_id = $1`. \
+         `community_members` carries no RLS and no tenancy columns to filter (see `remove_member` \
+         above), and the ids returned are keys only: the one claim-data read they feed, \
+         `MassFunctionRepository::get_for_claim_frame_perspectives`, takes the viewer and \
+         splices it. Generic so a widening act (`epigraph_engine::scoped_belief`, backlog \
+         4d8df0cf) reads the members on its own stamped transaction, after \
+         `CommunityRepository::get_by_id` has gated the community on the caller's viewer.",
+    ),
+    (
         "recall_event.rs",
         "log",
         "ONE INSERT INTO `recall_events` with an explicit `(visibility, owner_group_id)` \

@@ -2161,8 +2161,11 @@ pub async fn recompute_claim_cached_belief(
 /// read) while its `claim_validity` keeps an admissible input would serve the
 /// old `binary_truth` fold, and the influence of what stayed behind, to the
 /// wider audience (backlog 31285392). A claim with no cache still gets none,
-/// and a claim with no owner frame (a non-procedural compound, template-only
-/// rows) is left as it was.
+/// and a claim with no owner frame (template-only rows) is left as it was.
+///
+/// **A compound** (no owner frame either) whose cache could have folded an
+/// input the new audience may not read is vacated
+/// (`recompute_widened_compound_cache`, backlog 0d9dfd24).
 ///
 /// Returns whether the cache was written (as [`recompute_claim_cached_belief`]).
 ///
@@ -2178,7 +2181,7 @@ pub async fn recompute_widened_claim_cached_belief(
             .await
             .map_err(|e| format!("cache_owner_frame_keeping_recorded: {e}"))?
     else {
-        return Ok(false);
+        return recompute_widened_compound_cache(&mut *conn, viewer, claim_id).await;
     };
     let row = FrameRepository::get_by_id(&mut *conn, viewer, owner)
         .await
@@ -2196,6 +2199,71 @@ pub async fn recompute_widened_claim_cached_belief(
         VacateGate::OwnerFrame,
     )
     .await
+}
+
+/// [`recompute_widened_claim_cached_belief`] for a claim with no cache-owner
+/// frame (backlog 0d9dfd24). A non-procedural compound has none, so no
+/// owner-rule recompute refolds its cache, yet `update_with_evidence` writes
+/// it (and the caller copies it into `truth_value`) as a fold of the
+/// compound's own BBAs. Such a cache, and its copy, carry an input the act
+/// leaves behind (evidence pinned in the old audience) to the new one.
+///
+/// So when the claim has a combine input the derivation scope rule does not
+/// admit for its new audience, and it is a compound whose cache could have
+/// folded one of those inputs
+/// (`DerivationScopeRepository::compound_cache_could_have_folded`), the
+/// cache is VACATED ([`write_vacuous_cache`]: Bel 0, Pl 1, BetP .5), not
+/// refolded: SPEC §4.2 writes nothing to a compound's cache (its belief is a
+/// query over its leaves), and the vacate is the one write a compound's cache
+/// already takes (the retraction cascade's unbacked arm). It needs no frame,
+/// so no frame the caller cannot read can stop the act. Otherwise (no
+/// inadmissible input, a cache written before every such input, no cache, a
+/// template-only claim) nothing is written, as before.
+///
+/// Returns whether the cache was written (`true` whenever it vacates).
+///
+/// # Errors
+/// A database read or write, and a vacate the database declined: a cache
+/// that may carry a hidden input must not survive the act.
+async fn recompute_widened_compound_cache(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+) -> Result<bool, String> {
+    use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
+    let inputs =
+        DerivationScopeRepository::combine_input_ids_for_claim(&mut *conn, viewer, claim_id)
+            .await
+            .map_err(|e| format!("combine_input_ids_for_claim: {e}"))?;
+    if inputs.is_empty() {
+        return Ok(false);
+    }
+    let admissible = DerivationScopeRepository::cache_admissible(&mut *conn, &inputs)
+        .await
+        .map_err(|e| format!("derivation scope read: {e}"))?;
+    let hidden: Vec<Uuid> = inputs
+        .into_iter()
+        .filter(|id| !admissible.contains(id))
+        .collect();
+    if hidden.is_empty() {
+        return Ok(false);
+    }
+    let could_have_folded = DerivationScopeRepository::compound_cache_could_have_folded(
+        &mut *conn, viewer, claim_id, &hidden,
+    )
+    .await
+    .map_err(|e| format!("derivation scope read: {e}"))?;
+    if !could_have_folded {
+        return Ok(false);
+    }
+    if write_vacuous_cache(&mut *conn, viewer, claim_id).await? {
+        Ok(true)
+    } else {
+        Err(format!(
+            "the cache of compound {claim_id} may carry an input the new audience may not \
+             read, and the database declined to vacate it"
+        ))
+    }
 }
 
 /// Why the single atom-cache writer is called (SPEC §4.2, "Empty fold").
