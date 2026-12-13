@@ -1409,6 +1409,14 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/alternative-sets/suggestions",
             get(mcp_twins::suggest_alternative_sets),
+        )
+        // MCP `recall` (backlog 371a91aa); NOT `/search/semantic`, which is a
+        // different operation (see `routes/mcp_twins.rs`).
+        .route("/api/v1/recall", post(mcp_twins::recall))
+        // MCP `recall_with_context` (backlog e4437f4d), on the same footing.
+        .route(
+            "/api/v1/recall/context",
+            post(mcp_twins::recall_with_context),
         );
 
     // Authentication for `protected`: OAuth2 Bearer, unconditionally.

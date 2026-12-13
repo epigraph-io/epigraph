@@ -60,7 +60,8 @@ use std::path::{Path, PathBuf};
 ///
 /// Four groups, all reviewed:
 ///
-/// * **`recall.rs` (11, all production).** `fetch_batched_context`'s ten
+/// * **`recall.rs` (11, all production; `epigraph-service/src/recall_context.rs`
+///   since backlog e4437f4d moved the `recall_with_context` core).** `fetch_batched_context`'s ten
 ///   statements plus `compute_corpus_scope` (`embedded_3072_population` left
 ///   with the 3072 auto-detect, backlog c54590e7). All eleven are viewer-filtered as of PR-09 — they carry the static
 ///   three-bind `visibility = 'public' OR owner_group_id = ANY(...)` form,
@@ -86,8 +87,11 @@ const EXPECTED_INLINE_SQL: &[(&str, usize, usize)] = &[
     // `tools/` (backlog 9a826a1a); its read-back is still counted, under its
     // new path ([`MOVED_TOOL_MODULES`]).
     ("epigraph-service/src/ds_auto.rs", 1, 0),
-    ("link_epistemic.rs", 1, 0),
-    ("novelty_gate.rs", 0, 2),
+    // `recall.rs`' twelve below, under their new path: the
+    // `recall_with_context` core moved to the service crate (backlog
+    // e4437f4d) and `tools::recall` re-exports it. Same statements, same
+    // count. Its history, from when it was keyed `recall.rs`:
+    //
     // 12 since the 3072 auto-detect's `embedded_3072_population` was deleted
     // (backlog c54590e7); it was 13, not 12, since main's a3803f94 (backlog 922a1e54) landed the
     // epistemic-edge neighbours query here. It arrived by MERGE, not by being
@@ -101,7 +105,9 @@ const EXPECTED_INLINE_SQL: &[(&str, usize, usize)] = &[
     // siblings in the same function carried one — the predicate is added in this
     // same commit. Moving it to the repo layer is filed as follow-up work; doing it
     // inside a merge resolution would bury a refactor in a conflict fix.
-    ("recall.rs", 12, 0),
+    ("epigraph-service/src/recall_context.rs", 12, 0),
+    ("link_epistemic.rs", 1, 0),
+    ("novelty_gate.rs", 0, 2),
     // Test sites 3 -> 9 (U033, 2026-10-13): the all-or-nothing test's
     // failure-injection trigger (CREATE FUNCTION + CREATE TRIGGER), the shared
     // counters-and-rows read-back (2), and the two goal-embedding row counts.
@@ -148,13 +154,15 @@ fn tools_dir() -> PathBuf {
 // `ingest.rs`: `tools::ingestion`'s twin cores (backlog 22c9321e);
 // `claims_read.rs` and `key_binding.rs`: `tools::claims`' twin cores and the
 // signature binder `verify_claim_report` runs, and `alternative_sets.rs`:
-// `tools::alternative_sets`' core (backlog 36c354e5).
+// `tools::alternative_sets`' core (backlog 36c354e5); `recall_context.rs`:
+// `tools::recall`'s `recall_with_context` core (backlog e4437f4d).
 const MOVED_TOOL_MODULES: &[&str] = &[
     "ds_auto.rs",
     "ingest.rs",
     "claims_read.rs",
     "key_binding.rs",
     "alternative_sets.rs",
+    "recall_context.rs",
 ];
 
 /// Every scanned file: `tools/` plus the [`MOVED_TOOL_MODULES`].

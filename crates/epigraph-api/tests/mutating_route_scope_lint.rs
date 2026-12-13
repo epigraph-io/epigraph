@@ -234,6 +234,18 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("hypothesis::create_hypothesis", Scope("claims:write")),
     ("hypothesis::promote_hypothesis", Scope("claims:write")),
     ("ingest::ingest_paper", Scope("claims:admin")),
+    // MCP `recall`'s HTTP twin (backlog 371a91aa), with that tool's scope: a
+    // read shaped as POST whose one write is the best-effort recall-audit row
+    // the tool also writes, stamped with the caller's own principal.
+    (
+        "mcp_twins::recall",
+        Via("claims:read", "require_claims_read"),
+    ),
+    // MCP `recall_with_context`'s HTTP twin (backlog e4437f4d), likewise.
+    (
+        "mcp_twins::recall_with_context",
+        Via("claims:read", "require_claims_read"),
+    ),
     // Pure computation over the body, gated anyway: it is MCP
     // `structure_source`'s HTTP twin and carries that tool's scope.
     (
