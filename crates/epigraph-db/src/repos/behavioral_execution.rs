@@ -440,6 +440,17 @@ impl BehavioralExecutionRepository {
     /// this; the plan's counters and the run listings keep reading every run.
     /// The window is the last `window` COUNTED runs.
     ///
+    /// A run is one outcome REPORT, not one row (backlog 2e84b19b). A
+    /// hierarchical report (a `workflows` row) writes one row per step, each
+    /// with the run's `success` and all sharing the report's single
+    /// `created_at`, so its rows are collapsed on that timestamp, as
+    /// [`Self::behavioral_affinity_hierarchical`] does; counting rows made one
+    /// eighteen-step run eighteen trials and let it clear `min_executions`
+    /// alone. A flat workflow claim's row is a whole run, so each one counts
+    /// once (keyed on its own id: two flat runs at one instant stay two). The
+    /// window is applied to runs, after the collapse. A run counts as a
+    /// success only if all its rows do (they always agree as written).
+    ///
     /// Same parent filter as [`Self::success_stats`]. Run it on `viewer`'s
     /// STAMPED connection. A counted run always carries its workflow's
     /// tenancy (a reporter-owned run never counts), so every reader of the
@@ -456,19 +467,30 @@ impl BehavioralExecutionRepository {
     ) -> Result<(i64, i64), DbError> {
         let sql = viewer.splice(
             r#"
+            WITH parent AS (
+                SELECT EXISTS (SELECT 1 FROM workflows w
+                                WHERE w.id = $1 /* {VISIBILITY:w} */) AS hierarchical,
+                       EXISTS (SELECT 1 FROM claims c
+                                WHERE c.id = $1 /* {VISIBILITY:c} */) AS flat
+            ),
+            runs AS (
+                SELECT be.created_at,
+                       CASE WHEN p.hierarchical THEN NULL ELSE be.id END AS flat_run,
+                       be.success
+                FROM behavioral_executions be
+                CROSS JOIN parent p
+                WHERE be.workflow_id = $1
+                  AND be.counts_for_promotion
+                  AND (p.hierarchical OR p.flat)
+            )
             SELECT
                 COUNT(*) FILTER (WHERE success)::bigint AS successes,
                 COUNT(*)::bigint AS total
             FROM (
-                SELECT be.success
-                FROM behavioral_executions be
-                WHERE be.workflow_id = $1
-                  AND be.counts_for_promotion
-                  AND (EXISTS (SELECT 1 FROM workflows w
-                                WHERE w.id = $1 /* {VISIBILITY:w} */)
-                       OR EXISTS (SELECT 1 FROM claims c
-                                   WHERE c.id = $1 /* {VISIBILITY:c} */))
-                ORDER BY be.created_at DESC
+                SELECT bool_and(r.success) AS success
+                FROM runs r
+                GROUP BY r.created_at, r.flat_run
+                ORDER BY r.created_at DESC, r.flat_run
                 LIMIT $2
             ) AS recent
             "#,
@@ -969,5 +991,68 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!((z_s, z_t), (0, 0));
+    }
+
+    /// Backlog 2e84b19b: `promotion_stats` collapses a HIERARCHICAL report's
+    /// step rows (one shared `created_at`) into one run, but a flat workflow
+    /// claim's row is a whole run on its own: two flat runs recorded at the
+    /// same instant are still two trials, and the window counts them as two.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn promotion_stats_counts_each_flat_run_once_even_at_one_instant(pool: sqlx::PgPool) {
+        let agent_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO agents (public_key, display_name) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(blake3::hash(b"ps-agent").as_bytes().as_slice())
+        .bind("ps-agent")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let wf: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO claims (content, content_hash, agent_id, truth_value) \
+             VALUES ('ps-wf', sha256('ps-wf'::bytea), $1, 0.5) RETURNING id",
+        )
+        .bind(agent_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let base = chrono::Utc::now();
+        // Oldest a failure at its own instant, then two successes at ONE instant.
+        for (secs, succ) in [(0, false), (1, true), (1, true)] {
+            BehavioralExecutionRepository::create(
+                &pool,
+                BehavioralExecutionRow {
+                    id: uuid::Uuid::new_v4(),
+                    workflow_id: wf,
+                    goal_text: "g".into(),
+                    success: succ,
+                    step_beliefs: serde_json::json!({}),
+                    tool_pattern: vec![],
+                    quality: None,
+                    deviation_count: 0,
+                    total_steps: 3,
+                    created_at: base + chrono::Duration::seconds(secs),
+                    step_claim_id: None,
+                    run_label: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let viewer = crate::visibility::Viewer::test_scoped(agent_id, vec![]);
+
+        let all = BehavioralExecutionRepository::promotion_stats(&pool, &viewer, wf, 100)
+            .await
+            .unwrap();
+        assert_eq!(all, (2, 3), "every flat row is one run");
+        let newest = BehavioralExecutionRepository::promotion_stats(&pool, &viewer, wf, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            newest,
+            (2, 2),
+            "the window's two runs are the two successes"
+        );
     }
 }

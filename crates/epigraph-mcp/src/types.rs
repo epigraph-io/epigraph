@@ -1423,7 +1423,7 @@ pub struct EvaluateWorkflowPromotionParams {
     pub workflow_id: String,
 
     #[schemars(
-        description = "Execution window compared on each side, newest first (default 50, max 500)"
+        description = "Run window compared on each side, newest first: the last N counted runs, one per outcome report, so a hierarchical report's per-step rows are one run (default 50, max 500)"
     )]
     pub window: Option<i64>,
 }

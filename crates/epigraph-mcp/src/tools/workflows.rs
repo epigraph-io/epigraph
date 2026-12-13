@@ -141,7 +141,7 @@ pub async fn get_workflow_executions(
 /// Evaluate whether a workflow variant is statistically ready to be promoted
 /// over its immediate (`variant_of`) parent — the autonomous-statistical-gate
 /// verdict the workflow-evolution maintenance pass consumes. Resolves the
-/// parent, compares both sides over the SAME execution window with the Wilson
+/// parent, compares both sides over the SAME run window with the Wilson
 /// lower-bound gate, and returns the verdict. READ-ONLY: it decides, it does
 /// not promote (applying a promotion is a separate, deliberate step).
 pub async fn evaluate_workflow_promotion(
