@@ -398,7 +398,9 @@ struct ViewerFn {
 // signature binder `verify_claim_report` runs, and `alternative_sets.rs`:
 // `tools::alternative_sets`' core (backlog 36c354e5); `recall.rs`, `lens.rs`
 // and `themes.rs`: `tools::memory`'s recall core with the audit write, the
-// read-lens checks and the theme selector it runs (backlog 6c79d2df).
+// read-lens checks and the theme selector it runs (backlog 6c79d2df);
+// `recall_context.rs`: `tools::recall`'s `recall_with_context` core with its
+// batched context read (backlog e4437f4d).
 const MOVED_TOOL_MODULES: &[&str] = &[
     "ds_auto.rs",
     "ingest.rs",
@@ -408,6 +410,7 @@ const MOVED_TOOL_MODULES: &[&str] = &[
     "recall.rs",
     "lens.rs",
     "themes.rs",
+    "recall_context.rs",
 ];
 
 fn moved_tool_files() -> Vec<(String, String)> {
@@ -508,8 +511,9 @@ fn the_scanner_finds_the_tool_surface_rather_than_passing_vacuously() {
     // the scan is finding the wrong things.
     assert!(
         fns.iter()
-            .any(|f| f.file == "recall.rs" && f.name == "fetch_batched_context"),
-        "`recall.rs::fetch_batched_context` — the ten-statement enrichment read \
+            .any(|f| f.file == "epigraph-service/src/recall_context.rs"
+                && f.name == "fetch_batched_context"),
+        "`recall_context.rs::fetch_batched_context` — the ten-statement enrichment read \
          this lint exists to watch — is not in the scanned set"
     );
 }
@@ -1713,12 +1717,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Viewer::resolve",
         ],
     ),
-    // audit: `spawn_recall_audit`.
-    (
-        "recall.rs",
-        "recall_with_context_core",
-        &["spawn_recall_audit", "spawn_recall_audit"],
-    ),
+    // (`recall_with_context_core` moved to `epigraph_service::recall_context`
+    // (e4437f4d); its two `spawn_recall_audit` calls are now handed the
+    // generic host rather than the server, and the write they spawn,
+    // `write_recall_audit` on the host's `audit_scoped()` handle, is reviewed
+    // under `recall_audit_owner_group` above, as `recall`'s is.)
     // ── crate-root helpers a tool hands its viewer to (`src/*.rs`) ──
     //
     // The author's own viewer, resolved from the author id for a write stamped
@@ -2325,7 +2328,10 @@ fn the_per_call_scanner_sees_the_whole_tool_viewer_surface() {
     );
     for (file, f) in [
         // The ten-statement enrichment read this file was written for.
-        ("recall.rs", "fetch_batched_context"),
+        (
+            "epigraph-service/src/recall_context.rs",
+            "fetch_batched_context",
+        ),
         // A viewer resolved in the body (`Viewer::resolve`), not a parameter.
         ("epigraph-service/src/recall.rs", "recall_audit_owner_group"),
         ("workflow_authority.rs", "stdio_workflow_authority"),

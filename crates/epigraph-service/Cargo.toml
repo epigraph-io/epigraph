@@ -20,6 +20,7 @@ epigraph-db = { workspace = true }
 epigraph-ds = { workspace = true }  # ds_auto: frames, mass functions, combination
 epigraph-engine = { workspace = true }  # dedup_sweep: the administrative cascade (admin_cascade); ds_auto: belief profiles, calibration, edge factors
 epigraph-ingest = { workspace = true }  # ds_auto: document axis declarations; ingest: the structurer and the document schema
+epigraph-interfaces = { workspace = true }  # LlmProvider, LlmError, the provider registry; recall_context: the groundedness gate's provider
 schemars = { workspace = true, features = ["chrono04"] }  # ingest, claims_read, alternative_sets, recall: the MCP tools' parameter schemas (recall's `since` is a timestamp)
 serde = { workspace = true }  # dedup_sweep: the report both front ends print as JSON; ingest, claims_read, alternative_sets: the twins' parameters and answers
 serde_json = { workspace = true }  # ds_auto: stored BBA masses; claims: a verb-edge's properties; llm: request and response bodies
@@ -29,10 +30,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 # The `llm` feature (backlog 365f85a4): the LLM client factory and the built-in
-# providers (`src/llm.rs`). The other three are optional so a build without `llm`
+# providers (`src/llm.rs`). The other two are optional so a build without `llm`
 # (every build of the MCP server, which depends on this crate unconditionally)
 # keeps the feature graph it had.
-epigraph-interfaces = { workspace = true, optional = true }  # LlmProvider, LlmError, the provider registry
 async-trait = { workspace = true, optional = true }
 # Literal, not `workspace = true`: rustls only. The workspace entry turns
 # reqwest's default features (native-tls) on, and a member cannot turn them off.
@@ -54,7 +54,7 @@ wiremock = "0.6"
 test-support = []
 # The LLM client factory (`epigraph_service::llm`): pulls in reqwest. Enabled by
 # epigraph-api's `genai` feature and by epigraph-cli.
-llm = ["dep:reqwest", "dep:async-trait", "dep:epigraph-interfaces"]
+llm = ["dep:reqwest", "dep:async-trait"]
 
 [lints]
 workspace = true

@@ -71,6 +71,10 @@
 //!   run by the MCP tool and by `POST /api/v1/recall` (backlog 6c79d2df),
 //!   with the read-lens ([`lens`]) and theme-selector ([`themes`]) checks it
 //!   shares with other read tools.
+//! * [`recall_context`]: the `recall_with_context` core, its batched structural
+//!   context and its parameter and answer types, run by the MCP
+//!   `recall_with_context` and `claim_context` tools and by
+//!   `POST /api/v1/recall/context` (backlog e4437f4d).
 //! * [`llm`] (feature `llm`): the LLM client factory (`create_llm_client`)
 //!   and the built-in providers, which the API's `genai` route and the
 //!   operator CLI share (backlog 365f85a4).
@@ -110,6 +114,7 @@ pub mod lens;
 pub mod llm;
 pub mod operator_link;
 pub mod recall;
+pub mod recall_context;
 pub mod themes;
 pub mod workflow_outcome;
 pub mod write_identity;
