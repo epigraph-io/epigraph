@@ -899,8 +899,8 @@ fn parse_agent_filter(raw: Option<&str>) -> Result<Option<uuid::Uuid>, String> {
 /// [`ServiceError::InvalidParams`] for a rejected parameter combination,
 /// whatever `host.read_as` refuses with, and [`ServiceError::Fault`] for a
 /// database failure.
-pub async fn recall_post_embed<H: RecallHost>(
-    host: &H,
+pub async fn recall_post_embed(
+    host: &impl RecallHost,
     viewer: &epigraph_db::visibility::Viewer,
     params: RecallParams,
     pgvec_opt: Option<String>,

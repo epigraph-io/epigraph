@@ -308,8 +308,8 @@ pub struct RecallWithContextParams {
 /// because the write is not awaited. It is tracked, though: it runs on the
 /// host's [`RecallHost::spawn_detached`]; the MCP host's is the server's
 /// tracked set, which the stdio entry point drains before the process exits.
-fn spawn_recall_audit<H: RecallHost>(
-    host: &H,
+fn spawn_recall_audit(
+    host: &impl RecallHost,
     event_id: Uuid,
     principal: Option<Uuid>,
     query: &str,
@@ -815,8 +815,8 @@ pub fn resolve_centroid_dim(params: &RecallWithContextParams) -> Result<u32, Ser
 /// [`ServiceError::InvalidParams`] for a rejected parameter or lens; whatever
 /// `host.read_as` refuses with; [`ServiceError::InternalLogged`] for a failed
 /// pipeline step.
-pub async fn recall_with_context_post_embed<H: RecallHost>(
-    host: &H,
+pub async fn recall_with_context_post_embed(
+    host: &impl RecallHost,
     viewer: &epigraph_db::visibility::Viewer,
     params: &RecallWithContextParams,
     centroid_dim: u32,
@@ -867,8 +867,8 @@ pub async fn recall_with_context_post_embed<H: RecallHost>(
 /// lookup, not a recall: it writes no recall-audit row and returns no
 /// `recall_event_id`.
 #[allow(clippy::too_many_arguments)]
-pub async fn recall_with_context_core<H: RecallHost>(
-    host: &H,
+pub async fn recall_with_context_core(
+    host: &impl RecallHost,
     viewer: &epigraph_db::visibility::Viewer,
     params: &RecallWithContextParams,
     centroid_dim: u32,

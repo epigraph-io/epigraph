@@ -749,13 +749,18 @@ use viewer_calls::{Measured, Population, Surface};
 
 /// The MCP tools' database handles, for the per-call scanner.
 const TOOLS: Surface = Surface {
-    state_types: &["EpiGraphMcpFull"],
+    // `RecallHost`: the front-end handle the moved recall cores take
+    // (`host: &impl RecallHost`, `epigraph-service/src/recall.rs`), which
+    // lends them the viewer-stamped read and the audit pool.
+    state_types: &["EpiGraphMcpFull", "RecallHost"],
     // `scoped` is the server's `ScopedPool`: it runs nothing without a viewer
     // or a maintenance lease, but a helper handed it can resolve another
     // principal's viewer (`write_recall_audit`), so a call handed it is a
     // database call like one handed `pool`.
     pool_fields: &["pool", "scoped"],
-    state_db_methods: &["read_as"],
+    // `audit_scoped`: `RecallHost`'s accessor for that same `ScopedPool`, the
+    // one `write_recall_audit` is handed.
+    state_db_methods: &["read_as", "audit_scoped"],
     viewer_ctors: &[
         "request_viewer(",
         "caller_viewer(",
@@ -1638,10 +1643,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::resolve_claim_visibility",
         ],
     ),
-    // (`recall_post_embed` moved to `epigraph_service::recall` (6c79d2df);
-    // its audit write, `write_recall_audit`, is now handed the host's
-    // `audit_scoped()` handle rather than `server.scoped`, and is reviewed
-    // under `recall_audit_owner_group` below.)
+    // audit: `host.audit_scoped`, the `ScopedPool` handed (inside the detached
+    // write) to `recall::write_recall_audit`: the caller's own recall event,
+    // written on a transaction stamped as the caller (`principal`), which
+    // resolves only the caller's owner group (`recall_audit_owner_group`
+    // below). Moved from `memory.rs`, where it was `server.scoped` (6c79d2df).
+    (
+        "epigraph-service/src/recall.rs",
+        "recall_post_embed",
+        &["host.audit_scoped"],
+    ),
     // write: `EvidenceRepository::create_with_source_url` (the caller's corroborating evidence
     // on the matched claim), `claim_helper::emit_verb_edge_best_effort` (its AUTHORED edge), both
     // on the author-stamped transaction, after the claim's tenancy was read through the viewer
@@ -1717,11 +1728,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Viewer::resolve",
         ],
     ),
-    // (`recall_with_context_core` moved to `epigraph_service::recall_context`
-    // (e4437f4d); its two `spawn_recall_audit` calls are now handed the
-    // generic host rather than the server, and the write they spawn,
-    // `write_recall_audit` on the host's `audit_scoped()` handle, is reviewed
-    // under `recall_audit_owner_group` above, as `recall`'s is.)
+    // audit: `spawn_recall_audit`, handed the host for its `audit_scoped()`
+    // pool and its detached runner: the caller's own recall event, written as
+    // `recall`'s is. Moved from `recall.rs` (e4437f4d).
+    (
+        "epigraph-service/src/recall_context.rs",
+        "recall_with_context_core",
+        &["spawn_recall_audit", "spawn_recall_audit"],
+    ),
     // ── crate-root helpers a tool hands its viewer to (`src/*.rs`) ──
     //
     // The author's own viewer, resolved from the author id for a write stamped
