@@ -1402,6 +1402,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // no SQL: the query embedding.
     ("rag.rs", "rag_context", &["generate_query_embedding"]),
     ("rag.rs", "search_evidence", &["generate_query_embedding"]),
+    // no SQL: the query embedding (the claims-space provider, no database
+    // read); the recall core it feeds takes the viewer (backlog 6c79d2df).
+    ("mcp_twins.rs", "recall", &["recall_query_embedding"]),
+    (
+        "mcp_twins.rs",
+        "recall_with_context",
+        &["recall_with_context_query_embedding"],
+    ),
     // Rulings Docket write path (backlog f717ae8c). gated: `gate` reads the
     // item through the viewer first (404); `GroupRepository::get_by_id_conn`
     // then reads the named group on the same `read_as(viewer)` connection
