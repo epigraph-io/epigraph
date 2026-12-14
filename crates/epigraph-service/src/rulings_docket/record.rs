@@ -27,6 +27,7 @@ use epigraph_core::{AgentId, Claim, ClaimId, TruthValue};
 use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, DbError, EdgeRepository, GroupRepository};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -54,6 +55,16 @@ pub const MAX_RULED_AT_SKEW_SECS: i64 = 300;
 
 /// A personal group's `did_key` prefix (`did:epigraph:personal:<agent>`).
 const PERSONAL_DID_PREFIX: &str = "did:epigraph:personal:";
+
+/// The labels of a decision item an agent files with its dossier
+/// ([`file_item_on`]): a backlog item, and a docket item by `decision`.
+pub const DECISION_ITEM_LABELS: [&str; 2] = ["backlog", "decision"];
+
+/// The longest decision item text, in bytes.
+pub const MAX_ITEM_BYTES: usize = 20_000;
+
+/// The most evidence ids one decision dossier names.
+pub const MAX_EVIDENCE_IDS: usize = 50;
 
 /// The truth value a ruling or dossier claim is stored with: they are records
 /// of an operator act, not assertions competing for belief.
@@ -106,21 +117,28 @@ pub struct RecordRulingResponse {
 }
 
 /// One option of a dossier.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DossierOption {
+    /// A short key the recommendation and the ruling name (`a`, `b`, ...).
     pub key: String,
+    /// The option in a few words.
     pub label: String,
+    /// What follows if it is chosen.
     pub consequence: String,
+    /// What it costs to carry out.
     pub effort: String,
+    /// The work it starts.
     pub follow_up: String,
 }
 
 /// A dossier's recommendation.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DossierRecommendation {
+    /// The `key` of the recommended option.
     pub option_key: String,
+    /// Why it is recommended.
     pub rationale: String,
 }
 
@@ -354,7 +372,20 @@ pub async fn gate(
     group_id: Uuid,
 ) -> Result<Option<epigraph_db::TeamWriteGrant>, DocketError> {
     require_docket_item(&mut *read, viewer, item_id).await?;
+    team_gate(read, caller, group_id).await
+}
 
+/// The team half of [`gate`], on `read` (stamped with the caller's viewer):
+/// `group_id` is not a visible personal group, and the caller writes it,
+/// directly or through its live human (then the D-V3 grant is returned).
+///
+/// # Errors
+/// As [`gate`], without the item checks.
+pub async fn team_gate(
+    read: &mut PgConnection,
+    caller: Uuid,
+    group_id: Uuid,
+) -> Result<Option<epigraph_db::TeamWriteGrant>, DocketError> {
     if GroupRepository::get_by_id_conn(&mut *read, group_id)
         .await?
         .is_some_and(|g| g.did_key.starts_with(PERSONAL_DID_PREFIX))
@@ -765,6 +796,308 @@ pub async fn put_dossier_on(
     })
 }
 
+// =============================================================================
+// DECISION ITEMS AND COMPLETE DOSSIERS (the MCP docket tools)
+// =============================================================================
+
+/// A decision dossier as an agent files it (the MCP docket tools): every
+/// part an operator needs to rule, checked by [`decision_dossier`]. It is
+/// stored as the docket's [`Dossier`]: `stakes` and `evidence` are folded
+/// into `background`, so the docket API and the Explorer show them without a
+/// change to the stored contract or its digest.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionDossier {
+    /// The question the operator rules on.
+    pub question: String,
+    /// What led to the decision.
+    pub background: String,
+    /// What rides on it: what goes wrong if it is decided badly or late.
+    pub stakes: String,
+    /// At least two options, each with a unique key and a non-blank label,
+    /// consequence, effort and follow_up.
+    pub options: Vec<DossierOption>,
+    /// The recommended option (its key must name one of `options`) and why.
+    pub recommendation: DossierRecommendation,
+    /// Ids (uuids) of claims you can read that support the dossier (at most
+    /// 50).
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// Optional conflict-cluster key, for a `graph_conflict` item.
+    #[serde(default)]
+    pub cluster: Option<String>,
+}
+
+/// The stored dossier of `item_id` from a [`DecisionDossier`], after every
+/// check: non-blank question, background and stakes; at least two options
+/// with unique keys and every field non-blank; a recommendation naming one
+/// of them with a non-blank rationale; at most [`MAX_EVIDENCE_IDS`] distinct
+/// evidence ids. `background` becomes
+/// `<background>\n\nStakes: <stakes>[\n\nEvidence: <id>, <id>...]`.
+/// Returns the dossier and its distinct evidence ids, which the front end
+/// checks with [`require_readable_evidence`].
+///
+/// # Errors
+/// [`DocketError::Invalid`] naming the first field that fails.
+pub fn decision_dossier(
+    item_id: Uuid,
+    input: DecisionDossier,
+) -> Result<(Dossier, Vec<Uuid>), DocketError> {
+    let blank = |s: &str| s.trim().is_empty();
+    for (field, value) in [
+        ("dossier.question", &input.question),
+        ("dossier.background", &input.background),
+        ("dossier.stakes", &input.stakes),
+        (
+            "dossier.recommendation.rationale",
+            &input.recommendation.rationale,
+        ),
+    ] {
+        if blank(value) {
+            return Err(DocketError::invalid(
+                field,
+                format!("{field} must not be blank"),
+            ));
+        }
+    }
+    if input.options.len() < 2 {
+        return Err(DocketError::invalid(
+            "dossier.options",
+            "a decision needs at least two options",
+        ));
+    }
+    let mut keys = std::collections::HashSet::new();
+    for (i, o) in input.options.iter().enumerate() {
+        for (part, value) in [
+            ("key", &o.key),
+            ("label", &o.label),
+            ("consequence", &o.consequence),
+            ("effort", &o.effort),
+            ("follow_up", &o.follow_up),
+        ] {
+            if blank(value) {
+                return Err(DocketError::invalid(
+                    &format!("dossier.options[{i}].{part}"),
+                    format!("every option needs a non-blank {part}"),
+                ));
+            }
+        }
+        if !keys.insert(o.key.trim()) {
+            return Err(DocketError::invalid(
+                &format!("dossier.options[{i}].key"),
+                format!("option key {:?} is used twice", o.key),
+            ));
+        }
+    }
+    if !keys.contains(input.recommendation.option_key.trim()) {
+        return Err(DocketError::invalid(
+            "dossier.recommendation.option_key",
+            "the recommendation must name the key of one of the options",
+        ));
+    }
+    let mut evidence: Vec<Uuid> = Vec::with_capacity(input.evidence.len());
+    for (i, raw) in input.evidence.iter().enumerate() {
+        let id = Uuid::parse_str(raw.trim()).map_err(|_| {
+            DocketError::invalid(
+                &format!("dossier.evidence[{i}]"),
+                format!("{raw:?} is not a claim id"),
+            )
+        })?;
+        if !evidence.contains(&id) {
+            evidence.push(id);
+        }
+    }
+    if evidence.len() > MAX_EVIDENCE_IDS {
+        return Err(DocketError::invalid(
+            "dossier.evidence",
+            format!("at most {MAX_EVIDENCE_IDS} evidence ids"),
+        ));
+    }
+    let mut background = format!(
+        "{}\n\nStakes: {}",
+        input.background.trim_end(),
+        input.stakes.trim()
+    );
+    if !evidence.is_empty() {
+        let ids: Vec<String> = evidence.iter().map(Uuid::to_string).collect();
+        background.push_str(&format!("\n\nEvidence: {}", ids.join(", ")));
+    }
+    let dossier = Dossier {
+        item_id,
+        question: input.question,
+        background,
+        options: input.options,
+        recommendation: Some(input.recommendation),
+        cluster: input.cluster,
+    };
+    Ok((dossier, evidence))
+}
+
+/// The evidence ids named in a [`decision_dossier`]'s background, each a
+/// claim `viewer` reads on `conn`.
+///
+/// # Errors
+/// [`DocketError::Invalid`] on `dossier.evidence` for an id the caller cannot
+/// read (answered as missing, whether or not it exists).
+pub async fn require_readable_evidence(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    evidence: &[Uuid],
+) -> Result<(), DocketError> {
+    for id in evidence {
+        if ClaimRepository::get_by_id(&mut *conn, viewer, ClaimId::from_uuid(*id))
+            .await?
+            .is_none()
+        {
+            return Err(DocketError::invalid(
+                "dossier.evidence",
+                format!("evidence claim {id} not found"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse unless `caller` is a registered human operator
+/// (`public.epigraph_is_human_operator`, migration 122: a live registry row
+/// and its human OAuth client active), read on `conn`. An operated agent, a
+/// delegated run token's principal, a service agent and a stdio server's own
+/// agent are not, so only a Person signed in as themselves passes: the rule
+/// migration 263 applies to a Person's own acts.
+///
+/// # Errors
+/// [`DocketError::Forbidden`] for any other caller; the read's
+/// [`DocketError::Db`].
+pub async fn require_human_operator(
+    conn: &mut PgConnection,
+    caller: Uuid,
+    act: &str,
+) -> Result<(), DocketError> {
+    let human: bool = sqlx::query_scalar("SELECT public.epigraph_is_human_operator($1)")
+        .bind(caller)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+    if human {
+        Ok(())
+    } else {
+        Err(DocketError::Forbidden(format!(
+            "{act} records the operator's own decision: only a registered human operator signed \
+             in as themselves may do it, never an agent acting for one; agents file items and \
+             dossiers; nothing was written"
+        )))
+    }
+}
+
+/// File a decision item (`content`, labelled [`DECISION_ITEM_LABELS`]) owned
+/// by the TEAM `group_id` and authored by `caller`, on `tx` (stamped from the
+/// caller with the grant [`team_gate`] answered, viewer `viewer`), with the
+/// caller's `AUTHORED` edge. Returns `(item_id, was_created)`. An identical
+/// re-submit by the same caller answers the existing item when it is still a
+/// current docket item owned by `group_id`, else 409. The caller commits.
+///
+/// # Errors
+/// [`DocketError::Invalid`] for blank or over-long content;
+/// [`DocketError::Conflict`] for a matched claim that is not such an item;
+/// [`DocketError::WriteRefused`] for a write the database refused.
+pub async fn file_item_on(
+    tx: &mut PgConnection,
+    attest: Option<EdgeSigningKey<'_>>,
+    viewer: &Viewer,
+    caller: Uuid,
+    group_id: Uuid,
+    content: &str,
+) -> Result<(Uuid, bool), DocketError> {
+    if content.trim().is_empty() || content.len() > MAX_ITEM_BYTES {
+        return Err(DocketError::invalid(
+            "item",
+            format!("the item text must be 1..={MAX_ITEM_BYTES} bytes and not blank"),
+        ));
+    }
+    write_item(tx, attest, viewer, caller, group_id, content).await
+}
+
+/// The claim and edge writes of [`file_item_on`].
+async fn write_item(
+    tx: &mut PgConnection,
+    attest: Option<EdgeSigningKey<'_>>,
+    viewer: &Viewer,
+    caller: Uuid,
+    team: Uuid,
+    content: &str,
+) -> Result<(Uuid, bool), DocketError> {
+    let row_key = match attest {
+        Some(k) => k.signer.public_key(),
+        None => {
+            epigraph_db::AgentRepository::get_by_id(&mut *tx, AgentId::from_uuid(caller))
+                .await?
+                .ok_or_else(|| {
+                    DocketError::Unauthorized(format!(
+                        "token names agent {caller}, which does not exist"
+                    ))
+                })?
+                .public_key
+        }
+    };
+    let truth = TruthValue::new(RECORD_TRUTH)
+        .map_err(|e| DocketError::Internal(format!("record truth value: {e}")))?;
+    let mut claim = Claim::new(
+        content.to_string(),
+        AgentId::from_uuid(caller),
+        row_key,
+        truth,
+    );
+    let digest = epigraph_crypto::ContentHasher::hash(claim.content.as_bytes());
+    let signer_id = attest.map(|k| {
+        claim.content_hash = digest;
+        claim.signature = Some(
+            k.signer
+                .sign_entity(epigraph_crypto::SignedEntity::Claim, &digest),
+        );
+        k.signer_id
+    });
+    let (row, was_created) = ClaimRepository::create_or_get_signed(
+        &mut *tx,
+        viewer,
+        &claim,
+        epigraph_core::TenancyDecl::group(team),
+        signer_id,
+    )
+    .await
+    .map_err(write_error("team group"))?;
+    let item_id = row.id.as_uuid();
+    if was_created {
+        let labels: Vec<String> = DECISION_ITEM_LABELS
+            .iter()
+            .map(|l| (*l).to_string())
+            .collect();
+        ClaimRepository::update_labels_conn(&mut *tx, item_id, &labels, &[])
+            .await
+            .map_err(write_error("claim"))?;
+        EdgeRepository::create_if_not_exists_signed_conn(
+            &mut *tx, attest, caller, "agent", item_id, "claim", "AUTHORED", None, None, None,
+        )
+        .await
+        .map_err(write_error("edge"))?;
+    } else {
+        // The same adoption rule as a record's: live, owned by the team asked
+        // for, and already a docket item; else 409 with nothing written.
+        let labels = ClaimRepository::get_by_id_with_labels(&mut *tx, viewer, row.id)
+            .await?
+            .map(|(_, labels)| labels)
+            .unwrap_or_default();
+        if !row.is_current || !is_docket_item(&labels) || owner_of(&mut *tx, item_id).await? != team
+        {
+            return Err(DocketError::Conflict(format!(
+                "you already authored claim {item_id} with this text, and it is not a current \
+                 docket item owned by group {team}; change the text to file it; nothing was \
+                 written"
+            )));
+        }
+    }
+    Ok((item_id, was_created))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -889,5 +1222,84 @@ mod tests {
         assert!(is_docket_item(&["x".into(), "graph_conflict".into()]));
         assert!(is_docket_item(&["decision-needed".into()]));
         assert!(!is_docket_item(&["backlog".into()]));
+    }
+
+    fn decision() -> DecisionDossier {
+        let opt = |k: &str| DossierOption {
+            key: k.to_string(),
+            label: format!("Option {k}"),
+            consequence: "c".to_string(),
+            effort: "s".to_string(),
+            follow_up: "f".to_string(),
+        };
+        DecisionDossier {
+            question: "Pick one?".to_string(),
+            background: "Why we ask.".to_string(),
+            stakes: "A late answer blocks the build.".to_string(),
+            options: vec![opt("a"), opt("b")],
+            recommendation: DossierRecommendation {
+                option_key: "b".to_string(),
+                rationale: "cheaper".to_string(),
+            },
+            evidence: vec![Uuid::nil().to_string(), Uuid::nil().to_string()],
+            cluster: None,
+        }
+    }
+
+    /// Stakes and evidence land in the stored background, so the docket
+    /// read and the Explorer show them; the stored shape is the contract's.
+    #[test]
+    fn a_complete_decision_dossier_folds_stakes_and_evidence_into_background() {
+        let item = Uuid::parse_str("00000000-0000-0000-0000-0000000000a1").unwrap();
+        let (d, evidence) = decision_dossier(item, decision()).unwrap();
+        assert_eq!(evidence, vec![Uuid::nil()]);
+        assert_eq!(
+            d.background,
+            format!(
+                "Why we ask.\n\nStakes: A late answer blocks the build.\n\nEvidence: {}",
+                Uuid::nil()
+            )
+        );
+        assert_eq!(d.item_id, item);
+        assert_eq!(d.recommendation.unwrap().option_key, "b");
+    }
+
+    #[test]
+    fn an_incomplete_decision_dossier_is_refused_on_its_field() {
+        let item = Uuid::nil();
+        let field_of = |d: DecisionDossier| match decision_dossier(item, d) {
+            Err(DocketError::Invalid { field, .. }) => field,
+            other => panic!("expected Invalid, got {other:?}"),
+        };
+        let mut d = decision();
+        d.stakes = " ".to_string();
+        assert_eq!(field_of(d), "dossier.stakes");
+        let mut d = decision();
+        d.background = String::new();
+        assert_eq!(field_of(d), "dossier.background");
+        let mut d = decision();
+        d.options.truncate(1);
+        assert_eq!(field_of(d), "dossier.options");
+        let mut d = decision();
+        d.options[1].effort = String::new();
+        assert_eq!(field_of(d), "dossier.options[1].effort");
+        let mut d = decision();
+        d.options[1].key = "a".to_string();
+        d.recommendation.option_key = "a".to_string();
+        assert_eq!(field_of(d), "dossier.options[1].key");
+        let mut d = decision();
+        d.recommendation.option_key = "z".to_string();
+        assert_eq!(field_of(d), "dossier.recommendation.option_key");
+        let mut d = decision();
+        d.recommendation.rationale = String::new();
+        assert_eq!(field_of(d), "dossier.recommendation.rationale");
+        let mut d = decision();
+        d.evidence = (0..=MAX_EVIDENCE_IDS as u128)
+            .map(|n| Uuid::from_u128(n).to_string())
+            .collect();
+        assert_eq!(field_of(d), "dossier.evidence");
+        let mut d = decision();
+        d.evidence = vec!["not-a-uuid".to_string()];
+        assert_eq!(field_of(d), "dossier.evidence[0]");
     }
 }

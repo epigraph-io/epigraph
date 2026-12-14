@@ -777,6 +777,15 @@ const REGISTER: &[Site] = &[
         2,
         Signed,
     ),
+    // The decision item an MCP agent files with its dossier: the caller's
+    // AUTHORED edge on the new item, signed with the front end's key at
+    // INSERT (backlog 3ed8be55).
+    site(
+        "crates/epigraph-service/src/rulings_docket/record.rs",
+        "write_item",
+        1,
+        Signed,
+    ),
     // The claim write path's best-effort verb-edge emit, moved from the MCP
     // server's `claim_helper.rs` with backlog 371bd58a.
     site(
