@@ -461,7 +461,8 @@ pub async fn create_evidence(
     if let Some(axum::Extension(ref auth)) = auth_ctx {
         let hash = blake3::hash(&content_hash);
         if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state.db_pool,
+            &state,
+            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
             auth,
             "evidence",
             evidence_id,
@@ -598,7 +599,8 @@ pub async fn update_evidence(
     if let Some(axum::Extension(ref auth)) = auth_ctx {
         let hash = blake3::hash(id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state.db_pool,
+            &state,
+            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
             auth,
             "evidence",
             id,
@@ -806,7 +808,8 @@ pub async fn create_reasoning_trace(
     // Record provenance
     let hash = blake3::hash(trace_id.as_bytes());
     if let Err(e) = crate::middleware::provenance::record_provenance(
-        &state.db_pool,
+        &state,
+        crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
         auth,
         "trace",
         trace_id,
@@ -944,7 +947,8 @@ pub async fn create_analysis(
     if let Some(axum::Extension(ref auth)) = auth_ctx {
         let hash = blake3::hash(analysis_id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state.db_pool,
+            &state,
+            crate::middleware::provenance::ProvenanceSession::PublicKindPool(&state.db_pool),
             auth,
             "analysis",
             analysis_id,
@@ -1082,7 +1086,8 @@ pub async fn upsert_cluster(
     {
         let hash = blake3::hash(request.claim_id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state.db_pool,
+            &state,
+            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
             &auth,
             "claim",
             request.claim_id,
@@ -1171,7 +1176,8 @@ pub async fn assign_claim_to_frame(
     {
         let hash = blake3::hash(request.claim_id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state.db_pool,
+            &state,
+            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
             &auth,
             "frame",
             frame_id,

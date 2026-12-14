@@ -1176,13 +1176,6 @@ pub async fn create_edge(
         risk.log_accepted("create_edge", auth.agent_id);
     }
 
-    // UNSCOPED, deliberately and counted (`no_unscoped_pool.rs`): the
-    // provenance row below runs after the commit on the raw pool, as it did
-    // before the write moved onto the stamped transaction. Stamping it is
-    // follow-up work. The DS recomputation does not use this pool: it runs on
-    // a second transaction stamped with the caller's viewer.
-    let pool = &state.db_pool;
-
     // Build the response from the STORED row. On a dedup hit (was_created=false)
     // the request.properties / valid_from / valid_to may differ from what's in
     // the database; the response must reflect what's actually stored, not the
@@ -1268,7 +1261,8 @@ pub async fn create_edge(
             );
             let content_hash = blake3::hash(hash_input.as_bytes());
             if let Err(e) = crate::middleware::provenance::record_provenance(
-                pool,
+                &state,
+                crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
                 auth,
                 "edge",
                 edge_id,
@@ -1383,7 +1377,8 @@ pub async fn delete_edge(
     {
         let content_hash = blake3::hash(id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state.db_pool,
+            &state,
+            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
             auth,
             "edge",
             id,
@@ -1762,10 +1757,6 @@ pub async fn patch_edge(
         message: format!("Failed to commit the patch: {e}"),
     })?;
 
-    // UNSCOPED, counted (`no_unscoped_pool.rs`): the provenance row below runs
-    // after the commit on the raw pool, as before.
-    let pool = &state.db_pool;
-
     // Record provenance when OAuth2-authenticated.
     //
     // Content-hash the DIFF (not the bare edge id). Pre-fix the hash was
@@ -1777,7 +1768,8 @@ pub async fn patch_edge(
         let diff_bytes = serde_json::to_vec(&diff).unwrap_or_default();
         let content_hash = blake3::hash(&diff_bytes);
         if let Err(e) = crate::middleware::provenance::record_provenance(
-            pool,
+            &state,
+            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
             auth,
             "edge",
             id,
@@ -1932,10 +1924,6 @@ pub async fn relate_claims(
         message: format!("Failed to commit the relation: {e}"),
     })?;
 
-    // UNSCOPED, counted (`no_unscoped_pool.rs`): the provenance rows below run
-    // after the commit on the raw pool, as before.
-    let pool = &state.db_pool;
-
     // Record provenance for both edges (always authenticated here: see the
     // scope check).
     {
@@ -1943,7 +1931,8 @@ pub async fn relate_claims(
             let hash_input = format!("{}:RELATES_TO:{}", source_id, request.target_claim_id);
             let content_hash = blake3::hash(hash_input.as_bytes());
             if let Err(e) = crate::middleware::provenance::record_provenance(
-                pool,
+                &state,
+                crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
                 auth,
                 "edge",
                 eid,
