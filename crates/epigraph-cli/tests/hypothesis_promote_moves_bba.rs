@@ -754,3 +754,109 @@ async fn cli_gate_ignores_a_scoped_analysis_that_analyzed_no_experiment(pool: Pg
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Backlog 4146768d: two `experiment analyze` runs by ONE agent on one active
+/// hypothesis are two rows on `hypothesis_assessment`, each on its analysis's
+/// own `analysis` slot, and both reach the hypothesis's cache. Under the
+/// agent's unslotted key the second analysis replaced the first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cli_repeat_analyses_by_one_agent_are_each_their_own_row(pool: PgPool) {
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "4146768d-cli-repeat").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "4146768d cli repeat analyses").await;
+    let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
+    binary_frame(&pool, "research_validity").await;
+    sqlx::query(
+        "UPDATE claims SET properties = coalesce(properties, '{}'::jsonb) \
+                || '{\"hypothesis_status\": \"active\"}'::jsonb WHERE id = $1",
+    )
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("mark the hypothesis active");
+    let url = fixture::database_url_for(&pool).await;
+    for _ in 0..2 {
+        let experiment: Uuid = sqlx::query_scalar(
+            "INSERT INTO experiments (hypothesis_id, created_by, status) \
+             VALUES ($1, $2, 'running') RETURNING id",
+        )
+        .bind(claim)
+        .bind(agent)
+        .fetch_one(&pool)
+        .await
+        .expect("seed experiment");
+        let result: Uuid = sqlx::query_scalar(
+            "INSERT INTO experiment_results (experiment_id, data_source, raw_measurements, measurement_count) \
+             VALUES ($1, 'instrument', $2, 2) RETURNING id",
+        )
+        .bind(experiment)
+        .bind(serde_json::json!([
+            {"value": 1.2, "random_error": 0.05, "systematic_error": 0.02},
+            {"value": 1.1, "random_error": 0.05, "systematic_error": 0.02}
+        ]))
+        .fetch_one(&pool)
+        .await
+        .expect("seed result");
+        let out = Command::new(env!("CARGO_BIN_EXE_experiment"))
+            .args([
+                "analyze",
+                &result.to_string(),
+                "--direction",
+                "supports",
+                "--agent-id",
+                &agent.to_string(),
+                "--scope",
+                "small_sample_size",
+            ])
+            .env("DATABASE_URL", &url)
+            .env("MAINTENANCE_DATABASE_URL", &url)
+            .env("RUST_LOG", "warn")
+            .output()
+            .expect("spawn experiment");
+        assert!(
+            out.status.success(),
+            "experiment analyze exited {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let rows: Vec<(Option<String>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT slot_kind, slot_id FROM mass_functions \
+          WHERE claim_id = $1 AND frame_id = $2 AND source_agent_id = $3 ORDER BY created_at",
+    )
+    .bind(claim)
+    .bind(hyp_frame)
+    .bind(agent)
+    .fetch_all(&pool)
+    .await
+    .expect("read the analyses' BBAs");
+    assert_eq!(rows.len(), 2, "each analysis is its own row: {rows:?}");
+    let analyses: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT source_id FROM edges WHERE target_id = $1 AND relationship = 'provides_evidence' \
+          ORDER BY created_at",
+    )
+    .bind(claim)
+    .fetch_all(&pool)
+    .await
+    .expect("read the analyses");
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.0.as_deref(), r.1))
+            .collect::<Vec<_>>(),
+        analyses
+            .iter()
+            .map(|a| (Some("analysis"), Some(*a)))
+            .collect::<Vec<_>>(),
+        "each row is on its analysis's slot"
+    );
+    let cache_frame: Option<Uuid> =
+        sqlx::query_scalar("SELECT belief_frame_id FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("read the cache");
+    assert_eq!(
+        cache_frame,
+        Some(hyp_frame),
+        "the analyses' fold is the hypothesis's cache"
+    );
+}
