@@ -1465,6 +1465,7 @@ async fn prepare_outcome_companion(
             None
         }
     };
+    let signer_id = server.signer_agent_id().await?;
     Ok(Some(wo::OutcomeCompanion {
         claim: wo::companion_claim(
             content,
@@ -1472,7 +1473,7 @@ async fn prepare_outcome_companion(
             server.signer.public_key(),
             Some(&server.signer),
         ),
-        signer_id: Some(server.signer_agent_id().await?),
+        signer_id: Some(signer_id),
         embedding,
     }))
 }
