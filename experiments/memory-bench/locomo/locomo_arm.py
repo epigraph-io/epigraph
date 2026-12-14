@@ -82,6 +82,7 @@ def fetch(cfg, out) -> None:
     out = Path(out)
     if out.exists() and sha256_file(out) == ds["sha256"]:
         return
+    out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + ".part")
     with urllib.request.urlopen(ds["url"], timeout=120) as resp, open(tmp, "wb") as f:
         f.write(resp.read())

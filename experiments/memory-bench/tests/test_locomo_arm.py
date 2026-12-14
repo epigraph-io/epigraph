@@ -256,6 +256,12 @@ class RefusalTest(unittest.TestCase):
         self.assertFalse(os.path.exists(out2))
         self.assertFalse(os.path.exists(out2 + ".part"))
 
+    def test_fetch_creates_the_output_directory(self):
+        arm = Arm(self)
+        out = os.path.join(arm.tmp.name, "new", "dir", "locomo10.json")
+        self.assertEqual(la.main(["fetch", "--config", arm.config, "--out", out]), 0)
+        self.assertEqual(sha256(out), sha256(DATA))
+
     def test_run_refuses_data_that_is_not_the_pinned_file(self):
         arm = Arm(self)
         other = os.path.join(arm.tmp.name, "data.json")
