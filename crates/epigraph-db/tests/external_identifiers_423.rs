@@ -197,6 +197,49 @@ async fn the_crosswalk_follows_properties_external_for_every_kind(pool: PgPool) 
     assert!(rows_of(&pool, paper).await.is_empty());
 }
 
+/// A re-point (`UPDATE edges SET source_id, target_id`, as the dedup and
+/// paper-merge paths do) lets `edges_tenancy` re-stamp the edge's owner group
+/// without the statement naming `owner_group_id`; the crosswalk row must
+/// follow it, or the old group keeps a stale hold on the identity.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_pointed_edge_moves_its_identity_to_its_new_owner_group(pool: PgPool) {
+    let (agent, g) = fixture::seed_agent_with_group(&pool, "k9repoint").await;
+    let (other, h) = fixture::seed_agent_with_group(&pool, "k9repoint2").await;
+    let g1 = fixture::seed_group_claim(&pool, agent, g, "G source").await;
+    let g2 = fixture::seed_group_claim(&pool, agent, g, "G target").await;
+    let h1 = fixture::seed_group_claim(&pool, other, h, "H source").await;
+    let h2 = fixture::seed_group_claim(&pool, other, h, "H target").await;
+    let edge = fixture::seed_edge(&pool, g1, g2).await;
+    let id = json!([{"scheme": "nanopub", "id": "RA-repoint"}]);
+    declare(&pool, "edges", edge, id.clone())
+        .await
+        .expect("declare edge");
+    assert_eq!(rows_of(&pool, edge).await[0].4, g, "stamped in G");
+
+    sqlx::query("UPDATE edges SET source_id = $2, target_id = $3 WHERE id = $1")
+        .bind(edge)
+        .bind(h1)
+        .bind(h2)
+        .execute(&pool)
+        .await
+        .expect("re-point");
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(&pool)
+        .await
+        .expect("owner");
+    assert_eq!(owner, h, "edges_tenancy re-stamped the edge into H");
+    assert_eq!(
+        rows_of(&pool, edge).await[0].4,
+        h,
+        "the crosswalk row follows the edge into H"
+    );
+    // G no longer holds the identity, so a G record may take it.
+    declare(&pool, "claims", g1, id)
+        .await
+        .expect("G is free to declare the identity once the edge left it");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_malformed_declaration_is_refused(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "k9bad").await;

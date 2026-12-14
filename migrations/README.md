@@ -7009,7 +7009,10 @@ the commit that closes it. No block is open.
   `epigraph_sync_external_identifiers()` (owned by `epigraph_maintenance`, `search_path =
   pg_catalog, pg_temp`) on AFTER INSERT / UPDATE OF properties, owner_group_id and the currency
   column (claims `is_current`, edges `valid_to`) / DELETE of `claims`, `edges` and `papers`, each
-  trigger gated by a WHEN on `properties ? 'external'`. The partial unique index
+  trigger gated by a WHEN on `properties ? 'external'`. The edges UPDATE trigger has no column
+  list and compares the final row instead: `edges_tenancy` (BEFORE UPDATE OF source_id,
+  target_id) re-stamps `owner_group_id` on a re-point, which an `UPDATE OF owner_group_id`
+  trigger would miss. The partial unique index
   `external_identifiers_current_key (record_group_id, scheme, external_id) WHERE is_current`
   holds one current record per identity per owner group, of any kind; a retired record keeps its
   row as the identity's lineage (a supersession retires first, which frees the identity for the

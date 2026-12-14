@@ -36,11 +36,13 @@
 --      for the successor.
 --   2. `public.epigraph_sync_external_identifiers()` (SECURITY DEFINER,
 --      owned by epigraph_maintenance, 172's path): AFTER INSERT, UPDATE OF
---      properties / owner_group_id / the currency column, and DELETE on the
---      three tables, it replaces the record's rows with what its
---      `properties.external` now says. Every trigger carries a WHEN on
---      `properties ? 'external'`, so a row without the key never calls the
---      function. A malformed entry (not an object, a non-string scheme / id /
+--      properties / owner_group_id / the currency column (on edges, AFTER
+--      any UPDATE whose final row changed one of those, because
+--      `edges_tenancy` re-stamps owner_group_id on a re-point the statement
+--      does not name), and DELETE on the three tables, it replaces the
+--      record's rows with what its `properties.external` now says. Every
+--      trigger carries a WHEN on `properties ? 'external'`, so a row without
+--      the key never calls the function. A malformed entry (not an object, a non-string scheme / id /
 --      version, an empty or over-long value, a scheme outside
 --      `^[a-z][a-z0-9+.-]{0,63}$` after lower-casing) is refused 22023. A
 --      second current record claiming an identity its owner group already
@@ -209,9 +211,16 @@ CREATE TRIGGER edges_external_identifiers_ins
     AFTER INSERT ON public.edges
     FOR EACH ROW WHEN (NEW.properties ? 'external')
     EXECUTE FUNCTION public.epigraph_sync_external_identifiers('edge');
+-- No column list on edges: `edges_tenancy` (BEFORE UPDATE OF source_id,
+-- target_id) re-stamps owner_group_id when an edge is re-pointed, and an
+-- UPDATE OF list fires only for columns the statement's SET names. The WHEN
+-- reads the final row, so it sees that rewrite.
 CREATE TRIGGER edges_external_identifiers_upd
-    AFTER UPDATE OF properties, owner_group_id, valid_to ON public.edges
-    FOR EACH ROW WHEN (OLD.properties ? 'external' OR NEW.properties ? 'external')
+    AFTER UPDATE ON public.edges
+    FOR EACH ROW WHEN ((OLD.properties ? 'external' OR NEW.properties ? 'external')
+        AND (OLD.properties -> 'external' IS DISTINCT FROM NEW.properties -> 'external'
+             OR OLD.owner_group_id IS DISTINCT FROM NEW.owner_group_id
+             OR OLD.valid_to IS DISTINCT FROM NEW.valid_to))
     EXECUTE FUNCTION public.epigraph_sync_external_identifiers('edge');
 CREATE TRIGGER edges_external_identifiers_del
     AFTER DELETE ON public.edges
