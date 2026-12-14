@@ -61,6 +61,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("compare_methods", "claims:read"),
     // Backlog 4a338576: two SELECTs on the caller's stamped read; advisory.
     ("compare_workflow_cohorts", "claims:read"),
+    // Rulings Docket reads (backlog 3ed8be55): the viewer-stamped docket read.
+    ("docket_item", "claims:read"),
+    ("docket_list", "claims:read"),
     ("embedding_neighborhood_density", "claims:read"),
     ("evaluate_workflow_promotion", "claims:read"),
     // PROV-O JSON-LD export (backlog 4ba388eb): SELECTs only, on the caller's
@@ -95,9 +98,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("list_frames", "claims:read"),
     ("list_match_candidates", "claims:read"),
     // The caller's own intake reports (migration 207).
-    // Rulings Docket reads (backlog 3ed8be55): the viewer-stamped docket read.
-    ("docket_item", "claims:read"),
-    ("docket_list", "claims:read"),
     ("list_my_bug_reports", "claims:read"),
     ("list_mcp_tools", "claims:read"),
     ("list_perspectives", "claims:read"),
