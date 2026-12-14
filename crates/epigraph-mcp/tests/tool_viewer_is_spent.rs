@@ -2078,6 +2078,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "standing",
         ],
     ),
+    // stamped: `WorkflowRunRepository::find_own` (migration 425's `workflow_runs`,
+    // no tenancy columns, read on the report's stamped transaction; row security
+    // admits only the session principal's own runs and the query names that
+    // principal too).
+    (
+        "workflow_hierarchical.rs",
+        "require_locked_run",
+        &["WorkflowRunRepository::find_own"],
+    ),
     // stamped: `WorkflowRepository::find_hierarchical_by_embedding`,
     // `WorkflowRepository::search_hierarchical_by_text`.
     (

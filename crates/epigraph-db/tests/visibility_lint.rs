@@ -3841,6 +3841,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          whether it wrote.",
     ),
     (
+        "workflow_run.rs",
+        "find_own",
+        "READ of one migration 425 `workflow_runs` row (no `visibility` / `owner_group_id`) \
+         on the report's STAMPED transaction: the table's row security admits only rows whose \
+         `principal_id` is the session principal, and the query names that principal too, so \
+         the viewer is spent on the stamp.",
+    ),
+    (
         "frame.rs",
         "set_validated_belief_profile",
         "WRITE of one key (`belief_profile`) of one `frames.properties` row by primary key, \

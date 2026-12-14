@@ -2211,6 +2211,7 @@ async fn mcp_reports(
             run_label: None,
             metrics: None,
             goal_text: None,
+            run_id: None,
         },
         None,
     )

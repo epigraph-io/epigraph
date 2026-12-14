@@ -489,6 +489,11 @@ pub struct NewHierarchicalOutcomeReport<'a> {
     /// Decides the row's tenancy and whether it counts toward promotion
     /// (migration 363).
     pub standing: ReporterStanding,
+    /// The `workflow_runs` row the report was made under (migration 425), or
+    /// `None`. The caller has read the run and checked that it locked
+    /// `workflow_id`; the unique index `workflow_outcome_reports_run_once`
+    /// refuses a second report under one run.
+    pub run_id: Option<Uuid>,
 }
 
 /// The advisory-lock namespace of a step lineage (backlog bf2e9aa6): the first
@@ -2027,11 +2032,12 @@ impl WorkflowRepository {
         let sql = viewer.splice(
             "INSERT INTO workflow_outcome_reports \
                  (workflow_id, reporter_id, idempotency_key, success, quality, run_label, \
-                  outcome_details, result, reporter_owned, counts_for_promotion, metrics) \
-             SELECT w.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 FROM workflows w \
+                  outcome_details, result, reporter_owned, counts_for_promotion, metrics, \
+                  run_id) \
+             SELECT w.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12 FROM workflows w \
              WHERE w.id = $1 /* {VISIBILITY:w} */ \
              RETURNING id",
-            12,
+            13,
         );
         // An empty object says nothing: stored as NULL, like no object.
         let metrics = report
@@ -2053,7 +2059,8 @@ impl WorkflowRepository {
             .bind(result)
             .bind(report.standing.reporter_owned())
             .bind(report.standing.counts_for_promotion())
-            .bind(metrics);
+            .bind(metrics)
+            .bind(report.run_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

@@ -189,6 +189,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("report_workflow_outcome", "claims:write"),
     ("resolve_backlog_item", "claims:write"),
     ("set_source_reliability", "claims:write"),
+    // Records one run row, the caller's own (migration 425); the outcome it is
+    // reported with is a `report_hierarchical_outcome` write.
+    ("start_workflow_run", "claims:write"),
     ("store_workflow", "claims:write"),
     ("submit_claim", "claims:write"),
     // Migration 207's write-only intake: the caller files into a group it

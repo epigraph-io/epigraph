@@ -473,6 +473,7 @@ async fn a_member_resolves_the_appended_step_after_the_plan(pool: PgPool) {
             run_label: None,
             metrics: None,
             goal_text: None,
+            run_id: None,
         },
         None,
     )
@@ -1432,6 +1433,7 @@ async fn refusals(
             run_label: None,
             metrics: None,
             goal_text: None,
+            run_id: None,
         },
         None,
     )

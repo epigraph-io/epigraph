@@ -169,6 +169,7 @@ async fn report(
         run_row(workflow, true, details),
         None,
         standing,
+        None,
     )
     .await
     .expect("step row");
@@ -191,6 +192,7 @@ async fn report(
             result: &result,
             metrics: None,
             standing,
+            run_id: None,
         },
     )
     .await
@@ -465,6 +467,7 @@ async fn a_reporter_owned_run_feeds_its_own_groups_affinity_only(pool: PgPool) {
         run_row(w.plan, true, "affinity run"),
         Some(&goal),
         ReporterStanding::Outsider,
+        None,
     )
     .await
     .expect("reporter-owned run with a goal embedding");

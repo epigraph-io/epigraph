@@ -300,6 +300,7 @@ async fn a_retry_replays_for_the_reporter_and_a_stranger_learns_nothing(pool: Pg
             metrics: None,
             // The member writes the plan's owner group (migration 363).
             standing: ReporterStanding::PlanTenant,
+            run_id: None,
         },
     )
     .await

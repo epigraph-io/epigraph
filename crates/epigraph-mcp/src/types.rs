@@ -1385,6 +1385,27 @@ pub struct ReportHierarchicalOutcomeParams {
         description = "Your specific goal for this run, stored on each behavioral_executions row (default 'hierarchical'). A non-blank goal is embedded onto every step row (best-effort), so the run feeds find_workflow's behavioral affinity for this workflow; the 'hierarchical' default is not embedded."
     )]
     pub goal_text: Option<String>,
+
+    #[schemars(
+        description = "Optional run id from start_workflow_run. The report is then held to the generation that run locked: it is refused, with nothing written, when workflow_id is not the run's locked workflow_id, when the run is not yours (another caller's run answers like an unknown id), or when the run already has a report (a run takes one; an idempotent replay with the first report's key is still answered). The run id is recorded on the report and on every step row, and get_workflow_executions lists it with the locked generation."
+    )]
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StartWorkflowRunParams {
+    #[schemars(
+        description = "Lock this exact generation: a `workflows`-table id (what ingest_workflow returns, or a workflow_id from find_workflow_hierarchical or list_workflows). Give this or canonical_name, not both."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Lock the LIVE head of this lineage: its highest generation you can read that deprecate_workflow has not retired (list_workflows' live_workflow_id). Give this or workflow_id, not both."
+    )]
+    #[serde(default)]
+    pub canonical_name: Option<String>,
 }
 
 // ── Graph ──

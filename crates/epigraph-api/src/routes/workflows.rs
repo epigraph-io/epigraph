@@ -1876,6 +1876,7 @@ pub async fn report_hierarchical_outcome(
                 row,
                 goal_embedding_pgvec.as_deref(),
                 standing,
+                None,
             )
             .await
             .map_err(|e| ApiError::InternalError {
@@ -1906,6 +1907,7 @@ pub async fn report_hierarchical_outcome(
             result: &result,
             standing,
             metrics: request.metrics.as_ref(),
+            run_id: None,
         },
     )
     .await

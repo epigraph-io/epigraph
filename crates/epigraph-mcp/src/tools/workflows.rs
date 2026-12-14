@@ -91,7 +91,7 @@ pub async fn get_workflow_executions(
     read.commit().await.map_err(internal_error)?;
 
     let returned = rows.len();
-    let successes = rows.iter().filter(|r| r.success).count();
+    let successes = rows.iter().filter(|r| r.row.success).count();
     let window_success_rate = if returned > 0 {
         successes as f64 / returned as f64
     } else {
@@ -99,7 +99,8 @@ pub async fn get_workflow_executions(
     };
     let executions: Vec<serde_json::Value> = rows
         .iter()
-        .map(|r| {
+        .map(|e| {
+            let r = &e.row;
             serde_json::json!({
                 "id": r.id,
                 "goal_text": r.goal_text,
@@ -110,6 +111,10 @@ pub async fn get_workflow_executions(
                 "tool_pattern": r.tool_pattern,
                 "step_beliefs": r.step_beliefs,
                 "run_label": r.run_label,
+                // Migration 425: the start_workflow_run run the report was made
+                // under, and the generation it locked (null without a run).
+                "run_id": e.run_id,
+                "run_generation": e.run_generation,
                 "created_at": r.created_at,
             })
         })
@@ -1489,6 +1494,7 @@ pub async fn report_workflow_outcome(
                 outcome_details: &params.outcome_details,
                 idempotency_key: params.idempotency_key.as_deref(),
                 metrics: params.metrics.as_ref(),
+                run_id: None,
             },
         )
         .await;

@@ -1562,6 +1562,7 @@ async fn an_outcome_report_on_a_private_plan_resolves_steps_only_for_members(poo
             run_label: Some("mcp-report".to_string()),
             metrics: None,
             goal_text: Some("workflow-plan goal".to_string()),
+            run_id: None,
         },
         None,
     )
