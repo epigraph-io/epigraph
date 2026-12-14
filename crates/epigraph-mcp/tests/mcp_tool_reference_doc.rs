@@ -176,3 +176,44 @@ fn trimmed_descriptions_keep_the_conditions_of_their_rules() {
         "add_step must scope its stdio group-write rule to group workflows: {add_step}"
     );
 }
+
+/// GitHub's heading anchor: lower-case, spaces to `-`, other punctuation
+/// dropped (`_` and `-` kept).
+fn heading_anchor(heading: &str) -> String {
+    heading
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            c if c.is_alphanumeric() || c == '_' || c == '-' => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A section that other sections link to is shared text, not a per-tool
+/// block: removing a tool's section must not take a shared one with it. Every
+/// `](#anchor)` link inside the doc names a heading the doc still has.
+#[test]
+fn every_link_inside_the_doc_resolves() {
+    let d = doc();
+    let anchors: Vec<String> = d
+        .lines()
+        .filter(|l| l.starts_with('#'))
+        .map(|l| heading_anchor(l.trim_start_matches('#')))
+        .collect();
+    let mut seen = 0;
+    for (at, _) in d.match_indices("](#") {
+        let anchor: String = d[at + 3..].chars().take_while(|c| *c != ')').collect();
+        assert!(
+            anchors.contains(&anchor),
+            "{DOC} links to #{anchor}, which no heading in it produces"
+        );
+        seen += 1;
+    }
+    assert!(
+        seen >= 1,
+        "CALIBRATION: expected at least one in-doc link, found {seen}"
+    );
+}

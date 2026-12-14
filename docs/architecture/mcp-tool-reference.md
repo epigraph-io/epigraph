@@ -238,6 +238,119 @@ applies, with these differences:
 - Re-runs converge on existing nodes, so retrying is safe.
 - Authors: see [Document authors](#document-authors).
 
+## Document authors
+
+`ingest_document`, `ingest_document_inline` and `ingest_document_spine`
+resolve `source.authors[]` the same way.
+
+**Naming an agent.** `source.authors[].agent_id` (optional, a UUID, e.g.
+from `find_agent`) makes that author exactly that existing agent. Its
+`authored -> paper` edge always comes from it. Its `asserts` edges onto the
+document's claims are written only when that agent is you (your write
+identity) or an agent you are the human operator of. Naming anyone else
+records the authorship as YOUR word (attribution `pending_countersign`; the
+edge carries `ingested_by` = you): they get the authored edge and NO asserts
+edge, and their agent card and `query_paper` show that authorship as
+PENDING, never as theirs. The named agent, or its live operator, confirms or
+declines it with `countersign_authorship`.
+
+**Refused before any write:** an unknown id, a system identity, a role node,
+an id on a placeholder name, the same id twice, an id that is another entry's
+name-derived node, and a replacement (below) this server cannot make.
+
+**Without `agent_id`** an author is the name-derived author node (reused, or
+created), never another agent that shares the name. But when THIS ingester
+attached an `agent_id` for the same spelling on an earlier run, that agent
+stays the author (`kept_attached`). Another ingester's attachment, pending or
+not, is not kept; it is only listed in `also_at_position`. A name-derived
+author an operator removed from the paper is never credited again
+(`retracted_name_key`, no asserts).
+
+**Each ingester's naming is its own authored row.** Re-attaching an agent YOU
+already named pending keeps your row pending (`pending_ingested_by` = you)
+and writes no asserts, and another ingester's row never changes yours.
+Naming someone you do not speak for is pending even when they authored the
+document themselves; naming yourself or an agent you operate asserts even
+when someone else named them pending. Attribution `confirmed` means your own
+earlier non-pending attachment, re-named now that you no longer speak for
+the agent: it stays as written and adds no asserts.
+
+**Replacing a name-derived author.** Re-ingesting with `agent_id` and the
+entry's SAME spelling REPLACES the entry's name-derived author on this
+document; it never adds the agent beside it. That author's authored edge and
+its asserts edges onto this document's claims are retracted (a claim another
+of its papers asserts keeps its edge), and the entry reports it in
+`replaced`. Those edges are administrative (an agent's edges belong to no
+writer), so this server REFUSES that replacement before writing anything
+and says so. The operator `ingest-document` CLI, which runs on the
+maintenance connection, performs it. So in the two-phase flow give the same
+`agent_id` on BOTH the `ingest_document_spine` call and the
+`ingest_document_inline` call: a spine call without it attaches the
+name-derived author, which this server cannot replace afterwards (a later
+call without `agent_id` keeps an author attached by `agent_id`). Any other
+author already at the same position (a differently spelled entry's
+name-derived author included: the agent is then ADDED beside it) is left
+alone and listed in `also_at_position`.
+
+**What `get_claim` shows after a replacement.** A claim's `authored_by`
+names, as its primary authors, the authors its creating ingest RECORDED when
+it created the claim, and a replacement does not rewrite that record. The
+replacing author's authored edge names the author it replaced
+(`properties.replaces_author`, a reserved key only the operator replacement
+writes). `authored_by` lists the replacing author in the replaced one's
+place when both of these hold:
+
+- the creating ingest's own authored edge of the replaced (recorded) author
+  was retracted, and no edge of that author by that ingest is in force;
+- the replacing author's edge is in force and written by an ingest that
+  recorded the claim through the document;
+- the replacing author's edge was written at or after the latest retraction
+  of the creating ingest's edges of the replaced author. The replacement
+  writes it in the transaction that retracts them, so an edge written
+  earlier records an older state and is no replacement.
+
+When the replacing ingest did not speak for the new author, its edge awaits
+that author's countersignature: the author is listed under `pending_authors`,
+never as primary, and moves to `paper.authors` once it confirms with
+`countersign_authorship`.
+
+`replaces {id, display_name}` (the replaced author) is shown on the replacing
+author's entry to a privileged session only (maintenance, or an elevated
+admin), like `replaces_author` on the edge itself: the edge key ties the
+replacing agent to the replaced name-derived node's name. It is withheld from
+every other reader, whoever the replacing author is, so its absence marks no
+one. Withholding the field does not hide that a replacement happened: the
+replacing author's `position` and its place among the primary authors are
+shown to every reader who can read the claim, as the replacement's retracted
+and added edges were before.
+
+A `replaces_author` naming an author whose edge is still in force, an
+author the record never named, or an author whose edge was retracted after
+it was written changes nothing: the author whose edge carries it is listed
+as it would be without the key, under `added_authors`, or under
+`pending_authors` while its edge awaits its countersignature.
+
+**The result's `authors[]`** reports each author:
+
+- `agent_id`, `name`, `position`;
+- `status`: `explicit` | `matched` | `created` | `ambiguous`;
+- `action`: `attached_given` | `kept_attached` | `retracted_name_key` |
+  `reused_name_key` | `created_name_key`;
+- `attribution`: `name_derived` | `caller` | `operated_by_caller` |
+  `confirmed` | `pending_countersign`;
+- `asserts_claims`;
+- `pending_ingested_by` (pending only), `display_name` (explicit only);
+- `replaced {agent_id, authored_edges_retracted, asserts_edges_retracted}`;
+- `also_at_position` (agent ids);
+- `candidates [{agent_id, display_name, tier, created_at}]` and
+  `candidates_truncated` (ambiguous only: other agents with the same folded
+  name). To make one of them the author, re-ingest with its `agent_id` and
+  the same spelling through the operator `ingest-document` CLI; this server
+  refuses that replacement.
+
+The result's `ingested_by` is this call's ingesting agent, shown apart from
+the authors.
+
 ## ingest_workflow
 
 Ingests a hierarchical `WorkflowExtraction`: it persists thesis -> phases ->
