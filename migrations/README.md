@@ -7022,7 +7022,11 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/provenance_log_tenancy.rs` and
   `epigraph-api/tests/tenancy_trigger_boot_refusal.rs`.
   Undo: `docs/runbooks/421-undo.sql` (roll the binary back first; run it before 405's undo).
-  **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any
+  **Deploy order:** migrate, then the binary. **Locks:** the file takes SHARE ROW EXCLUSIVE on
+  the six record tables and `groups`, then ACCESS EXCLUSIVE on `provenance_log`, up front and in
+  the writers' order (a patch locks its claim, then the ledger), and holds them through the
+  backfill: migrate in a write-quiet window; a lock not taken within its 3s `lock_timeout`
+  aborts the file with nothing changed. **Applied to throwaway databases only, NOT to any
   deployed database.**
 
 ## `-- no-transaction` migrations

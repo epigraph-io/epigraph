@@ -106,10 +106,13 @@
 -- row, because an RLS-filtered backfill would find no private record and
 -- classify every private row as an orphan.
 --
--- Locks and cost: the ADD COLUMNs are catalog-only, but they take ACCESS
--- EXCLUSIVE on `provenance_log`, held until the migration commits, and the
--- backfill then rewrites every row (one new tuple each) under it. Every write
--- route that records provenance queues behind it (they only log a failure).
+-- Locks and cost: the ADD COLUMNs are catalog-only, but the file takes ACCESS
+-- EXCLUSIVE on `provenance_log` and SHARE ROW EXCLUSIVE on the six record
+-- tables and `groups` up front (LOCK ORDER below), held until the migration
+-- commits, and the backfill then rewrites every row (one new tuple each)
+-- under them. Every write to those tables queues behind it, so migrate in a
+-- write-quiet window; a lock it cannot take within `lock_timeout` aborts the
+-- whole file with nothing changed, and it can be retried.
 -- Measure first:
 --   SELECT record_type, count(*) FROM provenance_log GROUP BY 1 ORDER BY 1;
 --   SELECT pg_size_pretty(pg_total_relation_size('public.provenance_log'));
@@ -127,6 +130,21 @@
 -- Undo (roll the binary back first): `docs/runbooks/421-undo.sql`.
 
 SET LOCAL lock_timeout = '3s';
+
+-- LOCK ORDER. Every writer that records provenance in a transaction that also
+-- writes the record (`patch_claim`, whose UPDATE propagates to evidence,
+-- traces and edges) locks the RECORD tables first and `provenance_log` last.
+-- This file needs SHARE ROW EXCLUSIVE on the record tables (section 5's
+-- CREATE TRIGGERs) and on `groups` (section 4's foreign keys), and ACCESS
+-- EXCLUSIVE on `provenance_log` (section 1). Taken in the file's own order,
+-- the ledger came first: under live PATCH traffic the migration held the
+-- ledger and waited on `claims` while the patch held `claims` and waited on
+-- the ledger, a deadlock. Taken here, up front and in the writers' order, the
+-- migration either holds every lock before it changes anything or gives up
+-- after `lock_timeout` with nothing changed.
+LOCK TABLE public.claims, public.evidence, public.reasoning_traces, public.frames,
+           public.edges, public.agents, public.groups IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE public.provenance_log IN ACCESS EXCLUSIVE MODE;
 
 -- ===================================================================
 -- 0. A BACKFILL NEEDS A MIGRATOR THAT READS EVERY RECORD (240's check)

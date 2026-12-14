@@ -846,3 +846,91 @@ async fn an_edges_row_follows_the_edge_when_an_endpoint_moves(pool: PgPool) {
         "the stranger no longer reads the re-pointed edge's provenance"
     );
 }
+
+/// A live PATCH holds a `claims` row lock and then records provenance on the
+/// same transaction (`patch_claim`, step 11). 421 must take its locks in that
+/// order (records, then the ledger), so the patch's ledger INSERT goes through
+/// while the migration waits, and both then finish. In the file's own order
+/// (the ledger at section 1, `claims` at section 5) the two wait on each
+/// other and one is aborted as a deadlock.
+#[sqlx::test(migrations = false)]
+async fn a_live_patch_and_the_migration_do_not_deadlock(pool: PgPool) {
+    let all = &MIGRATOR;
+    let mut conn = pool.acquire().await.expect("acquire");
+    migrator_through(all, 420)
+        .run(&mut *conn)
+        .await
+        .expect("migrate to 420");
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+    drop(conn);
+
+    let (m, _) = fixture::seed_agent_with_group(&pool, "prov-lock").await;
+    let claim = fixture::seed_public_claim(&pool, m, "prov lock-order claim").await;
+    let client = oauth_client(&pool).await;
+
+    // The patch: the claims row first.
+    let mut patch = pool.begin().await.expect("patch tx");
+    sqlx::query("UPDATE claims SET updated_at = updated_at WHERE id = $1")
+        .bind(claim)
+        .execute(&mut *patch)
+        .await
+        .expect("the patch locks its claim");
+
+    // Once the migration waits on that lock, the patch records its provenance
+    // and commits.
+    let patching = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let mut waiting = false;
+            for _ in 0..500 {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                      WHERE wait_event_type = 'Lock' AND datname = current_database()",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("pg_stat_activity");
+                if n > 0 {
+                    waiting = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(waiting, "PREMISE: the migration waits on the patch's lock");
+            sqlx::query(APPEND_SQL)
+                .bind("claim")
+                .bind(claim)
+                .bind("patch")
+                .bind(client)
+                .bind("lock-order-patch")
+                .execute(&mut *patch)
+                .await
+                .map_err(|e| e.to_string())?;
+            patch.commit().await.map_err(|e| e.to_string())
+        })
+    };
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    let migrated = MIGRATOR.run(&mut *conn).await.map_err(|e| e.to_string());
+    drop(conn);
+    let patched = patching.await.expect("join the patch");
+    assert_eq!(
+        patched,
+        Ok(()),
+        "the patch's provenance INSERT must not deadlock with migration 421"
+    );
+    assert_eq!(migrated, Ok(()), "421 applies once the patch has committed");
+    assert_eq!(
+        pair_of(&pool, "lock-order-patch").await,
+        (
+            "public".to_string(),
+            fixture::world_group(&pool).await,
+            None,
+            "record".to_string()
+        ),
+        "the backfill stamps the patch's row"
+    );
+}
