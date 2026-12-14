@@ -240,10 +240,13 @@ pub fn fn_body<'a>(files: &'a [(String, String)], signature: &str) -> &'a str {
 /// a declaration that starts its line counts, so a doc comment quoting one
 /// names no file. A module given its file with `#[path]` is not resolved.
 ///
-/// A declaration in any file of a split module ([`SPLIT_MODULES`]) also
-/// resolves in the module's own directory: [`split_module`] moves the module
-/// file's second half, declarations included, into a child file, and the
-/// split must measure the same.
+/// A declaration in the split probe ([`SPLIT_PROBE`], the synthetic file
+/// [`split_module`] writes into a split module's directory) also resolves in
+/// the module's own directory: the probe holds the module file's second half,
+/// declarations included, and the split must measure the same. Only the
+/// probe: a real child (`claim/dedup.rs`) resolves its `mod <name>;` in its
+/// own `claim/dedup/` as rustc does, so a production sibling `claim/<name>.rs`
+/// is never mistaken for its test module.
 pub fn test_module_files(files: &[(String, String)]) -> BTreeSet<String> {
     const ATTR: &str = "#[cfg(test)]";
     let mut out = BTreeSet::new();
@@ -261,7 +264,7 @@ pub fn test_module_files(files: &[(String, String)]) -> BTreeSet<String> {
             }
         }];
         let key = module_key(path);
-        if key != *path {
+        if file == SPLIT_PROBE && key != *path {
             module_dirs.push(key.strip_suffix(".rs").unwrap_or(&key).to_string());
         }
         for (at, _) in text.match_indices(ATTR) {
@@ -335,6 +338,10 @@ pub fn repo_sources() -> Vec<(String, String)> {
     repo_sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/repos"))
 }
 
+/// The file name of [`split_module`]'s probe, which [`test_module_files`]
+/// resolves as the module file it was cut from.
+pub const SPLIT_PROBE: &str = "split_probe.rs";
+
 /// For a lint's split self-test: `files` with the module registered as
 /// `registered` (in the lint's own path form) split further. Its largest file
 /// (ties by path) keeps its text up to the top-level `impl` line nearest its
@@ -355,7 +362,7 @@ pub fn split_module(files: &[(String, String)], registered: &str) -> Vec<(String
         .max_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| b.0.cmp(&a.0)))
         .unwrap_or_else(|| panic!("no file of module {registered} is among the scanned files"));
     let stem = registered.strip_suffix(".rs").expect("a .rs path");
-    let probe = format!("{stem}/split_probe.rs");
+    let probe = format!("{stem}/{SPLIT_PROBE}");
     assert!(
         files.iter().all(|(p, _)| *p != probe),
         "{probe} already exists"

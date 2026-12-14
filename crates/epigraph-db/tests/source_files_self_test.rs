@@ -242,9 +242,13 @@ fn a_cfg_test_module_file_is_named_by_its_declaration() {
         ("repos/claim/tests.rs", "fn t() {}\n"),
         (
             "repos/claim/dedup.rs",
-            "#[cfg(test)]\npub(crate) mod dedup_tests;\n",
+            "#[cfg(test)]\npub(crate) mod dedup_tests;\n#[cfg(test)]\nmod labels;\n",
         ),
         ("repos/claim/dedup/dedup_tests.rs", "fn t() {}\n"),
+        // A child's declaration resolves in the child's own directory only:
+        // `dedup.rs`'s `mod labels;` is `claim/dedup/labels.rs` (absent here),
+        // never the production sibling `claim/labels.rs`.
+        ("repos/claim/labels.rs", "fn l() {}\n"),
         ("repos/claim/quoted.rs", "fn q() {}\n"),
         ("repos/claim/inline.rs", "fn i() {}\n"),
         ("repos/claim/x.rs", "fn x() {}\n"),
@@ -288,6 +292,7 @@ fn a_cfg_test_module_file_is_named_by_its_declaration() {
         [
             "repos/claim.rs",
             "repos/claim/dedup.rs",
+            "repos/claim/labels.rs",
             "repos/claim/quoted.rs",
             "repos/claim/inline.rs",
             "repos/claim/x.rs",
