@@ -147,3 +147,26 @@ fn the_opening_check_refuses_caveats_and_admits_verbs() {
         assert!(bad_opening(d).is_none(), "refused {d:?}");
     }
 }
+
+/// A tool this server always refuses (its work MOVED to an operator CLI) says
+/// so in its second sentence, right after the opening, so an agent that reads
+/// only the first lines does not call it expecting it to run.
+#[test]
+fn a_moved_tool_says_so_right_after_its_opening() {
+    let mut seen = 0;
+    for (name, d) in tools() {
+        if let Some(at) = d.find("MOVED:") {
+            seen += 1;
+            let second = d.find(". ").map(|i| i + 2);
+            assert_eq!(
+                second,
+                Some(at),
+                "`{name}`'s MOVED refusal must be its second sentence: {d}"
+            );
+        }
+    }
+    assert!(
+        seen >= 3,
+        "CALIBRATION: expected at least 3 MOVED tools, found {seen}"
+    );
+}
