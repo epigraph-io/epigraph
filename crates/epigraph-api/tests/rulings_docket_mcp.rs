@@ -205,13 +205,16 @@ fn dossier(evidence: Uuid) -> Value {
              "effort": "large", "follow_up": "watch B"}
         ],
         "recommendation": {"option_key": "path-a", "rationale": "A is cheaper."},
-        "evidence": [evidence.to_string()]
+        "evidence": [evidence.to_string()],
+        "context": [{"kind": "graph", "ref": "synthetic evidence claim",
+                     "title": "Synthetic evidence", "claim_id": evidence.to_string()}]
     })
 }
 
 /// An agent that writes the team files a decision item and its dossier over
 /// MCP; the HTTP docket lists that item, team-owned and agent-authored, with
-/// the dossier (stakes and evidence in its background); a caller who does not
+/// the dossier (stakes and context as its fields, evidence in its
+/// background); a caller who does not
 /// write the team is refused and nothing is written.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_mcp_filed_item_is_on_the_http_docket_and_a_non_writer_files_nothing(pool: PgPool) {
@@ -320,11 +323,14 @@ async fn an_mcp_filed_item_is_on_the_http_docket_and_a_non_writer_files_nothing(
         "Which synthetic path should the docket take?"
     );
     let background = shown["background"].as_str().expect("background");
-    assert!(
-        background.contains("Stakes: Synthetic stakes"),
-        "{background}"
-    );
     assert!(background.contains(&evidence.to_string()), "{background}");
+    assert!(!background.contains("Stakes:"), "{background}");
+    assert_eq!(
+        shown["stakes"],
+        "Synthetic stakes: a wrong path costs a rework."
+    );
+    assert_eq!(shown["context"][0]["kind"], "graph");
+    assert_eq!(shown["context"][0]["claim_id"], evidence.to_string());
     assert_eq!(shown["options"].as_array().map(Vec::len), Some(2));
     assert_eq!(shown["recommendation"]["option_key"], "path-a");
 

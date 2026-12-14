@@ -4501,9 +4501,7 @@ pub struct DocketFileItemWithDossierParams {
         description = "The decision item's text (labelled backlog and decision), 1 to 20000 bytes. Re-filing the same text answers the item you already filed. Returns {item_id, item_was_created, dossier_claim_id, dossier_was_created}; nothing is written on any refusal."
     )]
     pub item: String,
-    #[schemars(
-        description = "The complete dossier. Stakes and evidence ids are stored in its background."
-    )]
+    #[schemars(description = "The complete dossier. Evidence ids are stored in its background.")]
     pub dossier: epigraph_service::rulings_docket::record::DecisionDossier,
 }
 
@@ -4518,9 +4516,7 @@ pub struct DocketPutDossierParams {
         description = "The TEAM group that owns the dossier (never a personal group); you must write it. A changed dossier is a new claim and the newest is the item's dossier. Returns {dossier_claim_id, was_created}."
     )]
     pub group_id: String,
-    #[schemars(
-        description = "The complete dossier. Stakes and evidence ids are stored in its background."
-    )]
+    #[schemars(description = "The complete dossier. Evidence ids are stored in its background.")]
     pub dossier: epigraph_service::rulings_docket::record::DecisionDossier,
 }
 

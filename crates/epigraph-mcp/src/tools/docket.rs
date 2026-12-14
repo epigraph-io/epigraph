@@ -29,7 +29,8 @@
 //! * A dossier filed here is complete (`record::decision_dossier`): question,
 //!   background, stakes, at least two options each with consequence, effort
 //!   and follow_up, a recommendation naming one of them, and evidence ids
-//!   the caller can read. Stakes and evidence are stored in the dossier's
+//!   the caller can read, and optionally context entries. Stakes and context
+//!   are the stored dossier's own fields; evidence is stored in its
 //!   background, so the docket API and the Explorer show them.
 
 use epigraph_service::rulings_docket::{read, record, DocketError};

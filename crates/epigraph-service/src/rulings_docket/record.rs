@@ -918,9 +918,8 @@ pub async fn put_dossier_on(
 
 /// A decision dossier as an agent files it (the MCP docket tools): every
 /// part an operator needs to rule, checked by [`decision_dossier`]. It is
-/// stored as the docket's [`Dossier`]: `stakes` and `evidence` are folded
-/// into `background`, so the docket API and the Explorer show them without a
-/// change to the stored contract or its digest.
+/// stored as the docket's [`Dossier`]: `stakes` and `context` as the
+/// dossier's own fields, and `evidence` folded into `background`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionDossier {
@@ -941,14 +940,19 @@ pub struct DecisionDossier {
     /// Optional conflict-cluster key, for a `graph_conflict` item.
     #[serde(default)]
     pub cluster: Option<String>,
+    /// Optional evidence entries (at most 20): kind (graph, code, doc, pr or
+    /// arch_review), ref, title, excerpt, why and an optional claim_id.
+    #[serde(default)]
+    pub context: Vec<DossierContext>,
 }
 
 /// The stored dossier of `item_id` from a [`DecisionDossier`], after every
-/// check: non-blank question, background and stakes; at least two options
-/// with unique keys and every field non-blank; a recommendation naming one
-/// of them with a non-blank rationale; one to [`MAX_EVIDENCE_IDS`] distinct
-/// evidence ids. `background` becomes
-/// `<background>\n\nStakes: <stakes>\n\nEvidence: <id>, <id>...`.
+/// check: non-blank question, background and stakes (stakes within
+/// [`stakes_of`]); at least two options with unique keys and every field
+/// non-blank; a recommendation naming one of them with a non-blank
+/// rationale; one to [`MAX_EVIDENCE_IDS`] distinct evidence ids; a context
+/// within [`validate_context`]. `background` becomes
+/// `<background>\n\nEvidence: <id>, <id>...`.
 /// Returns the dossier and its distinct evidence ids, which the front end
 /// checks with [`require_readable_evidence`].
 ///
@@ -1038,11 +1042,12 @@ pub fn decision_dossier(
             "a dossier cites at least one evidence claim id",
         ));
     }
+    let stakes = stakes_of(Some(input.stakes))?;
+    validate_context(&input.context)?;
     let ids: Vec<String> = evidence.iter().map(Uuid::to_string).collect();
     let background = format!(
-        "{}\n\nStakes: {}\n\nEvidence: {}",
+        "{}\n\nEvidence: {}",
         input.background.trim_end(),
-        input.stakes.trim(),
         ids.join(", ")
     );
     let dossier = Dossier {
@@ -1052,8 +1057,8 @@ pub fn decision_dossier(
         options: input.options,
         recommendation: Some(input.recommendation),
         cluster: input.cluster,
-        stakes: None,
-        context: Vec::new(),
+        stakes,
+        context: input.context,
     };
     Ok((dossier, evidence))
 }
@@ -1569,25 +1574,47 @@ mod tests {
             },
             evidence: vec![Uuid::nil().to_string(), Uuid::nil().to_string()],
             cluster: None,
+            context: Vec::new(),
         }
     }
 
-    /// Stakes and evidence land in the stored background, so the docket
-    /// read and the Explorer show them; the stored shape is the contract's.
+    /// Stakes and context are the stored dossier's own fields; evidence is
+    /// folded into the background, so the docket read and the Explorer show
+    /// it.
     #[test]
-    fn a_complete_decision_dossier_folds_stakes_and_evidence_into_background() {
+    fn a_complete_decision_dossier_stores_stakes_and_context_and_folds_evidence() {
         let item = Uuid::parse_str("00000000-0000-0000-0000-0000000000a1").unwrap();
-        let (d, evidence) = decision_dossier(item, decision()).unwrap();
+        let mut input = decision();
+        input.context = vec![entry("code")];
+        let (d, evidence) = decision_dossier(item, input).unwrap();
         assert_eq!(evidence, vec![Uuid::nil()]);
         assert_eq!(
             d.background,
-            format!(
-                "Why we ask.\n\nStakes: A late answer blocks the build.\n\nEvidence: {}",
-                Uuid::nil()
-            )
+            format!("Why we ask.\n\nEvidence: {}", Uuid::nil())
         );
+        assert_eq!(d.stakes.as_deref(), Some("A late answer blocks the build."));
+        assert_eq!(d.context, vec![entry("code")]);
         assert_eq!(d.item_id, item);
         assert_eq!(d.recommendation.unwrap().option_key, "b");
+    }
+
+    /// The MCP dossier takes the same stakes and context bounds as the HTTP
+    /// one.
+    #[test]
+    fn a_decision_dossier_has_the_stakes_and_context_bounds() {
+        let field_of = |d: DecisionDossier| match decision_dossier(Uuid::nil(), d) {
+            Err(DocketError::Invalid { field, .. }) => field,
+            other => panic!("expected Invalid, got {other:?}"),
+        };
+        let mut d = decision();
+        d.stakes = "s".repeat(MAX_STAKES_CHARS + 1);
+        assert_eq!(field_of(d), "dossier.stakes");
+        let mut d = decision();
+        d.context = vec![entry("doc"); MAX_CONTEXT_ENTRIES + 1];
+        assert_eq!(field_of(d), "dossier.context");
+        let mut d = decision();
+        d.context = vec![entry("issue")];
+        assert_eq!(field_of(d), "dossier.context[0].kind");
     }
 
     #[test]
