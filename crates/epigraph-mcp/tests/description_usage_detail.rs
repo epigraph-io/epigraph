@@ -345,8 +345,10 @@ fn every_restored_usage_detail_is_in_its_tools_description() {
 }
 
 /// The history markers a description must not carry, each with the reason it
-/// tells a caller nothing. `migration <digit>` and `backlog <8 hex>` are
-/// matched by `narrates_history` below.
+/// tells a caller nothing. Matched case-insensitively. `migration[s] <digit>`,
+/// `backlog <8 hex>`, a bare decision label (`D` and digits) and a batch name
+/// (`batch` and a capital letter then a digit or `-`) are matched by
+/// `narrates_history` below.
 const HISTORY_PHRASES: &[(&str, &str)] = &[
     (
         "operator decision",
@@ -358,34 +360,55 @@ const HISTORY_PHRASES: &[(&str, &str)] = &[
         "how things were done before the tool existed",
     ),
     (
-        "CLAUDE.md",
+        "claude.md",
         "an internal policy document, not the call's contract",
     ),
 ];
 
-/// Every history marker in `d`: the fixed phrases, `migration ` followed by a
-/// digit (a migration number) and `backlog ` followed by eight hex digits (a
-/// backlog id).
+/// Up to 16 characters of `d` from byte offset `at`, cut on a character
+/// boundary (a description holds multi-byte characters such as `—`).
+fn snippet(d: &str, at: usize) -> String {
+    d[at..].chars().take(16).collect()
+}
+
+/// Every history marker in `d`: the fixed phrases, `migration ` or
+/// `migrations ` followed by a digit (a migration number), `backlog `
+/// followed by eight hex digits (a backlog id), a word that is `D` and digits
+/// (a decision label) and `batch ` followed by a capital letter and a digit
+/// or `-` (a batch name).
 fn narrates_history(d: &str) -> Vec<String> {
+    let lower = d.to_lowercase();
     let mut found: Vec<String> = HISTORY_PHRASES
         .iter()
-        .filter(|(p, _)| d.contains(p))
+        .filter(|(p, _)| lower.contains(p))
         .map(|(p, why)| format!("{p:?} ({why})"))
         .collect();
-    for (at, _) in d.match_indices("migration ") {
-        let rest = &d[at + "migration ".len()..];
-        if rest.starts_with(|c: char| c.is_ascii_digit()) {
-            found.push(format!(
-                "a migration number at {:?}",
-                &d[at..(at + 14).min(d.len())]
-            ));
+    for prefix in ["migration ", "migrations "] {
+        for (at, _) in lower.match_indices(prefix) {
+            if lower[at + prefix.len()..].starts_with(|c: char| c.is_ascii_digit()) {
+                found.push(format!("a migration number at {:?}", snippet(&lower, at)));
+            }
         }
     }
-    for (at, _) in d.match_indices("backlog ") {
-        let rest = &d[at + "backlog ".len()..];
+    for (at, _) in lower.match_indices("backlog ") {
+        let rest = &lower[at + "backlog ".len()..];
         let hex = rest.chars().take_while(char::is_ascii_hexdigit).count();
         if hex >= 8 {
-            found.push(format!("a backlog id at {:?}", &d[at..at + 16]));
+            found.push(format!("a backlog id at {:?}", snippet(&lower, at)));
+        }
+    }
+    for word in d.split(|c: char| !c.is_alphanumeric()) {
+        let mut chars = word.chars();
+        if chars.next() == Some('D') && word.len() > 1 && chars.all(|c| c.is_ascii_digit()) {
+            found.push(format!("a decision label {word:?}"));
+        }
+    }
+    for (at, _) in d.match_indices("batch ") {
+        let mut rest = d[at + "batch ".len()..].chars();
+        if rest.next().is_some_and(|c| c.is_ascii_uppercase())
+            && rest.next().is_some_and(|c| c.is_ascii_digit() || c == '-')
+        {
+            found.push(format!("a batch name at {:?}", snippet(d, at)));
         }
     }
     found
@@ -419,6 +442,11 @@ fn the_history_check_catches_each_marker() {
         "Fixed by backlog 979ff4dd.",
         "Before this tool the only way was curl; before this tool existed.",
         "Tracks the gap the CLAUDE.md invariant names.",
+        "Idempotent (Migration 042's symmetric index).",
+        "Added by migrations 197 and 206.",
+        "Refused since D9 \u{2014} see the doc.",
+        "A workflow created since batch H-b records its submitter.",
+        "Shipped in batch D1214a-20 (migration 42\u{2014}x).",
     ] {
         assert!(!narrates_history(d).is_empty(), "missed a marker in {d:?}");
     }
@@ -426,6 +454,8 @@ fn the_history_check_catches_each_marker() {
         "Retire a backlog claim in one call; labels 'backlog' stay.",
         "Runs after the schema migration finishes.",
         "open-backlog queries (exclude_labels=['resolved']) are unaffected",
+        "Use batch_submit_claims for many claims; a 3D frame; DS combine.",
+        "A batch of up to 50 claims \u{2014} each one is checked.",
     ] {
         assert!(narrates_history(d).is_empty(), "flagged usage text {d:?}");
     }
