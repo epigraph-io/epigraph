@@ -1822,7 +1822,7 @@ impl EpiGraphMcpFull {
 
     // ── Rulings Docket (5 tools, backlog 3ed8be55) ──
 
-    #[tool(description = "List Rulings Docket items with their dossier and current ruling.")]
+    #[tool(description = "List Rulings Docket items with dossier and current ruling.")]
     async fn docket_list(
         &self,
         Parameters(params): Parameters<crate::types::DocketListParams>,
@@ -1833,7 +1833,7 @@ impl EpiGraphMcpFull {
         crate::tools::docket::docket_list(self, viewer, params).await
     }
 
-    #[tool(description = "One Rulings Docket item with all its rulings and dossiers.")]
+    #[tool(description = "One Rulings Docket item with its rulings and dossiers.")]
     async fn docket_item(
         &self,
         Parameters(params): Parameters<crate::types::DocketItemParams>,
@@ -1855,7 +1855,7 @@ impl EpiGraphMcpFull {
         crate::tools::docket::docket_file_item_with_dossier(self, viewer, params, auth).await
     }
 
-    #[tool(description = "File a dossier for an existing Rulings Docket item.")]
+    #[tool(description = "File a dossier for an existing docket item.")]
     async fn docket_put_dossier(
         &self,
         Parameters(params): Parameters<crate::types::DocketPutDossierParams>,
@@ -1867,7 +1867,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Record the operator's ruling on a Rulings Docket item. Human operators only; agents are refused."
+        description = "Record a ruling on a docket item; a registered human operator's own token only."
     )]
     async fn docket_record_ruling(
         &self,

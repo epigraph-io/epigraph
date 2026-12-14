@@ -22,7 +22,10 @@
 //!   human operator (`record::require_human_operator`). An agent client's
 //!   token (even one naming the human), an operated agent, a delegated run
 //!   token, a service agent and a stdio session are refused with nothing
-//!   written. The HTTP ruling route is not changed here.
+//!   written. The gate is the token's: a connector the operator signs in
+//!   with as themselves (a dynamically registered human client) holds such a
+//!   token, so the model driving it can rule, with no step-up like the
+//!   Explorer's. The HTTP ruling route is not changed here.
 //! * A dossier filed here is complete (`record::decision_dossier`): question,
 //!   background, stakes, at least two options each with consequence, effort
 //!   and follow_up, a recommendation naming one of them, and evidence ids
