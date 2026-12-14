@@ -164,6 +164,12 @@ const RECOGNISED: &[Recognised] = &[
         source: include_str!("../../epigraph-api/src/routes/privatization.rs"),
         needles: &[r#"== Some("CUS04")"#],
     },
+    Recognised {
+        codes: &["BPB04"],
+        path: "crates/epigraph-db/src/repos/mass_function.rs",
+        source: include_str!("../src/repos/mass_function.rs"),
+        needles: &[r#"db.message().starts_with("BPB04")"#],
+    },
 ];
 
 /// Raised codes no Rust arm names, by the surface that raises them. Seeded
@@ -197,6 +203,11 @@ const REDACTED: &[(&[&str], &str)] = &[
         "the OAuth assertion nonce consumer",
     ),
     (&["AT01"], "the OAuth access-token revoke"),
+    (
+        &["BPB01", "BPB02", "BPB03"],
+        "422's hypothesis BBA move: a session that does not write the claim, a claim \
+         not yet promoted, a missing frame; only BPB04 (a collision) is mapped",
+    ),
     (
         &["BPF01", "BPF02", "BPF03"],
         "the hypothesis factor promotion definer",
