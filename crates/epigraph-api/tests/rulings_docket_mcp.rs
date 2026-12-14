@@ -219,10 +219,12 @@ async fn an_mcp_filed_item_is_on_the_http_docket_and_a_non_writer_files_nothing(
     let t = team(&pool, "dkt-team").await;
     let (alice, _) = fixture::seed_agent_with_group(&pool, "dkt-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "dkt-bob").await;
-    let (dave, _) = fixture::seed_agent_with_group(&pool, "dkt-dave").await;
+    let (dave, dave_group) = fixture::seed_agent_with_group(&pool, "dkt-dave").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
     let evidence = fixture::seed_public_claim(&pool, alice, "dkt synthetic evidence").await;
+    // Evidence private to a group the team writer is not in.
+    let hidden = fixture::seed_group_claim(&pool, dave, dave_group, "dkt hidden evidence").await;
 
     // Refused: a reader and a non-member write nothing.
     for (who, label) in [(bob, "reader"), (dave, "non-member")] {
@@ -242,6 +244,26 @@ async fn an_mcp_filed_item_is_on_the_http_docket_and_a_non_writer_files_nothing(
         );
         assert!(msg.contains("nothing was written"), "{label}: {msg}");
     }
+    // Refused: a team writer citing evidence it cannot read files nothing,
+    // and the answer is the not-found of any unreadable id.
+    let (code, msg) = refusal(
+        file(
+            &server,
+            &auth(alice, ClientType::Agent),
+            json!({"group_id": t, "item": "dkt synthetic item citing hidden evidence",
+                   "dossier": dossier(hidden)}),
+        )
+        .await,
+    );
+    assert_eq!(
+        code,
+        ErrorCode::INVALID_PARAMS,
+        "unreadable evidence: {msg}"
+    );
+    assert!(
+        msg.contains(&format!("evidence claim {hidden} not found")),
+        "unreadable evidence: {msg}"
+    );
     assert_eq!(count_labelled(&pool, "decision").await, 0, "no item filed");
     assert_eq!(
         count_labelled(&pool, "ruling-dossier").await,
@@ -337,7 +359,8 @@ async fn an_mcp_filed_item_is_on_the_http_docket_and_a_non_writer_files_nothing(
 }
 
 /// `docket_record_ruling` is the operator's: a team-writer agent over HTTP, an
-/// agent client's token naming the human operator, and a stdio server agent
+/// agent client's token naming the human operator, a human client's token for
+/// an agent that is not a registered operator, and a stdio server agent
 /// operated by a team-writer human are refused with nothing written; the
 /// human operator, signed in as themselves, records the ruling and the HTTP
 /// docket shows it as current.
@@ -377,9 +400,17 @@ async fn a_ruling_without_operator_authority_is_refused_and_the_operator_rules(p
     // A token an AGENT client holds, naming the human's own principal: not the
     // human signed in as themselves.
     let hana_as_agent = auth(hana, ClientType::Agent);
+    // A HUMAN client's own token whose agent is not a registered human
+    // operator: the shape of every dynamically registered connector client.
+    // Only the database predicate refuses it.
+    let alice_as_human = auth(alice, ClientType::Human);
     for (caller, label) in [
         (Some(&alice_token), "team-writer agent"),
         (Some(&hana_as_agent), "agent client naming the human"),
+        (
+            Some(&alice_as_human),
+            "human client, not a registered operator",
+        ),
         (None, "operated stdio agent"),
     ] {
         let (code, msg) = refusal(rule(&server, caller, ruling.clone()).await);
