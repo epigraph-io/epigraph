@@ -59,7 +59,9 @@
 //! the derivation scope rule would vacate is vacated again by the next
 //! claim-wide recompute.
 //!
-//! The verb writes no audit row: the wave file is its record.
+//! An applied run also writes one `security_events` row ([`EVENT`]) in the
+//! same transaction: the wave name, `wave_at`, the cleared and held claims and
+//! any `open_world_lost` values. The dry run writes none.
 
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
@@ -68,8 +70,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+use epigraph_db::{SecurityEventRepository, SecurityEventRow};
+use serde_json::json;
+
 use crate::belief_cache::{read_cache_columns, scoped_sidecar_path, CacheColumns};
 use crate::recompute_betp::{lock_cache, WaveLog};
+
+/// The audit row's event type.
+pub const EVENT: &str = "operator.belief_cache_cleared";
 
 /// The run's options.
 #[derive(Debug, Clone)]
@@ -301,10 +309,52 @@ pub async fn run(
     let wave_out = o.wave_out.as_ref().ok_or_else(|| anyhow!("validated"))?;
     let log = WaveLog::open(wave_out, &o.wave, wave_at)
         .map_err(|e| anyhow!("{e}; rolled back, nothing was written"))?;
+    let cleared: Vec<Uuid> = pending.iter().map(|p| p.claim_id).collect();
     for p in pending {
         log.record_claim(p.claim_id, p.before, p.written)
             .map_err(|e| anyhow!("wave record: {e}; rolled back, nothing was written"))?;
     }
+    let held: Vec<Uuid> = report
+        .outcomes
+        .iter()
+        .filter(|(_, oc)| {
+            matches!(
+                oc,
+                Some(Outcome::HeldNotVacuous | Outcome::HeldOpenWorld | Outcome::Missing)
+            )
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let details = json!({
+        "wave": o.wave,
+        "wave_at": wave_at,
+        "expect_vacuous": o.expect_vacuous,
+        "listed": o.claims.len(),
+        "cleared": cleared,
+        "held_or_missing": held,
+        "open_world_lost": report
+            .open_world_lost
+            .iter()
+            .map(|(id, m)| json!({ "claim_id": id, "open_world_mass": m }))
+            .collect::<Vec<_>>(),
+    });
+    let (client_addr, _) = SecurityEventRepository::connection_origin_conn(&mut tx).await?;
+    SecurityEventRepository::log_conn(
+        &mut tx,
+        &SecurityEventRow {
+            id: Uuid::new_v4(),
+            event_type: EVENT.to_string(),
+            agent_id: None,
+            success: Some(true),
+            details,
+            ip_address: client_addr,
+            user_agent: None,
+            correlation_id: None,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .context("writing the audit row; rolled back, nothing was written")?;
     tx.commit().await.context("commit")?;
     report.applied = true;
     writeln!(

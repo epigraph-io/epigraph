@@ -155,7 +155,8 @@
 //!   claim's cache to NULL through `clear_claim_belief`, in one transaction,
 //!   each row locked and its before-image recorded in a belief-cache wave
 //!   file that `restore_belief_cache --from` undoes by compare-and-swap; dry
-//!   run unless `--apply --confirm-count N --wave-out W`.
+//!   run unless `--apply --confirm-count N --wave-out W`. Audited
+//!   (`operator.belief_cache_cleared`).
 //!
 //! And keyless team groups (migration 164; see [`team_group`]):
 //!

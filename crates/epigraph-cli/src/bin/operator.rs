@@ -2147,7 +2147,8 @@ enum Command {
     /// `--allow-open-world-loss`. With
     /// `--expect-vacuous`, a cache that is not the explicit vacuous value
     /// (Bel 0, Pl 1, BetP .5, no missing mass, within 1e-9) is held. The dry
-    /// run (default) runs every statement and rolls back. Exit 3: a listed
+    /// run (default) runs every statement and rolls back; `--apply` commits
+    /// with one `operator.belief_cache_cleared` audit row. Exit 3: a listed
     /// claim was missing or held.
     ClearBeliefCache {
         /// One claim UUID per line (blank lines and `#` comments ignored);

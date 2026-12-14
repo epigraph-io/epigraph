@@ -128,6 +128,17 @@ async fn maintenance_login(pool: &PgPool) -> (String, String) {
     (role.clone(), format!("{scheme}://{role}:probe-only@{host}"))
 }
 
+/// The `operator.belief_cache_cleared` audit rows' `details`, oldest first.
+async fn audit(pool: &PgPool) -> Vec<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT details FROM security_events \
+          WHERE event_type = 'operator.belief_cache_cleared' ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("audit rows")
+}
+
 async fn drop_login(pool: &PgPool, role: &str) {
     sqlx::query(&format!("DROP ROLE {role}"))
         .execute(pool)
@@ -365,6 +376,10 @@ async fn a_cleared_blank_survives_recompute_and_restore_undoes_it(pool: PgPool) 
     assert!(r.stderr.contains("--confirm-count 2"), "{}", r.show());
     assert_eq!(cache(&pool, blank).await, blank_before, "nothing written");
     assert!(!wave.exists(), "no wave file for a refused run");
+    assert!(
+        audit(&pool).await.is_empty(),
+        "neither the dry run nor a refused run writes an audit row"
+    );
 
     // The apply.
     let r = operator(
@@ -418,6 +433,11 @@ async fn a_cleared_blank_survives_recompute_and_restore_undoes_it(pool: PgPool) 
     assert_eq!(recs[0].before, blank_before);
     assert_eq!(recs[0].written, cleared(blank_before.belief_frame_id));
     assert_eq!(recs[0].wave, "clear-belief-cache");
+    let rows = audit(&pool).await;
+    assert_eq!(rows.len(), 1, "one audit row per applied run: {rows:?}");
+    assert_eq!(rows[0]["cleared"], serde_json::json!([blank]), "{rows:?}");
+    assert_eq!(rows[0]["listed"], 4, "{rows:?}");
+    assert_eq!(rows[0]["held_or_missing"].as_array().map(Vec::len), Some(2));
 
     // The cleared claim survives the claim-wide recompute; the control, left
     // vacuous, is re-vacated (the fixture does not heal on its own).
