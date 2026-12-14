@@ -32,10 +32,12 @@
 ///
 /// 100,000 since split 4/4 (backlog a4fd4332) trimmed every description to
 /// at most [`PER_TOOL_CAP`] and moved the text it took out, verbatim, to the
-/// reference doc: measured 94,295 characters over 122 tools. The ceiling sits
-/// about 6,000 above that measurement on purpose: tools and descriptions in
-/// flight when it was set (about 2,000 to 4,000 characters together) must
-/// fit when they merge. The next trim lowers it toward its own measurement.
+/// reference doc: measured 95,301 characters over 122 tools, with every
+/// refusal a caller can hit still named in its tool's description. The
+/// ceiling sits about 4,700 above that measurement on purpose: tools and
+/// descriptions in flight when it was set (about 2,000 to 4,000 characters
+/// together) must fit when they merge. The next trim lowers it toward its own
+/// measurement.
 const TOTAL_CEILING: usize = 100_000;
 
 /// The cap on every tool's description, in characters. There is no
