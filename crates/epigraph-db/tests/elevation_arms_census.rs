@@ -237,6 +237,14 @@ const EXCLUDED: &[(&str, &str)] = &[
          only through epigraph_agent_identity_links_of, which shows a link only where its \
          human is named to the session; a link confers no read and widens nothing",
     ),
+    (
+        "external_identifiers",
+        "the external-identity crosswalk (423): the application role holds SELECT only (the \
+         maintenance-owned sync trigger and maintenance write it), and its read policy is an \
+         EXISTS on the record's own table under that table's row security, so an elevated \
+         session reads exactly the rows whose records its elevated arms on claims, edges and \
+         papers admit; no arm of its own is needed or added",
+    ),
 ];
 
 /// THE READ-PATH WRITE CENSUS (plan §1.5), checked in. An elevated READ breaks

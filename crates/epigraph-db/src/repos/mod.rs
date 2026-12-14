@@ -70,6 +70,7 @@ pub mod event;
 pub mod evidence;
 pub mod evidence_encryption;
 pub mod experiment;
+pub mod external_identity;
 pub mod factor;
 pub mod foreign_attach;
 pub mod frame;
@@ -213,8 +214,8 @@ pub use claim_history::{
     PredecessorHit, RetiredLexicalHit, RetiredLexicalScope, MAX_HISTORY_ROWS, MAX_PREDECESSOR_DEPTH,
 };
 pub use claim_id_prefix::{
-    id_prefix_bounds, ClaimIdPrefixMatch, ClaimIdPrefixRepository, ID_PREFIX_CONTENT_CHARS,
-    MIN_ID_PREFIX_HEX,
+    id_prefix_bounds, ClaimIdPrefixMatch, ClaimIdPrefixRepository, IdPrefixKind,
+    IdPrefixRepository, ID_PREFIX_CONTENT_CHARS, MIN_ID_PREFIX_HEX,
 };
 pub use claim_ingest::{
     credited_agent_end, ingest_only_edge_refusal, is_agent_attribution, ClaimIngestRecord,
@@ -270,6 +271,10 @@ pub use evidence::{
 };
 pub use experiment::{
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
+};
+pub use external_identity::{
+    ClaimImport, ExternalIdMatch, ExternalIdentityRepository, ExternalImport, ExternalRef,
+    MAX_EXTERNAL_ID_CHARS, MAX_EXTERNAL_VERSION_CHARS,
 };
 pub use factor::FactorRepository;
 pub use frame::FrameRepository;

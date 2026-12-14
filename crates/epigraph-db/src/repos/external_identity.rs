@@ -1,0 +1,413 @@
+//! External identities (backlog `16f30831`, native-research-structure K9):
+//! resolve an external id (`doi:10.1/x`, `orcid:0000-...`, a remote
+//! EpiGraph id) to the records that declare it, and import a claim under an
+//! external identity with the K9 semantics.
+//!
+//! # Where the identity lives
+//!
+//! A record declares its identities in `properties.external`, an array of
+//! `{scheme, id, version?}`. Migration 423 keeps `external_identifiers` equal
+//! to those arrays by trigger and holds the unique index: one CURRENT record
+//! per `(record_group_id, scheme, external_id)`. A retired record keeps its
+//! row with `is_current = false`, which is the identity's lineage.
+//!
+//! # What a viewer cannot read is absent
+//!
+//! [`ExternalIdentityRepository::resolve`] joins each crosswalk row back to
+//! its record and splices that table's own visibility rule, and 423's row
+//! policy on the crosswalk asks the record's table the same question under
+//! row security. An identity naming only records the viewer cannot read
+//! resolves to no match, exactly like one nobody declared.
+//!
+//! # Import semantics
+//!
+//! [`ExternalIdentityRepository::import_claim_conn`]: the same identity with
+//! the same content is a no-op; the same identity with changed content
+//! supersedes the current record (lineage through `supersedes`, and the
+//! successor inherits the retired record's identities); a new identity
+//! inserts. Edges and papers have no supersession yet, so they are resolved
+//! but not imported here.
+
+use serde::Serialize;
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use crate::errors::DbError;
+use crate::repos::claim::{ClaimRepository, SupersedeActor};
+use crate::repos::edge_signature::EdgeSigningKey;
+use epigraph_core::{Claim, ClaimId, TenancyDecl};
+use epigraph_crypto::ContentHasher;
+
+/// Longest external id, in characters (423's `external_identifiers_id_shape`).
+pub const MAX_EXTERNAL_ID_CHARS: usize = 2048;
+
+/// Longest version, in characters (423's `external_identifiers_version_shape`).
+pub const MAX_EXTERNAL_VERSION_CHARS: usize = 256;
+
+/// One external identity, normalised as 423's trigger stores it: the scheme
+/// lower-cased and trimmed, the id and version trimmed, an empty version
+/// absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalRef {
+    pub scheme: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl ExternalRef {
+    /// The normalised identity, or `None` when it is not one 423 would store:
+    /// a scheme that is not a letter followed by up to 63 of `[a-z0-9+.-]`, an
+    /// id outside 1 to [`MAX_EXTERNAL_ID_CHARS`] characters, a version over
+    /// [`MAX_EXTERNAL_VERSION_CHARS`].
+    #[must_use]
+    pub fn new(scheme: &str, id: &str, version: Option<&str>) -> Option<Self> {
+        // `trim_matches(' ')`, not `trim()`: SQL's `btrim` strips spaces
+        // only, and both sides must store and look up the same string.
+        let scheme = scheme.trim_matches(' ').to_ascii_lowercase();
+        let id = id.trim_matches(' ').to_string();
+        let version = version
+            .map(|v| v.trim_matches(' '))
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        if !scheme_is_valid(&scheme)
+            || id.is_empty()
+            || id.chars().count() > MAX_EXTERNAL_ID_CHARS
+            || version
+                .as_ref()
+                .is_some_and(|v| v.chars().count() > MAX_EXTERNAL_VERSION_CHARS)
+        {
+            return None;
+        }
+        Some(Self {
+            scheme,
+            id,
+            version,
+        })
+    }
+
+    /// The `properties.external` entry for this identity.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut entry = serde_json::json!({ "scheme": self.scheme, "id": self.id });
+        if let Some(v) = &self.version {
+            entry["version"] = serde_json::Value::String(v.clone());
+        }
+        entry
+    }
+}
+
+/// 423's `^[a-z][a-z0-9+.-]{0,63}$`, on an already lower-cased scheme.
+fn scheme_is_valid(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+        && scheme.len() <= 64
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '.' | '-'))
+}
+
+/// One record an external identity names.
+#[derive(Debug, Clone, FromRow, PartialEq, Eq, Serialize)]
+pub struct ExternalIdMatch {
+    /// `claim`, `edge` or `paper`.
+    pub kind: String,
+    pub id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The record is the identity's current holder in its owner group (a
+    /// retired record keeps its row as lineage).
+    pub is_current: bool,
+}
+
+/// What [`ExternalIdentityRepository::import_claim_conn`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalImport {
+    /// The identity's current claim already has this content: nothing written.
+    Unchanged { claim_id: Uuid },
+    /// The content changed: `old` is retired into `new`, which carries the
+    /// identity. The caller runs the administrative edge cascade
+    /// (`ClaimRepository::migrate_superseded_edges_conn`) as every
+    /// request-path supersession does.
+    Superseded { old: Uuid, new: Uuid },
+    /// The identity was new: `claim_id` now carries it (`created` false when
+    /// the claim already existed from the same agent with the same content).
+    Inserted { claim_id: Uuid, created: bool },
+}
+
+/// One claim import: the identity, the record as the source now states it,
+/// and who writes it.
+pub struct ClaimImport<'a> {
+    pub external: &'a ExternalRef,
+    /// The claim as the source states it now. Its content decides no-op
+    /// versus supersede; its other fields are used only when it is inserted.
+    pub claim: &'a Claim,
+    /// Must be [`TenancyDecl::Declared`]: its owner group is the scope the
+    /// identity is unique in, so it is never defaulted here.
+    pub decl: TenancyDecl,
+    pub signer_id: Option<Uuid>,
+    pub actor: SupersedeActor,
+    /// The supersession's reason when the content changed.
+    pub reason: &'a str,
+}
+
+pub struct ExternalIdentityRepository;
+
+impl ExternalIdentityRepository {
+    /// The records `viewer` may read that declare `external`, current
+    /// holders first, then by kind and id, at most `limit` of them. An
+    /// identity can name several records: one current record per owner
+    /// group, and the retired records of its lineage.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] when the query fails.
+    pub async fn resolve<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        external: &ExternalRef,
+        limit: i64,
+    ) -> Result<Vec<ExternalIdMatch>, DbError> {
+        let sql = viewer.splice(
+            "SELECT kind, id, version, is_current FROM ( \
+                 SELECT x.record_kind AS kind, x.record_id AS id, x.version, x.is_current \
+                 FROM external_identifiers x JOIN claims c ON c.id = x.record_id \
+                 WHERE x.record_kind = 'claim' AND x.scheme = $1 AND x.external_id = $2 \
+                   /* {VISIBILITY:c} */ \
+                 UNION ALL \
+                 SELECT x.record_kind, x.record_id, x.version, x.is_current \
+                 FROM external_identifiers x JOIN edges e ON e.id = x.record_id \
+                 WHERE x.record_kind = 'edge' AND x.scheme = $1 AND x.external_id = $2 \
+                   /* {EDGE_VISIBILITY:e} */ \
+                 UNION ALL \
+                 SELECT x.record_kind, x.record_id, x.version, x.is_current \
+                 FROM external_identifiers x JOIN papers p ON p.id = x.record_id \
+                 WHERE x.record_kind = 'paper' AND x.scheme = $1 AND x.external_id = $2 \
+                   /* {VISIBILITY:p} */ \
+             ) m \
+             ORDER BY is_current DESC, kind, id \
+             LIMIT $3",
+            4,
+        );
+        let mut q = sqlx::query_as::<_, ExternalIdMatch>(&sql)
+            .bind(&external.scheme)
+            .bind(&external.id)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
+    /// Import `import.claim` under `import.external` in the declared owner
+    /// group, on the caller's stamped transaction (the database decides write
+    /// authority, as for any claim write). The K9 semantics:
+    ///
+    /// * the identity's current record in the owner group has the same
+    ///   content (`blake3(content)`): [`ExternalImport::Unchanged`], nothing
+    ///   written (a changed `version` alone is not a change of content);
+    /// * it has other content: the record is superseded
+    ///   ([`ClaimRepository::supersede_act_conn`]: retired, with a
+    ///   `supersedes` edge to its successor), and the successor carries every
+    ///   identity the retired record declared, this one at its new version;
+    /// * no current record: the claim is created
+    ///   ([`ClaimRepository::create_signed_reporting_conn`]) and declares the
+    ///   identity.
+    ///
+    /// Concurrent imports of one identity in one owner group serialize on a
+    /// transaction-scoped advisory lock, so two first imports insert once.
+    ///
+    /// # Errors
+    /// * [`DbError::InvalidData`] when `decl` is not declared, when the
+    ///   identity's current record in the owner group is not a claim, when
+    ///   the identity has no current holder and the content exists only as a
+    ///   retired claim (a withdrawn or superseded record is not revived by a
+    ///   re-import), or when the claim's content already exists from the same
+    ///   agent in another owner group (the identity would be keyed where the
+    ///   caller did not ask);
+    /// * whatever the claim writes return (a refused write, a unique
+    ///   violation from 423 when the owner group's holder is hidden from the
+    ///   caller).
+    pub async fn import_claim_conn(
+        conn: &mut sqlx::PgConnection,
+        key: Option<EdgeSigningKey<'_>>,
+        import: ClaimImport<'_>,
+    ) -> Result<ExternalImport, DbError> {
+        let TenancyDecl::Declared { owner_group_id, .. } = import.decl else {
+            return Err(DbError::InvalidData {
+                reason: "an external import declares its owner group; it is never inherited"
+                    .to_string(),
+            });
+        };
+        let ext = import.external;
+
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended( \
+                 'epigraph.external_identity:' || $1::text || ':' || $2 || ':' || $3, 0))",
+        )
+        .bind(owner_group_id)
+        .bind(&ext.scheme)
+        .bind(&ext.id)
+        .execute(&mut *conn)
+        .await?;
+
+        let holder: Option<(String, Uuid, Option<Vec<u8>>)> = sqlx::query_as(
+            r#"-- VISIBILITY-EXEMPT: WRITE path. The caller's stamped transaction; 423's row policy and claims' row security hide a holder the caller cannot read, and this read only decides the import it guards.
+             SELECT x.record_kind, x.record_id, c.content_hash
+               FROM external_identifiers x
+               LEFT JOIN claims c ON x.record_kind = 'claim' AND c.id = x.record_id
+              WHERE x.record_group_id = $1 AND x.scheme = $2 AND x.external_id = $3
+                AND x.is_current"#,
+        )
+        .bind(owner_group_id)
+        .bind(&ext.scheme)
+        .bind(&ext.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+        let entry = serde_json::Value::Array(vec![ext.to_json()]);
+        match holder {
+            Some((kind, _, _)) if kind != "claim" => Err(DbError::InvalidData {
+                reason: format!(
+                    "external identity {}:{} names a {kind} in this owner group, not a claim",
+                    ext.scheme, ext.id
+                ),
+            }),
+            Some((_, old, stored)) => {
+                let hash = ContentHasher::hash(import.claim.content.as_bytes());
+                if stored.as_deref() == Some(hash.as_slice()) {
+                    return Ok(ExternalImport::Unchanged { claim_id: old });
+                }
+                let (new, old) = ClaimRepository::supersede_act_conn(
+                    &mut *conn,
+                    key,
+                    ClaimId::from_uuid(old),
+                    &import.claim.content,
+                    import.claim.truth_value,
+                    import.reason,
+                    import.actor,
+                )
+                .await?;
+                Self::declare_conn(&mut *conn, new, old, ext, &entry).await?;
+                Ok(ExternalImport::Superseded { old, new })
+            }
+            None => {
+                let (row, created) = ClaimRepository::create_signed_reporting_conn(
+                    &mut *conn,
+                    import.claim,
+                    import.decl,
+                    import.signer_id,
+                )
+                .await?;
+                let id: Uuid = row.id.into();
+                let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+                    r#"-- VISIBILITY-EXEMPT: WRITE path. Reads back the row this import just created or deduplicated onto, on the caller's stamped transaction.
+                     SELECT owner_group_id, is_current FROM claims WHERE id = $1"#,
+                )
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let (owner, current) = row.unwrap_or((None, false));
+                // The content dedup matches retired rows too. Declaring the
+                // identity there would leave it with no current holder, and
+                // every later import would deduplicate onto the same retired
+                // row again, never reaching the no-op.
+                if !current {
+                    return Err(DbError::InvalidData {
+                        reason: format!(
+                            "this content exists only as a retired claim, so importing it \
+                             under {}:{} would give the identity no current holder; import \
+                             it with the source's current content",
+                            ext.scheme, ext.id
+                        ),
+                    });
+                }
+                if owner != Some(owner_group_id) {
+                    return Err(DbError::InvalidData {
+                        reason: "this content already exists from the same agent in another \
+                                 owner group; import it there or with other content"
+                            .to_string(),
+                    });
+                }
+                Self::declare_conn(&mut *conn, id, id, ext, &entry).await?;
+                Ok(ExternalImport::Inserted {
+                    claim_id: id,
+                    created,
+                })
+            }
+        }
+    }
+
+    /// Set `target`'s `properties.external` to `source`'s identities with
+    /// `ext` replaced by (or appended as) `entry`. 423's trigger indexes the
+    /// result in the same statement.
+    async fn declare_conn(
+        conn: &mut sqlx::PgConnection,
+        target: Uuid,
+        source: Uuid,
+        ext: &ExternalRef,
+        entry: &serde_json::Value,
+    ) -> Result<(), DbError> {
+        let done = sqlx::query(
+            r#"-- VISIBILITY-EXEMPT: WRITE path. Both rows are the import's own (the claim it wrote, or the record it retired into it), on the caller's stamped transaction.
+             UPDATE claims t
+                SET properties = jsonb_set(
+                        COALESCE(t.properties, '{}'::jsonb), '{external}',
+                        COALESCE((SELECT jsonb_agg(el)
+                                    FROM jsonb_array_elements(
+                                             CASE WHEN jsonb_typeof(s.properties -> 'external') = 'array'
+                                                  THEN s.properties -> 'external'
+                                                  ELSE '[]'::jsonb END) el
+                                   WHERE NOT (lower(btrim(el ->> 'scheme')) = $3
+                                              AND btrim(el ->> 'id') = $4)),
+                                 '[]'::jsonb) || $5::jsonb),
+                    updated_at = NOW()
+               FROM claims s
+              WHERE t.id = $1 AND s.id = $2"#,
+        )
+        .bind(target)
+        .bind(source)
+        .bind(&ext.scheme)
+        .bind(&ext.id)
+        .bind(entry)
+        .execute(&mut *conn)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Err(DbError::NotFound {
+                entity: "Claim".to_string(),
+                id: target,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_identity_is_normalised_as_the_trigger_stores_it() {
+        let r = ExternalRef::new(" DOI ", " 10.1000/X1 ", Some(" ")).expect("valid");
+        assert_eq!(r.scheme, "doi");
+        assert_eq!(r.id, "10.1000/X1");
+        assert_eq!(r.version, None);
+        assert_eq!(
+            r.to_json(),
+            serde_json::json!({"scheme": "doi", "id": "10.1000/X1"})
+        );
+        let v = ExternalRef::new("remote-epigraph", "abc", Some("2")).expect("valid");
+        assert_eq!(v.to_json()["version"], "2");
+    }
+
+    #[test]
+    fn a_malformed_identity_is_refused() {
+        assert_eq!(ExternalRef::new("", "x", None), None);
+        assert_eq!(ExternalRef::new("1doi", "x", None), None);
+        assert_eq!(ExternalRef::new("do i", "x", None), None);
+        assert_eq!(ExternalRef::new("doi", "  ", None), None);
+        assert_eq!(ExternalRef::new(&"a".repeat(65), "x", None), None);
+        assert!(ExternalRef::new(&"a".repeat(64), "x", None).is_some());
+        assert_eq!(ExternalRef::new("doi", &"x".repeat(2049), None), None);
+        assert_eq!(ExternalRef::new("doi", "x", Some(&"v".repeat(257))), None);
+        assert!(ExternalRef::new("at+uri.v-2", "x", None).is_some());
+    }
+}

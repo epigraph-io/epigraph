@@ -521,6 +521,9 @@ const PROTECTED: &[&str] = &[
     "submit_idempotency_records",
     // Migration 421 (backlog 95c3f4fc): each row carries its record's tenancy.
     "provenance_log",
+    // Migration 423 (backlog 16f30831): a row is readable when its record is;
+    // writes are the maintenance-owned sync trigger's and maintenance's only.
+    "external_identifiers",
 ];
 
 // ===========================================================================
