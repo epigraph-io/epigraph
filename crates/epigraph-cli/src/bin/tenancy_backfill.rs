@@ -2906,6 +2906,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // caller writes the claim (checked first), so the status read still sees
     // it, and a frame the caller cannot read answers BPF03 (closed).
     ("epigraph_promote_hypothesis_factors", 345),
+    // 422 (backlog 4146768d), a promoted hypothesis's BBA move from
+    // `hypothesis_assessment` to `research_validity` (an UPDATE of
+    // `frame_id` in place, rows other agents own included). Its reads and
+    // its UPDATE of the FORCEd `mass_functions` pass row security through the
+    // owner's definer arm; under a non-member owner without it every row is
+    // filtered and a promotion silently leaves the BBAs behind. Under an
+    // owner without UPDATE on `mass_functions` every promotion is refused
+    // 42501 (loud).
+    ("epigraph_promote_hypothesis_bbas", 422),
     // 346, 077's group-admin predicate re-bodied over 236's bound
     // `epigraph_live_memberships(principal)`. It is the WITH CHECK of 077's
     // `group_memberships_tenancy` and an arm of the privatization plan
@@ -4682,6 +4691,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_promote_hypothesis_factors",
         "public.epigraph_promote_hypothesis_factors(uuid)",
+        true,
+    ),
+    // 422: the hypothesis promote route calls it on the request DSN in the
+    // promotion's transaction; without the grant every promotion is 42501
+    // (answered 403 after the status write, and rolled back).
+    (
+        "epigraph_promote_hypothesis_bbas",
+        "public.epigraph_promote_hypothesis_bbas(uuid)",
         true,
     ),
     // 267: every edge withdrawal on the application role

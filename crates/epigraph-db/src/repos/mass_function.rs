@@ -718,6 +718,11 @@ pub enum BbaSlot {
     /// An owner's one `/claims/:id/assess` row
     /// ([`assessment_slot_perspective`] of the owner).
     Assessment(Uuid),
+    /// What the analysis with this id (`analyses.id`) concludes on a
+    /// hypothesis: the experiment loop's error-derived BBA (migration 422,
+    /// backlog 4146768d). One row per analysis, so repeat analyses by one
+    /// agent all reach the fold instead of replacing each other.
+    Analysis(Uuid),
 }
 
 impl BbaSlot {
@@ -728,6 +733,7 @@ impl BbaSlot {
             Self::Edge(_) => "edge",
             Self::Evidence(_) => "evidence",
             Self::Assessment(_) => "assessment",
+            Self::Analysis(_) => "analysis",
         }
     }
 
@@ -735,12 +741,12 @@ impl BbaSlot {
     #[must_use]
     pub const fn id(self) -> Uuid {
         match self {
-            Self::Edge(id) | Self::Evidence(id) | Self::Assessment(id) => id,
+            Self::Edge(id) | Self::Evidence(id) | Self::Assessment(id) | Self::Analysis(id) => id,
         }
     }
 
     /// The slot two stored columns name; `None` when either is NULL or the
-    /// kind is not one of the three (`dedup_moved`, migration 372, is not: see
+    /// kind is not one of the four (`dedup_moved`, migration 372, is not: see
     /// [`MassFunctionRow::slot`]).
     #[must_use]
     pub fn from_columns(kind: Option<&str>, id: Option<Uuid>) -> Option<Self> {
@@ -748,6 +754,7 @@ impl BbaSlot {
             ("edge", id) => Some(Self::Edge(id)),
             ("evidence", id) => Some(Self::Evidence(id)),
             ("assessment", id) => Some(Self::Assessment(id)),
+            ("analysis", id) => Some(Self::Analysis(id)),
             _ => None,
         }
     }
@@ -891,6 +898,44 @@ impl MassFunctionRepository {
             row.evidence_id,
         )
         .await
+    }
+
+    /// MOVE every BBA of a promoted hypothesis from `hypothesis_assessment`
+    /// to `research_validity`, on the caller's connection (the promotion's
+    /// transaction), and return how many rows moved (backlog 4146768d).
+    ///
+    /// Runs migration 422's `epigraph_promote_hypothesis_bbas` definer, the
+    /// BBA twin of 345's factor move: each row's `frame_id` is updated in
+    /// place, so every row keeps its id, owner group, author, slot and
+    /// retraction state, including the rows another agent owns that the
+    /// promoting session could not write itself. It refuses unless the
+    /// session writes the claim (BPB01, 42501) and the claim's
+    /// `hypothesis_status` is already `promoted` (BPB02, 55000), so write the
+    /// status first; and it refuses (BPB04, 23505) rather than merge a row
+    /// whose key `research_validity` already holds. Nothing moves on a
+    /// refusal.
+    ///
+    /// # Errors
+    /// `DbError` when the definer refuses or the statement fails.
+    pub async fn promote_hypothesis_bbas(
+        conn: &mut sqlx::PgConnection,
+        claim_id: Uuid,
+    ) -> Result<i64, DbError> {
+        sqlx::query_scalar::<_, i64>("SELECT public.epigraph_promote_hypothesis_bbas($1)")
+            .bind(claim_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| match e {
+                // BPB04: a designed refusal of state, answered with its own
+                // text rather than an anonymous duplicate.
+                sqlx::Error::Database(db) if db.message().starts_with("BPB04") => {
+                    DbError::Refused {
+                        kind: crate::RefusalKind::State,
+                        message: db.message().to_string(),
+                    }
+                }
+                other => DbError::from(other),
+            })
     }
 
     /// Store a mass function with an optional perspective association
