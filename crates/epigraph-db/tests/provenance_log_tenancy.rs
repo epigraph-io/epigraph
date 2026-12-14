@@ -16,7 +16,9 @@
 //!   only one of a co-owned edge's two groups reads neither the edge nor its
 //!   provenance.
 //! * A row FOLLOWS its record: narrowing a claim hides the rows about it and
-//!   about its evidence and edges (which the claim's propagation re-stamps).
+//!   about its evidence, edges and reasoning traces (which the claim's
+//!   propagation re-stamps); narrowing a frame or scoping an agent hides
+//!   theirs.
 //! * A row whose record does not exist is an ORPHAN: no application session
 //!   reads it, and the backfill classifies existing rows the same way.
 //! * A session records provenance only about a record it reads, and no
@@ -196,12 +198,15 @@ async fn a_patch_follows_its_claim_when_the_claim_is_narrowed(pool: PgPool) {
     let evidence = fixture::seed_evidence(&pool, w.public_claim, "document").await;
     let other = fixture::seed_public_claim(&pool, w.member_agent, "prov other public").await;
     let edge = fixture::seed_edge(&pool, w.public_claim, other).await;
+    let trace = fixture::seed_reasoning_trace(&pool, w.public_claim, "deductive").await;
     seeded_row(&pool, w.client, "claim", w.public_claim, "claim-patch").await;
     seeded_row(&pool, w.client, "evidence", evidence, "evidence-patch").await;
     seeded_row(&pool, w.client, "edge", edge, "edge-patch").await;
+    seeded_row(&pool, w.client, "trace", trace, "trace-patch").await;
+    let all = strings(&["claim-patch", "edge-patch", "evidence-patch", "trace-patch"]);
     assert_eq!(
         markers_as(&w, &w.stranger).await,
-        strings(&["claim-patch", "edge-patch", "evidence-patch"]),
+        all,
         "calibration: every row is about a public record"
     );
 
@@ -211,17 +216,115 @@ async fn a_patch_follows_its_claim_when_the_claim_is_narrowed(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("narrow the claim");
+    let trace_pair: (String, Uuid) = sqlx::query_as(
+        "SELECT visibility::text, owner_group_id FROM reasoning_traces WHERE id = $1",
+    )
+    .bind(trace)
+    .fetch_one(&pool)
+    .await
+    .expect("trace pair");
+    assert_eq!(
+        trace_pair,
+        ("group".to_string(), w.group),
+        "PREMISE: the claim's propagation narrows its reasoning trace"
+    );
 
     assert_eq!(
         markers_as(&w, &w.stranger).await,
         Vec::<String>::new(),
         "after the claim narrowed, a non-member still read provenance about it, its \
-         evidence or its edge"
+         evidence, its edge or its reasoning trace"
     );
     assert_eq!(
         markers_as(&w, &w.member).await,
-        strings(&["claim-patch", "edge-patch", "evidence-patch"]),
+        all,
         "the narrowed claim's group must read every row the narrowing hid"
+    );
+}
+
+/// No code path re-tenants a frame or an agent today; the `frames` and
+/// `agents` follow arms are defensive, so a maintenance UPDATE stands in for
+/// whatever re-tenant comes later. Each arm is proven on its own record.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_frames_row_follows_the_frame_when_it_is_narrowed(pool: PgPool) {
+    let w = world(&pool).await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
+         VALUES ('prov-follow-frame-' || gen_random_uuid(), ARRAY['a','b'], 'public', $1) \
+         RETURNING id",
+    )
+    .bind(fixture::world_group(&pool).await)
+    .fetch_one(&pool)
+    .await
+    .expect("public frame");
+    seeded_row(&pool, w.client, "frame", frame, "frame-patch").await;
+    assert_eq!(
+        markers_as(&w, &w.stranger).await,
+        strings(&["frame-patch"]),
+        "calibration: the frame starts public"
+    );
+
+    sqlx::query("UPDATE frames SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(frame)
+        .bind(w.group)
+        .execute(&pool)
+        .await
+        .expect("narrow the frame");
+
+    assert_eq!(
+        pair_of(&pool, "frame-patch").await,
+        ("group".to_string(), w.group, None, "record".to_string()),
+        "the row carries the frame's new pair"
+    );
+    assert!(
+        markers_as(&w, &w.stranger).await.is_empty(),
+        "the stranger still reads the narrowed frame's provenance"
+    );
+    assert_eq!(
+        markers_as(&w, &w.member).await,
+        strings(&["frame-patch"]),
+        "the frame's new group reads its provenance"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agents_row_follows_the_agent_when_it_is_scoped(pool: PgPool) {
+    let w = world(&pool).await;
+    // Only a name-derived author node may be scoped (405).
+    let author: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind) \
+         VALUES (sha256(convert_to(gen_random_uuid()::text, 'UTF8')), \
+                 'prov-follow-author', 'seed-derived') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("an unscoped author node");
+    seeded_row(&pool, w.client, "agent", author, "agent-patch").await;
+    assert_eq!(
+        markers_as(&w, &w.stranger).await,
+        strings(&["agent-patch"]),
+        "calibration: an unscoped agent is public"
+    );
+
+    sqlx::query(
+        "UPDATE agents SET scope_group_id = $2, \
+                scoped_name_key = sha256(convert_to('prov-follow-author', 'UTF8')) \
+          WHERE id = $1",
+    )
+    .bind(author)
+    .bind(w.group)
+    .execute(&pool)
+    .await
+    .expect("scope the agent to its group");
+
+    assert_eq!(
+        pair_of(&pool, "agent-patch").await,
+        ("group".to_string(), w.group, None, "record".to_string()),
+        "the row carries the agent's new scope"
+    );
+    assert!(
+        markers_as(&w, &w.stranger).await.is_empty(),
+        "the stranger still reads the scoped agent's provenance"
     );
 }
 
