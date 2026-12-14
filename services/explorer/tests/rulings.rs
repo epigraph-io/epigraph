@@ -826,6 +826,126 @@ async fn dossier_and_ruling_text_is_escaped() {
 
 // ---- /rulings/clusters -----------------------------------------------------------
 
+const CITED: &str = "c17ed000-0000-4c4b-9a52-3f0d1e2c7a10";
+
+/// A dossier with stakes and three context entries: one citing a claim, one
+/// with a free-text ref only, one whose ref looks like a script URL and
+/// whose claim id is malformed.
+fn dossier_with_context() -> Value {
+    let mut d = dossier(ITEM_A, "Which way for item A?", None);
+    d["stakes"] = json!("Synthetic stakes: a late answer blocks the build.");
+    d["context"] = json!([
+        {"kind": "graph", "ref": "claim c17ed000", "title": "Synthetic cited claim",
+         "excerpt": "Synthetic excerpt of the claim.", "why": "Synthetic reason it matters.",
+         "claim_id": CITED},
+        {"kind": "code", "ref": "src/synthetic.rs", "title": "Synthetic code",
+         "excerpt": "", "why": ""},
+        {"kind": "doc", "ref": "javascript:alert(2)", "title": HOSTILE,
+         "excerpt": HOSTILE, "why": HOSTILE, "claim_id": "not-a-uuid"}
+    ]);
+    d
+}
+
+/// The item page shows the dossier's stakes and a Context section: each
+/// entry's kind, title, ref, excerpt and why, escaped; the ref links to the
+/// Explorer claim page only when the entry carries a claim id, and a
+/// free-text ref is never put in a link.
+#[tokio::test]
+async fn the_item_page_shows_stakes_and_the_evidence_context() {
+    let app = spawn().await;
+    let d = dossier_with_context();
+    let item = docket_item(
+        ITEM_A,
+        "Synthetic backlog item A needs a decision",
+        &["decision"],
+        "open",
+        Some((DOSSIER_NEW, d.clone())),
+        None,
+        0,
+    );
+    Mock::given(method("GET"))
+        .and(path(item_path(ITEM_A)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "item": item, "rulings": [],
+            "dossiers": [{"claim_id": DOSSIER_NEW, "created_at": "2026-12-02T00:00:00Z", "dossier": d}]
+        })))
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+    let res = app
+        .get_as(&format!("/explorer/rulings/item/{ITEM_A}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let body = &res.body;
+    assert!(body.contains("dossier__stakes"), "{body}");
+    assert!(
+        body.contains("Synthetic stakes: a late answer blocks the build."),
+        "{body}"
+    );
+    assert!(body.contains("dossier__context"), "{body}");
+    for text in [
+        "Synthetic cited claim",
+        "Synthetic excerpt of the claim.",
+        "Synthetic reason it matters.",
+        "Synthetic code",
+        ">src/synthetic.rs<",
+    ] {
+        assert!(body.contains(text), "missing {text}: {body}");
+    }
+    for kind in ["graph", "code", "doc"] {
+        assert!(
+            body.contains(&format!("<span class=\"label-chip\">{kind}</span>")),
+            "kind {kind}: {body}"
+        );
+    }
+    assert!(
+        body.contains(&format!(
+            "<a class=\"mono\" href=\"/explorer/claim/{CITED}\">claim c17ed000</a>"
+        )),
+        "a cited claim links to its Explorer claim page: {body}"
+    );
+    assert!(
+        !body.contains("href=\"javascript:"),
+        "a free-text ref is never a link: {body}"
+    );
+    assert!(
+        body.contains("<span class=\"mono\">javascript:alert(2)</span>"),
+        "an entry with a malformed claim id shows its ref as text: {body}"
+    );
+    assert!(!body.contains("<script>alert(1)"), "{body}");
+    assert_eq!(
+        body.matches("&#60;script&#62;alert(1)").count(),
+        3,
+        "title, excerpt and why escaped: {body}"
+    );
+    let stakes = body.find("dossier__stakes").unwrap();
+    let options = body.find("dossier-options").unwrap();
+    let context = body.find("dossier__context").unwrap();
+    assert!(
+        stakes < options && options < context,
+        "stakes before the options, context after the recommendation: {body}"
+    );
+}
+
+/// A dossier filed without stakes or context renders neither block.
+#[tokio::test]
+async fn an_item_without_stakes_or_context_shows_neither() {
+    let app = spawn().await;
+    Mock::given(method("GET"))
+        .and(path(item_path(ITEM_A)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(full_item_detail()))
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+    let res = app
+        .get_as(&format!("/explorer/rulings/item/{ITEM_A}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("Which way for item A?"), "{}", res.body);
+    assert!(!res.body.contains("dossier__stakes"), "{}", res.body);
+    assert!(!res.body.contains("dossier__context"), "{}", res.body);
+}
+
 /// Clusters default to every status, forward a chosen tab, list each
 /// cluster's items with links to their dossier pages, and mark a singleton
 /// (keyed by its own item id) as one.

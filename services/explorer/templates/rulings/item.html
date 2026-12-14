@@ -31,6 +31,12 @@
   {%- if !d.background.is_empty() %}
   <p class="dossier__background">{{ d.background }}</p>
   {%- endif %}
+  {%- if let Some(s) = d.stakes %}
+  <div class="dossier__stakes">
+    <h3 class="dossier__subtitle">Stakes</h3>
+    <p class="dossier__background">{{ s }}</p>
+  </div>
+  {%- endif %}
   {%- if !d.options.is_empty() %}
   <div class="table-scroll">
   <table class="dossier-options">
@@ -58,6 +64,25 @@
   </div>
   {%- else %}
   <p class="small muted">No recommendation.</p>
+  {%- endif %}
+  {%- if !d.context.is_empty() %}
+  <div class="dossier__context">
+    <h3 class="dossier__subtitle">Context</h3>
+    <ol class="link-list dossier-context">
+      {%- for c in d.context %}
+      <li class="dossier-context__entry">
+        <p><span class="label-chip">{{ c.kind }}</span> <strong>{{ c.title }}</strong> ·
+          {%- if let Some(u) = c.claim_url %} <a class="mono" href="{{ u }}">{{ c.reference }}</a>{% else %} <span class="mono">{{ c.reference }}</span>{% endif %}</p>
+        {%- if !c.excerpt.is_empty() %}
+        <blockquote class="dossier__background">{{ c.excerpt }}</blockquote>
+        {%- endif %}
+        {%- if !c.why.is_empty() %}
+        <p class="small">Why it matters: {{ c.why }}</p>
+        {%- endif %}
+      </li>
+      {%- endfor %}
+    </ol>
+  </div>
   {%- endif %}
   <p class="small muted">
     {%- if let Some(c) = d.cluster %}Conflict cluster <a class="mono" href="{{ d.clusters_url }}">{{ c }}</a>{% else %}No conflict cluster{% endif %}
