@@ -521,9 +521,11 @@ async fn try_import_as(
         [0u8; 32],
         TruthValue::new(0.7).expect("truth"),
     );
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
     let mut tx = pool.begin().await.expect("begin");
     let out = ExternalIdentityRepository::import_claim_conn(
         &mut tx,
+        &viewer,
         None,
         ClaimImport {
             external: doi,

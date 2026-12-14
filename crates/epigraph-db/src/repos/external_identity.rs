@@ -226,8 +226,13 @@ impl ExternalIdentityRepository {
     /// * whatever the claim writes return (a refused write, a unique
     ///   violation from 423 when the owner group's holder is hidden from the
     ///   caller).
+    ///
+    /// `viewer` is the principal the transaction is stamped for: the
+    /// identity's declaration onto the written claim is an `UPDATE` of
+    /// `claims` gated on its writable set (`splice_write`), not by id alone.
     pub async fn import_claim_conn(
         conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         key: Option<EdgeSigningKey<'_>>,
         import: ClaimImport<'_>,
     ) -> Result<ExternalImport, DbError> {
@@ -286,7 +291,7 @@ impl ExternalIdentityRepository {
                     import.actor,
                 )
                 .await?;
-                Self::declare_conn(&mut *conn, new, old, ext, &entry).await?;
+                Self::declare_conn(&mut *conn, viewer, new, old, ext, &entry).await?;
                 Ok(ExternalImport::Superseded { old, new })
             }
             None => {
@@ -327,7 +332,7 @@ impl ExternalIdentityRepository {
                             .to_string(),
                     });
                 }
-                Self::declare_conn(&mut *conn, id, id, ext, &entry).await?;
+                Self::declare_conn(&mut *conn, viewer, id, id, ext, &entry).await?;
                 Ok(ExternalImport::Inserted {
                     claim_id: id,
                     created,
@@ -338,15 +343,18 @@ impl ExternalIdentityRepository {
 
     /// Set `target`'s `properties.external` to `source`'s identities with
     /// `ext` replaced by (or appended as) `entry`. 423's trigger indexes the
-    /// result in the same statement.
+    /// result in the same statement. The `UPDATE` touches `target` only when
+    /// `viewer` may write it (`{WRITABLE:t}`), so a target outside the
+    /// viewer's writable set is `NotFound`, as a missing one is.
     async fn declare_conn(
         conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         target: Uuid,
         source: Uuid,
         ext: &ExternalRef,
         entry: &serde_json::Value,
     ) -> Result<(), DbError> {
-        let done = sqlx::query(
+        let sql = viewer.splice_write(
             r#"-- VISIBILITY-EXEMPT: WRITE path. Both rows are the import's own (the claim it wrote, or the record it retired into it), on the caller's stamped transaction.
              UPDATE claims t
                 SET properties = jsonb_set(
@@ -361,15 +369,19 @@ impl ExternalIdentityRepository {
                                  '[]'::jsonb) || $5::jsonb),
                     updated_at = NOW()
                FROM claims s
-              WHERE t.id = $1 AND s.id = $2"#,
-        )
-        .bind(target)
-        .bind(source)
-        .bind(&ext.scheme)
-        .bind(&ext.id)
-        .bind(entry)
-        .execute(&mut *conn)
-        .await?;
+              WHERE t.id = $1 AND s.id = $2 /* {WRITABLE:t} */"#,
+            6,
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(target)
+            .bind(source)
+            .bind(&ext.scheme)
+            .bind(&ext.id)
+            .bind(entry);
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        let done = q.execute(&mut *conn).await?;
         if done.rows_affected() == 0 {
             return Err(DbError::NotFound {
                 entity: "Claim".to_string(),

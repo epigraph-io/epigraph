@@ -130,6 +130,13 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // `triple.rs::index_counts`; one scalar leaves the function.
     ("corpus_stats.rs", "agent_count"),
     ("evidence.rs", "delete"),
+    // Backlog 16f30831 (K9 import), WRITE paths on the caller's stamped
+    // transaction. `import_claim_conn`'s reads (the identity's current holder
+    // in the declared owner group; the written claim read back) only decide
+    // the import they guard; `declare_conn`'s UPDATE is spliced on the
+    // viewer's writable set.
+    ("external_identity.rs", "declare_conn"),
+    ("external_identity.rs", "import_claim_conn"),
     ("mass_function.rs", "list_claim_ids"),
     ("semantic_link.rs", "retract"),
     ("triple.rs", "index_counts"),
@@ -1302,24 +1309,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          mutation it guards, not a disclosure, and carries the same VISIBILITY-EXEMPT note it \
          always had. Authorisation is claims_tenancy's / edges_tenancy's WITH CHECK against the \
          connection's stamp; the route reads the target through the caller's viewer first.",
-    ),
-    (
-        "external_identity.rs",
-        "import_claim_conn",
-        "WRITE (backlog 16f30831, K9 import). Its one read, the current holder of an identity in \
-         the declared owner group from `external_identifiers` joined to `claims`, decides the \
-         import it guards (no-op, supersede, insert) and returns only the caller's own outcome, \
-         on the caller's stamped transaction: 423's row policy and claims' row security hide a \
-         holder the session cannot read. The writes go through `supersede_act_conn` and \
-         `create_signed_reporting_conn`, whose WITH CHECK judges the connection's stamp.",
-    ),
-    (
-        "external_identity.rs",
-        "declare_conn",
-        "WRITE, private to `import_claim_conn`. Copies one claim's `properties.external` onto \
-         another claim (the import's successor or its own new row) in one UPDATE of `claims`; \
-         both rows are the import's own, it returns no row, and claims_tenancy's WITH CHECK \
-         judges the connection's stamp.",
     ),
     (
         "vector_scan.rs",
@@ -6397,6 +6386,24 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "Self::same_tenancy_duplicate",
             "sqlx::query_scalar(SELECT).fetch_optional",
+        ],
+    ),
+    // write (backlog 16f30831, K9 import), all on the caller's stamped
+    // transaction: the transaction-scoped advisory lock that serializes one
+    // identity's imports; the read of its current holder in the declared owner
+    // group (423's row policy and claims' row security hide one the session
+    // cannot read) and the read-back of the claim just written, each only
+    // compared to decide the import; and the two writes, whose WITH CHECK
+    // judges the stamp. The declaration itself (`declare_conn`) is spliced.
+    (
+        "external_identity.rs",
+        "import_claim_conn",
+        &[
+            "ClaimRepository::create_signed_reporting_conn",
+            "ClaimRepository::supersede_act_conn",
+            "sqlx::query(SELECT).execute",
+            "sqlx::query_as(dynamic).fetch_optional",
+            "sqlx::query_as(dynamic).fetch_optional",
         ],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.
