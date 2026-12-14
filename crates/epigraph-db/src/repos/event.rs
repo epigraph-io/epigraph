@@ -91,6 +91,24 @@ impl EventCursor {
     }
 }
 
+/// The filters of one [`EventRepository::list_query`] call.
+///
+/// `group_id` (backlog 5dbfa597) keeps only events whose payload names a
+/// claim owned by that group which the viewer can read. It NARROWS the rows
+/// the claim suppression already admitted and never widens them: an event
+/// that also names a claim the viewer cannot read stays absent, so filtering
+/// by a group cannot reveal an unreadable claim id. Only a group the viewer
+/// is a member of (or a maintenance `Bypass` viewer) may be named; any other
+/// is refused, with nothing read.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EventQuery<'a> {
+    pub event_type: Option<&'a str>,
+    pub actor_id: Option<Uuid>,
+    pub group_id: Option<Uuid>,
+    pub cursor: Option<EventCursor>,
+    pub limit: i64,
+}
+
 pub struct EventRepository;
 
 impl EventRepository {
@@ -370,6 +388,11 @@ impl EventRepository {
     ///   route's behaviour before drain U045) silently loses the oldest events
     ///   whenever more than `limit` of them sit after the cursor.
     ///
+    /// # Group filter
+    ///
+    /// [`Self::list_query`] with [`EventQuery::group_id`] set; this entry point
+    /// never filters by group. See that function.
+    ///
     /// # Errors
     ///
     /// Returns a [`DbError`] if the query fails.
@@ -381,7 +404,65 @@ impl EventRepository {
         cursor: Option<EventCursor>,
         limit: i64,
     ) -> Result<Vec<EventRow>, DbError> {
-        let order = if cursor.is_some() {
+        Self::list_query(
+            executor,
+            viewer,
+            &EventQuery {
+                event_type,
+                actor_id,
+                group_id: None,
+                cursor,
+                limit,
+            },
+        )
+        .await
+    }
+
+    /// Whether `viewer` may filter the event log by `group` (backlog
+    /// 5dbfa597): a maintenance `Bypass` viewer always, any other viewer only
+    /// for a group in its own live group set.
+    ///
+    /// Refusing a stranger's group, rather than answering it with the public
+    /// rows only, keeps the filter from becoming a probe of which public claims
+    /// a group owns that the caller has no standing in.
+    #[must_use]
+    pub fn may_filter_by_group(viewer: &crate::visibility::Viewer, group: Uuid) -> bool {
+        viewer.is_bypass() || viewer.session_groups().is_some_and(|g| g.contains(&group))
+    }
+
+    /// [`Self::list`] with every filter, including the group filter.
+    ///
+    /// Every rule of [`Self::list`] holds unchanged: the claim suppression
+    /// (`NOT EXISTS` over the payload's uuids), the actor-private types and the
+    /// cursor. `group_id` adds one more conjunct, so it can only remove rows:
+    /// an event is kept only when some uuid in its payload names a claim
+    /// owned by that group which the viewer can read (the same definer and the
+    /// same spliced viewer predicate as the suppression arm). An event naming
+    /// one of the group's claims AND a claim the viewer cannot read is still
+    /// absent.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Refused`] (`Authority`) when `group_id` names a group the
+    /// viewer may not filter by ([`Self::may_filter_by_group`]), before any SQL
+    /// runs. Otherwise a [`DbError`] if the query fails.
+    pub async fn list_query<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        query: &EventQuery<'_>,
+    ) -> Result<Vec<EventRow>, DbError> {
+        if let Some(group) = query.group_id {
+            if !Self::may_filter_by_group(viewer, group) {
+                return Err(DbError::Refused {
+                    kind: crate::errors::RefusalKind::Authority,
+                    message: format!(
+                        "group_id {group} is not one of your groups: the event log can be \
+                         filtered only by a group you are a member of"
+                    ),
+                });
+            }
+        }
+        let order = if query.cursor.is_some() {
             "e.created_at ASC, e.id ASC"
         } else {
             "e.created_at DESC"
@@ -411,21 +492,30 @@ impl EventRepository {
                              WHERE true /* {VISIBILITY:c} */ \
                            ) \
                    ) \
+               AND ($9::uuid IS NULL OR EXISTS ( \
+                     SELECT 1 \
+                     FROM regexp_matches(e.payload::text, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-\
+[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', 'g') AS mg \
+                     CROSS JOIN LATERAL \
+                          public.epigraph_claim_tenancy_by_ids(ARRAY[mg[1]::uuid]) g \
+                     WHERE g.owner_group_id = $9::uuid /* {VISIBILITY:g} */ \
+                   )) \
              ORDER BY __EVENT_ORDER__ LIMIT $3"
                 .replace("__EVENT_ORDER__", order),
-            9,
+            10,
         );
         let mut q = sqlx::query_as::<_, EventRow>(&sql)
-            .bind(event_type)
-            .bind(actor_id)
-            .bind(limit)
-            .bind(cursor.map(|c| c.since))
-            .bind(cursor.and_then(|c| c.after_id))
+            .bind(query.event_type)
+            .bind(query.actor_id)
+            .bind(query.limit)
+            .bind(query.cursor.map(|c| c.since))
+            .bind(query.cursor.and_then(|c| c.after_id))
             .bind(Self::ACTOR_PRIVATE_EVENT_TYPES)
             // Only the maintenance shape reads every actor's rows. Explicit,
             // not "no principal": a NULL bind below must never mean "all".
             .bind(viewer.is_bypass())
-            .bind(viewer.principal());
+            .bind(viewer.principal())
+            .bind(query.group_id);
         // Guarded, not `unwrap_or(&[])`: `render_predicate` emits nothing for a
         // `Bypass` viewer, so an unconditional bind would send one more
         // parameter than the rendered statement references.
